@@ -21,8 +21,7 @@ use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
 use common::{compile_schema, exists, outer_eq, read_and_allow_all_writes, session_eq};
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 const ME: [&str; 2] = ["identity", "subject"];
 

@@ -315,14 +315,15 @@ pub struct WireIngress {
 type Outbound = (Result<Vec<AbiBytes>, jazz::wire::WireError>, usize);
 
 /// The error frame for a session the engine closed over a message it sent.
-/// Overload and storage failures are the server's state and can pass, so the
-/// client reconnects with backoff. Anything else fails the same way when the
-/// client reconnects and resends, so asking for that would loop.
+/// Overload, storage failures and a closing store are the server's state and
+/// can pass, so the client reconnects with backoff. Anything else fails the
+/// same way when the client reconnects and resends, so asking for that would
+/// loop.
 fn session_closed_error(error: &jazz::db::Error) -> jazz::wire::WireError {
     let (code, retry) = match error.code {
-        jazz::db::ErrorCode::Backpressure | jazz::db::ErrorCode::Storage => {
-            (WireErrorCode::Backpressure, WireRetry::Later)
-        }
+        jazz::db::ErrorCode::Backpressure
+        | jazz::db::ErrorCode::Storage
+        | jazz::db::ErrorCode::Closed => (WireErrorCode::Backpressure, WireRetry::Later),
         _ => (WireErrorCode::Internal, WireRetry::Never),
     };
     jazz::wire::WireError::new(code, retry, format!("sync session closed: {error}"))
@@ -427,7 +428,12 @@ impl From<String> for CatalogueApplyError {
 
 impl From<jazz::db::Error> for CatalogueApplyError {
     fn from(error: jazz::db::Error) -> Self {
-        if error.code == jazz::db::ErrorCode::Storage {
+        // A closing store fails the apply as a storage failure would: the
+        // catalogue itself was not refused.
+        if matches!(
+            error.code,
+            jazz::db::ErrorCode::Storage | jazz::db::ErrorCode::Closed
+        ) {
             Self::Failed(error.to_string())
         } else {
             Self::Rejected(error.to_string())
@@ -2060,6 +2066,8 @@ mod tests {
         let closed = |code| session_closed_error(&jazz::db::Error::new(code, "closed"));
         assert!(closed(jazz::db::ErrorCode::Backpressure).asks_reconnect_later());
         assert!(closed(jazz::db::ErrorCode::Storage).asks_reconnect_later());
+        // A store closing under the session is the server's state too.
+        assert!(closed(jazz::db::ErrorCode::Closed).asks_reconnect_later());
         for code in [
             jazz::db::ErrorCode::Protocol,
             jazz::db::ErrorCode::Schema,

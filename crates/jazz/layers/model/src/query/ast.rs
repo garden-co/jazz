@@ -24,8 +24,9 @@ impl<'de> serde::Deserialize<'de> for RemovedVariant {
 /// Namespace used for query shape and binding UUIDv5 ids.
 pub const QUERY_NAMESPACE: uuid::Uuid = uuid::uuid!("5d39e9ed-88f3-5b58-b8db-8786b02f5d2f");
 
-/// v0 query AST.
+/// Query AST shared by bindings, replicas and the SQL compiler.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(remote = "Self")]
 pub struct Query {
     /// Root table.
     pub table: String,
@@ -78,6 +79,50 @@ pub struct Query {
     /// chunks its range or pointer covers. Root rows only.
     #[serde(default)]
     pub partial: Vec<PartialSelect>,
+    /// Resume after this position in the row order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Box<Cursor>>,
+}
+
+/// Saved row ID, order values and branch columns, keyed by their public names.
+pub type Cursor = BTreeMap<String, Value>;
+
+impl Query {
+    /// Columns that can distinguish rows after applying equality filters.
+    pub fn cursor_columns<'a>(&'a self, branch_by: &'a [String]) -> impl Iterator<Item = &'a str> {
+        let mut order = self.order_by.as_slice();
+        if branch_by.is_empty() && let Some(id) = order.iter().position(|key| key.column == "id") {
+            order = &order[..id];
+        }
+        let fixed = |name: &str| {
+            self.filters.iter().any(|filter| match filter {
+                Predicate::Eq(Operand::Column(column), Operand::Literal(_) | Operand::Param(_))
+                | Predicate::IsNull(Operand::Column(column)) => column == name,
+                _ => false,
+            })
+        };
+        order
+            .iter()
+            .map(|key| key.column.as_str())
+            .filter(move |name| !fixed(name))
+            .chain(std::iter::once("id"))
+            .chain(branch_by.iter().map(String::as_str))
+    }
+
+    /// A cursor addresses a row of the root table.
+    pub fn validate_cursor_shape(&self) -> Result<(), QueryError> {
+        if self.after.is_some()
+            && (self.aggregate.is_some()
+                || self.flat_join.is_some()
+                || self.relation.is_some()
+                || self.uses_history())
+        {
+            return Err(QueryError::UnsupportedRelationQuery(
+                "cursor pagination requires a table query".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A selected column read only in part.

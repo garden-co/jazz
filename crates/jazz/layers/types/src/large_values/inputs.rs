@@ -7,19 +7,32 @@
 //! attempt again. Nodes are immutable, so an installed node stays valid for
 //! every later attempt and every snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use thiserror::Error;
 
 use super::chunks::ChunkRequest;
+use super::{ContentHash, LargeValueKind};
 
 /// The nodes an attempt may read, and the ones it found missing.
 #[derive(Debug, Default)]
 pub struct ChunkInputs {
     loaded: BTreeMap<ChunkRequest, LoadedChunk>,
     missing: BTreeSet<ChunkRequest>,
+    /// Installed nodes' logical hashes, computed here or handed in
+    /// ([`Self::install_logical_hash`]): an operation that loads a node
+    /// many times (a tail replay loads the same path for every edit)
+    /// hashes it once.
+    logical: HashMap<LogicalKey, ContentHash>,
+    /// The logical hashes computed here, not handed in.
+    fresh: Vec<(LogicalKey, ContentHash)>,
 }
+
+/// A node, with the format version and kind it is decoded as: what its
+/// logical hash is a function of, with its bytes, which the object hash
+/// fixes.
+pub type LogicalKey = (ChunkRequest, u8, LargeValueKind);
 
 /// One installed node.
 #[derive(Debug)]
@@ -75,6 +88,31 @@ impl ChunkInputs {
         self.loaded_chunk(request).map(LoadedChunk::bytes)
     }
 
+    /// Hand in a node's logical hash, as an earlier operation computed it
+    /// from the same node: this one then does not hash the node again. Only
+    /// a hash computed from the node itself may be handed in; the load
+    /// still checks it against the hash the node's parent expects.
+    pub fn install_logical_hash(&mut self, key: LogicalKey, hash: ContentHash) {
+        self.logical.insert(key, hash);
+    }
+
+    /// The logical hash computed or handed in for a node, if any.
+    pub(crate) fn logical_hash(&self, key: &LogicalKey) -> Option<ContentHash> {
+        self.logical.get(key).copied()
+    }
+
+    /// Note a node's logical hash, computed here.
+    pub(crate) fn note_logical_hash(&mut self, key: LogicalKey, hash: ContentHash) {
+        self.logical.insert(key.clone(), hash);
+        self.fresh.push((key, hash));
+    }
+
+    /// The logical hashes computed since the last call, for a caller that
+    /// keeps them for later operations.
+    pub fn take_fresh_logical_hashes(&mut self) -> Vec<(LogicalKey, ContentHash)> {
+        std::mem::take(&mut self.fresh)
+    }
+
     /// Every node found missing since the last call.
     pub fn take_missing_chunks(&mut self) -> Vec<ChunkRequest> {
         std::mem::take(&mut self.missing).into_iter().collect()
@@ -84,6 +122,8 @@ impl ChunkInputs {
     pub fn clear(&mut self) {
         self.loaded.clear();
         self.missing.clear();
+        self.logical.clear();
+        self.fresh.clear();
     }
 
     /// The number of installed nodes.

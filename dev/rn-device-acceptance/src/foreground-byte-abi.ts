@@ -113,6 +113,20 @@ export function proveForegroundJsReentry(
   } finally {
     foreground.close();
   }
+  proveForegroundClosed(foreground, codec.encode);
+}
+
+/**
+ * A foreground closed from JS refuses further calls with `code: "closed"`, as
+ * every binding reports a closed database, so callers can tell it apart from
+ * a failure.
+ */
+export function proveForegroundClosed(
+  foreground: NativeForegroundRuntime,
+  encode: ForegroundByteCodec["encode"],
+): void {
+  assertClosed(() => foreground.execute(encode("probe")), "Probe");
+  assertClosed(() => foreground.tick(), "Tick");
 }
 
 /** A foreground alias left open before native revoke must no longer execute. */
@@ -806,6 +820,17 @@ function fixtureCells(
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.byteLength === right.byteLength && left.every((byte, index) => byte === right[index]);
+}
+
+function assertClosed(action: () => unknown, call: string): void {
+  try {
+    action();
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "closed") return;
+    throw new Error(`closed foreground refused ${call} with code ${String(code)}, not "closed"`);
+  }
+  throw new Error(`closed foreground accepted ${call}`);
 }
 
 function assertRejected(action: () => unknown, message: string): void {

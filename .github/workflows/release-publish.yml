@@ -385,6 +385,13 @@ jobs:
             gh run download "${RUN}" -n "${name}" -D "art/${name}"
           done
 
+      - name: Verify the Rivet release binary
+        if: needs.resolve.outputs.mode == 'release-artifacts'
+        run: |
+          gh run download "${RUN}" -n release-rivet -D art/release-rivet
+          cd art/release-rivet
+          sha256sum --strict -c jazz-rivet-linux-x64.sha256
+
       - name: npm tarballs
         run: node dev/release-publish/npm-publish.mjs art/release-npm "${VERSION}" --check
 
@@ -515,9 +522,22 @@ jobs:
 
       - name: Install Go
         run: |
-          curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "${RUNNER_TEMP}/go.tgz"
-          echo "${GO_SHA256}  ${RUNNER_TEMP}/go.tgz" | sha256sum -c -
-          tar -C "${RUNNER_TEMP}" -xzf "${RUNNER_TEMP}/go.tgz"
+          # Inline rather than dev/ci/fetch-verified.sh: the checkout is a
+          # release ref that may predate it. Retried on any error, then the
+          # dl.google.com mirror of the same files; a fresh temp file each time.
+          go_tgz="$(mktemp "${RUNNER_TEMP}/go.XXXXXX.tgz")"
+          for url in "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+                     "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz"; do
+            curl --fail --location --silent --show-error --connect-timeout 20 \
+              --retry 5 --retry-all-errors -o "${go_tgz}" "${url}" \
+              && echo "${GO_SHA256}  ${go_tgz}" | sha256sum --check --strict \
+              && break
+            echo "::warning::Go download from ${url} failed or mismatched; trying the next source"
+            : > "${go_tgz}"
+          done
+          echo "${GO_SHA256}  ${go_tgz}" | sha256sum --check --strict
+          tar -C "${RUNNER_TEMP}" -xzf "${go_tgz}"
+          rm -f "${go_tgz}"
           echo "${RUNNER_TEMP}/go/bin" >> "${GITHUB_PATH}"
 
       - name: Download the libjazz_ffi archives
@@ -641,6 +661,11 @@ jobs:
           done
           mkdir -p assets
           cp art/release-server/jazz-tools-linux-x64 art/release-server/jazz-tools-linux-arm64 art/release-server/SHA256SUMS assets/
+          # Legacy dry runs predate the Rivet release artifact.
+          if [ "${{ needs.resolve.outputs.mode }}" = release-artifacts ]; then
+            gh run download "${RUN}" -n release-rivet -D art/release-rivet
+            cp art/release-rivet/jazz-rivet-linux-x64{,.sha256} assets/
+          fi
           cp art/release-languages/* assets/
           cp art/release-swift/JazzFFI.xcframework.zip assets/
           ls -la assets
@@ -671,18 +696,137 @@ jobs:
           gh release upload "${TAG}" assets/* --clobber
           gh release view "${TAG}" --json assets --jq '.assets[].name'
 
+  # The Rivet Node base image, built once here from the attested release-rivet
+  # binary and smoke-tested with a real Rivet engine, before the approval: a
+  # failure blocks `ready` and every publish leg. The exact image tested is
+  # saved (with its image ID) as this run's rivet-image artifact; the publish
+  # leg only loads and pushes it. Nothing here pushes.
+  rivet-image:
+    name: Build and smoke-test the Rivet Node base image
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mode == 'release-artifacts' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ needs.resolve.outputs.run_id }}
+      IMAGE: jazz-rivet:${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          sparse-checkout: crates/jazz-rivet/image
+          persist-credentials: false
+      - name: Build from the verified release binary
+        run: |
+          set -euo pipefail
+          gh run download "${RUN}" -n release-rivet -D "${RUNNER_TEMP}/rivet"
+          (cd "${RUNNER_TEMP}/rivet" && sha256sum --strict -c jazz-rivet-linux-x64.sha256)
+          gh attestation verify "${RUNNER_TEMP}/rivet/jazz-rivet-linux-x64" -R "${GH_REPO}" \
+            --signer-workflow "${GH_REPO}/.github/workflows/release-artifacts.yml" >/dev/null
+          cp "${RUNNER_TEMP}/rivet/jazz-rivet-linux-x64" crates/jazz-rivet/image/
+          docker build --platform linux/amd64 -t "${IMAGE}" crates/jazz-rivet/image
+      - name: Exercise the core and backend together
+        run: bash crates/jazz-rivet/image/smoke.sh "${IMAGE}"
+      - name: Save the tested image
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/rivet-image"
+          cd "${RUNNER_TEMP}/rivet-image"
+          docker image inspect --format '{{.Id}}' "${IMAGE}" > image-id
+          docker save "${IMAGE}" -o jazz-rivet-image.tar
+          sha256sum jazz-rivet-image.tar image-id > SHA256SUMS
+          cat image-id SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rivet-image
+          path: ${{ runner.temp }}/rivet-image
+          if-no-files-found: error
+          retention-days: 7
+
   # The single point every leg waits on: they all reach the `publish`
   # environment at the same moment, so one review approves them all.
   ready:
     name: Ready to publish
-    needs: [resolve, checks, crates-verify, go-prepare, draft]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.crates-verify.result == 'success' && needs.go-prepare.result == 'success' && needs.draft.result == 'success' }}
+    needs: [resolve, checks, crates-verify, go-prepare, draft, rivet-image]
+    if: >-
+      ${{ !cancelled() && needs.checks.result == 'success' && needs.crates-verify.result == 'success' &&
+          needs.go-prepare.result == 'success' && needs.draft.result == 'success' &&
+          (needs.rivet-image.result == 'success' || needs.resolve.outputs.mode == 'legacy') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 2
     steps:
       - run: echo "Ready to publish ${VERSION} from ${SHA} (${MODE})"
 
   # ---------------------------------------------------------------- publish
+  # Pushes the image the prepare phase tested (no rebuild): loaded from
+  # rivet-image, checked against its recorded image ID, tagged
+  # ghcr.io/<owner>/jazz-rivet:<version> (never `latest`) and attested. A tag
+  # that already exists is left alone, so a re-run can't replace it.
+  rivet-image-publish:
+    name: Rivet Node base image
+    needs: [resolve, ready, rivet-image]
+    if: ${{ !cancelled() && needs.ready.result == 'success' && needs.rivet-image.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.mode == 'publish' && 'publish' || '' }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      REPOSITORY: ghcr.io/${{ github.repository_owner }}/jazz-rivet
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: rivet-image
+          path: ${{ runner.temp }}/rivet-image
+      - name: Load the tested image
+        working-directory: ${{ runner.temp }}/rivet-image
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c SHA256SUMS
+          docker load -i jazz-rivet-image.tar
+          id=$(docker image inspect --format '{{.Id}}' "jazz-rivet:${VERSION}")
+          [ "${id}" = "$(cat image-id)" ] || { echo "::error::loaded ${id}, tested $(cat image-id)"; exit 1; }
+          docker tag "jazz-rivet:${VERSION}" "${REPOSITORY}:${VERSION}"
+      - name: Push ${{ inputs.version }}
+        id: push
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name=${REPOSITORY#ghcr.io/}
+          token=$(curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" "https://ghcr.io/token?service=ghcr.io&scope=repository:${name}:pull,push" | jq -er .token)
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer ${token}" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/${name}/manifests/${VERSION}")
+          case "${status}" in
+            200)
+              echo "::warning::${REPOSITORY}:${VERSION} exists already; left as it is (not pushed, not attested again)."
+              exit 0 ;;
+            404) ;;
+            *) echo "::error::checking ${REPOSITORY}:${VERSION} returned HTTP ${status}"; exit 1 ;;
+          esac
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker push "${REPOSITORY}:${VERSION}"
+          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${REPOSITORY}:${VERSION}" | sed -n "s|^${REPOSITORY}@||p" | head -n1)
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for the pushed image"; exit 1; }
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          echo "::notice::pushed ${REPOSITORY}:${VERSION}@${digest}"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.push.outputs.digest != ''
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
   npm:
     name: npm
     needs: [resolve, ready]
@@ -1047,9 +1191,21 @@ jobs:
   # --------------------------------------------------------------- finalize
   finalize:
     name: Publish the GitHub release
-    needs: [resolve, npm, crates, maven, go, swift, inspector-preflight, inspector-promote]
+    needs:
+      [
+        resolve,
+        npm,
+        crates,
+        maven,
+        go,
+        swift,
+        inspector-preflight,
+        inspector-promote,
+        rivet-image-publish,
+      ]
     if: >-
       ${{ !cancelled() &&
+          (needs.rivet-image-publish.result == 'success' || needs.resolve.outputs.mode == 'legacy') &&
           needs.npm.result == 'success' && needs.crates.result == 'success' &&
           needs.maven.result == 'success' && needs.go.result == 'success' &&
           needs.swift.result == 'success' && needs.inspector-preflight.result == 'success' &&
@@ -1084,7 +1240,7 @@ jobs:
       - name: Publish the draft as Latest
         run: |
           set -euo pipefail
-          required=(jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
+          required=(jazz-rivet-linux-x64 jazz-rivet-linux-x64.sha256 jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
             jazz-ffi-bindings.tar.gz "jazz-kotlin-${VERSION}.jar" "jazz-kotlin-android-${VERSION}.aar" JazzFFI.xcframework.zip
             libjazz_ffi-linux-x86_64.tar.gz libjazz_ffi-linux-aarch64.tar.gz libjazz_ffi-darwin-aarch64.tar.gz
             libjazz_ffi-darwin-x86_64.tar.gz libjazz_ffi-windows-x86_64.tar.gz)
@@ -1131,7 +1287,9 @@ jobs:
         crates-verify,
         go-prepare,
         draft,
+        rivet-image,
         ready,
+        rivet-image-publish,
         npm,
         crates,
         maven,

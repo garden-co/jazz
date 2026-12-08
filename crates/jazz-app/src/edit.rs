@@ -84,7 +84,7 @@ pub(crate) fn not_found<T: crate::Table>(
     id: ObjectId,
 ) -> crate::Error {
     let message = error.to_string();
-    if message.contains("NotObserved") {
+    if row_not_observed(&message) {
         crate::Error::NotFound {
             table: T::NAME,
             id: id.uuid().to_string(),
@@ -94,6 +94,17 @@ pub(crate) fn not_found<T: crate::Table>(
     } else {
         error.into()
     }
+}
+
+/// Whether a write failed because this client can't see the row (code
+/// `NotObserved`), rather than because an encrypted text cell's merge
+/// inputs aren't held yet (`merge-pending`, E2EE protocol §5.7), which only
+/// a row that exists can be. That one keeps its reason, so the caller can
+/// write again once they arrive. (`key-pending` stays "no such row", as
+/// before: the row may not exist.)
+#[doc(hidden)]
+pub fn row_not_observed(message: &str) -> bool {
+    message.contains("NotObserved") && !message.contains("NotObserved: merge-pending")
 }
 
 /// How an update edits columns in place, as TS's `update` options do:
@@ -340,5 +351,25 @@ impl crate::transaction::OpenTransaction {
     ) -> Result<()> {
         self.on(move |tx| async move { tx.update_edited(id, update, edits) })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_not_observed;
+
+    /// An edit of an unseen row, or one refused for want of a key, is "no
+    /// such row"; one refused for an encrypted text cell's merge inputs
+    /// keeps its reason.
+    #[test]
+    fn only_an_unseen_row_is_not_found() {
+        assert!(row_not_observed("NotObserved: row 7 is not visible"));
+        assert!(row_not_observed(
+            "NotObserved: key-pending: space s/p has no held key"
+        ));
+        assert!(!row_not_observed(
+            "NotObserved: merge-pending: `tasks.body` of row 7 has a merge whose inputs this device does not hold yet"
+        ));
+        assert!(!row_not_observed("WriteRejected: refused"));
     }
 }

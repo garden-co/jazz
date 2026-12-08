@@ -53,6 +53,10 @@ default = ["console_error_panic_hook", "transport-compression-ruzstd", "e2ee-cli
 # client's: keys in the page). Not in the Durable Object build, whose core is an
 # authority and holds no keys.
 e2ee-client = ["dep:jazz-e2ee-client", "jazz/e2ee-client"]
+# Encrypted text merges, until they ship (see jazz-core's `e2ee-text-merge`):
+# the loaders take an app with a text strategy on an encrypted string column,
+# and every link advertises `FEATURE_ENCRYPTED_TEXT_MERGE`.
+e2ee-text-merge = ["jazz/e2ee-text-merge"]
 bench-probes = []
 # DurableObjectCore runs the server engine over ctx.storage.sql.
 durable-object = ["dep:jazz-server", "dep:bytes"]

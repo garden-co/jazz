@@ -2557,8 +2557,7 @@ fn a_migration_cannot_make_a_kept_required_reference_optional() {
     let permissions =
         br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json", "tables": {} }"#;
     let error = load(file.as_bytes(), permissions)
-        .err()
-        .expect("refused")
+        .expect_err("refused")
         .to_string();
     assert!(
         error.contains("\"taskId\" comes out required but is optional")

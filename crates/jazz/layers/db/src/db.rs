@@ -34,6 +34,8 @@ pub use crate::options::{
 use crate::compile::{Compiled, Ctx, Cut, InsertedRows, Overlay as CutOverlay, Session, View};
 use crate::tools::{CmpOp, PolicyExpr};
 
+#[path = "cursor.rs"]
+pub(crate) mod cursor;
 #[path = "fanout.rs"]
 mod fanout;
 #[cfg(any(test, feature = "testing"))]
@@ -83,6 +85,8 @@ mod e2ee_write;
 #[path = "waiting_read.rs"]
 mod waiting_read;
 pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
+#[path = "row_history.rs"]
+pub(crate) mod row_history;
 #[path = "shard.rs"]
 pub mod shard;
 pub use crate::names::LensEffects;
@@ -93,6 +97,7 @@ use crate::values::{
     AuthorKey, STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, author_key,
     cell_from_sql, column_from_sql, quote, storage, to_sql, unsupported,
 };
+pub use row_history::{HistoryTruncation, MAX_TRUNCATED_ROWS};
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
@@ -1995,10 +2000,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
                 return Err(error);
             }
-            return Self::open_named(config, conn, chunk_reader, reopenable).await;
+            return Self::open_named(config, conn, chunk_reader, reopenable, false).await;
         };
+        // A store without tables yet creates them once, after the last
+        // version is admitted, rather than altering them version by version.
+        let defer = names.stored_tables().is_empty();
         let target = std::mem::replace(&mut config.schema, first.clone());
-        let db = Self::open_named(config, conn, chunk_reader, reopenable).await?;
+        let db = Self::open_named(config, conn, chunk_reader, reopenable, defer).await?;
         // Installing the schema: admitted along the lenses, checked against
         // the one the store opened under, and its declaration order made
         // tag order, all or nothing.
@@ -2008,6 +2016,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .begin_savepoint("jazz_install")?;
         let installed: Result<_, Error> = (async {
             let _ = db.admit_along_migrations(&target).await?;
+            db.inner.without_overlay().create_deferred_tables().await?;
             {
                 let inner = db.inner.without_overlay();
                 let owner = Rc::new(inner.named(&target));
@@ -2077,11 +2086,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(along)
     }
 
+    /// `defer`: a store without tables keeps their DDL (see
+    /// [`crate::values::DeferredDdl`]) for [`Store::create_deferred_tables`]
+    /// to run once the versions after this one are admitted.
     async fn open_named(
         config: DbConfig,
         conn: Rc<crate::storage::Storage<Driver>>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
+        defer: bool,
     ) -> Result<Self, Error> {
         // A version this file admitted keeps its names; another one is
         // named against the most recently admitted.
@@ -2147,8 +2160,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let fresh = owned_tables.is_empty();
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
+        let mut deferred = None;
         let physical = if fresh {
-            execute_script(&conn, &schema.ddl()).await?;
             let mut physical = Schema {
                 tables: BTreeMap::new(),
                 jazz: config.schema.clone(),
@@ -2157,7 +2170,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 bundle: None,
                 stored_names: false,
             };
-            physical.union(&schema)?;
+            if defer {
+                let mut ddl = crate::values::DeferredDdl::default();
+                physical.union_deferred(&schema, &mut ddl)?;
+                #[cfg(any(test, feature = "testing"))]
+                crate::values::note_deferred_tables(conn.key(), Some(&ddl));
+                deferred = Some(ddl);
+            } else {
+                execute_script(&conn, &schema.ddl()).await?;
+                physical.union(&schema)?;
+            }
             physical
         } else {
             // SQLite knows a stored column by name only. Every version the
@@ -2200,9 +2222,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
         // row does not cover yet are scanned (`commit_seq`, jazz#6367).
+        // Tables not created yet hold no rows: there is nothing to scan.
         let recovered = crate::commit_seq::recover(
             &conn,
-            physical.tables.keys(),
+            physical.tables.keys().filter(|_| deferred.is_none()),
             crate::commit_seq::Cover::Read,
         )
         .await?;
@@ -2302,6 +2325,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 owner_version: Cell::new(owner.jazz.version_id()),
                 owner: RefCell::new(owner),
                 physical: RefCell::new(Rc::new(physical)),
+                deferred_ddl: RefCell::new(deferred),
+                admitted_types: RefCell::default(),
                 clock: config
                     .clock
                     .unwrap_or_else(|| Box::new(shard::wall_clock_ms)),
@@ -2332,6 +2357,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
+                serializable_unit: Cell::new(false),
                 origin_lookups: Cell::new(0),
                 core_merge_write: Cell::new(false),
                 unit_shape: Cell::new((0, false)),
@@ -2382,11 +2408,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ),
                 kept_variants: Default::default(),
                 merge_budget: Cell::new(jazz_text::MERGE_WORK_BUDGET),
+                merge_tokens: RefCell::new(jazz_text::TokenCache::new()),
                 merge_fallbacks: Default::default(),
                 mutation_admission_closed: Default::default(),
                 non_durable: Default::default(),
                 pins_required: Default::default(),
                 pruned_txs: std::cell::Cell::new(None),
+                row_history: std::cell::Cell::new(None),
                 reopenable,
                 seed_floor: Default::default(),
                 slow: Default::default(),
@@ -3431,6 +3459,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         ))
     }
 
+    /// Diagnostics: the values this store's large-value edits derived and
+    /// the prepared trees whose nodes are pending, still held for the write
+    /// being applied (none between writes).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub async fn derived_for_test(&self) -> (usize, usize) {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        (
+            inner.derived.borrow().len(),
+            inner.pending_nodes.borrow().len(),
+        )
+    }
+
     /// Diagnostics: stored large-value nodes, and roots referenced by cells.
     #[doc(hidden)]
     pub async fn large_value_nodes_for_test(&self) -> Result<(u64, u64), Error> {
@@ -3759,6 +3801,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
     }
 
+    /// Decode the client query and prepare it against the executing schema.
+    pub fn prepare_client_query(&self, bytes: &[u8]) -> Result<PreparedQuery, Error> {
+        let query = jazz_model::query::decode_client_query_postcard(bytes)
+            .map_err(|error| crate::values::query_error(format!("undecodable query: {error}")))?;
+        self.prepare_query(&query)
+    }
+
     pub fn prepare_query(&self, query: &Query) -> Result<PreparedQuery, Error> {
         self.prepare_query_bound(query, BTreeMap::new())
     }
@@ -3769,6 +3818,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         binding: BTreeMap<String, Value>,
     ) -> Result<PreparedQuery, Error> {
         let schema = self.execution_schema(&self.inner.published_schema.borrow());
+        query
+            .validate_cursor_shape()
+            .map_err(|e| crate::values::query_error(e.to_string()))?;
         let mut validated = self.inner.validated_shapes.borrow_mut();
         let normalized = normalize_relation(query, &schema)?;
         let query = normalized.as_ref().unwrap_or(query);
@@ -4805,11 +4857,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let base = inner.owner().names();
             let mut target = inner.names().resolve(&schema, lenses, Some(&base))?;
             let cells = inner.lens_cells(&target, lenses)?;
-            let admitted: Vec<Schema> = inner
-                .admitted()
-                .iter()
-                .map(|(_, admitted)| inner.named(admitted))
-                .collect();
+            let earlier_types = inner.admitted_types();
             // Before a lens's defaults fill in: a branch column's default
             // is the schema's own, so a replica that never saw the lens
             // keys rows the same way.
@@ -4819,12 +4867,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let physical_schema = inner.physical();
                 let stored = physical_schema.tables.get(&table.stored);
                 for column in &mut table.columns {
-                    let earlier = admitted.iter().find_map(|admitted| {
-                        admitted
-                            .by_stored(&table.stored)
-                            .and_then(|t| t.columns.iter().find(|c| c.stored == column.stored))
-                    });
-                    if earlier.is_some_and(|earlier| earlier.ty != column.ty) {
+                    let earlier = earlier_types.get(&(table.stored.clone(), column.stored.clone()));
+                    if earlier.is_some_and(|earlier| *earlier != column.ty) {
                         return Err(unsupported(format!(
                             "changing the type of {}.{}",
                             table.name, column.name
@@ -5147,18 +5191,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .iter()
             .map(|d| ((d.table.as_str(), d.column.as_str()), &d.default))
             .collect();
+        // A dropped column's default is a stored value, never chunked: one
+        // that is is malformed, and refused.
         let cells: Vec<LensCell> = cells
             .into_iter()
-            .map(|cell| LensCell {
-                table: cell.table,
-                column: cell.column,
-                since: crate::ids::SchemaVersionId::from_bytes(cell.since),
-                rule: match cell.source {
-                    Some(source) => LensCellRule::Copy(source),
-                    None => LensCellRule::Dropped(Sql::from(&cell.default)),
-                },
+            .map(|cell| {
+                Ok(LensCell {
+                    rule: match cell.source {
+                        Some(source) => LensCellRule::Copy(source),
+                        None => LensCellRule::Dropped(Sql::try_from(&cell.default)?),
+                    },
+                    table: cell.table,
+                    column: cell.column,
+                    since: crate::ids::SchemaVersionId::from_bytes(cell.since),
+                })
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let entries: Vec<(
             crate::ids::SchemaVersionId,
             crate::values::StoredNames,
@@ -5263,6 +5311,69 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// copies, names, lens cells and enum tags: whole or not at all, in the
     /// file and in memory. A `current` target (the schema made current)
     /// has its enum columns' tags put in its declaration order.
+    /// Each stored column's type in the first admitted version (in
+    /// `admitted` order) that stores it, keyed by stored table and column.
+    /// Admitting a version checks it keeps those types. Kept across
+    /// admissions and extended by the versions admitted since: naming every
+    /// admitted version again for each one admitted grew with the square of
+    /// the app's migrations. Only versions with recorded names are kept,
+    /// since an admitted version's names never change once recorded; the
+    /// cache restarts when `admitted` no longer begins with what it holds.
+    fn admitted_types(&self) -> Rc<HashMap<(String, String), ValueType>> {
+        let admitted = self.admitted();
+        let mut cache = self.admitted_types.borrow_mut();
+        let AdmittedTypes { versions, types } = &mut *cache;
+        if versions.len() > admitted.len()
+            || versions
+                .iter()
+                .zip(admitted.iter())
+                .any(|(kept, (version, _))| kept != version)
+        {
+            *cache = AdmittedTypes::default();
+            drop(cache);
+            return self.admitted_types();
+        }
+        let fold = |types: &mut HashMap<(String, String), ValueType>, schema: &JazzSchema| {
+            for table in self.named(schema).tables.into_values() {
+                for column in table.columns {
+                    types
+                        .entry((table.stored.clone(), column.stored))
+                        .or_insert(column.ty);
+                }
+            }
+        };
+        let mut rest = admitted[versions.len()..].iter();
+        for (version, schema) in rest.by_ref() {
+            if self.names().get(version).is_none() {
+                // Unnamed yet: folded into this answer only.
+                let mut answer = (**types).clone();
+                fold(&mut answer, schema);
+                for (_, schema) in rest {
+                    fold(&mut answer, schema);
+                }
+                return Rc::new(answer);
+            }
+            fold(Rc::make_mut(types), schema);
+            versions.push(*version);
+        }
+        types.clone()
+    }
+
+    /// Create the tables of a store that had none when it opened, every
+    /// admitted version's columns at once (see
+    /// [`crate::values::DeferredDdl`]), and give them the commit seq
+    /// triggers, as admitting each version would have. Nothing when no DDL
+    /// is deferred.
+    async fn create_deferred_tables(&self) -> Result<(), Error> {
+        let Some(deferred) = self.deferred_ddl.borrow_mut().take() else {
+            return Ok(());
+        };
+        #[cfg(any(test, feature = "testing"))]
+        crate::values::note_deferred_tables(self.conn.key(), None);
+        execute_script(&self.conn, &deferred.script()).await?;
+        self.cover_commit_seq_now().await
+    }
+
     async fn write_admission(
         &self,
         target: &Schema,
@@ -5270,6 +5381,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         current: bool,
     ) -> Result<(), Error> {
         let (physical, names) = (self.physical(), self.names());
+        let deferred = self.deferred_ddl.borrow().clone();
         let tags = self.names().tags().snapshot();
         let conn = self.conn.clone();
         let written = conn
@@ -5279,6 +5391,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await;
         if written.is_err() {
             self.physical.replace(physical);
+            #[cfg(any(test, feature = "testing"))]
+            crate::values::note_deferred_tables(self.conn.key(), deferred.as_ref());
+            self.deferred_ddl.replace(deferred);
             self.names.replace(names);
             self.names().tags().restore(tags);
         }
@@ -5524,14 +5639,30 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if current {
             self.align_tags(target).await?;
         }
-        let ddl = Rc::make_mut(&mut *self.physical.borrow_mut()).union(target)?;
-        execute_script(&self.conn, &ddl).await?;
-        // New tables join the commit seq row before anything writes to them.
-        self.cover_commit_seq_now().await?;
-        // A new copy holds its source's values, in every row version.
-        for cell in &cells {
-            if let crate::names::LensCellRule::Copy(source) = &cell.rule {
-                self.fill_copy(&cell.table, &cell.column, source).await?;
+        let ddl = {
+            let mut physical = self.physical.borrow_mut();
+            let physical = Rc::make_mut(&mut *physical);
+            match &mut *self.deferred_ddl.borrow_mut() {
+                Some(deferred) => {
+                    physical.union_deferred(target, deferred)?;
+                    #[cfg(any(test, feature = "testing"))]
+                    crate::values::note_deferred_tables(self.conn.key(), Some(deferred));
+                    None
+                }
+                None => Some(physical.union(target)?),
+            }
+        };
+        // Tables whose DDL is deferred hold no rows: no copy to fill.
+        if let Some(ddl) = ddl {
+            execute_script(&self.conn, &ddl).await?;
+            // New tables join the commit seq row before anything writes to
+            // them.
+            self.cover_commit_seq_now().await?;
+            // A new copy holds its source's values, in every row version.
+            for cell in &cells {
+                if let crate::names::LensCellRule::Copy(source) = &cell.rule {
+                    self.fill_copy(&cell.table, &cell.column, source).await?;
+                }
             }
         }
         let mut names = self.names();
@@ -5577,12 +5708,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .names()
                     .align(&self.conn, &table.stored, &column.stored, variants)
                     .await?;
-                // A column not stored yet has no cells.
-                let stored = self
-                    .physical()
-                    .tables
-                    .get(&table.stored)
-                    .is_some_and(|t| t.columns.iter().any(|c| c.stored == column.stored));
+                // A column not stored yet, or whose table is not created
+                // yet, has no cells.
+                let stored = self.deferred_ddl.borrow().is_none()
+                    && self
+                        .physical()
+                        .tables
+                        .get(&table.stored)
+                        .is_some_and(|t| t.columns.iter().any(|c| c.stored == column.stored));
                 if changed.is_empty() || !stored {
                     continue;
                 }
@@ -5727,7 +5860,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn require_mutation_admission(&self) -> Result<(), Error> {
         if self.mutation_admission_closed.get() {
             return Err(Error::new(
-                ErrorCode::Storage,
+                ErrorCode::Closed,
                 "database is closing or closed",
             ));
         }
@@ -8925,7 +9058,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )));
         } else if self.client().is_some() {
             // A replica's tree may be only partly fetched: the authority
-            // checks the value when it admits the write.
+            // checks the value when it admits the write. Only replicas skip
+            // `admit` here. Should another path ever skip it, the
+            // authority's cache of checked tails still notes no extension of
+            // such a cell (`Chunks::note_derived_tail`).
             complete = false;
         } else {
             // An authority admits a descriptor only over a complete, honest
@@ -9325,6 +9461,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 None => return Ok(None),
             },
         };
+        // A serializable write never reaches the merge (`INV-TX-20`): one
+        // whose row has a version its writer never saw is refused once the
+        // unit is applied (`check_serializable_bases`), and over a current
+        // image the decision would take the fast path. It stands as sent,
+        // with no decision and no mark.
+        if self.serializable_unit.get() {
+            if !text_marks::sealed_text(column) {
+                self.as_sent
+                    .borrow_mut()
+                    .entry(version)
+                    .or_default()
+                    .insert(column.stored.clone(), None);
+            }
+            return Ok(None);
+        }
         // Decide first, from metadata alone, for every text column.
         self.decide_text(table, row, held, (key, seq), &source, column, value)
             .await?;
@@ -9452,6 +9603,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         column: &crate::values::Column,
         value: &Value,
     ) -> Result<Option<(String, Sql)>, Error> {
+        debug_assert!(
+            !self.serializable_unit.get(),
+            "a serializable write reached the text merge (INV-TX-20)"
+        );
         let Some(held) = held else {
             return Ok(None);
         };
@@ -9524,13 +9679,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let format = column.merge.text_format().expect("a text strategy");
         // The column's pinned merge-function version (SPEC 4 INV-HIST-24),
         // never this build's newest: every Core merges a column alike.
-        let Some(merged) = jazz_text::merge(
+        let Some(merged) = jazz_text::merge_with(
             column.merge_fn,
             format,
             &base,
             &current,
             &incoming,
             self.merge_budget.get(),
+            &mut self.merge_tokens.borrow_mut(),
         )
         .map_err(|unsupported| unsupported_merge_fn(&table.name, &column.name, unsupported))?
         else {
@@ -11674,6 +11830,14 @@ struct Store<
     /// The stored tables: the union of every admitted schema, keyed and
     /// named by stored names.
     physical: RefCell<Rc<Schema>>,
+    /// While a store that had no tables is opened along the app's
+    /// migrations: the DDL of `physical`, none of which has run yet
+    /// ([`Store::create_deferred_tables`] runs it). The tables hold no rows
+    /// until then, so admitting a version writes none either.
+    deferred_ddl: RefCell<Option<crate::values::DeferredDdl>>,
+    /// [`Store::admitted_types`] of the admitted versions listed, a prefix
+    /// of `admitted`.
+    admitted_types: RefCell<AdmittedTypes>,
     clock: Box<dyn Fn() -> u64>,
     resumes_after: Cell<Option<u64>>,
     /// Its clock and holds as a shard ([`shard`]); inert unsharded.
@@ -11747,6 +11911,10 @@ struct Store<
     /// Whether this store is admitting an upload as the authority, which
     /// alone records marks and copies (E2EE §5.7).
     pub(crate) deciding: Cell<bool>,
+    /// Whether the upload being applied is a serializable unit: its writes
+    /// never reach the text merge (SPEC 3 §3.7, `INV-TX-20`), so no merge
+    /// decision, plaintext merge or mark is made for it.
+    pub(crate) serializable_unit: Cell<bool>,
     /// How many mark lookups cell origins have made.
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) origin_lookups: Cell<u64>,
@@ -11903,6 +12071,10 @@ struct Store<
     /// The diff steps a text merge may take ([`jazz_text::MERGE_WORK_BUDGET`]
     /// unless a test lowers it).
     merge_budget: Cell<u64>,
+    /// The tokens of the values text merges cut lately: a merge of a value
+    /// a few edits from one of them reuses its cut. Only speeds merges up;
+    /// never changes one ([`jazz_text::merge_with`]).
+    merge_tokens: RefCell<jazz_text::TokenCache>,
     /// A wall clock tests set (see `Db::set_clock_for_test`).
     clock_for_test: Cell<Option<i64>>,
     seed_floor: Cell<u64>,
@@ -11944,6 +12116,9 @@ struct Store<
     /// Whether `_jazz_pruned_txs` exists, as last read (see
     /// `sync::has_pruned_txs`).
     pruned_txs: std::cell::Cell<Option<sync::Known>>,
+    /// Whether `_jazz_row_history` exists, as last read (see
+    /// `row_history::Store::has_row_history`).
+    row_history: std::cell::Cell<Option<sync::Known>>,
     /// Sessions the server ended, with why, until the host takes them
     /// ([`Db::take_closed_subscribers`]). Kept only for a host that does
     /// ([`Db::track_closed_subscribers`]), so that one which never takes
@@ -14578,6 +14753,9 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                             include_deleted,
                             cut,
                             view: through.view.clone(),
+                            // A `LocalOnly` read asks for nothing, not even
+                            // missing merge inputs (E2EE §4.6).
+                            local_only: tier == ReadTier::LocalOnly,
                             ..ReadSpec::default()
                         };
                         // Judged by its answer's listing, it reads
@@ -14651,6 +14829,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .collect()
         }))
     }
+}
+
+/// See [`Store::admitted_types`].
+#[derive(Default)]
+struct AdmittedTypes {
+    versions: Vec<crate::ids::SchemaVersionId>,
+    types: Rc<HashMap<(String, String), ValueType>>,
 }
 
 /// An owned serializable transaction (`Db::serializable_tx`). Reads and writes

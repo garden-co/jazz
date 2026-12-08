@@ -12,6 +12,7 @@ pub mod deployment;
 pub mod device_account_keys;
 pub mod guest;
 pub mod handshake;
+pub mod history;
 pub mod session;
 pub mod websocket_codec;
 
