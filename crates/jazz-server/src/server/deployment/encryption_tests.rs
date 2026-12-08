@@ -2572,6 +2572,27 @@ async fn encryption_turned_on_by_a_later_deployment_locks_the_stage_at_its_first
     let (status, deployed) = publish(&router, encryption_turned_on_body()).await;
     assert_eq!(status, StatusCode::OK, "{deployed}");
     runtime.tick_for_test().await;
+    // Marked provisional before any tick could accept an E2EE row, so a
+    // lock lost to a stop is made when the core reopens.
+    let marked = runtime
+        .with_db_for_test(|db| {
+            jazz::db::block_on(db.host_write("test_read_marker", async |conn| {
+                let marked = async {
+                    let mut statement = conn.prepare(
+                        "SELECT count(*) FROM _jazz_host_device_account_settings \
+                         WHERE name = 'encryption.provisional'",
+                        true,
+                    )?;
+                    statement.query_row([], |row| row.get::<_, i64>(0)).await
+                }
+                .await;
+                marked.map_err(crate::portable::accounts::storage_error)
+            }))
+            .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap();
+    assert_eq!(marked, 1, "the provisional marker");
     let (stored, told) = stage().await;
     assert_eq!(stored.classical_keys, ClassicalKeys::Accept);
     assert!(stored.refuse_from.is_none());

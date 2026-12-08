@@ -159,7 +159,14 @@ older client refused) until the tick that accepts its first E2EE row, as
 the device-account stage locks at the first founding: the core then
 writes `"refuse"` with both cuts at its accepted position after that
 tick, so every row accepted while provisional keeps the `accept` rules.
-A backend's setting before then wins and nothing is locked. Those are the rows and
+A backend's setting before then wins and nothing is locked. While
+provisional, the core first writes `encryption.provisional` (value
+`"refuse"`) before any tick that could accept an E2EE row, so a lock lost
+to a stop or a failed write is made when the core reopens: a store holding
+E2EE rows, no stage and that row locks `"refuse"` at its accepted
+position then, where one without it (an app from before this default)
+stores `"accept"`. The row is never removed; a stored stage wins over it,
+and `read` ignores it. Those are the rows and
 values a set stage writes, so the encoding and its corpora are unchanged;
 an older core reads them as it reads a set stage. A stage
 value the core does not know reads as `"refuse"` (fail closed), and a

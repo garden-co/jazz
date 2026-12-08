@@ -1839,9 +1839,40 @@ mod tests {
         core.shutdown().await;
     }
 
+    /// The stage row `core` stores (`encryption.classical-keys`), read
+    /// raw: `None` when none is stored, where [`stored_settings`] reads
+    /// `accept`.
+    async fn stored_stage_row(core: &JazzServer) -> Option<String> {
+        core.server_state()
+            .runtime()
+            .unwrap()
+            .with_db_for_test(|db| {
+                jazz::db::block_on(db.host_write("test_read_row", async |conn| {
+                    let row = async {
+                        let mut statement = conn.prepare(
+                            "SELECT value FROM _jazz_host_device_account_settings \
+                             WHERE name = 'encryption.classical-keys'",
+                            true,
+                        )?;
+                        match statement.query_row([], |row| row.get::<_, String>(0)).await {
+                            Ok(value) => Ok(Some(value)),
+                            Err(jazz::storage::SqlError::QueryReturnedNoRows) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    .await;
+                    row.map_err(crate::portable::accounts::storage_error)
+                }))
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap()
+    }
+
     /// An encrypting app whose store already holds E2EE rows and no stored
-    /// stage (one from before the default) starts at `accept`, stored, and
-    /// keeps serving clients that cannot read the stage.
+    /// stage (one from before the default, which never marked it
+    /// provisional) starts at `accept`, stored, and keeps serving clients
+    /// that cannot read the stage; its later rows lock nothing.
     #[tokio::test]
     async fn an_encrypting_app_holding_e2ee_rows_starts_at_accept() {
         use crate::portable::encryption_settings::{ClassicalKeys, EncryptionSettings};
@@ -1853,6 +1884,7 @@ mod tests {
         core.shutdown().await;
 
         let core = start_encrypted(dir.path(), app_id).await;
+        assert_eq!(stored_stage_row(&core).await.as_deref(), Some("accept"));
         assert_eq!(
             stored_settings(&core).await,
             EncryptionSettings {
@@ -1866,6 +1898,129 @@ mod tests {
             told_stage(&core).await,
             Some(jazz::protocol::EncryptionStage::Accept)
         );
+        assert!(admits_older_clients(&core).await);
+
+        first_e2ee_row(&core).await;
+        assert_eq!(stored_stage_row(&core).await.as_deref(), Some("accept"));
+        assert_eq!(
+            told_stage(&core).await,
+            Some(jazz::protocol::EncryptionStage::Accept)
+        );
+        assert!(admits_older_clients(&core).await);
+        core.shutdown().await;
+    }
+
+    /// A lock the core did not store (it stopped, or the write failed,
+    /// between the tick that accepted the first E2EE row and the lock) is
+    /// made when it reopens: the app was marked provisional before any row
+    /// could be accepted, so its rows are not taken for an upgraded app's,
+    /// which would store `accept` for good.
+    #[tokio::test]
+    async fn a_lock_the_core_did_not_store_is_made_when_it_reopens() {
+        use crate::portable::encryption_settings::ClassicalKeys;
+        let dir = tempfile::tempdir().unwrap();
+        let app_id = jazz::tools::AppId::random();
+        let core = start_encrypted(dir.path(), app_id).await;
+        core.server_state()
+            .runtime()
+            .unwrap()
+            .fail_stage_locks_for_test()
+            .await;
+        first_e2ee_row(&core).await;
+        first_e2ee_row(&core).await;
+        assert_eq!(stored_stage_row(&core).await, None);
+        assert!(admits_older_clients(&core).await);
+        core.shutdown().await;
+
+        let core = start_encrypted(dir.path(), app_id).await;
+        let stored = stored_settings(&core).await;
+        assert_eq!(stored.classical_keys, ClassicalKeys::Refuse);
+        let cut = stored.refuse_from.expect("a refusal cut");
+        assert_eq!(stored.unpublished_from, Some(cut));
+        assert_eq!(
+            told_stage(&core).await,
+            Some(jazz::protocol::EncryptionStage::Refuse {
+                unpublished_from: cut,
+                from: cut,
+            })
+        );
+        assert!(!admits_older_clients(&core).await);
+        core.shutdown().await;
+    }
+
+    /// [`a_lock_the_core_did_not_store_is_made_when_it_reopens`] for a core
+    /// started with no schema, whose first deployment brings the E2EE
+    /// tables, and reopened with none: it reloads the deployed versions.
+    #[tokio::test]
+    async fn a_lock_lost_after_the_first_deployment_is_made_on_reopen() {
+        use crate::portable::encryption_settings::ClassicalKeys;
+        let dir = tempfile::tempdir().unwrap();
+        let app_id = jazz::tools::AppId::random();
+        let start = async || {
+            JazzServer::builder()
+                .with_app_id(app_id)
+                .with_data_dir(dir.path())
+                .with_persistent_storage()
+                .start()
+                .await
+                .expect("start a core with no schema")
+        };
+        let core = start().await;
+        let (source, encryption) = encrypted_app();
+        crate::server::deployment::publish_source_bundle(
+            core.server_state(),
+            &source,
+            Some(encryption),
+        )
+        .await
+        .unwrap();
+        let runtime = core.server_state().runtime().unwrap();
+        runtime.fail_stage_locks_for_test().await;
+        first_e2ee_row(&core).await;
+        assert_eq!(stored_stage_row(&core).await, None);
+        core.shutdown().await;
+
+        let core = start().await;
+        assert_eq!(
+            stored_settings(&core).await.classical_keys,
+            ClassicalKeys::Refuse
+        );
+        assert!(!admits_older_clients(&core).await);
+        core.shutdown().await;
+    }
+
+    /// Only live E2EE rows lock the stage: an app whose only E2EE row was
+    /// deleted before a tick looked stays provisional.
+    #[tokio::test]
+    async fn a_deleted_e2ee_row_locks_nothing() {
+        use crate::portable::encryption_settings::EncryptionSettings;
+        use jazz::records::Value;
+        use jazz::tools::deployment::artifact::system_tables::MEMBERS;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start_encrypted(dir.path(), jazz::tools::AppId::random()).await;
+        let runtime = core.server_state().runtime().unwrap();
+        // A member row, the only system rows ever deleted.
+        runtime
+            .with_db_for_test(|db| {
+                let cells = [
+                    ("scopeId", Value::Uuid(uuid::Uuid::new_v4())),
+                    ("identifier", Value::Uuid(uuid::Uuid::new_v4())),
+                    ("accountId", Value::Uuid(uuid::Uuid::new_v4())),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect();
+                let written = jazz::db::block_on(db.insert(MEMBERS, cells, Default::default()))
+                    .map_err(|error| error.to_string())?;
+                jazz::db::block_on(db.delete(MEMBERS, written.row_uuid(), Default::default()))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap();
+        runtime.tick_for_test().await;
+        assert_eq!(stored_settings(&core).await, EncryptionSettings::default());
+        assert_eq!(stored_stage_row(&core).await, None);
         assert!(admits_older_clients(&core).await);
         core.shutdown().await;
     }
