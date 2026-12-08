@@ -51,9 +51,11 @@
 mod anchor;
 mod merge;
 mod range;
+mod tokens;
 
 pub use anchor::{Anchor, CONTEXT_UNITS, Resolved, Side};
 pub use merge::{MERGE_WORK_BUDGET, merge3, merge3_within, try_merge3, try_merge3_within};
+pub use tokens::TokenCache;
 
 /// The merge-function version this build writes: the one new columns take.
 pub const MERGE_FN: u32 = 1;
@@ -103,6 +105,34 @@ pub fn merge(
 ) -> Result<Option<String>, Unsupported> {
     match version {
         1 => Ok(try_merge3_within(format, base, held, sent, budget)),
+        _ => Err(Unsupported { version }),
+    }
+}
+
+/// [`merge`], cutting values into tokens with `cache`: a value that
+/// differs from one the cache kept by a few edits reuses its tokens (see
+/// [`TokenCache`]). The result is [`merge`]'s, byte for byte; only the time
+/// differs. An authority that merges one large value over and over (each
+/// write's held value the last merge's result, each chained write's base
+/// the write before it) keeps one cache across its merges.
+pub fn merge_with(
+    version: u32,
+    format: TextFormat,
+    base: &str,
+    held: &str,
+    sent: &str,
+    budget: u64,
+    cache: &mut TokenCache,
+) -> Result<Option<String>, Unsupported> {
+    match version {
+        1 => Ok(merge::try_merge3_tokenized(
+            format,
+            base,
+            held,
+            sent,
+            budget,
+            &mut |format, text| cache.tokenize(format, text),
+        )),
         _ => Err(Unsupported { version }),
     }
 }
