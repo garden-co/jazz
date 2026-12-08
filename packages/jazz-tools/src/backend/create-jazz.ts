@@ -5033,10 +5033,6 @@ function facade(entry: Entry): Jazz {
         return;
       }
       use().then(
-    encryption: {
-      keyCounts: async (options) => (await use()).encryption.keyCounts(options),
-      setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
-    },
         (opened) => opened.nodeHandler(req, res, next),
         (error: unknown) => {
           logUnavailable(error);
@@ -5076,6 +5072,10 @@ function facade(entry: Entry): Jazz {
     deviceAccounts: {
       keyCounts: async () => (await use()).deviceAccounts.keyCounts(),
       setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
+    },
+    encryption: {
+      keyCounts: async (options) => (await use()).encryption.keyCounts(options),
+      setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
     },
     truncateHistory: async (table, ids) => (await use()).truncateHistory(table, ids),
     linkIdentity: async (link) => (await use()).linkIdentity(link),
