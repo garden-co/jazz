@@ -330,3 +330,45 @@ fn a_lowered_stage_reaches_the_client_with_its_earlier_stages() {
     assert_eq!(alice_db.encryption_stage(), Some(EncryptionStage::Accept));
     assert_eq!(alice_db.encryption_stages(), Some(lowered));
 }
+
+/// A replica stores the stage its core last sent: reopened with no
+/// connection, it still knows it, with the stages it was lowered from, so
+/// it does not write as if its core accepted classical keys. A store that
+/// was never told one still reads none.
+#[test]
+fn a_replica_keeps_the_stage_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let open_alice = || {
+        block_on(Db::open_at(
+            config(0x02, alice()),
+            &path,
+            jazz::db::FileOptions::default(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(open_alice().encryption_stage(), None);
+    let told = EncryptionStages {
+        current: EncryptionStage::Refuse {
+            unpublished_from: 5,
+            from: 14,
+        },
+        earlier: vec![EarlierEncryptionStage {
+            stage: EncryptionStage::Refuse {
+                unpublished_from: 5,
+                from: 9,
+            },
+            through: 12,
+        }],
+    };
+    {
+        let server = authority();
+        server.set_encryption_stages(told.clone());
+        let alice_db = open_alice();
+        let _link = connect(&server, &alice_db, current_wire_features());
+        pump(&[&server, &alice_db]);
+        assert_eq!(alice_db.encryption_stages(), Some(told.clone()));
+    }
+    let reopened = open_alice();
+    assert_eq!(reopened.encryption_stages(), Some(told));
+}
