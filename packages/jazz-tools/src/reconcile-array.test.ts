@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { applyDelta, reconcileArray } from "./reconcile-array.js";
+import type {
+  RuntimeSubscriptionAddedRow,
+  RuntimeSubscriptionDelta,
+  WasmRow,
+} from "./drivers/types.js";
 import {
   applySubscriptionDelta,
+  resultIdentity,
   RowChangeKind,
+  SubscriptionManager,
   type RowDelta,
   type SubscriptionDelta,
 } from "./runtime/subscription-manager.js";
@@ -382,5 +389,84 @@ describe("applyDelta", () => {
 
     expect(target.map((item) => item.name)).toEqual(["three", "uno"]);
     expect(target[1]).toBe(first);
+  });
+});
+
+describe("applyDelta with multiple occurrences of a public row id", () => {
+  const id = "11111111-1111-1111-1111-111111111111";
+  type HistoryRow = { id: string; name: string };
+
+  function version(version: number, index: number, name: string): RuntimeSubscriptionAddedRow {
+    // A history occurrence is the root UUID plus its full transaction id.
+    const time = new Uint8Array(8);
+    new DataView(time.buffer).setBigUint64(0, BigInt(version));
+    const occurrenceKey = Uint8Array.from([
+      2,
+      ...new Uint8Array(16).fill(0x11),
+      ...new Uint8Array(8),
+      1,
+      ...time,
+      ...new Uint8Array(16).fill(0x22),
+    ]);
+    return {
+      sourceId: id,
+      occurrenceKey,
+      index,
+      row: { id, values: [{ type: "Text", value: name }] },
+    };
+  }
+
+  function setup() {
+    const manager = new SubscriptionManager<HistoryRow>();
+    const transform = (row: WasmRow): HistoryRow => ({
+      id: row.id,
+      name: (row.values[0] as { type: "Text"; value: string }).value,
+    });
+    const deliver = (delta: Partial<RuntimeSubscriptionDelta>) =>
+      manager.handleDelta({ added: [], removed: [], updated: [], ...delta }, transform);
+    const target: HistoryRow[] = [];
+    applyDelta(
+      target,
+      deliver({ reset: true, added: [version(1, 0, "first"), version(2, 1, "second")] }),
+    );
+    return { target, deliver };
+  }
+
+  it("keeps each occurrence's identity through reset and subsequent edits", () => {
+    const { target, deliver } = setup();
+    const [first, second] = target;
+    expect(resultIdentity(first!)).not.toBe(resultIdentity(second!));
+
+    applyDelta(
+      target,
+      deliver({
+        reset: true,
+        added: [version(2, 0, "second reset"), version(1, 1, "first reset")],
+      }),
+    );
+
+    expect(target[0]).toBe(second);
+    expect(target[1]).toBe(first);
+    expect(target.map((row) => row.name)).toEqual(["second reset", "first reset"]);
+    expect(target.map((row) => row.id)).toEqual([id, id]);
+
+    applyDelta(target, deliver({ updated: [version(1, 1, "first updated")] }));
+
+    expect(target[0]).toBe(second);
+    expect(target[1]).toBe(first);
+    expect(target.map((row) => row.name)).toEqual(["second reset", "first updated"]);
+  });
+
+  it("keeps distinct occurrences when a large insertion frame takes the bulk path", () => {
+    const { target, deliver } = setup();
+    const [first, second] = target;
+    const names = Array.from({ length: 9 }, (_, i) => `new ${i}`);
+
+    applyDelta(target, deliver({ added: names.map((name, i) => version(i + 3, i, name)) }));
+
+    expect(target.map((row) => row.name)).toEqual([...names, "first", "second"]);
+    expect(target[9]).toBe(first);
+    expect(target[10]).toBe(second);
+    expect(new Set(target).size).toBe(11);
   });
 });
