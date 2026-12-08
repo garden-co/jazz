@@ -7,6 +7,7 @@ import {
   type Socket,
 } from "node:net";
 import { createJazz, vercel } from "./index.js";
+import { openVercelCore } from "./vercel-store.js";
 import {
   app,
   cleanups,
@@ -62,24 +63,21 @@ async function backendOnVercel() {
   const url = `http://127.0.0.1:${(router.address() as AddressInfo).port}`;
   fake = fakeVercel({ appId: core.appId, url });
   onVercel({ VERCEL: "1", VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" });
-  const jazz = await createJazz({
-    app,
-    permissions,
-    store: vercel({
-      namespace: legacyNamespace,
-      region: "iad1",
-      blobs: "sqlite",
-      sdk: fake.sdk,
-      backendCredential: core.credential,
-    }),
-  }).ready();
+  const store = vercel({
+    namespace: legacyNamespace,
+    region: "iad1",
+    blobs: "sqlite",
+    sdk: fake.sdk,
+    backendCredential: core.credential,
+  });
+  const jazz = await createJazz({ app, permissions, store }).ready();
   cleanups.push(() => jazz.close());
   const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
   /** Drop the connections the router passes, as a stopping session does. */
   const cut = () => {
     for (const socket of passing) socket.destroy();
   };
-  return { jazz, fake, row, cut };
+  return { jazz, fake, row, cut, store };
 }
 
 /** What the backend asked of Vercel, but the keepalive's extensions. */
@@ -182,6 +180,89 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
       "drive jazz-prj-test-production-data in iad1",
       "create jazz-prj-test-production in iad1",
       expect.stringMatching(/^start /),
+    ]);
+  }, 60_000);
+
+  it("still waits for work after a hot reload swaps in a new backend session", async () => {
+    const { jazz, fake, row, cut, store } = await backendOnVercel();
+
+    // A hot reload with other permissions: a new backend session, and its
+    // own link, replace the first.
+    const reloaded = await createJazz({
+      app,
+      permissions: {
+        ...permissions,
+        tables: { notes: { read: "true", insert: "true", update: "false" } },
+      },
+      store,
+    }).ready();
+    expect(reloaded).toBe(jazz);
+
+    fake.state.status = "stopped";
+    cut();
+    fake.calls.length = 0;
+    await sleep(QUIET_MS);
+    expect(asked(fake)).toEqual([]);
+
+    const seen = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+    expect(seen.map((note) => note.text)).toEqual(["kept"]);
+    expect(asked(fake)).toEqual([
+      "resume jazz-prj-test-production",
+      expect.stringMatching(/^start /),
+    ]);
+  }, 90_000);
+});
+
+describe("vercel() store: who may create a core that no longer exists (#6372)", () => {
+  it("lets a request that joins a reconnect's wake create the core the wake may not", async () => {
+    const core = await startTrustedCore(randomUUID());
+    const fake = fakeVercel({ appId: core.appId, url: core.url });
+    const opened = await openVercelCore({
+      options: {
+        sdk: fake.sdk,
+        backendCredential: core.credential,
+        blobs: "sqlite",
+        namespace: "test",
+        region: "iad1",
+      },
+      openRemote: ({ url: base }) =>
+        ({
+          serverUrl: base,
+          async handle(method: string, path: string) {
+            const response = await fetch(`${base}${path}`, { method });
+            return { status: response.status, headers: [], body: new Uint8Array() };
+          },
+          close: async () => {},
+        }) as never,
+      version: "1.2.3",
+      env: { VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" },
+    });
+    cleanups.push(() => opened.close());
+
+    // The core is deleted, Sandbox and Drive. Its lookup is slow, so a
+    // request arrives while the backend's own wake (here its in-process
+    // HTTP, which no app work asked for) is still looking.
+    fake.state.exists = false;
+    fake.state.status = "stopped";
+    fake.state.drive = false;
+    const get = fake.sdk.Sandbox.get;
+    fake.sdk.Sandbox.get = async (params) => {
+      if (!params.resume) await sleep(300);
+      return get(params);
+    };
+    // Past the time a wake is trusted without a look.
+    await sleep(10_500);
+    fake.calls.length = 0;
+
+    const fetchCore = opened.clientTransport!.fetch!;
+    const own = fetchCore(new Request(`${opened.serverUrl}/health`));
+    const request = opened.handle("GET", "/health", [], new Uint8Array());
+
+    await expect(own).rejects.toThrow(/no longer exists/);
+    await expect(request).resolves.toMatchObject({ status: 200 });
+    expect(fake.calls.filter((call) => /^(create|drive) /.test(call))).toEqual([
+      "drive jazz-prj-test-test-data in iad1",
+      "create jazz-prj-test-test in iad1",
     ]);
   }, 60_000);
 });
