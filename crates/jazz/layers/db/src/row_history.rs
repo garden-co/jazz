@@ -124,7 +124,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         table: &str,
         ids: &[RowUuid],
     ) -> Result<HistoryTruncation, Error> {
-        let removed = self.remove(Removal::Truncate, table, ids).await?;
+        let removed = self
+            .run_history_removal(Removal::Truncate, table, ids)
+            .await?;
         Ok(HistoryTruncation {
             at: removed.at,
             rows: removed.rows,
@@ -155,7 +157,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ///   or one of them changed since sessions were last sent changes:
     ///   retry later.
     pub async fn erase_rows(&self, table: &str, ids: &[RowUuid]) -> Result<RowErasure, Error> {
-        let removed = self.remove(Removal::Erase, table, ids).await?;
+        let removed = self.run_history_removal(Removal::Erase, table, ids).await?;
         Ok(RowErasure {
             at: removed.at,
             rows: removed.rows,
@@ -163,7 +165,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         })
     }
 
-    async fn remove(
+    /// Validate and apply a batch of row history changes in one authority transaction.
+    async fn run_history_removal(
         &self,
         removal: Removal,
         table: &str,
