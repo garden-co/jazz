@@ -57,7 +57,7 @@ has the full list and the reasons.
   protects your stored data, not your app from the people who run it.
 - Extra conditions in a space table's read rule decide which members Jazz sends rows to. Every
   member still gets the keys and can decrypt any encrypted value of the space they get hold of.
-- Each device remembers the key history of a space that it has checked. Later it checks only
+- Each device remembers how much of a space's key history it has checked, and later checks only
   what was added since. If the server shows it a history that doesn't start with the one it
   checked, the device reports `chain-fork` and won't fetch keys for that space until the server
   shows the checked history again. It keeps the keys it has. Only wiping the device's encryption
@@ -92,10 +92,6 @@ has the full list and the reasons.
   reads and act as the device until the device is removed. Changing a space's key doesn't stop
   it. After a suspected injection, use a trusted device to remove the affected device and any
   device you don't recognise.
-- An older version of your app may need to be online to read older rows. If it shares a device's
-  saved keys with a newer jazz-tools release, such as a tab still running your previous build, it
-  may find only the newest key of a space. Offline, it then can't read rows written before the
-  space's key last changed. It gets the earlier keys back once it's online.
 - Saved keys stay in the browser after sign-out unless you set `clearOnSignOut`. A later user of
   the same browser profile can use them.
 - A copy of a private store that comes with its key can act as the device. A restored backup or

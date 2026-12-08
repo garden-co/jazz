@@ -2229,68 +2229,34 @@ root. Rows of the member accounts' histories that cannot be decoded do not
 make the space incomplete; they only make that account's history invalid.
 
 **Resuming from a verified prefix.** A device may record how far it
-verified a space's chain (§6.2, held-chain record) and later check only
-what follows. The record names the root, the successors to a depth with
-their positions, the cut of the read and the signing mechanisms the
-reader routed. A later read resumes from it only if the reader routes the
-same signing mechanisms and the read's cut is not earlier, and only in the
-application domain it was verified in: the record's binding (§6.3) names
-the application and environment, and a record bound elsewhere is skipped,
-reported and replaced after a full replay. A device seals only a prefix
-verified in its own store's domain, so a record never carries a prefix
-from another one. The read then
-holds every root of the address, the recorded last successor (read by
-ID), and the successors that name as `predecessor` the last version's
-epoch or the epoch of one already read, in the reader's transaction, so a
-successor another writer adds to the same version meanwhile conflicts with
-it (§0 item 5). It also holds the public histories of this device's
-account, of the creators of the roots ordered before the recorded root,
-and of the authors of the successors read other than the recorded ones.
-The recorded root must be there with the same row and position, every
-root ordered before it must still be invalid, and the recorded last
-successor must be there with the same row and position. The chain rule
-then runs from the last recorded version, unchanged; the result is the
-chain a full replay of the same rows gives, unless a row read since would
-change the verdict on a recorded row, which is not judged again (§8,
-"A device checks only what follows the chain it verified"). A device that
-is more than 16
-predecessor reads behind gives that walk up after them and reads every
-successor instead, and then every
-recorded successor must be there with the same row and position, and the
-chain rule runs over the recorded versions too: each recorded successor is
-taken without checking it again, but every successor ordered before it
-that names the same version is checked as a replay checks it, and if one
-is valid, or needs a capability the reader lacks, the read diverges and is
-replayed in full (below, "Forks"). The recorded rows and their authors'
-histories are not checked again. A read of only the suffix does not hold
-the successors that name a recorded version other than the last, so a
-server that changes or adds such successors, leaving the root and the
-last recorded successor in place, is not noticed by this device until it
-reads every successor (§8). The key walk of acquiring may end at a key the
-device holds when the root and successors up to it are the chain's and the
-links behind it are of routed mechanisms; the keys obtained are the same.
+verified a space's chain (§6.2, held-chain records) and, when it next
+acquires the space's keys, check only what follows. It reads every root of
+the address, the recorded last successor by ID, and, one read per version,
+the successors naming the last version read as `predecessor`, in the same
+transaction, so a successor another writer adds meanwhile conflicts with
+it (§0 item 5); and the public histories of its own account, of the
+creators of the roots ordered before the recorded root, and of the authors
+of the successors after the recorded ones. The resume needs the recorded
+root and last successor read unchanged (row and position), every root
+ordered before the root still invalid, the reader routing the signing
+mechanisms the record names, and the record's application domain; the
+chain rule then runs from the last recorded version. The result is the
+chain a full replay of the same rows gives, except for rows the resume does
+not read (§8, "A device checks only what follows the chain it verified").
+A device that needs more than 16 predecessor reads, or whose read fails
+these checks, replays the chain in full. Rotations and delivery passes
+always replay in full.
 
-**Forks.** A read that does not hold the recorded prefix as verified, or
-that a reader routing other signing mechanisms makes, is replayed in full,
-in the same transaction. If that chain does not start
-with the recorded prefix (another root, a recorded version with another
-row or position, or, when the read shows the device's account as a member
-at a cut no earlier than the record's, no version where the record has
-one), the device emits a `chain-fork` encryption event `{space, depth,
-heldEpochId, shownEpochId}` (`shownEpochId` null when nothing is shown at
-that depth), once per space, depth and shown version, and refuses that
-space's read: nothing of it is used, the held keys and the record stay,
-and the device's account stays verified, so its other spaces are
-unaffected. A device stays on the chain it verified; only wiping its E2EE
-state (§6.4) lets it adopt another. This holds for the recorded versions: what
-follows them is chosen by the chain rule over each read, and a device that
-has recorded no prefix of the space follows what it is shown (§8, "A
-space's chain is the one the server last showed"). A read at an earlier
-cut, a read by a non-member (which reads no chain rows, R13, R15) and a
-chain unresolved inside the prefix show less, not another chain: they are
-not forks. Other signing mechanisms can only leave a chain unresolved
-sooner, never choose another root or successor, so their replay is
-compared like any other.
+**Forks.** When a device acquiring a space's keys with a record replays
+the chain in full, it compares it with the recorded prefix. If the chain has another root, or another
+version (row or position) at a depth both have, the device emits a
+`chain-fork` encryption event `{space, depth, heldEpochId, shownEpochId}`,
+once per space, depth and shown version, and refuses that read: nothing of
+it is used, the held keys and the record stay, and its other spaces are
+unaffected. Only wiping its E2EE state (§6.4) lets it adopt another chain.
+A chain that stops sooner (a read at an earlier cut, a server withholding
+versions, a reader that is no longer a member or cannot resolve a
+successor) shows less, not another chain, and is not a fork.
 
 ### 3.4 Members and deliveries
 
@@ -3403,10 +3369,7 @@ commit alone and makes no later write of its writer
 `predecessor_rejected`. A `merged` value is always fresh ciphertext, even
 when it equals `sent` (a "same as sent" marker would tell Core whether the
 merge changed anything), sealed under the newest key the resolver holds
-(§5.2), so a merge across a rotation lands in the new version. A resolver
-seals only under a key a write of the row would be given at once: while the
-space waits for a rotation (§3.5), it does not resolve, since it neither
-rotates nor reads the device document for the held key (§6.4). It is a cell
+(§5.2), so a merge across a rotation lands in the new version. It is a cell
 record with the target cell's context (§4.1); `at` is not in the context,
 so the value decrypts exactly as a write of that cell. The resolution row's
 key binds it to its mark instead. On a refusal (§7):
@@ -3805,54 +3768,36 @@ give the runtime its epoch-to-space lookup, which tells a `stale-space` cell
 
 **Held-chain records.** Beside each held-key document, a device keeps one
 held-chain record per space root, in a document of its own
-(`chain-<rootId>`): how far it verified that space's chain (§3.3,
-"Resuming from a verified prefix"). It is signed like a floor record
-(§6.3a):
+(`chain-<rootId>`), signed like a floor record (§6.3a): how far it verified
+that space's chain (§3.3, "Resuming from a verified prefix").
 
 ```text
 { format: "jazz-e2ee-held-chain-v1",
   binding: { application: Dₐ(self), device: deviceId, keys: <device hash> },
   rootId, depth: "<decimal>", prefix: <lineage prefix hash>,
-  positions: [ "<decimal>", … ], through: "<decimal>",
-  mechanisms: [ { id, version }, … ], signature: [..] }
+  positions: [ "<decimal>", … ], mechanisms: [ { id, version }, … ],
+  signature: [..] }
 ```
 
 `prefix` is the lineage prefix hash of the root and the first `depth`
-successors of the held lineage, `positions` the position of the root and
-of each of them, `through` the cut of the read they were verified in, and
-`mechanisms` the signing mechanisms the reader routed, by ID then version.
-The device writes it after an acquisition, rotation or delivery pass, as
-deep as the held lineage the chain shows, and only when deeper than the
-record it keeps, or as deep when that record names other signing
-mechanisms than the reader routes (it no longer resumes). A shallower read
-never replaces it, whatever mechanisms it names: the versions past that
-read stay pinned. A record is used only if its binding is this device's,
-its signature verifies, the held lineage has root `rootId` and its first
-`depth` successors hash to `prefix`, and its positions strictly increase,
-one per version, none after `through`. A longer held lineage is fine: a
-runtime that does not write the record may have extended it. A record that
-fails is skipped and reported, and the next acquisition replays the chain
-in full and writes a new one. One exception: a record that passes binding,
-signature and root but is deeper than this runtime's held lineage was
-written by another runtime of the device that verified more. It is not
-reported, is checked again once the lineage may reach it, and is never
-replaced by a shallower record: a device's record never goes back. Until
-it is checked, a prefix the runtime already verified stays pinned, also
-when the deeper record is met by a save that conflicts. A record read
-before its root is held (its held-key document missing or skipped) is
-checked before any write over it, as the record kept: a shallower read
-writes nothing over one that passes or is deeper, and one that fails is
-skipped and reported. Nor does the pin go back: a record of the device
-met on a save that conflicts and shallower than the prefix the runtime
-verified passes its checks but leaves that prefix pinned. Whether a
-record is written is decided by the record the store holds, not by the
-pin: when the save then fails, the store still holds the shallower
-record, and the next acquisition as deep as the pin writes it, so the
-device reopens with the prefix it verified. A record of another format is refused and
+successors of the held lineage, `positions` the position of the root and of
+each of them, and `mechanisms` the signing mechanisms the reader routed, by
+ID then version. A device uses a record only if its binding is this
+device's, its signature verifies, the held lineage has root `rootId` and
+its first `depth` successors hash to `prefix`, and the positions strictly
+increase, one per version; a longer held lineage is fine (a runtime that
+does not write records may have extended it). A record that fails is
+skipped and reported, and the next acquisition replays in full and writes
+a new one. One that passes binding, signature and root but is deeper than
+the held lineage was written by another runtime of the device: it is kept
+and checked again later. After each acquisition the device writes a record
+as deep as the held lineage the chain shows, only when deeper than the
+record kept, or as deep when that record names other signing mechanisms: a
+record is never replaced by a shallower one. A record of another format is
 never overwritten (§6.1). A byte fixture pins the encoding
-(`content/local.rs`, `content/fixtures/held-chain-v1.json`). The
-held-key document is unchanged, and a runtime that loads only held-key
-and floor documents never reads the record.
+(`content/fixtures/held-chain-v1.json`). The held-key document is
+unchanged, and a runtime that loads only held-key and floor documents never
+reads the record.
 
 ### 6.3 Binding
 
@@ -3869,9 +3814,8 @@ generation, canonical root of that generation and its device's keys, and
 current epoch with its position (§2.4, "Floors"), for the device's own account and for every
 account it replays (authors, delivery recipients). Spaces have no floor: a
 space's state comes from the server, which E2EE does not protect against
-(§8). A device does keep how far it verified each space's chain (§6.2,
-held-chain records), and refuses a later chain that does not start with it
-(§3.3, "Forks").
+(§8). A device does record how far it verified each space's chain (§6.2,
+held-chain records) and refuses a later chain that forks from it (§3.3).
 
 Each floor is signed by the device like a lineage record (`B(format, …)`,
 format `jazz-e2ee-floor-v1`) and advances only forward, after a verification
@@ -3926,22 +3870,6 @@ before it, the device has nothing to compare with (§8).
   `device-no-longer-active` (§2.4, "Floors": the account's device record,
   held keys and floors) and explicit deletion. A refused or lost creation's
   key is kept (§3.2). A wiped store is never recreated by a late operation.
-  Every acquisition, whatever its outcome, reads the device document, and
-  a runtime that finds it gone or holding another device (another runtime
-  wiped the store) closes and drops its secrets, as a save into the wiped
-  store would. A write retry granted a held key without an acquisition
-  (the device holds the current version while a rotation is pending or
-  failed, or the write check found the version current) reads it first
-  too, so it fails closed and seals nothing. So does a host write that
-  falls back to the current key when its preparation does not grant it
-  (the preparation failed, or was still running at the write's deadline)
-  and a host's own request for the current key (`retryWithCurrentKey`):
-  the device document is read before the retry is granted. The write's
-  fallback, which runs at or past its deadline, gives that read two
-  seconds of its own. A store that answers that it was wiped fails the
-  write closed; one that does not answer by then gets the grant as it was
-  before the read, and the write goes on under the current key, a wipe
-  being noticed at the next read or save.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local
@@ -3993,7 +3921,7 @@ state the device already verified.
 | Encryption failed           | `encryption-failed`                                                                                                                                                                              | Fail the write                                                                                                              | Submit plaintext                                                                               |
 | Provider failure            | The mechanism's `CryptoFailure` (distinct from `InvalidCiphertext`, `InvalidInput`, `NoKeyForMechanism` and a `false` verification), and a writer's failure to read back output it just produced | Fail the operation loudly; preserve the error                                                                               | Report it as key unavailable, corrupted ciphertext or an invalid proof; try the next candidate |
 | Unsupported capability      | `ledger-version`, `signing-mechanism`, `signing-version`, `account-key-envelope`                                                                                                                 | Leave the dependent state unresolved                                                                                        | Treat the record as invalid                                                                    |
-| Chain fork                  | `chain-fork`                                                                                                                                                                                     | Report once per space, depth and shown version; refuse that space only; keep the held keys, the record and the account      | Use the read, or adopt the shown chain without a wipe                                          |
+| Chain fork                  | `chain-fork`                                                                                                                                                                                     | Report once per space, depth and shown version; refuse that space only; keep the held keys and the record                   | Use the read, or adopt the shown chain without a wipe                                          |
 | Intrinsic contradiction     | `conflicting-roots`, `conflicting-device-keys`, `missing-root-key`, `missing-signer-key`                                                                                                         | Fail current replay; skip only a candidate decided at a fixed signed cutoff                                                 | Pick one of the conflicting rows                                                               |
 | Unknown publication outcome | Publication outcome `unknown`                                                                                                                                                                    | Reconcile the original operation by its record IDs                                                                          | Resubmit blindly or replay a callback or source                                                |
 | Recovery failures           | `recovery-root-mismatch`, `recovery-delivery-missing`, `recovery-delivery-unusable`                                                                                                              | Only candidate failures permit trying another delivery                                                                      | Attach private material to the error                                                           |
@@ -4122,40 +4050,19 @@ Properties:
 
 Limits:
 
-- **A device checks only what follows the chain it verified.** Once a
-  device has verified a space's chain to a version, it reads and checks
-  only the rows after it (§3.3). Two kinds of change go unnoticed, though
-  a device verifying from scratch sees the changed chain. First, rows a
-  resume does not read: while the device follows the chain by
-  predecessor, it does not read successors that name a recorded version
-  other than the last, so a server that changes or adds such a successor,
-  keeping the root and the last verified successor, is not noticed by
-  this device. A device that reads every successor (more than 16 versions
-  behind) checks each successor ordered before a recorded one. Second,
-  rows that would change the verdict on a recorded row, which is not
-  judged again: an account's kind is decided over its whole history
-  (§2.4), so a valid `device-account` root shown later for an account
-  that has `app` roots makes those roots not count, and a fresh replay
-  drops what the account's devices signed under them, while a device that
-  recorded such a successor keeps it. Only a server that accepts an `app`
-  root for an account a device-account identity founded, against R6,
-  shows that, and such a server can already sign as the account to every
-  client until the real root appears. A chain that does not start with
-  the verified prefix is reported (`chain-fork`) and refused.
-- **Successors that do not check can cost a device a full read.** A
-  device follows the chain from its recorded version in at most 16
-  predecessor reads after reading its recorded last successor (§3.3). Sixteen successors chained by predecessor from that version,
-  which need not be valid (a member allowed to rotate can write them,
-  R16, and a server can show them), take it past those reads, so each of
-  its acquisitions gives the walk up and reads every successor of the
-  space, as a full replay does, and checks those it has not recorded. The
-  cost is at most that of a full replay plus the 17 lookups of the walk
-  given up (the recorded last successor, then 16 predecessor reads), which
-  read no successor twice. It lasts until the device records a later valid
-  version: the walk then starts there, and successors naming an older
-  version are not read again. A writer that keeps adding such successors
-  after each new version keeps every device at the cost of a full
-  replay and those lookups.
+- **A device checks only what follows the chain it verified.** A device
+  resuming from its record (§3.3) does not read successors naming a
+  recorded version other than the last, so a server that changes or adds
+  such successors, keeping the root and the last recorded successor, is
+  not noticed by that device; a device verifying from scratch sees the
+  change. Nor are recorded rows judged again: an account's kind is decided
+  over its whole history (§2.4), so a valid `device-account` root shown
+  later for an account with `app` roots would make a fresh replay drop a
+  successor its devices signed, which a resuming device keeps. Only a
+  server that breaks R6 shows that, and such a server can already sign as
+  the account. Successors that need not be valid, chained from the
+  recorded version, can push a device past its 16 predecessor reads; it
+  then replays in full, as without a record.
 - **A bad sealing key record works until its signer is removed.** Senders
   cannot check derivation (§2.12), so while a non-derived record of an
   account is the first valid one, they keep sealing to it, and a correct
@@ -4291,24 +4198,18 @@ Limits:
   that shows a prefix of it, or the same chain again, changes nothing. Only
   a read that names another root, shows versions that are not a prefix of
   the known ones (later versions, or a fork where both have a version), or
-  is newly unresolved replaces it; once the device has recorded a
-  verified prefix of the space (§3.3, §6.2), only such a read that starts
-  with that prefix. A server that leaves rows out of reads can still
-  withhold a later version, so that the device reports it as invalid until
-  a read shows it, and, where the device holds keys of two roots of one
-  address, so choose which of them it writes under. Until the device
-  records a verified prefix, the server can also switch it to another
-  valid root of the address, or another branch of a fork. After that, a
-  read that names another root or another branch inside the recorded
-  versions is a fork, reported (`chain-fork`) and refused, and only wiping
-  the device's E2EE state (§6.4) adopts another chain (§3.3, "Forks"); the
-  server can still switch it to another branch after the recorded
-  versions, and change rows a resume does not read (above, "A device
-  checks only what follows the chain it verified"). Before its first read
-  in a session, such a device reads the chain before it writes (§5.2), so
-  it never writes under a root no read of the session showed. A device
-  holding one root writes under it as its last read showed. It cannot
-  forge a chain: every root and successor is signed and checked (§3.3).
+  is newly unresolved replaces it. A server that leaves rows out of reads
+  can still withhold a later version, so that the device reports it as
+  invalid until a read shows it; can switch the device to another valid
+  root of the address, or another branch of a fork, except inside the
+  versions the device recorded (an acquisition reports and refuses a fork
+  there, §3.3); and, where the device
+  holds keys of two roots of one address, so choose which of them it
+  writes under. Before its first read in a session, such a device reads
+  the chain before it writes (§5.2), so it never writes under a root no
+  read of the session showed. A device holding one root writes under it as
+  its last read showed. It cannot forge a chain: every root and
+  successor is signed and checked (§3.3).
 - **Any updater can add roots.** The server does not limit roots per space
   (R15). Roots after the first valid one are ignored by every client (§3.2);
   they cost storage only, and a creator whose root lost repairs its own rows.
