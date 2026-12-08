@@ -2,6 +2,7 @@ packages:
   - docs
   - packages/*
   - crates/jazz-rn
+  - crates/jazz-nitro-ui
   - crates/jazz-rn/npm/*
   - examples/*
   - examples/*/apps/*
@@ -59,6 +60,11 @@ overrides:
   "miniflare@4.20260730.0>workerd": 1.20261129.1
   react: 19.2.4
   react-dom: 19.2.4
+  # NitroUI's renderer pins React 19.3.0 (react-reconciler 0.34 needs it), so
+  # its example app gets that React rather than the workspace's.
+  "todo-client-localfirst-nitro-ui>react": 19.3.0
+  "nitro-ui-renderer>react": 19.3.0
+  "react-reconciler@0.34.0>react": 19.3.0
 
 patchedDependencies:
   playwright-core@1.58.2: patches/playwright-core@1.58.2.patch

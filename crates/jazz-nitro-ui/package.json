@@ -1,0 +1,62 @@
+{
+  "name": "jazz-nitro-ui",
+  "version": "2.0.0-beta.8",
+  "private": true,
+  "description": "NitroUI native module for Jazz: installs Jazz's native relay into NitroUI's Hermes runtime",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/garden-co/jazz.git",
+    "directory": "crates/jazz-nitro-ui"
+  },
+  "files": [
+    "src",
+    "bundler.js",
+    "cpp",
+    "ios",
+    "android",
+    "native",
+    "nitrogen",
+    "nitro.json",
+    "Package.swift",
+    "JazzNativeRelay.xcframework",
+    "!**/__tests__"
+  ],
+  "type": "module",
+  "module": "src/index.ts",
+  "types": "src/index.ts",
+  "imports": {
+    "#nitro/*": "./nitrogen/generated/shared/javascript/*.cjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./bundler": "./bundler.js",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "specs": "nitrogen . --out nitrogen/generated",
+    "stage": "node scripts/stage.mjs",
+    "test": "vitest run",
+    "typecheck": "nitrogen . --out nitrogen/generated >/dev/null && tsc --noEmit"
+  },
+  "dependencies": {
+    "jazz-rn": "workspace:*"
+  },
+  "devDependencies": {
+    "nitro-core": "1.0.0-alpha.nightly.137.gd4793c40b8b8",
+    "nitrogen": "1.0.0-alpha.nightly.137.gd4793c40b8b8",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "nitro-core": "*"
+  },
+  "nitroUI": {
+    "android": {
+      "activityInitializer": "com.margelo.nitro.jazz.JazzNitroUIModule"
+    }
+  }
+}
