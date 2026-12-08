@@ -2121,6 +2121,18 @@ impl ServerRuntimeHandle {
         .unwrap();
     }
 
+    /// Tests: every later stage lock fails, as a failed write, so the
+    /// stage stays provisional however many E2EE rows are accepted.
+    #[cfg(test)]
+    pub(crate) async fn fail_stage_locks_for_test(&self) {
+        self.run(|owner| {
+            owner.fail_stage_lock = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     /// Tests: whether the runtime would open a sync session over a link
     /// that negotiated `features` ([`Owner::admit_encryption_features`]).
     #[cfg(test)]

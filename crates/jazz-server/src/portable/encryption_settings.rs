@@ -16,6 +16,11 @@ const STAGE_SETTING: &str = "encryption.classical-keys";
 const UNPUBLISHED_FROM_SETTING: &str = "encryption.unpublished-from";
 const REFUSE_FROM_SETTING: &str = "encryption.refuse-from";
 const EARLIER_SETTING: &str = "encryption.earlier";
+/// Present once an encrypting app's core opened, or ticked, with its E2EE
+/// tables empty and no stage stored: its first E2EE row is to lock in
+/// [`NEW_APP_STAGE`] ([`mark_provisional`]). Not a stage: [`read`] ignores
+/// it.
+const PROVISIONAL_SETTING: &str = "encryption.provisional";
 
 /// The stored setting and its cuts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -352,10 +357,87 @@ pub fn decide<C: SqlConnection + Send>(
     }
     let next = match configured {
         Some(stage) => stage,
-        None if db.admits_table(MEMBERS) && holds_e2ee_rows(db)? => ClassicalKeys::Accept,
-        None => return Ok(None),
+        None if !db.admits_table(MEMBERS) => return Ok(None),
+        // Rows written while provisional, whose lock was not stored (the
+        // core stopped, or the write failed, between the tick that
+        // accepted the first row and the lock): lock now.
+        None if holds_e2ee_rows(db)? && marked_provisional(db)? => NEW_APP_STAGE,
+        None if holds_e2ee_rows(db)? => ClassicalKeys::Accept,
+        None => {
+            mark_provisional(db)?;
+            return Ok(None);
+        }
     };
     store_unless_stored(db, next, "jazz_encryption_settings_decide").map(Some)
+}
+
+/// Mark an encrypting app's stage provisional, durably, before any E2EE
+/// row can be accepted: so a core that stops between the tick that accepts
+/// the first row and the lock ([`lock_at_first_row`]) still locks
+/// [`NEW_APP_STAGE`] when it reopens ([`decide`]), where a store holding
+/// rows and no marker is an existing app, upgraded, and stores `accept`.
+/// Writes the marker only while no stage is stored and the E2EE tables are
+/// empty; it is never removed (a stage stored wins over it).
+///
+/// Whether the app has the E2EE tables (the marker is written, or was not
+/// needed); `false` for an app without them, to check after deployments.
+pub fn mark_provisional<C: SqlConnection + Send>(db: &Db<C>) -> Result<bool, jazz::db::Error> {
+    use jazz::tools::deployment::artifact::system_tables::MEMBERS;
+    if !db.admits_table(MEMBERS) {
+        return Ok(false);
+    }
+    let holds_rows = holds_e2ee_rows(db)?;
+    jazz::db::block_on(
+        db.host_write("jazz_encryption_settings_mark", async |conn| {
+            conn.execute_batch(super::device_account_keys::CREATE)
+                .await
+                .map_err(storage_error)?;
+            if holds_rows || read_stored(conn).await?.is_some() {
+                return Ok(());
+            }
+            let mut statement = conn
+                .prepare(
+                    "INSERT INTO _jazz_host_device_account_settings (name, value) \
+                     VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
+                    true,
+                )
+                .map_err(storage_error)?;
+            statement
+                .execute([PROVISIONAL_SETTING, NEW_APP_STAGE.as_str()])
+                .await
+                .map(|_| ())
+                .map_err(storage_error)
+        }),
+    )?;
+    Ok(true)
+}
+
+/// Whether the store holds the provisional marker ([`mark_provisional`]).
+fn marked_provisional<C: SqlConnection + Send>(db: &Db<C>) -> Result<bool, jazz::db::Error> {
+    jazz::db::block_on(
+        db.host_write("jazz_encryption_settings_marked", async |conn| {
+            let marked = async {
+                let mut exists = conn.prepare(
+                    "SELECT count(*) > 0 FROM sqlite_master \
+                     WHERE type = 'table' AND name = '_jazz_host_device_account_settings'",
+                    true,
+                )?;
+                if !exists.query_row([], |row| row.get::<_, bool>(0)).await? {
+                    return Ok(false);
+                }
+                let mut statement = conn.prepare(
+                    "SELECT count(*) > 0 FROM _jazz_host_device_account_settings \
+                     WHERE name = ?1",
+                    true,
+                )?;
+                statement
+                    .query_row([PROVISIONAL_SETTING], |row| row.get::<_, bool>(0))
+                    .await
+            }
+            .await;
+            marked.map_err(storage_error)
+        }),
+    )
 }
 
 /// A provisional stage locked in once the app holds an E2EE row: the first
