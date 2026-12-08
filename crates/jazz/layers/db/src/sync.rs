@@ -6405,6 +6405,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         filter: &str,
         params: &[&dyn crate::storage::ToSql],
     ) -> Result<Vec<Image>, Error> {
+        let mut images = self
+            .raw_images_where(table, history, filter, params)
+            .await?;
+        for image in &mut images {
+            self.finish_image(image).await?;
+        }
+        Ok(images)
+    }
+
+    /// [`Self::images_where`]'s rows before [`Self::finish_image`]: their
+    /// position, writer and state are final, their cells still as stored.
+    async fn raw_images_where(
+        &self,
+        table: &str,
+        history: bool,
+        filter: &str,
+        params: &[&dyn crate::storage::ToSql],
+    ) -> Result<Vec<Image>, Error> {
         let name = if history {
             format!("{table}__h")
         } else {
@@ -6475,11 +6493,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ if image.at.accepted() => None,
                 written => written.map(|(_, node, tx)| (image.at.seq, node, tx)),
             };
-            self.resolve_authors(image).await?;
-            self.portable_large(image).await?;
-            self.portable_enums(image)?;
         }
         Ok(images)
+    }
+
+    /// A [`Self::raw_images_where`] image's cells as images carry them:
+    /// authors resolved, chunked values as descriptors and enums by name.
+    async fn finish_image(&self, image: &mut Image) -> Result<(), Error> {
+        self.resolve_authors(image).await?;
+        self.portable_large(image).await?;
+        self.portable_enums(image)
     }
 
     /// Images carry enum cells by their variant names: a store's tags are
@@ -7829,8 +7852,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(Some(image));
         }
-        Ok(self
-            .images_where(
+        // Only the version found is finished: a row's history holds every
+        // version it had, and finishing one re-encodes its chunked cells.
+        let Some(mut image) = self
+            .raw_images_where(
                 table,
                 true,
                 "id = ?1 AND _branch = ?2 AND _clock >= 0 ORDER BY _clock DESC, _writer DESC",
@@ -7838,7 +7863,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await?
             .into_iter()
-            .find(|image| !self.own_version(image)))
+            .find(|image| !self.own_version(image))
+        else {
+            return Ok(None);
+        };
+        self.finish_image(&mut image).await?;
+        Ok(Some(image))
     }
 
     /// Whether `image` is a version of one of this store's own unsettled
@@ -16993,15 +17023,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     ).await?
                                     .into_iter()
                                     .next(),
-                                None => inner
-                                    .images_where(
+                                // Only the newest is finished (see
+                                // `upstream_baseline`).
+                                None => match inner
+                                    .raw_images_where(
                                         &image.table,
                                         true,
                                         "id = ?1 AND _branch = ?2 AND _clock >= 0 AND _clock < ?3 ORDER BY _clock DESC",
                                         &[&id, &image.key, &band_start(PENDING)],
                                     ).await?
                                     .into_iter()
-                                    .next(),
+                                    .next()
+                                {
+                                    Some(mut base) => {
+                                        inner.finish_image(&mut base).await?;
+                                        Some(base)
+                                    }
+                                    None => None,
+                                },
                             };
                             // Read access is the base version's own: the
                             // session's pending write may be what lets it read
