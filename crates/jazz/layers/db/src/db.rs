@@ -3458,6 +3458,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         ))
     }
 
+    /// Diagnostics: the values this store's large-value edits derived and
+    /// the prepared trees whose nodes are pending, still held for the write
+    /// being applied (none between writes).
+    #[doc(hidden)]
+    pub async fn derived_for_test(&self) -> (usize, usize) {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        (
+            inner.derived.borrow().len(),
+            inner.pending_nodes.borrow().len(),
+        )
+    }
+
     /// Diagnostics: stored large-value nodes, and roots referenced by cells.
     #[doc(hidden)]
     pub async fn large_value_nodes_for_test(&self) -> Result<(u64, u64), Error> {
