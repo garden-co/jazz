@@ -129,6 +129,8 @@ has the full list and the reasons.
   publishing later doesn't count and it gets no new keys. It can't be removed; it leaves the account
   when another device moves the account to a new key, and then re-enrolls as a new device. Until
   then it can read and write rows of spaces whose keys it already holds.
+- `keyCounts()` is a snapshot of each account's public history. A device that enrolls after you
+  read it isn't counted, and the core can't check the private half of an account's history.
 - Apps that pass an explicit list of allowed mechanisms must list the post-quantum ones,
   `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1, or their devices can't use them.
 

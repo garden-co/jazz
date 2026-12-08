@@ -162,18 +162,24 @@ don't affect each other.
 
 `await jazz.encryption.keyCounts()` answers
 `{ total, published, unpublished, unverified, classicalKeys }`: how many active devices have
-published, and the core's current setting. Removed devices aren't counted, and a device counts as
-published only when the core has verified both of its key rows. Where the counts can't tell, they
-show a device as unpublished, never as published, so `unpublished: 0` is safe to act on. The
-Inspector's Sessions page shows the same counts. Move to `"unpublished-only"` once your users are on
+published, and the core's current setting. The core replays each account's public history the way
+clients do, so `total` is the devices active in it: never-approved and removed devices aren't
+counted, and frozen ones are until another device rotates them out. A device counts as published
+when both of its post-quantum keys count. An account the core can't replay shows its devices as
+unpublished. With the right environment label (below), `unpublished: 0` means raising to
+`"refuse"` freezes no active device. The counts are a snapshot: a device that enrolls between
+reading them and raising the setting isn't in them. They follow an account's public history only,
+so an account whose private history its devices refuse may differ. The Inspector's Sessions page
+shows the same counts. Move to `"unpublished-only"` once your users are on
 a release that publishes, and to `"refuse"` when `unpublished` is zero or the remaining devices can
 be left behind. Moving back to `"accept"` later doesn't let clients on older releases back in.
 
 A key row's signature covers the environment label your clients open the app in, which the core
 doesn't store. `keyCounts()` checks the rows under your backend's own label (`"dev"` by default);
 pass `keyCounts({ environment })` when your clients use another. `unverified` counts the unpublished
-devices whose key rows don't verify under that label: if it's most of your devices, the label is
-probably wrong.
+devices that aren't frozen but have key rows that don't count: rows their device didn't sign, or rows checked
+under the wrong label. Under a wrong label nothing verifies, so every account shows only its first
+device, as unpublished; a wrong label never shows a false `unpublished: 0`.
 
 The local server from `jazz-tools/dev` starts a new store at `"accept"`. Pass
 `startLocalJazzServer({ encryptionClassicalKeys })` to start it at another setting, or `null` to let
@@ -188,10 +194,13 @@ These reports, from `onReport`, tell you about the upgrade:
   on its next run.
 - `post-quantum-key-mismatch`: the post-quantum key that counts for this device or one of the
   account's recovery keys (`subjectKind`, `subjectId`, `mechanism`) isn't the one it derives,
-  because another session of the account wrote it first. The device publishes no other key for it,
-  and signs with Ed25519 alone while its own post-quantum signing key doesn't count. The first key
-  that counts stays: to recover, remove the device and enroll it again, or retire the recovery key
-  and register a new one.
+  because something holding this device's or recovery key's classical key wrote another one first.
+  The first key that counts stays. The device publishes no other key for it, and while its own
+  post-quantum signing key doesn't count it signs with Ed25519 alone, so under `"unpublished-only"`
+  and `"refuse"` it can't approve devices or change keys. Treat its classical key as exposed: remove
+  the device from another device, after which it enrolls again, or retire the recovery key and
+  register a new one. If it's the account's only device, restore with a recovery key on a new
+  device.
 - `device-frozen`: under `"refuse"`, this device hadn't published in time (see above). It re-enrolls
   by itself once another device of the account has moved the account to a new key.
 
