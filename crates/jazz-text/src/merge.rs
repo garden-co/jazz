@@ -76,15 +76,28 @@ pub fn try_merge3_within(
     incoming: &str,
     budget: u64,
 ) -> Option<String> {
+    try_merge3_tokenized(format, base, held, incoming, budget, &mut tokenize)
+}
+
+/// [`try_merge3_within`], with each value cut into its tokens by `tokens`,
+/// which must cut a value as [`tokenize`] does.
+pub(crate) fn try_merge3_tokenized<'a>(
+    format: TextFormat,
+    base: &'a str,
+    held: &'a str,
+    incoming: &'a str,
+    budget: u64,
+    tokens: &mut dyn FnMut(TextFormat, &'a str) -> Vec<&'a str>,
+) -> Option<String> {
     if held == base {
         return Some(incoming.to_owned());
     }
     if incoming == base || held == incoming {
         return Some(held.to_owned());
     }
-    let mut base_tokens = tokenize(format, base);
-    let mut held_tokens = tokenize(format, held);
-    let mut incoming_tokens = tokenize(format, incoming);
+    let mut base_tokens = tokens(format, base);
+    let mut held_tokens = tokens(format, held);
+    let mut incoming_tokens = tokens(format, incoming);
     let mut work = Work::new(budget);
     let (Ok(mut ours), Ok(mut theirs)) = (
         diff(&base_tokens, &held_tokens, &mut work),
@@ -1055,7 +1068,7 @@ fn split(x0: i64, y0: i64, x1: i64, y1: i64, n: i64, m: i64) -> Option<(usize, u
 }
 
 /// `text` cut into the tokens a merge keeps whole.
-fn tokenize(format: TextFormat, text: &str) -> Vec<&str> {
+pub(crate) fn tokenize(format: TextFormat, text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut rest = text;
     let mut line_start = true;
@@ -1071,13 +1084,17 @@ fn tokenize(format: TextFormat, text: &str) -> Vec<&str> {
 
 /// How far a tag, link destination or entity is looked for (each search
 /// also stops at what cannot be inside one): an unclosed `<`, `](` or `&`
-/// is then one char, and cutting a value stays linear.
-const TAG_MAX_BYTES: usize = 512;
+/// is then one char, and cutting a value stays linear. No rule looks
+/// further past where its token starts, or more than a character or two
+/// past where it ends: [`crate::TokenCache`] reuses kept tokens that end
+/// well before an edit on that bound, so a rule that looks further must
+/// raise its `LOOKAHEAD` too.
+pub(crate) const TAG_MAX_BYTES: usize = 512;
 const ENTITY_MAX_BYTES: usize = 32;
 
 /// The byte length of the token `rest` starts with (at least one char),
 /// with the marks, joiners and modifiers that complete its last character.
-fn token_len(format: TextFormat, rest: &str, line_start: bool) -> usize {
+pub(crate) fn token_len(format: TextFormat, rest: &str, line_start: bool) -> usize {
     let mut len = base_token_len(format, rest, line_start);
     // Two regional indicators make one flag.
     let regional = |c: Option<char>| c.is_some_and(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c));
