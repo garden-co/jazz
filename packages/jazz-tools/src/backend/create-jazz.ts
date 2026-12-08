@@ -106,6 +106,8 @@ import {
   isAuthenticationUnavailableError,
   RequestAuthenticationError,
 } from "./request-auth.js";
+import { closeBeforeDeadline } from "./socket-deadline.js";
+import { vercelRequestDeadline } from "./vercel-host.js";
 import { importWs } from "./ws-peer.js";
 import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
@@ -2682,6 +2684,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       checked?: { credentials: string; userUntil: number; askedAt: number };
       /** Counts asks of `authenticate` for sends, so only the latest one's answer is kept. */
       authAsks: number;
+      /**
+       * Marks a send in progress, which the close before the host's
+       * deadline waits for (see `openStream` and `closeBeforeDeadline`).
+       */
+      busy?(): () => void;
     }
   >();
   // Sockets accepted for clients, so close() can end them.
@@ -2692,15 +2699,24 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   const endedStreams = new Map<string, { key: Buffer; reason: string }>();
   const ENDED_STREAMS_KEPT = 1000;
 
-  function openStream(request: Request): Response {
+  /**
+   * A stream session's response. `deadline` (ms since the epoch) is when the
+   * host ends this request, a Vercel function's `maxDuration`: the stream
+   * then ends a little before it with a close record, as a socket does (see
+   * `closingBeforeDeadline`), so the client reopens it at once on a fresh
+   * invocation, instead of being cut off ("Task timed out") and stalling.
+   */
+  function openStream(request: Request, deadline?: number): Response {
     const id = randomUUID();
     // The id goes in URLs (and so in logs); the key only in a header.
     const key = randomBytes(32);
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     let closed = false;
+    let beforeDeadline: ReturnType<typeof closeBeforeDeadline> | undefined;
     const end = (code: number, reason: string) => {
       if (closed) return;
       closed = true;
+      beforeDeadline?.stop();
       streams.delete(id);
       endedStreams.set(id, { key, reason: reason || `closed (${code})` });
       if (endedStreams.size > ENDED_STREAMS_KEPT) {
@@ -2729,6 +2745,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         (error, event) => {
           if (error) return end(1011, error.message);
           if (event.kind === "message" && event.data) {
+            beforeDeadline?.frame();
             if (!closed) controller.enqueue(encodeStreamRecord(STREAM_RECORD_MESSAGE, event.data));
           } else if (event.kind === "close") {
             end(event.code ?? 1000, event.reason ?? "");
@@ -2739,7 +2756,13 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     } catch (error) {
       return new Response(error instanceof Error ? error.message : String(error), { status: 503 });
     }
-    streams.set(id, { session: socket, key, end, authAsks: 0 });
+    if (deadline !== undefined) {
+      beforeDeadline = closeBeforeDeadline(deadline, () => {
+        end(1012, "reconnect: the function reaches its deadline");
+        socket.close();
+      });
+    }
+    streams.set(id, { session: socket, key, end, authAsks: 0, busy: beforeDeadline?.busy });
     controller.enqueue(
       encodeStreamRecord(
         STREAM_RECORD_SESSION,
@@ -2872,10 +2895,14 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return new Response("a send to this stream is in progress", { status: 409 });
     }
     sendingStreams.add(id);
+    // No quiet moment while the send lasts: the core may hold its records
+    // back for a while, and the stream ending partway would cut the send.
+    const sent = streams.get(id)?.busy?.();
     try {
       return await passStreamRecords(socket, request);
     } finally {
       sendingStreams.delete(id);
+      sent?.();
     }
   }
 
@@ -3358,7 +3385,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     const stream = /^\/apps\/[^/]+\/stream(?:\/([^/]+))?$/.exec(path);
     if (stream) {
       const id = stream[1] && decodeURIComponent(stream[1]);
-      if (!id && request.method === "POST") return openStream(request);
+      if (!id && request.method === "POST") {
+        // A stream session ends with this invocation where the host has a
+        // deadline (Vercel): say when, so it closes first (see `openStream`).
+        return openStream(request, handler && (await vercelRequestDeadline(handler)));
+      }
       if (id && request.method === "POST") return streamSend(id, request);
       if (id && request.method === "DELETE") return endStream(id, request);
       return new Response(null, { status: 405 });

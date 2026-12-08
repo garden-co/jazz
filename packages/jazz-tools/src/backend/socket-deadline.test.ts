@@ -3,6 +3,8 @@ import type { WsLikeSocket } from "./create-jazz.js";
 import {
   DEADLINE_CLOSE_MARGIN_MS,
   DEADLINE_CLOSE_WINDOW_MS,
+  DEADLINE_QUIET_MS,
+  closeBeforeDeadline,
   closingBeforeDeadline,
 } from "./socket-deadline.js";
 
@@ -83,5 +85,42 @@ describe("closingBeforeDeadline", () => {
     vi.advanceTimersByTime(lifetime);
     expect(closes).toEqual([[1000, "done"]]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("closeBeforeDeadline", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const lifetime = 300_000;
+
+  it("finds no quiet moment while traffic that lasts is in progress", () => {
+    const close = vi.fn();
+    const closer = closeBeforeDeadline(Date.now() + lifetime, close);
+    // A send starts before the window, and the core holds it back.
+    vi.advanceTimersByTime(lifetime - DEADLINE_CLOSE_WINDOW_MS - 1_000);
+    const done = closer.busy();
+    vi.advanceTimersByTime(DEADLINE_CLOSE_WINDOW_MS - DEADLINE_CLOSE_MARGIN_MS);
+    expect(close).not.toHaveBeenCalled();
+    // Once it's over, the next quiet moment closes.
+    done();
+    vi.advanceTimersByTime(DEADLINE_QUIET_MS - 100);
+    expect(close).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(200);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("still closes at the margin when traffic that lasts doesn't end", () => {
+    const close = vi.fn();
+    const closer = closeBeforeDeadline(Date.now() + lifetime, close);
+    closer.busy();
+    vi.advanceTimersByTime(lifetime - DEADLINE_CLOSE_MARGIN_MS - 100);
+    expect(close).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(200);
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });
