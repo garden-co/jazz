@@ -2081,8 +2081,8 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
   /**
    * Resolves once app work on the backend's own link needs the core (true):
    * at once when it does now, else at the next work that does. With nothing
-   * saying (no `linkDemand`, while `createJazz` opens the link) it resolves
-   * at once (false); it also does when `signal` aborts.
+   * saying (no `linkDemand`: a store opened without `createJazz`) it
+   * resolves at once (false); it also does when `signal` aborts.
    *
    * That link reconnects through this, so with nothing to do it never wakes
    * a stopped core, as the warm instances of a removed deployment did for
@@ -2359,15 +2359,18 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       : `jazz: vercel(): core ${coreBase} never hands over (rotateAfterMs: 0)`,
   );
   // Clients in this process (the backend's own session) reach the core through
-  // an in-process origin, so each of their requests and reconnects wakes it;
-  // they go on through the current remote core's own in-process origin, which
-  // presents the backend credential.
+  // an in-process origin, which wakes it for their requests and, once app
+  // work needs it, their reconnects; they go on through the current remote
+  // core's own in-process origin, which presents the backend credential.
   const route = (params.routeClient ?? routeJazzCoreClient)({
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
       const send = async (sent: Request) => {
-        const inner = (await ensure()).core;
+        // Only the backend itself calls this (publishing its bundle, its
+        // session's own HTTP), never a request: it may resume the core, but
+        // creates one only for app work that needs it (see `demanded`).
+        const inner = (await ensure(linkDemand?.needsServer() ?? false)).core;
         const fetchCore = inner.clientTransport?.fetch ?? globalThis.fetch;
         return fetchCore(new Request(`${inner.serverUrl}${url.pathname}${url.search}`, sent));
       };
