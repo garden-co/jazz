@@ -39,7 +39,7 @@ export function App() {
   const insets = useSafeAreaInsets();
   return (
     <JazzProvider
-      config={{ serverUrl, env: "dev" }}
+      config={{ serverUrl, env: "dev", initial: "device" }}
       loading={<SessionFallback />}
       error={<SessionFallback />}
     >
