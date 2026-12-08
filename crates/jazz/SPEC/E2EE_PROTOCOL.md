@@ -2042,8 +2042,8 @@ them; but under `refuse`, a row accepted at or after the cut does not count
 for a subject whose classical keys were accepted before the cut.
 
 **Stage.** The app's `encryption.classicalKeys` setting says how far
-classical keys are still trusted: `accept` (the default), `unpublished-only`
-or `refuse`. When a stricter stage begins, the core stores the newest
+classical keys are still trusted: `accept`, `unpublished-only` or `refuse`
+(see "Default stage" below). When a stricter stage begins, the core stores the newest
 position it had accepted then (its **cut**), and sends the stage and cuts to
 clients in the sync message `encryption-stage-v1` (`8_sync_protocol.md`);
 the stage's rules hold for records accepted after the cut, and "from the
@@ -2117,9 +2117,11 @@ cut keep the rules they were written under.
 **Upgrade.** A new device publishes its keys in its request's transaction.
 A device that requested before this version publishes its missing keys in a
 transaction of its own at its next account read. Under `accept`, the
-account's key moves to X-Wing at its next ordinary rotation (a device
-removal or a recovery root's retirement, §2.8): its deliveries go to each
-member's X-Wing key, and its epoch has both sealing key records (above).
+account's next ordinary rotation (a device removal or a recovery root's
+retirement, §2.8) seals its deliveries to each member's X-Wing key where it
+counts; its epoch's sealing key is X-Wing only when every delivery was, and
+then it also has a classical record (above), so the account is never
+X-Wing only under `accept`.
 Under `unpublished-only` once every active device has published, and under
 `refuse` at once, when the current epoch's key was reachable under a
 classical key (it has no X-Wing sealing key record, or one of its approvals
@@ -2170,16 +2172,31 @@ also pins a `rotate-keys` successor's signed bytes.
 
 **Known limits.**
 
-- Keys and content delivered before the upgrade stay as strong as X25519. A
-  space's current key version stays so until the space rotates (an app can
-  rotate it, §3.5).
-- Under `accept`, an account's key stays as strong as X25519 until its next
-  device removal or recovery root retirement, and members on older releases
-  keep sealing space keys to its classical record after that.
+- This protects against harvest-now-decrypt-later: a recording of traffic,
+  or of a server's stored data, decrypted later. It does not protect
+  against a compromised core, since clients follow the stage and cuts the
+  core sends, including a lowered stage, without asking. Every
+  post-quantum key is authenticated only by its subject's Ed25519
+  signature, so an attacker who can forge Ed25519 when the key is
+  published can substitute their own.
+- Keys and content delivered before the account's epoch has an X-Wing
+  sealing key record stay as strong as X25519, whether or not the
+  recipient device had published. A space's current key version stays so
+  until the space rotates (an app can rotate it, §3.5); a rotation before
+  the members' accounts have X-Wing records still seals to their classical
+  records.
+- Under `accept`, an account's epoch is X-Wing only if every delivery of
+  its rotation was, and it keeps a classical record that members on older
+  releases seal space keys to.
+- Under `accept` and `unpublished-only`, a recovery root that has not
+  published gets account keys under its classical key.
 - Older releases cannot open X-Wing deliveries. Under `unpublished-only`
   and `refuse` their apps are refused sync and must update.
-- Under `refuse`, a device that had not published by the cut gets no new
-  keys; to get them back it is removed and enrols again as a new device.
+- Under `refuse`, a device that had not published by the cut is frozen: a
+  key row it writes later never counts, and it gets no new keys; to get
+  them back it is removed and enrols again as a new device. With keys it
+  already holds it can still read and write rows, but not records that
+  need its signature.
 - Apps with explicit mechanism allow-lists must list both mechanisms.
 
 ## 3. Spaces
