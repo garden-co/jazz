@@ -167,6 +167,64 @@ it("ends a stream session with a close record shortly before the function's dead
   }
 });
 
+it("doesn't end a stream session before the deadline while a send is in progress", async () => {
+  const jazz = await createJazz({ app, permissions, store: memory() }).ready();
+  try {
+    const { POST } = jazz.next();
+    const streamUrl = `http://app.test/jazz/apps/${jazz.appId}/stream`;
+    // A 6 s maxDuration: quiet moments count from 1.8 s before, the latest
+    // close is 0.6 s before.
+    const openedAt = Date.now();
+    vercel.deadline = openedAt + 6_000;
+    const opened = await POST(new Request(streamUrl, { method: "POST" }));
+    const reader = opened.body!.getReader();
+    const records = new StreamRecordReader();
+    let session: { id: string; key: string } | undefined;
+    let closedAt: number | undefined;
+    const reading = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        for (const record of records.push(value!)) {
+          if (record.kind === STREAM_RECORD_SESSION)
+            session = JSON.parse(new TextDecoder().decode(record.payload));
+          if (record.kind === STREAM_RECORD_CLOSE) closedAt = Date.now();
+        }
+      }
+    })();
+    while (!session) await new Promise((resolve) => setTimeout(resolve, 10));
+    // A send whose body comes slowly: it lasts from before the window into
+    // it, with nothing passing either way for much longer than counts as quiet.
+    let finishBody!: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        finishBody = () => controller.close();
+      },
+    });
+    const sending = POST(
+      new Request(`${streamUrl}/${session.id}`, {
+        method: "POST",
+        headers: { "x-jazz-stream-key": session.key },
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+    await new Promise((resolve) => setTimeout(resolve, openedAt + 4_900 - Date.now()));
+    // Not ended partway through the send.
+    expect(closedAt).toBeUndefined();
+    finishBody();
+    const sent = await sending;
+    const sentAt = Date.now();
+    expect(sent.status).toBe(204);
+    await reading;
+    // It ends after the send, still before the deadline.
+    expect(closedAt).toBeGreaterThanOrEqual(sentAt);
+    expect(closedAt).toBeLessThan(vercel.deadline);
+  } finally {
+    await jazz.close();
+  }
+});
+
 it("keeps a stream session open where the host tells no deadline", async () => {
   const jazz = await createJazz({ app, permissions, store: memory() }).ready();
   try {

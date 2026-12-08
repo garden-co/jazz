@@ -2644,8 +2644,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       checked?: { credentials: string; userUntil: number; askedAt: number };
       /** Counts asks of `authenticate` for sends, so only the latest one's answer is kept. */
       authAsks: number;
-      /** Marks traffic, for the close before the host's deadline (see `openStream`). */
-      frame?(): void;
+      /**
+       * Marks a send in progress, which the close before the host's
+       * deadline waits for (see `openStream` and `closeBeforeDeadline`).
+       */
+      busy?(): () => void;
     }
   >();
   // Sockets accepted for clients, so close() can end them.
@@ -2719,7 +2722,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         socket.close();
       });
     }
-    streams.set(id, { session: socket, key, end, authAsks: 0, frame: beforeDeadline?.frame });
+    streams.set(id, { session: socket, key, end, authAsks: 0, busy: beforeDeadline?.busy });
     controller.enqueue(
       encodeStreamRecord(
         STREAM_RECORD_SESSION,
@@ -2852,11 +2855,14 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return new Response("a send to this stream is in progress", { status: 409 });
     }
     sendingStreams.add(id);
-    streams.get(id)?.frame?.();
+    // No quiet moment while the send lasts: the core may hold its records
+    // back for a while, and the stream ending partway would cut the send.
+    const sent = streams.get(id)?.busy?.();
     try {
       return await passStreamRecords(socket, request);
     } finally {
       sendingStreams.delete(id);
+      sent?.();
     }
   }
 

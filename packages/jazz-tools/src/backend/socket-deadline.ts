@@ -63,6 +63,9 @@ export function closingBeforeDeadline(
  * {@link closingBeforeDeadline} describes: at the first quiet moment from
  * `DEADLINE_CLOSE_WINDOW_MS` before, at `DEADLINE_CLOSE_MARGIN_MS` before
  * at the latest. `frame()` marks traffic either way; `stop()` cancels.
+ * `busy()` marks traffic that lasts (an HTTP stream's send, which the core
+ * may hold back for a while): no moment is quiet until the function it
+ * returns is called, so only the margin ends the transport during it.
  * Any transport that ends with the function uses it: sockets, and the HTTP
  * stream's response (see `openStream` in create-jazz).
  */
@@ -70,12 +73,13 @@ export function closeBeforeDeadline(
   deadline: number,
   close: () => void,
   now: () => number = Date.now,
-): { frame(): void; stop(): void } {
+): { frame(): void; busy(): () => void; stop(): void } {
   const opened = now();
   const lifetime = Math.max(0, deadline - opened);
   const hardAt = deadline - Math.min(DEADLINE_CLOSE_MARGIN_MS, lifetime * 0.1);
   const quietFrom = deadline - Math.min(DEADLINE_CLOSE_WINDOW_MS, lifetime * 0.3);
   let lastFrame = opened;
+  let busy = 0;
   let check: ReturnType<typeof setInterval> | undefined;
   const stop = () => {
     clearTimeout(start);
@@ -85,7 +89,7 @@ export function closeBeforeDeadline(
     () => {
       check = setInterval(() => {
         const at = now();
-        if (at >= hardAt || at - lastFrame >= DEADLINE_QUIET_MS) {
+        if (at >= hardAt || (busy === 0 && at - lastFrame >= DEADLINE_QUIET_MS)) {
           stop();
           close();
         }
@@ -96,6 +100,17 @@ export function closeBeforeDeadline(
   return {
     frame() {
       lastFrame = now();
+    },
+    busy() {
+      busy += 1;
+      lastFrame = now();
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        busy -= 1;
+        lastFrame = now();
+      };
     },
     stop,
   };
