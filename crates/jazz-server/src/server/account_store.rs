@@ -175,11 +175,12 @@ impl StoredAccountRegistry {
         environment: String,
     ) -> Result<EncryptionKeyCounts, RegistryError> {
         let settings = self.encryption_settings(None, false)?;
+        let classical_keys = settings.classical_keys;
         let counts = self
             .storage
             .request(|reply| HostJob::EncryptionKeyCounts(app_id, environment, settings, reply))
             .map_err(unavailable)?;
-        Ok(EncryptionKeyCounts::new(counts, settings.classical_keys))
+        Ok(EncryptionKeyCounts::new(counts, classical_keys))
     }
 
     /// The latest session revocation mark recorded for `principal`.
