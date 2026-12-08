@@ -445,3 +445,44 @@ fn an_authority_with_no_stage_set_tells_accept_and_a_relay_waits_for_its_upstrea
     pump(&[&server, &relay, &tab]);
     assert_eq!(tab_link.stages(), [refused]);
 }
+
+/// A relay whose upstream link was welcomed without the stage (a core that
+/// predates it, or a host that carries the upstream's frames itself and
+/// does not report its features) tells its own negotiated sessions
+/// `Accept`, which is what that upstream's silence means: a client waiting
+/// for a stage is not left waiting. Before the upstream's `Welcome` it
+/// tells nothing.
+///
+/// ```text
+/// authority ──(no stage feature)──► relay ──Stage: Accept──► alice's tab
+/// ```
+#[test]
+fn a_relay_whose_upstream_predates_the_stage_tells_accept() {
+    let server = authority();
+    server.set_encryption_stage(EncryptionStage::Refuse {
+        unpublished_from: 3,
+        from: 3,
+    });
+    let relay = open(0x03, alice());
+    let tab = open(0x04, alice());
+    block_on(tab.set_non_durable_client());
+    let tab_link = connect(&relay, &tab, current_wire_features());
+    let _upstream = connect(
+        &server,
+        &relay,
+        current_wire_features() & !FEATURE_ENCRYPTION_STAGE,
+    );
+    block_on(tab.tick()).unwrap();
+    block_on(relay.tick()).unwrap();
+    assert_eq!(relay.upstream_sends_encryption_stage(), None);
+    assert_eq!(
+        tab_link.stages(),
+        [],
+        "nothing before the upstream's Welcome"
+    );
+    pump(&[&server, &relay, &tab]);
+    assert_eq!(relay.upstream_sends_encryption_stage(), Some(false));
+    assert_eq!(relay.encryption_stage(), None, "it holds none");
+    assert_eq!(tab_link.stages(), [EncryptionStage::Accept]);
+    assert_eq!(tab.encryption_stage(), Some(EncryptionStage::Accept));
+}
