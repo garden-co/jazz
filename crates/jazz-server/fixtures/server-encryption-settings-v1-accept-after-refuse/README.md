@@ -35,11 +35,11 @@ Producer: `produce_server_encryption_settings_v1_accept_after_refuse` in
 
 Its rows:
 
-| name                          | value            |
-| ----------------------------- | ---------------- |
-| `encryption.classical-keys`   | `accept`         |
-| `encryption.unpublished-from` | `62498749429760` |
-| `encryption.refuse-from`      | `62498749435904` |
+| name                          | value                                                 |
+| ----------------------------- | ----------------------------------------------------- |
+| `encryption.classical-keys`   | `accept`                                              |
+| `encryption.unpublished-from` | `62498749429760`                                      |
+| `encryption.refuse-from`      | `62498749435904`                                      |
 | `encryption.earlier`          | `refuse:62498749429760:62498749435904@62498749441024` |
 
 The device-account stage's own row (`classical-keys`, `refuse`), which the
