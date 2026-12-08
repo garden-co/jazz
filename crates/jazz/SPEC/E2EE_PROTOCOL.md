@@ -2049,7 +2049,9 @@ clients in the sync message `encryption-stage-v1` (`8_sync_protocol.md`);
 the stage's rules hold for records accepted after the cut, and "from the
 cut" below means that. A client keeps the last stage its core sent, with its
 closed stages (below), in its local store and uses it until it hears again.
-A client of a core that predates the stage uses `accept`; a client that has
+A client of a core that predates the stage uses `accept`, and so does one
+behind a relay whose upstream was welcomed without the stage (the relay
+tells `accept`); a client that has
 no stored stage and cannot yet tell whether its core sends one writes no
 account records or space key records until it can. A stage it cannot read is `refuse`
 with cuts at infinity (nothing new is classical, no verdict on a record
@@ -2074,7 +2076,8 @@ written under.
   by its backend with a configured stage stores that one when it opens.
   Otherwise, a core that opens on a store whose E2EE tables already hold a
   row stores `accept` with no cuts, so an existing app upgrades without
-  refusing anyone. Otherwise the stage is **provisional**: nothing is
+  refusing anyone, unless the store holds the provisional marker (below),
+  in which case it stores `refuse` with both cuts at its accepted position. Otherwise the stage is **provisional**: nothing is
   stored, the core tells `accept` with no cuts, and clients that cannot
   read the stage are still served. A backend's setting sent while
   provisional is stored and wins, `accept` included. On the tick that
@@ -2083,7 +2086,11 @@ written under.
   Rows accepted while provisional, the first account among them, keep the
   `accept` rules they were written under. A preview, a CLI deploy, a
   restart, or a deployment that brings the E2EE tables locks nothing in.
-  The lock is made once; from then on the backend moves the stage under
+  While provisional, the core stores a **provisional marker**
+  (`encryption.provisional`) before any tick that could accept an E2EE
+  row, so a lock lost to a stop or a failed write between that tick and
+  the lock is made when the core reopens; the marker is never removed, and
+  a stored stage wins over it. The lock is made once; from then on the backend moves the stage under
   the rules above, and lowering keeps the earlier stages as above. An app
   without the system tables gets no stage stored, and serves as `accept`.
 - **Older clients.** Under `unpublished-only` and `refuse`, the core
@@ -2126,7 +2133,11 @@ written under.
   deliveries are checked (§2.4 step 3: membership is the active devices,
   minus the target, minus the frozen devices). An account can therefore
   still remove a stolen upgraded device while it has frozen devices; they
-  simply get nothing. A recovery root that never published cannot approve
+  simply get nothing. A frozen device is not a member, so it cannot be the
+  target of a removal (`target-not-active`); the upgrade rotation below,
+  written by another device, leaves it out of the new epoch, after which
+  it reads as no longer active, deletes its keys and requests again as a
+  new device. A recovery root that never published cannot approve
   under `refuse` (`post-quantum-key-required`).
 
 **Upgrade.** A new device publishes its keys in its request's transaction.
@@ -2194,7 +2205,8 @@ also pins a `rotate-keys` successor's signed bytes.
   core sends, including a lowered stage, without asking. Every
   post-quantum key is authenticated only by its subject's Ed25519
   signature, so an attacker who can forge Ed25519 when the key is
-  published can substitute their own.
+  published can substitute their own. A core that withholds the stage
+  makes its clients read `accept`.
 - Keys and content delivered before the account's epoch has an X-Wing
   sealing key record stay as strong as X25519, whether or not the
   recipient device had published. A space's current key version stays so
@@ -2209,10 +2221,12 @@ also pins a `rotate-keys` successor's signed bytes.
 - Older releases cannot open X-Wing deliveries. Under `unpublished-only`
   and `refuse` their apps are refused sync and must update.
 - Under `refuse`, a device that had not published by the cut is frozen: a
-  key row it writes later never counts, and it gets no new keys; to get
-  them back it is removed and enrols again as a new device. With keys it
-  already holds it can still read and write rows, but not records that
-  need its signature.
+  key row it writes later never counts, and it gets no new keys. It cannot
+  be removed; the next upgrade rotation leaves it out, and it then enrols
+  again as a new device. Until then, with space keys it already holds, it
+  can still read and write rows (content cells carry no device signature),
+  but not create or rotate spaces or write other records that need its
+  signature.
 - Apps with explicit mechanism allow-lists must list both mechanisms.
 
 ## 3. Spaces

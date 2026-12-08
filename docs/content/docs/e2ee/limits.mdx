@@ -107,7 +107,8 @@ has the full list and the reasons.
 
 - Post-quantum keys protect against someone who records today's traffic, or reads the server's
   data, and decrypts it later with a quantum computer. They don't protect against a compromised
-  core: clients follow the setting their core sends, including a lowered one, without asking. And
+  core: clients follow the setting their core sends, including a lowered one, without asking, and
+  read a core that sends none as `"accept"`. And
   each post-quantum key is vouched for only by its device's Ed25519 signature, so an attacker who
   can already forge Ed25519 when the key is published can substitute their own.
 - Keys and data delivered before an account moved to a post-quantum key stay as strong as X25519,
@@ -125,7 +126,9 @@ has the full list and the reasons.
   clients show as `update_required`, until they update. Moving back to `"accept"` doesn't let them
   back in.
 - Under `"refuse"`, a device that hadn't published before the core took the setting is frozen:
-  publishing later doesn't count and it gets no new keys. Remove it and enroll it again.
+  publishing later doesn't count and it gets no new keys. It can't be removed; it leaves the account
+  when another device moves the account to a new key, and then re-enrolls as a new device. Until
+  then it can read and write rows of spaces whose keys it already holds.
 - Apps that pass an explicit list of allowed mechanisms must list the post-quantum ones,
   `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1, or their devices can't use them.
 

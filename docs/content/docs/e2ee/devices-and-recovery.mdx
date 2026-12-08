@@ -104,9 +104,10 @@ tighten it later. The core decides once, and only when no setting was sent. With
 `memory()`, where your backend opens the core itself, a new store starts at the setting below
 instead.
 
-Your backend can set how long classical-only keys stay allowed, overriding the core's choice. Only
-a TypeScript backend sets it, through `createJazz` or when it opens `sqlite()` or `memory()`; the
-other clients follow what their core sends.
+Your backend can set how long classical-only keys stay allowed, overriding the core's choice. A
+TypeScript backend sets it through `createJazz` or when it opens `sqlite()` or `memory()`, and a
+core started with `JazzServer.start` takes it as `encryptionClassicalKeys`; clients follow what
+their core sends.
 
 ```ts
 export const jazz = createJazz({
@@ -129,17 +130,22 @@ export const jazz = createJazz({
   key the next time one of its devices runs; a space when its key next changes.
 
   A device that hadn't published by then is **frozen**: publishing later doesn't count, it gets no
-  new keys, and its Ed25519-only signatures are refused, so it can't approve devices or change keys.
-  It can still read and write rows with the keys it already holds. To bring it back, remove it and
-  enroll it again. A recovery key that never published can't approve a device either.
+  new keys, and its Ed25519-only signatures are refused, so it can't approve devices, change keys,
+  or create or rotate spaces. Until the account's key next changes, it can still read and write
+  rows of spaces whose keys it already holds. You can't remove a frozen device, and you don't need
+  to: the next time another device of the account runs, it moves the account to a new key without
+  the frozen device. The frozen device then finds it is no longer part of the account, wipes its
+  keys and asks to join again as a new device (status `"reenrolled"`), which you approve as usual.
+  A recovery key that never published can't approve a device either.
 
 `createJazz` sends the setting to its core when it starts, and the core keeps it. The option only
 ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"refuse"`): a backend
 that starts with a less strict value, such as an old deployment or a preview, leaves the stricter one
 in force and logs a warning. If several backends share a core, give them the same value. Left unset,
 it sends nothing and the core keeps what it has. So setting `"accept"` after a new app's core has
-stored `"refuse"` changes nothing: set it before the app's first user signs in, or call
-`jazz.encryption.setClassicalKeys("accept")` instead.
+stored `"refuse"` changes nothing. Once the core has stored a stricter setting, lowering it doesn't
+let older releases back in either. To keep older clients working, set `"accept"` before the app's
+first user signs in.
 
 To lower it on purpose, call `setClassicalKeys` once, from an admin route or a script, not on every
 start:
@@ -177,16 +183,17 @@ A client writes no account records or space key changes until its core's setting
 which happens right after it connects; it keeps the last setting it heard for when it's offline.
 These reports, from `onReport`, tell you about the upgrade:
 
-- `post-quantum-keys-refused`: the core refused this device's post-quantum keys, with a `reason`.
-  The device keeps its classical keys and tries again on its next run.
+- `post-quantum-keys-refused`: the core refused this device's post-quantum keys, or the move of the
+  account to a post-quantum key, with a `reason`. The device keeps its classical keys and tries again
+  on its next run.
 - `post-quantum-key-mismatch`: the post-quantum key that counts for this device or one of the
   account's recovery keys (`subjectKind`, `subjectId`, `mechanism`) isn't the one it derives,
   because another session of the account wrote it first. The device publishes no other key for it,
   and signs with Ed25519 alone while its own post-quantum signing key doesn't count. The first key
   that counts stays: to recover, remove the device and enroll it again, or retire the recovery key
   and register a new one.
-- `device-frozen`: under `"refuse"`, this device hadn't published in time (see above). Remove it and
-  enroll it again.
+- `device-frozen`: under `"refuse"`, this device hadn't published in time (see above). It re-enrolls
+  by itself once another device of the account has moved the account to a new key.
 
 Apps that pass an explicit list of allowed mechanisms must add the post-quantum ones,
 `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1. See
