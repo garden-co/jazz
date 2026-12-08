@@ -3448,6 +3448,32 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.names().stored_table_of(logical).is_some()
     }
 
+    /// Whether the store holds any live row, on any branch, of the table
+    /// the admitted versions name `logical` (false when none names it):
+    /// the admitted versions, as [`Db::admits_table`], so a table a later
+    /// deployment admitted is seen while the owner's schema stays at its
+    /// first.
+    pub async fn holds_live_rows(&self, logical: &str) -> Result<bool, Error> {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        let Some(stored) = inner.names().stored_table_of(logical).map(str::to_owned) else {
+            return Ok(false);
+        };
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE (_state & {STATE_DELETED}) = 0 LIMIT 1",
+            quote(&stored)
+        );
+        match inner
+            .conn
+            .cached_row(&sql, crate::storage::params![], |r| r.get::<_, i64>(0))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
+            Err(error) => Err(storage(error)),
+        }
+    }
+
     /// Whether the store holds a live row `row` of the table the admitted
     /// versions name `logical`, wherever the owner's schema stands.
     #[cfg(any(test, feature = "testing"))]
