@@ -1060,6 +1060,14 @@ pub trait WireTransport {
     fn features(&self) -> WireFeatures {
         FEATURE_NONE
     }
+    /// Whether [`Self::features`] reports what the link negotiated, rather
+    /// than none for want of knowing: what a link lacks is read as absent
+    /// (an upstream that predates a feature) only once this is true. False
+    /// by default, so a binding that never reports its features fails
+    /// closed.
+    fn features_known(&self) -> bool {
+        false
+    }
 }
 
 impl WireTransport for Box<dyn WireTransport + Send> {
@@ -1073,6 +1081,10 @@ impl WireTransport for Box<dyn WireTransport + Send> {
 
     fn features(&self) -> WireFeatures {
         (**self).features()
+    }
+
+    fn features_known(&self) -> bool {
+        (**self).features_known()
     }
 }
 
