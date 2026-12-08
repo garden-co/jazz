@@ -66,24 +66,61 @@ const PUBLIC_ACCOUNT_TABLES: [&str; 7] = [
 pub(crate) type Subject<'a> = (SubjectKind, &'a str, &'a KeyPair);
 
 /// The keys `subject` still has to publish under `stage` (§2.13), less
-/// those it already wrote a row of: a row that does not count is not
-/// written again.
+/// those it already wrote a row carrying its own derived key of. A row
+/// carrying another key, counting or not, does not stop it writing its
+/// own: only a subject's own key is known before it publishes it, and the
+/// first valid row still counts.
 pub(crate) fn unwritten_keys(
     public: &PublicAccountLedger,
     (kind, id, _): Subject<'_>,
+    own: &PostQuantumKeys,
     published: &SubjectKeys,
     stage: &ClassicalKeys,
 ) -> Vec<Mechanism<'static>> {
     let mut missing = missing_post_quantum_keys(published, stage);
     missing.retain(|mechanism| {
+        let Some(key) = own_key(own, *mechanism) else {
+            return true;
+        };
         !public.commitments.iter().any(|row| {
             row.row.subject_kind == kind
                 && row.row.subject_id == id
                 && row.row.mechanism == mechanism.id
                 && row.row.version == mechanism.version
+                && row.row.commitment == key.bytes
         })
     });
     missing
+}
+
+/// `own`'s public key of `mechanism`.
+fn own_key<'k>(
+    own: &'k PostQuantumKeys,
+    mechanism: Mechanism<'_>,
+) -> Option<&'k jazz_e2ee::agility::PublicKey> {
+    own.pairs()
+        .into_iter()
+        .map(|pair| &pair.public)
+        .find(|key| key.mechanism.as_mechanism() == mechanism)
+}
+
+/// The mechanisms whose counting key for a subject is not the one it
+/// derives (§2.13): it cannot replace them, and signs classically while
+/// its composite key does not count.
+pub(crate) fn mismatched_keys(
+    own: &PostQuantumKeys,
+    published: &SubjectKeys,
+) -> Vec<Mechanism<'static>> {
+    [
+        (post_quantum::SEALING, published.sealing.as_ref()),
+        (post_quantum::SIGNING, published.signing.as_ref()),
+    ]
+    .into_iter()
+    .filter(|(mechanism, counted)| {
+        counted.is_some_and(|counted| Some(&counted.key) != own_key(own, *mechanism))
+    })
+    .map(|(mechanism, _)| mechanism)
+    .collect()
 }
 
 trait PublicAccountRow: Sized {
@@ -812,8 +849,10 @@ impl E2eeClient {
         if published.classical_position.is_none() {
             return Ok(false);
         }
+        let stage = self.classical_keys();
         let subject = (SubjectKind::Device, device.id.as_str(), &device.signing);
-        let missing = unwritten_keys(&read.public, subject, &published, &self.classical_keys());
+        self.report_key_mismatches(subject, keys, &published);
+        let missing = unwritten_keys(&read.public, subject, keys, &published, &stage);
         if missing.is_empty() {
             return Ok(false);
         }
@@ -868,6 +907,30 @@ impl E2eeClient {
                 self.post_quantum_refused_by(&error);
                 Ok(true)
             }
+        }
+    }
+
+    /// Reports, once per run, each mechanism whose counting key for
+    /// `subject` is not the one it derives (§2.13).
+    pub(crate) fn report_key_mismatches(
+        &self,
+        (kind, id, _): Subject<'_>,
+        own: &PostQuantumKeys,
+        published: &SubjectKeys,
+    ) {
+        for mechanism in mismatched_keys(own, published) {
+            self.shared.event(
+                format!(
+                    "post-quantum-key-mismatch:{}:{id}:{}",
+                    kind.as_str(),
+                    mechanism.id
+                ),
+                Report::PostQuantumKeyMismatch {
+                    subject_kind: kind,
+                    subject_id: id.to_owned(),
+                    mechanism: mechanism.id.to_owned(),
+                },
+            );
         }
     }
 

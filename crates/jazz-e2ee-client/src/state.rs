@@ -101,6 +101,15 @@ pub enum Report {
     /// rotation that moves its key to them (protocol §2.13): the account
     /// carries on with classical keys, and this runtime does not try again.
     PostQuantumKeysRefused { reason: String },
+    /// The post-quantum key that counts for this device or one of this
+    /// account's recovery roots (protocol §2.13) is not the one it
+    /// derives: it publishes nothing more for that mechanism, and while
+    /// its composite key does not count it signs with its classical key.
+    PostQuantumKeyMismatch {
+        subject_kind: jazz_e2ee::protocol::records::roster::SubjectKind,
+        subject_id: String,
+        mechanism: String,
+    },
     /// A sealing key record whose signature this device cannot verify.
     UnsupportedAccountKey {
         record_id: String,

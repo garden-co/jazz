@@ -496,3 +496,196 @@ fn under_refuse_a_new_device_account_starts() {
     };
     assert!(jazz_e2ee::envelope::decode(xwing::MECHANISM, &envelope).is_ok());
 }
+
+/// Contract: a key row for a device that does not count (here, one with a
+/// zero signature, which any session of the account may write) does not stop
+/// the device publishing its own keys, and the account then moves to X-Wing.
+///
+/// ```text
+/// old device ──zero-signature X-Wing row for itself──► server (does not count)
+/// laptop (same device, upgraded) ──read──► its own key rows ──► published
+/// stage unpublished-only ──► rotate-keys successor, account key X-Wing
+/// ```
+#[test]
+fn a_key_row_that_does_not_count_does_not_stop_a_device_publishing() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xc7);
+    let store = MemoryStore::new();
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    let id = old.id();
+    let row = std::collections::BTreeMap::from([
+        (
+            "accountId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&account_id(alice)).unwrap()),
+        ),
+        ("subjectKind".to_owned(), text("device")),
+        (
+            "subjectId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&id).unwrap()),
+        ),
+        ("mechanism".to_owned(), text(xwing::MECHANISM.id)),
+        ("version".to_owned(), jazz::records::Value::I64(1)),
+        (
+            "commitment".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 1216]),
+        ),
+        (
+            "signature".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 64]),
+        ),
+    ]);
+    jazz::db::block_on(old.db.insert("__e2ee_commitments", row, Default::default())).unwrap();
+    pump(&server, &old.db);
+    drop(old);
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+    pump(&server, &laptop.db);
+    laptop.status(&server, &[]);
+    laptop.status(&server, &[]);
+    assert!(laptop.published(&id), "the device publishes its own keys");
+    assert_eq!(
+        key_rows(&server, "device"),
+        3,
+        "the zero-signature row and its own two"
+    );
+    assert_eq!(count(&server, "__e2ee_account_successors"), 1);
+    assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+}
+
+/// Contract: when the post-quantum keys that count for a device are not the
+/// ones it derives (rows signed with its classical key, but carrying other
+/// keys), the device reports a `post-quantum-key-mismatch` for each
+/// mechanism, once, and writes no rows of its own over them (the first valid
+/// row counts).
+///
+/// ```text
+/// old device ──key rows of foreign keys, signed by its classical key──► server (count)
+/// laptop (same device, upgraded) ──read, read──► 2 mismatch reports, no rows of its own
+/// ```
+#[test]
+fn a_counting_key_that_is_not_the_devices_own_is_reported() {
+    use jazz_e2ee::protocol::account::build::{self, AccountWriter, LocalDevice};
+    use jazz_e2ee::protocol::domain::AppDomain;
+    use jazz_e2ee::protocol::post_quantum::{PostQuantumKeys, SEALING, SIGNING};
+    use jazz_e2ee::protocol::records::roster::SubjectKind;
+    use jazz_e2ee_client::Report;
+
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xc8);
+    let store = MemoryStore::new();
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    let id = old.id();
+    let signing = old.client.device().unwrap().signing.clone();
+    let generation = old
+        .client
+        .with_account(|account| account.state.generation)
+        .unwrap();
+
+    let registry = Registry::builtin();
+    let config = jazz_e2ee::agility::MechanismConfig::default();
+    let domain = AppDomain::new(
+        &app_id().as_object_id().uuid().to_string(),
+        Some(ENVIRONMENT),
+    )
+    .unwrap();
+    let account = account_id(alice);
+    let writer = AccountWriter {
+        account_secret_root_id: None,
+        suite: registry.select(&config).unwrap(),
+        registry: &registry,
+        domain: &domain,
+        account_id: &account,
+    };
+    let other = LocalDevice::generate(
+        &writer.suite,
+        &registry,
+        &domain.account(&account).unwrap(),
+        &mut jazz_e2ee::OsRandom,
+    )
+    .unwrap();
+    let foreign = PostQuantumKeys::for_device(&other.signing)
+        .unwrap()
+        .unwrap();
+    let rows = build::post_quantum_key_rows(
+        &writer,
+        generation,
+        SubjectKind::Device,
+        &id,
+        &signing,
+        &foreign,
+        &[SEALING, SIGNING],
+        &mut jazz_e2ee::OsRandom,
+    )
+    .unwrap();
+    let uuid = |id: &str| jazz::records::Value::Uuid(uuid::Uuid::parse_str(id).unwrap());
+    for row in rows {
+        let cells = std::collections::BTreeMap::from([
+            ("accountId".to_owned(), uuid(&row.account_id)),
+            ("subjectKind".to_owned(), text(row.subject_kind.as_str())),
+            ("subjectId".to_owned(), uuid(&row.subject_id)),
+            ("mechanism".to_owned(), text(&row.mechanism)),
+            (
+                "version".to_owned(),
+                jazz::records::Value::I64(i64::from(row.version)),
+            ),
+            (
+                "commitment".to_owned(),
+                jazz::records::Value::Bytes(row.commitment),
+            ),
+            (
+                "signature".to_owned(),
+                jazz::records::Value::Bytes(row.signature),
+            ),
+        ]);
+        let options = jazz::db::InsertOptions {
+            row_id: Some(jazz::ids::RowUuid(uuid::Uuid::parse_str(&row.id).unwrap())),
+            ..Default::default()
+        };
+        jazz::db::block_on(old.db.insert("__e2ee_commitments", cells, options)).unwrap();
+    }
+    pump(&server, &old.db);
+    old.status(&server, &[]);
+    assert!(old.published(&id), "the foreign keys count");
+    drop(old);
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    let reports = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = reports.clone();
+    laptop.client.on_report(move |report| {
+        if matches!(report, Report::PostQuantumKeyMismatch { .. }) {
+            events.borrow_mut().push(report.clone());
+        }
+    });
+    for _ in 0..2 {
+        assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+        laptop.client.flush_reports();
+    }
+    assert_eq!(key_rows(&server, "device"), 2, "it writes none of its own");
+    let mismatch = |mechanism: &str| Report::PostQuantumKeyMismatch {
+        subject_kind: SubjectKind::Device,
+        subject_id: id.clone(),
+        mechanism: mechanism.to_owned(),
+    };
+    assert_eq!(
+        &*reports.borrow(),
+        &[mismatch(SEALING.id), mismatch(SIGNING.id)]
+    );
+}

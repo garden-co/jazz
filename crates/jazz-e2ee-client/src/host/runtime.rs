@@ -2697,6 +2697,14 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::PostQuantumKeysRefused { reason } => {
             json!({ "type": "post-quantum-keys-refused", "reason": reason })
         }
+        Report::PostQuantumKeyMismatch {
+            subject_kind,
+            subject_id,
+            mechanism,
+        } => json!({
+            "type": "post-quantum-key-mismatch", "subjectKind": subject_kind.as_str(),
+            "subjectId": subject_id, "mechanism": mechanism,
+        }),
         Report::UnsupportedAccountKey {
             record_id,
             signer_id,
