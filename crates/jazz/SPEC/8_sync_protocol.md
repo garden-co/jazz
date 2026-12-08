@@ -277,8 +277,10 @@ Jazz's E2EE system tables, stores `Accept` when it opens holding E2EE
 rows, or locks in `Refuse` on the tick that accepts its first E2EE row,
 with both cuts after that row (E2EE §2.13 "Default stage"). An authority whose host set none tells
 `Accept` (what a stage never set means), so a negotiated link always
-receives one after its `Welcome`; a relay sends only what its upstream
-sent. A link without the feature is never sent one and sees no new tag;
+receives one after its `Welcome`. A relay sends what its upstream sent;
+holding none, it tells `Accept` once its upstream link was welcomed
+without the feature (an upstream that will send none, which its clients
+would read as `Accept`), and nothing before that `Welcome`. A link without the feature is never sent one and sees no new tag;
 a client never told one reads its core as `Accept`. Under `UnpublishedOnly` and `Refuse`, and under `Accept` once a
 stricter stage was stored (its host keeps the cuts), a core does not open a sync
 session over a link without the feature, and ends one already open on the

@@ -17619,15 +17619,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// The encryption stage this store tells its sessions: the one it
     /// holds; with none, `Accept` on an authority with no upstream (what a
     /// stage never set means, so a client waiting for its core's stage is
-    /// never left waiting), and nothing on a replica or relay, which passes
-    /// on only what its upstream sent.
+    /// never left waiting), and on a replica or relay whose upstream link
+    /// was welcomed without [`crate::wire::FEATURE_ENCRYPTION_STAGE`] (an
+    /// upstream that will send none, which its own clients read as
+    /// `Accept`); otherwise nothing, so a replica or relay passes on only
+    /// what its upstream sent.
     fn stages_to_tell(&self) -> Option<crate::protocol::EncryptionStages> {
         let inner = self.inner.without_overlay();
         if let Some(stages) = inner.encryption_stage.borrow().clone() {
             return Some(stages);
         }
-        inner
-            .publishes_catalogue()
+        (inner.publishes_catalogue() || self.upstream_sends_encryption_stage() == Some(false))
             .then(|| crate::protocol::EncryptionStage::Accept.into())
     }
 
