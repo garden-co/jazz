@@ -486,3 +486,47 @@ fn a_relay_whose_upstream_predates_the_stage_tells_accept() {
     assert_eq!(tab_link.stages(), [EncryptionStage::Accept]);
     assert_eq!(tab.encryption_stage(), Some(EncryptionStage::Accept));
 }
+
+/// A stored stage this build cannot decode (a later encoding, damaged
+/// bytes) reads as `Refuse` with cuts at infinity, as an unknown stage
+/// does: the replica writes nothing classical and no verdict changes.
+#[test]
+fn an_undecodable_stored_stage_reads_as_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let open_alice = || {
+        block_on(Db::open_at(
+            config(0x02, alice()),
+            &path,
+            jazz::db::FileOptions::default(),
+        ))
+        .unwrap()
+    };
+    {
+        let server = authority();
+        server.set_encryption_stage(EncryptionStage::Accept);
+        let alice_db = open_alice();
+        let _link = connect(&server, &alice_db, current_wire_features());
+        pump(&[&server, &alice_db]);
+        assert_eq!(alice_db.encryption_stage(), Some(EncryptionStage::Accept));
+        block_on(alice_db.host_write("test_damage", async |conn| {
+            conn.execute_batch(
+                "UPDATE _jazz_meta SET v = x'ffffffffffffffffffffff' \
+                 WHERE k = 'encryption_stages.v1'",
+            )
+            .await
+            .map_err(|error| jazz::db::Error::new(jazz::db::ErrorCode::Storage, error.to_string()))
+        }))
+        .unwrap();
+    }
+    assert_eq!(
+        open_alice().encryption_stages(),
+        Some(
+            EncryptionStage::Refuse {
+                unpublished_from: u64::MAX,
+                from: u64::MAX,
+            }
+            .into()
+        )
+    );
+}
