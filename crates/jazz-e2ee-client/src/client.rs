@@ -635,6 +635,16 @@ impl E2eeClient {
         self.shared.member_changes.borrow().len()
     }
 
+    /// Whether this client may write account records over `db` now, under
+    /// the stage `db`'s core sent (`publish`'s check). Only for tests of a
+    /// stage not heard yet, which no account read reaches on its own.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn may_write_under_stage(&self, db: &jazz::db::Db) -> Result<(), jazz::db::Error> {
+        self.observe_stage(db);
+        self.check_stage(db)
+    }
+
     /// How many member removals this client wrote whose space's pass has not
     /// run yet. Only for tests of that queue.
     #[doc(hidden)]

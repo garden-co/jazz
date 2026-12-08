@@ -1561,3 +1561,71 @@ fn the_cores_public_ledgers_match_the_clients() {
         .unwrap();
     assert_eq!(sorted(core), sorted(client));
 }
+
+/// Contract: a client whose upstream negotiated the stage but has not sent
+/// one writes no account record: before any upstream, and behind a relay
+/// that has not heard its own upstream yet. Once the relay hears its
+/// upstream, the stage reaches the client and it may write.
+///
+/// ```text
+/// client (no upstream) ── may write? ── not-observed
+/// client ──link (stage negotiated)──► relay (no upstream yet) ── may write? ── not-observed
+/// relay ──link──► core (accept) ── stage reaches the client ── may write
+/// ```
+#[test]
+fn a_client_writes_nothing_until_its_upstream_sends_the_stage() {
+    use jazz::db::{DbConfig, DbIdentity};
+    use jazz::ids::NodeUuid;
+
+    let server = current_core();
+    let alice = account(0xd7);
+    let settings = EncryptionSettings::default();
+    let client = open_account(Rc::new(MemoryStore::new()), alice, settings.clone(), None);
+    let open = |node: u8| {
+        let config = DbConfig::new(
+            secure_schema_with(&settings),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author: alice,
+            },
+        );
+        jazz::db::block_on(Db::open(config)).unwrap()
+    };
+    let not_observed = |db: &Db| {
+        let error = client.may_write_under_stage(db).expect_err("no stage yet");
+        assert_eq!(error.code, jazz::db::ErrorCode::NotObserved, "{error:?}");
+    };
+
+    let db = open(1);
+    assert_eq!(db.upstream_sends_encryption_stage(), None);
+    not_observed(&db);
+
+    let relay = open(2);
+    let (_link, _) = link_with_features(
+        &db,
+        &relay,
+        alice,
+        None,
+        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&relay, &db);
+    assert_eq!(db.upstream_sends_encryption_stage(), Some(true));
+    assert_eq!(relay.encryption_stage(), None);
+    assert_eq!(db.encryption_stage(), None);
+    not_observed(&db);
+
+    let (_upstream, _) = link_with_features(
+        &relay,
+        &server,
+        alice,
+        None,
+        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&server, &relay);
+    pump(&relay, &db);
+    assert_eq!(
+        db.encryption_stage(),
+        Some(jazz::db::EncryptionStage::Accept)
+    );
+    client.may_write_under_stage(&db).unwrap();
+}
