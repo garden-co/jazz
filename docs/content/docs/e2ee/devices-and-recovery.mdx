@@ -145,6 +145,12 @@ start:
 await jazz.encryption.setClassicalKeys("unpublished-only"); // resolves with the setting now in force
 ```
 
+Lowering it never re-judges history: what was accepted under a stricter setting keeps that
+setting's rules. `encryption.classicalKeys` is separate from `deviceAccounts.classicalKeys`, which
+decides which device accounts may still sign in with their Ed25519 key alone
+([Post-quantum sign-in](/docs/setup/auth/device-accounts#post-quantum-sign-in)); they share names and values but
+don't affect each other.
+
 `await jazz.encryption.keyCounts()` answers
 `{ total, published, unpublished, classicalKeys }`: how many active devices have published, and the
 core's current setting. The Inspector's Sessions page shows the same counts. Move to

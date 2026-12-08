@@ -2047,10 +2047,14 @@ classical keys are still trusted: `accept`, `unpublished-only` or `refuse`
 position it had accepted then (its **cut**), and sends the stage and cuts to
 clients in the sync message `encryption-stage-v1` (`8_sync_protocol.md`);
 the stage's rules hold for records accepted after the cut, and "from the
-cut" below means that. A client of a core that sends none uses `accept`, and
-a stage it cannot read is `refuse` with cuts at infinity (nothing new is
-classical, no verdict on a record changes). Records accepted at or before a
-cut keep the rules they were written under.
+cut" below means that. A client keeps the last stage its core sent, with its
+closed stages (below), in its local store and uses it until it hears again.
+A client of a core that predates the stage uses `accept`; a client that has
+no stored stage and cannot yet tell whether its core sends one writes no
+account or space records until it can. A stage it cannot read is `refuse`
+with cuts at infinity (nothing new is classical, no verdict on a record
+changes). Records accepted at or before a cut keep the rules they were
+written under.
 
 - **Setting it.** The backend sets the stage through the core's
   `encryption-settings` command. Without `allowLowering` the command only
@@ -2058,6 +2062,13 @@ cut keep the rules they were written under.
   stored stage the core cannot read counting as strictest) and answers the
   stage in force; with it, it stores the stage given. A stage stored
   either way records and keeps its cuts as this section describes.
+- **Lowering.** Storing a looser stage closes the stage in force: the core
+  keeps it, with its cuts, as an **earlier** stage covering records accepted
+  up to `through`, the newest position it had accepted when lowered.
+  Records in that span keep the earlier stage's rules; records after it
+  follow the looser one. Each lowering closes its own span, and the core
+  sends the earlier stages with the current one. Lowering never re-judges
+  history.
 - **Default stage.** A core with no stored stage, opened in its backend's
   own process with a configured stage, stores that one when it opens, with
   cuts as if the backend had set it then. Otherwise it decides one once,
