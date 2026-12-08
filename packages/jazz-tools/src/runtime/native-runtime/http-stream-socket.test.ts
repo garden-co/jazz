@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HttpStreamSocket,
+  IN_BETWEEN_STREAM_RETRY_JITTER,
   IN_BETWEEN_STREAM_RETRY_MS,
   encodeStreamClose,
   SOCKET_OPEN_DEADLINE_MS,
@@ -334,7 +335,7 @@ describe("same-origin socket fallback", () => {
 
   it("keeps a socket that opens just before its deadline, and nothing it said after", async () => {
     vi.useFakeTimers();
-    const url = "ws://slow-open.test/jazz/apps/a1/ws";
+    const url = "ws://opening-stream.test/jazz/apps/a1/ws";
     const fetchMock = backendThatUpgrades("slow-open.test", url, "s4");
     vi.stubGlobal("fetch", fetchMock);
     const natives: HeldSocket[] = [];
@@ -594,10 +595,16 @@ function closeOf(socket: { addEventListener(type: string, listener: Listener): v
 }
 
 describe("a stream chosen because upgrades didn't get through", () => {
-  // Improv's case: after its core restarted, upgrades to a Vercel route hung
-  // for a few minutes while the route still answered the probe ("upgrades").
-  // The client switched to the stream for good, and the stream, on Vercel,
-  // got cut off at each deadline and lost its session on other instances.
+  // No jitter on the waits, unless a test asks for it.
+  beforeEach(() => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+  });
+
+  // The case seen in production: after an app's core restarted, upgrades to
+  // a Vercel route hung for a few minutes while the route still answered the
+  // probe ("upgrades"). The client switched to the stream for good, and the
+  // stream, on Vercel, got cut off at each deadline and lost its session on
+  // other instances.
   it("goes back to sockets once upgrades get through again", async () => {
     vi.useFakeTimers();
     const url = "ws://restarting-core.test/jazz/apps/a1/ws";
@@ -704,6 +711,95 @@ describe("a stream chosen because upgrades didn't get through", () => {
     // One socket tried, for both.
     expect(upgrades.made).toBe(made + 1);
     expect(closes.map((seen) => seen.close?.code)).toEqual([1012, 1012]);
+  });
+
+  it("ends a stream that was still opening when a tried socket got through", async () => {
+    vi.useFakeTimers();
+    const url = "ws://opening-stream.test/jazz/apps/a1/ws";
+    const streamUrl = streamUrlForSocketUrl(url);
+    // The third stream's opening request hangs until the test lets it answer.
+    let releaseThird!: () => void;
+    let streamPosts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const target = String(input);
+        if (init?.method === "POST" && target === "http://opening-stream.test/jazz/apps/a1/ws") {
+          return new Response("Upgrade to a WebSocket", { status: 426 });
+        }
+        if (init?.method === "POST" && target === streamUrl) {
+          streamPosts += 1;
+          if (streamPosts === 2) {
+            await new Promise<void>((resolve) => (releaseThird = resolve));
+          }
+          return openStreamResponse(`r5-${streamPosts}`);
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const upgrades = { mode: "fail" as "fail" | "hang" | "open", made: 0 };
+    const Socket = httpStreamFallbackWebSocket(switchableNative(upgrades));
+    for (let attempt = 1; attempt < UPGRADE_FAILURES_BEFORE_STREAM; attempt++) {
+      expect(await outcome(new Socket(url))).toBe("closed");
+    }
+    const first = new Socket(url);
+    expect(await outcome(first)).toBe("open");
+    const firstClose = closeOf(first);
+
+    // Just before the trial, another session starts; its stream is still
+    // opening when the trial gets through.
+    await vi.advanceTimersByTimeAsync(IN_BETWEEN_STREAM_RETRY_MS - 1);
+    const late = new Socket(url);
+    const lateOpened = outcome(late);
+    const lateClose = closeOf(late);
+    expect(streamPosts).toBe(2);
+    upgrades.mode = "open";
+    await vi.advanceTimersByTimeAsync(1 + SOCKET_OPEN_DEADLINE_MS);
+    expect(firstClose.close?.code).toBe(1012);
+    expect(lateClose.close).toBeUndefined();
+
+    // Its stream opens, and ends at once, so it reconnects as a socket.
+    releaseThird();
+    expect(await lateOpened).toBe("open");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lateClose.close).toEqual({
+      code: 1012,
+      reason: "reconnect: WebSocket upgrades get through again",
+    });
+  });
+
+  it("spreads the wait before a socket is tried, never past its length", async () => {
+    vi.useFakeTimers();
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    const shortenedBy = (wait: number) => Math.floor(0.5 * IN_BETWEEN_STREAM_RETRY_JITTER * wait);
+    const url = "ws://jittered.test/jazz/apps/a1/ws";
+    vi.stubGlobal("fetch", backendThatUpgrades("jittered.test", url, "r6"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const upgrades = { mode: "fail" as "fail" | "hang" | "open", made: 0 };
+    const Socket = httpStreamFallbackWebSocket(switchableNative(upgrades));
+    for (let attempt = 1; attempt < UPGRADE_FAILURES_BEFORE_STREAM; attempt++) {
+      expect(await outcome(new Socket(url))).toBe("closed");
+    }
+    const stream = new Socket(url);
+    expect(await outcome(stream)).toBe("open");
+    const made = upgrades.made;
+
+    const first = IN_BETWEEN_STREAM_RETRY_MS - shortenedBy(IN_BETWEEN_STREAM_RETRY_MS);
+    expect(first).toBeLessThan(IN_BETWEEN_STREAM_RETRY_MS);
+    await vi.advanceTimersByTimeAsync(first - 1);
+    expect(upgrades.made).toBe(made);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(upgrades.made).toBe(made + 1);
+
+    // The doubled wait is spread the same way.
+    const second = 2 * IN_BETWEEN_STREAM_RETRY_MS;
+    await vi.advanceTimersByTimeAsync(second - shortenedBy(second) - 1);
+    expect(upgrades.made).toBe(made + 1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(upgrades.made).toBe(made + 2);
+    stream.close();
   });
 
   it("keeps the stream for good where the backend says it can't upgrade", async () => {

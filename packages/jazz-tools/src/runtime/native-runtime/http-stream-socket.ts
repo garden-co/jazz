@@ -295,6 +295,18 @@ const streamEndpoints = new Set<string>();
  */
 export const IN_BETWEEN_STREAM_RETRY_MS = 5 * 60_000;
 export const IN_BETWEEN_STREAM_RETRY_MAX_MS = 60 * 60_000;
+/**
+ * Each wait is shortened by up to this share of it, at random, so clients
+ * that fell back together (a core restarting under many of them) don't all
+ * try their sockets at the same moment. A wait is so never longer than
+ * {@link IN_BETWEEN_STREAM_RETRY_MS} at first, nor than the cap later.
+ */
+export const IN_BETWEEN_STREAM_RETRY_JITTER = 0.2;
+
+/** When to try a socket again, `wait` from now, less the jitter. */
+function retryAtAfter(wait: number): number {
+  return Date.now() + wait - Math.floor(Math.random() * IN_BETWEEN_STREAM_RETRY_JITTER * wait);
+}
 
 /** Endpoints on the stream because upgrades didn't get through, with when to try a socket again. */
 const inBetweenStreams = new Map<
@@ -573,11 +585,14 @@ export function httpStreamFallbackWebSocket(
     }
 
     private openStream(): void {
+      // Taken now, not once the stream opens: a trial may get through (and
+      // end the entry) while this stream's opening request is in flight.
+      const inBetween = inBetweenStreams.get(this.url);
       const stream = new HttpStreamSocket(this.url, request);
       let opened = false;
       stream.addEventListener("open", () => {
         opened = true;
-        this.retrySocketLater(stream);
+        this.retrySocketLater(stream, inBetween);
       });
       stream.addEventListener("close", () => {
         clearTimeout(this.retryTimer);
@@ -598,12 +613,23 @@ export function httpStreamFallbackWebSocket(
      * beside the stream, which keeps syncing meanwhile. A socket that opens
      * is closed at once, and so is the stream: the client reconnects, as a
      * socket now. One that doesn't leaves the stream, for twice as long.
+     * `entry` is the endpoint's in `inBetweenStreams` when the stream was
+     * opened: a stream that opens after a trial got through ends at once.
      */
-    private retrySocketLater(stream: HttpStreamSocket): void {
+    private retrySocketLater(
+      stream: HttpStreamSocket,
+      entry: NonNullable<ReturnType<typeof inBetweenStreams.get>> | undefined,
+    ): void {
       const url = this.url;
-      const entry = inBetweenStreams.get(url);
       if (!entry) return;
       const reconnect = () => stream.close(1012, "reconnect: WebSocket upgrades get through again");
+      if (entry.through) {
+        // After the open event has reached the client, as any close does.
+        queueMicrotask(() => {
+          if (stream.readyState === 1) reconnect();
+        });
+        return;
+      }
       clearTimeout(this.retryTimer);
       this.retryTimer = setTimeout(
         () => {
@@ -612,15 +638,17 @@ export function httpStreamFallbackWebSocket(
           if (entry.through) return reconnect();
           if (inBetweenStreams.get(url) !== entry) return;
           // One trial at a time; and the wait may have grown since this was set.
-          if (entry.trying || Date.now() < entry.retryAt) return this.retrySocketLater(stream);
+          if (entry.trying || Date.now() < entry.retryAt) {
+            return this.retrySocketLater(stream, entry);
+          }
           entry.trying = true;
           void trySocket(native, url).then((through) => {
             entry.trying = false;
             if (inBetweenStreams.get(url) !== entry) return;
             if (!through) {
               entry.wait = Math.min(entry.wait * 2, IN_BETWEEN_STREAM_RETRY_MAX_MS);
-              entry.retryAt = Date.now() + entry.wait;
-              if (stream.readyState === 1) this.retrySocketLater(stream);
+              entry.retryAt = retryAtAfter(entry.wait);
+              if (stream.readyState === 1) this.retrySocketLater(stream, entry);
               return;
             }
             entry.through = true;
@@ -669,7 +697,7 @@ export function httpStreamFallbackWebSocket(
               void rememberStreamEndpoint(this.url);
             } else {
               inBetweenStreams.set(this.url, {
-                retryAt: Date.now() + IN_BETWEEN_STREAM_RETRY_MS,
+                retryAt: retryAtAfter(IN_BETWEEN_STREAM_RETRY_MS),
                 wait: IN_BETWEEN_STREAM_RETRY_MS,
                 trying: false,
               });
