@@ -317,15 +317,15 @@ impl Device {
     }
 }
 
-/// Contract: a client over a link that negotiated the stage writes
-/// nothing until the core's stage has arrived; under `accept` it writes no
-/// `rotate-keys` successor (members on older releases do not follow it);
-/// once the core tells `unpublished-only`, a published account moves its
-/// key to X-Wing in a new epoch.
+/// Contract: no `rotate-keys` successor under `accept` (members on older
+/// releases do not follow it), whether the core's host set it or the core
+/// tells `accept` for want of one; once the core tells
+/// `unpublished-only`, a published account moves its key to X-Wing in a new
+/// epoch.
 ///
 /// ```text
-/// laptop (no stage yet) ──bootstrap──✗ not-observed, nothing written
-/// core ──stage: accept──► laptop ──bootstrap──► root epoch, X25519 account key, no successor
+/// laptop ──bootstrap──► root epoch, X25519 account key, no successor
+/// core ──stage: accept──► laptop: no successor
 /// core ──stage: unpublished-only──► laptop ──rotate-keys──► epoch 2, X-Wing account key
 /// ```
 #[test]
@@ -339,18 +339,9 @@ fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
         1,
         EncryptionSettings::default(),
     );
-    let error = drive(
-        &server,
-        &[&laptop.db],
-        laptop.client.ensure_account(&laptop.db),
-    )
-    .expect_err("no stage, no write");
-    assert!(
-        matches!(&error, jazz_e2ee_client::ClientError::Database(error)
-            if error.code == jazz::db::ErrorCode::NotObserved),
-        "{error:?}"
-    );
-    assert_eq!(count(&server, "__e2ee_device_requests"), 0);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
 
     server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
     pump(&server, &laptop.db);
@@ -502,53 +493,6 @@ fn under_refuse_a_new_account_starts_with_an_x_wing_key() {
     assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
     laptop.status(&server, &[]);
     assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
-    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
-}
-
-/// Contract: a client writes nothing until the core's stage has arrived.
-/// A client that starts cold, with no stage held, and reads the account
-/// before the stage reaches it stages its bootstrap again under the stage
-/// once it has: under `refuse`, the first epoch has an X-Wing account key
-/// and no rotation follows.
-///
-/// ```text
-/// core (stage: refuse) ◄──read── laptop (no stage yet) ──bootstrap──✗
-/// core ──stage: refuse──► laptop ──bootstrap──► epoch 1, X-Wing account key
-/// ```
-#[test]
-fn a_client_without_the_stage_yet_writes_under_the_stage_once_it_arrives() {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
-    let alice = account(0xb7);
-    let laptop = Device::open(
-        &server,
-        alice,
-        Rc::new(MemoryStore::new()),
-        1,
-        EncryptionSettings::default(),
-    );
-    let cut = server.accepted_through();
-    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
-        unpublished_from: cut,
-        from: cut,
-    });
-    // No pump: the stage reaches the laptop during its first read.
-    assert_eq!(laptop.db.encryption_stage(), None);
-    assert_eq!(laptop.db.upstream_sends_encryption_stage(), Some(true));
-    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
-    laptop.status(&server, &[]);
-    // One account key, X-Wing: none was staged under `accept`.
-    let mechanisms = laptop
-        .client
-        .with_account(|account| {
-            account
-                .public
-                .account_keys
-                .iter()
-                .map(|key| key.row.mechanism.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap();
-    assert_eq!(mechanisms, [xwing::MECHANISM.id]);
     assert_eq!(count(&server, "__e2ee_account_successors"), 0);
 }
 
