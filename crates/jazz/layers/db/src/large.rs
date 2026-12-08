@@ -26,7 +26,7 @@
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::storage::Cell as ValueRef;
@@ -690,10 +690,33 @@ struct State {
     /// The batch of chunk-store work that is out, if one is: one at a
     /// time, so a delete never overtakes the put it undoes.
     batch: Option<u64>,
+    /// Descriptors whose edit tail replayed here in full, so are valid:
+    /// by the digest of their tail base, then tail length, the digests of
+    /// base and tail ([`lv::edit_tail_digests`]). A later descriptor that
+    /// extends one replays only its own further edits
+    /// ([`Chunks::validated_prefix`]).
+    validated_tails: HashMap<[u8; 32], HashMap<usize, HashSet<[u8; 32]>>>,
+    /// How many digests `validated_tails` holds.
+    validated_count: usize,
     /// Counts fetches answered (installed or failed) and failures
     /// forgotten: a read that waited on offloaded nodes may answer now.
     answered: u64,
+    /// Nodes' logical hashes as reads computed them, by object hash, with
+    /// the format version and kind each was decoded as. A node's logical
+    /// hash is a function of its bytes, so each later read is handed it
+    /// ([`ChunkInputs::install_logical_hash`]) and still checks it against
+    /// what the node's parent expects, without hashing the node again.
+    logical: HashMap<[u8; 32], Vec<(u8, LargeValueKind, lv::ContentHash)>>,
 }
+
+/// The most tail digests [`State::validated_tails`] keeps (32 bytes
+/// each); past it they are all dropped, and validations replay from their
+/// tail bases again until they refill.
+const VALIDATED_TAILS_MAX: usize = 1 << 16;
+
+/// The most nodes [`State::logical`] keeps logical hashes for (about 100
+/// bytes each); past it they are all dropped, and reads hash nodes again.
+const LOGICAL_HASHES_MAX: usize = 1 << 16;
 
 /// Where a node's verified bytes are.
 enum Local {
@@ -757,10 +780,115 @@ impl Chunks {
                 failed: BTreeMap::new(),
                 batch: None,
                 answered: 0,
+                validated_tails: HashMap::new(),
+                validated_count: 0,
+                logical: HashMap::new(),
             }),
             store,
             host_io,
         })
+    }
+
+    /// How many leading edits of `value`'s tail need no replay: the longest
+    /// prefix that, with `value`'s tail base, was the whole tail of a
+    /// descriptor noted valid here ([`Self::note_validated_tail`]). 0 when
+    /// there is none. Digests are computed outside the cache's lock.
+    pub(crate) fn validated_prefix(&self, value: &LargeValueRef) -> usize {
+        let Ok((base, _)) = lv::edit_tail_digests(value, |_, _| false) else {
+            return 0;
+        };
+        let lengths: BTreeSet<usize> = {
+            let state = self.state.lock().expect("chunk cache");
+            match state.validated_tails.get(&base) {
+                Some(lengths) => lengths.keys().copied().collect(),
+                None => return 0,
+            }
+        };
+        let Ok((_, prefixes)) = lv::edit_tail_digests(value, |_, length| lengths.contains(&length))
+        else {
+            return 0;
+        };
+        let state = self.state.lock().expect("chunk cache");
+        let Some(known) = state.validated_tails.get(&base) else {
+            return 0;
+        };
+        prefixes
+            .iter()
+            .rev()
+            .find(|(length, digest)| known.get(length).is_some_and(|set| set.contains(digest)))
+            .map_or(0, |(length, _)| *length)
+    }
+
+    /// Note that `value` is valid: its tail replayed here over its
+    /// authenticated tree. Only the authority asks
+    /// [`Self::validated_prefix`].
+    pub(crate) fn note_validated_tail(&self, value: &LargeValueRef) {
+        let length = value.edit_tail.len();
+        if length == 0 {
+            return;
+        }
+        let Ok((base, prefixes)) = lv::edit_tail_digests(value, |_, at| at == length) else {
+            return;
+        };
+        let Some(&(_, digest)) = prefixes.last() else {
+            return;
+        };
+        let mut state = self.state.lock().expect("chunk cache");
+        if state.validated_count >= VALIDATED_TAILS_MAX {
+            state.validated_tails.clear();
+            state.validated_count = 0;
+        }
+        let new = state
+            .validated_tails
+            .entry(base)
+            .or_default()
+            .entry(length)
+            .or_default()
+            .insert(digest);
+        if new {
+            state.validated_count += 1;
+        }
+    }
+
+    /// Note `next`, made by replaying one edit over `held`, as valid only
+    /// when `held` itself was proven here: its tail is empty (its tree is
+    /// checked wherever it is stored) or was replayed here. A cell stored
+    /// without a replay so never vouches for an extension of it.
+    pub(crate) fn note_derived_tail(&self, held: &LargeValueRef, next: &LargeValueRef) {
+        if self.validated_prefix(held) == held.edit_tail.len() {
+            self.note_validated_tail(next);
+        }
+    }
+
+    /// Hand a read the logical hashes earlier reads computed for the node
+    /// it is about to install.
+    fn hand_in_logical_hashes(&self, request: &ChunkRequest, inputs: &mut ChunkInputs) {
+        let state = self.state.lock().expect("chunk cache");
+        for &(format, kind, hash) in state
+            .logical
+            .get(&request.object_hash)
+            .into_iter()
+            .flatten()
+        {
+            inputs.install_logical_hash((request.clone(), format, kind), hash);
+        }
+    }
+
+    /// Keep the logical hashes a read computed, for later reads.
+    fn keep_logical_hashes(&self, fresh: Vec<(lv::LogicalKey, lv::ContentHash)>) {
+        if fresh.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().expect("chunk cache");
+        for ((request, format, kind), hash) in fresh {
+            if state.logical.len() >= LOGICAL_HASHES_MAX {
+                state.logical.clear();
+            }
+            let known = state.logical.entry(request.object_hash).or_default();
+            if !known.iter().any(|&(f, k, _)| f == format && k == kind) {
+                known.push((format, kind, hash));
+            }
+        }
     }
 
     /// Cache a node the open transaction wrote.
@@ -1277,7 +1405,10 @@ impl Chunks {
         let mut inputs = ChunkInputs::default();
         loop {
             match attempt(&mut inputs) {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.keep_logical_hashes(inputs.take_fresh_logical_hashes());
+                    return Ok(value);
+                }
                 Err(AttemptError::LargeValue(error)) => return Err(corrupt(error)),
                 Err(AttemptError::Blocked) => {
                     let mut absent = Vec::new();
@@ -1287,6 +1418,7 @@ impl Chunks {
                         match self.get(&request).await? {
                             Local::Found(bytes) => {
                                 read(bytes.len());
+                                self.hand_in_logical_hashes(&request, &mut inputs);
                                 inputs.install_verified_chunk(request, bytes)
                             }
                             Local::Absent if self.is_refused(&request) => any_refused = true,
@@ -2169,12 +2301,17 @@ pub(crate) async fn admit<Driver: SqlConnection + Send>(
         }
     }
     if !value.edit_tail.is_empty() {
+        // A tail extending one already replayed here replays only its
+        // further edits: an editor's write adds one edit to the value it
+        // read, which this store admitted or derived.
+        let from = chunks.validated_prefix(value);
         chunks
             .run_reading(
-                |inputs| lv::validate_edit_tail_attempt(value, inputs),
+                |inputs| lv::validate_edit_tail_from_attempt(value, from, inputs),
                 lv::record_finalize_validation_bytes,
             )
             .await?;
+        chunks.note_validated_tail(value);
     }
     Ok(())
 }
@@ -2754,6 +2891,55 @@ mod tests {
         let chunks = Chunks::new(None, None, false);
         crate::options::block_on(conn.execute_batch(DDL)).unwrap();
         (conn, chunks)
+    }
+
+    /// Unit test, not black box: on an authority every stored large cell
+    /// passes `admit` or is derived from one, so no public path stores a
+    /// tail that was never replayed. The guard that keeps such a cell from
+    /// vouching for its extension is checked here directly.
+    ///
+    /// ```text
+    /// held (tail never replayed) ── one edit ──► next: not noted
+    /// held (tail replayed)       ── one edit ──► next: noted, extensions resume after it
+    /// ```
+    #[test]
+    fn a_derived_tail_is_noted_only_over_a_proven_one() {
+        let (_conn, cache) = chunks();
+        let text = text(7, 4096);
+        let prepared = lv::prepare(LargeValueKind::String, &text).unwrap();
+        let edit = |value: &LargeValueRef, at: u64| {
+            let mut inputs = ChunkInputs::default();
+            for chunk in &prepared.staged_chunks {
+                inputs.install_chunk(
+                    ChunkRequest {
+                        object_hash: chunk.node_ref.object_hash.0,
+                    },
+                    chunk.encoded.clone().into(),
+                );
+            }
+            match lv::replace_tail_attempt(value, at, 0, b"x".to_vec(), &mut inputs).unwrap() {
+                lv::TailOutcome::Updated(next) => next,
+                lv::TailOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+            }
+        };
+        let held = edit(&prepared.value_ref, 10);
+        let next = edit(&held, 20);
+        let extended = edit(&next, 30);
+
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 0, "held was never proven");
+        assert_eq!(cache.validated_prefix(&extended), 0);
+
+        cache.note_validated_tail(&held);
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 2);
+        assert_eq!(cache.validated_prefix(&extended), 2, "resumes after next");
+
+        // An empty tail is a checked tree.
+        let (_conn, fresh) = chunks();
+        let first = edit(&prepared.value_ref, 10);
+        fresh.note_derived_tail(&prepared.value_ref, &first);
+        assert_eq!(fresh.validated_prefix(&first), 1);
     }
 
     /// A reopened store learns its large-capable columns from the

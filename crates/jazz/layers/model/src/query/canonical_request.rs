@@ -459,6 +459,10 @@ fn canonical_query_bytes_for_schema(
         put_keys(&mut bytes, &aggregate.aggregates, canonical_aggregate_key);
         put_opt_str(&mut bytes, aggregate.group_by.as_deref());
     }
+    if let Some(cursor) = &query.after {
+        bytes.push(b'C');
+        put_named_values(&mut bytes, cursor)?;
+    }
     if query.limit.is_some() || query.offset != 0 {
         bytes.push(b'p');
         match query.limit {
@@ -529,13 +533,18 @@ fn canonical_binding_bytes(
 ) -> Result<Vec<u8>, QueryError> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"jazz-binding-v0");
-    put_len(&mut bytes, values.len());
-    for (name, value) in values {
-        put_str(&mut bytes, name);
-        validate_binding_value(value)?;
-        put_value(&mut bytes, value);
-    }
+    put_named_values(&mut bytes, values)?;
     Ok(bytes)
+}
+
+fn put_named_values(bytes: &mut Vec<u8>, values: &BTreeMap<String, Value>) -> Result<(), QueryError> {
+    put_len(bytes, values.len());
+    for (name, value) in values {
+        put_str(bytes, name);
+        validate_binding_value(value)?;
+        put_value(bytes, value);
+    }
+    Ok(())
 }
 
 /// Binding identities encode with the same tags as query literals, but only

@@ -48,8 +48,6 @@ Know these before you choose Rivet:
   gracefully, is back in under a second. If the core process is killed instead, Rivet takes about
   13 to 20 seconds in our tests to notice and restart the actor, and requests wait until then. Stop
   the core with `SIGTERM` when you can.
-- **You build the core from source.** `jazz-rivet` is installed with `cargo install`, which needs a
-  Rust toolchain. There are no prebuilt binaries yet.
 
 ## Running Jazz locally
 
@@ -140,41 +138,29 @@ Use the same HTTP server as in local development. Set `JAZZ_RIVET_ENDPOINT` to t
 
 ### Package both processes
 
-Add a Rust build stage to your app’s Dockerfile. Replace `<jazz-tools-version>` with the version installed in the TypeScript app.
+Use the Jazz Rivet base image in your Dockerfile’s final stage. Choose the tag that matches your installed `jazz-tools` version. The image includes Node 24 on Debian Bookworm and the compiled Linux x64 Jazz core.
+
+For example, an app with a runnable `server.mjs` can use:
 
 ```dockerfile
-FROM rust:1.100.0-bookworm AS jazz-core
-RUN apt-get update && apt-get install -y --no-install-recommends clang cmake
-RUN cargo install --locked --root /opt/jazz "jazz-rivet@<jazz-tools-version>"
+FROM ghcr.io/garden-co/jazz-rivet:<jazz-tools-version>
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY . .
+CMD ["node", "server.mjs"]
 ```
 
-The container has one entry point for both commands. Save this as `start.sh`, replacing `node server.mjs` with your HTTP server’s start command. The script forwards shutdown signals and stops the other process if either exits.
+Set `CMD` to your backend’s usual startup command. Keep the base image’s `ENTRYPOINT`: it starts both the core and your command, forwards shutdown signals, and stops the other process if either exits.
 
-```bash
-#!/usr/bin/env bash
-jazz-rivet &
-core=$!
-node server.mjs &
-backend=$!
+#### Use your own base image
 
-shutdown() {
-  kill -TERM "$backend" "$core" 2>/dev/null || true
-  wait "$backend" "$core" 2>/dev/null || true
-}
-trap 'shutdown; exit 0' TERM INT
-wait -n
-status=$?
-shutdown
-exit "$status"
-```
+You can keep your existing Dockerfile and install the Jazz core in your final image as `/usr/local/bin/jazz-rivet`. Choose the version that matches your app’s `jazz-tools` dependency.
 
-In the final Node stage, after installing your app (including `ws`) and building its server, copy in the executable and the startup script.
+- **Linux x64 (glibc)** — Download `jazz-rivet-linux-x64` and `jazz-rivet-linux-x64.sha256` from the matching [Jazz release](https://github.com/garden-co/jazz/releases).
+- **Other architectures** — Build the `jazz-rivet` crate from source for your target architecture with cargo.
 
-```dockerfile
-COPY --from=jazz-core /opt/jazz/bin/jazz-rivet /usr/local/bin/jazz-rivet
-COPY --chmod=755 start.sh /usr/local/bin/start-jazz
-ENTRYPOINT ["/usr/local/bin/start-jazz"]
-```
+Your container’s entrypoint should start both `jazz-rivet` and your backend, forward shutdown signals to both, and stop the remaining process if either exits.
 
 ### Deploy the app image
 

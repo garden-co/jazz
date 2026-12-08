@@ -48,6 +48,58 @@ describe("createDb in-memory driver", () => {
       (error: unknown) => nativeCoreErrorCode(error) ?? String(error),
     );
 
+  it("resumes after the last row inside a tied rank, even after its deletion", async () => {
+    const tasks = testApp({
+      tables: { tasks: { columns: { rank: "int" }, indexes: ["rank"] } },
+    }).tasks;
+    db = await createDb({
+      ...(await localAccountConfig("in-memory-after-test")),
+      driver: { type: "memory" },
+    });
+    for (const rank of [2, 2, 2, 2, 1]) db.insert(tasks, { rank });
+    const ordered = tasks.orderBy("rank", "desc");
+    const all = await db.all(ordered);
+    const first = await db.all(ordered.limit(2));
+    const last = first[1]!;
+    const next = ordered.after(last).limit(2);
+    await db.delete(tasks, last.id).wait({ tier: "local" });
+    expect(await db.all(next)).toEqual(all.slice(2, 4));
+    expect(await db.all(ordered.after(all[4]!))).toEqual([]);
+    expect(() => ordered.after({ id: last.id })).toThrow(/rank/);
+    let ids: string[] = [];
+    const stop = db.subscribe(next, {
+      onUpdate: (rows) => {
+        ids = rows.map((row) => row.id);
+      },
+    });
+    try {
+      await expect.poll(() => ids).toEqual(all.slice(2, 4).map((row) => row.id));
+      await db.update(tasks, all[2]!.id, { rank: 3 }).wait({ tier: "local" });
+      await expect.poll(() => ids).toEqual(all.slice(3).map((row) => row.id));
+    } finally {
+      stop();
+    }
+  });
+
+  it("resumes from nullable text in both directions", async () => {
+    const { tasks } = testApp({
+      tables: { tasks: { columns: { label: "string?" }, indexes: ["label"] } },
+    });
+    db = await createDb({
+      ...(await localAccountConfig("in-memory-cursor-null")),
+      driver: { type: "memory" },
+    });
+    for (const label of [null, null, "a", "a", "z"]) db.insert(tasks, { label });
+    for (const direction of ["asc", "desc"] as const) {
+      const query = tasks.orderBy("label", direction);
+      const rows = await db.all(query);
+      expect(rows).toHaveLength(5);
+      for (const [i, row] of rows.entries()) {
+        expect(await db.all(query.after(row).limit(2))).toEqual(rows.slice(i + 1, i + 3));
+      }
+    }
+  });
+
   it("leaves operator and orderBy checks to the engine, which refuses them by code", async () => {
     db = await createDb({
       ...(await localAccountConfig("in-memory-operator-checks-test")),
