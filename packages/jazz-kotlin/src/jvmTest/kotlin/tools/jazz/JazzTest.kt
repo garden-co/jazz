@@ -14,6 +14,8 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.builtins.serializer
 import kotlin.test.Test
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -66,6 +68,17 @@ class JazzTest {
     private suspend fun open(fake: FakeNative = FakeNative()): Jazz {
         Jazz.opener = Native.Opener { fake }
         return Jazz.open("{}", JazzConfig())
+    }
+
+    @Test
+    fun cursor_preserves_null_and_bigint_order_values() {
+        val base = Items.orderBy(Items.note.asc()).limit(1)
+        val last = Item("first", "task", 1.0, ItemKind.C, big = Long.MAX_VALUE)
+        val cursor = base.after(last).toJsonObject().getValue("cursor").jsonObject
+        assertEquals("first", (cursor.getValue("id") as JsonPrimitive).content)
+        assertEquals(JsonNull, cursor.getValue("note"))
+        assertEquals(JsonPrimitive(Long.MAX_VALUE.toString()), cursor.getValue("big"))
+        assertTrue("cursor" !in base.toJsonObject())
     }
 
     @Test
