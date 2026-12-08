@@ -1217,6 +1217,10 @@ impl Transport for SessionTransport {
     fn features(&self) -> jazz::wire::WireFeatures {
         self.0.features.get()
     }
+
+    fn features_known(&self) -> bool {
+        true
+    }
 }
 
 /// What the store's catalogue admitted, read from its rows (see

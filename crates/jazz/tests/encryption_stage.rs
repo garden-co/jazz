@@ -114,6 +114,10 @@ struct Pipe {
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     log: Option<Rc<RefCell<Vec<SyncMessage>>>>,
     features: WireFeatures,
+    /// Whether it reports `features` as known
+    /// ([`Transport::features_known`]); false, as a binding that never
+    /// reports them.
+    known: bool,
 }
 
 impl Transport for Pipe {
@@ -131,6 +135,10 @@ impl Transport for Pipe {
 
     fn features(&self) -> WireFeatures {
         self.features
+    }
+
+    fn features_known(&self) -> bool {
+        self.known
     }
 }
 
@@ -161,6 +169,12 @@ impl Link {
 }
 
 fn connect(server: &Db, client: &Db, features: WireFeatures) -> Link {
+    connect_reporting(server, client, features, true)
+}
+
+/// [`connect`], with the client side reporting its features as known or
+/// not.
+fn connect_reporting(server: &Db, client: &Db, features: WireFeatures, known: bool) -> Link {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let sent = Rc::new(RefCell::new(Vec::new()));
@@ -169,6 +183,7 @@ fn connect(server: &Db, client: &Db, features: WireFeatures) -> Link {
         inbound: down.clone(),
         log: None,
         features,
+        known,
     })));
     server
         .accept_subscriber(
@@ -177,6 +192,7 @@ fn connect(server: &Db, client: &Db, features: WireFeatures) -> Link {
                 inbound: up,
                 log: Some(sent.clone()),
                 features,
+                known: true,
             }),
             alice(),
         )
@@ -529,4 +545,23 @@ fn an_undecodable_stored_stage_reads_as_refuse() {
             .into()
         )
     );
+}
+
+/// A relay whose upstream link never reported its features (a binding
+/// that forgot to) is not taken for one whose upstream predates the stage:
+/// it tells its own sessions nothing, so a client behind it writes nothing
+/// as if told `accept`. Fails closed.
+#[test]
+fn a_relay_whose_upstream_never_reported_its_features_tells_nothing() {
+    let server = authority();
+    let relay = open(0x03, alice());
+    let tab = open(0x04, alice());
+    block_on(tab.set_non_durable_client());
+    let tab_link = connect(&relay, &tab, current_wire_features());
+    let _upstream = connect_reporting(&server, &relay, jazz::wire::FEATURE_NONE, false);
+    pump(&[&server, &relay, &tab]);
+    assert_eq!(relay.upstream_sends_encryption_stage(), None);
+    assert_eq!(tab_link.stages(), []);
+    assert_eq!(tab.encryption_stage(), None);
+    assert_eq!(tab.upstream_sends_encryption_stage(), Some(true));
 }
