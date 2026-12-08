@@ -363,6 +363,15 @@ mod tests {
 
     fn open_registry<C: SqlConnection + Send>(storage: Storage<C>) -> Storage<C> {
         jazz::db::block_on(accounts::open(&storage)).unwrap();
+        // These tests sign device accounts in with Ed25519 alone, which a new
+        // app's first founding would answer with "refuse": keep "accept", as
+        // an app keeping older clients sets it.
+        jazz::db::block_on(crate::portable::device_account_keys::set_classical_keys(
+            &storage,
+            crate::portable::device_account_keys::ClassicalKeys::Accept,
+            true,
+        ))
+        .unwrap();
         storage
     }
 
