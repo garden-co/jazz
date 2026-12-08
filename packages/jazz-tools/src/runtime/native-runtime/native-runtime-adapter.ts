@@ -1377,18 +1377,21 @@ export class NativeRuntimeAdapter implements Runtime {
     if (!state.handle) {
       const owner = this.ownerRuntime;
       const native = state.native;
-      // Each call first tells the runtime the link as it is now: a native
-      // host's link is seen only by asking, and a call made just after it
-      // came up would otherwise find the runtime offline.
+      // On a native host each call first tells the runtime the link as it
+      // is now: that link is seen only by asking, and a call made just
+      // after it came up would otherwise find the runtime offline. Other
+      // hosts tell the runtime of each change of their link as it happens.
       state.handle = state.createHandle(
-        {
-          encryptionCall: (op, args) => {
-            owner.signalEncryptionOnline();
-            return native.encryptionCall(op, args);
-          },
-          takeEncryptionReports: () => native.takeEncryptionReports(),
-          encryptionState: () => native.encryptionState(),
-        },
+        owner.db?.nativeConnectionStatus
+          ? {
+              encryptionCall: (op, args) => {
+                owner.signalEncryptionOnline();
+                return native.encryptionCall(op, args);
+              },
+              takeEncryptionReports: () => native.takeEncryptionReports(),
+              encryptionState: () => native.encryptionState(),
+            }
+          : native,
         state.serving.onStateChange,
       );
       if (this.ownerRuntime.closed) state.handle.stop();
