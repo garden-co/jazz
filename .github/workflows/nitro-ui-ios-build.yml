@@ -16,12 +16,12 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Select Xcode 27 (NitroUI needs it)
+      - name: Select the newest Xcode (NitroUI documents Xcode 27; this image may lack it)
         run: |
           set -euo pipefail
           ls -d /Applications/Xcode*.app
-          xcode="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1 || true)"
-          if [[ -z "$xcode" ]]; then echo "::error::No Xcode 27 on this runner image"; exit 1; fi
+          xcode="$(ls -d /Applications/Xcode_2*.app | sort -V | tail -1)"
+          echo "::notice::Using $xcode"
           sudo xcode-select -s "$xcode"
           xcodebuild -version
           xcrun simctl list runtimes
@@ -39,7 +39,8 @@ jobs:
         run: |
           curl -fsSL https://bun.sh/install | bash
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
-      - run: pnpm install --frozen-lockfile
+      - id: deps
+        run: pnpm install --frozen-lockfile
       - name: Build jazz-tools and jazz-rn's JavaScript
         run: |
           pnpm --filter jazz-tools build:react-native
@@ -61,6 +62,6 @@ jobs:
         working-directory: examples/todo-client-localfirst-nitro-ui
         run: pnpm exec nitro-ui ios --build-only
       - name: Typecheck the module against its generated specs
-        if: always()
+        if: always() && steps.deps.outcome == 'success'
         working-directory: crates/jazz-nitro-ui
         run: pnpm typecheck
