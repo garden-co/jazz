@@ -1447,13 +1447,13 @@ mod tests {
                 &core,
                 "encryption-key-counts",
                 BACKEND,
-                serde_json::json!({})
+                serde_json::json!({ "environment": "dev" })
             )
             .await,
             (
                 StatusCode::OK,
                 serde_json::json!({
-                    "total": 0, "published": 0, "unpublished": 0,
+                    "total": 0, "published": 0, "unpublished": 0, "unverified": 0,
                     "classicalKeys": "unpublished-only",
                 })
             )
