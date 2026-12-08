@@ -3,7 +3,9 @@ import {
   clientRegistryUrl,
   deviceOnlyFetch,
   foundingOption,
+  publishOption,
 } from "../accounts/account-manager-core.js";
+import { signsInWithComposite, withAuthorToken } from "../runtime/local-first-sign-in.js";
 import { clientScope } from "../runtime/client-scope.js";
 import { prepareAccountManager, type AccountStore } from "../accounts/persistence.js";
 import type { AppBearer } from "../accounts/enrollment.js";
@@ -42,6 +44,11 @@ export interface AccountManagerOptions {
    * encryption domain), rather than found it under the endpoint offline.
    */
   encrypts?: boolean;
+  /**
+   * Publish a device account's composite key before it signs in, then sign
+   * in with it (the app's session sets it).
+   */
+  publishesKeys?: boolean;
 }
 
 /**
@@ -66,15 +73,25 @@ export async function createNativeAccountManager(
       "createJazzClient from jazz-tools/react-native needs a `store`: an atomic AccountStore ({ read, update }) backed by OS-protected storage. jazz-tools/expo supplies one from expo-secure-store.",
     );
   installNativeRuntimeEntropy(generateSecret);
+  const scope = clientScope(config);
   return prepareAccountManager({
-    appId: clientScope(config),
+    appId: scope,
     registry,
     store: config.store,
     bearer: config.bearer,
     ...(config.serverUrl === null ? { fetch: deviceOnlyFetch } : {}),
     generateSecret: () => formatAuthSecret(generateSecret()),
-    mintToken: (secret, audience) =>
-      mintToken(parseAuthSecret(secret), audience, 3600, Math.floor(Date.now() / 1000)),
+    // Once the identity's key is published, the composite token signs in;
+    // its runtime keeps the Ed25519 twin as its author proof.
+    mintToken: (secret, audience) => {
+      const seed = parseAuthSecret(secret);
+      const now = Math.floor(Date.now() / 1000);
+      const ed25519 = mintToken(seed, audience, 3600, now);
+      return signsInWithComposite(secret, audience)
+        ? withAuthorToken(mintToken(seed, audience, 3600, now, true), ed25519)
+        : ed25519;
+    },
+    ...(options.publishesKeys ? publishOption(config, registry, scope) : {}),
     // An app scoped by its endpoint founds new device accounts under the app
     // id its backend names: the one the app's Node, browser and other native
     // clients encrypt under.

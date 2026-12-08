@@ -9,6 +9,7 @@ pub mod admission;
 pub mod backend_signing_key;
 pub mod catalogue;
 pub mod deployment;
+pub mod device_account_keys;
 pub mod guest;
 pub mod handshake;
 pub mod history;

@@ -10,6 +10,7 @@ import {
   type InspectQuery,
   type InspectRowsAnswer,
   type InspectSessionInfo,
+  type InspectDeviceAccountKeyCounts,
 } from "jazz-tools/inspect";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
@@ -137,17 +138,21 @@ function formatValue(value: unknown): string {
   return stringifyForPresentation(value, undefined, { bigint: "raw" });
 }
 
+interface SessionsAnswer {
+  scope: string;
+  sessions: InspectSessionInfo[];
+  deviceAccountKeyCounts?: InspectDeviceAccountKeyCounts | null;
+}
+
 export function BackendSessions() {
   const backend = useBackendContext();
-  const [answer, setAnswer] = useState<{ scope: string; sessions: InspectSessionInfo[] } | null>(
-    null,
-  );
+  const [answer, setAnswer] = useState<SessionsAnswer | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!backend) return;
     let stopped = false;
     const load = () =>
-      backend.call<{ scope: string; sessions: InspectSessionInfo[] }>({ op: "sessions" }).then(
+      backend.call<SessionsAnswer>({ op: "sessions" }).then(
         (next) => {
           if (!stopped) {
             setAnswer(next);
@@ -171,6 +176,14 @@ export function BackendSessions() {
         that runs as many instances shows only the ones on this instance.
       </p>
       {error ? <p className={styles.error}>{error}</p> : null}
+      {answer?.deviceAccountKeyCounts ? (
+        <p className={styles.note}>
+          Device accounts: {answer.deviceAccountKeyCounts.total}, of which{" "}
+          {answer.deviceAccountKeyCounts.published} published a post-quantum key and{" "}
+          {answer.deviceAccountKeyCounts.unpublished} didn't. Ed25519-only sign-in:{" "}
+          {answer.deviceAccountKeyCounts.classicalKeys}.
+        </p>
+      ) : null}
       {answer && answer.sessions.length === 0 ? <p className={styles.note}>None open.</p> : null}
       {answer && answer.sessions.length > 0 ? (
         <table className={styles.table}>

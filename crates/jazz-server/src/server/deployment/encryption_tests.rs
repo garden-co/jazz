@@ -2366,6 +2366,7 @@ fn the_portable_deploy_refuses_system_tables_without_declarations() {
 #[tokio::test]
 async fn an_encrypting_app_founds_device_accounts_for_its_own_audience_only() {
     let router = router().await;
+    test_support::accept_ed25519_device_accounts(app_id(), &router).await;
     let subject = |n: u8| uuid::Uuid::from_bytes([n; 16]).to_string();
     let other = Some("https://other.example/jazz".to_owned());
     assert_eq!(
@@ -2498,6 +2499,7 @@ async fn an_encrypting_app_admits_a_device_account_founder_of_its_own_audience_o
 #[tokio::test]
 async fn encryption_turned_on_by_a_later_deployment_refuses_foreign_founders_at_once() {
     let router = router().await;
+    test_support::accept_ed25519_device_accounts(app_id(), &router).await;
     let other = Some("https://other.example/jazz".to_owned());
     let (status, deployed) = publish(&router, plain_body()).await;
     assert_eq!(status, StatusCode::OK, "{deployed}");

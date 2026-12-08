@@ -13,6 +13,7 @@
 #[cfg(feature = "sqlite")]
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
+use jazz_types::identity::SelfSignedCheck;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -617,6 +618,8 @@ pub enum OpenAs<'a> {
         founding: Option<&'a str>,
         /// The author it claims.
         claimed_author: &'a str,
+        /// The account's published composite key, for a composite token.
+        published_key: Option<&'a [u8]>,
     },
 }
 
@@ -642,7 +645,8 @@ pub fn verify_self_signed_founded(
     founding: Option<&str>,
     claimed_author: &str,
 ) -> HostResult<AuthorSubject> {
-    verify_self_signed_until(token, app_id, founding, claimed_author).map(|(author, _)| author)
+    verify_self_signed_until(token, app_id, founding, claimed_author, None)
+        .map(|(author, _)| author)
 }
 
 fn now_seconds() -> HostResult<u64> {
@@ -658,14 +662,14 @@ fn verify_self_signed_until(
     app_id: &str,
     founding: Option<&str>,
     claimed_author: &str,
+    published_key: Option<&[u8]>,
 ) -> HostResult<(AuthorSubject, u64)> {
     Ok(
-        jazz_types::identity::verify_client_runtime_author_founded_until_at(
+        jazz_types::identity::verify_client_runtime_author_founded_with_key_until_at(
             token,
-            app_id,
             founding,
             claimed_author,
-            now_seconds()?,
+            &SelfSignedCheck::at(app_id, now_seconds()?).with_key(published_key),
         )?,
     )
 }
@@ -676,12 +680,14 @@ fn verify_device_account(
     proof: &SelfSignedProof,
     claimed_author: &str,
 ) -> HostResult<(AuthorSubject, u64)> {
-    let (author, expires_at) = verify_self_signed_until(
-        &proof.token,
-        &proof.app_id,
-        proof.founding.as_deref(),
-        claimed_author,
-    )?;
+    let (author, expires_at) =
+        jazz_types::identity::verify_client_runtime_author_founded_with_key_until_at(
+            &proof.token,
+            proof.founding.as_deref(),
+            claimed_author,
+            &SelfSignedCheck::at(&proof.app_id, now_seconds()?)
+                .with_key(proof.published_key.as_deref()),
+        )?;
     if author.principal_parts().0 != AuthorSubject::DEVICE_ACCOUNT_ISSUER
         || author.account_id().is_none()
     {
@@ -715,9 +721,10 @@ pub fn open_identity(config: &mut OpenConfig, how: OpenAs<'_>) -> HostResult<(Db
             app_id,
             founding,
             claimed_author,
+            published_key,
         } => {
             config.identity.author =
-                verify_self_signed_founded(token, app_id, founding, claimed_author)?;
+                verify_self_signed_until(token, app_id, founding, claimed_author, published_key)?.0;
             Ok((config.identity.into(), false))
         }
     }
@@ -1123,6 +1130,8 @@ struct SelfSignedProof {
     app_id: String,
     /// The namespace the account was founded in, when not `app_id`.
     founding: Option<String>,
+    /// The account's published composite key, for a composite token.
+    published_key: Option<Vec<u8>>,
     /// The proof's `exp` (Unix seconds), once verified: admission lapses then.
     expires_at: u64,
 }
@@ -1220,11 +1229,32 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         founding: Option<&str>,
         claimed_author: &str,
     ) -> HostResult<()> {
+        self.admit_founded_device_account_session_with_key(
+            token,
+            app_id,
+            founding,
+            claimed_author,
+            None,
+        )
+    }
+
+    /// [`Self::admit_founded_device_account_session`] for a composite sign-in
+    /// token too, checked against `published_key`: the account's published
+    /// composite key, which the backend fetched from the core.
+    pub fn admit_founded_device_account_session_with_key(
+        &self,
+        token: &str,
+        app_id: &str,
+        founding: Option<&str>,
+        claimed_author: &str,
+        published_key: Option<&[u8]>,
+    ) -> HostResult<()> {
         self.require_trusted_backend()?;
         let mut proof = SelfSignedProof {
             token: token.to_owned(),
             app_id: app_id.to_owned(),
             founding: founding.map(str::to_owned),
+            published_key: published_key.map(<[u8]>::to_vec),
             expires_at: 0,
         };
         (_, proof.expires_at) = verify_device_account(&proof, claimed_author)?;
