@@ -1386,7 +1386,9 @@ fn an_unapproved_device_cannot_hide_an_unpublished_one_from_key_counts() {
     let uuid = |id: &str| Value::Uuid(uuid::Uuid::parse_str(id).unwrap());
     let bytes = |b: Vec<u8>| Value::Bytes(b);
     let new_id = || uuid::Uuid::new_v4().to_string();
-    let commit = |rows: Vec<(&str, String, Vec<(&str, Value)>)>| {
+    /// Rows to commit: `(table, id, cells)`.
+    type Rows<'a> = Vec<(&'a str, String, Vec<(&'a str, Value)>)>;
+    let commit = |rows: Rows<'_>| {
         let db = &mallory.db;
         let tx = OpenTransactionId::new();
         jazz::db::block_on(db.begin_serializable(tx)).unwrap();
