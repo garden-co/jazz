@@ -208,6 +208,7 @@
         "$TURBO_ROOT$/crates/jazz-text/**",
         "$TURBO_ROOT$/crates/jazz-cli/**",
         "$TURBO_ROOT$/crates/jazz-compression/**",
+        "$TURBO_ROOT$/crates/jazz-e2ee/**",
         "$TURBO_ROOT$/vendor/ruzstd/**",
         "$TURBO_ROOT$/crates/jazz-otel/**",
         "$TURBO_ROOT$/crates/jazz-server/**",

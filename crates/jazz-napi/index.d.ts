@@ -78,7 +78,7 @@ export declare class JazzCoreSocket {
 }
 
 export declare class JazzServer {
-  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: "accept" | "unpublished-only" | "refuse" }): Promise<JazzServer>
+  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" }): Promise<JazzServer>
   get appId(): string
   get url(): string
   get port(): number

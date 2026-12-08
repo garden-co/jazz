@@ -66,24 +66,69 @@ const PUBLIC_ACCOUNT_TABLES: [&str; 7] = [
 pub(crate) type Subject<'a> = (SubjectKind, &'a str, &'a KeyPair);
 
 /// The keys `subject` still has to publish under `stage` (§2.13), less
-/// those it already wrote a row of: a row that does not count is not
-/// written again.
+/// those it already wrote a row carrying its own derived key of. A row
+/// carrying another key, counting or not, does not stop it writing its
+/// own: only a subject's own key is known before it publishes it, and the
+/// first valid row still counts.
 pub(crate) fn unwritten_keys(
     public: &PublicAccountLedger,
     (kind, id, _): Subject<'_>,
+    own: &PostQuantumKeys,
     published: &SubjectKeys,
     stage: &ClassicalKeys,
 ) -> Vec<Mechanism<'static>> {
     let mut missing = missing_post_quantum_keys(published, stage);
     missing.retain(|mechanism| {
+        let Some(key) = own_key(own, *mechanism) else {
+            return true;
+        };
         !public.commitments.iter().any(|row| {
             row.row.subject_kind == kind
                 && row.row.subject_id == id
                 && row.row.mechanism == mechanism.id
                 && row.row.version == mechanism.version
+                && row.row.commitment == key.bytes
         })
     });
     missing
+}
+
+/// `own`'s public key of `mechanism`.
+fn own_key<'k>(
+    own: &'k PostQuantumKeys,
+    mechanism: Mechanism<'_>,
+) -> Option<&'k jazz_e2ee::agility::PublicKey> {
+    own.pairs()
+        .into_iter()
+        .map(|pair| &pair.public)
+        .find(|key| key.mechanism.as_mechanism() == mechanism)
+}
+
+/// The mechanisms whose counting key for a subject is not the one it
+/// derives (§2.13): it cannot replace them, and signs classically while
+/// its composite key does not count.
+pub(crate) fn mismatched_keys(
+    own: &PostQuantumKeys,
+    published: &SubjectKeys,
+) -> Vec<Mechanism<'static>> {
+    [
+        (post_quantum::SEALING, published.sealing.as_ref()),
+        (post_quantum::SIGNING, published.signing.as_ref()),
+    ]
+    .into_iter()
+    .filter(|(mechanism, counted)| {
+        counted.is_some_and(|counted| Some(&counted.key) != own_key(own, *mechanism))
+    })
+    .map(|(mechanism, _)| mechanism)
+    .collect()
+}
+
+/// Whether `error`, from publishing post-quantum keys or the rotation to
+/// them, is the core rejecting the write (§2.13): a core that refuses
+/// them stops the upgrade for this run. A conflict, or a storage, network
+/// or other failure, is not.
+pub(crate) fn refuses_post_quantum(error: &jazz::db::Error) -> bool {
+    error.code == ErrorCode::WriteRejected && !error.is_conflict()
 }
 
 trait PublicAccountRow: Sized {
@@ -556,12 +601,15 @@ impl E2eeClient {
         self.stage(db, tx, &records.account_key).await
     }
 
-    /// Commits `tx` and waits until the authority accepts it.
+    /// Commits `tx` and waits until the authority accepts it, if `tx` was
+    /// read and staged under the stage the core holds now
+    /// ([`Self::check_stage`]).
     pub(crate) async fn publish(
         &self,
         db: &Db,
         tx: OpenTransactionId,
     ) -> Result<(), jazz::db::Error> {
+        self.check_stage(db)?;
         let receipt = db.commit_serializable_handle(tx).await?;
         db.wait_for_transaction(receipt.0, DurabilityTier::Global)
             .await?;
@@ -752,13 +800,21 @@ impl E2eeClient {
         self.shared.classical_keys.get().unwrap_or_default()
     }
 
-    /// Takes the stage `db`'s core last sent (§2.13). The core's cut is the
-    /// newest position it had accepted when the stage began, and the rule
-    /// holds for rows accepted after it: a record at `cut + 1` on.
+    /// Takes the stage `db`'s core last sent (§2.13), with the stricter
+    /// stages it was lowered from. The core's cut is the newest position
+    /// it had accepted when the stage began, and the rule holds for rows
+    /// accepted after it: a record at `cut + 1` on. A lowered stage held
+    /// through the newest position accepted when it was lowered.
     pub(crate) fn observe_stage(&self, db: &Db) {
         use jazz::db::EncryptionStage;
+        // Taken first: a stage that arrives while this reads makes the
+        // version differ at the write.
+        self.shared
+            .classical_keys_version
+            .set(Some(db.encryption_stage_version()));
+        use jazz_e2ee::protocol::post_quantum::EarlierStage;
         let after = |cut: u64| Position(cut.saturating_add(1));
-        let stage = db.encryption_stage().map(|stage| match stage {
+        let keys = |stage: EncryptionStage| match stage {
             EncryptionStage::Accept => ClassicalKeys::Accept,
             EncryptionStage::UnpublishedOnly { from } => {
                 ClassicalKeys::UnpublishedOnly { from: after(from) }
@@ -770,8 +826,57 @@ impl E2eeClient {
                 unpublished_from: after(unpublished_from),
                 from: after(from),
             },
+        };
+        let stages = db.encryption_stages();
+        let earlier = stages.as_ref().map_or_else(Vec::new, |stages| {
+            stages
+                .earlier
+                .iter()
+                .map(|earlier| EarlierStage {
+                    stage: keys(earlier.stage),
+                    until: after(earlier.through),
+                })
+                .collect()
         });
-        self.shared.classical_keys.set(stage);
+        self.shared
+            .classical_keys
+            .set(stages.map(|stages| keys(stages.current)));
+        *self.shared.earlier_classical_keys.borrow_mut() = earlier;
+    }
+
+    /// Whether this client may write under the stage it last took
+    /// ([`Self::observe_stage`]). A replica whose upstream sends the stage
+    /// (or whose link has not said yet) and that holds none does not know
+    /// it: nothing is written until it arrives (`not-observed`). A replica
+    /// whose core predates the stage writes under `accept`, and an
+    /// authority under the stage its host set. A stage that changed since
+    /// it was taken is taken again, and the write is a conflict, so the
+    /// caller reads and stages again under it.
+    pub(crate) fn check_stage(&self, db: &Db) -> Result<(), jazz::db::Error> {
+        if db.encryption_stages().is_none()
+            && !db.is_authority()
+            && db.upstream_sends_encryption_stage() != Some(false)
+        {
+            return Err(jazz::db::Error::new(
+                ErrorCode::NotObserved,
+                "the core's encryption stage has not arrived yet",
+            ));
+        }
+        if self.shared.classical_keys_version.get() != Some(db.encryption_stage_version()) {
+            self.observe_stage(db);
+            return Err(jazz::db::Error::new(
+                ErrorCode::TransactionConflict,
+                "the core's encryption stage changed while this client read",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The stricter stages the core lowered [`Self::classical_keys`] from.
+    pub(crate) fn earlier_classical_keys(
+        &self,
+    ) -> Vec<jazz_e2ee::protocol::post_quantum::EarlierStage> {
+        self.shared.earlier_classical_keys.borrow().clone()
     }
 
     /// Whether the core sent the stage: a core that predates it refuses
@@ -787,7 +892,7 @@ impl E2eeClient {
     ) -> Result<AccountReplay<'a>, ClientError> {
         Ok(
             AccountReplay::new(public, &self.shared.domain, &self.shared.registry)?
-                .with_stage(self.classical_keys()),
+                .with_stage_history(self.classical_keys(), &self.earlier_classical_keys()),
         )
     }
 
@@ -812,8 +917,19 @@ impl E2eeClient {
         if published.classical_position.is_none() {
             return Ok(false);
         }
+        let stage = self.classical_keys();
+        if published.is_frozen(&stage) {
+            self.shared.event(
+                format!("device-frozen:{}", device.id),
+                Report::DeviceFrozen {
+                    device_id: device.id.clone(),
+                },
+            );
+            return Ok(false);
+        }
         let subject = (SubjectKind::Device, device.id.as_str(), &device.signing);
-        let missing = unwritten_keys(&read.public, subject, &published, &self.classical_keys());
+        self.report_key_mismatches(subject, keys, &published);
+        let missing = unwritten_keys(&read.public, subject, keys, &published, &stage);
         if missing.is_empty() {
             return Ok(false);
         }
@@ -852,10 +968,12 @@ impl E2eeClient {
         Ok(())
     }
 
-    /// Publishes post-quantum key rows or the rotation to them. A refusal
-    /// other than a conflict is reported once and stops this client trying
-    /// again in this run; the account carries on with classical keys.
-    /// Returns whether anything was published or refused.
+    /// Publishes post-quantum key rows or the rotation to them. The core
+    /// rejecting the write ([`refuses_post_quantum`]) is reported once and
+    /// stops this client trying again in this run; the account carries on
+    /// with classical keys. Any other error, a conflict included, is
+    /// returned, and a later read tries again. Returns whether anything was
+    /// published or refused.
     async fn publish_post_quantum(
         &self,
         db: &Db,
@@ -863,11 +981,35 @@ impl E2eeClient {
     ) -> Result<bool, ClientError> {
         match self.publish(db, tx).await {
             Ok(()) => Ok(true),
-            Err(error) if error.is_conflict() => Err(error.into()),
-            Err(error) => {
+            Err(error) if refuses_post_quantum(&error) => {
                 self.post_quantum_refused_by(&error);
                 Ok(true)
             }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Reports, once per run, each mechanism whose counting key for
+    /// `subject` is not the one it derives (§2.13).
+    pub(crate) fn report_key_mismatches(
+        &self,
+        (kind, id, _): Subject<'_>,
+        own: &PostQuantumKeys,
+        published: &SubjectKeys,
+    ) {
+        for mechanism in mismatched_keys(own, published) {
+            self.shared.event(
+                format!(
+                    "post-quantum-key-mismatch:{}:{id}:{}",
+                    kind.as_str(),
+                    mechanism.id
+                ),
+                Report::PostQuantumKeyMismatch {
+                    subject_kind: kind,
+                    subject_id: id.to_owned(),
+                    mechanism: mechanism.id.to_owned(),
+                },
+            );
         }
     }
 
@@ -895,8 +1037,10 @@ impl E2eeClient {
         device: &jazz_e2ee::protocol::account::build::LocalDevice,
         key: &AccountKey,
     ) -> Result<bool, ClientError> {
+        // A frozen device's signature on the rotation would never count.
         if !self.core_knows_classical_keys()
             || self.post_quantum_refused.get()
+            || replay.device_keys(&device.id)?.is_frozen(&state.stage)
             || !replay.needs_key_rotation(state)?
         {
             return Ok(false);
@@ -1089,5 +1233,34 @@ impl AccountWatch {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit test of which publication errors stop the post-quantum upgrade
+    //! for a run: the integration harness cannot make a commit fail with a
+    //! storage or network error between the read and the publication.
+    use super::*;
+
+    /// Contract: only the core rejecting the write stops the upgrade; a
+    /// conflict or a storage, network or protocol failure is retried by a
+    /// later read.
+    #[test]
+    fn only_a_rejected_write_refuses_post_quantum_keys() {
+        let error = |code| jazz::db::Error::new(code, "test");
+        assert!(refuses_post_quantum(&error(ErrorCode::WriteRejected)));
+        for code in [
+            ErrorCode::TransactionConflict,
+            ErrorCode::Storage,
+            ErrorCode::Protocol,
+            ErrorCode::Backpressure,
+            ErrorCode::NotObserved,
+        ] {
+            assert!(!refuses_post_quantum(&error(code)), "{code:?}");
+        }
+        let mut conflict = error(ErrorCode::WriteRejected);
+        conflict.reason = Some(jazz::db::Reason::SerializationConflict);
+        assert!(!refuses_post_quantum(&conflict));
     }
 }

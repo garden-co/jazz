@@ -254,8 +254,14 @@ Each group gives the raw private seed, public key, 64-byte encapsulation input,
 encapsulated key, shared secret and independently calculated HPKE ciphertext
 with tag. The plaintext is the ascending bytes `00` through `1f`, and AAD
 is UTF-8 `Jazz X-Wing v1`. Concatenate the header, `ct` and `ciphertext` to
-reproduce the full envelope. For a derivation fixture, 32 bytes of `2a` as
-IKM give the seed `5a04d37a8c83d373ba07da5cf96806002e3635ad8add42ce6ee9902dfc9a1f27`.
+reproduce the full envelope. The ciphertexts come from
+[`fixtures/e2ee-xwing-v1.py`](fixtures/e2ee-xwing-v1.py), a standard-library
+Python implementation of the RFC 9180 key schedule and RFC 8439
+ChaCha20Poly1305 that takes each draft vector's `ct` and `ss` as `enc` and
+the shared secret. `python3 crates/jazz/SPEC/fixtures/e2ee-xwing-v1.py`
+compares its output with the committed fixture and exits non-zero on a
+difference; with `--write`, it rewrites the `ciphertext` lines instead.
+For a derivation fixture, 32 bytes of `2a` as IKM give the seed `5a04d37a8c83d373ba07da5cf96806002e3635ad8add42ce6ee9902dfc9a1f27`.
 
 The default reader allows both sealing mechanisms. The configured writer
 still selects `jazz.wrap.hpke-x25519` v1; the account protocol seals to a
@@ -355,6 +361,16 @@ dilithium-py 1.4.0 and cryptography 41.0.7 by
 those packages installed, `python3 crates/jazz/SPEC/fixtures/mldsa65-ed25519-v1.py`
 compares its output with the committed fixtures and exits non-zero on a
 difference; given a directory, it writes the two files there instead.
+
+**RFC vector.** [`fixtures/rfc10073-mldsa65-ed25519.txt`](fixtures/rfc10073-mldsa65-ed25519.txt)
+holds the `id-MLDSA65-Ed25519-SHA512` test case of RFC 10073 Appendix E in
+hex: `pk`, `sk`, and the signatures `s` (empty context) and `sWithContext`
+(context `The lethargic, colorless dog sat beneath the energetic, stationary
+fox.`) over `The quick brown fox jumps over the lazy dog.`. The test
+`rfc10073_mldsa65_ed25519_vector` runs Jazz's construction with those
+contexts in place of H: `sk` must yield `pk`, both signatures must verify,
+and Jazz's own signatures must verify and match the RFC's deterministic
+Ed25519 components byte for byte.
 
 ## Mechanism agility
 

@@ -22,7 +22,7 @@ use jazz_e2ee::protocol::account::{
 };
 use jazz_e2ee::protocol::derive::{RecoveryKeys, RecoverySecret};
 use jazz_e2ee::protocol::error::{ProtocolError, RefusalCode};
-use jazz_e2ee::protocol::post_quantum::{ClassicalKeys, PostQuantumKeys};
+use jazz_e2ee::protocol::post_quantum::{ClassicalKeys, EarlierStage, PostQuantumKeys};
 use jazz_e2ee::protocol::records::account::{
     AccountAction, AccountSuccessor, AccountSuccessorColumns,
 };
@@ -245,6 +245,46 @@ fn rotate_keys_successor_signed_bytes_are_pinned() {
     );
 }
 
+/// An account epoch's X-Wing sealing key derivation is pinned: the key
+/// pair a reader derives from the epoch key must not change.
+#[test]
+fn account_epoch_x_wing_sealing_key_derivation_is_pinned() {
+    let epoch_key: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let pair =
+        jazz_e2ee::protocol::derive::account_sealing_key_pair(&xwing::Builtin, &epoch_key).unwrap();
+    assert_eq!(pair.public.mechanism.as_mechanism(), xwing::MECHANISM);
+    assert_eq!(
+        sha256_hex(&pair.public.bytes),
+        fixture()["account-epoch-xwing-public-sha256"]
+    );
+}
+
+/// The signed bytes of a post-quantum key row are pinned: the epoch field
+/// carries the account's generation, the subject kind and the key envelope
+/// follow the context.
+#[test]
+fn post_quantum_key_row_signed_bytes_are_pinned() {
+    let env = Env::new(ALICE);
+    let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let signing = jazz_e2ee::agility::Signer::derive_key_pair(&signature::Builtin, &seed).unwrap();
+    let keys = PostQuantumKeys::for_device(&signing).unwrap().unwrap();
+    let row = jazz_e2ee::protocol::records::roster::Commitment {
+        id: "c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1".into(),
+        account_id: ALICE.into(),
+        subject_kind: SubjectKind::Device,
+        subject_id: "11111111-1111-4111-8111-111111111111".into(),
+        mechanism: xwing::MECHANISM.id.into(),
+        version: xwing::MECHANISM.version,
+        commitment: keys.sealing.public.bytes.clone(),
+        signature: Vec::new(),
+    };
+    let bytes = row.signed_bytes(&env.application(), 3).unwrap();
+    assert_eq!(
+        sha256_hex(&bytes),
+        fixture()["post-quantum-key-row-signed-bytes-sha256"]
+    );
+}
+
 /// Under `unpublished-only`, once every active device published its
 /// post-quantum keys, the account starts a `rotate-keys` epoch whose key
 /// reaches the devices only under X-Wing, and the epoch's only sealing key
@@ -430,6 +470,53 @@ fn classical_signatures_count_only_before_their_cut() {
     }));
 }
 
+/// Lowering the stage does not re-judge the records accepted while the
+/// stricter stage was in force (§2.13): an Ed25519 approval accepted under
+/// `refuse` stays refused once the app is back at `accept`, and one
+/// accepted after the lowering counts.
+///
+/// ```text
+/// refuse from p, lowered at p or later: tablet not active
+/// refuse from p, lowered before p:      tablet active
+/// ```
+#[test]
+fn a_lowered_stage_keeps_judging_the_records_accepted_under_it() {
+    let (env, mut ledger, mut rng, laptop, _) = laptop_and_phone(43);
+    publish(&mut ledger, &env, &laptop, &mut rng);
+    let mut tablet = env.device(&mut rng);
+    ledger.request(&tablet, &mut rng);
+    let (at, _) = approve(
+        &mut ledger,
+        &env,
+        ClassicalKeys::Accept,
+        &laptop,
+        &mut tablet,
+        &mut rng,
+    )
+    .unwrap();
+    let refused = ClassicalKeys::Refuse {
+        unpublished_from: Position(at.0),
+        from: Position(at.0),
+    };
+    let active = |until: Position| {
+        ledger
+            .replay(&env)
+            .with_stage_history(
+                ClassicalKeys::Accept,
+                &[EarlierStage {
+                    stage: refused,
+                    until,
+                }],
+            )
+            .current()
+            .unwrap()
+            .expect("a root")
+            .is_active(&tablet.id)
+    };
+    assert!(!active(Position(at.0 + 1)), "lowered after the approval");
+    assert!(active(Position(at.0)), "lowered before the approval");
+}
+
 /// Under `unpublished-only` an approver whose composite key counts signs
 /// with it, and the approval counts; with either half of the composite
 /// signature broken it does not.
@@ -520,6 +607,44 @@ fn refuse_never_seals_to_a_classical_key() {
         *acquire(&ledger, &env, refuse, &tablet).unwrap().key(),
         *records.key
     );
+}
+
+/// Under `refuse`, key rows a device writes after the cut count only if its
+/// classical keys came after the cut too: a device that had not published
+/// before the cut stays frozen whatever it publishes later, while a device
+/// that enrolled after the cut publishes as usual.
+///
+/// ```text
+/// laptop ──publish──► counts
+/// ── refuse cut ──
+/// phone (enrolled before the cut) ──publish──► does not count; frozen
+/// tablet (requested after the cut) ──publish, approved──► counts
+/// ```
+#[test]
+fn a_frozen_devices_key_rows_after_the_cut_do_not_count() {
+    let (env, mut ledger, mut rng, laptop, phone) = laptop_and_phone(48);
+    publish(&mut ledger, &env, &laptop, &mut rng);
+    let cut = Position(ledger.next_position());
+    let refuse = ClassicalKeys::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    };
+    publish(&mut ledger, &env, &phone, &mut rng);
+    let mut tablet = env.device(&mut rng);
+    ledger.request(&tablet, &mut rng);
+    publish(&mut ledger, &env, &tablet, &mut rng);
+    under(&mut ledger, refuse, |ledger| {
+        ledger.approve(&env, &laptop, &mut tablet, &mut rng)
+    });
+
+    let replay = replay(&ledger, &env, refuse);
+    assert!(replay.device_keys(&laptop.id).unwrap().is_published());
+    let phone_keys = replay.device_keys(&phone.id).unwrap();
+    assert!(phone_keys.sealing.is_none() && phone_keys.signing.is_none());
+    assert!(phone_keys.is_frozen(&refuse));
+    let tablet_keys = replay.device_keys(&tablet.id).unwrap();
+    assert!(tablet_keys.is_published());
+    assert!(!tablet_keys.is_frozen(&refuse));
 }
 
 /// Under `refuse`, devices whose classical keys predate the cut and that

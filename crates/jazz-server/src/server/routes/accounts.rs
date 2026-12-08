@@ -234,11 +234,11 @@ pub(super) async fn encryption_settings_for_admin(
 pub(super) async fn encryption_key_counts_for_admin(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(accounts::EncryptionKeyCountsRequest {}): Json<accounts::EncryptionKeyCountsRequest>,
+    Json(request): Json<accounts::EncryptionKeyCountsRequest>,
 ) -> Result<Json<crate::portable::encryption_settings::EncryptionKeyCounts>, Failure> {
     validate_vouching_backend(&headers, &state)?;
     owner(&state)?
-        .encryption_key_counts()
+        .encryption_key_counts(state.app_id.uuid().to_string(), request.environment)
         .await
         .map(Json)
         .map_err(failure)
@@ -1447,13 +1447,13 @@ mod tests {
                 &core,
                 "encryption-key-counts",
                 BACKEND,
-                serde_json::json!({})
+                serde_json::json!({ "environment": "dev" })
             )
             .await,
             (
                 StatusCode::OK,
                 serde_json::json!({
-                    "total": 0, "published": 0, "unpublished": 0,
+                    "total": 0, "published": 0, "unpublished": 0, "unverified": 0,
                     "classicalKeys": "unpublished-only",
                 })
             )
@@ -1469,19 +1469,18 @@ mod tests {
         core.shutdown().await;
     }
 
-    /// An app that declares encryption: `encryption-key-counts` counts the
-    /// devices with a key row, and of those the ones that committed to both
-    /// post-quantum mechanisms as devices, beside the stage the new app's
-    /// core decided (`refuse`). Rows written by the core itself here, as
-    /// the counts read rows and never verify them.
+    /// Contract: `encryption-key-counts` counts only devices an account
+    /// admitted, and only key rows that verify: rows for a device no root or
+    /// approval names count nothing, however many commitments they carry.
+    /// The client tests count real accounts' devices
+    /// (`jazz-e2ee-client/tests/post_quantum.rs`).
     ///
     /// ```text
-    /// alice's device: key row ───────────────────────────► unpublished
-    /// bob's device:   key row + wrap + sign commitments ──► published
-    /// carol's device: key row + sign commitment only ─────► unpublished
+    /// alice's device: key row only ──────────────────────► not counted
+    /// bob's device:   key row + wrap + sign commitments ─► not counted (no account admitted it)
     /// ```
     #[tokio::test]
-    async fn encryption_key_counts_count_published_devices() {
+    async fn encryption_key_counts_count_only_admitted_devices() {
         use jazz::records::Value;
         use jazz::tools::deployment::artifact::system_tables::{COMMITMENTS, DEVICE_KEYS};
         use std::collections::BTreeMap;
@@ -1498,20 +1497,18 @@ mod tests {
                 &core,
                 "encryption-key-counts",
                 BACKEND,
-                serde_json::json!({}),
+                serde_json::json!({ "environment": "dev" }),
             )
             .await
         };
-        let answer = |total: u64, published: u64| {
-            (
-                StatusCode::OK,
-                serde_json::json!({
-                    "total": total, "published": published,
-                    "unpublished": total - published, "classicalKeys": "refuse",
-                }),
-            )
-        };
-        assert_eq!(counts().await, answer(0, 0));
+        let none = (
+            StatusCode::OK,
+            serde_json::json!({
+                "total": 0, "published": 0, "unpublished": 0, "unverified": 0,
+                "classicalKeys": "refuse",
+            }),
+        );
+        assert_eq!(counts().await, none);
 
         let runtime = core.server_state().runtime().unwrap();
         let insert = async |table: &'static str, cells: Vec<(&'static str, Value)>| {
@@ -1553,20 +1550,12 @@ mod tests {
                 ("signature", Value::Bytes(vec![4; 64])),
             ]
         };
-        let (alice, bob, carol) = (
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-        );
+        let (alice, bob) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         insert(DEVICE_KEYS, key(alice)).await;
-        assert_eq!(counts().await, answer(1, 0), "a device with keys only");
-
         insert(DEVICE_KEYS, key(bob)).await;
         insert(COMMITMENTS, commitment(bob, "jazz.wrap.hpke-xwing")).await;
         insert(COMMITMENTS, commitment(bob, "jazz.sign.mldsa65-ed25519")).await;
-        insert(DEVICE_KEYS, key(carol)).await;
-        insert(COMMITMENTS, commitment(carol, "jazz.sign.mldsa65-ed25519")).await;
-        assert_eq!(counts().await, answer(3, 1), "bob committed to both");
+        assert_eq!(counts().await, none, "no account admitted either device");
         core.shutdown().await;
     }
 
@@ -1766,6 +1755,7 @@ mod tests {
                 classical_keys: ClassicalKeys::Accept,
                 unpublished_from: None,
                 refuse_from: None,
+                earlier: Vec::new(),
             }
         );
         assert_eq!(
@@ -1858,6 +1848,7 @@ mod tests {
                 classical_keys: ClassicalKeys::Accept,
                 unpublished_from: None,
                 refuse_from: None,
+                earlier: Vec::new(),
             }
         );
         assert_eq!(

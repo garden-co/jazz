@@ -78,6 +78,7 @@ it("a new app starts at refuse; a new device publishes its post-quantum keys on 
     total: 0,
     published: 0,
     unpublished: 0,
+    unverified: 0,
     classicalKeys: "refuse",
   });
   await device(host);
@@ -86,7 +87,34 @@ it("a new app starts at refuse; a new device publishes its post-quantum keys on 
     total: 2,
     published: 2,
     unpublished: 0,
+    unverified: 0,
     classicalKeys: "refuse",
+  });
+}, 90_000);
+
+it("under accept, new devices publish their post-quantum keys too; counted under another environment label, they show as unverified", async () => {
+  const host = await serve({ classicalKeys: "accept" });
+  await expect(host.jazz.encryption.keyCounts()).resolves.toMatchObject({
+    total: 0,
+    classicalKeys: "accept",
+  });
+  await device(host);
+  await device(host);
+  await expect(published(host.jazz, 2)).resolves.toEqual({
+    total: 2,
+    published: 2,
+    unpublished: 0,
+    unverified: 0,
+    classicalKeys: "accept",
+  });
+  // Under another environment label than the devices sign with, nothing
+  // verifies: they show as unverified, not as published.
+  await expect(host.jazz.encryption.keyCounts({ environment: "prod" })).resolves.toEqual({
+    total: 2,
+    published: 0,
+    unpublished: 2,
+    unverified: 2,
+    classicalKeys: "accept",
   });
 }, 90_000);
 
@@ -204,3 +232,74 @@ it("sets encryption.classicalKeys on a remote core, which keeps it; a backend on
   await open({ classicalKeys: "refuse" });
   await expect(first.encryption.keyCounts()).resolves.toMatchObject({ classicalKeys: "refuse" });
 }, 60_000);
+
+it("refuses an encryption.classicalKeys the core answers that this version does not know, without warning it was lowered", async () => {
+  const appId = crypto.randomUUID();
+  const core = await startLocalJazzServer({ appId, inMemory: true });
+  cleanups.push(() => core.stop());
+  const jazz = await createJazz({
+    app,
+    permissions,
+    authenticate: acceptDeviceAccounts,
+    store: remote({ url: core.url, appId, secret: core.adminSecret }),
+    encryption: { classicalKeys: "refuse" },
+  }).ready();
+  cleanups.push(() => jazz.close());
+
+  // A newer core answers a stage this version doesn't know.
+  const realFetch = globalThis.fetch;
+  const answer = (path: string, body: unknown) =>
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : (input as Request).url;
+      return String(url).endsWith(path) ? Response.json(body) : realFetch(input, init);
+    });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  cleanups.push(async () => warn.mockRestore());
+
+  const counts = answer("/admin/accounts/encryption-key-counts", {
+    total: 0,
+    published: 0,
+    unpublished: 0,
+    unverified: 0,
+    classicalKeys: "refuse-everything",
+  });
+  cleanups.push(async () => counts.mockRestore());
+  await expect(jazz.encryption.keyCounts()).rejects.toThrow(
+    /encryption\.classicalKeys "refuse-everything", which this version of jazz-tools does not know/,
+  );
+  counts.mockRestore();
+
+  const settings = answer("/admin/accounts/encryption-settings", {
+    classicalKeys: "refuse-everything",
+  });
+  cleanups.push(async () => settings.mockRestore());
+  await expect(jazz.encryption.setClassicalKeys("refuse")).rejects.toThrow(/does not know/);
+  settings.mockRestore();
+  expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("lowered"));
+}, 60_000);
+
+it("the local dev server starts a new encrypting app at its encryptionClassicalKeys, accept unless named, none with null", async () => {
+  const stageOn = async (
+    encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" | null,
+  ) => {
+    const appId = crypto.randomUUID();
+    const core = await startLocalJazzServer({
+      appId,
+      inMemory: true,
+      ...(encryptionClassicalKeys === undefined ? {} : { encryptionClassicalKeys }),
+    });
+    cleanups.push(() => core.stop());
+    const jazz = await createJazz({
+      app,
+      permissions,
+      authenticate: acceptDeviceAccounts,
+      store: remote({ url: core.url, appId, secret: core.adminSecret }),
+    }).ready();
+    cleanups.push(() => jazz.close());
+    return (await jazz.encryption.keyCounts()).classicalKeys;
+  };
+  await expect(stageOn()).resolves.toBe("accept");
+  await expect(stageOn("unpublished-only")).resolves.toBe("unpublished-only");
+  // As an app's own core: a new encrypting app starts at "refuse".
+  await expect(stageOn(null)).resolves.toBe("refuse");
+}, 90_000);

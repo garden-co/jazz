@@ -937,8 +937,14 @@ impl E2eeClient {
                         keys.root_id.as_str(),
                         &keys.signing,
                     );
-                    let missing =
-                        unwritten_keys(&read.public, subject, &published, &view.state.stage);
+                    self.report_key_mismatches(subject, post_quantum, &published);
+                    let missing = unwritten_keys(
+                        &read.public,
+                        subject,
+                        post_quantum,
+                        &published,
+                        &view.state.stage,
+                    );
                     self.stage_key_rows(db, tx, &replay, subject, post_quantum, &missing)
                         .await?;
                     recovery_delivery_publishing(
@@ -1130,7 +1136,14 @@ impl E2eeClient {
                     keys.root_id.as_str(),
                     &keys.signing,
                 );
-                let missing = unwritten_keys(&read.public, subject, &published, &state.stage);
+                self.report_key_mismatches(subject, &keys.post_quantum, &published);
+                let missing = unwritten_keys(
+                    &read.public,
+                    subject,
+                    &keys.post_quantum,
+                    &published,
+                    &state.stage,
+                );
                 if missing.is_empty() {
                     return Ok(false);
                 }
@@ -1142,7 +1155,7 @@ impl E2eeClient {
             .await;
         match outcome {
             Ok(published) => Ok(published),
-            Err(ClientError::Database(error)) if !error.is_conflict() => {
+            Err(ClientError::Database(error)) if super::refuses_post_quantum(&error) => {
                 self.post_quantum_refused_by(&error);
                 Ok(false)
             }

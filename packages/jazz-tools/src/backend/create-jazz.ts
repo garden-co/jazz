@@ -453,6 +453,10 @@ export interface CreateJazzOptions {
      * one in force and warns. To keep older clients on a remote core, set
      * `"accept"` before the app's first deploy, or call
      * `jazz.deviceAccounts.setClassicalKeys("accept")`.
+     *
+     * Not to be confused with `encryption.classicalKeys`, which takes the same
+     * values for end-to-end encryption keys: this one governs sign-in only.
+     * The two are stored and set apart, and neither moves the other.
      */
     classicalKeys?: ClassicalKeys;
   };
@@ -464,28 +468,42 @@ export interface CreateJazzOptions {
   encryption?: {
     /**
      * Which devices may still receive keys sealed only with X25519 and sign
-     * with Ed25519 alone. An updated client publishes its device's
-     * post-quantum keys (X-Wing for sealing, ML-DSA-65 together with Ed25519
-     * for signing) once it is approved. When every active device of an
-     * account has published, the account moves to a new key that only
-     * post-quantum keys receive.
-     * - `"accept"` (the default): keys go to both, and signatures stay
-     *   Ed25519, so older clients keep working.
-     * - `"unpublished-only"`: a device that published gets post-quantum
-     *   deliveries only and must sign with its post-quantum key; a device that
-     *   didn't is still served classically. An older client of a published
-     *   device can't open what it is sent.
-     * - `"refuse"`: post-quantum only, from the moment the core takes the
-     *   setting (history before it stays valid). A device that never published
-     *   gets no new keys and its new Ed25519-only signatures are refused.
+     * with Ed25519 alone. An updated client derives post-quantum keys for its
+     * device (X-Wing for sealing, ML-DSA-65 together with Ed25519 for
+     * signing) and publishes them with its request, or at its next account
+     * read if it enrolled earlier. Recovery roots publish theirs at
+     * registration or at the next restore.
+     * - `"accept"`: keys go to a device's X-Wing key once it has published,
+     *   else to its X25519 key, and signatures stay Ed25519, so older clients
+     *   keep working. Nothing moves the account's key: at its next ordinary
+     *   rotation (a device removal), the new key is X-Wing only if every
+     *   device and recovery root it went to had published, and even then the
+     *   account keeps a classical sealing key that older members seal space
+     *   keys to. A recovery root that hasn't published still gets the key
+     *   under X25519.
+     * - `"unpublished-only"`: sealing works as under `"accept"`, but a device
+     *   that published must sign with its post-quantum key; one that didn't
+     *   still signs with Ed25519. Once every active device has published, the
+     *   next client to read the account moves it to a new key that only
+     *   X-Wing keys receive.
+     * - `"refuse"`: new keys are sealed only to X-Wing keys and new
+     *   signatures must be post-quantum, from the moment the core takes the
+     *   setting; the account moves to an X-Wing-only key at once. What was
+     *   accepted before stays valid, and existing account and space keys
+     *   stay classical until they rotate. A device that hadn't published
+     *   before then is frozen: keys it publishes later never count, nothing
+     *   new is sealed to it, and it can't write key records or approvals.
+     *   Remove it and enroll it again (it reports `device-frozen`).
      *
-     * Keys and data delivered before an upgrade stay as strong as X25519, and
-     * a space's current key stays so until the space rotates.
-     * `jazz.encryption.keyCounts()` counts how many devices have published.
+     * Keys and data delivered before the account moved to an X-Wing-only key
+     * stay as strong as X25519, and a space's current key stays so until the
+     * space rotates after its members' accounts have moved.
+     * `jazz.encryption.keyCounts()` counts the active devices and how many
+     * have published, from verified key rows.
      *
-     * A new encrypting app's core starts at `"refuse"` (an app whose core
-     * already holds E2EE data, at `"accept"`), and keeps that until it is
-     * set. createJazz sends this option to its core when it starts (and on a
+     * There is no single default: a new encrypting app's core starts at
+     * `"refuse"`, and a core that already holds E2EE system rows at
+     * `"accept"`; it keeps that until it is set. createJazz sends this option to its core when it starts (and on a
      * reload), on every store: the core keeps it with its data. With
      * `sqlite()` or `memory()`, a new store starts at the value set here.
      * Left unset, createJazz sends nothing and the core keeps what it has;
@@ -496,7 +514,14 @@ export interface CreateJazzOptions {
      * strict value, such as a stale deploy or a preview, leaves the stricter
      * one in force and warns. To keep older clients on a remote core, set
      * `"accept"` before the app's first deploy, or call
-     * `jazz.encryption.setClassicalKeys("accept")`.
+     * `jazz.encryption.setClassicalKeys("accept")`. Lowering it never
+     * re-judges history: what was accepted under a stricter stage keeps that
+     * stage's rules.
+     *
+     * Not to be confused with `deviceAccounts.classicalKeys`, which takes the
+     * same values for device-account sign-in: this one governs end-to-end
+     * encryption keys only. The two are stored and set apart, and neither
+     * moves the other.
      */
     classicalKeys?: ClassicalKeys;
   };
@@ -744,8 +769,20 @@ export interface Jazz {
     /**
      * How many active devices have published their post-quantum keys, and the
      * core's current `encryption.classicalKeys`. Counts only: nothing about who.
+     *
+     * The core verifies each device's key rows (signatures, the order they
+     * were accepted in, and the `"refuse"` cut), but doesn't replay each
+     * account in full. Where the two could disagree, the counts show more
+     * devices as unpublished, never fewer, so `unpublished: 0` is safe to act
+     * on.
+     *
+     * A key row's signature binds the environment label the app's clients
+     * open it in, which the core doesn't store. This backend sends the label
+     * it opens the app in (`"dev"`); pass `environment` when your clients use
+     * another. Under a wrong label nothing verifies, and devices with key
+     * rows show as `unverified`, not as published.
      */
-    keyCounts(): Promise<EncryptionKeyCounts>;
+    keyCounts(options?: { environment?: string }): Promise<EncryptionKeyCounts>;
     /**
      * Set the core's `encryption.classicalKeys` to exactly `stage`, lowering
      * it if need be (the option only ever raises it). Resolves with the stage
@@ -1240,6 +1277,12 @@ export interface EncryptionKeyCounts {
   published: number;
   /** Those that didn't. */
   unpublished: number;
+  /**
+   * Of the unpublished, those whose post-quantum key rows don't verify under
+   * the environment label sent: a wrong label (most of them at once), or rows
+   * their device didn't sign.
+   */
+  unverified: number;
   /** The core's `encryption.classicalKeys`. */
   classicalKeys: ClassicalKeys;
 }
@@ -1690,15 +1733,25 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     );
   }
 
-  /** `jazz.encryption.keyCounts()`: the core's counts and setting. */
-  async function encryptionKeyCounts(): Promise<EncryptionKeyCounts> {
-    const answer = (await adminAccountsCall("encryption-key-counts", {})) as EncryptionKeyCounts;
-    checkEncryptionKeys(answer.classicalKeys);
+  /**
+   * `jazz.encryption.keyCounts()`: the core's counts, verified under the
+   * environment label this backend opens the app in unless `environment`
+   * names another, and the setting.
+   */
+  async function encryptionKeyCounts(
+    countOptions: { environment?: string } = {},
+  ): Promise<EncryptionKeyCounts> {
+    const answer = (await adminAccountsCall("encryption-key-counts", {
+      environment: countOptions.environment ?? environment,
+    })) as EncryptionKeyCounts;
+    const classicalKeys = coreEncryptionKeys(answer.classicalKeys);
+    checkEncryptionKeys(classicalKeys);
     return {
       total: Number(answer.total),
       published: Number(answer.published),
       unpublished: Number(answer.unpublished),
-      classicalKeys: answer.classicalKeys,
+      unverified: Number(answer.unverified),
+      classicalKeys,
     };
   }
 
@@ -1743,7 +1796,21 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         `createJazz: sending encryption.classicalKeys to the core failed (${answer.status}): ${text}`,
       );
     }
-    return (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys;
+    return coreEncryptionKeys((JSON.parse(text) as { classicalKeys: unknown }).classicalKeys);
+  }
+
+  /**
+   * The core's `encryption.classicalKeys` answer, if it is one this client
+   * knows. Any other value (a newer core's) is refused rather than compared,
+   * which would read as a lowered stage.
+   */
+  function coreEncryptionKeys(value: unknown): ClassicalKeys {
+    if (!CLASSICAL_KEYS_VALUES.includes(value)) {
+      throw new Error(
+        `createJazz: the core answered encryption.classicalKeys ${JSON.stringify(value)}, which this version of jazz-tools does not know; update jazz-tools`,
+      );
+    }
+    return value as ClassicalKeys;
   }
 
   /**
@@ -4838,7 +4905,7 @@ function facade(entry: Entry): Jazz {
       setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
     },
     encryption: {
-      keyCounts: async () => (await use()).encryption.keyCounts(),
+      keyCounts: async (options) => (await use()).encryption.keyCounts(options),
       setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
     },
     linkIdentity: async (link) => (await use()).linkIdentity(link),

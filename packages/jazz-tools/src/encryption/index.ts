@@ -153,6 +153,32 @@ export type EncryptionReport =
    * reports are challenges, only a new challenge can replace the oldest.
    */
   | { type: "reports-dropped"; count: number }
+  /**
+   * The core refused this device's post-quantum keys, or the rotation that
+   * moves the account's key to them, for `reason`. The account carries on
+   * with classical keys, and this client doesn't try again until it restarts.
+   */
+  | { type: "post-quantum-keys-refused"; reason: string }
+  /**
+   * The post-quantum key of `mechanism` that counts for this device or one of
+   * this account's recovery roots is not the one it derives. It publishes no
+   * other key for that mechanism, and while its post-quantum signing key
+   * doesn't count it signs with Ed25519 alone. Told once per subject and
+   * mechanism.
+   */
+  | {
+      type: "post-quantum-key-mismatch";
+      subjectKind: "device" | "recovery-root";
+      subjectId: string;
+      mechanism: string;
+    }
+  /**
+   * Under `encryption.classicalKeys` `"refuse"`, this device hadn't published
+   * its post-quantum keys before the stage began, and keys it publishes later
+   * never count. Nothing new is sealed to it, and it can't write key records
+   * or approvals. Remove it and enroll it again.
+   */
+  | { type: "device-frozen"; deviceId: string }
   /** A new listener could not replay existing reports and will receive live reports. */
   | { type: "report-replay-failed"; code: string; message: string }
   | { type: string; [key: string]: unknown };

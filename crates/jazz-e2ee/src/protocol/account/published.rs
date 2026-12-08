@@ -231,7 +231,7 @@ impl AccountReplay<'_> {
         let Some(subject) = self.subject_at(record.subject_kind, &record.subject_id, until)? else {
             return Ok(None);
         };
-        if let Some(cut) = self.stage().refuse_cut()
+        if let Some(cut) = self.stage_at(row.position).refuse_cut()
             && row.position >= cut
             && subject.position < cut
         {
@@ -283,7 +283,7 @@ impl AccountReplay<'_> {
         let keys = self.subject_keys(kind, id)?;
         verify_under(
             self.registry(),
-            self.stage(),
+            &self.stage_at(position),
             Some(&keys),
             classical,
             position,

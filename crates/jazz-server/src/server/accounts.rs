@@ -57,7 +57,11 @@ enum Request {
         bool,
         oneshot::Sender<Result<EncryptionSettings, RegistryError>>,
     ),
-    EncryptionKeyCounts(oneshot::Sender<Result<EncryptionKeyCounts, RegistryError>>),
+    EncryptionKeyCounts(
+        String,
+        String,
+        oneshot::Sender<Result<EncryptionKeyCounts, RegistryError>>,
+    ),
     Close(mpsc::Sender<Result<(), String>>),
 }
 
@@ -194,8 +198,9 @@ impl AccountRegistryOwner {
                             let _ =
                                 response.send(registry.encryption_settings(next, allow_lowering));
                         }
-                        Request::EncryptionKeyCounts(response) => {
-                            let _ = response.send(registry.encryption_key_counts());
+                        Request::EncryptionKeyCounts(app_id, environment, response) => {
+                            let _ =
+                                response.send(registry.encryption_key_counts(app_id, environment));
                         }
                         Request::Close(response) => {
                             drop(registry);
@@ -379,8 +384,15 @@ impl AccountRegistryOwner {
             .await
     }
 
-    pub(crate) async fn encryption_key_counts(&self) -> Result<EncryptionKeyCounts, RegistryError> {
-        self.ask(Request::EncryptionKeyCounts).await
+    /// The core's device counts for app `app_id` (its UUID), verified under
+    /// `environment`, and the setting.
+    pub(crate) async fn encryption_key_counts(
+        &self,
+        app_id: String,
+        environment: String,
+    ) -> Result<EncryptionKeyCounts, RegistryError> {
+        self.ask(|reply| Request::EncryptionKeyCounts(app_id, environment, reply))
+            .await
     }
 
     pub(crate) async fn login(&self, principal: Principal) -> Result<Assignment, RegistryError> {

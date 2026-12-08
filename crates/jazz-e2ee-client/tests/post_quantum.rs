@@ -33,6 +33,26 @@ impl Device {
         node: u8,
         settings: EncryptionSettings,
     ) -> Self {
+        // The link negotiates the stage, as a current build's does.
+        Self::open_over(
+            server,
+            who,
+            store,
+            node,
+            settings,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        )
+    }
+
+    /// [`Device::open`] over a link that negotiated `features`.
+    fn open_over(
+        server: &Db,
+        who: AuthorSubject,
+        store: Rc<dyn PrivateStore>,
+        node: u8,
+        settings: EncryptionSettings,
+        features: jazz::wire::WireFeatures,
+    ) -> Self {
         let client = jazz::db::block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
             store,
             declarations: declarations_with(settings.clone()),
@@ -42,16 +62,8 @@ impl Device {
             device_account: None,
         }))
         .unwrap();
-        // The link negotiates the stage, as a current build's does.
-        let (db, link, _) = session_with_features(
-            &client,
-            server,
-            who,
-            &settings,
-            node,
-            None,
-            jazz::wire::FEATURE_ENCRYPTION_STAGE,
-        );
+        let (db, link, _) =
+            session_with_features(&client, server, who, &settings, node, None, features);
         Self {
             client: Rc::new(client),
             db: Rc::new(db),
@@ -100,6 +112,15 @@ impl Device {
     }
 }
 
+/// An authority as a current core runs one: it holds the app's stage
+/// (`accept` here) from its start, and tells it to every link that
+/// negotiated it.
+fn current_core() -> Db {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    server
+}
+
 /// Settings whose allow-list has only the classical sealing and signing
 /// mechanisms, as an app with an explicit allow-list from before this
 /// version.
@@ -146,7 +167,7 @@ fn key_rows(server: &Db, kind: &str) -> usize {
 /// ```
 #[test]
 fn a_new_device_publishes_its_keys_with_its_request() {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = current_core();
     let alice = account(0xb1);
     let laptop = Device::open(
         &server,
@@ -183,7 +204,7 @@ fn a_new_device_publishes_its_keys_with_its_request() {
 /// ```
 #[test]
 fn an_older_device_and_its_recovery_root_publish_their_keys_after_upgrade() {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = current_core();
     let alice = account(0xb3);
     let store = MemoryStore::new();
     let secret = RecoverySecret::from_bytes([0x33; 32]);
@@ -297,8 +318,8 @@ impl Device {
 }
 
 /// Contract: no `rotate-keys` successor under `accept` (members on older
-/// releases do not follow it) nor from a core that never sent the stage
-/// (its policy may predate the action); once the core tells
+/// releases do not follow it), whether the core's host set it or the core
+/// tells `accept` for want of one; once the core tells
 /// `unpublished-only`, a published account moves its key to X-Wing in a new
 /// epoch.
 ///
@@ -340,6 +361,31 @@ fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
     laptop.status(&server, &[]);
     assert_eq!(count(&server, "__e2ee_account_successors"), 1);
     assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+}
+
+/// Contract: a core that predates the stage (its link did not negotiate
+/// it) reads as `accept`, and gets no `rotate-keys` successor: its policy
+/// may predate the action.
+///
+/// ```text
+/// older core ◄── laptop ──bootstrap──► root epoch, X25519 account key, no successor
+/// ```
+#[test]
+fn a_core_that_predates_the_stage_reads_as_accept() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let laptop = Device::open_over(
+        &server,
+        account(0xb9),
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+        jazz::wire::WireFeatures::default(),
+    );
+    assert_eq!(laptop.db.upstream_sends_encryption_stage(), Some(false));
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
 }
 
 /// Contract: under `accept`, removing a device after both published moves
@@ -450,6 +496,80 @@ fn under_refuse_a_new_account_starts_with_an_x_wing_key() {
     assert_eq!(count(&server, "__e2ee_account_successors"), 0);
 }
 
+/// Contract: a write staged under one stage is not published under
+/// another. A stage that reaches the client while it reads is taken, and
+/// the write is staged again under it: a removal the core sets `refuse`
+/// for while it is read seals the new epoch's account key to X-Wing
+/// alone, as `refuse` does, not to both keys as `accept` does.
+///
+/// ```text
+/// core (accept) ── laptop, phone active
+/// core ──stage: refuse──✕ (not yet at the laptop)
+/// laptop ──remove phone──► read under accept, stage arrives ──► staged again under refuse
+/// ```
+#[test]
+fn a_stage_that_arrives_during_a_write_is_written_under() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xb8);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let phone = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        2,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(
+        phone.status(&server, &[&laptop]),
+        AccountStatus::AwaitingApproval
+    );
+    approve_device(&server, &laptop, &phone);
+    assert_eq!(phone.status(&server, &[&laptop]), AccountStatus::Active);
+    laptop.status(&server, &[&phone]);
+
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+    // No pump: the laptop still holds `accept` when it starts the removal.
+    assert_eq!(
+        laptop.db.encryption_stage(),
+        Some(jazz::db::EncryptionStage::Accept)
+    );
+    drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.remove_device(&laptop.db, &phone.id()),
+    )
+    .unwrap();
+    laptop.status(&server, &[]);
+    let mechanisms = laptop
+        .client
+        .with_account(|account| {
+            let epoch = account.state.epoch_id();
+            account
+                .public
+                .account_keys
+                .iter()
+                .filter(|key| key.row.epoch_id == epoch)
+                .map(|key| key.row.mechanism.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(mechanisms, [xwing::MECHANISM.id]);
+    // The removal's own epoch: no `rotate-keys` had to follow it.
+    assert_eq!(count(&server, "__e2ee_account_successors"), 1);
+}
+
 /// Contract: under `refuse`, a new device account starts: its first device
 /// seals the account key to its own X-Wing key, and its recovery root
 /// publishes its keys in its registration, whose delivery is X-Wing.
@@ -495,4 +615,467 @@ fn under_refuse_a_new_device_account_starts() {
         panic!("a delivery envelope");
     };
     assert!(jazz_e2ee::envelope::decode(xwing::MECHANISM, &envelope).is_ok());
+}
+
+/// Contract: a key row for a device that does not count (here, one with a
+/// zero signature, which any session of the account may write) does not stop
+/// the device publishing its own keys, and the account then moves to X-Wing.
+///
+/// ```text
+/// old device ──zero-signature X-Wing row for itself──► server (does not count)
+/// laptop (same device, upgraded) ──read──► its own key rows ──► published
+/// stage unpublished-only ──► rotate-keys successor, account key X-Wing
+/// ```
+#[test]
+fn a_key_row_that_does_not_count_does_not_stop_a_device_publishing() {
+    let server = current_core();
+    let alice = account(0xc7);
+    let store = MemoryStore::new();
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    let id = old.id();
+    let row = std::collections::BTreeMap::from([
+        (
+            "accountId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&account_id(alice)).unwrap()),
+        ),
+        ("subjectKind".to_owned(), text("device")),
+        (
+            "subjectId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&id).unwrap()),
+        ),
+        ("mechanism".to_owned(), text(xwing::MECHANISM.id)),
+        ("version".to_owned(), jazz::records::Value::I64(1)),
+        (
+            "commitment".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 1216]),
+        ),
+        (
+            "signature".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 64]),
+        ),
+    ]);
+    jazz::db::block_on(old.db.insert("__e2ee_commitments", row, Default::default())).unwrap();
+    pump(&server, &old.db);
+    drop(old);
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+    pump(&server, &laptop.db);
+    laptop.status(&server, &[]);
+    laptop.status(&server, &[]);
+    assert!(laptop.published(&id), "the device publishes its own keys");
+    assert_eq!(
+        key_rows(&server, "device"),
+        3,
+        "the zero-signature row and its own two"
+    );
+    assert_eq!(count(&server, "__e2ee_account_successors"), 1);
+    assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+}
+
+/// Contract: when the post-quantum keys that count for a device are not the
+/// ones it derives (rows signed with its classical key, but carrying other
+/// keys), the device reports a `post-quantum-key-mismatch` for each
+/// mechanism, once, and writes no rows of its own over them (the first valid
+/// row counts).
+///
+/// ```text
+/// old device ──key rows of foreign keys, signed by its classical key──► server (count)
+/// laptop (same device, upgraded) ──read, read──► 2 mismatch reports, no rows of its own
+/// ```
+#[test]
+fn a_counting_key_that_is_not_the_devices_own_is_reported() {
+    use jazz_e2ee::protocol::account::build::{self, AccountWriter, LocalDevice};
+    use jazz_e2ee::protocol::domain::AppDomain;
+    use jazz_e2ee::protocol::post_quantum::{PostQuantumKeys, SEALING, SIGNING};
+    use jazz_e2ee::protocol::records::roster::SubjectKind;
+    use jazz_e2ee_client::Report;
+
+    let server = current_core();
+    let alice = account(0xc8);
+    let store = MemoryStore::new();
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    let id = old.id();
+    let signing = old.client.device().unwrap().signing.clone();
+    let generation = old
+        .client
+        .with_account(|account| account.state.generation)
+        .unwrap();
+
+    let registry = Registry::builtin();
+    let config = jazz_e2ee::agility::MechanismConfig::default();
+    let domain = AppDomain::new(
+        &app_id().as_object_id().uuid().to_string(),
+        Some(ENVIRONMENT),
+    )
+    .unwrap();
+    let account = account_id(alice);
+    let writer = AccountWriter {
+        account_secret_root_id: None,
+        suite: registry.select(&config).unwrap(),
+        registry: &registry,
+        domain: &domain,
+        account_id: &account,
+    };
+    let other = LocalDevice::generate(
+        &writer.suite,
+        &registry,
+        &domain.account(&account).unwrap(),
+        &mut jazz_e2ee::OsRandom,
+    )
+    .unwrap();
+    let foreign = PostQuantumKeys::for_device(&other.signing)
+        .unwrap()
+        .unwrap();
+    let rows = build::post_quantum_key_rows(
+        &writer,
+        generation,
+        SubjectKind::Device,
+        &id,
+        &signing,
+        &foreign,
+        &[SEALING, SIGNING],
+        &mut jazz_e2ee::OsRandom,
+    )
+    .unwrap();
+    let uuid = |id: &str| jazz::records::Value::Uuid(uuid::Uuid::parse_str(id).unwrap());
+    for row in rows {
+        let cells = std::collections::BTreeMap::from([
+            ("accountId".to_owned(), uuid(&row.account_id)),
+            ("subjectKind".to_owned(), text(row.subject_kind.as_str())),
+            ("subjectId".to_owned(), uuid(&row.subject_id)),
+            ("mechanism".to_owned(), text(&row.mechanism)),
+            (
+                "version".to_owned(),
+                jazz::records::Value::I64(i64::from(row.version)),
+            ),
+            (
+                "commitment".to_owned(),
+                jazz::records::Value::Bytes(row.commitment),
+            ),
+            (
+                "signature".to_owned(),
+                jazz::records::Value::Bytes(row.signature),
+            ),
+        ]);
+        let options = jazz::db::InsertOptions {
+            row_id: Some(jazz::ids::RowUuid(uuid::Uuid::parse_str(&row.id).unwrap())),
+            ..Default::default()
+        };
+        jazz::db::block_on(old.db.insert("__e2ee_commitments", cells, options)).unwrap();
+    }
+    pump(&server, &old.db);
+    old.status(&server, &[]);
+    assert!(old.published(&id), "the foreign keys count");
+    drop(old);
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    let reports = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = reports.clone();
+    laptop.client.on_report(move |report| {
+        if matches!(report, Report::PostQuantumKeyMismatch { .. }) {
+            events.borrow_mut().push(report.clone());
+        }
+    });
+    for _ in 0..2 {
+        assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+        laptop.client.flush_reports();
+    }
+    assert_eq!(key_rows(&server, "device"), 2, "it writes none of its own");
+    let mismatch = |mechanism: &str| Report::PostQuantumKeyMismatch {
+        subject_kind: SubjectKind::Device,
+        subject_id: id.clone(),
+        mechanism: mechanism.to_owned(),
+    };
+    assert_eq!(
+        &*reports.borrow(),
+        &[mismatch(SEALING.id), mismatch(SIGNING.id)]
+    );
+}
+
+/// Contract: under `refuse`, a device that had not published its keys
+/// before the cut is frozen: it reports `device-frozen` once, so the app can
+/// ask for it to be enrolled again, and writes no key rows that would never
+/// count.
+///
+/// ```text
+/// old device (classical) ──enrol──► server
+/// stage refuse ──► laptop (same device, upgraded) ──read, read──► one device-frozen, no key rows
+/// ```
+#[test]
+fn a_frozen_device_reports_it() {
+    use jazz_e2ee_client::Report;
+
+    let server = current_core();
+    let alice = account(0xc9);
+    let store = MemoryStore::new();
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    let id = old.id();
+    drop(old);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    let reports = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = reports.clone();
+    laptop.client.on_report(move |report| {
+        if matches!(report, Report::DeviceFrozen { .. }) {
+            events.borrow_mut().push(report.clone());
+        }
+    });
+    for _ in 0..2 {
+        assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+        laptop.client.flush_reports();
+    }
+    assert_eq!(key_rows(&server, "device"), 0);
+    assert_eq!(
+        count(&server, "__e2ee_account_successors"),
+        0,
+        "it writes no rotation its signature would not count on"
+    );
+    assert_eq!(
+        &*reports.borrow(),
+        &[Report::DeviceFrozen { device_id: id }]
+    );
+}
+
+/// Approves `device` from `approver`, the challenge, answer and approval.
+fn approve_device(server: &Db, approver: &Device, device: &Device) {
+    let both = [&*approver.db, &*device.db];
+    let pending = drive(
+        server,
+        &both,
+        approver.client.challenge_device(&approver.db, &device.id()),
+    )
+    .unwrap();
+    let shown = drive(server, &both, device.client.answer_challenge(&device.db)).unwrap();
+    drive(
+        server,
+        &both,
+        approver
+            .client
+            .approve_device(&approver.db, &pending, &shown),
+    )
+    .unwrap();
+    assert_eq!(device.status(server, &[approver]), AccountStatus::Active);
+}
+
+/// The core's `encryption-key-counts` over `server`'s rows, verified under
+/// `environment`: `(total, published, unverified)`.
+fn key_counts(server: &Db, environment: &str) -> (u64, u64, u64) {
+    let counts = jazz_server::portable::encryption_key_counts::device_key_counts(
+        server,
+        &app_id().as_object_id().uuid().to_string(),
+        environment,
+        &Default::default(),
+    )
+    .unwrap();
+    (counts.total, counts.published, counts.unverified)
+}
+
+/// Contract: the core's key counts are verified. A device removed by a
+/// verified successor is not counted; a key row its device did not sign
+/// (here forged by a session of the account, with a zero signature) does not
+/// make it published, and counts it as unverified. Under another environment
+/// label than the clients sign with, nothing verifies: no device is
+/// published, every device with key rows is unverified, and the removal no
+/// longer counts, so the counts err toward more unpublished devices.
+///
+/// ```text
+/// laptop, phone (publish) · tablet, desk (classical) ── laptop removes tablet
+/// desk's account ──forged X-Wing and composite rows for desk──► server
+/// counts under "test": 3 devices, 2 published, 1 unverified
+/// counts under "prod": 4 devices, 0 published, 3 unverified
+/// ```
+#[test]
+fn the_cores_key_counts_are_verified() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xca);
+    let open = |node: u8, settings: EncryptionSettings| {
+        let device = Device::open(&server, alice, Rc::new(MemoryStore::new()), node, settings);
+        pump(&server, &device.db);
+        device
+    };
+    let laptop = open(1, EncryptionSettings::default());
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let phone = open(2, EncryptionSettings::default());
+    phone.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &phone);
+    let tablet = open(3, classical_only());
+    tablet.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &tablet);
+    let desk = open(4, classical_only());
+    desk.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &desk);
+    assert_eq!(key_counts(&server, ENVIRONMENT), (4, 2, 0));
+
+    drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.remove_device(&laptop.db, &tablet.id()),
+    )
+    .unwrap();
+    laptop.status(&server, &[]);
+    pump(&server, &laptop.db);
+    assert_eq!(
+        key_counts(&server, ENVIRONMENT),
+        (3, 2, 0),
+        "the removed tablet is not counted"
+    );
+
+    let uuid = |id: &str| jazz::records::Value::Uuid(uuid::Uuid::parse_str(id).unwrap());
+    for (mechanism, length) in [
+        (xwing::MECHANISM.id, 1216),
+        (
+            jazz_e2ee::mechanisms::composite_signature::MECHANISM.id,
+            1984,
+        ),
+    ] {
+        let row = std::collections::BTreeMap::from([
+            ("accountId".to_owned(), uuid(&account_id(alice))),
+            ("subjectKind".to_owned(), text("device")),
+            ("subjectId".to_owned(), uuid(&desk.id())),
+            ("mechanism".to_owned(), text(mechanism)),
+            ("version".to_owned(), jazz::records::Value::I64(1)),
+            (
+                "commitment".to_owned(),
+                jazz::records::Value::Bytes(vec![0u8; length]),
+            ),
+            (
+                "signature".to_owned(),
+                jazz::records::Value::Bytes(vec![0u8; 64]),
+            ),
+        ]);
+        jazz::db::block_on(
+            desk.db
+                .insert("__e2ee_commitments", row, Default::default()),
+        )
+        .unwrap();
+    }
+    pump(&server, &desk.db);
+    assert_eq!(
+        key_counts(&server, ENVIRONMENT),
+        (3, 2, 1),
+        "the forged rows publish nothing, and show desk as unverified"
+    );
+    assert_eq!(
+        key_counts(&server, "prod"),
+        (4, 0, 3),
+        "under another label nothing verifies"
+    );
+}
+
+/// Contract: the core's key counts judge each key row under the stage in
+/// force where it was accepted. A device enrolled before a `refuse` cut that
+/// publishes after it is not published, and stays so once the stage is
+/// lowered to `accept`, while `refuse` holds for the rows accepted under it.
+///
+/// ```text
+/// laptop (publishes) · tablet (classical) ── refuse cut ── tablet upgrades, publishes
+/// counts under refuse: 1 of 2 published
+/// counts under accept, lowered from refuse after the rows: 1 of 2 published
+/// counts under accept, never stricter: 2 of 2 published
+/// ```
+#[test]
+fn the_cores_key_counts_judge_rows_under_the_stage_they_were_accepted_under() {
+    use jazz_server::portable::encryption_settings::{ClassicalKeys, EncryptionSettings};
+
+    let server = secure_authority_with(&jazz::e2ee::EncryptionSettings::default(), None);
+    // The clients write as under accept; the counts are asked under the
+    // settings below.
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xcb);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        jazz::e2ee::EncryptionSettings::default(),
+    );
+    pump(&server, &laptop.db);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let store = MemoryStore::new();
+    let tablet = Device::open(&server, alice, Rc::new(store.clone()), 2, classical_only());
+    pump(&server, &tablet.db);
+    tablet.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &tablet);
+    let tablet_id = tablet.id();
+    drop(tablet);
+    let cut = server.accepted_through();
+
+    let upgraded = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        3,
+        jazz::e2ee::EncryptionSettings::default(),
+    );
+    upgraded.status(&server, &[&laptop]);
+    upgraded.status(&server, &[&laptop]);
+    assert!(
+        upgraded.published(&tablet_id),
+        "the tablet published under accept"
+    );
+    let lowered_at = server.accepted_through();
+
+    let counts = |settings: &EncryptionSettings| {
+        let counts = jazz_server::portable::encryption_key_counts::device_key_counts(
+            &server,
+            &app_id().as_object_id().uuid().to_string(),
+            ENVIRONMENT,
+            settings,
+        )
+        .unwrap();
+        (counts.total, counts.published)
+    };
+    let refuse = EncryptionSettings {
+        classical_keys: ClassicalKeys::Refuse,
+        unpublished_from: Some(cut),
+        refuse_from: Some(cut),
+        earlier: Vec::new(),
+    };
+    assert_eq!(counts(&refuse), (2, 1), "the tablet is frozen under refuse");
+    let lowered = EncryptionSettings {
+        classical_keys: ClassicalKeys::Accept,
+        unpublished_from: Some(cut),
+        refuse_from: Some(cut),
+        earlier: vec![jazz::protocol::EarlierEncryptionStage {
+            stage: refuse.stage(),
+            through: lowered_at,
+        }],
+    };
+    assert_eq!(
+        counts(&lowered),
+        (2, 1),
+        "rows accepted under refuse keep its rules"
+    );
+    assert_eq!(counts(&EncryptionSettings::default()), (2, 2));
 }

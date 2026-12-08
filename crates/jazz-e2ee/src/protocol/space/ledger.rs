@@ -257,9 +257,20 @@ impl<'a> AccountDirectory<'a> {
     }
 
     /// Replays every account under `stage` (§2.13).
-    pub fn with_stage(mut self, stage: ClassicalKeys) -> Self {
+    pub fn with_stage(self, stage: ClassicalKeys) -> Self {
+        self.with_stage_history(stage, &[])
+    }
+
+    /// [`Self::with_stage`], with the stricter stages `stage` was lowered
+    /// from, oldest first: a record accepted while one was in force is
+    /// judged under it.
+    pub fn with_stage_history(
+        mut self,
+        stage: ClassicalKeys,
+        earlier: &[crate::protocol::post_quantum::EarlierStage],
+    ) -> Self {
         for replay in self.replays.values_mut() {
-            replay.set_stage(stage);
+            replay.set_stage_history(stage, earlier);
         }
         self
     }

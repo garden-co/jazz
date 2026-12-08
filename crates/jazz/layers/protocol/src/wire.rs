@@ -97,8 +97,16 @@ pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
 pub const FEATURE_ENCRYPTED_TEXT_MERGE: WireFeatures = 1 << 17;
 
 /// The peer reads the encryption stage message (tag 24,
-/// [`crate::protocol::EncryptionStage`]); a peer without it cannot decode
+/// [`crate::protocol::EncryptionStages`]); a peer without it cannot decode
 /// one, so it is sent only over links that negotiated this.
+///
+/// Every build advertises it ([`current_wire_features`]), whatever its
+/// binding: the E2EE §2.13 rules that act on the stage live in the shared
+/// Rust E2EE client (`jazz-e2ee`, `jazz-e2ee-client`, which reads
+/// `Db::encryption_stages`), linked by every binding that writes encrypted
+/// records (WASM, NAPI, the FFI behind Swift, Kotlin and Go, React
+/// Native's native relay). A build without that client writes no
+/// encrypted records, so no stage rule applies to it.
 pub const FEATURE_ENCRYPTION_STAGE: WireFeatures = 1 << 18;
 
 /// Bitset of optional protocol features advertised by one peer.

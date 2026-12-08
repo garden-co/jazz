@@ -4596,6 +4596,12 @@ fn every_recovery_root_an_app_account_registers_is_committed() {
         assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
         let commitments = || slh_dsa_commitments(&server);
         assert_eq!(commitments(), 0, "a device's bootstrap commits nothing");
+        assert_eq!(
+            post_quantum_key_rows(&server, "device"),
+            2,
+            "a device's bootstrap writes only its own post-quantum keys"
+        );
+        assert_eq!(post_quantum_key_rows(&server, "recovery-root"), 0);
 
         let phrase = RecoverySecret::from_bytes([0x31; 32]);
         drive(
@@ -4676,6 +4682,7 @@ fn every_recovery_root_an_app_account_registers_is_committed() {
             tablet.status(&server, &[&laptop]),
             AccountStatus::AwaitingApproval
         );
+        let root_key_rows = post_quantum_key_rows(&server, "recovery-root");
         let status = drive(
             &server,
             &[&tablet.db, &laptop.db],
@@ -4685,6 +4692,16 @@ fn every_recovery_root_an_app_account_registers_is_committed() {
         assert_eq!(status, AccountStatus::Active);
         pump(&server, &tablet.db);
         assert_eq!(commitments(), 2, "a restore writes none");
+        assert_eq!(
+            post_quantum_key_rows(&server, "recovery-root"),
+            root_key_rows,
+            "a restore writes no key rows for a root that published"
+        );
+        assert_eq!(
+            post_quantum_key_rows(&server, "device"),
+            6,
+            "each device's own two, the tablet's with its request"
+        );
     });
 }
 
@@ -4729,6 +4746,7 @@ fn a_device_account_commits_its_recovery_root_at_first_start() {
             .unwrap(),
             AccountStatus::AwaitingApproval
         );
+        let root_key_rows = post_quantum_key_rows(&server, "recovery-root");
         let status = drive(
             &server,
             &[&second.db, &first.db],
@@ -4738,6 +4756,11 @@ fn a_device_account_commits_its_recovery_root_at_first_start() {
         assert_eq!(status, AccountStatus::Active);
         pump(&server, &second.db);
         assert_eq!(slh_dsa_commitments(&server), 1, "a restore writes none");
+        assert_eq!(
+            post_quantum_key_rows(&server, "recovery-root"),
+            root_key_rows,
+            "a restore writes no key rows for a root that published"
+        );
     });
 }
 
@@ -4896,6 +4919,11 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
         pump(&server, &laptop.db);
         assert_eq!(count(&server, "__e2ee_recovery_roots"), 0);
         assert_eq!(slh_dsa_commitments(&server), 0);
+        assert_eq!(
+            post_quantum_key_rows(&server, "recovery-root"),
+            0,
+            "the failed root left no post-quantum key rows"
+        );
     });
 }
 
@@ -5441,6 +5469,19 @@ fn an_apps_completion_call_failing_before_any_request_is_the_failure_alone() {
 /// commitment (§2.9), not a post-quantum key (§2.13).
 fn is_slh_dsa_commitment(row: &jazz::db::CurrentRow) -> bool {
     row.cell("mechanism") == Some(text("jazz.commit.slh-dsa-sha2-128s"))
+}
+
+/// The post-quantum key rows (any `__e2ee_commitments` row but an SLH-DSA
+/// commitment) of subjects of `kind` on the server.
+fn post_quantum_key_rows(server: &Db, kind: &str) -> usize {
+    all(
+        server,
+        Query::from("__e2ee_commitments").filter(eq(col("subjectKind"), lit(text(kind)))),
+    )
+    .unwrap()
+    .iter()
+    .filter(|row| !is_slh_dsa_commitment(row))
+    .count()
 }
 
 /// The recovery roots' SLH-DSA commitments on the server.

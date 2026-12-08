@@ -101,6 +101,20 @@ pub enum Report {
     /// rotation that moves its key to them (protocol §2.13): the account
     /// carries on with classical keys, and this runtime does not try again.
     PostQuantumKeysRefused { reason: String },
+    /// The post-quantum key that counts for this device or one of this
+    /// account's recovery roots (protocol §2.13) is not the one it
+    /// derives: it publishes nothing more for that mechanism, and while
+    /// its composite key does not count it signs with its classical key.
+    PostQuantumKeyMismatch {
+        subject_kind: jazz_e2ee::protocol::records::roster::SubjectKind,
+        subject_id: String,
+        mechanism: String,
+    },
+    /// Under `refuse`, this device had not published its post-quantum
+    /// keys before the cut, and keys it publishes later never count
+    /// (protocol §2.13): nothing new is sealed to it and it cannot write
+    /// key records or approvals. Remove it and enrol it again.
+    DeviceFrozen { device_id: String },
     /// A sealing key record whose signature this device cannot verify.
     UnsupportedAccountKey {
         record_id: String,
@@ -1069,6 +1083,14 @@ pub(crate) struct Shared {
     /// it (protocol §2.13); `None` until it has: a core that predates the
     /// setting, which means `accept`.
     pub(crate) classical_keys: std::cell::Cell<Option<ClassicalKeys>>,
+    /// The stricter stages the core lowered `classical_keys` from, oldest
+    /// first, as it last sent them: records accepted while one was in
+    /// force keep its rules (protocol §2.13).
+    pub(crate) earlier_classical_keys:
+        RefCell<Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>>,
+    /// The core's stage version (`Db::encryption_stage_version`) when
+    /// `classical_keys` was last taken; `None` before it was.
+    pub(crate) classical_keys_version: std::cell::Cell<Option<u64>>,
     /// The collectors of the repair reads in flight, each registered for the
     /// duration of its read (protocol §3.2).
     pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
@@ -1123,6 +1145,8 @@ impl Shared {
             member_removals: Default::default(),
             held_clock: Default::default(),
             classical_keys: Default::default(),
+            earlier_classical_keys: Default::default(),
+            classical_keys_version: Default::default(),
             merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),
