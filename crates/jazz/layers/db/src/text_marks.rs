@@ -411,6 +411,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         for ((stored, row, key, column), decided) in decisions {
             let Some(decided) = decided else { continue };
             debug_assert_eq!(decided.at, seq, "an upload lands at one seq");
+            // A plaintext column's decision has no mark: its chain values are
+            // only for the test log, so a build without it never assembles
+            // them (each is a whole value, chunked ones read from storage).
+            if !decided.sealed && !cfg!(feature = "testing") {
+                continue;
+            }
             let chain = {
                 let mut chain = Vec::with_capacity(decided.chain.len());
                 for value in &decided.chain {
