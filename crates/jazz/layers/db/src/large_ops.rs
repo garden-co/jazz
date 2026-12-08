@@ -825,6 +825,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // are the edited value's: a read of it (the next merge's held
         // value, a query's refresh) need not assemble it.
         if let Value::Large(next) = &edited {
+            debug_assert_eq!(
+                next.byte_length,
+                logical.len() as u64,
+                "one covering splice"
+            );
             self.chunks.keep_assembled(next, logical);
         }
         Some(edited)

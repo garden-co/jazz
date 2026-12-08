@@ -1141,6 +1141,17 @@ impl Chunks {
             state.bytes -= old.bytes.len();
         }
         state.epochs.retain(|_, epoch| epoch.root != *hash);
+        // A reclaimed value reads as absent again (its bytes, a deleted
+        // value's plaintext, leave memory with it).
+        let mut dropped = 0;
+        state.values.retain(|(value, bytes)| {
+            let gone = value.root.object_hash.0 == *hash;
+            if gone {
+                dropped += bytes.len();
+            }
+            !gone
+        });
+        state.values_bytes -= dropped;
     }
 
     /// Cache an epoch the open transaction wrote.
@@ -3186,6 +3197,92 @@ mod tests {
             ErrorCode::NotObserved
         );
         assert!(!empty.take_demand().is_empty());
+    }
+
+    /// A stored value of `len` bytes and its descriptor.
+    fn stored(conn: &Storage, chunks: &Chunks, seed: u64, len: usize) -> LargeValueRef {
+        let Sql::Integer(cell) = chunked(conn, chunks, LargeValueKind::String, &text(seed, len))
+        else {
+            unreachable!()
+        };
+        crate::options::block_on(chunks.descriptor(cell)).unwrap()
+    }
+
+    fn kept(chunks: &Chunks) -> Vec<LargeValueRef> {
+        let state = chunks.state.lock().unwrap();
+        let held: usize = state.values.iter().map(|(_, bytes)| bytes.len()).sum();
+        assert_eq!(state.values_bytes, held, "values_bytes counts what is kept");
+        state
+            .values
+            .iter()
+            .map(|(value, _)| value.clone())
+            .collect()
+    }
+
+    /// A value read whole is kept and read again without its nodes, until
+    /// its tree is reclaimed: then it is absent again, a fetch demand.
+    #[test]
+    fn an_assembled_value_is_read_again_until_its_tree_is_forgotten() {
+        let (conn, chunks) = chunks();
+        let value = stored(&conn, &chunks, 1, 100_000);
+        let bytes = crate::options::block_on(chunks.value_bytes(&value)).unwrap();
+        assert_eq!(bytes, text(1, 100_000));
+        assert_eq!(kept(&chunks), vec![value.clone()]);
+
+        // Served from the kept bytes: the nodes are gone from memory and
+        // there is no reader to fetch them from.
+        let nodes = std::mem::take(&mut chunks.state.lock().unwrap().nodes);
+        assert_eq!(
+            crate::options::block_on(chunks.value_bytes(&value)).unwrap(),
+            bytes
+        );
+        chunks.state.lock().unwrap().nodes = nodes;
+
+        chunks.forget(&value.root.object_hash.0);
+        assert!(kept(&chunks).is_empty());
+        let error = crate::options::block_on(chunks.value_bytes(&value)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotObserved);
+        assert!(!chunks.take_demand().is_empty());
+    }
+
+    /// At most `VALUES_MAX` values and `VALUES_MAX_BYTES` bytes are kept,
+    /// least recently read first out; a value over the byte bound is not
+    /// kept and evicts nothing.
+    #[test]
+    fn assembled_values_are_bounded_by_count_and_bytes() {
+        let (conn, chunks) = chunks();
+        let read = |value: &LargeValueRef| {
+            crate::options::block_on(chunks.value_bytes(value)).unwrap();
+        };
+        let small: Vec<_> = (0..=VALUES_MAX as u64)
+            .map(|seed| stored(&conn, &chunks, seed, 10_000))
+            .collect();
+        for value in &small[..VALUES_MAX] {
+            read(value);
+        }
+        // Reading the first again makes the second the oldest.
+        read(&small[0]);
+        read(&small[VALUES_MAX]);
+        let held = kept(&chunks);
+        assert_eq!(held.len(), VALUES_MAX);
+        assert!(!held.contains(&small[1]), "the least recently read went");
+        assert!(held.contains(&small[0]) && held.contains(&small[VALUES_MAX]));
+
+        // Three values of 1.5 MiB: the fourth MiB of a third does not fit.
+        let big: Vec<_> = (100..103)
+            .map(|seed| stored(&conn, &chunks, seed, 3 << 19))
+            .collect();
+        for value in &big {
+            read(value);
+        }
+        let held = kept(&chunks);
+        assert_eq!(held, big[1..].to_vec(), "bytes bound the cache");
+        assert_eq!(chunks.state.lock().unwrap().values_bytes, 3 << 20);
+
+        // One over the bound is read, but kept bytes stay as they were.
+        let huge = stored(&conn, &chunks, 200, VALUES_MAX_BYTES + 1);
+        read(&huge);
+        assert_eq!(kept(&chunks), big[1..].to_vec());
     }
 
     #[test]
