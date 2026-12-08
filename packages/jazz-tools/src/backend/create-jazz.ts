@@ -476,10 +476,10 @@ export interface CreateJazzOptions {
      * - `"accept"`: keys go to a device's X-Wing key once it has published,
      *   else to its X25519 key, and signatures stay Ed25519, so older clients
      *   keep working. Nothing moves the account's key: at its next ordinary
-     *   rotation (a device removal), the new key is X-Wing only if every
-     *   device and recovery root it went to had published, and even then the
-     *   account keeps a classical sealing key that older members seal space
-     *   keys to. A recovery root that hasn't published still gets the key
+     *   rotation (a device removal or a recovery key's retirement), the new
+     *   key is X-Wing only if every active device had published, and even
+     *   then the account keeps a classical sealing key that older members
+     *   seal space keys to. A recovery root that hasn't published still gets the key
      *   under X25519.
      * - `"unpublished-only"`: sealing works as under `"accept"`, but a device
      *   that published must sign with its post-quantum key; one that didn't
