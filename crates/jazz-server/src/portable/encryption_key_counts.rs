@@ -19,7 +19,8 @@
 //!   than it, its signature verifies under the device's classical key over
 //!   the bytes signed for the account's newest root generation accepted
 //!   before it, and, under `refuse`, it is not a row a device enrolled before
-//!   the cut wrote after it.
+//!   the cut wrote after it. Each row is judged under the stage in force
+//!   where it was accepted, also after the stage was lowered.
 //!
 //! Signatures bind the app's domain, its ID and the environment label the
 //! clients open it in. The core does not store that label, so the caller
@@ -40,7 +41,7 @@ use jazz_e2ee::envelope::Mechanism;
 use jazz_e2ee::protocol::Position;
 use jazz_e2ee::protocol::account::published::{PublishedKey, SubjectKeys, verify_under};
 use jazz_e2ee::protocol::domain::{AccountDomain, AppDomain};
-use jazz_e2ee::protocol::post_quantum::{self, ClassicalKeys};
+use jazz_e2ee::protocol::post_quantum::{self, ClassicalKeys, EarlierStage};
 use jazz_e2ee::protocol::records::KeyColumns;
 use jazz_e2ee::protocol::records::account::{
     AccountAction, AccountSuccessorColumns, PublicAccountSuccessor,
@@ -104,28 +105,41 @@ pub fn device_key_counts<C: SqlConnection + Send>(
         approvals: decoded(rows(PUBLIC_DEVICE_APPROVALS)?, approval),
         successors: decoded(rows(PUBLIC_ACCOUNT_SUCCESSORS)?, successor),
         commitments: decoded(rows(COMMITMENTS)?, commitment),
-        stage: stage(settings),
+        stages: stages(settings),
         registry: Registry::builtin(),
     };
     ledger.counts(&domain).map_err(refused)
 }
 
-/// The stage records are judged under, from the stored settings: a rule
-/// holds for rows accepted after its cut, a cut the store lacks judges none.
-fn stage(settings: &EncryptionSettings) -> ClassicalKeys {
-    let after = |cut: Option<u64>| Position(cut.map_or(u64::MAX, |cut| cut.saturating_add(1)));
-    match settings.classical_keys {
-        super::encryption_settings::ClassicalKeys::Accept => ClassicalKeys::Accept,
-        super::encryption_settings::ClassicalKeys::UnpublishedOnly => {
-            ClassicalKeys::UnpublishedOnly {
-                from: after(settings.unpublished_from),
-            }
+/// The stage in force and the stricter stages it was lowered from, from
+/// the stored settings: a rule holds for rows accepted after its cut, a cut
+/// the store lacks judges none.
+fn stages(settings: &EncryptionSettings) -> (ClassicalKeys, Vec<EarlierStage>) {
+    use jazz::protocol::EncryptionStage;
+    let after = |cut: u64| Position(cut.saturating_add(1));
+    let keys = |stage: EncryptionStage| match stage {
+        EncryptionStage::Accept => ClassicalKeys::Accept,
+        EncryptionStage::UnpublishedOnly { from } => {
+            ClassicalKeys::UnpublishedOnly { from: after(from) }
         }
-        super::encryption_settings::ClassicalKeys::Refuse => ClassicalKeys::Refuse {
-            unpublished_from: after(settings.unpublished_from),
-            from: after(settings.refuse_from),
+        EncryptionStage::Refuse {
+            unpublished_from,
+            from,
+        } => ClassicalKeys::Refuse {
+            unpublished_from: after(unpublished_from),
+            from: after(from),
         },
-    }
+    };
+    let stages = settings.stages();
+    let earlier = stages
+        .earlier
+        .iter()
+        .map(|earlier| EarlierStage {
+            stage: keys(earlier.stage),
+            until: after(earlier.through),
+        })
+        .collect();
+    (keys(stages.current), earlier)
 }
 
 /// The public rows the counts read.
@@ -135,7 +149,8 @@ struct Ledger {
     approvals: Vec<Accepted<(String, String)>>,
     successors: Vec<Accepted<PublicAccountSuccessor>>,
     commitments: Vec<Accepted<Commitment>>,
-    stage: ClassicalKeys,
+    /// The stage in force and the stricter ones it was lowered from.
+    stages: (ClassicalKeys, Vec<EarlierStage>),
     registry: Registry,
 }
 
@@ -156,6 +171,11 @@ struct Published {
 }
 
 impl Ledger {
+    /// The stage a row accepted at `at` is judged under.
+    fn stage_at(&self, at: Position) -> ClassicalKeys {
+        post_quantum::stage_at(self.stages.0, &self.stages.1, at)
+    }
+
     fn counts(&self, domain: &AppDomain) -> jazz_e2ee::protocol::ProtocolResult<DeviceKeyCounts> {
         // The accounts that admitted each device: a root or a public
         // approval naming it. A device named by two accounts counts once.
@@ -266,7 +286,7 @@ impl Ledger {
             let Some((classical, enrolled)) = self.device_key(device, row.at) else {
                 continue;
             };
-            if let Some(cut) = self.stage.refuse_cut()
+            if let Some(cut) = self.stage_at(row.at).refuse_cut()
                 && row.at >= cut
                 && enrolled < cut
             {
@@ -374,7 +394,7 @@ impl Ledger {
         };
         verify_under(
             &self.registry,
-            &self.stage,
+            &self.stage_at(successor.at),
             published.get(signer_id.as_str()).map(|shown| &shown.keys),
             &classical,
             successor.at,

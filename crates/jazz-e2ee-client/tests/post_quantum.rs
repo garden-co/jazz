@@ -872,3 +872,90 @@ fn the_cores_key_counts_are_verified() {
         "under another label nothing verifies"
     );
 }
+
+/// Contract: the core's key counts judge each key row under the stage in
+/// force where it was accepted. A device enrolled before a `refuse` cut that
+/// publishes after it is not published, and stays so once the stage is
+/// lowered to `accept`, while `refuse` holds for the rows accepted under it.
+///
+/// ```text
+/// laptop (publishes) · tablet (classical) ── refuse cut ── tablet upgrades, publishes
+/// counts under refuse: 1 of 2 published
+/// counts under accept, lowered from refuse after the rows: 1 of 2 published
+/// counts under accept, never stricter: 2 of 2 published
+/// ```
+#[test]
+fn the_cores_key_counts_judge_rows_under_the_stage_they_were_accepted_under() {
+    use jazz_server::portable::encryption_settings::{ClassicalKeys, EncryptionSettings};
+
+    let server = secure_authority_with(&jazz::e2ee::EncryptionSettings::default(), None);
+    // The clients write as under accept; the counts are asked under the
+    // settings below.
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xcb);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        jazz::e2ee::EncryptionSettings::default(),
+    );
+    pump(&server, &laptop.db);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let store = MemoryStore::new();
+    let tablet = Device::open(&server, alice, Rc::new(store.clone()), 2, classical_only());
+    pump(&server, &tablet.db);
+    tablet.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &tablet);
+    let tablet_id = tablet.id();
+    drop(tablet);
+    let cut = server.accepted_through();
+
+    let upgraded = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        3,
+        jazz::e2ee::EncryptionSettings::default(),
+    );
+    upgraded.status(&server, &[&laptop]);
+    upgraded.status(&server, &[&laptop]);
+    assert!(
+        upgraded.published(&tablet_id),
+        "the tablet published under accept"
+    );
+    let lowered_at = server.accepted_through();
+
+    let counts = |settings: &EncryptionSettings| {
+        let counts = jazz_server::portable::encryption_key_counts::device_key_counts(
+            &server,
+            &app_id().as_object_id().uuid().to_string(),
+            ENVIRONMENT,
+            settings,
+        )
+        .unwrap();
+        (counts.total, counts.published)
+    };
+    let refuse = EncryptionSettings {
+        classical_keys: ClassicalKeys::Refuse,
+        unpublished_from: Some(cut),
+        refuse_from: Some(cut),
+        earlier: Vec::new(),
+    };
+    assert_eq!(counts(&refuse), (2, 1), "the tablet is frozen under refuse");
+    let lowered = EncryptionSettings {
+        classical_keys: ClassicalKeys::Accept,
+        unpublished_from: Some(cut),
+        refuse_from: Some(cut),
+        earlier: vec![jazz::protocol::EarlierEncryptionStage {
+            stage: refuse.stage(),
+            through: lowered_at,
+        }],
+    };
+    assert_eq!(
+        counts(&lowered),
+        (2, 1),
+        "rows accepted under refuse keep its rules"
+    );
+    assert_eq!(counts(&EncryptionSettings::default()), (2, 2));
+}
