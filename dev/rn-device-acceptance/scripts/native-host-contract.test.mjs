@@ -774,8 +774,9 @@ test("post-commit wake tracing is private, default-off, and enabled only for B",
     path.resolve(root, "../../crates/jazz-rn/native/foreground-runtime.cpp"),
     "utf8",
   );
+  // The foreground factory adapter is the host-neutral half of the relay.
   const relayAdapter = fs.readFileSync(
-    path.resolve(root, "../../crates/jazz-rn/src/relay.ts"),
+    path.resolve(root, "../../crates/jazz-rn/src/foreground-host.ts"),
     "utf8",
   );
   const receipt = read("src/foreground-byte-abi.ts");

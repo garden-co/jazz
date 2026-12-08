@@ -17,7 +17,7 @@
 #endif
 
 #if JAZZ_RELAY_ARTIFACT_AVAILABLE
-#include "../native/foreground-runtime.h"
+#include "../native/react-call-invoker.h"
 #include <unordered_map>
 #endif
 
@@ -187,7 +187,7 @@ static void StartNetworkPathMonitor(void) {
       foregroundRuntimeLeases.erase(previous);
     }
     auto lease = std::make_shared<jazz::rn::ForegroundRuntimeLease>(
-        EnsureRelayHost(), runtimeToken, callInvoker,
+        EnsureRelayHost(), runtimeToken, jazz::rn::ReactCallInvoker::wrap(callInvoker),
         [[[JazzRelayStorageRoot() URLByResolvingSymlinksInPath] path] UTF8String]);
     foregroundRuntimeLeases.emplace(
         runtimeToken, ForegroundRuntimeInstallation{runtimeToken, lease});
