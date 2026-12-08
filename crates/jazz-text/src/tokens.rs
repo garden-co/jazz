@@ -90,6 +90,7 @@ impl TokenCache {
 
     /// An empty cache that keeps values of any length, so tests reach the
     /// reuse paths with small values.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn keeping_every_value() -> Self {
         Self {
@@ -482,6 +483,133 @@ mod tests {
                 cache.bytes,
                 cache.kept.iter().map(Kept::bytes).sum::<usize>()
             );
+        }
+    }
+}
+
+// Edge cases from the review of jazz#6629, each pinning a way the cache
+// could go wrong that the tests above miss:
+// - `formats_do_not_mix`: the closest-value search must keep to one format;
+// - `suffix_start_cut_needs_the_byte_before`: a cut exactly at the shared
+//   suffix's start is not yet the kept value's (the byte before differs);
+// - `recut_resumes_at_a_line_start`: re-cutting resumes with the line-start
+//   flag (Markdown `1. ` list markers);
+// - `tag_scan_at_its_limit`: `LOOKAHEAD` covers the tag and link scan;
+// - `unicode_edges`: CRLF, combining marks, ZWJ, flags and scripts without
+//   spaces at the edit.
+
+#[cfg(test)]
+mod cache_edges {
+    use super::*;
+
+    fn filler(n: usize) -> String {
+        let mut s = String::new();
+        while s.len() < n {
+            s.push_str("lorem ipsum dolor ");
+        }
+        s
+    }
+
+    #[test]
+    fn formats_do_not_mix() {
+        let v = "a **b** <p>x</p> &amp; 1. y\n](http://q) ".repeat(200);
+        for (first, second) in [
+            (TextFormat::Plain, TextFormat::Markdown),
+            (TextFormat::Plain, TextFormat::Html),
+            (TextFormat::Html, TextFormat::Markdown),
+        ] {
+            let mut cache = TokenCache::keeping_every_value();
+            cache.tokenize(first, &v);
+            let edited = format!("{}X{}", &v[..v.len() - 5], &v[v.len() - 5..]);
+            assert_eq!(cache.tokenize(second, &edited), tokenize(second, &edited));
+            assert_eq!(cache.tokenize(second, &v), tokenize(second, &v));
+        }
+    }
+
+    #[test]
+    fn recut_resumes_at_a_line_start() {
+        let base = "1. ab\n".repeat(800);
+        for shift in 0..12 {
+            let at = 3000 + shift;
+            let edited = format!("{}Q{}", &base[..at], &base[at..]);
+            let mut cache = TokenCache::keeping_every_value();
+            cache.tokenize(TextFormat::Markdown, &base);
+            assert_eq!(
+                cache.tokenize(TextFormat::Markdown, &edited),
+                tokenize(TextFormat::Markdown, &edited),
+                "shift {shift}"
+            );
+        }
+    }
+
+    #[test]
+    fn suffix_start_cut_needs_the_byte_before() {
+        let a = filler(3000);
+        let b = filler(3000);
+        let old = format!("{a}\n1. ab{b}");
+        let new = format!("{a},1. ab{b}");
+        let mut cache = TokenCache::keeping_every_value();
+        cache.tokenize(TextFormat::Markdown, &old);
+        assert_eq!(
+            cache.tokenize(TextFormat::Markdown, &new),
+            tokenize(TextFormat::Markdown, &new)
+        );
+    }
+
+    /// Unicode edges: CRLF, combining marks, ZWJ chains, flags straddling the edit.
+    #[test]
+    fn unicode_edges() {
+        let unit = "e\u{301}\r\n👩\u{200d}👩\u{200d}👧 🇩🇪🇫🇷🇮🇹 नमस्ते กินข้าว 日本語 ";
+        let base = unit.repeat(120);
+        for fmt in [TextFormat::Plain, TextFormat::Markdown, TextFormat::Html] {
+            for at in (2000..2200).filter(|&i| base.is_char_boundary(i)) {
+                for ins in ["", "\u{301}", "\u{200d}", "🇫", "\n", "\r"] {
+                    let edited = format!("{}{}{}", &base[..at], ins, &base[at..]);
+                    let mut cache = TokenCache::keeping_every_value();
+                    cache.tokenize(fmt, &base);
+                    assert_eq!(
+                        cache.tokenize(fmt, &edited),
+                        tokenize(fmt, &edited),
+                        "{fmt:?} {at} {ins:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_margin {
+    use super::*;
+
+    /// An unclosed `<` / `](` whose closing `>` / `)` is typed 400..520 bytes
+    /// after it: pins LOOKAHEAD at or above the real scan bound.
+    #[test]
+    fn tag_scan_at_its_limit() {
+        for fmt in [TextFormat::Html, TextFormat::Markdown] {
+            let (open, close) = if fmt == TextFormat::Html {
+                ("<", ">")
+            } else {
+                ("](", ")")
+            };
+            let base = format!(
+                "{}{}{}{}",
+                "w ".repeat(1500),
+                open,
+                "a".repeat(2000),
+                " z".repeat(1500)
+            );
+            let s = 3000;
+            for d in 400..520 {
+                let edited = format!("{}{}{}", &base[..s + d], close, &base[s + d..]);
+                let mut cache = TokenCache::keeping_every_value();
+                cache.tokenize(fmt, &base);
+                assert_eq!(
+                    cache.tokenize(fmt, &edited),
+                    tokenize(fmt, &edited),
+                    "{fmt:?} {d}"
+                );
+            }
         }
     }
 }

@@ -115,6 +115,11 @@ pub fn merge(
 /// differs. An authority that merges one large value over and over (each
 /// write's held value the last merge's result, each chained write's base
 /// the write before it) keeps one cache across its merges.
+///
+/// A [`TokenCache`]'s entries are not tagged with the merge-function
+/// version: they are cuts by this version's tokenizer. A future version
+/// that cuts differently needs a cache of its own, never one shared with
+/// version 1's merges.
 pub fn merge_with(
     version: u32,
     format: TextFormat,
