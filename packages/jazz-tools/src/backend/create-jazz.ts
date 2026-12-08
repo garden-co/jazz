@@ -107,6 +107,7 @@ import {
   RequestAuthenticationError,
 } from "./request-auth.js";
 import { importWs } from "./ws-peer.js";
+import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
 declare const localFirstGuestBrand: unique symbol;
 
@@ -3943,9 +3944,9 @@ function newEntry(
  */
 async function settled(entry: Entry, draining = false): Promise<OpenedJazz> {
   for (;;) {
-    if (entry.closing && !draining) throw new Error("createJazz: this Jazz was closed");
+    if (entry.closing && !draining) throw runtimeClosedError("createJazz: this Jazz was closed");
     const opened = await (entry.opening ?? openEntry(entry));
-    if (entry.closing && !draining) throw new Error("createJazz: this Jazz was closed");
+    if (entry.closing && !draining) throw runtimeClosedError("createJazz: this Jazz was closed");
     if (entry.applied === entry.options) return opened;
     await (entry.reloading ??= reloadEntry(entry, opened));
   }

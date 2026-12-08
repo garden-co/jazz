@@ -1571,6 +1571,21 @@ impl Acting {
     }
 }
 
+/// How an [`ErrorCode`] crosses the sync wire (postcard, by variant
+/// index): every code as itself except [`ErrorCode::Closed`], which is
+/// local and crosses as [`ErrorCode::Storage`], what a closing database
+/// refused with before `Closed` existed.
+fn wire_error_code<S: serde::Serializer>(
+    code: &ErrorCode,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match code {
+        ErrorCode::Closed => ErrorCode::Storage,
+        code => *code,
+    }
+    .serialize(serializer)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SyncMessage {
     // client → server
@@ -1693,6 +1708,9 @@ pub enum SyncMessage {
     /// read ends with this error instead of waiting for an answer.
     Refused {
         id: u64,
+        /// [`ErrorCode::Closed`] is local: it crosses as
+        /// [`ErrorCode::Storage`], so a peer that predates it decodes it.
+        #[serde(serialize_with = "wire_error_code")]
         code: ErrorCode,
         message: String,
     },
@@ -20593,7 +20611,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 /// here; other rejections reach remote readers as they did before.
 fn store_refusal(id: u64, event: &SubscriptionEvent) -> Option<SyncMessage> {
     match event {
-        SubscriptionEvent::Rejected { code, message, .. } if *code == ErrorCode::Storage => {
+        // A closing store refuses as a failing one did (and `Closed` crosses
+        // the wire as `Storage`).
+        SubscriptionEvent::Rejected { code, message, .. }
+            if matches!(code, ErrorCode::Storage | ErrorCode::Closed) =>
+        {
             Some(SyncMessage::Refused {
                 id,
                 code: *code,
