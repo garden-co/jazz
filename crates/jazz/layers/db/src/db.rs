@@ -3461,6 +3461,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Diagnostics: the values this store's large-value edits derived and
     /// the prepared trees whose nodes are pending, still held for the write
     /// being applied (none between writes).
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub async fn derived_for_test(&self) -> (usize, usize) {
         let _operation = self.write_operation().await;

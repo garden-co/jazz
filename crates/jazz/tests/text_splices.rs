@@ -372,16 +372,23 @@ fn two_people_typing_at_once_merge_as_edits() {
 #[test]
 fn an_authority_keeps_no_merge_derivations_after_an_upload() {
     const LEN: usize = 16 * 1024;
+    // Keys of 200 bytes (an edit holds at most 256) fill the tail within
+    // a few rounds, so some merges consolidate on the authority. With the
+    // fix reverted the counts after each key run (1, 0), (2, 0), ... and
+    // reach (8, 1) at key 8; clearing only `derived` leaves (0, 1) there:
+    // a consolidation's nodes, which every later write stored again.
+    const KEYS: usize = 12;
+    const KEY: usize = 200;
     let server = block_on(Db::open(config(0x51))).unwrap();
     let mut a = connect(block_on(Db::open(config(0x83))).unwrap(), &server);
     let mut b = connect(block_on(Db::open(config(0x84))).unwrap(), &server);
     let start = text(LEN, 12);
     insert(&a.db, &start);
     settle(&server, &mut [&mut a, &mut b]);
-    for key in 0..6 {
+    for key in 0..KEYS {
         // Each types before the other's keystroke arrives: merges.
-        splice(&a.db, 10 + key, "a");
-        splice(&b.db, LEN + 2 * key, "b");
+        splice(&a.db, 10 + key, &"a".repeat(KEY));
+        splice(&b.db, LEN + 2 * KEY * key, &"b".repeat(KEY));
         settle(&server, &mut [&mut a, &mut b]);
         assert_eq!(
             block_on(server.derived_for_test()),
@@ -392,8 +399,15 @@ fn an_authority_keeps_no_merge_derivations_after_an_upload() {
     let merged = body(&server);
     assert_eq!(body(&a.db), merged);
     assert_eq!(body(&b.db), merged);
-    assert_eq!(merged.matches('a').count(), start.matches('a').count() + 6);
-    assert_eq!(merged.matches('b').count(), start.matches('b').count() + 6);
+    let typed = KEYS * KEY;
+    assert_eq!(
+        merged.matches('a').count(),
+        start.matches('a').count() + typed
+    );
+    assert_eq!(
+        merged.matches('b').count(),
+        start.matches('b').count() + typed
+    );
 }
 
 /// A text-merge column chunks values over 4 KiB, which queries no longer
