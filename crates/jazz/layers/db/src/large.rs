@@ -26,7 +26,7 @@
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::storage::Cell as ValueRef;
@@ -707,7 +707,21 @@ struct State {
     /// ([`ChunkInputs::install_logical_hash`]) and still checks it against
     /// what the node's parent expects, without hashing the node again.
     logical: HashMap<[u8; 32], Vec<(u8, LargeValueKind, lv::ContentHash)>>,
+    /// Whole values assembled here lately, by descriptor, oldest first: a
+    /// value is a function of its descriptor, so a later read of the same
+    /// one copies it instead of assembling it from its nodes again
+    /// ([`Chunks::value_bytes`]). A text merge reads one value several
+    /// times (its base, the held value, the value it splices).
+    values: VecDeque<(LargeValueRef, Arc<[u8]>)>,
+    /// The bytes `values` holds.
+    values_bytes: usize,
 }
+
+/// The most bytes [`State::values`] holds: a few values of a megabyte.
+const VALUES_MAX_BYTES: usize = 4 << 20;
+
+/// The most values [`State::values`] holds.
+const VALUES_MAX: usize = 8;
 
 /// The most tail digests [`State::validated_tails`] keeps (32 bytes
 /// each); past it they are all dropped, and validations replay from their
@@ -783,6 +797,8 @@ impl Chunks {
                 validated_tails: HashMap::new(),
                 validated_count: 0,
                 logical: HashMap::new(),
+                values: VecDeque::new(),
+                values_bytes: 0,
             }),
             store,
             host_io,
@@ -1459,12 +1475,52 @@ impl Chunks {
 
     /// The whole logical value of a descriptor.
     pub(crate) async fn value_bytes(&self, value: &LargeValueRef) -> Result<Vec<u8>, Error> {
+        if let Some(bytes) = self.assembled(value) {
+            return Ok(bytes.to_vec());
+        }
         #[cfg(feature = "testing")]
         FULL_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
-        self.run_range(value, 0..value.byte_length, |inputs| {
-            lv::materialize_attempt(value, inputs)
-        })
-        .await
+        let bytes = self
+            .run_range(value, 0..value.byte_length, |inputs| {
+                lv::materialize_attempt(value, inputs)
+            })
+            .await?;
+        self.keep_assembled(value, &bytes);
+        Ok(bytes)
+    }
+
+    /// `value`'s bytes as a read here assembled them, if they are still
+    /// kept ([`State::values`]).
+    fn assembled(&self, value: &LargeValueRef) -> Option<Arc<[u8]>> {
+        let mut state = self.state.lock().expect("chunk cache");
+        let at = state.values.iter().position(|(kept, _)| kept == value)?;
+        let entry = state.values.remove(at).expect("found");
+        let bytes = entry.1.clone();
+        state.values.push_back(entry);
+        Some(bytes)
+    }
+
+    /// Keep `bytes`, `value`'s whole bytes (assembled here, or known to
+    /// be its bytes by how it was made), for later reads of it: the oldest
+    /// kept values make room.
+    pub(crate) fn keep_assembled(&self, value: &LargeValueRef, bytes: &[u8]) {
+        if bytes.len() > VALUES_MAX_BYTES {
+            return;
+        }
+        let mut state = self.state.lock().expect("chunk cache");
+        if state.values.iter().any(|(kept, _)| kept == value) {
+            return;
+        }
+        while state.values.len() >= VALUES_MAX
+            || state.values_bytes + bytes.len() > VALUES_MAX_BYTES
+        {
+            let Some((_, dropped)) = state.values.pop_front() else {
+                break;
+            };
+            state.values_bytes -= dropped.len();
+        }
+        state.values_bytes += bytes.len();
+        state.values.push_back((value.clone(), Arc::from(bytes)));
     }
 }
 
