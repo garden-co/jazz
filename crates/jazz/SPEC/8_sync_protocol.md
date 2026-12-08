@@ -262,7 +262,10 @@ newest position the authority had accepted when it lowered it
 lowered stage whose `through` is at least `p`, and otherwise under the
 stage in force, so rows accepted under a stricter stage keep its rules
 after it is lowered (E2EE §2.13). It is sent behind a negotiated feature,
-`FEATURE_ENCRYPTION_STAGE` (`1 << 18`), which every build advertises. The
+`FEATURE_ENCRYPTION_STAGE` (`1 << 18`), which every build advertises: the
+rules that act on the stage live in the shared Rust E2EE client
+(`jazz-e2ee`, `jazz-e2ee-client`), which every binding that writes
+encrypted records links, and a build without it writes none. The
 authority sends it to a session whose link negotiated the feature right
 after that session's `Welcome`, and again on the first tick after its host
 changes it (the app's backend sets it through the core's
