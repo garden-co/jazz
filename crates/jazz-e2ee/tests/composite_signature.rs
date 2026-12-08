@@ -198,3 +198,55 @@ fn composite_signer_conformance() {
     })
     .unwrap();
 }
+
+/// The `id-MLDSA65-Ed25519-SHA512` vector of RFC 10073 Appendix E: its
+/// private key yields its public key, and both of its signatures, `s` with
+/// an empty context and `sWithContext` with the RFC's context string,
+/// verify under the same construction Jazz signs with. Alice's own signature
+/// with each context verifies too, and its deterministic Ed25519 component
+/// equals the RFC's byte for byte, pinning the message representative. A
+/// signature under one context, or over another message, does not verify
+/// under the other.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn rfc10073_mldsa65_ed25519_vector() {
+    use hybrid::rfc10073;
+    use std::collections::BTreeMap;
+
+    const MESSAGE: &[u8] = b"The quick brown fox jumps over the lazy dog.";
+    const CONTEXT: &[u8] =
+        b"The lethargic, colorless dog sat beneath the energetic, stationary fox.";
+    let vector: BTreeMap<_, _> =
+        include_str!("../../jazz/SPEC/fixtures/rfc10073-mldsa65-ed25519.txt")
+            .lines()
+            .map(|line| {
+                let (name, value) = line.split_once('=').unwrap();
+                (name, common::hex(value))
+            })
+            .collect();
+    let (public, secret) = (&vector["pk"], &vector["sk"]);
+    assert_eq!(rfc10073::public_key(secret).unwrap(), *public);
+
+    let check = |ctx: &[u8], rfc_signature: &[u8], other_ctx: &[u8]| {
+        assert!(rfc10073::verify(public, ctx, MESSAGE, rfc_signature));
+        assert!(!rfc10073::verify(public, other_ctx, MESSAGE, rfc_signature));
+        assert!(!rfc10073::verify(public, ctx, RECORD, rfc_signature));
+        let ours = rfc10073::sign(secret, ctx, MESSAGE).unwrap();
+        assert_eq!(ours.len(), rfc_signature.len());
+        assert!(rfc10073::verify(public, ctx, MESSAGE, &ours));
+        assert!(!rfc10073::verify(public, other_ctx, MESSAGE, &ours));
+        // The RFC's ML-DSA signatures are hedged; Ed25519 is deterministic.
+        assert_eq!(
+            ours[ours.len() - 64..],
+            rfc_signature[rfc_signature.len() - 64..]
+        );
+    };
+    check(b"", &vector["s"], CONTEXT);
+    check(CONTEXT, &vector["sWithContext"], b"");
+    // Contexts are at most 255 bytes, as the length is a single byte.
+    assert!(rfc10073::sign(secret, &[0; 255], MESSAGE).is_ok());
+    assert_eq!(
+        rfc10073::sign(secret, &[0; 256], MESSAGE),
+        Err(Error::InvalidInput)
+    );
+}

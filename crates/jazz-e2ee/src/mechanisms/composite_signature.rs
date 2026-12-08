@@ -25,16 +25,95 @@ impl CompositeSigner {
     pub fn sibling(mechanism: Mechanism<'static>) -> Self {
         Self(mechanism)
     }
+}
 
-    fn representative(&self, record: &[u8]) -> Result<Vec<u8>> {
-        let context = self.0.header()?;
-        Ok(concat(&[
-            b"CompositeAlgorithmSignatures2025",
+/// RFC 10073 §2.2 message representative M' for the application context `ctx`.
+fn representative(ctx: &[u8], record: &[u8]) -> Result<Vec<u8>> {
+    let length = u8::try_from(ctx.len()).map_err(|_| Error::InvalidInput)?;
+    Ok(concat(&[
+        b"CompositeAlgorithmSignatures2025",
+        LABEL,
+        &[length],
+        ctx,
+        &Sha512::digest(record),
+    ]))
+}
+
+/// The two component signing keys from the 64-byte private key: the ML-DSA
+/// seed followed by the Ed25519 seed (RFC 10073 §4.2).
+fn signing_keys(secret: &[u8]) -> Result<(SigningKey<MlDsa65>, sign::SigningKeyPair)> {
+    let secret: &[u8; 64] = secret.try_into().map_err(|_| Error::InvalidInput)?;
+    let (ml_seed, ed_seed) = secret.split_at(32);
+    Ok((
+        SigningKey::<MlDsa65>::from_seed(ml_seed.try_into().expect("32-byte seed")),
+        sign::SigningKeyPair::from_seed(ed_seed.try_into().expect("32-byte seed")),
+    ))
+}
+
+/// RFC 10073 §3.2 Sign with deterministic ML-DSA: the raw `mldsaSig || edSig`.
+fn sign_with(
+    ml: &SigningKey<MlDsa65>,
+    ed: &sign::SigningKeyPair,
+    ctx: &[u8],
+    record: &[u8],
+) -> Result<Vec<u8>> {
+    let message = representative(ctx, record)?;
+    let ml_signature = ml
+        .expanded_key()
+        .sign_deterministic(&message, LABEL)
+        .map_err(|_| Error::CryptoFailure)?;
+    let ed_signature = sign::sign(&ed.secret_key, &message)?;
+    Ok(concat(&[&ml_signature.encode(), &ed_signature]))
+}
+
+/// RFC 10073 §3.3 Verify of a raw composite signature against a raw
+/// `mldsaPK || edPK`. Malformed keys or signatures are `false`.
+fn verify_with(public: &[u8], ctx: &[u8], record: &[u8], signature: &[u8]) -> bool {
+    if public.len() != ML_PUBLIC_BYTES + sign::PUBLIC_KEY_BYTES
+        || signature.len() != ML_SIGNATURE_BYTES + sign::SIGNATURE_BYTES
+    {
+        return false;
+    }
+    let (ml_bytes, ed_public) = public.split_at(ML_PUBLIC_BYTES);
+    let (ml_signature, ed_signature) = signature.split_at(ML_SIGNATURE_BYTES);
+    let Ok(ml_signature) = Signature::<MlDsa65>::try_from(ml_signature) else {
+        return false;
+    };
+    let ml_public: &EncodedVerifyingKey<MlDsa65> =
+        ml_bytes.try_into().expect("1952-byte public key");
+    let Ok(message) = representative(ctx, record) else {
+        return false;
+    };
+    sign::verify(ed_public, &message, ed_signature)
+        && VerifyingKey::<MlDsa65>::decode(ml_public).verify_with_context(
+            &message,
             LABEL,
-            &[context.len() as u8], // The envelope caps mechanism IDs at 64 bytes.
-            &context,
-            &Sha512::digest(record),
-        ]))
+            &ml_signature,
+        )
+}
+
+/// The RFC 10073 construction with an arbitrary application context, for
+/// checking it against the RFC's own vectors. Jazz itself always uses the
+/// envelope header as the context.
+#[cfg(feature = "conformance")]
+pub mod rfc10073 {
+    use super::*;
+
+    /// The raw `mldsaPK || edPK` public key of a raw 64-byte private key.
+    pub fn public_key(secret: &[u8]) -> Result<Vec<u8>> {
+        let (ml, ed) = signing_keys(secret)?;
+        Ok(concat(&[&ml.as_ref().encode(), &ed.public_key]))
+    }
+
+    /// Composite-ML-DSA.Sign(sk, M, ctx) with deterministic ML-DSA.
+    pub fn sign(secret: &[u8], ctx: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+        let (ml, ed) = signing_keys(secret)?;
+        sign_with(&ml, &ed, ctx, message)
+    }
+
+    /// Composite-ML-DSA.Verify(pk, M, s, ctx).
+    pub fn verify(public: &[u8], ctx: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        verify_with(public, ctx, message, signature)
     }
 }
 
@@ -64,54 +143,29 @@ impl Signer for CompositeSigner {
         if key.public.mechanism != self.0 {
             return Err(Error::RecipientUnsupported);
         }
-        let secret: &[u8; 64] = key
-            .secret
-            .as_bytes()
-            .try_into()
-            .map_err(|_| Error::InvalidInput)?;
-        let (ml_seed, ed_seed) = secret.split_at(32);
-        let ml = SigningKey::<MlDsa65>::from_seed(ml_seed.try_into().expect("32-byte seed"));
-        let ed = sign::SigningKeyPair::from_seed(ed_seed.try_into().expect("32-byte seed"));
+        let (ml, ed) = signing_keys(key.secret.as_bytes())?;
         let ml_public = ml.as_ref().encode();
         if key.public.bytes.split_at_checked(ML_PUBLIC_BYTES)
             != Some((ml_public.as_slice(), ed.public_key.as_slice()))
         {
             return Err(Error::InvalidInput);
         }
-        let message = self.representative(record)?;
-        let ml_signature = ml
-            .expanded_key()
-            .sign_deterministic(&message, LABEL)
-            .map_err(|_| Error::CryptoFailure)?;
-        let ed_signature = sign::sign(&ed.secret_key, &message)?;
-        envelope::encode(self.0, &concat(&[&ml_signature.encode(), &ed_signature]))
+        let signature = sign_with(&ml, &ed, &self.0.header()?, record)?;
+        envelope::encode(self.0, &signature)
     }
 
     fn verify(&self, public: &PublicKey, record: &[u8], signature: &[u8]) -> Result<bool> {
-        if public.mechanism != self.0
-            || public.bytes.len() != ML_PUBLIC_BYTES + sign::PUBLIC_KEY_BYTES
-        {
+        if public.mechanism != self.0 {
             return Ok(false);
         }
         let Ok(payload) = envelope::decode(self.0, signature) else {
             return Ok(false);
         };
-        if payload.len() != ML_SIGNATURE_BYTES + sign::SIGNATURE_BYTES {
-            return Ok(false);
-        }
-        let (ml_bytes, ed_public) = public.bytes.split_at(ML_PUBLIC_BYTES);
-        let (ml_signature, ed_signature) = payload.split_at(ML_SIGNATURE_BYTES);
-        let Ok(ml_signature) = Signature::<MlDsa65>::try_from(ml_signature) else {
-            return Ok(false);
-        };
-        let ml_public: &EncodedVerifyingKey<MlDsa65> =
-            ml_bytes.try_into().expect("1952-byte public key");
-        let message = self.representative(record)?;
-        Ok(sign::verify(ed_public, &message, ed_signature)
-            && VerifyingKey::<MlDsa65>::decode(ml_public).verify_with_context(
-                &message,
-                LABEL,
-                &ml_signature,
-            ))
+        Ok(verify_with(
+            &public.bytes,
+            &self.0.header()?,
+            record,
+            payload,
+        ))
     }
 }

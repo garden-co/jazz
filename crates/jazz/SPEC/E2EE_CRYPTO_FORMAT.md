@@ -362,6 +362,16 @@ those packages installed, `python3 crates/jazz/SPEC/fixtures/mldsa65-ed25519-v1.
 compares its output with the committed fixtures and exits non-zero on a
 difference; given a directory, it writes the two files there instead.
 
+**RFC vector.** [`fixtures/rfc10073-mldsa65-ed25519.txt`](fixtures/rfc10073-mldsa65-ed25519.txt)
+holds the `id-MLDSA65-Ed25519-SHA512` test case of RFC 10073 Appendix E in
+hex: `pk`, `sk`, and the signatures `s` (empty context) and `sWithContext`
+(context `The lethargic, colorless dog sat beneath the energetic, stationary
+fox.`) over `The quick brown fox jumps over the lazy dog.`. The test
+`rfc10073_mldsa65_ed25519_vector` runs Jazz's construction with those
+contexts in place of H: `sk` must yield `pk`, both signatures must verify,
+and Jazz's own signatures must verify and match the RFC's deterministic
+Ed25519 components byte for byte.
+
 ## Mechanism agility
 
 Each cryptographic role is a small synchronous trait in `jazz-e2ee`
