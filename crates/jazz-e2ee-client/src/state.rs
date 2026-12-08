@@ -110,6 +110,11 @@ pub enum Report {
         subject_id: String,
         mechanism: String,
     },
+    /// Under `refuse`, this device had not published its post-quantum
+    /// keys before the cut, and keys it publishes later never count
+    /// (protocol §2.13): nothing new is sealed to it and it cannot write
+    /// key records or approvals. Remove it and enrol it again.
+    DeviceFrozen { device_id: String },
     /// A sealing key record whose signature this device cannot verify.
     UnsupportedAccountKey {
         record_id: String,

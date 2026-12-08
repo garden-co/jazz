@@ -689,3 +689,59 @@ fn a_counting_key_that_is_not_the_devices_own_is_reported() {
         &[mismatch(SEALING.id), mismatch(SIGNING.id)]
     );
 }
+
+/// Contract: under `refuse`, a device that had not published its keys
+/// before the cut is frozen: it reports `device-frozen` once, so the app can
+/// ask for it to be enrolled again, and writes no key rows that would never
+/// count.
+///
+/// ```text
+/// old device (classical) ──enrol──► server
+/// stage refuse ──► laptop (same device, upgraded) ──read, read──► one device-frozen, no key rows
+/// ```
+#[test]
+fn a_frozen_device_reports_it() {
+    use jazz_e2ee_client::Report;
+
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xc9);
+    let store = MemoryStore::new();
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    let id = old.id();
+    drop(old);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    let reports = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = reports.clone();
+    laptop.client.on_report(move |report| {
+        if matches!(report, Report::DeviceFrozen { .. }) {
+            events.borrow_mut().push(report.clone());
+        }
+    });
+    for _ in 0..2 {
+        assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+        laptop.client.flush_reports();
+    }
+    assert_eq!(key_rows(&server, "device"), 0);
+    assert_eq!(
+        count(&server, "__e2ee_account_successors"),
+        0,
+        "it writes no rotation its signature would not count on"
+    );
+    assert_eq!(
+        &*reports.borrow(),
+        &[Report::DeviceFrozen { device_id: id }]
+    );
+}

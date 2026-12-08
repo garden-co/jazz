@@ -850,6 +850,15 @@ impl E2eeClient {
             return Ok(false);
         }
         let stage = self.classical_keys();
+        if published.is_frozen(&stage) {
+            self.shared.event(
+                format!("device-frozen:{}", device.id),
+                Report::DeviceFrozen {
+                    device_id: device.id.clone(),
+                },
+            );
+            return Ok(false);
+        }
         let subject = (SubjectKind::Device, device.id.as_str(), &device.signing);
         self.report_key_mismatches(subject, keys, &published);
         let missing = unwritten_keys(&read.public, subject, keys, &published, &stage);
@@ -958,8 +967,10 @@ impl E2eeClient {
         device: &jazz_e2ee::protocol::account::build::LocalDevice,
         key: &AccountKey,
     ) -> Result<bool, ClientError> {
+        // A frozen device's signature on the rotation would never count.
         if !self.core_knows_classical_keys()
             || self.post_quantum_refused.get()
+            || replay.device_keys(&device.id)?.is_frozen(&state.stage)
             || !replay.needs_key_rotation(state)?
         {
             return Ok(false);

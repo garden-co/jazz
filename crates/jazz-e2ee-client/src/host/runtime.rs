@@ -2705,6 +2705,9 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
             "type": "post-quantum-key-mismatch", "subjectKind": subject_kind.as_str(),
             "subjectId": subject_id, "mechanism": mechanism,
         }),
+        Report::DeviceFrozen { device_id } => {
+            json!({ "type": "device-frozen", "deviceId": device_id })
+        }
         Report::UnsupportedAccountKey {
             record_id,
             signer_id,
