@@ -177,7 +177,7 @@ fn install(dir: &Path, fixture: &str, sha256: &str) -> PathBuf {
 /// it has shipped its committed file is never regenerated, only added
 /// beside.
 #[tokio::test]
-#[ignore = "manual corpus producer; run once per new host-table layout"]
+#[ignore = "#1787: manual corpus producer; run once per new host-table layout"]
 async fn produce_server_encryption_settings_v1() {
     assert_eq!(
         std::env::var("JAZZ_WRITE_SERVER_ENCRYPTION_SETTINGS").as_deref(),
@@ -191,7 +191,7 @@ async fn produce_server_encryption_settings_v1() {
 /// `JAZZ_WRITE_SERVER_ENCRYPTION_SETTINGS=1`: the v1 steps, then
 /// `accept`. Never regenerated once it ships.
 #[tokio::test]
-#[ignore = "manual corpus producer; run once per new host-table layout"]
+#[ignore = "#1787: manual corpus producer; run once per new host-table layout"]
 async fn produce_server_encryption_settings_v1_accept_after_refuse() {
     assert_eq!(
         std::env::var("JAZZ_WRITE_SERVER_ENCRYPTION_SETTINGS").as_deref(),
