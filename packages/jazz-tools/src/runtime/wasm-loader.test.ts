@@ -91,6 +91,26 @@ describe("browser WASM URL initialization", () => {
     },
   );
 
+  it("downloads again once, within the same load, when the browser fails the download", async () => {
+    // Chromium's error when it fails one of a page's and its worker's
+    // concurrent downloads of a binary too large for its HTTP cache entry.
+    fetchWasm.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    await expect(loadWasmModule(runtime)).resolves.toBeDefined();
+    expect(fetchWasm).toHaveBeenCalledTimes(2);
+    expect(initialize).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails the load when the second download fails too", async () => {
+    fetchWasm
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch again"));
+
+    await expect(loadWasmModule(runtime)).rejects.toThrow("Failed to fetch again");
+    expect(fetchWasm).toHaveBeenCalledTimes(2);
+    expect(initialize).not.toHaveBeenCalled();
+  });
+
   it("still validates artifact compatibility on a cache hit", async () => {
     await loadWasmModule(runtime);
     assertCompatible.mockImplementationOnce(() => {
@@ -132,6 +152,24 @@ describe("browser WASM streaming compilation", () => {
       expect(initialize).toHaveBeenCalledWith({ module_or_path: wasmBinary });
     },
   );
+
+  it("downloads again once when the body is aborted while it compiles", async () => {
+    const compileStreaming = vi
+      .spyOn(WebAssembly, "compileStreaming")
+      .mockRejectedValueOnce(
+        new TypeError(
+          "WebAssembly compilation aborted: Network error: Response body loading was aborted",
+        ),
+      );
+    fetchWasm.mockImplementation(async () => wasmResponse(wasmBinary, "application/wasm"));
+
+    await loadWasmModule(runtime);
+
+    expect(fetchWasm).toHaveBeenCalledTimes(2);
+    expect(compileStreaming).toHaveBeenCalledTimes(2);
+    const [{ module_or_path }] = initialize.mock.calls[0]!;
+    expect(module_or_path).toBeInstanceOf(WebAssembly.Module);
+  });
 
   it("buffers when the runtime has no compileStreaming", async () => {
     vi.stubGlobal("WebAssembly", { ...WebAssembly, compileStreaming: undefined });
