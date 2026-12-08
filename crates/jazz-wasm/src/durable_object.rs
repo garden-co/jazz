@@ -3000,7 +3000,7 @@ mod core_host {
             ));
             // A stage the backend set reaches the core's clients on its
             // next tick.
-            if let (Some(settings), Some(core)) = (core.told.get(), self.core.as_mut()) {
+            if let (Some(settings), Some(core)) = (core.told.take(), self.core.as_mut()) {
                 core.set_encryption_settings(settings);
             }
             if effects.assignments_changed {

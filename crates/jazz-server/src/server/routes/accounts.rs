@@ -1766,6 +1766,7 @@ mod tests {
                 classical_keys: ClassicalKeys::Accept,
                 unpublished_from: None,
                 refuse_from: None,
+                earlier: Vec::new(),
             }
         );
         assert_eq!(
@@ -1858,6 +1859,7 @@ mod tests {
                 classical_keys: ClassicalKeys::Accept,
                 unpublished_from: None,
                 refuse_from: None,
+                earlier: Vec::new(),
             }
         );
         assert_eq!(

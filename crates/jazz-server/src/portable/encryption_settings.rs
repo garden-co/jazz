@@ -6,7 +6,7 @@
 //! `fixtures/server-encryption-settings-v1/`.
 
 use jazz::db::Db;
-use jazz::protocol::EncryptionStage;
+use jazz::protocol::{EarlierEncryptionStage, EncryptionStage, EncryptionStages};
 use jazz::storage::{SqlConnection, Storage};
 
 use super::accounts::{RegistryError, storage_error, unavailable};
@@ -15,6 +15,7 @@ pub use super::device_account_keys::ClassicalKeys;
 const STAGE_SETTING: &str = "encryption.classical-keys";
 const UNPUBLISHED_FROM_SETTING: &str = "encryption.unpublished-from";
 const REFUSE_FROM_SETTING: &str = "encryption.refuse-from";
+const EARLIER_SETTING: &str = "encryption.earlier";
 
 /// The `(mechanism, version)` device commitments in `__e2ee_commitments`
 /// that make a device published (E2EE_PROTOCOL.md §2.13).
@@ -22,18 +23,31 @@ const PUBLISHED_WRAP: (&str, i64) = ("jazz.wrap.hpke-xwing", 1);
 const PUBLISHED_SIGN: (&str, i64) = ("jazz.sign.mldsa65-ed25519", 1);
 
 /// The stored setting and its cuts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncryptionSettings {
     pub classical_keys: ClassicalKeys,
     /// Where `unpublished-only` began; `None` when not stored.
     pub unpublished_from: Option<u64>,
     /// Where `refuse` began; `None` when not stored.
     pub refuse_from: Option<u64>,
+    /// The stricter stages the setting was lowered from, oldest first, each
+    /// with its cuts and the position through which it held; rows accepted
+    /// then keep its rules (E2EE §2.13).
+    pub earlier: Vec<EarlierEncryptionStage>,
 }
 
 impl EncryptionSettings {
-    /// The stage clients are told; a cut the store lacks is [`u64::MAX`]
-    /// (no recorded history judged).
+    /// The stage in force and the stages it was lowered from, as clients
+    /// are told them ([`Self::stage`], [`Self::earlier`]).
+    pub fn stages(&self) -> EncryptionStages {
+        EncryptionStages {
+            current: self.stage(),
+            earlier: self.earlier.clone(),
+        }
+    }
+
+    /// The stage in force; a cut the store lacks is [`u64::MAX`] (no
+    /// recorded history judged).
     pub fn stage(&self) -> EncryptionStage {
         let unpublished_from = self.unpublished_from.unwrap_or(u64::MAX);
         match self.classical_keys {
@@ -52,7 +66,10 @@ impl EncryptionSettings {
     /// position `now`: a stricter stage records `now` as its cut, the stage
     /// in force keeps its cuts, `unpublished-only` after `refuse` drops the
     /// refusal cut, and `accept` keeps every cut, which then only says that
-    /// a stricter stage was in force ([`Self::refuses_older_clients`]).
+    /// a stricter stage was in force ([`Self::refuses_older_clients`]). A
+    /// looser stage closes the one in force: it joins [`Self::earlier`]
+    /// with its cuts, holding through `now`, so rows accepted under it keep
+    /// its rules.
     pub fn switched(self, next: ClassicalKeys, now: u64) -> Self {
         use ClassicalKeys::{Accept, Refuse, UnpublishedOnly};
         let (unpublished_from, refuse_from) = match (self.classical_keys, next) {
@@ -63,10 +80,21 @@ impl EncryptionSettings {
             (UnpublishedOnly, Refuse) => (self.unpublished_from, Some(now)),
             (Accept, Refuse) => (Some(now), Some(now)),
         };
+        let closed = self.stage();
+        let mut earlier = self.earlier;
+        // A stage lowered at the position its predecessor was lowered at
+        // held for no row: the rows through it keep the earlier entry's.
+        if next < self.classical_keys && earlier.last().is_none_or(|last| last.through < now) {
+            earlier.push(EarlierEncryptionStage {
+                stage: closed,
+                through: now,
+            });
+        }
         Self {
             classical_keys: next,
             unpublished_from,
             refuse_from,
+            earlier,
         }
     }
 }
@@ -113,11 +141,16 @@ async fn read_stored(
         }
         let mut statement = storage.prepare(
             "SELECT name, value FROM _jazz_host_device_account_settings \
-             WHERE name IN (?1, ?2, ?3)",
+             WHERE name IN (?1, ?2, ?3, ?4)",
             true,
         )?;
         let mut rows = statement
-            .query([STAGE_SETTING, UNPUBLISHED_FROM_SETTING, REFUSE_FROM_SETTING])
+            .query([
+                STAGE_SETTING,
+                UNPUBLISHED_FROM_SETTING,
+                REFUSE_FROM_SETTING,
+                EARLIER_SETTING,
+            ])
             .await?;
         let mut found = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -129,6 +162,7 @@ async fn read_stored(
     .map_err(storage_error)?;
     let mut settings = EncryptionSettings::default();
     let mut stored = false;
+    let mut unreadable = false;
     for (name, value) in rows {
         let cut = || Some(value.parse().unwrap_or(u64::MAX));
         match name.as_str() {
@@ -138,10 +172,77 @@ async fn read_stored(
             }
             UNPUBLISHED_FROM_SETTING => settings.unpublished_from = cut(),
             REFUSE_FROM_SETTING => settings.refuse_from = cut(),
+            EARLIER_SETTING => match parse_earlier(&value) {
+                Some(earlier) => settings.earlier = earlier,
+                None => unreadable = true,
+            },
             _ => {}
         }
     }
+    // A history this build cannot read fails closed as an unknown stage
+    // does: `refuse`, judging no history it has no cut for.
+    if unreadable {
+        settings = EncryptionSettings {
+            classical_keys: ClassicalKeys::Refuse,
+            ..EncryptionSettings::default()
+        };
+    }
     Ok(stored.then_some(settings))
+}
+
+/// The `encryption.earlier` row's value: each lowered stage as
+/// `<stage>@<through>`, oldest first, joined by `;`, where `<stage>` is
+/// `accept`, `unpublished-only:<from>` or
+/// `refuse:<unpublished_from>:<from>`, every position a decimal `u64`.
+fn format_earlier(earlier: &[EarlierEncryptionStage]) -> String {
+    earlier
+        .iter()
+        .map(|earlier| {
+            let stage = match earlier.stage {
+                EncryptionStage::Accept => "accept".to_owned(),
+                EncryptionStage::UnpublishedOnly { from } => format!("unpublished-only:{from}"),
+                EncryptionStage::Refuse {
+                    unpublished_from,
+                    from,
+                } => format!("refuse:{unpublished_from}:{from}"),
+            };
+            format!("{stage}@{}", earlier.through)
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// [`format_earlier`]'s value read back; `None` when any of it is not
+/// one this build writes.
+fn parse_earlier(value: &str) -> Option<Vec<EarlierEncryptionStage>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    value
+        .split(';')
+        .map(|entry| {
+            let (stage, through) = entry.split_once('@')?;
+            let mut parts = stage.split(':');
+            let name = parts.next()?;
+            let mut position = || parts.next()?.parse::<u64>().ok();
+            let stage = match name {
+                "accept" => EncryptionStage::Accept,
+                "unpublished-only" => EncryptionStage::UnpublishedOnly { from: position()? },
+                "refuse" => EncryptionStage::Refuse {
+                    unpublished_from: position()?,
+                    from: position()?,
+                },
+                _ => return None,
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(EarlierEncryptionStage {
+                stage,
+                through: through.parse().ok()?,
+            })
+        })
+        .collect()
 }
 
 /// [`read`], as the registry's routes answer it.
@@ -190,6 +291,12 @@ pub(crate) async fn store(
                 Some(cut) => put.execute([name, cut.to_string().as_str()]).await?,
                 None => delete.execute([name]).await?,
             };
+        }
+        if settings.earlier.is_empty() {
+            delete.execute([EARLIER_SETTING]).await?;
+        } else {
+            put.execute([EARLIER_SETTING, format_earlier(&settings.earlier).as_str()])
+                .await?;
         }
         Ok::<_, jazz::storage::SqlError>(())
     }
@@ -485,8 +592,15 @@ mod tests {
             assert_eq!(core.told.get(), Some(EncryptionStage::Accept), "{name}");
             assert_eq!(
                 stored(&storage),
-                at(Accept, Some(4), Some(9)),
-                "{name}: the cuts kept"
+                lowered(
+                    at(Accept, Some(4), Some(9)),
+                    EncryptionStage::Refuse {
+                        unpublished_from: 4,
+                        from: 9
+                    },
+                    9
+                ),
+                "{name}: the cuts kept, and the refusal closed"
             );
             assert!(
                 core.refuses_older.get(),
@@ -569,6 +683,19 @@ mod tests {
             classical_keys,
             unpublished_from: unpublished,
             refuse_from: refuse,
+            earlier: Vec::new(),
+        }
+    }
+
+    /// `settings` lowered from `stage` at `through`.
+    fn lowered(
+        settings: EncryptionSettings,
+        stage: EncryptionStage,
+        through: u64,
+    ) -> EncryptionSettings {
+        EncryptionSettings {
+            earlier: vec![EarlierEncryptionStage { stage, through }],
+            ..settings
         }
     }
 
@@ -587,7 +714,11 @@ mod tests {
             (
                 at(UnpublishedOnly, Some(3), None),
                 Accept,
-                at(Accept, Some(3), None),
+                lowered(
+                    at(Accept, Some(3), None),
+                    EncryptionStage::UnpublishedOnly { from: 3 },
+                    9,
+                ),
             ),
             (
                 at(UnpublishedOnly, Some(3), None),
@@ -602,7 +733,14 @@ mod tests {
             (
                 at(Refuse, Some(3), Some(5)),
                 Accept,
-                at(Accept, Some(3), Some(5)),
+                lowered(
+                    at(Accept, Some(3), Some(5)),
+                    EncryptionStage::Refuse {
+                        unpublished_from: 3,
+                        from: 5,
+                    },
+                    9,
+                ),
             ),
             // `accept` with kept cuts tightens as from `accept`: new cuts.
             (
@@ -618,7 +756,14 @@ mod tests {
             (
                 at(Refuse, Some(3), Some(5)),
                 UnpublishedOnly,
-                at(UnpublishedOnly, Some(3), None),
+                lowered(
+                    at(UnpublishedOnly, Some(3), None),
+                    EncryptionStage::Refuse {
+                        unpublished_from: 3,
+                        from: 5,
+                    },
+                    9,
+                ),
             ),
             (
                 at(Refuse, Some(3), Some(5)),
@@ -627,7 +772,11 @@ mod tests {
             ),
         ];
         for (before, next, after) in cases {
-            assert_eq!(before.switched(next, 9), after, "{before:?} -> {next:?}");
+            assert_eq!(
+                before.clone().switched(next, 9),
+                after,
+                "{before:?} -> {next:?}"
+            );
         }
     }
 
@@ -644,5 +793,90 @@ mod tests {
                 .switched(Accept, 9);
             assert!(loosened.refuses_older_clients(), "{stricter:?}");
         }
+    }
+
+    /// Lowering the stage never re-judges the rows accepted while a stricter
+    /// stage was in force (E2EE §2.13: records accepted at or before a cut
+    /// keep the rules they were written under), across repeated lowering:
+    /// each closed stage holds through the position it was lowered at.
+    #[test]
+    fn lowering_keeps_the_rules_rows_were_written_under() {
+        let refused = |from| EncryptionStage::Refuse {
+            unpublished_from: 4,
+            from,
+        };
+        let settings = at(Accept, None, None)
+            .switched(Refuse, 4)
+            .switched(UnpublishedOnly, 10)
+            .switched(Accept, 15)
+            .switched(Refuse, 20)
+            .switched(Accept, 25);
+        let stages = settings.stages();
+        assert_eq!(stages.current, EncryptionStage::Accept);
+        // Refusal held for (4, 10], then unpublished-only (from 4) for
+        // (10, 15], `accept` for (15, 20], refusal again (from 20) for
+        // (20, 25], and `accept` after.
+        assert_eq!(stages.at(3), refused(4));
+        assert_eq!(stages.at(7), refused(4));
+        assert_eq!(stages.at(12), EncryptionStage::UnpublishedOnly { from: 4 });
+        assert_eq!(stages.at(17), EncryptionStage::Accept);
+        assert_eq!(
+            stages.at(22),
+            EncryptionStage::Refuse {
+                unpublished_from: 20,
+                from: 20
+            }
+        );
+        assert_eq!(stages.at(30), EncryptionStage::Accept);
+        assert!(settings.refuses_older_clients());
+
+        // Lowered twice at one position: the second stage held for no row,
+        // so the rows through it keep the first's rules.
+        let twice = at(Accept, None, None)
+            .switched(Refuse, 4)
+            .switched(UnpublishedOnly, 10)
+            .switched(Accept, 10);
+        assert_eq!(twice.earlier.len(), 1);
+        assert_eq!(twice.stages().at(7), refused(4));
+        assert_eq!(twice.stages().at(11), EncryptionStage::Accept);
+    }
+
+    /// The closed stages are stored (`encryption.earlier`) and read back
+    /// with the setting; a history this build cannot read fails closed as
+    /// an unknown stage does.
+    #[test]
+    fn the_earlier_stages_read_back_and_an_unreadable_history_reads_as_refusal() {
+        let storage = opened(Storage::open_in_memory().unwrap());
+        let store = |next, now, allow_lowering| {
+            jazz::db::block_on(store(&storage, next, now, allow_lowering)).unwrap()
+        };
+        store(Refuse, 4, false);
+        store(UnpublishedOnly, 10, true);
+        let written = store(Accept, 15, true);
+        assert_eq!(written.earlier.len(), 2);
+        assert_eq!(stored(&storage), written);
+        // Raising again keeps the history.
+        let raised = store(Refuse, 20, false);
+        assert_eq!(raised.earlier, written.earlier);
+        assert_eq!(stored(&storage), raised);
+
+        jazz::db::block_on(async {
+            let mut statement = storage.prepare(
+                "UPDATE _jazz_host_device_account_settings SET value = ?1 WHERE name = ?2",
+                false,
+            )?;
+            statement
+                .execute(["sometimes@3", "encryption.earlier"])
+                .await
+        })
+        .unwrap();
+        assert_eq!(
+            stored(&storage).stages(),
+            EncryptionStage::Refuse {
+                unpublished_from: u64::MAX,
+                from: u64::MAX
+            }
+            .into()
+        );
     }
 }

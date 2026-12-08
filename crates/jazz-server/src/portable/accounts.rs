@@ -848,7 +848,7 @@ pub async fn encryption_settings_route(
                 })
                 .await
                 .map_err(|error| registry_failure(unavailable(error)))?;
-            core.tell(settings);
+            core.tell(settings.clone());
             settings
         }
         None => encryption_settings::encryption_settings(storage)
