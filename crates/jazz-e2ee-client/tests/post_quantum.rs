@@ -812,8 +812,7 @@ fn a_counting_key_that_is_not_the_devices_own_is_reported() {
 
 /// Contract: under `refuse`, a device that had not published its keys
 /// before the cut is frozen: it reports `device-frozen` once, so the app can
-/// ask for it to be enrolled again, and writes no key rows that would never
-/// count.
+/// say so, and writes no key rows that would never count.
 ///
 /// ```text
 /// old device (classical) ──enrol──► server
@@ -864,6 +863,52 @@ fn a_frozen_device_reports_it() {
         &*reports.borrow(),
         &[Report::DeviceFrozen { device_id: id }]
     );
+}
+
+/// A frozen device is left out of the next rotation another device writes:
+/// it then finds it is no longer active and enrols again as a new device.
+///
+/// ```text
+/// laptop (post-quantum) + desk (classical, approved) ──► stage refuse
+/// laptop ──read──► rotate-keys without desk ──► desk (updated) ──read──► reenrolled
+/// ```
+#[test]
+fn a_frozen_device_is_rotated_out_and_enrols_again() {
+    let server = current_core();
+    let alice = account(0xca);
+    let open = |store: MemoryStore, node: u8, settings: EncryptionSettings| {
+        let device = Device::open(&server, alice, Rc::new(store), node, settings);
+        pump(&server, &device.db);
+        device
+    };
+    let laptop = open(MemoryStore::new(), 1, EncryptionSettings::default());
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let desk_store = MemoryStore::new();
+    let old_desk = open(desk_store.clone(), 2, classical_only());
+    old_desk.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &old_desk);
+    assert_eq!(old_desk.status(&server, &[&laptop]), AccountStatus::Active);
+    let frozen = old_desk.id();
+    drop(old_desk);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+
+    pump(&server, &laptop.db);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(
+        laptop
+            .client
+            .with_account(|account| account.state.is_active(&frozen)),
+        Some(false),
+        "the laptop's rotation leaves the frozen desk out"
+    );
+    // The desk, updated, finds it is no longer active and enrols again.
+    let desk = open(desk_store, 3, EncryptionSettings::default());
+    assert_eq!(desk.status(&server, &[&laptop]), AccountStatus::Reenrolled);
+    assert_ne!(desk.id(), frozen, "it enrols again as a new device");
 }
 
 /// Approves `device` from `approver`, the challenge, answer and approval.
