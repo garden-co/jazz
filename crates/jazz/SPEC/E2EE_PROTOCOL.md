@@ -2051,7 +2051,7 @@ cut" below means that. A client keeps the last stage its core sent, with its
 closed stages (below), in its local store and uses it until it hears again.
 A client of a core that predates the stage uses `accept`; a client that has
 no stored stage and cannot yet tell whether its core sends one writes no
-account or space records until it can. A stage it cannot read is `refuse`
+account records or space key records until it can. A stage it cannot read is `refuse`
 with cuts at infinity (nothing new is classical, no verdict on a record
 changes). Records accepted at or before a cut keep the rules they were
 written under.

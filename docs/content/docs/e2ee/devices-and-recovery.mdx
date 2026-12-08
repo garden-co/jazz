@@ -152,11 +152,38 @@ decides which device accounts may still sign in with their Ed25519 key alone
 don't affect each other.
 
 `await jazz.encryption.keyCounts()` answers
-`{ total, published, unpublished, classicalKeys }`: how many active devices have published, and the
-core's current setting. The Inspector's Sessions page shows the same counts. Move to
-`"unpublished-only"` once your users are on a release that publishes, and to `"refuse"` when
-`unpublished` is zero or the remaining devices can be left behind. Moving back to `"accept"` later
-doesn't let clients on older releases back in.
+`{ total, published, unpublished, unverified, classicalKeys }`: how many active devices have
+published, and the core's current setting. Removed devices aren't counted, and a device counts as
+published only when the core has verified both of its key rows. Where the counts can't tell, they
+show a device as unpublished, never as published, so `unpublished: 0` is safe to act on. The
+Inspector's Sessions page shows the same counts. Move to `"unpublished-only"` once your users are on
+a release that publishes, and to `"refuse"` when `unpublished` is zero or the remaining devices can
+be left behind. Moving back to `"accept"` later doesn't let clients on older releases back in.
+
+A key row's signature covers the environment label your clients open the app in, which the core
+doesn't store. `keyCounts()` checks the rows under your backend's own label (`"dev"` by default);
+pass `keyCounts({ environment })` when your clients use another. `unverified` counts the unpublished
+devices whose key rows don't verify under that label: if it's most of your devices, the label is
+probably wrong.
+
+The local server from `jazz-tools/dev` starts a new store at `"accept"`. Pass
+`startLocalJazzServer({ encryptionClassicalKeys })` to start it at another setting, or `null` to let
+the core decide as above.
+
+A client writes no account records or space key changes until its core's setting has reached it,
+which happens right after it connects; it keeps the last setting it heard for when it's offline.
+These reports, from `onReport`, tell you about the upgrade:
+
+- `post-quantum-keys-refused`: the core refused this device's post-quantum keys, with a `reason`.
+  The device keeps its classical keys and tries again on its next run.
+- `post-quantum-key-mismatch`: the post-quantum key that counts for this device or one of the
+  account's recovery keys (`subjectKind`, `subjectId`, `mechanism`) isn't the one it derives,
+  because another session of the account wrote it first. The device publishes no other key for it,
+  and signs with Ed25519 alone while its own post-quantum signing key doesn't count. The first key
+  that counts stays: to recover, remove the device and enroll it again, or retire the recovery key
+  and register a new one.
+- `device-frozen`: under `"refuse"`, this device hadn't published in time (see above). Remove it and
+  enroll it again.
 
 Apps that pass an explicit list of allowed mechanisms must add the post-quantum ones,
 `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1. See
