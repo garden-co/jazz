@@ -61,9 +61,23 @@ pub struct TokenCache {
 
 struct Kept {
     format: TextFormat,
-    text: Box<str>,
+    /// The value's bytes: wiped when dropped, since a client keeps the
+    /// plaintext of encrypted values here.
+    text: Vec<u8>,
     /// Where each token ends, in bytes; the last is `text.len()`.
     ends: Vec<u32>,
+}
+
+impl Drop for Kept {
+    /// Wipe the value's bytes and its token ends (which say where its
+    /// words break) before they are freed, as a client wipes the plaintext
+    /// it derives (`Zeroizing`). Best effort: `black_box` keeps the wipes
+    /// from being dropped as dead stores.
+    fn drop(&mut self) {
+        self.text.fill(0);
+        self.ends.fill(0);
+        std::hint::black_box((&self.text, &self.ends));
+    }
 }
 
 impl Kept {
@@ -86,6 +100,12 @@ impl TokenCache {
     /// An empty cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forget every kept value (their bytes wiped).
+    pub fn clear(&mut self) {
+        self.kept.clear();
+        self.bytes = 0;
     }
 
     /// An empty cache that keeps values of any length, so tests reach the
@@ -111,7 +131,7 @@ impl TokenCache {
             .enumerate()
             .filter(|(_, kept)| kept.format == format)
             .map(|(at, kept)| {
-                let (prefix, suffix) = shared_ends(&kept.text, text);
+                let (prefix, suffix) = shared_ends(&kept.text, text.as_bytes());
                 (prefix + suffix, at, prefix, suffix)
             })
             .max_by_key(|&(shared, at, ..)| (shared, at));
@@ -121,9 +141,9 @@ impl TokenCache {
             {
                 // The same value again: newest now.
                 let kept = self.kept.remove(at);
-                let ends = kept.ends.clone();
+                let tokens = slices(text, &kept.ends);
                 self.kept.push(kept);
-                return slices(text, &ends);
+                return tokens;
             }
             Some((shared, at, prefix, suffix)) if shared > 0 => {
                 let kept = &self.kept[at];
@@ -134,7 +154,7 @@ impl TokenCache {
         let tokens = slices(text, &ends);
         self.keep(Kept {
             format,
-            text: text.into(),
+            text: text.as_bytes().to_vec(),
             ends,
         });
         tokens
@@ -156,9 +176,8 @@ impl TokenCache {
 /// How many leading and trailing bytes `a` and `b` share, the two not
 /// overlapping in either. Compared a block at a time (a slice compare),
 /// then byte by byte inside the first block that differs.
-fn shared_ends(a: &str, b: &str) -> (usize, usize) {
+fn shared_ends(a: &[u8], b: &[u8]) -> (usize, usize) {
     const BLOCK: usize = 64;
-    let (a, b) = (a.as_bytes(), b.as_bytes());
     let len = a.len().min(b.len());
     let mut prefix = 0;
     while prefix + BLOCK <= len && a[prefix..prefix + BLOCK] == b[prefix..prefix + BLOCK] {
@@ -190,7 +209,7 @@ fn shared_ends(a: &str, b: &str) -> (usize, usize) {
 /// `suffix` bytes are `old`'s, which `old_ends` cuts.
 fn recut(
     format: TextFormat,
-    old: &str,
+    old: &[u8],
     old_ends: &[u32],
     text: &str,
     prefix: usize,
@@ -387,9 +406,16 @@ mod tests {
                 );
                 let next = edited(&mut rng, &value);
                 // The recut itself, whatever the cache would pick.
-                let (prefix, suffix) = shared_ends(&value, &next);
+                let (prefix, suffix) = shared_ends(value.as_bytes(), next.as_bytes());
                 assert_eq!(
-                    recut(format, &value, &cut(format, &value), &next, prefix, suffix),
+                    recut(
+                        format,
+                        value.as_bytes(),
+                        &cut(format, &value),
+                        &next,
+                        prefix,
+                        suffix
+                    ),
                     cut(format, &next),
                     "round {round}, {format:?}"
                 );
@@ -435,9 +461,16 @@ mod tests {
                     tokenize(format, variant),
                     "round {round}, {format:?}"
                 );
-                let (prefix, suffix) = shared_ends(&base, variant);
+                let (prefix, suffix) = shared_ends(base.as_bytes(), variant.as_bytes());
                 assert_eq!(
-                    recut(format, &base, &cut(format, &base), variant, prefix, suffix),
+                    recut(
+                        format,
+                        base.as_bytes(),
+                        &cut(format, &base),
+                        variant,
+                        prefix,
+                        suffix
+                    ),
                     cut(format, variant),
                     "round {round}, {format:?}"
                 );
@@ -461,8 +494,8 @@ mod tests {
                 .zip(y[prefix..].iter().rev())
                 .take_while(|(p, q)| p == q)
                 .count();
-            assert_eq!(shared_ends(&a, &b), (prefix, suffix));
-            assert_eq!(shared_ends(&a, &a), (a.len(), 0));
+            assert_eq!(shared_ends(a.as_bytes(), b.as_bytes()), (prefix, suffix));
+            assert_eq!(shared_ends(a.as_bytes(), a.as_bytes()), (a.len(), 0));
         }
     }
 
