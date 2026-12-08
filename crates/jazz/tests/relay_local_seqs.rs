@@ -352,6 +352,8 @@ fn a_tab_refuses_an_unsettled_version_with_no_writer() {
         .send(SyncMessage::Rows {
             images: vec![Image {
                 written: None,
+                floor: None,
+                purged: false,
                 table: "notes".to_owned(),
                 id: [7; 16],
                 key: Vec::new(),

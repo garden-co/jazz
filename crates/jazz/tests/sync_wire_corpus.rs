@@ -395,7 +395,7 @@ impl Transport for Recording {
 /// `AccessLost` (a branch view's row whose head version the reader may not
 /// read), and serializable `Commit`s with a snapshot the authority served
 /// and one a worker with no server numbered.
-const SHAPES: [&str; 17] = [
+const SHAPES: [&str; 18] = [
     "Read/once",
     "Rows/tx_ids",
     "Catalogue/versions",
@@ -413,6 +413,7 @@ const SHAPES: [&str; 17] = [
     "Welcome/pinned",
     "FetchMergeInputs",
     "MergeRows/fate",
+    "RowsWithFloors/v1",
 ];
 
 fn shape(message: &SyncMessage) -> Option<&'static str> {
@@ -484,6 +485,7 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
         },
         SyncMessage::AccessLost { hidden: true, .. } => Some(SHAPES[8]),
         SyncMessage::FetchMergeInputs { .. } => Some(SHAPES[15]),
+        SyncMessage::RowsWithFloors { .. } => Some(SHAPES[17]),
         SyncMessage::MergeRows { fates, .. } if !fates.is_empty() => Some(SHAPES[16]),
         SyncMessage::Commit {
             kind: WireKind::Serializable { .. },
@@ -1056,10 +1058,12 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
         .unwrap();
     }
     let mut recorded = recorded.borrow().clone();
-    // Encrypted text merges (tags 22 and 23) travel only over a link that
-    // negotiated them, which a build without the gate never does: pinned
-    // as the production encoder writes them.
-    for message in merge_messages() {
+    // Pin optional protocol extensions using the production encoder,
+    // independently of the features the recording session negotiated.
+    for message in merge_messages()
+        .into_iter()
+        .chain([history_floors_message()])
+    {
         let name = shape(&message).expect("a pinned shape");
         let [frame] = <[Vec<u8>; 1]>::try_from(encode_frames(message).unwrap()).unwrap();
         let reader = if name == SHAPES[15] {
@@ -1098,6 +1102,8 @@ fn merge_messages() -> [SyncMessage; 2] {
                     ("at".to_owned(), SyncCell::Int(7)),
                 ],
                 written: None,
+                floor: None,
+                purged: false,
             }],
             // Every origin a replica is told, one cell each.
             merges: [
@@ -1128,6 +1134,52 @@ fn merge_messages() -> [SyncMessage; 2] {
             )],
         },
     ]
+}
+
+fn history_floors_message() -> SyncMessage {
+    use jazz::db::{Image, Pos, WireFloor};
+    SyncMessage::RowsWithFloors {
+        images: vec![Image {
+            table: "notes".into(),
+            id: [1; 16],
+            key: Vec::new(),
+            at: Pos::at(7),
+            deleted: true,
+            content: false,
+            cells: Vec::new(),
+            written: None,
+            floor: None,
+            purged: false,
+        }],
+        merges: Vec::new(),
+        tx_ids: Vec::new(),
+        fates: Vec::new(),
+        floors: vec![WireFloor {
+            image: 0,
+            floor: Pos::at(7),
+            purged: true,
+        }],
+    }
+}
+
+/// Pin History Floors v1, the negotiated frame that tells Bob to erase
+/// the history of an erased note as he applies its tombstone.
+#[test]
+fn history_floors_v1_bytes() {
+    let bytes = [
+        b"\x18\x01\x05notes".as_slice(),
+        &[1; 16],
+        b"\x00\x07\x01\x00\x00\x00\x00\x00\x00\x01\x00\x07\x01",
+    ]
+    .concat();
+    assert_eq!(
+        encode_frames(history_floors_message()).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
+    assert!(matches!(
+        jazz::db::decode_message(&bytes),
+        Ok(SyncMessage::RowsWithFloors { floors, .. }) if floors.len() == 1 && floors[0].purged
+    ));
 }
 
 /// Pin the encrypted-text-merge messages' tags: `FetchMergeInputs` is

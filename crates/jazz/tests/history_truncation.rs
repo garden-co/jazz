@@ -74,6 +74,7 @@ fn authority_at(path: &Path) -> Db {
 }
 
 struct Pipe {
+    features: jazz::wire::WireFeatures,
     out: Rc<RefCell<VecDeque<SyncMessage>>>,
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
 }
@@ -87,18 +88,32 @@ impl Transport for Pipe {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.features
+    }
 }
 
 fn link(client: &Db, server: &Db) -> jazz::db::Upstream {
+    link_with_features(client, server, jazz::wire::current_wire_features())
+}
+
+fn link_with_features(
+    client: &Db,
+    server: &Db,
+    features: jazz::wire::WireFeatures,
+) -> jazz::db::Upstream {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let link = block_on(client.connect_upstream(Box::new(Pipe {
+        features,
         out: up.clone(),
         inbound: down.clone(),
     })));
     server
         .accept_subscriber(
             Box::new(Pipe {
+                features,
                 out: down,
                 inbound: up,
             }),
@@ -463,6 +478,105 @@ fn a_row_that_left_a_result_before_a_truncation_leaves_the_resumed_replica() {
     assert_eq!(read(&bob, Some("a")), []);
 }
 
+/// Alice's live reader prunes the truncated note's history. Bob's older
+/// peer still reads the current version and keeps its older history.
+#[test]
+fn only_a_link_with_history_floors_prunes_live_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    let alice_path = dir.path().join("alice.sqlite");
+    let bob_path = dir.path().join("bob.sqlite");
+    let alice = open_at(1, &alice_path);
+    let bob = open_at(2, &bob_path);
+    let _alice_link = link(&alice, &server);
+    let _bob_link = link_with_features(
+        &bob,
+        &server,
+        jazz::wire::current_wire_features() & !jazz::wire::FEATURE_HISTORY_FLOORS,
+    );
+    let query = Query::from("notes");
+    let _alice =
+        block_on(alice.subscribe(&alice.prepare_query(&query).unwrap(), ReadOpts::default()))
+            .unwrap();
+    let _bob =
+        block_on(bob.subscribe(&bob.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    populate_edit_history(&server, &[&alice, &bob]);
+    assert_eq!(history_rows(&alice_path, row(1)), 2);
+    assert_eq!(history_rows(&bob_path, row(1)), 2);
+
+    block_on(server.truncate_history("notes", &[row(1)])).unwrap();
+    pump(&server, &[&alice, &bob]);
+
+    assert_eq!(
+        read(&alice, None),
+        [("a".into(), "2".into(), "hello".into())]
+    );
+    assert_eq!(read(&bob, None), read(&alice, None));
+    assert_eq!(history_rows(&alice_path, row(1)), 1);
+    assert_eq!(history_rows(&bob_path, row(1)), 3);
+}
+
+/// Bob resumes a live read from before truncation. The newest content
+/// carries the floor even when it supersedes the truncation marker.
+#[test]
+fn a_reconnected_reader_prunes_history_after_a_later_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    let bob_path = dir.path().join("bob.sqlite");
+    let bob = open_at(2, &bob_path);
+    let upstream = link(&bob, &server);
+    let query = Query::from("notes");
+    let _bob =
+        block_on(bob.subscribe(&bob.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    populate_edit_history(&server, &[&bob]);
+    assert_eq!(history_rows(&bob_path, row(1)), 2);
+
+    assert!(bob.detach_connection(&upstream));
+    block_on(server.truncate_history("notes", &[row(1)])).unwrap();
+    set(&server, row(1), "cursor", "3");
+    block_on(server.tick()).unwrap();
+    let _upstream = link(&bob, &server);
+    pump(&server, &[&bob]);
+
+    assert_eq!(read(&bob, None), [("a".into(), "3".into(), "hello".into())]);
+    assert_eq!(history_rows(&bob_path, row(1)), 1);
+}
+
+/// Alice's truncation reaches Bob through a relay. Each replica prunes
+/// the history it had before the truncation.
+#[test]
+fn a_relay_passes_on_a_history_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    let relay_path = dir.path().join("relay.sqlite");
+    let bob_path = dir.path().join("bob.sqlite");
+    let relay = open_at(1, &relay_path);
+    let bob = open_at(2, &bob_path);
+    let _relay_link = link(&relay, &server);
+    let _bob_link = link(&bob, &relay);
+    let query = Query::from("notes");
+    let _bob =
+        block_on(bob.subscribe(&bob.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    populate_edit_history(&server, &[&bob, &relay]);
+    assert_eq!(history_rows(&relay_path, row(1)), 2);
+    assert_eq!(history_rows(&bob_path, row(1)), 2);
+
+    block_on(server.truncate_history("notes", &[row(1)])).unwrap();
+    pump(&server, &[&bob, &relay]);
+
+    assert_eq!(history_rows(&relay_path, row(1)), 1);
+    assert_eq!(history_rows(&bob_path, row(1)), 1);
+}
+
+fn populate_edit_history(server: &Db, clients: &[&Db]) {
+    insert(server, row(1), "a", "0");
+    pump(server, clients);
+    for cursor in ["1", "2"] {
+        set(server, row(1), "cursor", cursor);
+        pump(server, clients);
+    }
+}
+
 /// A read of `history.notes` lists only what the row still holds after a
 /// truncation: its current version.
 #[test]
@@ -667,12 +781,14 @@ fn a_resend_after_a_truncation_is_not_applied_again() {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let upstream = block_on(bob.connect_upstream(Box::new(Pipe {
+        features: jazz::wire::current_wire_features(),
         out: up.clone(),
         inbound: down.clone(),
     })));
     server
         .accept_subscriber(
             Box::new(Pipe {
+                features: jazz::wire::current_wire_features(),
                 out: down.clone(),
                 inbound: up,
             }),

@@ -85,6 +85,10 @@ impl Transport for Pipe {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        jazz::wire::current_wire_features()
+    }
 }
 
 fn link(client: &Db, server: &Db) -> jazz::db::Upstream {
@@ -437,6 +441,39 @@ fn a_live_read_loses_an_erased_row() {
     pump(&server, &[&bob]);
 
     assert_eq!(read(&bob, Some("a")), [("a".into(), "0".into())]);
+}
+
+/// Bob receives the backend's erasure while watching the note. Its prior
+/// versions are gone from his store, and a new write is rejected offline.
+#[test]
+fn a_replica_scrubs_history_and_refuses_writes_after_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    let bob_path = dir.path().join("bob.sqlite");
+    let bob = open_at(2, &bob_path);
+    let upstream = link(&bob, &server);
+    let query = Query::from("notes");
+    let _bob =
+        block_on(bob.subscribe(&bob.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    insert(&server, row(1), "a", "0");
+    pump(&server, &[&bob]);
+    set(&server, row(1), "cursor", "1");
+    pump(&server, &[&bob]);
+    assert_eq!(stored(&bob_path, row(1)).1, 1);
+
+    block_on(server.erase_rows("notes", &[row(1)])).unwrap();
+    pump(&server, &[&bob]);
+    assert!(bob.detach_connection(&upstream));
+
+    assert_eq!(stored(&bob_path, row(1)), (Some((TOMBSTONE, true)), 0));
+    let error = block_on(bob.update(
+        "notes",
+        row(1),
+        BTreeMap::from([("cursor".into(), text("2"))]),
+        Default::default(),
+    ))
+    .unwrap_err();
+    assert_eq!(error.reason, Some(Reason::RowErased));
 }
 
 /// A read of `history.notes` lists nothing of an erased row.

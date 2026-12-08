@@ -53,7 +53,10 @@ use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
 use crate::values::CurrentRow;
 use crate::values::query_error;
-use crate::values::{STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT};
+use crate::values::{
+    STATE_AS_SENT, STATE_DELETED, STATE_HISTORY_DROPPED, STATE_NO_CONTENT, STATE_PURGED,
+};
+use crate::wire::FEATURE_HISTORY_FLOORS;
 use std::cell::Cell as StdCell;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -771,6 +774,24 @@ pub struct Image {
     /// versions order last-writer-wins by it (SPEC 8 §8.13). `None` for an
     /// accepted version.
     pub written: Option<Order>,
+    /// Oldest accepted position this row may keep after history was dropped.
+    #[serde(skip)]
+    pub floor: Option<Pos>,
+    /// Whether this version is an erasure's tombstone.
+    #[serde(skip)]
+    pub purged: bool,
+}
+
+impl Image {
+    fn history_state(&self) -> i64 {
+        if self.purged {
+            STATE_PURGED
+        } else if self.floor.is_some() {
+            STATE_HISTORY_DROPPED
+        } else {
+            0
+        }
+    }
 }
 
 /// Where an unsettled commit orders among the unsettled versions of a row:
@@ -1851,6 +1872,63 @@ pub enum SyncMessage {
         tx_ids: Vec<TxName>,
         fates: Vec<(TxId, Outcome, bool)>,
     },
+    /// Rows and their history floors, applied before any accompanying fates.
+    /// Sent only on links that negotiated `FEATURE_HISTORY_FLOORS`.
+    RowsWithFloors {
+        images: Vec<Image>,
+        merges: Vec<MergeAnnotation>,
+        tx_ids: Vec<TxName>,
+        fates: Vec<(TxId, Outcome, bool)>,
+        floors: Vec<WireFloor>,
+    },
+}
+
+/// History Floors v1. The index names an image in the enclosing frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireFloor {
+    pub image: u32,
+    pub floor: Pos,
+    pub purged: bool,
+}
+
+fn with_history_floors(mut message: SyncMessage, enabled: bool) -> SyncMessage {
+    let images = match &mut message {
+        SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. } => images,
+        _ => return message,
+    };
+    // In-process links must have the same feature behavior as byte links.
+    let mut floors = Vec::new();
+    for (index, image) in images.iter_mut().enumerate() {
+        let floor = image.floor.take();
+        let purged = std::mem::take(&mut image.purged);
+        if enabled && let Some(floor) = floor {
+            floors.push(WireFloor {
+                image: index as u32,
+                floor,
+                purged,
+            });
+        }
+    }
+    if floors.is_empty() {
+        return message;
+    }
+    let (images, merges, tx_ids, fates) = match message {
+        SyncMessage::Rows { images, tx_ids } => (images, Vec::new(), tx_ids, Vec::new()),
+        SyncMessage::MergeRows {
+            images,
+            merges,
+            tx_ids,
+            fates,
+        } => (images, merges, tx_ids, fates),
+        _ => unreachable!(),
+    };
+    SyncMessage::RowsWithFloors {
+        images,
+        merges,
+        tx_ids,
+        fates,
+        floors,
+    }
 }
 
 /// The transient merge annotation of one encrypted text cell of an image
@@ -2071,6 +2149,7 @@ impl SyncMessage {
             Self::ConnectionSettled { .. } => "ConnectionSettled",
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::MergeRows { .. } => "MergeRows",
+            Self::RowsWithFloors { .. } => "RowsWithFloors",
         }
     }
 }
@@ -6458,6 +6537,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     content: true,
                     cells: Vec::new(),
                     written: None,
+                    floor: None,
+                    purged: false,
                 };
                 for (i, name) in names.iter().enumerate() {
                     match name.as_str() {
@@ -6469,6 +6550,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             let state = r.get::<_, i64>(i)?;
                             image.deleted = state & STATE_DELETED != 0;
                             image.content = state & STATE_NO_CONTENT == 0;
+                            image.purged = state & STATE_PURGED != 0;
+                            if image.purged || state & STATE_HISTORY_DROPPED != 0 {
+                                image.floor = Some(Pos::default());
+                            }
                         }
                         // The authority's record of what the version was
                         // built on; never replicated.
@@ -6488,6 +6573,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)?;
         let mut images = rows.collect::<Vec<_>>().await.map_err(storage)?;
         for image in &mut images {
+            if image.floor.is_some() {
+                image.floor = Some(self.image_history_floor(image).await?);
+            }
             // A pending version's writer, as its row keeps it (`_writer`).
             image.written = match image.written {
                 _ if image.at.accepted() => None,
@@ -6495,6 +6583,27 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             };
         }
         Ok(images)
+    }
+
+    async fn image_history_floor(&self, image: &Image) -> Result<Pos, Error> {
+        if image.purged {
+            return Ok(image.at);
+        }
+        let history = quote(&format!("{}__h", image.table));
+        let oldest: Option<i64> = self
+            .conn
+            .cached_row(
+                &format!(
+                    "SELECT _clock FROM {history} WHERE id = ?1 AND _branch = ?2 \
+                     AND _clock >= 0 AND _clock < ?3 AND _writer = X'' ORDER BY _clock LIMIT 1"
+                ),
+                crate::storage::params![image.id.to_vec(), &image.key, band_start(PENDING)],
+                |row| row.get(0),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(oldest.map_or(image.at, Pos::from_t).min(image.at))
     }
 
     /// A [`Self::raw_images_where`] image's cells as images carry them:
@@ -7397,7 +7506,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Sql::Integer(image.at.t()),
             Sql::Integer(
                 if image.deleted { STATE_DELETED } else { 0 }
-                    | if image.content { 0 } else { STATE_NO_CONTENT },
+                    | if image.content { 0 } else { STATE_NO_CONTENT }
+                    | image.history_state(),
             ),
         ];
         values.push(Sql::Blob(w));
@@ -7473,6 +7583,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if whole && self.merge_target_held(table, row).await? {
             return Ok(());
         }
+        self.drop_row_versions(table, row, key, from).await?;
+        if whole && !self.authority.get() {
+            self.drop_target_merge_rows(table, row, key).await?;
+        }
+        Ok(())
+    }
+
+    async fn drop_row_versions(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        from: Pos,
+    ) -> Result<(), Error> {
         if let Some(image) = self.current_image(table, row, key).await? {
             self.gone.borrow_mut().push(image);
         }
@@ -7507,11 +7631,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.changed
             .borrow_mut()
             .push((table.to_owned(), row, key.to_vec()));
-        if whole && !self.authority.get() {
-            for merge in self.merge_row_ids_of_target(table, row, key).await? {
-                let merges = self.merge_table()?.stored;
-                Box::pin(self.drop_row(&merges, merge, &[], Pos::default())).await?;
-            }
+        Ok(())
+    }
+
+    /// The target's content is leaving. Its marks and resolutions may also
+    /// contain that content and must be removed even if a tombstone stays.
+    async fn drop_target_merge_rows(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        for merge in self.merge_row_ids_of_target(table, row, key).await? {
+            let merges = self.merge_table()?.stored;
+            self.drop_row_versions(&merges, merge, &[], Pos::default())
+                .await?;
         }
         Ok(())
     }
@@ -7532,7 +7666,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .borrow_mut()
                     .push((image.table.clone(), row, image.key.clone()));
             }
-            Some((held, _)) if held == at => {}
+            Some((held, current)) if held == at => {
+                if image.history_state() & !current.history_state() != 0 {
+                    self.exec(
+                        &format!(
+                            "UPDATE {} SET _state = _state | ?3 WHERE id = ?1 AND _branch = ?2",
+                            quote(&image.table)
+                        ),
+                        crate::storage::params![
+                            image.id.to_vec(),
+                            &image.key,
+                            image.history_state()
+                        ],
+                    )
+                    .await
+                    .map_err(storage)?;
+                    self.forget_current(&image.table, row, &image.key);
+                    self.changed
+                        .borrow_mut()
+                        .push((image.table.clone(), row, image.key.clone()));
+                }
+            }
+            Some((_, current)) if current.purged => {}
             Some((held, _)) if relay_older(held, at) => {
                 if self.non_durable.get() {
                     self.put_image(image, true).await?;
@@ -7544,7 +7699,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Some((held, current)) if held < at || !held.0.accepted() => {
                 // A relay's newer version: its older one stays as history.
                 let relay_newer = self.non_durable.get() && !held.0.accepted() && held < at;
-                if held.0.accepted() || relay_newer {
+                if !image.purged && (held.0.accepted() || relay_newer) {
                     self.put_image(&current, true).await?;
                 }
                 let floor = if relay_newer {
@@ -7567,6 +7722,43 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .borrow_mut()
                     .push((image.table.clone(), row, image.key.clone()));
             }
+        }
+        Ok(())
+    }
+
+    async fn apply_history_floor(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        floor: Pos,
+        purged: bool,
+    ) -> Result<(), Error> {
+        if purged {
+            self.drop_target_merge_rows(table, row, key).await?;
+        }
+        let history = quote(&format!("{table}__h"));
+        let deleted = self
+            .exec(
+                &format!(
+                    "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND
+                 (?3 OR (_writer = X'' AND _clock >= 0 AND _clock < ?4)
+                     OR (_clock < 0 AND (_state & {STATE_AS_SENT}) <> 0))"
+                ),
+                crate::storage::params![
+                    row.0.as_bytes().to_vec(),
+                    key,
+                    purged,
+                    floor.t().min(band_start(PENDING))
+                ],
+            )
+            .await
+            .map_err(storage)?;
+        if deleted != 0 {
+            self.forget_current(table, row, key);
+            self.changed
+                .borrow_mut()
+                .push((table.to_owned(), row, key.to_vec()));
         }
         Ok(())
     }
@@ -12493,6 +12685,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     message,
                     SyncMessage::Rows { .. }
                         | SyncMessage::MergeRows { .. }
+                        | SyncMessage::RowsWithFloors { .. }
                         | SyncMessage::AccessLost { .. }
                         | SyncMessage::Settled { .. }
                         | SyncMessage::ConnectionSettled { .. }
@@ -12528,6 +12721,46 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     break;
                 };
                 match message {
+                    SyncMessage::RowsWithFloors {
+                        mut images,
+                        merges,
+                        tx_ids,
+                        fates,
+                        floors,
+                    } => {
+                        for WireFloor {
+                            image,
+                            floor,
+                            purged,
+                        } in floors
+                        {
+                            let image = images
+                                .get_mut(image as usize)
+                                .ok_or_else(|| unsupported("a floor with no matching image"))?;
+                            if image.floor.is_some()
+                                || floor > image.at
+                                || (purged
+                                    && (!image.at.accepted()
+                                        || floor != image.at
+                                        || !image.deleted
+                                        || image.content))
+                            {
+                                return Err(unsupported("an invalid row history floor"));
+                            }
+                            image.floor = Some(floor);
+                            image.purged = purged;
+                        }
+                        if merges.is_empty() && fates.is_empty() {
+                            queue.push_front(SyncMessage::Rows { images, tx_ids });
+                        } else {
+                            queue.push_front(SyncMessage::MergeRows {
+                                images,
+                                merges,
+                                tx_ids,
+                                fates,
+                            });
+                        }
+                    }
                     // Rows with merge annotations, and the fates they
                     // settle: the rows install, then each fate, in this
                     // same pass (SPEC 8 §8.3, §8.4.1). The annotations are
@@ -12599,6 +12832,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             }))
                             .await?;
                         let received = (async {
+                            let mut floors = Vec::new();
                             for mut image in images {
                                 let at = image.at;
                                 if at.accepted() {
@@ -12632,6 +12866,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     RowUuid::from_bytes(image.id),
                                     image.key.clone(),
                                 );
+                                if let Some(floor) = image.floor {
+                                    floors.push((row_key.clone(), floor, image.purged));
+                                }
                                 // An image under a pending write's baseline,
                                 // or of a branch a pending write through a
                                 // branch view copied its row from.
@@ -12642,6 +12879,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         changed.insert(row_key);
                                     }
                                 }
+                            }
+                            for ((table, row, key), floor, purged) in floors {
+                                inner
+                                    .apply_history_floor(&table, row, &key, floor, purged)
+                                    .await?;
                             }
                             Ok::<_, Error>(())
                         })
@@ -14863,6 +15105,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         if let Some(old) = old {
             match old {
+                Some(held) if held == at && image.floor.is_some() => {
+                    self.client_mut()
+                        .expect("client")
+                        .baselines
+                        .insert(overlaid, Some(image));
+                }
                 Some(held) if held >= at && held.0.accepted() => {
                     self.put_image(&image, true).await?;
                     return Ok(false);
@@ -17142,7 +17390,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Rows with annotations, and fates with their marks, travel as
                 // `MergeRows` (SPEC 8 §8.3, §8.4.1).
                 let out = with_fate_extras(with_merges(out, merges), fate_extras);
+                let history_floors = self.session_features(index) & FEATURE_HISTORY_FLOORS != 0;
                 for message in out {
+                    let message = with_history_floors(message, history_floors);
                     // A failed or backed-up client is dropped, never waited
                     // on: one slow client must not stall the others, and its
                     // replica is coherent only with every message. It
@@ -21190,6 +21440,8 @@ mod tests {
     fn image(id: u8, seq: u64, body: usize) -> Image {
         Image {
             written: None,
+            floor: None,
+            purged: false,
             table: "notes".to_owned(),
             id: [id; 16],
             key: Vec::new(),

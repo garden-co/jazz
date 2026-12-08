@@ -981,6 +981,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     use jazz::db::{FrameJoiner, Image, SyncCell, SyncMessage, encode_frames};
     let image = |n: u8| Image {
         written: None,
+        floor: None,
+        purged: false,
         table: "todos".into(),
         id: [n; 16],
         key: Vec::new(),

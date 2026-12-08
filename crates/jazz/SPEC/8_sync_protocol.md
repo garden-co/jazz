@@ -202,6 +202,28 @@ it on every link and drops the frame before the runtime sees it. The native
 Rust transport (NAPI `remote()`, React Native) does not ask yet and has no
 silence timeout of its own.
 
+##### History Floors v1
+
+Peers that negotiate `FEATURE_HISTORY_FLOORS` (`1 << 18`) receive
+`RowsWithFloors` (postcard tag 24) when a row batch carries a history
+floor. The frame carries images, merge annotations, transaction names,
+fates, and a vector of floor entries, in that order. An entry carries an
+image's zero-based index in the frame, its floor as an encoded position,
+and a boolean that marks a purged tombstone. The SQLite sync wire corpus
+pins the layout as `RowsWithFloors/v1`.
+
+A marked image carries the oldest accepted version the sender still holds
+in history for that row and branch, bounded by the image's own position.
+A purged tombstone carries its own position and discards the row's entire
+history. The receiver applies the image and the floor together before
+settling the accompanying fates or acknowledging progress. A relay stores
+the row state and supplies the floor when serving the row downstream.
+
+`Rows` and `MergeRows` keep their existing encodings. A link with either
+peer missing the feature keeps replicating current versions with those
+messages and receives no floor. A truncation on that link leaves the
+replica's previously cached versions intact.
+
 ##### Typed error reasons
 
 A server refusing a credential says why: `expired`, `missing`, `invalid`,
