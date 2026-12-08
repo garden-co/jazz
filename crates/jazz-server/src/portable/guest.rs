@@ -30,6 +30,7 @@ use jazz::tools::transport_error::UnauthenticatedResponse;
 use jazz::tools::{AppId, AuthMode, Session};
 
 use crate::portable::accounts::{self, RegistryError};
+use crate::portable::device_account_keys;
 
 /// Why a guest was not admitted.
 #[derive(Debug)]
@@ -42,6 +43,8 @@ pub enum GuestRefusal {
     Denied(String),
     /// The registry refused the guest, or could not be read or written.
     Registry(RegistryError),
+    /// The app's stage no longer accepts this Ed25519-only proof.
+    PostQuantumRequired,
 }
 
 impl std::fmt::Display for GuestRefusal {
@@ -55,6 +58,7 @@ impl std::fmt::Display for GuestRefusal {
             ),
             Self::Denied(message) => f.write_str(message),
             Self::Registry(error) => write!(f, "{error}"),
+            Self::PostQuantumRequired => f.write_str(POST_QUANTUM_REFUSAL_MESSAGE),
         }
     }
 }
@@ -172,6 +176,10 @@ pub fn guest_founding(
     Ok(app_id.to_string())
 }
 
+/// The message an Ed25519-only sign-in the stage refuses is closed with; it
+/// starts with the refusal's code.
+pub const POST_QUANTUM_REFUSAL_MESSAGE: &str = "post_quantum_required: this app accepts only post-quantum sign-in for this account; update the app";
+
 /// Verify a self-signed proof of `issuer` (from [`self_signed_issuer`]) for
 /// `audience` at `now_seconds` (Unix): the session it proves, before any
 /// account is bound to it.
@@ -181,14 +189,29 @@ pub fn self_signed_session(
     audience: &str,
     now_seconds: u64,
 ) -> Result<Session, UnauthenticatedResponse> {
-    let verified = identity::verify_jazz_self_signed_proof_at(token, audience, now_seconds)
-        .map_err(|message| {
-            if message.starts_with("token expired:") {
-                UnauthenticatedResponse::expired("JWT has expired")
-            } else {
-                UnauthenticatedResponse::invalid(message)
-            }
-        })?;
+    self_signed_session_with_key(token, issuer, audience, now_seconds, None)
+}
+
+/// [`self_signed_session`] that also takes a composite token, checked against
+/// `published_key` (refused as an unknown key without one).
+pub fn self_signed_session_with_key(
+    token: &str,
+    issuer: &'static str,
+    audience: &str,
+    now_seconds: u64,
+    published_key: Option<&[u8]>,
+) -> Result<Session, UnauthenticatedResponse> {
+    let verified = identity::verify_self_signed_proof_with_key_at(
+        token,
+        &identity::SelfSignedCheck::at(audience, now_seconds).with_key(published_key),
+    )
+    .map_err(|message| {
+        if message.starts_with("token expired:") {
+            UnauthenticatedResponse::expired("JWT has expired")
+        } else {
+            UnauthenticatedResponse::invalid(message)
+        }
+    })?;
     let auth_mode = match issuer {
         identity::ANONYMOUS_ISSUER => AuthMode::Anonymous,
         _ => AuthMode::DeviceAccount,
@@ -204,6 +227,13 @@ pub fn self_signed_session(
         claims: serde_json::Value::Object(serde_json::Map::new()),
         auth_mode,
     })
+}
+
+/// The subject to look a composite token's published key up by.
+pub fn composite_subject(token: &str) -> Option<String> {
+    (identity::self_signed_token_mechanism(token) == identity::SignInMechanism::Composite)
+        .then(|| identity::composite_token_claimed_subject(token).ok())
+        .flatten()
 }
 
 /// The account a guest's peer identity names: a guest is admitted only as
@@ -276,9 +306,30 @@ pub async fn admit_guest(
     let issuer = self_signed_issuer(token).ok_or_else(external_jwt_refused)?;
     let audience = guest_audience(stated_audience, app_id, || Ok(()))?;
     let founding = guest_founding(stated_founding, &audience, app_id, || Ok(()))?;
-    let mut session = self_signed_session(token, issuer, &audience, now_seconds)?;
+    let published_key = match composite_subject(token) {
+        Some(subject) => device_account_keys::published_key(storage, &subject)
+            .await?
+            .and_then(|key| key.bytes()),
+        None => None,
+    };
+    let mut session = self_signed_session_with_key(
+        token,
+        issuer,
+        &audience,
+        now_seconds,
+        published_key.as_deref(),
+    )?;
     let account = enrolled_account(peer_identity)?;
     let principal = principal_of(&session);
+    if !device_account_keys::stage_admits(
+        storage,
+        &principal,
+        identity::self_signed_token_mechanism(token),
+    )
+    .await?
+    {
+        return Err(GuestRefusal::PostQuantumRequired);
+    }
     if let Some(command) = founding_command(&principal, &founding) {
         accounts::refuse_foreign_founding(
             *app_id.uuid(),
