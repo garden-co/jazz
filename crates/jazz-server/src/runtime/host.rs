@@ -260,7 +260,7 @@ impl HostJob {
                     if db.is_some()
                         && let State::Running(owner) = state
                     {
-                        owner.set_encryption_settings(settings);
+                        owner.set_encryption_settings(settings.clone());
                     }
                     Ok(settings)
                 }));
