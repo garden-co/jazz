@@ -33,7 +33,7 @@ export {
 } from "./private-store.js";
 export type { PrivateStore, StoredDocument, StoreTarget } from "./private-store.js";
 export { unreadableRows } from "./unreadable.js";
-export type { UnreadableRow } from "./unreadable.js";
+export type { UnreadableCode, UnreadableRow } from "./unreadable.js";
 
 /** The account's state as this device sees it. */
 export type AccountStatus = "active" | "awaiting-approval" | "reenrolled";
@@ -148,6 +148,33 @@ export type EncryptionReport =
    */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /**
+   * Two devices edited encrypted text column `column` of row `id` at once,
+   * and merging the edits went past the merge budget, so the later write
+   * stands as written. The other edit stays in the row's history. A plain
+   * text column falls back the same way. Told once per merge.
+   */
+  | { type: "merge-fallback"; table: string; id: string; column: string }
+  /**
+   * The merged value a device saved for encrypted text column `column` of
+   * row `id` differs from the merge this device computes from the same
+   * edits. Jazz shows the saved value, as every device does. Only reported
+   * with the mismatch check on, as in Jazz's tests. Told once per merge.
+   */
+  | { type: "merge-mismatch"; table: string; id: string; column: string }
+  /**
+   * The server refused the merged value this device saved for encrypted
+   * text column `column` of row `id`, for `reason`, and Jazz won't try that
+   * merge again from this device. Devices still show the merged value; the
+   * next device that may update the row and has it open saves it instead.
+   */
+  | {
+      type: "merge-resolution-refused";
+      table: string;
+      id: string;
+      column: string;
+      reason: string;
+    }
+  /**
    * Reports Jazz kept for the app while nothing took them, past its limit:
    * `count` reports were dropped. Ordinary reports go first. If all queued
    * reports are challenges, only a new challenge can replace the oldest.
@@ -185,6 +212,33 @@ export type EncryptionReport =
   /** A new listener could not replay existing reports and will receive live reports. */
   | { type: "report-replay-failed"; code: string; message: string }
   | { type: string; [key: string]: unknown };
+
+/**
+ * How saving merged values of encrypted text columns is going on this
+ * device, since it opened (see {@link Encryption.mergeResolutionMetrics}).
+ * Every device that reads an encrypted text cell edited on two devices at
+ * once computes the merge; one device that may update the row saves it.
+ */
+export interface MergeResolutionMetrics {
+  /** Merges this device computed that no device has saved yet, as far as it knows. */
+  unresolved: number;
+  /** How long ago this device first saw the oldest of them, in milliseconds; `null` when none. */
+  oldestUnresolvedMs: number | null;
+  /** Merged values this device sent whose outcome it doesn't know yet. */
+  inFlight: number;
+  /** Merges of this device's own edits that it saved right after writing. */
+  resolvedByWriter: number;
+  /** Merges this device saved because it wrote the row again. */
+  resolvedByWrite: number;
+  /** Merges this device saved for another device, after a live query had them unsaved for a while. */
+  resolvedByFallback: number;
+  /** Merges another device saved first, which this device took instead of its own. */
+  adopted: number;
+  /** Merges retried after the server found their inputs stale. */
+  retried: number;
+  /** Merges the server refused for another reason; this device doesn't try them again. */
+  refused: number;
+}
 
 /** The native calls the handle is built on. */
 export interface EncryptionNative {
@@ -329,6 +383,16 @@ export class Encryption {
    */
   resetAccount(): Promise<AccountStatus> {
     return this.call("resetAccount", {});
+  }
+
+  /**
+   * How saving merged values of encrypted text columns is going on this
+   * device: merges it knows are still unsaved and the age of the oldest,
+   * and the merges it saved, by what made it save them. For dashboards and
+   * tests; reading it costs nothing.
+   */
+  mergeResolutionMetrics(): Promise<MergeResolutionMetrics> {
+    return this.call("mergeResolutionMetrics", {});
   }
 
   /** This installation's device ID. */

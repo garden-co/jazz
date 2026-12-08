@@ -137,6 +137,15 @@ export async function readTodosSortedByTitle(db: Db) {
 }
 // #endregion reading-sorting-ts
 
+// #region reading-cursor-pagination-ts
+export async function readNextTodoPage(db: Db) {
+  const page = app.todos.orderBy("title", "asc").limit(20);
+  const firstPage = await db.all(page);
+  const lastRow = firstPage[firstPage.length - 1];
+  return lastRow ? await db.all(page.after(lastRow)) : [];
+}
+// #endregion reading-cursor-pagination-ts
+
 // #region reading-pagination-ts
 export async function readTodoPage(db: Db, page: number, pageSize = 20) {
   const offset = Math.max(0, (page - 1) * pageSize);

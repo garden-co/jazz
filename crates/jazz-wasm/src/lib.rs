@@ -1098,7 +1098,10 @@ impl WasmDb {
         self.inner
             .borrow()
             .clone()
-            .ok_or_else(|| JsValue::from_str("WasmDb is closed"))
+            // The core's `closed` code, as a wait the close ended reports it.
+            .ok_or_else(|| {
+                core_error_to_js(&Error::new(jazz::db::ErrorCode::Closed, "WasmDb is closed"))
+            })
     }
 
     fn binding(&self) -> Result<Binding, JsValue> {
@@ -2068,10 +2071,19 @@ impl WasmDb {
     }
 
     /// Connect to the server over byte frames the host carries: each frame
-    /// is one postcard `SyncMessage`.
+    /// is one postcard `SyncMessage`. `features` are the optional wire
+    /// features the carrier negotiated in the peers' `Hello`s, when it has
+    /// no session context for [`Self::connect_upstream_with_session`] (a
+    /// server `Hello` that names no authority): they must be compiled in.
+    /// Without them the link takes none, so an app with an encrypted text
+    /// column refuses it (SPEC 8 §8.1.1).
     #[wasm_bindgen(js_name = connectUpstream)]
-    pub fn connect_upstream(&self) -> Result<js_sys::Promise, JsValue> {
+    pub fn connect_upstream(&self, features: Option<u32>) -> Result<js_sys::Promise, JsValue> {
+        let features = features.map(negotiated_features).transpose()?;
         let link = self.binding()?.connect_upstream();
+        if let Some(features) = features {
+            link.set_features(features);
+        }
         Ok(js_sys::Promise::resolve(&JsValue::from(
             WasmTransport::new(link),
         )))
@@ -2097,16 +2109,11 @@ impl WasmDb {
         let _: [u8; 16] = local_node
             .try_into()
             .map_err(|_| JsValue::from_str("local peer identity must be 16 bytes"))?;
-        let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
-        if unsupported != 0 {
-            return Err(JsValue::from_str(&format!(
-                "server negotiated wire features {features:#x}, but this WASM binding was not compiled with {unsupported:#x}"
-            )));
-        }
+        let features = negotiated_features(features)?;
         // The link sends what the server negotiated it can take (a
         // serializable commit that read through a branch view, say).
         let link = self.binding()?.connect_upstream();
-        link.set_features(u64::from(features));
+        link.set_features(features);
         Ok(js_sys::Promise::resolve(&JsValue::from(
             WasmTransport::new(link),
         )))
@@ -2588,6 +2595,18 @@ fn host_error(error: HostError) -> JsValue {
 
 fn bytes_to_js(bytes: Vec<u8>) -> Result<JsValue, JsValue> {
     Ok(js_sys::Uint8Array::from(bytes.as_slice()).into())
+}
+
+/// The wire features a carrier negotiated with the server, which this
+/// binding must have been compiled with.
+fn negotiated_features(features: u32) -> Result<jazz::wire::WireFeatures, JsValue> {
+    let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
+    if unsupported != 0 {
+        return Err(JsValue::from_str(&format!(
+            "server negotiated wire features {features:#x}, but this WASM binding was not compiled with {unsupported:#x}"
+        )));
+    }
+    Ok(u64::from(features))
 }
 
 #[cfg(test)]

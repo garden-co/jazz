@@ -60,6 +60,10 @@ interface Box {
   touched: string[];
   /** Runs when it is stopped (the tags changing meanwhile, say). */
   onStop?: () => void;
+  /** What the handover trigger script prints (default: nothing in place yet). */
+  trigger?: string;
+  /** The environments commands ran with. */
+  env: Record<string, string>[];
 }
 
 /** Drives deleted through the fake SDK, by any test. */
@@ -87,10 +91,20 @@ function fakeSdk(boxes: Map<string, Box>): SandboxSdk {
         timeout: 600_000,
         extendTimeout: async () => {},
       }),
-      async runCommand({ args }) {
+      async runCommand({ args, env }) {
         touch(`run ${args[2] ?? args.join(" ").slice(0, 40)}`);
+        if (env) b.env.push(env);
+        if (args[2] === "jazz-trigger-handover") {
+          return {
+            exitCode: 0,
+            stdout: async () => b.trigger ?? "files missing\ndriver idle\n",
+          };
+        }
         if (args[2] === "jazz-core-state") {
-          return { exitCode: 0, stdout: async () => (b.port.up ? "listening 1\n" : "down\n") };
+          return {
+            exitCode: 0,
+            stdout: async () => (b.port.up ? "listening 1\n" : "down\n"),
+          };
         }
         const command = args.join(" ");
         // As the scripts do: removing files, and a start that runs a core
@@ -161,13 +175,16 @@ async function box(files: Record<string, string> = {}): Promise<Box> {
     status: "running",
     tags: {},
     files: new Map(
-      Object.entries({ "/data/app-id": "app\n", "/data/trust": `${TRUST}\n`, ...files }).map(
-        ([k, v]) => [k, Buffer.from(v)],
-      ),
+      Object.entries({
+        "/data/app-id": "app\n",
+        "/data/trust": `${TRUST}\n`,
+        ...files,
+      }).map(([k, v]) => [k, Buffer.from(v)]),
     ),
     port: await corePort(),
     startedAt: new Date(),
     touched: [],
+    env: [],
   };
 }
 
@@ -189,7 +206,13 @@ async function open(
       ...rotate,
       sdk: fakeSdk(boxes),
       backendCredential: () => token,
+      credentials: {
+        token: "vercel-token",
+        teamId: "team_test",
+        projectId: "prj_test",
+      },
     },
+    handoverDriver: DRIVER,
     openRemote: ({ url }) =>
       ({
         serverUrl: url,
@@ -206,7 +229,11 @@ async function open(
         ) {
           // A connection the router never passes to the core: it ends unopened.
           setTimeout(() => onEvent(null, { kind: "close", code: 1006 }), 10);
-          return { send: () => true, close: () => {}, opened: new Promise<void>(() => {}) };
+          return {
+            send: () => true,
+            close: () => {},
+            opened: new Promise<void>(() => {}),
+          };
         },
         close: async () => {},
       }) as never,
@@ -217,6 +244,7 @@ async function open(
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const DRIVER = { source: "// the handover driver", id: "driver-test.js" };
 
 describe("vercel() store following a handover", () => {
   it("reaches the successor once the base names it, never touching the retired source", async () => {
@@ -438,7 +466,11 @@ describe("vercel() store following a handover", () => {
   }, 60_000);
 
   // A busy core whose session is older than the default (20 h), kept busy
-  // through the keepalive's first ticks (every 30 s): what it attempts.
+  // through the keepalive's first ticks (every 30 s): how it triggers the
+  // handover driver in its Sandbox (see vercel-handover-driver.ts).
+  const triggers = (b: Box) =>
+    b.touched.filter((t) => /jazz-trigger-handover|jazz-start-driver|jazz-claim-handover/.test(t));
+
   async function busyOldCore(rotate: { rotateAfterMs?: number }) {
     const base = await box();
     base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
@@ -449,71 +481,131 @@ describe("vercel() store following a handover", () => {
         await core.handle("GET", "/health", [], new Uint8Array());
         await sleep(5_000);
       }
-      return base.touched.filter((t) => t.includes("jazz-claim-handover"));
+      return base;
     } finally {
       await core.close();
     }
   }
 
-  it("hands a busy core over by default once its session is 20 hours old", async () => {
+  it("triggers a busy core's handover driver by default once its session is 20 hours old", async () => {
     // Older deployments follow it through the base's forwarder.
     expect(DEFAULT_ROTATE_AFTER_MS).toBe(20 * 60 * 60_000);
-    expect(await busyOldCore({})).toEqual(["run jazz-claim-handover"]);
+    const base = await busyOldCore({});
+    // At the wake, then at most once per 30 s per instance (here the
+    // keepalive's tick): it writes the driver and its config, and starts it,
+    // since the fake reports neither.
+    expect(triggers(base)).toEqual([
+      "run jazz-trigger-handover",
+      "run jazz-start-driver",
+      "run jazz-trigger-handover",
+      "run jazz-start-driver",
+    ]);
+    const config = JSON.parse(
+      base.files.get(`/tmp/jazz-driver/config-${base.startedAt.getTime()}.json`)!.toString("utf8"),
+    );
+    expect(config).toMatchObject({
+      format: 1,
+      base: BASE,
+      sourceName: BASE,
+      session: base.startedAt.getTime(),
+      region: "iad1",
+    });
+    // The base forwards once retired, so its driver can install that core.
+    expect(Object.keys(config.forwarder)).toEqual(["installInactive", "installActive", "start"]);
+    expect(base.files.get("/tmp/jazz-driver/driver-test.js")!.toString("utf8")).toBe(DRIVER.source);
   }, 60_000);
 
-  it("hands nothing over with rotateAfterMs: 0", async () => {
-    expect(await busyOldCore({ rotateAfterMs: 0 })).toEqual([]);
+  it("triggers nothing with rotateAfterMs: 0", async () => {
+    expect(triggers(await busyOldCore({ rotateAfterMs: 0 }))).toEqual([]);
   }, 60_000);
 
-  it("starts a due handover from a request, keeping the function alive for it with waitUntil", async () => {
+  it("never starts a second driver while one runs, nor one whose session is done", async () => {
+    for (const [stdout, expected] of [
+      ["files ok\ndriver running\n", ["run jazz-trigger-handover"]],
+      [
+        `files ok\ndriver idle\nstate ${JSON.stringify({ phase: "retired", detail: "" })}\n`,
+        ["run jazz-trigger-handover"],
+      ],
+      [
+        `files ok\ndriver idle\nstate ${JSON.stringify({ phase: "backoff", detail: "" })}\n`,
+        ["run jazz-trigger-handover", "run jazz-start-driver"],
+      ],
+    ] as const) {
+      const base = await box();
+      base.trigger = stdout;
+      base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
+      const { core } = await open(new Map([[BASE, base]]), {});
+      try {
+        await sleep(11_000);
+        await core.handle("GET", "/health", [], new Uint8Array());
+        await sleep(1_000);
+        expect(triggers(base)).toEqual(expected);
+        // Files in place: nothing written.
+        expect(base.touched.filter((t) => t === "write")).toEqual([]);
+      } finally {
+        await core.close();
+      }
+    }
+  }, 60_000);
+
+  it("stops triggering a session once it saw that session's driver finish", async () => {
+    const base = await box();
+    base.trigger = `files ok\ndriver idle\nstate ${JSON.stringify({ phase: "gave-up", detail: "" })}\n`;
+    base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
+    const { core } = await open(new Map([[BASE, base]]), {});
+    try {
+      await sleep(11_000);
+      await core.handle("GET", "/health", [], new Uint8Array());
+      // Past the next keepalive tick and the 30 s between triggers.
+      await sleep(31_000);
+      await core.handle("GET", "/health", [], new Uint8Array());
+      await sleep(1_000);
+      expect(triggers(base)).toEqual(["run jazz-trigger-handover"]);
+    } finally {
+      await core.close();
+    }
+  }, 60_000);
+
+  it("triggers a due handover from a cold instance's first request, keeping the function alive only for the trigger", async () => {
     // As Vercel's runtime provides it to @vercel/functions' waitUntil.
     const kept: Promise<unknown>[] = [];
     const context = Symbol.for("@vercel/request-context");
     const global = globalThis as Record<symbol, unknown>;
-    global[context] = { get: () => ({ waitUntil: (p: Promise<unknown>) => kept.push(p) }) };
+    global[context] = {
+      get: () => ({ waitUntil: (p: Promise<unknown>) => kept.push(p) }),
+    };
     const base = await box();
     base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
     const { core } = await open(new Map([[BASE, base]]), {});
     try {
-      // The wake itself starts nothing; the first request past the
-      // ensure cache does, long before the keepalive's first tick (30 s).
-      expect(base.touched.filter((t) => t.includes("jazz-claim-handover"))).toEqual([]);
-      await sleep(11_000);
-      await core.handle("GET", "/health", [], new Uint8Array());
+      // The first request's wake (a cold instance finds the core running)
+      // triggers it at once, not a later check or the keepalive's tick
+      // (30 s): a function that is frozen right after one request still
+      // started the handover.
       await sleep(1_000);
-      expect(base.touched.filter((t) => t.includes("jazz-claim-handover"))).toEqual([
-        "run jazz-claim-handover",
-      ]);
+      expect(triggers(base)).toEqual(["run jazz-trigger-handover", "run jazz-start-driver"]);
       expect(kept).toHaveLength(1);
+      // The trigger settles on its own: nothing waits for the handover.
       await kept[0];
+      // The function's token goes to the driver with the trigger.
+      expect(base.env.at(0)?.JAZZ_DRIVER_TOKEN).toContain('"token":');
     } finally {
       delete global[context];
       await core.close();
     }
   }, 30_000);
 
-  /**
-   * A core whose session is past due by `overdueMs`, with no requests and no
-   * sockets after its wake: what the keepalive's first tick attempts.
-   */
-  async function quietOverdueCore(overdueMs: number) {
+  it("triggers a handover that comes due later from the keepalive, without any request", async () => {
     const base = await box();
-    base.startedAt = new Date(Date.now() - DEFAULT_ROTATE_AFTER_MS - overdueMs);
+    // Not due at the wake; due by the keepalive's first tick (30 s).
+    base.startedAt = new Date(Date.now() - DEFAULT_ROTATE_AFTER_MS + 5_000);
     const { core } = await open(new Map([[BASE, base]]), {});
     try {
       await sleep(31_000);
-      return base.touched.filter((t) => t.includes("jazz-claim-handover"));
+      expect(triggers(base)).toEqual(["run jazz-trigger-handover", "run jazz-start-driver"]);
     } finally {
       await core.close();
     }
-  }
-
-  it("leaves a due handover to requests for its grace period (30 min by default)", async () => {
-    expect(await quietOverdueCore(10 * 60_000)).toEqual([]);
-  }, 60_000);
-
-  it("starts a due handover from the keepalive once its grace period passed without requests", async () => {
-    expect(await quietOverdueCore(31 * 60_000)).toEqual(["run jazz-claim-handover"]);
   }, 60_000);
 
   it("says when a core hands over in the unit that reads best", () => {

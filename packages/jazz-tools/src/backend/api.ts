@@ -34,6 +34,7 @@ export {
   type JazzUser,
   type DeviceAccountsAnswer,
   type DeviceAccountsOption,
+  type HistoryTruncation,
   acceptDeviceAccounts,
   type WsLikeSocket,
   type InspectEvent,

@@ -1204,8 +1204,8 @@ fn merge_fn_versions_change_hashes_only_when_pinned() {
         runtime(&direct).version_id(),
         runtime(&docs(None)).version_id()
     );
-    let json = serde_json::to_value(&docs(Some(1))).unwrap();
-    assert_eq!(json, serde_json::to_value(&docs(None)).unwrap());
+    let json = serde_json::to_value(docs(Some(1))).unwrap();
+    assert_eq!(json, serde_json::to_value(docs(None)).unwrap());
     let read: ColumnDescriptor = serde_json::from_value(serde_json::json!({
         "name": "title", "column_type": { "type": "Text" }, "nullable": false,
         "merge_strategy": "Markdown", "merge_fn": 1

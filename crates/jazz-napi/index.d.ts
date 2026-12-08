@@ -314,9 +314,14 @@ export declare class NapiDb {
   setSubscriptionBacklogRows(rows: number): void
   /**
    * Connect to the server over byte frames the host carries: each frame
-   * is one postcard `SyncMessage`.
+   * is one postcard `SyncMessage`. `features` are the optional wire
+   * features the carrier negotiated in the peers' `Hello`s, when it has
+   * no session context for [`Self::connect_upstream_with_session`] (a
+   * server `Hello` that names no authority): they must be compiled in.
+   * Without them the link takes none, so an app with an encrypted text
+   * column refuses it (SPEC 8 §8.1.1).
    */
-  connectUpstream(): Transport
+  connectUpstream(features?: number | undefined | null): Transport
   /**
    * Connect after the carrier accepted the server Hello. Negotiated
    * features must be compiled in; the rest of the session context

@@ -14,6 +14,7 @@ pub mod encryption_key_counts;
 pub mod encryption_settings;
 pub mod guest;
 pub mod handshake;
+pub mod history;
 pub mod session;
 pub mod websocket_codec;
 

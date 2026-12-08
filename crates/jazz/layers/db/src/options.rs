@@ -612,11 +612,15 @@ pub enum Reason {
     /// §7).
     #[serde(rename = "malformed")]
     Malformed,
+    /// A text-merging or chunked write built on a version a history
+    /// truncation removed: it has no base to merge or apply over (code
+    /// `WriteRejected`, SPEC 4 §4.10).
+    BaseTruncated,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 22] = [
+    pub const ALL: [Reason; 23] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -639,6 +643,7 @@ impl Reason {
         Reason::AlreadyResolved,
         Reason::StaleInputs,
         Reason::Malformed,
+        Reason::BaseTruncated,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -674,6 +679,7 @@ impl Reason {
             Reason::AlreadyResolved => "already-resolved",
             Reason::StaleInputs => "stale-inputs",
             Reason::Malformed => "malformed",
+            Reason::BaseTruncated => "base_truncated",
         }
     }
 
@@ -739,6 +745,14 @@ pub enum ErrorCode {
     /// does that itself when it holds no unsynced writes), or reset with
     /// `deleteClientStorage()` in jazz-tools, which drops its unsynced writes.
     StoreOpenedWithoutMigrations,
+    /// The database (or the runtime the call went through) is closing or
+    /// closed: the call was refused, or a wait still pending was ended by
+    /// the close. Writes already made are kept and sync on the next open.
+    ///
+    /// Local only: the sync wire carries it as [`ErrorCode::Storage`] (see
+    /// `SyncMessage::Refused`), so peers that predate it decode it. Last, so
+    /// every earlier variant keeps its postcard index.
+    Closed,
 }
 
 impl ErrorCode {
@@ -762,6 +776,7 @@ impl ErrorCode {
             ErrorCode::UnsupportedStorageCodecs => "unsupported_storage_codecs",
             ErrorCode::AuthorityChanged => "authority_changed",
             ErrorCode::StoreOpenedWithoutMigrations => "store_opened_without_migrations",
+            ErrorCode::Closed => "closed",
         }
     }
 }
