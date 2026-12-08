@@ -251,11 +251,20 @@ directly (`sync::duplex`); a byte link frames them with postcard
 ##### Encryption stage
 
 What an encrypting app's core accepts of classical (non-post-quantum)
-device keys (`jazz::protocol::EncryptionStage`, encoding
-`encryption-stage-v1`: `Accept`, `UnpublishedOnly { from }`,
-`Refuse { unpublished_from, from }`, each position an authority seq) travels
-as `EncryptionStage` (tag 24), behind a negotiated feature,
-`FEATURE_ENCRYPTION_STAGE` (`1 << 18`), which every build advertises. The
+device keys travels as `EncryptionStage` (tag 24), with payload
+`jazz::protocol::EncryptionStages`, encoding `encryption-stage-v1`: the
+stage in force (`EncryptionStage`: `Accept`, `UnpublishedOnly { from }`,
+`Refuse { unpublished_from, from }`, each position an authority seq), then
+the stricter stages it was lowered from, oldest first, each with the
+newest position the authority had accepted when it lowered it
+(`through`). A row accepted at position `p` is judged under the first
+lowered stage whose `through` is at least `p`, and otherwise under the
+stage in force, so rows accepted under a stricter stage keep its rules
+after it is lowered (E2EE §2.13). It is sent behind a negotiated feature,
+`FEATURE_ENCRYPTION_STAGE` (`1 << 18`), which every build advertises: the
+rules that act on the stage live in the shared Rust E2EE client
+(`jazz-e2ee`, `jazz-e2ee-client`), which every binding that writes
+encrypted records links, and a build without it writes none. The
 authority sends it to a session whose link negotiated the feature right
 after that session's `Welcome`, and again on the first tick after its host
 changes it (the app's backend sets it through the core's
@@ -274,8 +283,15 @@ reason `PostQuantumRequired` (tag 6) and a message starting
 `post_quantum_required` (E2EE §2.13 "Older clients"). Relays serve only
 runtimes of their own build, and thin links are not sync sessions, so
 neither is affected. A replica keeps the latest it received
-(`Db::encryption_stage`, with `Db::encryption_stage_version` counting
-changes); it is not stored. A client never sends one: a server refuses it as
+(`Db::encryption_stage` for the stage in force, `Db::encryption_stages`
+with the lowered ones, and `Db::encryption_stage_version` counting changes)
+and stores it in `_jazz_meta` under `encryption_stages.v1` (the postcard
+bytes of `encryption-stage-v1`), so a replica reopened without a
+connection still writes under the stage its core last sent; a stored value
+it cannot decode reads as `Refuse` with its cuts at `u64::MAX`. A
+replica with no stage held tells one on its way from a core that predates
+it with `Db::upstream_sends_encryption_stage`: `None` before its
+connection's `Welcome`, then whether the link negotiated the feature. A client never sends one: a server refuses it as
 it does any server-sent message.
 
 ##### Encrypted text merges

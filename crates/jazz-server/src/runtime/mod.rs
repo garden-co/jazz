@@ -1502,7 +1502,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         let (encryption, _) =
             crate::portable::encryption_settings::decide(&db, false, configured_encryption)?;
         let encrypting = db.admits_table(jazz::tools::deployment::artifact::system_tables::MEMBERS);
-        db.set_encryption_stage(encryption.stage());
+        db.set_encryption_stages(encryption.stages());
         let refuses_older_clients = std::cell::Cell::new(encryption.refuses_older_clients());
         db.require_session_pins();
         db.track_closed_subscribers();
@@ -1787,7 +1787,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     ) {
         self.refuses_older_clients
             .set(settings.refuses_older_clients());
-        self.db.set_encryption_stage(settings.stage());
+        self.db.set_encryption_stages(settings.stages());
     }
 
     /// Refuses to open a sync session over a link that negotiated

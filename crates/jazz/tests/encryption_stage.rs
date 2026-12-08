@@ -12,45 +12,70 @@ use jazz::db::{
     Db, DbConfig, DbIdentity, SyncMessage, Transport, TransportError, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid};
-use jazz::protocol::EncryptionStage;
+use jazz::protocol::{EarlierEncryptionStage, EncryptionStage, EncryptionStages};
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 use jazz::wire::{FEATURE_ENCRYPTION_STAGE, WireFeatures, current_wire_features};
 
 use common::{allow_all_policies, compile_schema};
 
 /// Pin `encryption-stage-v1` inside its sync message (tag 24): each
-/// variant's postcard bytes, and that they decode back.
+/// variant's postcard bytes, then the stages it was lowered from, and that
+/// they decode back.
 #[test]
 fn encryption_stage_v1_bytes() {
-    let cases: [(EncryptionStage, &[u8]); 3] = [
-        (EncryptionStage::Accept, &[0x18, 0x00]),
+    let cases: [(EncryptionStages, &[u8]); 4] = [
+        (EncryptionStage::Accept.into(), &[0x18, 0x00, 0x00]),
         (
-            EncryptionStage::UnpublishedOnly { from: 300 },
-            &[0x18, 0x01, 0xac, 0x02],
+            EncryptionStage::UnpublishedOnly { from: 300 }.into(),
+            &[0x18, 0x01, 0xac, 0x02, 0x00],
         ),
         (
             EncryptionStage::Refuse {
                 unpublished_from: 7,
                 from: u64::MAX,
+            }
+            .into(),
+            &[
+                0x18, 0x02, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00,
+            ],
+        ),
+        // `accept` after `refuse` (from 7 and 9) was lowered at 12, and
+        // `unpublished-only` (from 20) lowered at 300.
+        (
+            EncryptionStages {
+                current: EncryptionStage::Accept,
+                earlier: vec![
+                    EarlierEncryptionStage {
+                        stage: EncryptionStage::Refuse {
+                            unpublished_from: 7,
+                            from: 9,
+                        },
+                        through: 12,
+                    },
+                    EarlierEncryptionStage {
+                        stage: EncryptionStage::UnpublishedOnly { from: 20 },
+                        through: 300,
+                    },
+                ],
             },
             &[
-                0x18, 0x02, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+                0x18, 0x00, 0x02, 0x02, 0x07, 0x09, 0x0c, 0x01, 0x14, 0xac, 0x02,
             ],
         ),
     ];
-    for (stage, bytes) in cases {
-        let message = SyncMessage::EncryptionStage(stage);
+    for (stages, bytes) in cases {
+        let message = SyncMessage::EncryptionStage(stages.clone());
         assert_eq!(
             jazz::db::encode_frames(message).unwrap(),
             [bytes.to_vec()],
-            "{stage:?}"
+            "{stages:?}"
         );
         assert!(
             matches!(
                 jazz::db::decode_message(bytes),
-                Ok(SyncMessage::EncryptionStage(decoded)) if decoded == stage
+                Ok(SyncMessage::EncryptionStage(decoded)) if decoded == stages
             ),
-            "{stage:?}"
+            "{stages:?}"
         );
     }
 }
@@ -128,7 +153,7 @@ impl Link {
             .borrow()
             .iter()
             .filter_map(|message| match message {
-                SyncMessage::EncryptionStage(stage) => Some(*stage),
+                SyncMessage::EncryptionStage(stages) => Some(stages.current),
                 _ => None,
             })
             .collect()
@@ -281,4 +306,100 @@ fn a_relay_passes_the_stage_on() {
     pump(&[&server, &relay, &tab]);
     assert_eq!(tab.encryption_stage(), Some(next));
     assert_eq!(tab_link.stages(), [first, next]);
+}
+
+/// A lowered stage reaches a negotiated client with the stricter stages it
+/// was lowered from, so rows accepted under them keep their rules there.
+#[test]
+fn a_lowered_stage_reaches_the_client_with_its_earlier_stages() {
+    let server = authority();
+    let lowered = EncryptionStages {
+        current: EncryptionStage::Accept,
+        earlier: vec![EarlierEncryptionStage {
+            stage: EncryptionStage::Refuse {
+                unpublished_from: 5,
+                from: 9,
+            },
+            through: 12,
+        }],
+    };
+    server.set_encryption_stages(lowered.clone());
+    let alice_db = open(0x02, alice());
+    let _link = connect(&server, &alice_db, current_wire_features());
+    pump(&[&server, &alice_db]);
+    assert_eq!(alice_db.encryption_stage(), Some(EncryptionStage::Accept));
+    assert_eq!(alice_db.encryption_stages(), Some(lowered));
+}
+
+/// A replica stores the stage its core last sent: reopened with no
+/// connection, it still knows it, with the stages it was lowered from, so
+/// it does not write as if its core accepted classical keys. A store that
+/// was never told one still reads none.
+#[test]
+fn a_replica_keeps_the_stage_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let open_alice = || {
+        block_on(Db::open_at(
+            config(0x02, alice()),
+            &path,
+            jazz::db::FileOptions::default(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(open_alice().encryption_stage(), None);
+    let told = EncryptionStages {
+        current: EncryptionStage::Refuse {
+            unpublished_from: 5,
+            from: 14,
+        },
+        earlier: vec![EarlierEncryptionStage {
+            stage: EncryptionStage::Refuse {
+                unpublished_from: 5,
+                from: 9,
+            },
+            through: 12,
+        }],
+    };
+    {
+        let server = authority();
+        server.set_encryption_stages(told.clone());
+        let alice_db = open_alice();
+        let _link = connect(&server, &alice_db, current_wire_features());
+        pump(&[&server, &alice_db]);
+        assert_eq!(alice_db.encryption_stages(), Some(told.clone()));
+    }
+    let reopened = open_alice();
+    assert_eq!(reopened.encryption_stages(), Some(told));
+}
+
+/// A replica tells whether its upstream sends the stage: not before the
+/// connection's `Welcome`, then as its link negotiated it, so a client can
+/// tell a stage on its way from a core that predates it.
+#[test]
+fn a_replica_tells_whether_its_upstream_sends_the_stage() {
+    let server = authority();
+    let alice_db = open(0x02, alice());
+    assert_eq!(
+        alice_db.upstream_sends_encryption_stage(),
+        None,
+        "no upstream"
+    );
+    let _link = connect(&server, &alice_db, current_wire_features());
+    assert_eq!(
+        alice_db.upstream_sends_encryption_stage(),
+        None,
+        "not welcomed yet"
+    );
+    pump(&[&server, &alice_db]);
+    assert_eq!(alice_db.upstream_sends_encryption_stage(), Some(true));
+
+    let bob_db = open(0x03, alice());
+    let _older = connect(
+        &server,
+        &bob_db,
+        current_wire_features() & !FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&[&server, &bob_db]);
+    assert_eq!(bob_db.upstream_sends_encryption_stage(), Some(false));
 }
