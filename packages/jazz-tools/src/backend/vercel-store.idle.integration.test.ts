@@ -218,13 +218,15 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
     await sleep(2_000);
     expect(asked(fake)).toEqual([]);
 
-    alices.insert(app.notes, { text: "from the retired session" });
+    const write = alices.insert(app.notes, { text: "from the retired session" });
     const deadline = Date.now() + 30_000;
     while (asked(fake).length < 2 && Date.now() < deadline) await sleep(200);
     expect(asked(fake)).toEqual([
       "resume jazz-prj-test-production",
       expect.stringMatching(/^start /),
     ]);
+    // The core has the write before anything reads it back.
+    await write.wait({ tier: "global" });
     const delivered = await jazz.db.all(app.notes.where({ text: "from the retired session" }), {
       tier: "remote",
     });
