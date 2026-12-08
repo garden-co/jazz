@@ -21,6 +21,7 @@ export default defineConfig({
   testDir: "./e2e",
   testMatch: "**/*.spec.ts",
   timeout: 90_000,
+  reporter: "list", // DIAGNOSTIC ONLY
   testIgnore: "**/config-security.spec.ts",
   fullyParallel: false,
   workers: 1,
@@ -39,7 +40,10 @@ export default defineConfig({
     url: `http://127.0.0.1:${WEB_PORT}`,
     command: `pnpm dev --hostname 127.0.0.1 --port ${WEB_PORT}`,
     timeout: 60_000,
+    stdout: "pipe",
     env: {
+      // DIAGNOSTIC ONLY: log the dev server's Wasm responses.
+      NODE_OPTIONS: `--require ${new URL("./e2e/diag/server-preload.cjs", import.meta.url).pathname}`,
       // Each test server keeps its data in memory.
       JAZZ_IN_MEMORY: "1",
     },

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { logWasm } from "./diag/browser-diag";
 
 function todoSection(page: Page, label: string): Locator {
   return page.locator("section", {
@@ -49,6 +50,7 @@ test.describe("Next.js CSR / SSR todos", () => {
     const clientTitle = `alice books train tickets ${identity}`;
     const serverTitle = `bob files travel reimbursement ${identity}`;
 
+    await logWasm(page);
     await page.goto("/");
 
     const clientPane = todoSection(page, "Client-side (React)");

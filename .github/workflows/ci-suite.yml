@@ -31,7 +31,7 @@ env:
 
 jobs:
   lint:
-    if: inputs.scope == 'full' || inputs.scope == 'fast'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Full workspace compilation and checks exceed the four-core job budget.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
@@ -81,7 +81,7 @@ jobs:
         run: sccache --show-stats
 
   test-rust-workspace:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Full workspace compilation and checks exceed the four-core job budget.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
@@ -136,7 +136,7 @@ jobs:
   # pinned real-browser corpus is the same kind of exact receipt in test-ts,
   # which already seals the NAPI/WASM pair it needs.
   test-storage-compat:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # The corpus tests take seconds; the job is compile-bound, so it gets the same
     # 16-vCPU runner and trusted shared compile cache as the other compile
     # jobs. On four cores without the S3 tier it was the CI long pole.
@@ -193,7 +193,7 @@ jobs:
   # suite under its limits. Its own job: on test-storage-compat's runner it ran
   # after the corpus and oracle and was most of that job's wall time.
   test-durable-object-limits:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # A full workspace test build and run, like test-rust-workspace.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
@@ -239,7 +239,7 @@ jobs:
   # Miniflare. jazz-tools' Durable Object suite (typescript-tools-other) runs
   # against the -O1 host; this one needs test-only dev builds of its own.
   test-wasm-durable-object:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Two dev wasm32 builds of jazz-wasm (one compile), then its three test
     # files in parallel.
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -285,7 +285,7 @@ jobs:
   # jazz-ffi's generated Kotlin and Swift must compile and load the library:
   # runs on the runner image (JDK, kotlinc, swiftc), not the Rust container.
   test-jazz-ffi-bindings:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Five cargo builds (jazz-ffi, uniffi-bindgen, jazz-codegen's tests and
     # the jazz-tools and relay binaries) took over half the job on four cores
     # without a compile cache: 16 vCPUs and the trusted shared compile cache,
@@ -338,7 +338,7 @@ jobs:
         run: sccache --show-stats
 
   test-crates-package:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Compile-bound: cargo package's verify builds every published crate from
     # its .crate, one after another. The toolchain container's pinned Rust,
     # 16 vCPUs and the trusted shared compile cache, like the other Rust jobs.
@@ -394,7 +394,7 @@ jobs:
   # group pays for no macOS or Windows runner. If the detection fails, they
   # run: a skip passes test-rust only when the detection said "unchanged".
   text-merge-changes:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
@@ -412,7 +412,7 @@ jobs:
 
   test-text-merge-corpus-macos:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}
+    if: false  # DIAGNOSTIC BRANCH ONLY
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 20
     permissions:
@@ -433,7 +433,7 @@ jobs:
 
   test-text-merge-corpus-windows:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}
+    if: false  # DIAGNOSTIC BRANCH ONLY
     runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 20
     permissions:
@@ -456,7 +456,7 @@ jobs:
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition text-merge-corpus-windows
 
   test-rust:
-    if: always() && inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     needs:
       [
         test-rust-workspace,
@@ -510,7 +510,7 @@ jobs:
   # The Go bindings (packages/jazz-go over crates/jazz-ffi's C ABI) and
   # the StagePlan Go example, on Linux: see dev/gates/go-bindings.sh.
   test-go:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Three jazz-ffi/jazz-tools cargo builds, then go vet and the Go suites
     # against jazz-tools' Rust server: 16 vCPUs and the trusted shared compile
     # cache, like the other Rust jobs.
@@ -563,7 +563,7 @@ jobs:
   # pair and jazz-tools build it needs took ~2 of test-go's ~4 minutes, and
   # the jazz-napi cdylib's optimized build can't come from sccache.
   test-go-ts-backend:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Compile-bound, like the test-ts shards that build the same pair.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
@@ -636,13 +636,7 @@ jobs:
       fail-fast: false
       matrix:
         partition:
-          - typescript-tools-node-1
-          - typescript-tools-node-2
-          - typescript-tools-other
-          - typescript-browser-1
-          - typescript-browser-2
           - typescript-packages
-          - typescript-examples
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     # JAZZ_NAPI_RELEASE=0 (debug builds) removed 2026-07-19: debug-profile
@@ -741,7 +735,7 @@ jobs:
   # the queue's critical path, for merge groups and PRs to restore (they can
   # read main's cache scope, never write it).
   warm-native-builds:
-    if: inputs.scope == 'warm'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:
@@ -808,7 +802,7 @@ jobs:
   # sealed native pair, packs jazz-tools/jazz-napi/jazz-wasm into a pnpm Next
   # app and serves the route from its traced files only.
   test-next-trace:
-    if: inputs.scope == 'fast'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
@@ -864,7 +858,7 @@ jobs:
   # their own named partition so a green web framework suite cannot stand in
   # for native bridge coverage.
   test-react-native:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # The Turbo signing key lives in this environment, whose deployment
     # branches are main and merge-group/* only. Other runs (pull requests,
     # dispatches) get no environment, so they can neither read the key nor
@@ -926,7 +920,7 @@ jobs:
   # and the docs' Kotlin snippets (examples/docs/todo-client-kotlin) on the JVM,
   # against jazz-ffi and an in-memory `jazz-tools server`.
   test-kotlin:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # 16 vCPUs like the other test jobs: on 4, its cargo and Gradle builds
     # made it the slowest merge-group job (250-300 s, g880-g884).
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -972,7 +966,7 @@ jobs:
   # jazz-kotlin-android: a build check of the AAR, with jazz-ffi cross-compiled
   # for arm64-v8a, armeabi-v7a and x86_64 (test-kotlin-android-emulator runs it).
   test-kotlin-android:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # Three cargo-ndk builds of jazz-ffi (arm64-v8a, armeabi-v7a, x86_64) and
     # Gradle: with the S3 tier already hitting ~100 %, the rest is cdylib
     # links, build scripts and proc macros, which want cores.
@@ -1021,7 +1015,7 @@ jobs:
   # (dev/scripts/test-kotlin-android-emulator.sh). Beside test-kotlin-android,
   # not after it: it builds its one ABI while the emulator boots.
   test-kotlin-android-emulator:
-    if: inputs.scope == 'full'
+    if: false  # DIAGNOSTIC BRANCH ONLY
     # The runner image, not the toolchain container: the emulator needs
     # /dev/kvm and the image's X and audio libraries.
     runs-on: blacksmith-16vcpu-ubuntu-2404
