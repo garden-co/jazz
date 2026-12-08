@@ -562,6 +562,44 @@ fn refuse_never_seals_to_a_classical_key() {
     );
 }
 
+/// Under `refuse`, key rows a device writes after the cut count only if its
+/// classical keys came after the cut too: a device that had not published
+/// before the cut stays frozen whatever it publishes later, while a device
+/// that enrolled after the cut publishes as usual.
+///
+/// ```text
+/// laptop ──publish──► counts
+/// ── refuse cut ──
+/// phone (enrolled before the cut) ──publish──► does not count; frozen
+/// tablet (requested after the cut) ──publish, approved──► counts
+/// ```
+#[test]
+fn a_frozen_devices_key_rows_after_the_cut_do_not_count() {
+    let (env, mut ledger, mut rng, laptop, phone) = laptop_and_phone(48);
+    publish(&mut ledger, &env, &laptop, &mut rng);
+    let cut = Position(ledger.next_position());
+    let refuse = ClassicalKeys::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    };
+    publish(&mut ledger, &env, &phone, &mut rng);
+    let mut tablet = env.device(&mut rng);
+    ledger.request(&tablet, &mut rng);
+    publish(&mut ledger, &env, &tablet, &mut rng);
+    under(&mut ledger, refuse, |ledger| {
+        ledger.approve(&env, &laptop, &mut tablet, &mut rng)
+    });
+
+    let replay = replay(&ledger, &env, refuse);
+    assert!(replay.device_keys(&laptop.id).unwrap().is_published());
+    let phone_keys = replay.device_keys(&phone.id).unwrap();
+    assert!(phone_keys.sealing.is_none() && phone_keys.signing.is_none());
+    assert!(phone_keys.is_frozen(&refuse));
+    let tablet_keys = replay.device_keys(&tablet.id).unwrap();
+    assert!(tablet_keys.is_published());
+    assert!(!tablet_keys.is_frozen(&refuse));
+}
+
 /// Under `refuse`, devices whose classical keys predate the cut and that
 /// never published post-quantum keys are frozen: they are left out of a
 /// rotation. So the account can still remove a stolen upgraded phone, and
