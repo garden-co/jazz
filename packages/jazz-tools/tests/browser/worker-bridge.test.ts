@@ -41,6 +41,7 @@ import { createOpenTransactionId } from "../../src/runtime/client.js";
 import { loadWasmModule } from "../../src/runtime/wasm-loader.js";
 import { createBrowserStorageOwner } from "../../src/runtime/browser-worker-config.js";
 import { jazzAppUser } from "./testing-server.js";
+import { app as encryptedApp } from "../fixtures/encrypted/jazz.generated.js";
 import {
   createRemoteBrowserDb,
   deleteRemoteBrowserIndexedDbAndWaitForReload,
@@ -669,7 +670,10 @@ describe("SharedWorker bridge with IndexedDB", () => {
       // Materialize both the foreground lease and worker runtime before
       // deliberately advancing the page-side generation key.
       await first.all(allTodos, { tier: "local-first" });
-      const workerName = createBrowserSharedWorkerBaseName(undefined, physicalDbName);
+      const workerName = createBrowserSharedWorkerBaseName(
+        { wasmVariant: "plain" },
+        physicalDbName,
+      );
       localStorage.setItem(`jazz:shared-worker-generation:${workerName}`, "1");
 
       // Planted overlap: generation one names a distinct SharedWorker even
@@ -684,6 +688,46 @@ describe("SharedWorker bridge with IndexedDB", () => {
       const successor = track(await createDb(config));
       try {
         await expect(successor.all(allTodos, { tier: "local-first" })).resolves.toEqual([]);
+      } finally {
+        await successor.shutdown();
+        untrack(successor);
+      }
+    } finally {
+      await first.shutdown().catch(() => undefined);
+      untrack(first);
+    }
+  });
+
+  // The same fence for the full WASM build's realm: an app that declares
+  // end-to-end encryption runs there.
+  it("fences a generation-advanced full-build worker realm until its live predecessor releases the physical root", async () => {
+    const appId = uniqueDbName("physical-worker-epoch-encrypted-app");
+    const dbName = uniqueDbName("physical-worker-epoch-encrypted-root");
+    const secret = generateAuthSecret();
+    const config = {
+      appId,
+      secret,
+      driver: { type: "persistent" as const, dbName },
+      encryption: { app: encryptedApp },
+    };
+    const first = track(await createDb(config));
+    try {
+      const physicalDbName = resolveDefaultPersistentDbName(first.getConfig());
+      await first.all(encryptedApp.notes, { tier: "local-first" });
+      const workerName = createBrowserSharedWorkerBaseName(undefined, physicalDbName);
+      localStorage.setItem(`jazz:shared-worker-generation:${workerName}`, "1");
+
+      await expect(createDb(config)).rejects.toThrow("active in another Jazz SharedWorker realm");
+
+      await first.shutdown();
+      untrack(first);
+      await sleep(100);
+
+      const successor = track(await createDb(config));
+      try {
+        await expect(successor.all(encryptedApp.notes, { tier: "local-first" })).resolves.toEqual(
+          [],
+        );
       } finally {
         await successor.shutdown();
         untrack(successor);

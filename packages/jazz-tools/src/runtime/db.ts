@@ -3064,8 +3064,13 @@ export class Db {
    */
   async prefetchRuntimeQueries(schema: WasmSchema, queryJsons: readonly string[]): Promise<void> {
     const client = this.getClient(schema);
-    await this.ensureReady("server");
-    await Promise.all(queryJsons.map((queryJson) => client.query(queryJson, { tier: "remote" })));
+    const reading = client.readingFromServer();
+    try {
+      await this.ensureReady("server");
+      await Promise.all(queryJsons.map((queryJson) => client.query(queryJson, { tier: "remote" })));
+    } finally {
+      reading();
+    }
   }
 
   protected async ensureReady(
@@ -4679,57 +4684,73 @@ export class Db {
         tier: options?.tier,
         firstLoadRemoteWaitMs: options?.firstLoadRemoteWaitMs,
       }).firstLoadRemoteWaitMs !== undefined;
-    const initialOfflineState = mayWaitForServer
-      ? this.connection.initialExplicitOfflineState()
-      : null;
-    if (initialOfflineState) await initialOfflineState;
-    const builderJson = query._build();
-    const builtQuery = normalizeBuiltQuery(JSON.parse(builderJson));
-    const planningSchema = requireSchemaWithTable(query._schema, builtQuery.table);
-    const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
-    const prepared = prepareTransformRead(query, builtQuery, outputTable);
-    const queryOptions = normalizeQueryOptions(query._schema, builtQuery.table, options);
-    const wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical);
-    const usesRelationTraversal = queryUsesRelationTraversal(builtQuery);
-    const context = this.getAccessContext();
-    const effectiveTier = resolveEffectiveQueryExecutionOptions(this.config, queryOptions).tier;
-    const readable =
-      encryptionDeadline === undefined ? undefined : this.#encryptionReadiness(wasmQuery);
-    if (encryptionDeadline !== undefined && readable) {
-      const remaining = Math.max(0, encryptionDeadline - Date.now());
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () =>
-              reject(
-                Object.assign(
-                  new Error(
-                    "NotObserved: encrypted tables cannot be read or written before this client has synced their catalogue identities once",
+    // A read that may wait for the server (a remote read, or a first load
+    // that waits for it) counts from before it waits, so a backend link that
+    // waits for work (see `JazzClient.needsServer`) reconnects for it.
+    const reading =
+      mayWaitForServer ||
+      resolveEffectiveQueryExecutionOptions(this.config, { tier: options?.tier }).tier === "remote"
+        ? client.readingFromServer()
+        : undefined;
+    try {
+      const initialOfflineState = mayWaitForServer
+        ? this.connection.initialExplicitOfflineState()
+        : null;
+      if (initialOfflineState) await initialOfflineState;
+      const builderJson = query._build();
+      const builtQuery = normalizeBuiltQuery(JSON.parse(builderJson));
+      const planningSchema = requireSchemaWithTable(query._schema, builtQuery.table);
+      const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
+      const prepared = prepareTransformRead(query, builtQuery, outputTable);
+      const queryOptions = normalizeQueryOptions(query._schema, builtQuery.table, options);
+      const wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical);
+      const usesRelationTraversal = queryUsesRelationTraversal(builtQuery);
+      const context = this.getAccessContext();
+      const effectiveTier = resolveEffectiveQueryExecutionOptions(this.config, queryOptions).tier;
+      const readable =
+        encryptionDeadline === undefined ? undefined : this.#encryptionReadiness(wasmQuery);
+      if (encryptionDeadline !== undefined && readable) {
+        const remaining = Math.max(0, encryptionDeadline - Date.now());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        // Encrypted tables wait for their catalogue to sync: that needs the
+        // server too.
+        const syncingCatalogue = client.readingFromServer();
+        try {
+          const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  Object.assign(
+                    new Error(
+                      "NotObserved: encrypted tables cannot be read or written before this client has synced their catalogue identities once",
+                    ),
+                    { code: "not_observed" },
                   ),
-                  { code: "not_observed" },
                 ),
-              ),
-            remaining,
-          );
-        });
-        await Promise.race([readable, timeout]);
-      } finally {
-        clearTimeout(timer);
+              remaining,
+            );
+          });
+          await Promise.race([readable, timeout]);
+        } finally {
+          clearTimeout(timer);
+          syncingCatalogue();
+        }
       }
+      await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
+      const rows =
+        context || usesRelationTraversal
+          ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)
+          : await client.queryInternal(wasmQuery, queryOptions);
+      return await finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
+        client.queryInternal(
+          translateQuery(builderJson, planningSchema, physical),
+          queryOptions,
+          context?.readSession,
+        ),
+      );
+    } finally {
+      reading?.();
     }
-    await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
-    const rows =
-      context || usesRelationTraversal
-        ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)
-        : await client.queryInternal(wasmQuery, queryOptions);
-    return finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
-      client.queryInternal(
-        translateQuery(builderJson, planningSchema, physical),
-        queryOptions,
-        context?.readSession,
-      ),
-    );
   }
 
   /**

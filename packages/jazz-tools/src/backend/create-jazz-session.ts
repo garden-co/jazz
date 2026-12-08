@@ -45,16 +45,18 @@ import {
   getTrustedReservedSession,
   setTrustedReservedSession,
 } from "../runtime/db-internal-session.js";
-import { selfSignedClientProofFromConfig } from "../runtime/default-runtime-source.js";
+import { selfSignedClientProofFromConfig } from "../runtime/self-signed-client-proof.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
 import { attachSubscriptionStore, getSubscriptionStore } from "../subscription-store-internal.js";
 import { createJazzSessionOwner, type SessionCore } from "../session/state.js";
 import { createStartedJazzSession, type JazzSession } from "../session/jazz-session.js";
+// From registered-jazz-client, not create-jazz-client: that one also opens
+// the browser db, whose runtime would bring the wasm builds into the trace.
 import {
   createJazzClientFromDb,
   type JazzClient as SharedJazzClient,
-} from "../web/create-jazz-client.js";
+} from "../web/registered-jazz-client.js";
 import {
   JazzContext,
   type BackendContextConfig,
@@ -64,6 +66,7 @@ import {
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
 import { formatUuidAt } from "../runtime/hex.js";
+import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
 export type JazzClientConfig = Omit<
   BackendContextConfig,
@@ -686,7 +689,7 @@ export async function openJazzSession(
       }
       let closed = false;
       const assertActive = () => {
-        if (closed) throw new Error("Backend client is closed");
+        if (closed) throw runtimeClosedError("Backend client is closed");
         getBackendAuth(account, registry);
       };
       const userSessionUrl = `${registry.slice(0, -"/accounts".length)}/backend/user-session`;
@@ -771,7 +774,10 @@ export async function openJazzSession(
         },
         getSubscriptionStore(client),
       );
-      liveWork.set(backendClient, () => context.holdsLiveWork());
+      serverDemand.set(backendClient, {
+        needsServer: () => context.needsServer(),
+        onServerDemand: (listener) => context.onServerDemand(listener),
+      });
       sessionScopes.set(backendClient, (session, attribution) => {
         assertActive();
         return attribution
@@ -818,23 +824,37 @@ export async function openJazzSession(
 
 const sessionScopes = new WeakMap<object, (session: Session, attribution: boolean) => Db>();
 
+const serverDemand = new WeakMap<
+  object,
+  { needsServer(): boolean; onServerDemand(listener: () => void): () => void }
+>();
+
+/**
+ * Whether app work on a backend client's `Db`s needs its server now: a live
+ * subscription, an open transaction, a read at the remote tier, or a write
+ * the server hasn't decided yet. Not part of the public API.
+ */
+export function backendNeedsServer(client: JazzClient): boolean {
+  const demand = serverDemand.get(client);
+  if (!demand) throw new Error("backendNeedsServer: not a backend client");
+  return demand.needsServer();
+}
+
+/**
+ * Call `listener`, synchronously, whenever app work starts on a backend
+ * client's `Db`s that needs its server, before that work waits for the
+ * connection. Returns an unsubscribe. Not part of the public API.
+ */
+export function onBackendServerDemand(client: JazzClient, listener: () => void): () => void {
+  const demand = serverDemand.get(client);
+  if (!demand) throw new Error("onBackendServerDemand: not a backend client");
+  return demand.onServerDemand(listener);
+}
+
 /**
  * A `Db` acting as `session`, on a backend client: for an embedder that has
  * already decided who the user is (createJazz). Not part of the public API.
  */
-const liveWork = new WeakMap<object, () => boolean>();
-
-/**
- * Whether the app holds a subscription or an open transaction on a backend
- * client's `Db`s (its own, and those scoped to a session), on a backend
- * client (createJazz). Not part of the public API.
- */
-export function backendHoldsLiveWork(client: JazzClient): boolean {
-  const holds = liveWork.get(client);
-  if (!holds) throw new Error("backendHoldsLiveWork: not a backend client");
-  return holds();
-}
-
 export function backendDbForSession(client: JazzClient, session: Session): Db {
   const scope = sessionScopes.get(client);
   if (!scope) throw new Error("Session scopes require a backend account");

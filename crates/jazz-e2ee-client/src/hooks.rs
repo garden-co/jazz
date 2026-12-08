@@ -168,6 +168,12 @@ impl Hooks {
                         column: column.to_owned(),
                     }
                 }
+                // Noted once per mark by the deriver.
+                Notice::ResolutionUnreadable => Report::MergeResolutionUnreadable {
+                    table: table.to_owned(),
+                    id,
+                    column: column.to_owned(),
+                },
             };
             self.shared.report(report);
         }
@@ -1087,6 +1093,27 @@ impl E2eeHooks for Hooks {
 
     fn merge_annotations_received(&self, merges: &[jazz::db::MergeAnnotation]) {
         self.shared.merges.borrow_mut().note_received(merges);
+    }
+
+    fn merge_resolution_unopened(
+        &self,
+        table: &str,
+        row: RowUuid,
+        column: &str,
+        key: &[u8],
+        at: u64,
+    ) -> bool {
+        self.shared.merges.borrow().unopened(&(
+            table.to_owned(),
+            row,
+            column.to_owned(),
+            key.to_vec(),
+            at,
+        ))
+    }
+
+    fn take_unopened_merges(&self) -> Vec<(String, RowUuid, String, Vec<u8>, u64)> {
+        std::mem::take(&mut self.shared.merges.borrow_mut().newly_unopened)
     }
 
     fn merge_derived(&self, table: &str, row: RowUuid, column: &str, key: &[u8], at: u64) -> bool {

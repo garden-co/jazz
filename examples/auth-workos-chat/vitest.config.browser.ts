@@ -18,11 +18,21 @@ import { TEST_APP_ID } from "./tests/browser/test-constants.js";
 const sealedWasmPackage = process.env.JAZZ_CORRECTNESS_WASM_PACKAGE;
 if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
   throw new Error("sealed correctness consumer is missing its admitted WASM package");
+// The plain build (no end-to-end encryption) is sealed beside the full one.
+const sealedWasmPlainPackage = process.env.JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE;
+if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPlainPackage)
+  throw new Error("sealed correctness consumer is missing its admitted plain WASM package");
 
 export default defineConfig(async (): Promise<ViteUserConfig> => {
   return {
     resolve: {
-      alias: sealedWasmPackage ? { "jazz-wasm": resolve(sealedWasmPackage, "jazz_wasm.js") } : {},
+      // `jazz-wasm/plain` first: the `jazz-wasm` entry would also rewrite it.
+      alias: {
+        ...(sealedWasmPlainPackage
+          ? { "jazz-wasm/plain": resolve(sealedWasmPlainPackage, "jazz_wasm_plain.js") }
+          : {}),
+        ...(sealedWasmPackage ? { "jazz-wasm": resolve(sealedWasmPackage, "jazz_wasm.js") } : {}),
+      },
     },
     plugins: [jazzBrowserServerLifecycle, wasm(), topLevelAwait(), react()],
     worker: {

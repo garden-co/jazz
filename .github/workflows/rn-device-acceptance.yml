@@ -166,7 +166,7 @@ jobs:
         with:
           run-id: ${{ inputs.artifacts_run_id }}
           github-token: ${{ github.token }}
-          pattern: "{jazz-rn-relay-ios,jazz-napi-loader,jazz-napi-binding-linux-x64-gnu,jazz-napi-binding-darwin-arm64,jazz-wasm-pkg}"
+          pattern: "{jazz-rn-relay-ios,jazz-napi-loader,jazz-napi-binding-linux-x64-gnu,jazz-napi-binding-darwin-arm64,jazz-wasm-pkg,jazz-wasm-plain-pkg}"
           path: ${{ runner.temp }}/prebuilt
       # The relay manifest seals the source revision the receipts check, so the
       # producer run must have built exactly this commit.
@@ -189,9 +189,10 @@ jobs:
           prebuilt="${RUNNER_TEMP}/prebuilt"
           cp -R "$prebuilt/jazz-rn-relay-ios/." crates/jazz-rn/
           cp -R "$prebuilt/jazz-napi-loader/." "$prebuilt/jazz-napi-binding-darwin-arm64/." crates/jazz-napi/
-          mkdir -p crates/jazz-napi/provenance crates/jazz-wasm/pkg
+          mkdir -p crates/jazz-napi/provenance crates/jazz-wasm/pkg crates/jazz-wasm/plain/pkg
           cp "$prebuilt/jazz-napi-binding-linux-x64-gnu/jazz-napi.linux-x64-gnu.manifest.json" crates/jazz-napi/provenance/
           cp -R "$prebuilt/jazz-wasm-pkg/." crates/jazz-wasm/pkg/
+          cp -R "$prebuilt/jazz-wasm-plain-pkg/." crates/jazz-wasm/plain/pkg/
       # The backend loads jazz-tools on Node, whose runtime checks the native
       # fingerprints staged from release NAPI and fast (or prebuilt release) WASM builds.
       - uses: ./.github/actions/install-rust-tool
@@ -346,7 +347,7 @@ jobs:
         with:
           run-id: ${{ inputs.artifacts_run_id }}
           github-token: ${{ github.token }}
-          pattern: "{jazz-rn-relay-android,jazz-napi-loader,jazz-napi-binding-linux-x64-gnu,jazz-wasm-pkg}"
+          pattern: "{jazz-rn-relay-android,jazz-napi-loader,jazz-napi-binding-linux-x64-gnu,jazz-wasm-pkg,jazz-wasm-plain-pkg}"
           path: ${{ runner.temp }}/prebuilt
       # The relay manifest seals the source revision the receipts check, so the
       # producer run must have built exactly this commit.
@@ -369,9 +370,10 @@ jobs:
           prebuilt="${RUNNER_TEMP}/prebuilt"
           cp -R "$prebuilt/jazz-rn-relay-android/." crates/jazz-rn/
           cp -R "$prebuilt/jazz-napi-loader/." "$prebuilt/jazz-napi-binding-linux-x64-gnu/." crates/jazz-napi/
-          mkdir -p crates/jazz-napi/provenance crates/jazz-wasm/pkg
+          mkdir -p crates/jazz-napi/provenance crates/jazz-wasm/pkg crates/jazz-wasm/plain/pkg
           cp "$prebuilt/jazz-napi-binding-linux-x64-gnu/jazz-napi.linux-x64-gnu.manifest.json" crates/jazz-napi/provenance/
           cp -R "$prebuilt/jazz-wasm-pkg/." crates/jazz-wasm/pkg/
+          cp -R "$prebuilt/jazz-wasm-plain-pkg/." crates/jazz-wasm/plain/pkg/
       # The backend loads jazz-tools on Node, whose runtime checks the native
       # fingerprints staged from release NAPI and fast (or prebuilt release) WASM builds.
       - uses: ./.github/actions/install-rust-tool

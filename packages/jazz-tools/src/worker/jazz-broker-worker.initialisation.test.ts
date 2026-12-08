@@ -2109,6 +2109,50 @@ describe("broker worker context initialization", () => {
     expect(mocks.loadWasmModule).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses, by name, a request for the other WASM build than the one its realm loaded", async () => {
+    const plainOptions = {
+      ...options("plain-build"),
+      runtimeSources: { wasmVariant: "plain" as const },
+    };
+    const fullOptions = { ...options("full-build"), runtimeSources: {} };
+
+    expect((await connect(plainOptions, "plain-tab")).outcome).toEqual({ type: "runtime-ready" });
+    // The worker loads the build its sources name.
+    expect(mocks.loadWasmModule).toHaveBeenCalledWith(plainOptions.runtimeSources);
+    expect((await connect(fullOptions, "full-tab")).outcome).toMatchObject({
+      type: "runtime-error",
+      error: {
+        name: "Error",
+        message:
+          "this SharedWorker runs the plain WASM build, not the full one; start a worker scoped to the full build",
+      },
+    });
+    expect(mocks.loadWasmModule).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an encrypted app's keyless open under the plain WASM build", async () => {
+    // The plain build's WasmDb has no keyless open (plain-build-refusals.test.ts).
+    mocks.loadWasmModule.mockResolvedValue({
+      WasmDb: {
+        openBrowser: mocks.openBrowser,
+        openBrowserWithSelfSignedProof: mocks.openBrowserWithSelfSignedProof,
+      },
+    });
+    const keyless = {
+      ...options("plain-keyless"),
+      runtimeSources: { wasmVariant: "plain" as const },
+      keyless: { bindings: "{}", environment: "dev" },
+    };
+    expect((await connect(keyless, "keyless-tab")).outcome).toMatchObject({
+      type: "runtime-error",
+      error: {
+        message:
+          "WASM runtime does not support encrypted apps; rebuild the matching Jazz WASM artifact",
+      },
+    });
+    expect(mocks.openBrowser).not.toHaveBeenCalled();
+  });
+
   it("never aliases distinct supplied WASM byte arrays to the first worker realm", async () => {
     const firstOptions = {
       ...options("first-source"),

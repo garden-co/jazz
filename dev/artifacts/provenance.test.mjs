@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  artifactExtraFeatures,
+  artifactFeatures,
   expectedManifest,
   manifestPath,
   nativeArtifactFingerprint,
@@ -825,6 +827,42 @@ test("RN test bridge recipe changes NAPI provenance and fingerprint only", () =>
   }
 });
 
+test("the encrypted text merge gate changes NAPI provenance and fingerprint only", () => {
+  const root = fixture();
+  const previous = {
+    gate: process.env.JAZZ_E2EE_TEXT_MERGE,
+    bridge: process.env.JAZZ_RN_TEST_BRIDGE,
+  };
+  try {
+    delete process.env.JAZZ_E2EE_TEXT_MERGE;
+    delete process.env.JAZZ_RN_TEST_BRIDGE;
+    const normal = nativeArtifactFingerprint(root, "napi", "release");
+    const wasm = nativeArtifactFingerprint(root, "wasm", "fast");
+    process.env.JAZZ_E2EE_TEXT_MERGE = "1";
+    assert.notEqual(nativeArtifactFingerprint(root, "napi", "release"), normal);
+    assert.equal(nativeArtifactFingerprint(root, "wasm", "fast"), wasm);
+    assert.equal(expectedManifest(root, "napi", "release").features, "default,e2ee-text-merge");
+    assert.deepEqual(artifactExtraFeatures("napi"), ["e2ee-text-merge"]);
+    process.env.JAZZ_RN_TEST_BRIDGE = "1";
+    assert.deepEqual(artifactExtraFeatures("napi"), ["e2ee-text-merge", "rn-test-bridge"]);
+    delete process.env.JAZZ_RN_TEST_BRIDGE;
+    writeManifest(root, "napi", "release");
+    process.env.JAZZ_E2EE_TEXT_MERGE = "0";
+    assert.match(verifyManifest(root, "napi", "release"), /features|Fingerprint/);
+    process.env.JAZZ_E2EE_TEXT_MERGE = "yes";
+    assert.throws(() => artifactFeatures("napi"), /JAZZ_E2EE_TEXT_MERGE must be 0 or 1/);
+  } finally {
+    for (const [name, value] of [
+      ["JAZZ_E2EE_TEXT_MERGE", previous.gate],
+      ["JAZZ_RN_TEST_BRIDGE", previous.bridge],
+    ]) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("excluded vendored path dependencies remain source-bound", () => {
   const root = fixture();
   try {
@@ -871,4 +909,40 @@ test("dirty-input path batches keep every path, in order, under the argument bud
   for (const batch of batches) assert.ok(batch.reduce((n, p) => n + p.length + 1, 0) <= 8000);
   assert.deepEqual(pathBatches(["a-very-long-path"], 4), [["a-very-long-path"]]);
   assert.deepEqual(pathBatches([]), []);
+});
+
+test("the plain WASM build has its own sealed manifest, features and fingerprint", () => {
+  const root = fixture();
+  const plainDir = join(root, "crates/jazz-wasm/plain/pkg");
+  mkdirSync(plainDir, { recursive: true });
+  for (const file of [
+    "jazz_wasm_plain_bg.wasm",
+    "jazz_wasm_plain.js",
+    "jazz_wasm_plain.d.ts",
+    "jazz_wasm_plain_bg.wasm.d.ts",
+  ])
+    writeFileSync(join(plainDir, file), "current");
+  writeManifest(root, "wasm-plain", "fast");
+  assert.equal(manifestPath(root, "wasm-plain"), join(plainDir, ".jazz-artifact-manifest.json"));
+  const manifest = JSON.parse(readFileSync(manifestPath(root, "wasm-plain"), "utf8"));
+  assert.equal(manifest.kind, "wasm-plain");
+  assert.equal(manifest.target, "wasm32-unknown-unknown");
+  assert.equal(manifest.features, "console_error_panic_hook,transport-compression-ruzstd");
+  assert.deepEqual(
+    manifest.artifacts.map(({ file }) => file),
+    [
+      "jazz_wasm_plain.d.ts",
+      "jazz_wasm_plain.js",
+      "jazz_wasm_plain_bg.wasm",
+      "jazz_wasm_plain_bg.wasm.d.ts",
+    ],
+  );
+  assert.equal(verifyManifest(root, "wasm-plain", "fast"), null);
+  // Same sources, other features: a full binary never passes for a plain one.
+  assert.notEqual(
+    manifest.nativeArtifactFingerprint,
+    nativeArtifactFingerprint(root, "wasm", "fast"),
+  );
+  writeFileSync(join(plainDir, "jazz_wasm_plain.js"), "stale glue");
+  assert.match(verifyManifest(root, "wasm-plain", "fast"), /artifacts differs/);
 });

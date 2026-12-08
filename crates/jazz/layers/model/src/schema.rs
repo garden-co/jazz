@@ -127,10 +127,31 @@ pub const ACCOUNT_ROOTS_TABLE: &str = "__e2ee_account_roots";
 ///
 /// The developer-authored source is retained for durable catalogue
 /// publication while [`RuntimeSchema`] is the derived, in-memory engine form.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JazzSchema {
     public_schema: PublicSchema,
     runtime: RuntimeSchema,
+    /// [`RuntimeSchema::version_id`] and [`RuntimeSchema::compatibility_id`]
+    /// of `runtime`, each computed once: both hash the whole schema, and
+    /// walking an app's migrations asks for them over and over. Only this
+    /// type's methods mutate `runtime`, and each one that can change it
+    /// clears them.
+    ids: SchemaIds,
+}
+
+#[derive(Clone, Default)]
+struct SchemaIds {
+    version: std::sync::OnceLock<SchemaVersionId>,
+    compatibility: std::sync::OnceLock<SchemaVersionId>,
+}
+
+impl std::fmt::Debug for JazzSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JazzSchema")
+            .field("public_schema", &self.public_schema)
+            .field("runtime", &self.runtime)
+            .finish()
+    }
 }
 
 impl PartialEq for JazzSchema {
@@ -153,6 +174,7 @@ impl JazzSchema {
     /// Structural catalogue payload, independent of the active permissions.
     pub fn without_permissions(&self) -> Self {
         let mut schema = self.clone();
+        schema.ids = SchemaIds::default();
         for table in schema.public_schema.values_mut() {
             table.policies = Default::default();
         }
@@ -188,6 +210,7 @@ impl JazzSchema {
     pub fn with_permissions_from(&self, selected: &Self) -> Self {
         assert_eq!(self.version_id(), selected.version_id());
         let mut schema = self.clone();
+        schema.ids = SchemaIds::default();
         for (name, table) in &mut schema.public_schema {
             table.policies = selected
                 .public_schema
@@ -224,6 +247,7 @@ impl JazzSchema {
         Self {
             public_schema,
             runtime,
+            ids: SchemaIds::default(),
         }
     }
 
@@ -232,9 +256,23 @@ impl JazzSchema {
         &self.runtime
     }
 
+    /// [`RuntimeSchema::version_id`], computed once per schema.
+    pub fn version_id(&self) -> SchemaVersionId {
+        *self.ids.version.get_or_init(|| self.runtime.version_id())
+    }
+
+    /// [`RuntimeSchema::compatibility_id`], computed once per schema.
+    pub fn compatibility_id(&self) -> SchemaVersionId {
+        *self
+            .ids
+            .compatibility
+            .get_or_init(|| self.runtime.compatibility_id())
+    }
+
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn runtime_mut_for_testing(&mut self) -> &mut RuntimeSchema {
+        self.ids = SchemaIds::default();
         &mut self.runtime
     }
 
@@ -556,6 +594,8 @@ impl RuntimeSchema {
 
     /// Return the content-addressed id for this schema.
     pub fn version_id(&self) -> SchemaVersionId {
+        #[cfg(any(test, feature = "testing"))]
+        SCHEMA_HASHES.with(|count| count.set(count.get() + 1));
         SchemaVersionId(uuid::Uuid::new_v5(
             &SCHEMA_VERSION_NAMESPACE,
             &self.canonical_bytes(),
@@ -568,6 +608,8 @@ impl RuntimeSchema {
     /// empty lens; stored names derived from this id agree across them,
     /// whichever of them a store admits first.
     pub fn compatibility_id(&self) -> SchemaVersionId {
+        #[cfg(any(test, feature = "testing"))]
+        SCHEMA_HASHES.with(|count| count.set(count.get() + 1));
         let mut schema = Self {
             tables: self.tables.clone(),
         };
@@ -582,6 +624,19 @@ impl RuntimeSchema {
         bytes.extend(canonical_schema_bytes(&schema));
         SchemaVersionId(uuid::Uuid::new_v5(&SCHEMA_VERSION_NAMESPACE, &bytes))
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static SCHEMA_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: how many times this thread has hashed a whole schema for its
+/// [`RuntimeSchema::version_id`] or [`RuntimeSchema::compatibility_id`].
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn schema_hashes_for_testing() -> u64 {
+    SCHEMA_HASHES.with(std::cell::Cell::get)
 }
 
 /// Per-column strategy used when upstream nodes merge concurrent content heads.

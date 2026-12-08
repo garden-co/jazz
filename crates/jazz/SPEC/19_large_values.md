@@ -332,6 +332,17 @@ not in the browser: its WASM SQLite is built without FTS5 (#5516). An FTS5
 index therefore can't be the browser's answer; that target needs FTS5 back in
 its build or an index made of ordinary tables.
 
+Sync follows these rules too. A row image carries a chunked cell as its
+descriptor (§19.8), which names no stored value. When the server keys a written
+row's watches, or follows a shipped row's correlations to the rows that support
+it, a chunked cell stands for each cell the store holds its value as: every
+epoch over its tree whose edits begin with its tail. The rows SQL joins to it
+are among them, and the only extra rows woken or followed hold the same value.
+A deleted row's chunked cell may name no cell any more, so local fan-out wakes
+every live query that the row could have changed. No path reads a chunked cell
+as NULL: the conversion from an image cell to a stored value refuses one
+(jazz#6591).
+
 The only Rust-side query work on chunked values is reading them: whole
 projections, partial selections (19.12), splices and deltas. Every query,
 trigger and schema object uses only SQLite built-ins and runs on any SQLite,

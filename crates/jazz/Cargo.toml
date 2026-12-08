@@ -139,6 +139,10 @@ harness = false
 name = "fanout_policy_tables"
 harness = false
 
+[[bench]]
+name = "open_lineage"
+harness = false
+
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
