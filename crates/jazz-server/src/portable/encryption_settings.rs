@@ -324,69 +324,104 @@ pub(crate) async fn store(
     Ok(settings)
 }
 
-/// The settings an encrypting app's core serves when it opens or first
-/// admits a version with Jazz's E2EE system tables, and whether it just
-/// stored them (E2EE §2.13 "Default stage"). With no stage stored, set or
-/// decided, the core stores `configured` (the stage the app's backend
-/// opened its in-process core with, whether or not the app encrypts) or
-/// else decides one once, and stores it as the backend would set it at the
-/// core's accepted position: `refuse` while the system tables
-/// hold no rows (a new app starts post-quantum), `accept` once any holds one
-/// (an existing app upgrades without refusing anyone). A stored stage is
-/// never decided again, so the decision cannot flip once the app holds
-/// data; the backend moves it as any stage (`encryption-settings`). An app
-/// without the system tables gets no decision: its stage stays unstored
-/// (`accept`), so it never refuses clients that cannot read the stage.
+/// The stage an encrypting app's core locks in at its first E2EE row
+/// ([`lock_at_first_row`]) when none is stored by then.
+pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::Refuse;
+
+/// When an app's core opens, with no stage stored, set or decided (E2EE
+/// §2.13 "Default stage"), as `device_account_keys::decide` does for the
+/// device-account stage: store `configured` (the stage the app's backend
+/// opened its in-process core with, whether or not the app encrypts);
+/// else, for an app with Jazz's E2EE system tables that hold a row (an
+/// existing app, upgraded), store `accept`, so it refuses no one it served
+/// before; else store nothing. A new app's stage is locked in at its first
+/// E2EE row instead ([`lock_at_first_row`]), so a backend's setting sent
+/// before the first user's account wins, and an open by a preview, a CLI
+/// deploy or a restart locks nothing in. Until then the stage is
+/// provisional: `accept`, with no cuts, refusing no older client.
 ///
-/// `first_tables`: the tables just arrived with a version this core
-/// admitted, so they hold no rows and are not probed. Otherwise one probe
-/// of at most one row per system table. Re-read inside the write, so a
-/// stage stored meanwhile wins.
+/// The settings stored now or before, or `None` while provisional. Re-read
+/// inside the write, so a stage stored meanwhile wins.
 pub fn decide<C: SqlConnection + Send>(
     db: &Db<C>,
-    first_tables: bool,
     configured: Option<ClassicalKeys>,
-) -> Result<(EncryptionSettings, bool), jazz::db::Error> {
+) -> Result<Option<EncryptionSettings>, jazz::db::Error> {
     use jazz::tools::deployment::artifact::system_tables::MEMBERS;
-    let stored = jazz::db::block_on(
-        db.host_write("jazz_encryption_settings_read", async |conn| {
-            read_stored(conn).await
-        }),
-    )?;
-    if let Some(settings) = stored {
-        return Ok((settings, false));
+    if let Some(settings) = stored(db)? {
+        return Ok(Some(settings));
     }
     let next = match configured {
         Some(stage) => stage,
-        None if !db.admits_table(MEMBERS) => return Ok((EncryptionSettings::default(), false)),
-        None if !first_tables && holds_e2ee_rows(db)? => ClassicalKeys::Accept,
-        None => ClassicalKeys::Refuse,
+        None if db.admits_table(MEMBERS) && holds_e2ee_rows(db)? => ClassicalKeys::Accept,
+        None => return Ok(None),
     };
-    let now = db.accepted_through();
+    store_unless_stored(db, next, "jazz_encryption_settings_decide").map(Some)
+}
+
+/// A provisional stage locked in once the app holds an E2EE row: the first
+/// user's account (E2EE §2.13 "Default stage"), as a device-account
+/// founding locks in the device-account stage. Stores [`NEW_APP_STAGE`]
+/// as a backend's setting would at the core's accepted position then, so
+/// its cuts follow every row accepted while provisional (the first account
+/// among them), which keep the `accept` rules they were written under; a
+/// new app is post-quantum from there. A runtime calls it after a tick
+/// that accepted rows, while no stage is stored.
+///
+/// The settings now stored (these, or a stage stored meanwhile), or
+/// `None` while the app holds no E2EE row (or has no E2EE tables).
+pub fn lock_at_first_row<C: SqlConnection + Send>(
+    db: &Db<C>,
+) -> Result<Option<EncryptionSettings>, jazz::db::Error> {
+    use jazz::tools::deployment::artifact::system_tables::MEMBERS;
+    // An app without the tables pays no read per write.
+    if !db.admits_table(MEMBERS) {
+        return Ok(None);
+    }
+    if let Some(settings) = stored(db)? {
+        return Ok(Some(settings));
+    }
+    if !holds_e2ee_rows(db)? {
+        return Ok(None);
+    }
+    store_unless_stored(db, NEW_APP_STAGE, "jazz_encryption_settings_lock").map(Some)
+}
+
+/// The stored settings, or `None` when no stage is stored.
+fn stored<C: SqlConnection + Send>(
+    db: &Db<C>,
+) -> Result<Option<EncryptionSettings>, jazz::db::Error> {
     jazz::db::block_on(
-        db.host_write("jazz_encryption_settings_decide", async |conn| {
-            conn.execute_batch(super::device_account_keys::CREATE)
-                .await
-                .map_err(storage_error)?;
-            match read_stored(conn).await? {
-                Some(settings) => Ok((settings, false)),
-                None => Ok((store(conn, next, now, false).await?, true)),
-            }
+        db.host_write("jazz_encryption_settings_read", async |conn| {
+            read_stored(conn).await
         }),
     )
 }
 
-/// Whether any of Jazz's E2EE system tables the app admits holds a row. A
-/// table an admitted version has but the current one cannot read counts as
-/// holding one: the app may hold data there, so it is not refused.
+/// Store `next` at the core's accepted position, as a backend's setting,
+/// unless a stage is stored by then; the settings stored either way.
+fn store_unless_stored<C: SqlConnection + Send>(
+    db: &Db<C>,
+    next: ClassicalKeys,
+    scope: &'static str,
+) -> Result<EncryptionSettings, jazz::db::Error> {
+    let now = db.accepted_through();
+    jazz::db::block_on(db.host_write(scope, async |conn| {
+        conn.execute_batch(super::device_account_keys::CREATE)
+            .await
+            .map_err(storage_error)?;
+        match read_stored(conn).await? {
+            Some(settings) => Ok(settings),
+            None => store(conn, next, now, false).await,
+        }
+    }))
+}
+
+/// Whether any of Jazz's E2EE system tables an admitted version names holds
+/// a live row: of any admitted version, since a running core's own schema
+/// stays at its first while deployments admit the E2EE tables.
 fn holds_e2ee_rows<C: SqlConnection + Send>(db: &Db<C>) -> Result<bool, jazz::db::Error> {
-    use jazz::query::Query;
     use jazz::tools::deployment::artifact::system_tables::{
         MERGE_RESOLUTIONS, e2ee_system_tables_v1,
-    };
-    let local = jazz::db::ReadOpts {
-        tier: jazz::db::ReadTier::LocalOnly,
-        ..Default::default()
     };
     let tables = e2ee_system_tables_v1();
     for table in tables
@@ -394,13 +429,7 @@ fn holds_e2ee_rows<C: SqlConnection + Send>(db: &Db<C>) -> Result<bool, jazz::db
         .map(|name| name.as_str())
         .chain([MERGE_RESOLUTIONS])
     {
-        if !db.admits_table(table) {
-            continue;
-        }
-        let Ok(query) = db.prepare_query(&Query::from(table).limit(1)) else {
-            return Ok(true);
-        };
-        if !jazz::db::block_on(db.all(&query, local.clone()))?.is_empty() {
+        if jazz::db::block_on(db.holds_live_rows(table))? {
             return Ok(true);
         }
     }

@@ -71,15 +71,16 @@ it("refuses an unknown encryption.classicalKeys before opening anything", () => 
   ).toThrow(/encryption\.classicalKeys must be "accept", "unpublished-only" or "refuse"/);
 });
 
-it("a new app starts at refuse; a new device publishes its post-quantum keys on its own, and the count shows it", async () => {
-  // No setting sent and no encrypted data yet, so the core decides "refuse".
+it("a new app locks refuse at its first user; a new device publishes its post-quantum keys on its own, and the count shows it", async () => {
+  // No setting sent and no encrypted data yet: the core serves as "accept"
+  // until its first E2EE row, and locks "refuse" then.
   const host = await serve();
   await expect(host.jazz.encryption.keyCounts()).resolves.toEqual({
     total: 0,
     published: 0,
     unpublished: 0,
     unverified: 0,
-    classicalKeys: "refuse",
+    classicalKeys: "accept",
   });
   await device(host);
   await device(host);
@@ -153,13 +154,14 @@ it("an in-process store from before the default starts at the configured encrypt
   const dir = await mkdtemp(join(tmpdir(), "jazz-pq-e2ee-configured-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const first = await serveEncryptedTestApp({ app, permissions, dir }, cleanups);
+  // No E2EE row yet: the stage is provisional.
   await expect(first.jazz.encryption.keyCounts()).resolves.toMatchObject({
-    classicalKeys: "refuse",
+    classicalKeys: "accept",
   });
   await first.stop();
   // A store an earlier version wrote holds the app's tables but no stage:
   // its core opens with the store, before createJazz could send the option,
-  // and would decide "refuse".
+  // and would lock "refuse" at its first E2EE row.
   const files = await readdir(dir, { recursive: true });
   const file = files.map(String).find((name) => name.endsWith("jazz.sqlite"));
   const sql = new DatabaseSync(join(dir, file!));
@@ -300,6 +302,7 @@ it("the local dev server starts a new encrypting app at its encryptionClassicalK
   };
   await expect(stageOn()).resolves.toBe("accept");
   await expect(stageOn("unpublished-only")).resolves.toBe("unpublished-only");
-  // As an app's own core: a new encrypting app starts at "refuse".
-  await expect(stageOn(null)).resolves.toBe("refuse");
+  // As an app's own core: a new encrypting app serves as "accept" until its
+  // first E2EE row locks "refuse".
+  await expect(stageOn(null)).resolves.toBe("accept");
 }, 90_000);

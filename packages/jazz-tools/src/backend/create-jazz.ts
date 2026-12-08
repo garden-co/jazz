@@ -451,7 +451,7 @@ export interface CreateJazzOptions {
      * `"unpublished-only"` < `"refuse"`): a backend that starts with a less
      * strict value, such as a stale deploy or a preview, leaves the stricter
      * one in force and warns. To keep older clients on a remote core, set
-     * `"accept"` before the app's first deploy, or call
+     * `"accept"` before the app's first user signs in, or call
      * `jazz.deviceAccounts.setClassicalKeys("accept")`.
      *
      * Not to be confused with `encryption.classicalKeys`, which takes the same
@@ -476,10 +476,10 @@ export interface CreateJazzOptions {
      * - `"accept"`: keys go to a device's X-Wing key once it has published,
      *   else to its X25519 key, and signatures stay Ed25519, so older clients
      *   keep working. Nothing moves the account's key: at its next ordinary
-     *   rotation (a device removal), the new key is X-Wing only if every
-     *   device and recovery root it went to had published, and even then the
-     *   account keeps a classical sealing key that older members seal space
-     *   keys to. A recovery root that hasn't published still gets the key
+     *   rotation (a device removal or a recovery key's retirement), the new
+     *   key is X-Wing only if every active device had published, and even
+     *   then the account keeps a classical sealing key that older members
+     *   seal space keys to. A recovery root that hasn't published still gets the key
      *   under X25519.
      * - `"unpublished-only"`: sealing works as under `"accept"`, but a device
      *   that published must sign with its post-quantum key; one that didn't
@@ -501,10 +501,13 @@ export interface CreateJazzOptions {
      * `jazz.encryption.keyCounts()` counts the active devices and how many
      * have published, from verified key rows.
      *
-     * There is no single default: a new encrypting app's core starts at
-     * `"refuse"`, and a core that already holds E2EE system rows at
-     * `"accept"`; it keeps that until it is set. createJazz sends this option to its core when it starts (and on a
-     * reload), on every store: the core keeps it with its data. With
+     * There is no single default: a new encrypting app's core serves as
+     * `"accept"` until its first E2EE row (its first user), and locks in
+     * `"refuse"` then; a core that already holds E2EE system rows is at
+     * `"accept"`. Either keeps that until it is set. createJazz sends this
+     * option to its core when it starts (and on a reload), on every store:
+     * the core keeps it with its data, and a stage set before the first E2EE
+     * row is the one that holds. With
      * `sqlite()` or `memory()`, a new store starts at the value set here.
      * Left unset, createJazz sends nothing and the core keeps what it has;
      * `jazz.encryption.keyCounts()` shows it.
@@ -513,7 +516,7 @@ export interface CreateJazzOptions {
      * `"unpublished-only"` < `"refuse"`): a backend that starts with a less
      * strict value, such as a stale deploy or a preview, leaves the stricter
      * one in force and warns. To keep older clients on a remote core, set
-     * `"accept"` before the app's first deploy, or call
+     * `"accept"` before the app's first user signs in, or call
      * `jazz.encryption.setClassicalKeys("accept")`. Lowering it never
      * re-judges history: what was accepted under a stricter stage keeps that
      * stage's rules.

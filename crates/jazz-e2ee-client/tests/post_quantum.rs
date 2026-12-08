@@ -1079,3 +1079,160 @@ fn the_cores_key_counts_judge_rows_under_the_stage_they_were_accepted_under() {
     );
     assert_eq!(counts(&EncryptionSettings::default()), (2, 2));
 }
+
+/// `future` driven as [`drive`] does, with `server` locking its stage as a
+/// core's runtime does (E2EE §2.13 "Default stage"): after every server tick
+/// that accepted rows, while none is stored, the first E2EE row locks
+/// `refuse` in with its cuts at the accepted position then. Returns once
+/// locked or done.
+fn drive_locking<T>(
+    server: &Db,
+    clients: &[&Db],
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    use jazz_server::portable::encryption_settings::lock_at_first_row;
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut checked = server.accepted_through();
+    for _ in 0..2_000 {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        for client in clients {
+            jazz::db::block_on(client.tick()).unwrap();
+        }
+        jazz::db::block_on(server.tick()).unwrap();
+        if server.encryption_stages().is_none() && server.accepted_through() != checked {
+            checked = server.accepted_through();
+            if let Some(settings) = lock_at_first_row(server).unwrap() {
+                server.set_encryption_stages(settings.stages());
+            }
+        }
+    }
+    panic!("the operation did not finish within 2,000 turns");
+}
+
+/// Contract (§2.13 "Default stage"): a new app's stage locks at `refuse` on
+/// the first E2EE row, and the first user is not frozen, wherever in its
+/// bootstrap the lock falls: its device publishes with its request, so its
+/// keys count before any record that needs them, it keeps writing key
+/// records and approvals, and a second device it approves after the lock
+/// publishes and counts too. Locked after the whole bootstrap, the account
+/// key was classical, and the upgrade rotation moves it to X-Wing; locked
+/// on the first row mid-bootstrap, the client stages the rest under
+/// `refuse` and the root is X-Wing already. The account ends X-Wing either
+/// way.
+///
+/// ```text
+/// core (provisional: tells accept) ◄── laptop ──bootstrap──► first row: lock refuse
+/// laptop ──(rotate-keys)──► X-Wing account key
+/// phone ──request + key rows──► laptop approves ──► both published, none frozen
+/// ```
+#[test]
+fn the_first_user_keeps_writing_after_the_stage_locks_mid_bootstrap() {
+    the_first_user_keeps_writing_after_the_lock(true);
+}
+
+#[test]
+fn the_first_user_keeps_writing_after_the_stage_locks_after_bootstrap() {
+    the_first_user_keeps_writing_after_the_lock(false);
+}
+
+fn the_first_user_keeps_writing_after_the_lock(mid_bootstrap: bool) {
+    use jazz_e2ee_client::Report;
+    use jazz_server::portable::encryption_settings::lock_at_first_row;
+
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    assert_eq!(server.encryption_stages(), None, "provisional");
+    let alice = account(if mid_bootstrap { 0xd1 } else { 0xd2 });
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    let frozen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = frozen.clone();
+    laptop.client.on_report(move |report| {
+        if matches!(report, Report::DeviceFrozen { .. }) {
+            events.borrow_mut().push(report.clone());
+        }
+    });
+    let bootstrap = laptop.client.ensure_account(&laptop.db);
+    let status = if mid_bootstrap {
+        drive_locking(&server, &[&laptop.db], bootstrap)
+    } else {
+        let status = drive(&server, &[&laptop.db], bootstrap);
+        assert_eq!(server.encryption_stages(), None, "no tick has locked yet");
+        let settings = lock_at_first_row(&server).unwrap().expect("rows held");
+        server.set_encryption_stages(settings.stages());
+        status
+    };
+    assert_eq!(status.unwrap(), AccountStatus::Active);
+    let Some(jazz::protocol::EncryptionStages {
+        current: jazz::db::EncryptionStage::Refuse { from: cut, .. },
+        ..
+    }) = server.encryption_stages()
+    else {
+        panic!(
+            "the first row locked refuse: {:?}",
+            server.encryption_stages()
+        );
+    };
+    pump(&server, &laptop.db);
+    assert_eq!(
+        laptop.db.encryption_stage(),
+        Some(jazz::db::EncryptionStage::Refuse {
+            unpublished_from: cut,
+            from: cut,
+        })
+    );
+    assert!(laptop.published(&laptop.id()), "published before the cut");
+
+    // Key records after the lock: the upgrade rotation where the account
+    // key was classical.
+    for _ in 0..2 {
+        assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+        laptop.client.flush_reports();
+    }
+    assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+    if !mid_bootstrap {
+        assert_eq!(count(&server, "__e2ee_account_successors"), 1);
+    }
+
+    // An approval after the lock, of a device enrolled after it.
+    let before_phone = server.accepted_through();
+    assert!(before_phone > cut || mid_bootstrap);
+    let phone = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        2,
+        EncryptionSettings::default(),
+    );
+    phone.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &phone);
+    assert!(server.accepted_through() > cut);
+    laptop.status(&server, &[&phone]);
+    laptop.client.flush_reports();
+    assert!(laptop.published(&laptop.id()));
+    assert!(laptop.published(&phone.id()));
+    assert!(phone.published(&laptop.id()));
+    assert!(phone.published(&phone.id()));
+    assert!(frozen.borrow().is_empty(), "{:?}", frozen.borrow());
+
+    let counts = jazz_server::portable::encryption_key_counts::device_key_counts(
+        &server,
+        &app_id().as_object_id().uuid().to_string(),
+        ENVIRONMENT,
+        &jazz_server::portable::encryption_settings::EncryptionSettings {
+            classical_keys: jazz_server::portable::encryption_settings::ClassicalKeys::Refuse,
+            unpublished_from: Some(cut),
+            refuse_from: Some(cut),
+            earlier: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!((counts.total, counts.published), (2, 2));
+}

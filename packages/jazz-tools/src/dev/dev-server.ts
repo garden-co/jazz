@@ -57,8 +57,9 @@ interface LocalJazzServerOptions {
    * (`encryption.classicalKeys`). Like {@link classicalKeys}, this local
    * server starts at `"accept"` unless you name another, so clients from
    * before post-quantum keys keep working against it; a store that holds a
-   * stage keeps it. `null` stores none, as an app's own core: it then starts
-   * a new encrypting app at `"refuse"`.
+   * stage keeps it. `null` stores none, as an app's own core: a new
+   * encrypting app then serves as `"accept"` until its first E2EE row, which
+   * locks `"refuse"`.
    */
   encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
   enableLogs?: boolean;
