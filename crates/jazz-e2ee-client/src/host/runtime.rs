@@ -925,9 +925,18 @@ impl Encryption {
             + Unpin,
     {
         let remaining = || deadline.saturating_duration_since(self.client.shared.now());
-        let fallback = |reason: &str| {
-            self.client
-                .retry_with_current_key(space, reason)
+        // A wiped store fails the write closed; one that does not answer
+        // in time is granted as before the check (a wipe is noticed at the
+        // next read or save).
+        let fallback = async |reason: &str| {
+            let checked = self
+                .within(
+                    Box::pin(self.client.retry_with_checked_key(space, reason)),
+                    CURRENT_KEY_CHECK,
+                )
+                .await;
+            checked
+                .unwrap_or_else(|| self.client.grant_current_key(space, reason))
                 .map_err(describe)
         };
         loop {
@@ -941,17 +950,21 @@ impl Encryption {
             match self.within(prepare(), remaining()).await {
                 Some(Ok(Ok(true))) => return Ok(WriteRetry::Retry),
                 Some(Ok(Ok(false))) => repeated = true,
-                Some(Ok(Err(reason))) if fallback(&reason)? => return Ok(WriteRetry::Last),
+                Some(Ok(Err(reason))) if fallback(&reason).await? => {
+                    return Ok(WriteRetry::Last);
+                }
                 Some(Ok(Err(reason))) => return Err(reason),
                 Some(Err(_)) => return Err(describe(ClientError::Closed)),
                 None => break,
             }
         }
-        Ok(if fallback("rotation undecided at the write deadline")? {
-            WriteRetry::Last
-        } else {
-            WriteRetry::Stop
-        })
+        Ok(
+            if fallback("rotation undecided at the write deadline").await? {
+                WriteRetry::Last
+            } else {
+                WriteRetry::Stop
+            },
+        )
     }
 
     /// Waits `duration` before a write asks for its key again. A test that
@@ -1367,7 +1380,8 @@ impl Encryption {
                 if op == "retryWithCurrentKey" {
                     json!(
                         client
-                            .retry_with_current_key(&space, &text("failure")?)
+                            .retry_with_checked_key(&space, &text("failure")?)
+                            .await
                             .map_err(describe)?
                     )
                 } else {
@@ -2516,6 +2530,10 @@ const APPROVAL_RECHECK_FIRST: Duration = Duration::from_secs(2);
 /// for approval with nothing changing.
 const APPROVAL_RECHECK_LAST: Duration = Duration::from_secs(30);
 
+/// How long a write's fallback waits for its read of the device document
+/// before it is granted the current key without the answer.
+const CURRENT_KEY_CHECK: Duration = Duration::from_secs(2);
+
 /// How long a call that waits for the loop's delivery pass may wait.
 const DELIVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -2713,6 +2731,15 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
             author,
         } => json!({
             "type": "broken-history", "space": space(at), "epochId": key_epoch_id, "author": author,
+        }),
+        Report::ChainFork {
+            space: at,
+            depth,
+            held_epoch_id,
+            shown_epoch_id,
+        } => json!({
+            "type": "chain-fork", "space": space(at), "depth": depth,
+            "heldEpochId": held_epoch_id, "shownEpochId": shown_epoch_id,
         }),
         Report::AccountReset {
             account,

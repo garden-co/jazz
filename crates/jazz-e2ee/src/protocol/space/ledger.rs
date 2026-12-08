@@ -43,6 +43,9 @@ pub struct SpaceLedger {
     pub successors: Vec<Accepted<SpaceSuccessor>>,
     pub deliveries: Vec<Accepted<SpaceDelivery>>,
     kind: ReadKind,
+    /// The record whose successors on the read holds, when it holds only
+    /// those ([`SpaceLedger::successors_from`]).
+    successors_from: Option<String>,
 }
 
 /// What a space read covers.
@@ -74,7 +77,21 @@ impl SpaceLedger {
             successors: Vec::new(),
             deliveries: Vec::new(),
             kind,
+            successors_from: None,
         }
+    }
+
+    /// The same read, holding of the successors only the record `tip_id`
+    /// of a verified prefix and those that follow it by `predecessor`.
+    /// Only [`super::SpaceChain::resume`] from that prefix takes it.
+    pub fn successors_from(mut self, tip_id: impl Into<String>) -> Self {
+        self.successors_from = Some(tip_id.into());
+        self
+    }
+
+    /// The record a read of only some successors starts from.
+    pub fn successors_read_from(&self) -> Option<&str> {
+        self.successors_from.as_deref()
     }
 
     /// An empty read of the whole space at `address` at `through`: the

@@ -14,6 +14,9 @@
 //!                    through: "<decimal>", generation: "<decimal>", rootId,
 //!                    rootKeys, epochId, epochPosition: "<decimal>",
 //!                    activeDevice?, signature }
+//! held chain:      { format: "jazz-e2ee-held-chain-v1", binding, rootId,
+//!                    depth: "<decimal>", prefix, positions: ["<decimal>" …],
+//!                    mechanisms: [ { id, version } … ], signature }
 //! ```
 //!
 //! Every value is canonical JSON, bytes as arrays; a decoder rebuilds the
@@ -28,11 +31,19 @@
 //! signature)`, like a lineage record, and is accepted on load only if its
 //! binding is this device's, it names the expected account and its
 //! signature verifies.
+//!
+//! A held-chain record says how far this device verified a space's chain
+//! (§6.2): the root and the first `depth` successors of the held lineage,
+//! whose lineage prefix hash is `prefix`, accepted at `positions` (root
+//! first), by a reader routing the signing `mechanisms`. It is signed like
+//! a floor record.
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::agility::{KeyPair, MechanismId, PublicKey, SecretKey};
+use crate::protocol::records::space::{SpaceRoot, SpaceSuccessor};
+use crate::protocol::space::VerifiedPrefix;
 use crate::registry::Registry;
 
 use super::super::account::AccountFloor;
@@ -40,11 +51,13 @@ use super::super::account::build::{ApprovalNonce, LocalDevice};
 use super::super::canonical::{self, Value, invalid, parse_canonical};
 use super::super::domain::AppDomain;
 use super::super::error::{ProtocolError, ProtocolResult};
-use super::super::position::Position;
+use super::super::position::{Accepted, Position};
 use super::super::records::KeyColumns;
 use super::super::records::account::nonce_commitment;
 use super::store::{Rejection, StoreOwner, verify_stored_signature};
-use super::stored::{Binding, Fields, UnrecognisedDocument, ensure_canonical, stored_row};
+use super::stored::{
+    Binding, Fields, UnrecognisedDocument, ensure_canonical, prefix_hash, stored_row,
+};
 
 /// The format of the device document.
 pub const DEVICE_DOCUMENT_FORMAT: &str = "jazz-e2ee-local-devices-v3";
@@ -52,9 +65,21 @@ pub const DEVICE_DOCUMENT_FORMAT: &str = "jazz-e2ee-local-devices-v3";
 pub const APPROVAL_NONCE_FORMAT: &str = "jazz-e2ee-approval-nonce-v1";
 /// The format of a floor record.
 pub const FLOOR_FORMAT: &str = "jazz-e2ee-floor-v1";
+/// The format of a held-chain record.
+pub const HELD_CHAIN_FORMAT: &str = "jazz-e2ee-held-chain-v1";
 
 fn decimal(value: u64) -> Value {
     Value::String(value.to_string())
+}
+
+/// A decimal string without sign or leading zero.
+fn parse_decimal(value: &Value) -> ProtocolResult<u64> {
+    let text = value.as_str()?;
+    if matches!(text.as_bytes(), [b'+', ..] | [b'0', _, ..]) {
+        return invalid("not a canonical decimal");
+    }
+    text.parse::<u64>()
+        .map_err(|_| ProtocolError::InvalidRecord("not a canonical decimal"))
 }
 
 /// The approval nonce of a stored device (§2.2): protected at rest until
@@ -334,14 +359,7 @@ impl FloorRecord {
         let value = parse_canonical(bytes)?;
         let fields = Fields::new(&value)?;
         fields.format(FLOOR_FORMAT)?;
-        let decimal_field = |name| {
-            let text = fields.get(name)?.as_str()?;
-            if matches!(text.as_bytes(), [b'+', ..] | [b'0', _, ..]) {
-                return invalid("not a canonical decimal");
-            }
-            text.parse::<u64>()
-                .map_err(|_| ProtocolError::InvalidRecord("not a canonical decimal"))
-        };
+        let decimal_field = |name| parse_decimal(fields.get(name)?);
         let record = Self {
             binding: Binding::from_value(fields.get("binding")?)?,
             account_id: fields.string("account")?,
@@ -462,4 +480,449 @@ fn check_floor(
         return Ok(Err(reason));
     }
     Ok(Ok(record.floor.clone()))
+}
+
+/// How far this device verified a space's chain (§6.2), as stored beside
+/// the held-key document: bound to and signed by the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldChainRecord {
+    pub binding: Binding,
+    pub root_id: String,
+    /// The number of successors the record covers.
+    pub depth: u64,
+    /// The lineage prefix hash of the root and those successors.
+    pub prefix: String,
+    /// The position of the root, then of each successor.
+    pub positions: Vec<Position>,
+    /// The signing mechanisms the verifier routed, by ID then version.
+    pub mechanisms: Vec<MechanismId>,
+    pub signature: Vec<u8>,
+}
+
+impl HeldChainRecord {
+    fn value(&self, signature: bool) -> Value {
+        Value::object(vec![
+            ("format", Some(Value::string(HELD_CHAIN_FORMAT))),
+            ("binding", Some(self.binding.value())),
+            ("rootId", Some(Value::string(&self.root_id))),
+            ("depth", Some(decimal(self.depth))),
+            ("prefix", Some(Value::string(&self.prefix))),
+            (
+                "positions",
+                Some(Value::Array(
+                    self.positions
+                        .iter()
+                        .map(|position| decimal(position.0))
+                        .collect(),
+                )),
+            ),
+            (
+                "mechanisms",
+                Some(Value::Array(
+                    self.mechanisms
+                        .iter()
+                        .map(|mechanism| {
+                            Value::object(vec![
+                                ("id", Some(Value::string(&mechanism.id))),
+                                ("version", Some(Value::Number(mechanism.version.into()))),
+                            ])
+                        })
+                        .collect(),
+                )),
+            ),
+            (
+                "signature",
+                signature.then(|| Value::bytes(&self.signature)),
+            ),
+        ])
+    }
+
+    /// `B(format, record without signature)`: the bytes the device signs.
+    pub fn signed_bytes(&self) -> ProtocolResult<Vec<u8>> {
+        canonical::framed(HELD_CHAIN_FORMAT, self.value(false))
+    }
+
+    /// The stored record.
+    pub fn encode(&self) -> ProtocolResult<Vec<u8>> {
+        self.value(true).encode()
+    }
+
+    /// Decodes a stored held-chain record; another format, or text that is
+    /// not the canonical encoding of one, is an invalid record.
+    pub fn decode(bytes: &[u8]) -> ProtocolResult<Self> {
+        let value = parse_canonical(bytes)?;
+        let fields = Fields::new(&value)?;
+        fields.format(HELD_CHAIN_FORMAT)?;
+        let record = Self {
+            binding: Binding::from_value(fields.get("binding")?)?,
+            root_id: fields.string("rootId")?,
+            depth: parse_decimal(fields.get("depth")?)?,
+            prefix: fields.string("prefix")?,
+            positions: fields
+                .get("positions")?
+                .as_array()?
+                .iter()
+                .map(|position| parse_decimal(position).map(Position))
+                .collect::<ProtocolResult<_>>()?,
+            mechanisms: fields
+                .get("mechanisms")?
+                .as_array()?
+                .iter()
+                .map(|mechanism| {
+                    let fields = Fields::new(mechanism)?;
+                    Ok(MechanismId::new(
+                        fields.string("id")?,
+                        fields.version("version", "version range")?,
+                    ))
+                })
+                .collect::<ProtocolResult<_>>()?,
+            signature: fields.bytes("signature")?,
+        };
+        ensure_canonical(&value, &record.value(true))?;
+        Ok(record)
+    }
+}
+
+impl StoreOwner<'_> {
+    /// The held-chain record of `prefix`, signed by the device and verified
+    /// again. A prefix verified in another application domain than this
+    /// store's is [`ProtocolError::InconsistentEvidence`]: loading a record
+    /// gives it this store's domain, so a record carries only a prefix
+    /// verified in it.
+    pub fn seal_held_chain(&self, prefix: &VerifiedPrefix) -> ProtocolResult<HeldChainRecord> {
+        if *prefix.application() != self.domain.account(&prefix.root().row.creator_account_id)? {
+            return Err(ProtocolError::InconsistentEvidence);
+        }
+        let successors: Vec<_> = prefix
+            .successors()
+            .iter()
+            .map(|successor| successor.row.clone())
+            .collect();
+        let mut record = HeldChainRecord {
+            binding: self.binding()?,
+            root_id: prefix.root().row.id.clone(),
+            depth: successors.len() as u64,
+            prefix: prefix_hash(&prefix.root().row, &successors)?,
+            positions: std::iter::once(prefix.root().position)
+                .chain(
+                    prefix
+                        .successors()
+                        .iter()
+                        .map(|successor| successor.position),
+                )
+                .collect(),
+            mechanisms: prefix.signing_mechanisms().to_vec(),
+            signature: Vec::new(),
+        };
+        record.signature = self.sign(&record.signed_bytes()?)?;
+        Ok(record)
+    }
+
+    /// The verified prefix a stored record holds over the held lineage
+    /// `root`, `successors`, if it passes its checks: this device's
+    /// binding and signature, the lineage's root, a depth the lineage
+    /// reaches, the lineage prefix of that depth hashing to the record's,
+    /// and one strictly increasing position per version. A longer lineage
+    /// is fine: an older runtime may have extended it. A provider failure
+    /// fails.
+    pub fn load_held_chain(
+        &self,
+        record: &HeldChainRecord,
+        root: &SpaceRoot,
+        successors: &[SpaceSuccessor],
+    ) -> ProtocolResult<Result<VerifiedPrefix, Rejection>> {
+        if record.binding != self.binding()? {
+            return Ok(Err(Rejection::Binding));
+        }
+        if let Err(reason) = self.verify(&record.signed_bytes()?, &record.signature)? {
+            return Ok(Err(reason));
+        }
+        if record.root_id != root.id {
+            return Ok(Err(Rejection::RootMismatch));
+        }
+        let Some(covered) = usize::try_from(record.depth)
+            .ok()
+            .and_then(|depth| successors.get(..depth))
+        else {
+            return Ok(Err(Rejection::Depth));
+        };
+        if prefix_hash(root, covered)? != record.prefix {
+            return Ok(Err(Rejection::Prefix));
+        }
+        let [root_position, positions @ ..] = record.positions.as_slice() else {
+            return Ok(Err(Rejection::Malformed));
+        };
+        if positions.len() != covered.len() {
+            return Ok(Err(Rejection::Malformed));
+        }
+        let prefix = VerifiedPrefix::from_stored(
+            Accepted::new(*root_position, root.clone()),
+            covered
+                .iter()
+                .zip(positions)
+                .map(|(successor, position)| Accepted::new(*position, successor.clone()))
+                .collect(),
+            record.mechanisms.clone(),
+            self.domain.account(&root.creator_account_id)?,
+        );
+        Ok(prefix.ok_or(Rejection::Malformed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! In-crate: a record whose signature verifies but whose positions are
+    //! wrong can only be made with the device's own signing, and a pinned
+    //! encoding needs a device built from fixed randomness.
+
+    use super::*;
+    use crate::agility::MechanismConfig;
+    use crate::conformance::FixedRandom;
+
+    const ALICE: &str = "a11ce000-0000-5000-8000-00000000a11c";
+
+    fn id(number: usize) -> String {
+        format!("00000000-0000-4000-8000-{number:012x}")
+    }
+
+    struct Alice {
+        domain: AppDomain,
+        registry: Registry,
+        device: LocalDevice,
+    }
+
+    impl Alice {
+        fn new(seed: u8) -> Self {
+            let mut rng = FixedRandom((0..=255u8).cycle().skip(seed.into()).take(65_536).collect());
+            let domain = AppDomain::new(&id(1), Some("dev")).unwrap();
+            let registry = Registry::builtin();
+            let suite = registry.select(&MechanismConfig::default()).unwrap();
+            let mut device =
+                LocalDevice::generate(&suite, &registry, &domain.account(ALICE).unwrap(), &mut rng)
+                    .unwrap();
+            device.signing = suite.signature.derive_key_pair(&[seed; 32]).unwrap();
+            Self {
+                domain,
+                registry,
+                device,
+            }
+        }
+
+        fn owner(&self) -> StoreOwner<'_> {
+            StoreOwner {
+                registry: &self.registry,
+                domain: &self.domain,
+                account_id: ALICE,
+                device: &self.device,
+            }
+        }
+    }
+
+    /// The root and `depth` successors, each naming the previous version.
+    fn lineage(depth: usize) -> (SpaceRoot, Vec<SpaceSuccessor>) {
+        let root = SpaceRoot {
+            id: id(2),
+            scope_id: id(3),
+            identifier: id(4),
+            creator_account_id: ALICE.into(),
+            device_id: id(5),
+            account_epoch_id: id(6),
+            epoch_id: id(1000),
+            mechanism: "jazz.wrap.xchacha20poly1305".into(),
+            version: 1,
+            verification: vec![1],
+            account_envelope: vec![2],
+            signature: vec![3],
+        };
+        let successors = (1..=depth)
+            .map(|depth| SpaceSuccessor {
+                id: id(100 + depth),
+                scope_id: root.scope_id.clone(),
+                identifier: root.identifier.clone(),
+                predecessor: id(1000 + depth - 1),
+                history_epoch_id: id(1000 + depth - 1),
+                epoch_id: id(1000 + depth),
+                author_account_id: ALICE.into(),
+                author_device_id: id(5),
+                author_epoch_id: id(6),
+                verification: vec![4],
+                history: vec![5],
+                account_envelope: vec![6],
+                signature: vec![7],
+            })
+            .collect();
+        (root, successors)
+    }
+
+    fn prefix(root: &SpaceRoot, successors: &[SpaceSuccessor], alice: &Alice) -> VerifiedPrefix {
+        VerifiedPrefix::from_stored(
+            Accepted::new(Position(3), root.clone()),
+            successors
+                .iter()
+                .enumerate()
+                .map(|(depth, successor)| {
+                    Accepted::new(Position(10 * (depth as u64 + 1)), successor.clone())
+                })
+                .collect(),
+            alice.registry.signing_mechanisms(),
+            alice.domain.account(&root.creator_account_id).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Contract: a held-chain record is the canonical JSON of §6.2,
+    /// positions as decimal strings, signed by the device that keeps it;
+    /// these bytes are what a first-release runtime never loads (it reads
+    /// only `held-` and `floor-` documents) and a later one must keep
+    /// loading. The signature can be recomputed outside Rust from the
+    /// signing seed `[7; 32]`.
+    #[test]
+    fn held_chain_records_are_pinned() {
+        let alice = Alice::new(7);
+        let owner = alice.owner();
+        let (root, successors) = lineage(2);
+        let verified = prefix(&root, &successors, &alice);
+        let record = owner.seal_held_chain(&verified).unwrap();
+        let encoded = record.encode().unwrap();
+        let fixture = include_bytes!("fixtures/held-chain-v1.json");
+        if encoded != fixture {
+            std::fs::write(std::env::temp_dir().join("held-chain-v1.json"), &encoded).unwrap();
+        }
+        assert_eq!(
+            std::str::from_utf8(&encoded).unwrap(),
+            std::str::from_utf8(fixture).unwrap()
+        );
+        let decoded = HeldChainRecord::decode(fixture).unwrap();
+        assert_eq!(decoded, record);
+        assert_eq!(
+            owner.load_held_chain(&decoded, &root, &successors).unwrap(),
+            Ok(verified)
+        );
+
+        let text = std::str::from_utf8(fixture).unwrap();
+        for refused in [
+            text.replace("\"depth\":\"2\"", "\"depth\":2"),
+            text.replace("\"depth\":\"2\"", "\"depth\":\"02\""),
+            text.replace("held-chain-v1", "held-chain-v2"),
+            text.replace("{\"binding\"", "{ \"binding\""),
+            text.replace("\"positions\":[\"3\"", "\"positions\":[3"),
+            text.replace("\"version\":1", "\"version\":01"),
+        ] {
+            assert_ne!(refused, text, "each case changes the record");
+            assert!(
+                HeldChainRecord::decode(refused.as_bytes()).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    /// Contract: a stored record is used only by the device that signed
+    /// it, unaltered, over a lineage whose root it names and whose prefix
+    /// of its depth hashes to its own, with one strictly increasing
+    /// position per version. Any other record is skipped (rejected, not an
+    /// error). A longer lineage is fine: an older runtime may have extended
+    /// it.
+    ///
+    /// ```text
+    /// alice's device ──seal──► record ──load(lineage)──► prefix
+    ///                            ├── any flipped byte ──✗
+    ///                            ├── bob's device ──✗ binding
+    ///                            ├── another root ──✗ root
+    ///                            ├── changed row ──✗ prefix
+    ///                            ├── shorter lineage ──✗ depth
+    ///                            └── positions out of order ──✗ malformed
+    /// ```
+    #[test]
+    fn held_chain_records_load_only_for_their_device_and_lineage() {
+        let alice = Alice::new(7);
+        let owner = alice.owner();
+        let (root, successors) = lineage(3);
+        let verified = prefix(&root, &successors[..2], &alice);
+        let record = owner.seal_held_chain(&verified).unwrap();
+        let load = |record: &HeldChainRecord, root: &SpaceRoot, successors: &[SpaceSuccessor]| {
+            owner.load_held_chain(record, root, successors).unwrap()
+        };
+        assert_eq!(load(&record, &root, &successors), Ok(verified.clone()));
+        assert_eq!(load(&record, &root, &successors[..2]), Ok(verified));
+
+        let encoded = record.encode().unwrap();
+        for index in 0..encoded.len() {
+            let mut flipped = encoded.clone();
+            flipped[index] ^= 1;
+            if let Ok(decoded) = HeldChainRecord::decode(&flipped) {
+                assert!(load(&decoded, &root, &successors).is_err(), "byte {index}");
+            }
+        }
+
+        let bob = Alice::new(8);
+        assert_eq!(
+            bob.owner()
+                .load_held_chain(&record, &root, &successors)
+                .unwrap(),
+            Err(Rejection::Binding)
+        );
+        let mut other_root = root.clone();
+        other_root.id = id(9);
+        assert_eq!(
+            load(&record, &other_root, &successors),
+            Err(Rejection::RootMismatch)
+        );
+        let mut changed = successors.clone();
+        changed[0].history = vec![8];
+        assert_eq!(load(&record, &root, &changed), Err(Rejection::Prefix));
+        let mut changed_root = root.clone();
+        changed_root.account_envelope = vec![8];
+        assert_eq!(
+            load(&record, &changed_root, &successors),
+            Err(Rejection::Prefix)
+        );
+        assert_eq!(
+            load(&record, &root, &successors[..1]),
+            Err(Rejection::Depth)
+        );
+
+        let resealed = |change: &dyn Fn(&mut HeldChainRecord)| {
+            let mut altered = record.clone();
+            change(&mut altered);
+            altered.signature = owner.sign(&altered.signed_bytes().unwrap()).unwrap();
+            load(&altered, &root, &successors)
+        };
+        assert_eq!(
+            resealed(&|record| record.positions.swap(1, 2)),
+            Err(Rejection::Malformed)
+        );
+        assert_eq!(
+            resealed(&|record| record.positions[2] = record.positions[1]),
+            Err(Rejection::Malformed)
+        );
+        assert_eq!(
+            resealed(&|record| {
+                record.positions.pop();
+            }),
+            Err(Rejection::Malformed)
+        );
+        assert_eq!(
+            resealed(&|record| record.positions.clear()),
+            Err(Rejection::Malformed)
+        );
+    }
+
+    /// Contract: a prefix verified in another application domain than the
+    /// store's is never sealed: loading a record gives it the store's
+    /// domain, so sealing it would relabel the prefix.
+    #[test]
+    fn a_prefix_from_another_domain_is_not_sealed() {
+        let alice = Alice::new(7);
+        let (root, successors) = lineage(2);
+        let elsewhere = Alice {
+            domain: AppDomain::new(&id(1), Some("prod")).unwrap(),
+            ..Alice::new(7)
+        };
+        let verified = prefix(&root, &successors, &elsewhere);
+        assert_eq!(
+            alice.owner().seal_held_chain(&verified).err(),
+            Some(ProtocolError::InconsistentEvidence)
+        );
+        assert!(elsewhere.owner().seal_held_chain(&verified).is_ok());
+    }
 }

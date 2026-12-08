@@ -272,6 +272,19 @@ impl Registry {
         })
     }
 
+    /// Every signing mechanism this registry routes, by ID then version:
+    /// what decides which signatures a reader can check.
+    pub fn signing_mechanisms(&self) -> Vec<MechanismId> {
+        let mut mechanisms: Vec<MechanismId> = self
+            .signers
+            .iter()
+            .map(|signer| signer.mechanism().into())
+            .collect();
+        mechanisms.sort_by(|a, b| (&a.id, a.version).cmp(&(&b.id, b.version)));
+        mechanisms.dedup();
+        mechanisms
+    }
+
     /// Whether a signer of `id` is registered at any version.
     pub(crate) fn has_signer_id(&self, id: &str) -> bool {
         self.signers

@@ -846,7 +846,8 @@ impl E2eeClient {
     /// value sealed afresh under the newest key this client holds for the
     /// row's space, as a write of the target cell would seal it (even when
     /// it equals `sent`), or `unreadable`. `None` when it cannot be sealed
-    /// now (no key held, the space not published, the catalogue unknown).
+    /// now (no key held, the space not published or waiting for a
+    /// rotation, the catalogue unknown).
     fn resolution_cells(
         &self,
         key: &MarkKey,
@@ -870,8 +871,14 @@ impl E2eeClient {
             None => Value::Nullable(None),
         };
         let plaintext = Zeroizing::new(codec.encode(&value)?);
+        // A member change not yet taken may mark the space for rotation.
+        self.shared.notice_member_changes();
         let keys = self.shared.keys.borrow();
-        if keys.closed {
+        // Sealed only under a key a write of the row would be given at
+        // once: while one waits for a rotation (a removed member may hold
+        // the current version), the resolver neither rotates nor reads the
+        // device document for the held key (§6.4), so it does not resolve.
+        if keys.closed || crate::hooks::waits_for_rotation(&self.shared, &keys, &candidate.space) {
             return None;
         }
         let write = crate::hooks::write_key(

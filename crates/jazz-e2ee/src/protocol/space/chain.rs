@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::agility::MechanismId;
+
 use super::super::domain::AccountDomain;
 use super::super::error::{ProtocolError, ProtocolResult, UnsupportedCapability};
 use super::super::position::{Accepted, Position};
@@ -116,11 +118,13 @@ fn check_read(ledger: &SpaceLedger, accounts: Option<&AccountDirectory<'_>>) -> 
     }
 }
 
-/// The read a chain was replayed from: the space's address and the cut.
+/// The read a chain was replayed from: the space's address, the cut and
+/// the signing mechanisms the reader routed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Source {
     address: SpaceAddress,
     through: Position,
+    signers: Vec<MechanismId>,
 }
 
 /// The root's own checks; `None` when it is valid.
@@ -216,8 +220,76 @@ pub struct Unresolved {
     pub capability: UnsupportedCapability,
 }
 
+/// A prefix of a space's chain this device verified (§3.3, "Resuming from
+/// a verified prefix"): the root and the successors to some depth, with
+/// their positions, the signing mechanisms the verifier routed, and the
+/// domain the chain is signed in. Made only from a replayed chain
+/// ([`SpaceChain::verified_prefix`]) or from a record this device signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPrefix {
+    root: Accepted<SpaceRoot>,
+    successors: Vec<Accepted<SpaceSuccessor>>,
+    signers: Vec<MechanismId>,
+    application: AccountDomain,
+}
+
+impl VerifiedPrefix {
+    /// A prefix from a stored record whose signature, binding and rows the
+    /// caller checked: `None` unless each successor names the previous
+    /// version and the positions strictly increase.
+    pub(crate) fn from_stored(
+        root: Accepted<SpaceRoot>,
+        successors: Vec<Accepted<SpaceSuccessor>>,
+        signers: Vec<MechanismId>,
+        application: AccountDomain,
+    ) -> Option<Self> {
+        let mut previous = (&root.row.epoch_id, root.position);
+        for successor in &successors {
+            if successor.row.predecessor != *previous.0 || successor.position <= previous.1 {
+                return None;
+            }
+            previous = (&successor.row.epoch_id, successor.position);
+        }
+        Some(Self {
+            root,
+            successors,
+            signers,
+            application,
+        })
+    }
+
+    pub fn root(&self) -> &Accepted<SpaceRoot> {
+        &self.root
+    }
+
+    pub fn successors(&self) -> &[Accepted<SpaceSuccessor>] {
+        &self.successors
+    }
+
+    pub fn depth(&self) -> usize {
+        self.successors.len()
+    }
+
+    /// The ID of the prefix's last record.
+    pub fn tip_id(&self) -> &str {
+        self.successors
+            .last()
+            .map_or(&self.root.row.id, |successor| &successor.row.id)
+    }
+
+    /// The signing mechanisms the verifier routed, by ID then version.
+    pub fn signing_mechanisms(&self) -> &[MechanismId] {
+        &self.signers
+    }
+
+    pub fn application(&self) -> &AccountDomain {
+        &self.application
+    }
+}
+
 /// A space's root and its authenticated chain at one cut (§3.3). Built
-/// only by [`SpaceChain::replay`], which records the read it came from:
+/// only by [`SpaceChain::replay`] and [`SpaceChain::resume`], which record
+/// the read it came from:
 /// every function that takes the chain together with a space ledger or an
 /// account directory refuses evidence from another read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +326,9 @@ impl SpaceChain {
         ledger: &SpaceLedger,
         accounts: &AccountDirectory<'_>,
     ) -> ProtocolResult<Option<Self>> {
+        if ledger.successors_read_from().is_some() {
+            return Err(ProtocolError::InconsistentEvidence);
+        }
         let SpaceRoots { root, lost } = select_root(ledger, accounts)?;
         let Some(root) = root else {
             return Ok(None);
@@ -274,23 +349,126 @@ impl SpaceChain {
             source: Source {
                 address: ledger.address.clone(),
                 through: ledger.through,
+                signers: accounts.registry().signing_mechanisms(),
             },
         };
-        let mut used = BTreeSet::from([chain.root.row.epoch_id.clone()]);
+        chain.extend(ledger, accounts)?;
+        Ok(Some(chain))
+    }
+
+    /// Resumes the chain from `prefix`, a prefix this device verified
+    /// before, checking only what follows it: the chain
+    /// [`SpaceChain::replay`] gives for the same rows, or `None` when the
+    /// read does not hold the prefix as verified, or the reader routes other
+    /// signing mechanisms than the verifier did. The caller then replays in
+    /// full.
+    ///
+    /// `ledger` is a read made [`SpaceLedger::successors_from`] the
+    /// prefix's last record: every root of the address, that record, and
+    /// the successors that follow it by `predecessor`; `accounts` holds the
+    /// creators of the roots ordered before the prefix's root and the
+    /// authors of the successors after the prefix. The prefix's root and
+    /// last successor must be read unchanged (row and position), and every
+    /// root ordered before the root must still be invalid; the chain rule
+    /// then runs from the prefix's last version. Successors naming an
+    /// earlier version are not read, so a server that changes them is not
+    /// noticed (§8). A read of another address or application domain than
+    /// the prefix's is [`ProtocolError::InconsistentEvidence`].
+    pub fn resume(
+        prefix: &VerifiedPrefix,
+        ledger: &SpaceLedger,
+        accounts: &AccountDirectory<'_>,
+    ) -> ProtocolResult<Option<Self>> {
+        check_read(ledger, Some(accounts))?;
+        let application = accounts
+            .domain()
+            .account(&prefix.root.row.creator_account_id)?;
+        let scope = prefix.root.row.scope()?;
+        if ledger.successors_read_from() != Some(prefix.tip_id())
+            || scope.address != ledger.address
+            || application != prefix.application
+        {
+            return Err(ProtocolError::InconsistentEvidence);
+        }
+        let signers = accounts.registry().signing_mechanisms();
+        if signers != prefix.signers {
+            return Ok(None);
+        }
+        let mut roots: Vec<_> = ledger.address_roots().collect();
+        super::by_position_then_id(&mut roots);
+        let mut pinned = false;
+        let mut lost_roots = Vec::new();
+        for root in roots {
+            if pinned {
+                lost_roots.push(lost(root, None));
+            } else if *root == prefix.root {
+                pinned = true;
+            } else {
+                match check_root(root, &ledger.address, accounts)? {
+                    None => return Ok(None),
+                    Some(reason) => lost_roots.push(lost(root, Some(reason))),
+                }
+            }
+        }
+        let tip_read = prefix
+            .successors
+            .last()
+            .is_none_or(|tip| ledger.address_successors().any(|read| read == tip));
+        if !pinned || !tip_read {
+            return Ok(None);
+        }
+        let mut chain = Self {
+            application,
+            scope,
+            root: prefix.root.clone(),
+            versions: std::iter::once(SpaceVersion {
+                epoch_id: prefix.root.row.epoch_id.clone(),
+                position: prefix.root.position,
+                successor: None,
+            })
+            .chain(prefix.successors.iter().map(|successor| SpaceVersion {
+                epoch_id: successor.row.epoch_id.clone(),
+                position: successor.position,
+                successor: Some(successor.clone()),
+            }))
+            .collect(),
+            unresolved: None,
+            lost: lost_roots,
+            source: Source {
+                address: ledger.address.clone(),
+                through: ledger.through,
+                signers,
+            },
+        };
+        chain.extend(ledger, accounts)?;
+        Ok(Some(chain))
+    }
+
+    /// Extends the chain from its last version by the chain rule.
+    fn extend(
+        &mut self,
+        ledger: &SpaceLedger,
+        accounts: &AccountDirectory<'_>,
+    ) -> ProtocolResult<()> {
+        let mut used: BTreeSet<String> = self
+            .versions
+            .iter()
+            .map(|version| version.epoch_id.clone())
+            .collect();
         let mut candidates: Vec<_> = ledger.address_successors().collect();
         super::by_position_then_id(&mut candidates);
         for candidate in candidates {
-            let tip = chain.last();
+            let tip = self.last();
             let successor = &candidate.row;
             if successor.predecessor != tip.epoch_id
                 || candidate.position <= tip.position
                 || used.contains(&successor.epoch_id)
-                || successor.validate(&chain.scope).is_err()
+                || successor.validate(&self.scope).is_err()
                 || !used.contains(&successor.history_epoch_id)
             {
                 continue;
             }
-            let Ok(bytes) = successor.signed_bytes(&chain.application, &chain.scope) else {
+            let Ok(bytes) = successor.signed_bytes(&self.application, &self.scope) else {
                 continue;
             };
             let check = accounts.verify_author(
@@ -305,23 +483,39 @@ impl SpaceChain {
                 Ok(AuthorCheck::Valid) => {}
                 Ok(_) => continue,
                 Err(ProtocolError::Unsupported(capability)) => {
-                    chain.unresolved = Some(Unresolved {
+                    self.unresolved = Some(Unresolved {
                         successor_id: successor.id.clone(),
                         position: candidate.position,
                         capability,
                     });
-                    break;
+                    return Ok(());
                 }
                 Err(error) => return Err(error),
             }
             used.insert(successor.epoch_id.clone());
-            chain.versions.push(SpaceVersion {
+            self.versions.push(SpaceVersion {
                 epoch_id: successor.epoch_id.clone(),
                 position: candidate.position,
                 successor: Some(candidate.clone()),
             });
         }
-        Ok(Some(chain))
+        Ok(())
+    }
+
+    /// What this device verified of the chain, to version `depth`; `None`
+    /// past the last version.
+    pub fn verified_prefix(&self, depth: usize) -> Option<VerifiedPrefix> {
+        Some(VerifiedPrefix {
+            root: self.root.clone(),
+            successors: self
+                .versions
+                .get(1..=depth)?
+                .iter()
+                .map(|version| version.successor.clone())
+                .collect::<Option<_>>()?,
+            signers: self.source.signers.clone(),
+            application: self.application.clone(),
+        })
     }
 
     pub fn address(&self) -> &SpaceAddress {
@@ -530,6 +724,7 @@ mod tests {
         let source = Source {
             address: scope.address.clone(),
             through: Position(101),
+            signers: Vec::new(),
         };
         let versions = (0..=100)
             .map(|depth: usize| {

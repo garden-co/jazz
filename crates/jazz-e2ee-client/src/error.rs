@@ -21,6 +21,14 @@ pub enum ClientError {
     /// something this runtime cannot do; names what.
     #[error("{0}")]
     Unsupported(String),
+    /// The server showed a chain of a space that does not start with the
+    /// prefix this device verified (§3.3, "Forks"): reported as
+    /// `chain-fork`, and that space's read is refused. Only that space:
+    /// the device's account stays verified.
+    #[error(
+        "the server shows a key history of this space that does not start with the one this device verified"
+    )]
+    ChainFork,
     /// The application's encryption settings are malformed.
     #[error("invalid encryption settings: {0}")]
     Settings(String),
@@ -139,6 +147,7 @@ impl ClientError {
             ClientError::Closed => "closed",
             ClientError::NoAccount => "no-account",
             ClientError::RotationTimedOut => "rotation-timed-out",
+            ClientError::ChainFork => "chain-fork",
             ClientError::Unsupported(_) => "unsupported",
             ClientError::Database(_) => "database",
             // The protocol's own code when it has one (`recovery-root-mismatch`,
