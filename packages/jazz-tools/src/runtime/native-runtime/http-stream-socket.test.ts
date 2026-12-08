@@ -335,7 +335,7 @@ describe("same-origin socket fallback", () => {
 
   it("keeps a socket that opens just before its deadline, and nothing it said after", async () => {
     vi.useFakeTimers();
-    const url = "ws://opening-stream.test/jazz/apps/a1/ws";
+    const url = "ws://slow-open.test/jazz/apps/a1/ws";
     const fetchMock = backendThatUpgrades("slow-open.test", url, "s4");
     vi.stubGlobal("fetch", fetchMock);
     const natives: HeldSocket[] = [];
