@@ -5,6 +5,7 @@ name: NitroUI iOS build check
 on:
   push:
     branches: [ci/nitro-ui-ios-build]
+    paths: [.github/workflows/nitro-ui-ios-build.yml]
   workflow_dispatch:
 
 permissions:

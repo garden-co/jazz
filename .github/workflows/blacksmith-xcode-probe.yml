@@ -1,0 +1,22 @@
+# Throwaway probe (not for merging): which Xcodes do Blacksmith's Mac runners have?
+name: Blacksmith Xcode probe
+on:
+  push:
+    branches: [ci/nitro-ui-ios-build]
+    paths: [.github/workflows/blacksmith-xcode-probe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blacksmith-6vcpu-macos-15, blacksmith-6vcpu-macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - run: |
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          xcodebuild -version
+          swift --version
