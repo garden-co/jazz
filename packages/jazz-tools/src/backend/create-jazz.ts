@@ -513,13 +513,21 @@ function streamCredentials(request: Request): string {
 
 /** What {@link Jazz.truncateHistory} did. */
 export interface HistoryTruncation {
-  /** The operation's id, recorded on the core with each truncated row. */
-  operation: string;
-  /** The position below which the rows' history is now missing. */
-  floor: number;
+  /** The core's position of the version each truncated row got. */
+  at: number;
   /** The rows truncated: those of `ids` the table holds. */
   rows: string[];
   /** Superseded versions deleted, over every row and branch. */
+  versionsDeleted: number;
+}
+
+/** What {@link Jazz.eraseRows} did. */
+export interface RowErasure {
+  /** The core's position of each erased row's tombstone. */
+  at: number;
+  /** The rows erased: those of `ids` the table holds and had not erased. */
+  rows: string[];
+  /** Versions deleted, over every row and branch. */
   versionsDeleted: number;
 }
 /** A WebSocket as the `ws` package (and Vercel's `upgradeWebSocket`) hands it over. */
@@ -675,9 +683,9 @@ export interface Jazz {
   linkIdentity(link: { from: string; to: string }): Promise<{ account: string }>;
   /**
    * Truncate the history of rows `ids` of `table`: each row keeps its current
-   * version (live or deleted) on every branch, and every version it
-   * superseded is deleted on the core, with the large values only those
-   * versions referenced. For retention limits and redaction: update the
+   * content (live or deleted) on every branch, and every older version is
+   * deleted on the core, with the large values only those versions
+   * referenced. For retention limits and redaction: update the
    * row to blank what must go (a soft delete alone keeps the values), then
    * truncate its history.
    *
@@ -687,7 +695,8 @@ export interface Jazz {
    * the history they already synced, and until the store scrubs freed
    * pages the removed versions may remain on the core's disk.
    *
-   * Ids the table doesn't hold are skipped; at most 1000 per call. Throws
+   * Ids the table doesn't hold are skipped. All rows go in one transaction
+   * on the core. Throws
    * for an unknown table, a system table, or one that isn't supported yet:
    * a table with `branchBy` (its drafts read frozen bases from history) or
    * with encrypted text-merge columns. A row that stays busy (written
@@ -698,6 +707,32 @@ export interface Jazz {
     table: { readonly _table: string } | string,
     ids: readonly string[],
   ): Promise<HistoryTruncation>;
+  /**
+   * Erase rows `ids` of `table`, for a request to delete a person's data:
+   * every version of each row is deleted on the core, on every branch, with
+   * the large values only those versions referenced, and the row is left as
+   * a tombstone with no content. An erased row is never written again: an
+   * update, delete, restore or insert of its id is refused with reason
+   * `row_erased`. Encrypted text-merge columns take their merge records
+   * with the row.
+   *
+   * Afterwards, reads at a point in the past leave the row out. Clients
+   * that synced the row drop its content but keep the older versions they
+   * already hold until they update to a version of Jazz that drops them, and
+   * until the store scrubs freed pages the removed versions may remain on
+   * the core's disk. A backup taken before the erasure still holds the
+   * rows.
+   *
+   * Ids the table doesn't hold, or erased already, are skipped. All rows go
+   * in one transaction on the core. Throws for an unknown table, a system
+   * table, or a table with `branchBy` (not supported yet). A row that stays
+   * busy (written moments ago, or held by a cross-shard commit) throws with
+   * `status` 503 after a few tries: retry later.
+   */
+  eraseRows(
+    table: { readonly _table: string } | string,
+    ids: readonly string[],
+  ): Promise<RowErasure>;
   /** Close every session, the backend database and the core. */
   close(): Promise<void>;
 }
@@ -3592,6 +3627,50 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
 
   const nextHandler = (request: Request) => handle(request, "next");
   let closing: Promise<void> | undefined;
+  /** `truncateHistory` and `eraseRows`: an admin route of the core. */
+  async function removeRows(
+    name: string,
+    route: string,
+    table: { readonly _table: string } | string,
+    ids: readonly string[],
+  ): Promise<unknown> {
+    const tableName = typeof table === "string" ? table : table?._table;
+    if (typeof tableName !== "string" || tableName === "")
+      throw new Error(`${name}: pass a table of your app, as in \`app.todos\``);
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
+      throw new Error(`${name}: pass the ids of the rows, as strings`);
+    const request = () =>
+      core.handle(
+        "POST",
+        `/apps/${encodeURIComponent(accountAppId(appId))}/admin/${route}`,
+        [
+          ["x-jazz-admin-secret", core.adminSecret],
+          ["content-type", "application/json"],
+        ],
+        new TextEncoder().encode(JSON.stringify({ table: tableName, ids })),
+        "admin",
+      );
+    // A row written moments ago is busy until the core has sent the
+    // change to its sessions (a tick away): try a few times.
+    let response = await request();
+    for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+      response = await request();
+    }
+    const text = new TextDecoder().decode(response.body);
+    if (response.status !== 200) {
+      let message = text;
+      try {
+        message = (JSON.parse(text) as { error?: string }).error ?? text;
+      } catch {
+        // Not JSON: the body as it is.
+      }
+      throw Object.assign(new Error(`${name} failed (${response.status}): ${message}`), {
+        status: response.status,
+      });
+    }
+    return JSON.parse(text);
+  }
   return {
     appId,
     get basePath() {
@@ -3646,43 +3725,15 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return accountOf(userId);
     },
     async truncateHistory(table, ids) {
-      const name = typeof table === "string" ? table : table?._table;
-      if (typeof name !== "string" || name === "")
-        throw new Error("truncateHistory: pass a table of your app, as in `app.todos`");
-      if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
-        throw new Error("truncateHistory: pass the ids of the rows, as strings");
-      if (ids.length > 1000) throw new Error("truncateHistory: pass at most 1000 ids per call");
-      const request = () =>
-        core.handle(
-          "POST",
-          `/apps/${encodeURIComponent(accountAppId(appId))}/admin/history/truncate`,
-          [
-            ["x-jazz-admin-secret", core.adminSecret],
-            ["content-type", "application/json"],
-          ],
-          new TextEncoder().encode(JSON.stringify({ table: name, ids })),
-          "admin",
-        );
-      // A row written moments ago is busy until the core has sent the
-      // change to its sessions (a tick away): try a few times.
-      let response = await request();
-      for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
-        response = await request();
-      }
-      const text = new TextDecoder().decode(response.body);
-      if (response.status !== 200) {
-        let message = text;
-        try {
-          message = (JSON.parse(text) as { error?: string }).error ?? text;
-        } catch {
-          // Not JSON: the body as it is.
-        }
-        throw Object.assign(new Error(`truncateHistory failed (${response.status}): ${message}`), {
-          status: response.status,
-        });
-      }
-      return JSON.parse(text) as HistoryTruncation;
+      return (await removeRows(
+        "truncateHistory",
+        "history/truncate",
+        table,
+        ids,
+      )) as HistoryTruncation;
+    },
+    async eraseRows(table, ids) {
+      return (await removeRows("eraseRows", "rows/erase", table, ids)) as RowErasure;
     },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
@@ -4449,6 +4500,7 @@ function facade(entry: Entry): Jazz {
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
     revokeUser: async (userId) => (await use()).revokeUser(userId),
     truncateHistory: async (table, ids) => (await use()).truncateHistory(table, ids),
+    eraseRows: async (table, ids) => (await use()).eraseRows(table, ids),
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();

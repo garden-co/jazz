@@ -992,7 +992,7 @@ pub(crate) const DELETION: [&str; 6] = [
 /// restore or a move. Clear on an ordinary write, so a live content
 /// version stores 0. History reads list versions with it clear.
 pub(crate) const STATE_NO_CONTENT: i64 = 1;
-/// `_state` bit: the version is a tombstone. Live versions are `_state < 2`.
+/// `_state` bit: the version is a tombstone. Live versions have it clear.
 pub(crate) const STATE_DELETED: i64 = 2;
 /// `_state` bit: the version is an authority text merge's write as its writer
 /// sent it, superseded by the merged version at the same seq (SPEC 4
@@ -1000,6 +1000,16 @@ pub(crate) const STATE_DELETED: i64 = 2;
 /// base of its writer's next chained write; never read as a version, so
 /// every read of `__h` that is not by exact seq requires this bit clear.
 pub(crate) const STATE_AS_SENT: i64 = 4;
+/// `_state` bit: the version is an erased row's tombstone (SPEC 4 §4.11):
+/// every cell is NULL, the row has no other version, and it is never
+/// written again. Set only with [`STATE_DELETED`] and [`STATE_NO_CONTENT`].
+pub(crate) const STATE_PURGED: i64 = 8;
+/// `_state` bit: some superseded versions of the row were removed by a
+/// history truncation (SPEC 4 §4.10). Set on the version the truncation
+/// writes, and carried to every later version of the row, so a write over a
+/// version the authority no longer holds is told from one over a version
+/// that never existed.
+pub(crate) const STATE_HISTORY_DROPPED: i64 = 16;
 
 /// Whether `column` names deletion metadata (`$deletedAt`, `$deletedBy...`).
 pub(crate) fn is_deletion(column: &str) -> bool {

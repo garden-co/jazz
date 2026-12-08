@@ -1,50 +1,50 @@
-//! Truncating a row's history (SPEC 4 §4.10): an admin operation that keeps
-//! each listed row's current version on every branch and drops every
-//! version it superseded, with the chunks only those versions referenced.
+//! Removing what a row's history holds, as admin operations of the global
+//! authority (SPEC 4 §4.10, §4.11):
 //!
-//! What it removed is recorded per row in `_jazz_row_history` (encoding
-//! `row-history-v1`, [`ROW_HISTORY_DDL`]): the position below which the
-//! row's history is missing. The record is what keeps the parts of Core
-//! that read history honest once it is gone:
+//! - **truncating** a row's history ([`Db::truncate_history`]) keeps its
+//!   current content and drops every older version;
+//! - **erasing** a row ([`Db::erase_rows`]) drops every version of it and
+//!   leaves a contentless tombstone that is never written again.
 //!
-//! - a text-merging or chunked write whose base is below the floor and
-//!   gone is refused with [`Reason::BaseTruncated`] instead of overwriting
-//!   every edit since its base ([`Store::refuse_truncated_bases`]);
-//! - reads at a past cut below the floor omit the row, which is what
-//!   reading history that no longer exists gives anyway (SPEC 11).
+//! Both are writes: each row gets a new version at the operation's own
+//! position, so the change reaches every replica the way any write does
+//! (live reads, resumed reads, relays), and nothing else has to remember
+//! it. The version's `_state` says what happened:
 //!
-//! The table is created by the first truncation, so a store that never
-//! truncated has none, and every check above costs one cached
-//! `sqlite_master` answer there.
+//! - [`STATE_HISTORY_DROPPED`] on a truncation's version, carried to every
+//!   later version of the row: a write whose base or chain starts at a
+//!   version the store no longer holds is then refused with
+//!   [`Reason::BaseTruncated`] where it would merge over that version
+//!   ([`Store::refuse_truncated_bases`]);
+//! - [`STATE_PURGED`] on an erasure's tombstone: every later write,
+//!   restore or re-insert of the row is refused with [`Reason::RowErased`]
+//!   ([`Store::purged`]).
+//!
+//! Reads at a past cut omit what was removed: the versions are gone.
 
 use super::*;
-use crate::db::sync::{Built, Known, WireBase, WireOp};
-
-/// The durable record of truncated row histories, encoding
-/// `row-history-v1`. One row per truncated row of a stored table: `floor`
-/// is the position (an accepted seq) below which the row keeps no
-/// superseded version; `erased` is reserved for row erasure, which records
-/// rows with no version left in the same table, and is `NULL` for a
-/// truncation; `op` is the operation id the truncation answered with.
-/// A later truncation of the same row raises `floor` and replaces `op`.
-/// Pinned by `row_history_encoding_is_pinned`.
-pub(crate) const ROW_HISTORY_DDL: &str = "\
-    CREATE TABLE IF NOT EXISTS _jazz_row_history (tbl TEXT NOT NULL, id BLOB NOT NULL, floor INTEGER NOT NULL, erased INTEGER, op BLOB NOT NULL, PRIMARY KEY (tbl, id)) WITHOUT ROWID;";
-
-/// The most rows one [`Db::truncate_history`] call truncates: they go in
-/// one transaction.
-pub const MAX_TRUNCATED_ROWS: usize = 1000;
+use crate::db::sync::{Built, WireBase, WireOp};
 
 /// What [`Db::truncate_history`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryTruncation {
-    /// The operation's id, recorded with each row it truncated.
-    pub op: [u8; 16],
-    /// The position below which the rows' history is now missing.
-    pub floor: u64,
+    /// The position of the version each truncated row got.
+    pub at: u64,
     /// The rows truncated: those of `ids` the table holds on some branch.
     pub rows: Vec<RowUuid>,
     /// Superseded versions deleted, over every row and branch.
+    pub versions_deleted: u64,
+}
+
+/// What [`Db::erase_rows`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowErasure {
+    /// The position of each erased row's tombstone.
+    pub at: u64,
+    /// The rows erased: those of `ids` the table holds and had not erased.
+    pub rows: Vec<RowUuid>,
+    /// Versions deleted, over every row and branch, its merge rows
+    /// included; the tombstones replace the current versions.
     pub versions_deleted: u64,
 }
 
@@ -61,24 +61,61 @@ pub(crate) fn base_truncated(table: &str, row: RowUuid, seq: u64) -> Error {
     )
 }
 
+/// A write, restore or re-insert of an erased row.
+pub(crate) fn row_erased(table: &str, row: RowUuid) -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::RowErased,
+        format!(
+            "row {} of `{table}` was erased: it is never written again",
+            row.0
+        ),
+    )
+}
+
+/// Which of the two operations a call makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Truncate,
+    Erase,
+}
+
+impl Removal {
+    fn verb(self) -> &'static str {
+        match self {
+            Removal::Truncate => "truncating the history of",
+            Removal::Erase => "erasing rows of",
+        }
+    }
+}
+
+/// What one call removed.
+struct Removed {
+    at: u64,
+    rows: Vec<RowUuid>,
+    versions_deleted: u64,
+}
+
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Truncate the history of rows `ids` of table `table` (this handle's
-    /// name for it), on every branch: each row keeps its current version,
-    /// live or deleted, and every version it superseded is deleted, with
-    /// the large-value chunks only those versions referenced (reclaimed by
-    /// their refcounts, SPEC 19). Ids the table does not hold are skipped.
+    /// name for it), on every branch: each row gets a new version at this
+    /// call's position, with the content it has now and no content of its
+    /// own (`STATE_NO_CONTENT`), marked [`STATE_HISTORY_DROPPED`]. The
+    /// version it supersedes stays, as the base of writes made over it;
+    /// every older version is deleted, with the large-value chunks only
+    /// those versions referenced (reclaimed by their refcounts, SPEC 19).
+    /// Ids the table does not hold are skipped. All rows go in one
+    /// transaction.
     ///
-    /// Only the global authority truncates. The record it leaves
-    /// (`_jazz_row_history`) holds ids and positions only.
+    /// Only the global authority truncates.
     ///
     /// # Errors
     ///
     /// - `Protocol` on a store that is not the authority;
-    /// - `Schema` for an unknown table, or one with encrypted text-merge
-    ///   columns, whose current cells may derive from merge inputs kept in
-    ///   history, or one with `branchBy`, whose branch views read frozen
-    ///   bases from history (not supported yet), or a system table;
-    /// - `Query` for more than [`MAX_TRUNCATED_ROWS`] ids;
+    /// - `Schema` for an unknown table, a system table, or one that is not
+    ///   supported yet: one with encrypted text-merge columns, whose current
+    ///   cells may derive from merge inputs kept in history, or one with
+    ///   `branchBy`, whose branch views read frozen bases from history;
     /// - `Backpressure` while a cross-shard commit holds one of the rows,
     ///   or one of them changed since sessions were last sent changes:
     ///   retry later.
@@ -87,45 +124,86 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         table: &str,
         ids: &[RowUuid],
     ) -> Result<HistoryTruncation, Error> {
+        let removed = self.remove(Removal::Truncate, table, ids).await?;
+        Ok(HistoryTruncation {
+            at: removed.at,
+            rows: removed.rows,
+            versions_deleted: removed.versions_deleted,
+        })
+    }
+
+    /// Erase rows `ids` of table `table` (this handle's name for it), on
+    /// every branch: every version of each row is deleted, with the
+    /// large-value chunks only they referenced, and its current version
+    /// is replaced by a tombstone at this call's position whose cells are
+    /// all NULL, marked [`STATE_PURGED`]. The row is never written again:
+    /// an update, delete, restore or insert of its id is refused with
+    /// [`Reason::RowErased`]. A row of a table with encrypted text-merge
+    /// columns takes its merge rows (marks, copies and resolutions) with
+    /// it. Ids the table does not hold, or erased already, are skipped.
+    /// All rows go in one transaction.
+    ///
+    /// Only the global authority erases.
+    ///
+    /// # Errors
+    ///
+    /// - `Protocol` on a store that is not the authority;
+    /// - `Schema` for an unknown table, a system table, or one with
+    ///   `branchBy` (not supported yet: its branch views read frozen bases
+    ///   from history);
+    /// - `Backpressure` while a cross-shard commit holds one of the rows,
+    ///   or one of them changed since sessions were last sent changes:
+    ///   retry later.
+    pub async fn erase_rows(&self, table: &str, ids: &[RowUuid]) -> Result<RowErasure, Error> {
+        let removed = self.remove(Removal::Erase, table, ids).await?;
+        Ok(RowErasure {
+            at: removed.at,
+            rows: removed.rows,
+            versions_deleted: removed.versions_deleted,
+        })
+    }
+
+    async fn remove(
+        &self,
+        removal: Removal,
+        table: &str,
+        ids: &[RowUuid],
+    ) -> Result<Removed, Error> {
         let _operation = self.write_operation().await;
         let inner = self.inner.without_overlay();
         if !inner.authority.get() {
             return Err(Error::new(
                 ErrorCode::Protocol,
-                "only the authority truncates history",
-            ));
-        }
-        if ids.len() > MAX_TRUNCATED_ROWS {
-            return Err(Error::new(
-                ErrorCode::Query,
-                format!(
-                    "truncating the history of {} rows in one call: at most {MAX_TRUNCATED_ROWS}",
-                    ids.len()
-                ),
+                format!("only the authority is {} a table", removal.verb()),
             ));
         }
         let schema = self.execution_schema(&inner.owner());
         if table.starts_with("__") || table.starts_with("_jazz") {
             return Err(unsupported(format!(
-                "truncating the history of system table `{table}`"
+                "{} system table `{table}`",
+                removal.verb()
             )));
         }
         let declared = schema
             .table(table)
-            .map_err(|_| Error::new(ErrorCode::Schema, format!("unknown table `{table}`")))?;
+            .map_err(|_| Error::new(ErrorCode::Schema, format!("unknown table `{table}`")))?
+            .clone();
         // A branch view over a frozen base reads the base's row as it was
-        // at the cut, from history (SPEC 11 §11.3): truncating it would
-        // make the view lose the row, as on a latest-only table (§4.9).
+        // at the cut, from history (SPEC 11 §11.3).
         if !declared.branch_by.is_empty() {
             return Err(unsupported(format!(
-                "truncating the history of table `{table}`, whose `branchBy` views read \
-                 frozen bases from history"
+                "{} table `{table}`, whose `branchBy` views read frozen bases from history",
+                removal.verb()
             )));
         }
-        if let Some(column) = declared
-            .columns
-            .iter()
-            .find(|column| super::text_marks::sealed_text(column))
+        // A current encrypted text cell may derive from marks whose inputs
+        // are versions in history (E2EE core hooks, H12): truncating them
+        // could leave it unopenable. An erasure removes the marks too.
+        if removal == Removal::Truncate
+            && let Some(column) = declared
+                .columns
+                .iter()
+                .find(|column| super::text_marks::sealed_text(column))
         {
             return Err(unsupported(format!(
                 "truncating the history of table `{table}`, whose encrypted text column `{}` \
@@ -146,128 +224,266 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if pending(&inner.changed.borrow()) || pending(&inner.since_tick.borrow()) {
             return Err(Error::new(
                 ErrorCode::Backpressure,
-                "a row to truncate changed since sessions were last sent changes: retry after \
-                 the next tick",
+                format!(
+                    "a row of `{table}` changed since sessions were last sent changes: retry \
+                     after the next tick"
+                ),
             ));
         }
-        let op = *uuid::Uuid::new_v4().as_bytes();
-        // Every version accepted so far is below the floor; a version
-        // accepted later lands at or above it.
-        let floor = inner.next_seq();
-        let history = quote(&format!("{stored}__h"));
-        let current = quote(&stored);
+        let seq = inner.fresh_seq();
+        let mark = inner.changed.borrow().len();
+        inner.cover_commit_seq().await?;
         let conn = inner.conn.clone();
-        conn.scope("jazz_truncate_history", async |conn| {
-            conn.execute_batch(ROW_HISTORY_DDL).await.map_err(storage)?;
-            let mut truncated = Vec::new();
-            let mut versions_deleted = 0u64;
-            for id in ids {
-                let bytes = id.0.as_bytes().to_vec();
-                let held: Option<i64> = conn
-                    .query_row(
-                        &format!("SELECT 1 FROM {current} WHERE id = ?1 LIMIT 1"),
-                        [bytes.clone()],
-                        |r| r.get(0),
-                    )
-                    .await
-                    .optional()
-                    .map_err(storage)?;
-                if held.is_none() {
-                    continue;
+        let removed = conn
+            .db_scope("w", async || {
+                let mut removed = Removed {
+                    at: seq,
+                    rows: Vec::new(),
+                    versions_deleted: 0,
+                };
+                for id in ids {
+                    let keys = inner.branch_keys(&stored, *id).await?;
+                    let mut any = false;
+                    for key in keys {
+                        let deleted = match removal {
+                            Removal::Truncate => {
+                                inner.truncate_version(&declared, *id, &key, seq).await?
+                            }
+                            Removal::Erase => {
+                                inner.erase_version(&declared, *id, &key, seq).await?
+                            }
+                        };
+                        if let Some(deleted) = deleted {
+                            removed.versions_deleted += deleted;
+                            any = true;
+                        }
+                    }
+                    if any {
+                        removed.rows.push(*id);
+                    }
                 }
-                // Accepted versions, and the as-sent copies text merges keep
-                // of their writers' values (at minus their `_clock`, SPEC 4
-                // §4.3), which hold old values too. A pending version (past
-                // every accepted `_clock`) is not superseded history; an
-                // authority holds none.
-                let deleted = conn
-                    .execute(
-                        &format!(
-                            "DELETE FROM {history} WHERE id = ?1 AND _writer = X'' \
-                             AND _clock BETWEEN 0 AND ?2"
-                        ),
-                        crate::storage::params![bytes.clone(), Pos::UNSETTLED.t() - 1],
-                    )
-                    .await
-                    .map_err(storage)?;
-                conn.execute(
-                    &format!(
-                        "DELETE FROM {history} WHERE id = ?1 AND _clock < 0 \
-                         AND (_state & {STATE_AS_SENT}) <> 0"
-                    ),
-                    [bytes.clone()],
-                )
-                .await
-                .map_err(storage)?;
-                versions_deleted += deleted as u64;
-                conn.execute(
-                    "INSERT INTO _jazz_row_history (tbl, id, floor, erased, op) \
-                     VALUES (?1, ?2, ?3, NULL, ?4) \
-                     ON CONFLICT (tbl, id) DO UPDATE SET \
-                     floor = max(floor, excluded.floor), op = excluded.op",
-                    crate::storage::params![stored.clone(), bytes, floor as i64, op.to_vec()],
-                )
-                .await
-                .map_err(storage)?;
-                truncated.push(*id);
-            }
-            Ok(HistoryTruncation {
-                op,
-                floor,
-                rows: truncated,
-                versions_deleted,
+                Ok::<_, Error>(removed)
             })
-        })
-        .await
-        .inspect(|_| row_history_created(&inner.conn, &inner.row_history))
+            .await;
+        match removed {
+            Ok(removed) => {
+                if !removed.rows.is_empty() {
+                    inner.seq.set(inner.seq.get().max(seq));
+                }
+                drop(_operation);
+                self.notify().await;
+                Ok(removed)
+            }
+            Err(error) => {
+                inner.changed.borrow_mut().truncate(mark);
+                Err(error)
+            }
+        }
     }
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
-    /// Whether `_jazz_row_history` exists: asked of `sqlite_master` only
-    /// when the cached answer is stale (see `sync::has_pruned_txs`).
-    async fn has_row_history(&self) -> Result<bool, Error> {
-        let rollbacks = crate::values::rollbacks(&self.conn);
-        if let Some(known) = self.row_history.get()
-            && known.rollbacks == rollbacks
-        {
-            return Ok(known.holds);
-        }
-        let holds = self
-            .conn
-            .cached_row(
-                "SELECT count(*) > 0 FROM sqlite_master \
-                 WHERE type = 'table' AND name = '_jazz_row_history'",
-                [],
-                |r| r.get(0),
-            )
+    /// The branch keys stored table `stored` holds row `row` on.
+    async fn branch_keys(&self, stored: &str, row: RowUuid) -> Result<Vec<Vec<u8>>, Error> {
+        let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(stored));
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
+        statement
+            .query_map([row.0.as_bytes().to_vec()], |r| r.get(0))
             .await
-            .map_err(storage)?;
-        self.row_history.set(Some(Known { holds, rollbacks }));
-        Ok(holds)
+            .map_err(storage)?
+            .collect::<_>()
+            .await
+            .map_err(storage)
     }
 
-    /// The position below which row `row` of stored table `table` keeps no
-    /// superseded version, if its history was truncated.
-    pub(crate) async fn history_floor(
+    /// The `_clock` and `_state` of row `row`'s current version on `key`.
+    async fn current_state(
         &self,
-        table: &str,
+        stored: &str,
         row: RowUuid,
-    ) -> Result<Option<u64>, Error> {
-        if !self.has_row_history().await? {
-            return Ok(None);
-        }
-        let floor: Option<i64> = self
-            .conn
+        key: &[u8],
+    ) -> Result<Option<(i64, i64)>, Error> {
+        self.conn
             .cached_row(
-                "SELECT floor FROM _jazz_row_history WHERE tbl = ?1 AND id = ?2",
-                crate::storage::params![table, row.0.as_bytes().to_vec()],
-                |r| r.get(0),
+                &format!(
+                    "SELECT _clock, _state FROM {} WHERE id = ?1 AND _branch = ?2",
+                    quote(stored)
+                ),
+                crate::storage::params![row.0.as_bytes().to_vec(), key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .await
             .optional()
+            .map_err(storage)
+    }
+
+    /// Whether row `row` of stored table `stored` is erased on `key`: its
+    /// current version is an erasure's tombstone.
+    pub(crate) async fn purged(
+        &self,
+        stored: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<bool, Error> {
+        Ok(self
+            .current_state(stored, row, key)
+            .await?
+            .is_some_and(|(_, state)| state & STATE_PURGED != 0))
+    }
+
+    /// Give row `row` on `key` a truncation's version at `seq` and delete
+    /// the versions below the one it supersedes. `None` when the row is
+    /// erased (nothing to truncate); else the versions deleted.
+    async fn truncate_version(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+    ) -> Result<Option<u64>, Error> {
+        let Some((kept, state)) = self.current_state(&table.stored, row, key).await? else {
+            return Ok(None);
+        };
+        if state & STATE_PURGED != 0 {
+            return Ok(None);
+        }
+        // The version superseded stays in history, as the base of writes
+        // made over it: it holds what the row holds now.
+        self.snapshot(false, table, row, key, seq).await?;
+        self.exec(
+            &format!(
+                "UPDATE {} SET _clock = ?1, _writer = ?2, _base = NULL, _touched = NULL, \
+                 _state = (_state & {STATE_DELETED}) | {STATE_NO_CONTENT} | {STATE_HISTORY_DROPPED} \
+                 WHERE id = ?3 AND _branch = ?4",
+                quote(&table.stored)
+            ),
+            crate::storage::params![
+                self.own_pos(seq).t(),
+                self.own_writer_at(seq),
+                row.0.as_bytes().to_vec(),
+                key
+            ],
+        )
+        .await
+        .map_err(storage)?;
+        self.forget_current(&table.stored, row, key);
+        let history = quote(&format!("{}__h", table.stored));
+        let id = row.0.as_bytes().to_vec();
+        // Accepted versions below the one kept, and the as-sent copies text
+        // merges keep of their writers' values (at minus their `_clock`,
+        // SPEC 4 §4.3), which hold old values too. A pending version (past
+        // every accepted `_clock`) is no superseded history; an authority
+        // holds none.
+        let deleted = self
+            .exec(
+                &format!(
+                    "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
+                     AND _clock BETWEEN 0 AND ?3 - 1"
+                ),
+                crate::storage::params![id.clone(), key, kept],
+            )
+            .await
             .map_err(storage)?;
-        Ok(floor.map(|floor| floor as u64))
+        self.exec(
+            &format!(
+                "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND _clock < 0 \
+                 AND (_state & {STATE_AS_SENT}) <> 0"
+            ),
+            crate::storage::params![id, key],
+        )
+        .await
+        .map_err(storage)?;
+        self.changed
+            .borrow_mut()
+            .push((table.stored.clone(), row, key.to_vec()));
+        Ok(Some(deleted as u64))
+    }
+
+    /// Replace row `row` on `key` by an erasure's tombstone at `seq` and
+    /// delete all its history, with its merge rows. `None` when it is
+    /// erased already; else the versions deleted.
+    async fn erase_version(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+    ) -> Result<Option<u64>, Error> {
+        let Some((_, state)) = self.current_state(&table.stored, row, key).await? else {
+            return Ok(None);
+        };
+        if state & STATE_PURGED != 0 {
+            return Ok(None);
+        }
+        let merges = self
+            .merge_row_ids_of_target(&table.stored, row, key)
+            .await?;
+        let mut deleted = self.tombstone(table, row, key, seq).await?;
+        if !merges.is_empty() {
+            let merge_table = self.merge_table()?;
+            for merge in merges {
+                for merge_key in self.branch_keys(&merge_table.stored, merge).await? {
+                    deleted += self.tombstone(&merge_table, merge, &merge_key, seq).await?;
+                }
+            }
+        }
+        Ok(Some(deleted))
+    }
+
+    /// Overwrite row `row`'s current version on `key` with a tombstone at
+    /// `seq` (every stored cell NULL) and delete its history. Returns the
+    /// versions deleted. Live reads keyed on its old cells learn it left
+    /// through `gone`, as for an eviction.
+    async fn tombstone(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+    ) -> Result<u64, Error> {
+        if let Some(image) = self.current_image(&table.stored, row, key).await? {
+            self.gone.borrow_mut().push(image);
+        }
+        let nulls: String = self
+            .physical()
+            .tables
+            .get(&table.stored)
+            .unwrap_or(table)
+            .stored()
+            .map(|column| format!(", {} = NULL", quote(&column.stored)))
+            .collect();
+        let id = row.0.as_bytes().to_vec();
+        self.exec(
+            &format!(
+                "UPDATE {} SET _clock = ?1, _writer = ?2, _base = NULL, _touched = NULL, \
+                 _state = {}{nulls} WHERE id = ?3 AND _branch = ?4",
+                quote(&table.stored),
+                STATE_DELETED | STATE_NO_CONTENT | STATE_PURGED,
+            ),
+            crate::storage::params![
+                self.own_pos(seq).t(),
+                self.own_writer_at(seq),
+                id.clone(),
+                key
+            ],
+        )
+        .await
+        .map_err(storage)?;
+        self.forget_current(&table.stored, row, key);
+        let deleted = self
+            .exec(
+                &format!(
+                    "DELETE FROM {} WHERE id = ?1 AND _branch = ?2",
+                    quote(&format!("{}__h", table.stored))
+                ),
+                crate::storage::params![id, key],
+            )
+            .await
+            .map_err(storage)?;
+        self.changed
+            .borrow_mut()
+            .push((table.stored.clone(), row, key.to_vec()));
+        Ok(deleted as u64)
     }
 
     /// Stored table `table`'s name in the current schema, for messages.
@@ -314,21 +530,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// that authors a text-merging column (its merge would find no base
     /// and overwrite every edit since, `INV-HIST-24`), or one whose chunked
     /// values travel as edits or trees over a version (SPEC 19.4, 19.8).
-    /// Other writes apply per cell, as on a latest-only table.
+    /// Other writes apply per cell, as on a latest-only table. Only a row
+    /// whose current version carries [`STATE_HISTORY_DROPPED`] is checked:
+    /// no other row of a table that keeps full history misses a version.
     pub(crate) async fn refuse_truncated_bases(
         &self,
         probes: &[BaseProbe],
         built: &HashMap<(String, RowUuid, Vec<u8>), Built>,
     ) -> Result<(), Error> {
-        if probes.is_empty() || !self.has_row_history().await? {
-            return Ok(());
-        }
         let view = self.stored_view();
         for probe in probes {
             let (table, row) = (probe.table.as_str(), probe.row);
-            let Some(floor) = self.history_floor(table, row).await? else {
-                continue;
-            };
             let merges = view.table(table).ok().is_some_and(|declared| {
                 probe.columns.iter().any(|name| {
                     declared
@@ -339,22 +551,39 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if !merges && !probe.chunked {
                 continue;
             }
+            // Only a row whose history was truncated can miss a base: its
+            // current version carries the sticky bit, checked first so
+            // that every other row reads nothing more.
+            let mut keys: Vec<&Vec<u8>> = probe.keys.iter().collect();
+            keys.extend(probe.proof.as_ref().map(|(key, _)| key));
+            keys.sort();
+            keys.dedup();
+            let mut dropped = Vec::new();
+            for key in keys {
+                if self
+                    .current_state(table, row, key)
+                    .await?
+                    .is_some_and(|(_, state)| state & STATE_HISTORY_DROPPED != 0)
+                {
+                    dropped.push(key.clone());
+                }
+            }
+            if dropped.is_empty() {
+                continue;
+            }
             // A merge falls back on the lowest version the writer's chain
-            // names, which may be below the floor though the write's own
-            // base (an earlier write of its writer, accepted since) is not.
+            // names, which may be gone though the write's own base (an
+            // earlier write of its writer, accepted since) is not.
             let mut based: Vec<(Vec<u8>, u64)> = Vec::new();
-            for key in &probe.keys {
+            for key in probe.keys.iter().filter(|key| dropped.contains(key)) {
                 if let Some(on) = built.get(&(table.to_owned(), row, key.clone())) {
-                    // A link of the chain accepted before the truncation
-                    // superseded the chain's first version, which is then
-                    // gone too: checking that version covers both.
                     let lowest = self.chain_floor((table, row, key), *on).await?;
                     based.push((key.clone(), lowest));
                 }
             }
-            based.extend(probe.proof.clone());
+            based.extend(probe.proof.clone().filter(|(key, _)| dropped.contains(key)));
             for (key, seq) in based {
-                if seq < floor && !self.holds_version(table, row, &key, seq).await? {
+                if !self.holds_version(table, row, &key, seq).await? {
                     return Err(base_truncated(&self.table_name(table), row, seq));
                 }
             }
@@ -421,15 +650,4 @@ fn written_columns(write: &crate::db::sync::WireWrite) -> impl Iterator<Item = &
         .into_iter()
         .flat_map(|cells| cells.keys())
         .chain(created.into_iter().flat_map(|created| created.keys()))
-}
-
-/// Record that `_jazz_row_history` was just created on `conn`.
-fn row_history_created<Driver: SqlConnection + Send>(
-    conn: &crate::storage::Storage<Driver>,
-    known: &std::cell::Cell<Option<Known>>,
-) {
-    known.set(Some(Known {
-        holds: true,
-        rollbacks: crate::values::rollbacks(conn),
-    }));
 }

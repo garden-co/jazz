@@ -31,9 +31,9 @@ use tower_http::trace::TraceLayer;
 use crate::server::{MAX_CATALOGUE_REQUEST_BODY_BYTES, ServerState};
 
 use http::{
-    admin_subscription_introspection_handler, health_handler, internal_shutdown_handler,
-    migration_graph_handler, publish_bundle_handler, published_bundles_handler, schema_handler,
-    schema_hashes_handler, truncate_history_handler,
+    admin_subscription_introspection_handler, erase_rows_handler, health_handler,
+    internal_shutdown_handler, migration_graph_handler, publish_bundle_handler,
+    published_bundles_handler, schema_handler, schema_hashes_handler, truncate_history_handler,
 };
 use utils::parse_app_id_param;
 pub(crate) use websocket::WebSocketAdmissionState;
@@ -113,6 +113,7 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
         )
         .route("/migrations/graph", get(migration_graph_handler))
         .route("/history/truncate", post(truncate_history_handler))
+        .route("/rows/erase", post(erase_rows_handler))
         .route(
             "/introspection/subscriptions",
             get(admin_subscription_introspection_handler),

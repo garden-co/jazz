@@ -7284,13 +7284,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// A store or drop of `(table, row, key)`: a batch read of it is stale.
-    fn forget_current(&self, table: &str, row: RowUuid, key: &[u8]) {
+    pub(crate) fn forget_current(&self, table: &str, row: RowUuid, key: &[u8]) {
         if let Some(batch) = self.current_batch.borrow_mut().as_mut() {
             batch.remove(&(table.to_owned(), row, key.to_vec()));
         }
     }
 
-    async fn current_image(
+    pub(crate) async fn current_image(
         &self,
         table: &str,
         row: RowUuid,

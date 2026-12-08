@@ -348,23 +348,62 @@ pub(super) async fn publish_bundle_handler(
 pub(super) async fn truncate_history_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(request): Json<crate::portable::history::TruncateHistoryRequest>,
+    Json(request): Json<crate::portable::history::RowsRequest>,
 ) -> Response {
-    use crate::portable::history::{TruncateHistoryResponse, refusal_status};
-    if let Err(response) = require_admin(&state, &headers) {
-        return response;
-    }
-    let Some(runtime) = state.runtime_for_client() else {
-        return error_response(
+    let runtime = match admin_runtime(&state, &headers) {
+        Ok(runtime) => runtime,
+        Err(response) => return response,
+    };
+    rows_answer(
+        runtime
+            .truncate_history(request.table.clone(), request.rows())
+            .await
+            .map(|result| result.map(Into::into)),
+    )
+}
+
+/// `jazz.eraseRows`: for the app's backend only (the admin secret). Erases
+/// the listed rows (SPEC 4 §4.11); see [`crate::portable::history`].
+pub(super) async fn erase_rows_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<crate::portable::history::RowsRequest>,
+) -> Response {
+    let runtime = match admin_runtime(&state, &headers) {
+        Ok(runtime) => runtime,
+        Err(response) => return response,
+    };
+    rows_answer(
+        runtime
+            .erase_rows(request.table.clone(), request.rows())
+            .await
+            .map(|result| result.map(Into::into)),
+    )
+}
+
+/// The runtime an admin request runs on: refused unless its secret holds
+/// and the app's runtime is running.
+#[allow(clippy::result_large_err)]
+fn admin_runtime(
+    state: &Arc<ServerState>,
+    headers: &HeaderMap,
+) -> Result<crate::server::ServerRuntimeHandle, Response> {
+    require_admin(state, headers)?;
+    state.runtime_for_client().ok_or_else(|| {
+        error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorResponse::internal("the app's runtime is not running"),
-        );
-    };
-    match runtime
-        .truncate_history(request.table.clone(), request.rows())
-        .await
-    {
-        Ok(Ok(truncation)) => Json(TruncateHistoryResponse::from(truncation)).into_response(),
+        )
+    })
+}
+
+/// The answer to a truncation or erasure.
+fn rows_answer(
+    result: Result<Result<crate::portable::history::RowsResponse, jazz::db::Error>, String>,
+) -> Response {
+    use crate::portable::history::refusal_status;
+    match result {
+        Ok(Ok(response)) => Json(response).into_response(),
         Ok(Err(error)) => {
             let status = StatusCode::from_u16(refusal_status(&error))
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -380,6 +419,7 @@ pub(super) async fn truncate_history_handler(
         ),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::super::create_router;

@@ -35,6 +35,7 @@ export {
   type DeviceAccountsAnswer,
   type DeviceAccountsOption,
   type HistoryTruncation,
+  type RowErasure,
   acceptDeviceAccounts,
   type WsLikeSocket,
   type InspectEvent,

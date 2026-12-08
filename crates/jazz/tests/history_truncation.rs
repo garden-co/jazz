@@ -1,6 +1,7 @@
 //! Truncating a row's history (SPEC 4 §4.10, `Db::truncate_history`): the
-//! authority keeps each listed row's current version on every branch and
-//! deletes every version it superseded. Writes that need the removed
+//! authority gives each listed row a new version with its current content
+//! on every branch, keeps the version that one supersedes, and deletes
+//! every older one. Writes that need the removed
 //! versions (a text merge or a chunked edit over one) are refused with
 //! `base_truncated`; plain writes apply as on a latest-only table; a
 //! replica that resumes from before the truncation still loses a row that
@@ -196,10 +197,10 @@ fn history_rows(path: &Path, id: RowUuid) -> i64 {
 }
 
 /// Alice edits two notes four times each on the authority, then the app's
-/// backend truncates the history of the first. That row keeps its current
-/// version and loses every superseded one; the other keeps all of its
-/// history. Both read as before, and an id the table never held is
-/// skipped.
+/// backend truncates the history of the first. That row keeps only the
+/// version the truncation's own version supersedes (its content now); the
+/// other keeps all of its history. Both read as before, and an id the
+/// table never held is skipped.
 #[test]
 fn truncation_keeps_the_current_version_and_drops_the_rest() {
     let dir = tempfile::tempdir().unwrap();
@@ -217,7 +218,7 @@ fn truncation_keeps_the_current_version_and_drops_the_rest() {
 
     assert_eq!(truncation.rows, [row(1)]);
     assert_eq!(truncation.versions_deleted, 3);
-    assert_eq!(history_rows(&path, row(1)), 0);
+    assert_eq!(history_rows(&path, row(1)), 1);
     assert_eq!(history_rows(&path, row(2)), 3);
     assert_eq!(
         read(&db, None),
@@ -246,43 +247,50 @@ fn truncation_releases_the_chunks_only_removed_versions_referenced() {
     assert_eq!(read(&db, None)[0].1, large("y"));
 }
 
-/// The record a truncation leaves is `row-history-v1`: its DDL is pinned
-/// here, so a change to it is a deliberate, versioned encoding change.
+/// A truncation is a write of its own: the row's current version moves to
+/// the truncation's position, has no content of its own, and is marked as
+/// one whose history was cut, a mark the row's later versions carry. No
+/// other table records it.
 #[test]
-fn row_history_encoding_is_pinned() {
+fn a_truncation_writes_a_marked_version_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority.sqlite");
     let db = authority_at(&path);
     insert(&db, row(1), "a", "0");
     set(&db, row(1), "cursor", "1");
     let truncation = block_on(db.truncate_history("notes", &[row(1)])).unwrap();
-    drop(db);
+    let state = || -> (i64, i64) {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT stored_tbl FROM _jazz_names WHERE tbl = 'notes' AND col = '' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.query_row(
+            &format!("SELECT _clock, _state FROM \"{stored}\" WHERE id = ?1"),
+            [row(1).0.as_bytes().to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let (clock, marked) = state();
+    assert_eq!(clock as u64, truncation.at, "at the truncation's position");
+    // No content of its own (1), history dropped (16).
+    assert_eq!(marked, 1 | 16);
 
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let ddl: Vec<String> = conn
-        .prepare("SELECT sql FROM sqlite_master WHERE tbl_name = '_jazz_row_history'")
+    set(&db, row(1), "cursor", "2");
+    assert_eq!(state().1, 16, "a later content version keeps the mark");
+    let tables: i64 = rusqlite::Connection::open(&path)
         .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(
-        ddl,
-        [
-            "CREATE TABLE _jazz_row_history (tbl TEXT NOT NULL, id BLOB NOT NULL, floor INTEGER NOT NULL, erased INTEGER, op BLOB NOT NULL, PRIMARY KEY (tbl, id)) WITHOUT ROWID",
-        ]
-    );
-    let (id, floor, erased, op): (Vec<u8>, i64, Option<i64>, Vec<u8>) = conn
         .query_row(
-            "SELECT id, floor, erased, op FROM _jazz_row_history",
+            "SELECT count(*) FROM sqlite_master WHERE name = '_jazz_row_history'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(id, row(1).0.as_bytes().to_vec());
-    assert_eq!(floor as u64, truncation.floor);
-    assert_eq!(erased, None);
-    assert_eq!(op, truncation.op.to_vec());
+    assert_eq!(tables, 0);
 }
 
 /// Only the authority holds the history a truncation removes: a replica
@@ -511,7 +519,11 @@ fn truncation_deletes_text_merge_as_sent_copies() {
     block_on(server.tick()).unwrap();
     block_on(server.truncate_history("notes", &[row(1)])).unwrap();
 
-    assert_eq!(stored_bodies(&server_path, row(1)), [" and more"]);
+    // The current version and the one it supersedes, kept as a base.
+    assert_eq!(
+        stored_bodies(&server_path, row(1)),
+        [" and more", " and more"]
+    );
 }
 
 /// Every `body` stored for `notes` row `id`, current and in history,
@@ -544,11 +556,10 @@ fn stored_bodies(path: &Path, id: RowUuid) -> Vec<String> {
 /// A row of a table with `branchBy` is read on a branch view over a frozen
 /// base from the base's history (SPEC 11 §11.3), so truncating it would
 /// make the draft lose the row: such a table is refused, as a latest-only
-/// table refuses `branchBy` (SPEC 4 §4.9). So is a system table, and a
-/// call with more ids than one transaction should hold.
+/// table refuses `branchBy` (SPEC 4 §4.9). So is a system table. Any
+/// number of ids goes, in one transaction.
 #[test]
-fn unsupported_tables_and_oversized_calls_are_refused() {
-    use jazz::db::MAX_TRUNCATED_ROWS;
+fn unsupported_tables_are_refused_and_any_number_of_rows_goes() {
     let dir = tempfile::tempdir().unwrap();
     let branched = compile_schema(&Schema::from([(
         TableName::new("todos"),
@@ -586,9 +597,13 @@ fn unsupported_tables_and_oversized_calls_are_refused() {
     assert!(error.message.contains("system table"), "{}", error.message);
     let error = block_on(db.truncate_history("missing", &[row(1)])).expect_err("unknown");
     assert_eq!(error.code, ErrorCode::Schema);
-    let ids = vec![row(1); MAX_TRUNCATED_ROWS + 1];
-    let error = block_on(db.truncate_history("notes", &ids)).expect_err("too many ids");
-    assert_eq!(error.code, ErrorCode::Query);
+    for n in 1..=200u8 {
+        insert(&db, row(n), "a", "0");
+    }
+    block_on(db.tick()).unwrap();
+    let ids: Vec<RowUuid> = (1..=200u8).map(row).collect();
+    let truncation = block_on(db.truncate_history("notes", &ids)).unwrap();
+    assert_eq!(truncation.rows.len(), 200);
 }
 
 /// Keyed fanout to sessions, at the authority's next tick, reads the
@@ -685,9 +700,8 @@ fn a_resend_after_a_truncation_is_not_applied_again() {
     assert_eq!(read(&bob, None)[0].1, "server");
 }
 
-/// A serializable transaction that read a row is unaffected by a
-/// truncation alone (it keeps the version the transaction read), and
-/// conflicts as usual when the row also changed.
+/// A truncation is a write: a serializable transaction that read the row
+/// before it conflicts, as across any write of the row.
 #[test]
 fn a_serializable_transaction_across_a_truncation() {
     use jazz::tools::OpenTransactionId;
@@ -714,9 +728,10 @@ fn a_serializable_transaction_across_a_truncation() {
         block_on(db.commit_serializable_handle(open))
     };
 
-    attempt(false).unwrap();
-    let error = attempt(true).expect_err("the row changed");
-    assert_eq!(error.code, ErrorCode::TransactionConflict, "{error:?}");
+    for change in [false, true] {
+        let error = attempt(change).expect_err("the row was written");
+        assert_eq!(error.code, ErrorCode::TransactionConflict, "{error:?}");
+    }
 }
 
 /// An encrypted text-merge column's current cells may derive from merge
@@ -762,7 +777,7 @@ fn a_table_with_an_encrypted_text_column_is_refused() {
     );
 }
 
-// ---- the pinned store -------------------------------------------------------
+// ---- a beta.8 store ---------------------------------------------------------
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -771,50 +786,11 @@ const FIXTURE: &str = concat!(
 /// SHA-256 of the decoded SQLite file.
 const FIXTURE_SHA256: &str = "0f43edc9534d7587f6af30fcb1652ff3717146baf06a563388763a5abbf50423";
 
-/// Writes `fixtures/row-history-v1/` when
-/// `JAZZ_WRITE_ROW_HISTORY_CORPUS=1`: an authority whose note 1 was
-/// updated twice and then had its history truncated. Run once; a change
-/// to `row-history-v1` adds a new fixture beside it.
+/// A store a beta.8 authority truncated, which recorded the truncation in
+/// `_jazz_row_history`, reopens: the table goes, the rows read as before,
+/// and the row truncated then is truncated again like any other.
 #[test]
-#[ignore = "#1787: manual corpus producer; run once per row-history encoding"]
-fn produce_row_history_corpus_v1() {
-    use sha2::Digest;
-    use std::io::Write;
-    assert_eq!(
-        std::env::var("JAZZ_WRITE_ROW_HISTORY_CORPUS").as_deref(),
-        Ok("1"),
-        "set JAZZ_WRITE_ROW_HISTORY_CORPUS=1 to write the pinned store"
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("server.sqlite");
-    {
-        let db = authority_at(&path);
-        insert(&db, row(1), "a", "0");
-        set(&db, row(1), "cursor", "1");
-        set(&db, row(1), "cursor", "2");
-        insert(&db, row(2), "b", "0");
-        set(&db, row(2), "cursor", "1");
-        block_on(db.truncate_history("notes", &[row(1)])).unwrap();
-    }
-    let bytes = std::fs::read(&path).unwrap();
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    gz.write_all(&bytes).unwrap();
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
-    std::fs::create_dir_all(Path::new(FIXTURE).parent().unwrap()).unwrap();
-    std::fs::write(FIXTURE, encoded).unwrap();
-    let digest: String = sha2::Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    println!("sha256 {digest}");
-}
-
-/// The pinned `row-history-v1` store reopens with its record intact: the
-/// truncated row lists only its kept version, the other row its whole
-/// history, and a later truncation raises the recorded floor.
-#[test]
-fn the_pinned_row_history_store_reopens() {
+fn a_beta_8_store_with_a_row_history_table_reopens_without_it() {
     use base64::Engine;
     use sha2::Digest;
     use std::io::Read;
@@ -830,23 +806,21 @@ fn the_pinned_row_history_store_reopens() {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    assert_eq!(digest, FIXTURE_SHA256, "the row-history-v1 store is pinned");
+    assert_eq!(digest, FIXTURE_SHA256, "the beta.8 store is pinned");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.sqlite");
     std::fs::write(&path, bytes).unwrap();
-    let floor_of = |path: &Path| -> i64 {
-        rusqlite::Connection::open(path)
-            .unwrap()
-            .query_row(
-                "SELECT floor FROM _jazz_row_history WHERE id = ?1",
-                [row(1).0.as_bytes().to_vec()],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    let pinned_floor = floor_of(&path);
 
     let db = authority_at(&path);
+    let tables: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = '_jazz_row_history'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
     assert_eq!(history_rows(&path, row(1)), 0);
     assert_eq!(history_rows(&path, row(2)), 1);
     assert_eq!(
@@ -854,9 +828,10 @@ fn the_pinned_row_history_store_reopens() {
         [("a".into(), "2".into(), "hello".into())]
     );
     set(&db, row(1), "cursor", "3");
+    block_on(db.tick()).unwrap();
+    // The set superseded the version beta.8 left; the truncation keeps the
+    // set's version as its base and deletes that one.
     let again = block_on(db.truncate_history("notes", &[row(1)])).unwrap();
     assert_eq!(again.versions_deleted, 1);
-    drop(db);
-    assert!(floor_of(&path) > pinned_floor);
-    assert_eq!(floor_of(&path) as u64, again.floor);
+    assert_eq!(history_rows(&path, row(1)), 1);
 }
