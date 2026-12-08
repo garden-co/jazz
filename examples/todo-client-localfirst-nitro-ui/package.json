@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "relay:android": "pnpm --filter jazz-rn build:relay:android && pnpm --filter jazz-nitro-ui stage",
-    "relay:ios": "pnpm --filter jazz-rn build:relay:ios && pnpm --filter jazz-nitro-ui stage",
+    "relay:android": "pnpm -C ../.. --filter jazz-rn build:relay:android && pnpm -C ../.. --filter jazz-nitro-ui stage",
+    "relay:ios": "pnpm -C ../.. --filter jazz-rn build:relay:ios && pnpm -C ../.. --filter jazz-nitro-ui stage",
     "prepare:native": "nitro-ui prepare",
     "start": "nitro-ui start",
     "ios": "nitro-ui ios",
@@ -14,16 +14,16 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "jazz-nitro-ui": "workspace:*",
-    "jazz-tools": "workspace:*",
+    "jazz-nitro-ui": "link:../../crates/jazz-nitro-ui",
+    "jazz-tools": "link:../../packages/jazz-tools",
     "nitro-ui-cli": "0.4.0",
     "nitro-ui-core": "0.4.0",
     "nitro-ui-renderer": "0.4.0",
     "react": "19.3.0"
   },
   "devDependencies": {
-    "@types/react": "19.2.14",
+    "@types/react": "19.3.0",
     "tsx": "^4.0.0",
-    "typescript": "catalog:default"
+    "typescript": "6.0.2"
   }
 }

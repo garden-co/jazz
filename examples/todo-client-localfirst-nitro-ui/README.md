@@ -16,19 +16,20 @@ NitroUI renders React to native views on Hermes, without React Native. Jazz runs
     "bundler": { "plugins": ["jazz-nitro-ui/bundler"] }
   }
   ```
-  The plugin leaves Jazz's browser runtime (WASM and its telemetry) out of the bundle. It also resolves React and NitroUI's packages from the app, so a monorepo can't bundle a second copy.
+  The plugin leaves Jazz's browser runtime (WASM and its telemetry) out of the bundle. It also resolves React and NitroUI's packages from the app, so a monorepo can't bundle a second copy. It also resolves `jazz-nitro-ui` from the app, since `jazz-tools` loads it without declaring it.
 - Import from `jazz-tools/nitro-ui`.
 
 ## Run it
 
-Inside this repository, `jazz-nitro-ui` takes the relay from a local build:
+Inside this repository, the app is installed on its own, not as part of Jazz's pnpm workspace: NitroUI's toolchain (React 19.3, its own bundler) would otherwise move dependencies the rest of the repository shares. It links `jazz-tools` and `jazz-nitro-ui` from the repository, and `jazz-nitro-ui` takes the relay from a local build:
 
 ```bash
-pnpm install
+pnpm install          # at the repository root
 pnpm --filter jazz-tools build
-# Build Jazz's native relay for the platform you run, and stage it into jazz-nitro-ui:
-pnpm --filter todo-client-localfirst-nitro-ui relay:android   # or relay:ios (on a Mac)
 cd examples/todo-client-localfirst-nitro-ui
+pnpm install          # this app's own dependencies
+# Build Jazz's native relay for the platform you run, and stage it into jazz-nitro-ui:
+pnpm relay:android    # or pnpm relay:ios (on a Mac)
 pnpm prepare:native   # nitro-ui prepare: generates the module's bindings, links native modules
 pnpm android          # or pnpm ios
 ```

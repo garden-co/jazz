@@ -8,6 +8,9 @@ packages:
   - examples/*/apps/*
   - examples/docs/*
   - "!examples/docs/todo-client-localfirst-expo"
+  # A NitroUI app, installed on its own: NitroUI's toolchain (React 19.3, its
+  # Vite-based bundler) would otherwise move shared peers across the workspace.
+  - "!examples/todo-client-localfirst-nitro-ui"
   - dev/stress-tests/*
   - "!dev/stress-tests/stress-test-expo"
   - dev/local-telemetry/web
@@ -60,11 +63,6 @@ overrides:
   "miniflare@4.20260730.0>workerd": 1.20261129.1
   react: 19.2.4
   react-dom: 19.2.4
-  # NitroUI's renderer pins React 19.3.0 (react-reconciler 0.34 needs it), so
-  # its example app gets that React rather than the workspace's.
-  "todo-client-localfirst-nitro-ui>react": 19.3.0
-  "nitro-ui-renderer>react": 19.3.0
-  "react-reconciler@0.34.0>react": 19.3.0
 
 patchedDependencies:
   playwright-core@1.58.2: patches/playwright-core@1.58.2.patch

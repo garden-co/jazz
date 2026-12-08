@@ -11,16 +11,17 @@
 // bundled at all. This plugin replaces both with a module that throws a clear
 // error if anything ever loads it.
 //
-// It also resolves React and NitroUI's own packages from the app, wherever
-// they are imported. React hooks and NitroUI's native views work only with a
-// single copy of each, and a package manager may give jazz-tools its own copy
-// (pnpm does for linked workspace packages, as in Jazz's examples).
+// It also resolves React, NitroUI's own packages and jazz-nitro-ui from the
+// app, wherever they are imported. React hooks and NitroUI's native views work
+// only with a single copy of each, and a package manager may give jazz-tools
+// its own copy (pnpm does for linked packages, as in Jazz's example). jazz-tools
+// imports jazz-nitro-ui without declaring it, so strict installs need this too.
 
 import { join } from "node:path";
 
 const PREFIX = "\0jazz-nitro-ui:unsupported:";
 const BROWSER_RUNTIME = /^(@opentelemetry\/|jazz-wasm(\/|$))/;
-const SINGLETONS = /^(react|nitro-core|nitro-ui-[a-z-]+)(\/|$)/;
+const SINGLETONS = /^(react|nitro-core|nitro-ui-[a-z-]+|jazz-nitro-ui)(\/|$)/;
 
 /** @type {import("nitro-ui-bundler").BundlerPluginFactory} */
 export default function jazzNitroUI(context) {
