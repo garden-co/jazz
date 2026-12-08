@@ -19495,7 +19495,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
                     for op in &prepared {
-                        inner.apply_as(op, who, seq, None, Some(retention)).await?;
+                        let applied = inner.apply_as(op, who, seq, None, Some(retention)).await;
+                        // What the write's text merges derived (a spliced
+                        // value, a consolidation's new nodes) is bound by
+                        // the write itself. Kept, a later write of a value
+                        // over the same tree would store those nodes again,
+                        // and every later bind would scan them.
+                        inner.clear_derived();
+                        applied?;
                     }
                     // Encrypted text cells whose merge decision said
                     // "merge" get their marks with the writes (E2EE §5.7).
