@@ -537,6 +537,13 @@ struct Owner<
     /// Tests: the next catalogue reload after a commit fails.
     #[cfg(all(test, feature = "native"))]
     fail_next_reload: bool,
+    /// Whether the provisional stage's marker is stored (or the stage is
+    /// decided), checked before each tick while not
+    /// ([`crate::portable::encryption_settings::mark_provisional`]).
+    provisional_marked: std::cell::Cell<bool>,
+    /// Tests: every stage lock fails, as a failed write.
+    #[cfg(test)]
+    fail_stage_lock: bool,
 }
 
 /// How many sync sessions open per [`RECONNECT_WINDOW`] while the sessions
@@ -1210,6 +1217,10 @@ impl Transport for SessionTransport {
     fn features(&self) -> jazz::wire::WireFeatures {
         self.0.features.get()
     }
+
+    fn features_known(&self) -> bool {
+        true
+    }
 }
 
 /// What the store's catalogue admitted, read from its rows (see
@@ -1531,6 +1542,9 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             stage_lock_checked,
             #[cfg(all(test, feature = "native"))]
             fail_next_reload: false,
+            provisional_marked: std::cell::Cell::new(false),
+            #[cfg(test)]
+            fail_stage_lock: false,
         })
     }
 
@@ -1783,6 +1797,21 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         self.db.set_encryption_stages(settings.stages());
     }
 
+    /// While the encryption stage is provisional (none stored), store its
+    /// marker before the tick that could accept the app's first E2EE row,
+    /// so a lock that the core stops before writing is made when it reopens.
+    fn mark_provisional_stage(&self) {
+        if self.provisional_marked.get() || self.stage_lock_checked.get().is_none() {
+            return;
+        }
+        match crate::portable::encryption_settings::mark_provisional(&self.db) {
+            Ok(marked) => self.provisional_marked.set(marked),
+            Err(error) => {
+                tracing::warn!(%error, "marking the encryption stage provisional failed");
+            }
+        }
+    }
+
     /// While the encryption stage is provisional (none stored), lock it in
     /// once the app holds its first E2EE row, after a tick that accepted
     /// rows ([`crate::portable::encryption_settings::lock_at_first_row`]):
@@ -1796,7 +1825,18 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             return;
         }
         self.stage_lock_checked.set(Some(through));
-        match crate::portable::encryption_settings::lock_at_first_row(&self.db) {
+        #[cfg(test)]
+        let locked = if self.fail_stage_lock {
+            Err(jazz::db::Error::new(
+                jazz::db::ErrorCode::Storage,
+                "the stage lock failed (test)",
+            ))
+        } else {
+            crate::portable::encryption_settings::lock_at_first_row(&self.db)
+        };
+        #[cfg(not(test))]
+        let locked = crate::portable::encryption_settings::lock_at_first_row(&self.db);
+        match locked {
             Ok(Some(settings)) => self.set_encryption_settings(settings),
             Ok(None) => {}
             Err(error) => {
@@ -1986,6 +2026,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             self.encryption_stage_checked = stage_version;
             self.end_sessions_too_old_for_encryption_stage();
         }
+        self.mark_provisional_stage();
         start_tick(self.sessions.values().map(|session| &*session.queues));
         let started = Instant::now();
         let ticked = block_on(self.db.tick());

@@ -337,6 +337,14 @@ pub trait Transport {
     fn features(&self) -> crate::wire::WireFeatures {
         crate::wire::FEATURE_NONE
     }
+    /// Whether [`Self::features`] reports what the link negotiated, rather
+    /// than none for want of knowing (see
+    /// [`crate::wire::WireTransport::features_known`]). False by default:
+    /// a transport that never reports its features is not read as an
+    /// upstream that predates one ([`Db::upstream_sends_encryption_stage`]).
+    fn features_known(&self) -> bool {
+        false
+    }
 }
 
 /// An in-process link (a worker and its tab, or tests): each side's sends
@@ -359,6 +367,10 @@ impl Transport for InProcess {
     /// Both ends run this build.
     fn features(&self) -> crate::wire::WireFeatures {
         crate::wire::current_wire_features()
+    }
+
+    fn features_known(&self) -> bool {
+        true
     }
 }
 
@@ -603,6 +615,10 @@ impl<W: WireTransport> Transport for WireTransportAdapter<W> {
 
     fn features(&self) -> crate::wire::WireFeatures {
         self.wire.features()
+    }
+
+    fn features_known(&self) -> bool {
+        self.wire.features_known()
     }
 }
 
@@ -15038,8 +15054,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return None;
         }
         let transport = client.port.transport.borrow();
-        let features = transport.as_ref()?.borrow().features();
-        Some(features & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
+        let transport = transport.as_ref()?.borrow();
+        // A link that never reported its features says nothing either way.
+        if !transport.features_known() {
+            return None;
+        }
+        Some(transport.features() & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
     }
 
     /// Counts the changes of [`Db::encryption_stage`], from 0, so a caller
@@ -17305,15 +17325,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// The encryption stage this store tells its sessions: the one it
     /// holds; with none, `Accept` on an authority with no upstream (what a
     /// stage never set means, so a client waiting for its core's stage is
-    /// never left waiting), and nothing on a replica or relay, which passes
-    /// on only what its upstream sent.
+    /// never left waiting), and on a replica or relay whose upstream link
+    /// was welcomed without [`crate::wire::FEATURE_ENCRYPTION_STAGE`] (an
+    /// upstream that will send none, which its own clients read as
+    /// `Accept`); otherwise nothing, so a replica or relay passes on only
+    /// what its upstream sent.
     fn stages_to_tell(&self) -> Option<crate::protocol::EncryptionStages> {
         let inner = self.inner.without_overlay();
         if let Some(stages) = inner.encryption_stage.borrow().clone() {
             return Some(stages);
         }
-        inner
-            .publishes_catalogue()
+        (inner.publishes_catalogue() || self.upstream_sends_encryption_stage() == Some(false))
             .then(|| crate::protocol::EncryptionStage::Accept.into())
     }
 

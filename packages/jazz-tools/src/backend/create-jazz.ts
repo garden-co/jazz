@@ -492,14 +492,18 @@ export interface CreateJazzOptions {
      *   accepted before stays valid, and existing account and space keys
      *   stay classical until they rotate. A device that hadn't published
      *   before then is frozen: keys it publishes later never count, nothing
-     *   new is sealed to it, and it can't write key records or approvals.
-     *   Remove it and enroll it again (it reports `device-frozen`).
+     *   new is sealed to it, it can't write key records, approvals or
+     *   rotations, and it can't be removed. It reports `device-frozen`. The
+     *   account's next read on another device moves the account to a new key
+     *   without it; the frozen device then finds it is no longer active,
+     *   wipes its keys and enrolls again as a new device (`"reenrolled"`),
+     *   for another device to approve.
      *
      * Keys and data delivered before the account moved to an X-Wing-only key
      * stay as strong as X25519, and a space's current key stays so until the
      * space rotates after its members' accounts have moved.
      * `jazz.encryption.keyCounts()` counts the active devices and how many
-     * have published, from verified key rows.
+     * have published, replaying each account's public records.
      *
      * There is no single default: a new encrypting app's core serves as
      * `"accept"` until its first E2EE row (its first user), and locks in
@@ -516,10 +520,11 @@ export interface CreateJazzOptions {
      * `"unpublished-only"` < `"refuse"`): a backend that starts with a less
      * strict value, such as a stale deploy or a preview, leaves the stricter
      * one in force and warns. To keep older clients on a remote core, set
-     * `"accept"` before the app's first user signs in, or call
-     * `jazz.encryption.setClassicalKeys("accept")`. Lowering it never
-     * re-judges history: what was accepted under a stricter stage keeps that
-     * stage's rules.
+     * `"accept"` before the app's first user signs in. Once the core has
+     * stored a stricter setting, lowering it
+     * (`jazz.encryption.setClassicalKeys("accept")`) doesn't let older
+     * releases back in. Lowering never re-judges history: what was accepted
+     * under a stricter stage keeps that stage's rules.
      *
      * Not to be confused with `deviceAccounts.classicalKeys`, which takes the
      * same values for device-account sign-in: this one governs end-to-end
@@ -773,17 +778,23 @@ export interface Jazz {
      * How many active devices have published their post-quantum keys, and the
      * core's current `encryption.classicalKeys`. Counts only: nothing about who.
      *
-     * The core verifies each device's key rows (signatures, the order they
-     * were accepted in, and the `"refuse"` cut), but doesn't replay each
-     * account in full. Where the two could disagree, the counts show more
-     * devices as unpublished, never fewer, so `unpublished: 0` is safe to act
-     * on.
+     * The core replays each account's public records as its clients do
+     * (signatures, approvals, removals, the order rows were accepted in and
+     * the stage each was accepted under), so a device counts only while the
+     * account's devices have it active, and as published only when both its
+     * post-quantum keys count. An account the core can't replay counts every
+     * device it names, none as published. With the right `environment`,
+     * `unpublished: 0` means no active device would be frozen by raising
+     * `classicalKeys`. The one thing the core can't check is the private
+     * half of a rotation, which only one of the account's own devices could
+     * get wrong; its clients then refuse the account until it's repaired.
      *
-     * A key row's signature binds the environment label the app's clients
-     * open it in, which the core doesn't store. This backend sends the label
-     * it opens the app in (`"dev"`); pass `environment` when your clients use
-     * another. Under a wrong label nothing verifies, and devices with key
-     * rows show as `unverified`, not as published.
+     * Signatures bind the environment label the app's clients open it in,
+     * which the core doesn't store. This backend sends the label it opens
+     * the app in (`"dev"`); pass `environment` when your clients use another.
+     * Under a wrong label no approval or key row verifies: only the device
+     * that started each account counts, as unpublished (`unverified` if it
+     * has key rows), never as published.
      */
     keyCounts(options?: { environment?: string }): Promise<EncryptionKeyCounts>;
     /**
@@ -1281,9 +1292,9 @@ export interface EncryptionKeyCounts {
   /** Those that didn't. */
   unpublished: number;
   /**
-   * Of the unpublished, those whose post-quantum key rows don't verify under
-   * the environment label sent: a wrong label (most of them at once), or rows
-   * their device didn't sign.
+   * Of the unpublished, those not frozen whose post-quantum key rows don't
+   * count under the environment label sent: a wrong label (most of them at
+   * once), or rows their device didn't sign.
    */
   unverified: number;
   /** The core's `encryption.classicalKeys`. */
@@ -1737,7 +1748,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   }
 
   /**
-   * `jazz.encryption.keyCounts()`: the core's counts, verified under the
+   * `jazz.encryption.keyCounts()`: the core's counts, replayed under the
    * environment label this backend opens the app in unless `environment`
    * names another, and the setting.
    */

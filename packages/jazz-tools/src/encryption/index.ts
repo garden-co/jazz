@@ -175,8 +175,11 @@ export type EncryptionReport =
   /**
    * Under `encryption.classicalKeys` `"refuse"`, this device hadn't published
    * its post-quantum keys before the stage began, and keys it publishes later
-   * never count. Nothing new is sealed to it, and it can't write key records
-   * or approvals. Remove it and enroll it again.
+   * never count. Nothing new is sealed to it, it can't write key records,
+   * approvals or rotations, and it can't be removed. The account's next read
+   * on another device moves the account to a new key without it; this device
+   * then finds it is no longer active, wipes its keys and enrolls again as a
+   * new device (`"reenrolled"`), for another device to approve.
    */
   | { type: "device-frozen"; deviceId: string }
   /** A new listener could not replay existing reports and will receive live reports. */

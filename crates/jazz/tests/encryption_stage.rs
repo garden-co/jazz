@@ -114,6 +114,10 @@ struct Pipe {
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     log: Option<Rc<RefCell<Vec<SyncMessage>>>>,
     features: WireFeatures,
+    /// Whether it reports `features` as known
+    /// ([`Transport::features_known`]); false, as a binding that never
+    /// reports them.
+    known: bool,
 }
 
 impl Transport for Pipe {
@@ -131,6 +135,10 @@ impl Transport for Pipe {
 
     fn features(&self) -> WireFeatures {
         self.features
+    }
+
+    fn features_known(&self) -> bool {
+        self.known
     }
 }
 
@@ -161,6 +169,12 @@ impl Link {
 }
 
 fn connect(server: &Db, client: &Db, features: WireFeatures) -> Link {
+    connect_reporting(server, client, features, true)
+}
+
+/// [`connect`], with the client side reporting its features as known or
+/// not.
+fn connect_reporting(server: &Db, client: &Db, features: WireFeatures, known: bool) -> Link {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let sent = Rc::new(RefCell::new(Vec::new()));
@@ -169,6 +183,7 @@ fn connect(server: &Db, client: &Db, features: WireFeatures) -> Link {
         inbound: down.clone(),
         log: None,
         features,
+        known,
     })));
     server
         .accept_subscriber(
@@ -177,6 +192,7 @@ fn connect(server: &Db, client: &Db, features: WireFeatures) -> Link {
                 inbound: up,
                 log: Some(sent.clone()),
                 features,
+                known: true,
             }),
             alice(),
         )
@@ -444,4 +460,108 @@ fn an_authority_with_no_stage_set_tells_accept_and_a_relay_waits_for_its_upstrea
     let _upstream = connect(&server, &relay, current_wire_features());
     pump(&[&server, &relay, &tab]);
     assert_eq!(tab_link.stages(), [refused]);
+}
+
+/// A relay whose upstream link was welcomed without the stage (a core that
+/// predates it, or a host that carries the upstream's frames itself and
+/// does not report its features) tells its own negotiated sessions
+/// `Accept`, which is what that upstream's silence means: a client waiting
+/// for a stage is not left waiting. Before the upstream's `Welcome` it
+/// tells nothing.
+///
+/// ```text
+/// authority ──(no stage feature)──► relay ──Stage: Accept──► alice's tab
+/// ```
+#[test]
+fn a_relay_whose_upstream_predates_the_stage_tells_accept() {
+    let server = authority();
+    server.set_encryption_stage(EncryptionStage::Refuse {
+        unpublished_from: 3,
+        from: 3,
+    });
+    let relay = open(0x03, alice());
+    let tab = open(0x04, alice());
+    block_on(tab.set_non_durable_client());
+    let tab_link = connect(&relay, &tab, current_wire_features());
+    let _upstream = connect(
+        &server,
+        &relay,
+        current_wire_features() & !FEATURE_ENCRYPTION_STAGE,
+    );
+    block_on(tab.tick()).unwrap();
+    block_on(relay.tick()).unwrap();
+    assert_eq!(relay.upstream_sends_encryption_stage(), None);
+    assert_eq!(
+        tab_link.stages(),
+        [],
+        "nothing before the upstream's Welcome"
+    );
+    pump(&[&server, &relay, &tab]);
+    assert_eq!(relay.upstream_sends_encryption_stage(), Some(false));
+    assert_eq!(relay.encryption_stage(), None, "it holds none");
+    assert_eq!(tab_link.stages(), [EncryptionStage::Accept]);
+    assert_eq!(tab.encryption_stage(), Some(EncryptionStage::Accept));
+}
+
+/// A stored stage this build cannot decode (a later encoding, damaged
+/// bytes) reads as `Refuse` with cuts at infinity, as an unknown stage
+/// does: the replica writes nothing classical and no verdict changes.
+#[test]
+fn an_undecodable_stored_stage_reads_as_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let open_alice = || {
+        block_on(Db::open_at(
+            config(0x02, alice()),
+            &path,
+            jazz::db::FileOptions::default(),
+        ))
+        .unwrap()
+    };
+    {
+        let server = authority();
+        server.set_encryption_stage(EncryptionStage::Accept);
+        let alice_db = open_alice();
+        let _link = connect(&server, &alice_db, current_wire_features());
+        pump(&[&server, &alice_db]);
+        assert_eq!(alice_db.encryption_stage(), Some(EncryptionStage::Accept));
+        block_on(alice_db.host_write("test_damage", async |conn| {
+            conn.execute_batch(
+                "UPDATE _jazz_meta SET v = x'ffffffffffffffffffffff' \
+                 WHERE k = 'encryption_stages.v1'",
+            )
+            .await
+            .map_err(|error| jazz::db::Error::new(jazz::db::ErrorCode::Storage, error.to_string()))
+        }))
+        .unwrap();
+    }
+    assert_eq!(
+        open_alice().encryption_stages(),
+        Some(
+            EncryptionStage::Refuse {
+                unpublished_from: u64::MAX,
+                from: u64::MAX,
+            }
+            .into()
+        )
+    );
+}
+
+/// A relay whose upstream link never reported its features (a binding
+/// that forgot to) is not taken for one whose upstream predates the stage:
+/// it tells its own sessions nothing, so a client behind it writes nothing
+/// as if told `accept`. Fails closed.
+#[test]
+fn a_relay_whose_upstream_never_reported_its_features_tells_nothing() {
+    let server = authority();
+    let relay = open(0x03, alice());
+    let tab = open(0x04, alice());
+    block_on(tab.set_non_durable_client());
+    let tab_link = connect(&relay, &tab, current_wire_features());
+    let _upstream = connect_reporting(&server, &relay, jazz::wire::FEATURE_NONE, false);
+    pump(&[&server, &relay, &tab]);
+    assert_eq!(relay.upstream_sends_encryption_stage(), None);
+    assert_eq!(tab_link.stages(), []);
+    assert_eq!(tab.encryption_stage(), None);
+    assert_eq!(tab.upstream_sends_encryption_stage(), Some(true));
 }

@@ -299,6 +299,10 @@ impl Transport for Recorded {
     fn features(&self) -> jazz::wire::WireFeatures {
         self.features
     }
+
+    fn features_known(&self) -> bool {
+        true
+    }
 }
 
 /// `client` connected to `server`; every frame either sends is recorded.
