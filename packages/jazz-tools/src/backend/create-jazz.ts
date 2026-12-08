@@ -1768,7 +1768,21 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         `createJazz: sending encryption.classicalKeys to the core failed (${answer.status}): ${text}`,
       );
     }
-    return (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys;
+    return coreEncryptionKeys((JSON.parse(text) as { classicalKeys: unknown }).classicalKeys);
+  }
+
+  /**
+   * The core's `encryption.classicalKeys` answer, if it is one this client
+   * knows. Any other value (a newer core's) is refused rather than compared,
+   * which would read as a lowered stage.
+   */
+  function coreEncryptionKeys(value: unknown): ClassicalKeys {
+    if (!CLASSICAL_KEYS_VALUES.includes(value)) {
+      throw new Error(
+        `createJazz: the core answered encryption.classicalKeys ${JSON.stringify(value)}, which this version of jazz-tools does not know; update jazz-tools`,
+      );
+    }
+    return value as ClassicalKeys;
   }
 
   /**
