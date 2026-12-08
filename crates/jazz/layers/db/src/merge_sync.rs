@@ -1240,12 +1240,15 @@ pub(crate) fn with_merges(
     }
     for message in &mut messages {
         if let SyncMessage::Rows {
-            images, extensions, ..
+            images,
+            merges: annotations,
+            fates,
+            ..
         } = message
-            && extensions.merges.is_empty()
-            && extensions.fates.is_empty()
+            && annotations.is_empty()
+            && fates.is_empty()
         {
-            extensions.merges.extend(
+            annotations.extend(
                 merges
                     .iter()
                     .filter(|merge| {
@@ -1291,23 +1294,23 @@ pub(crate) fn with_fate_extras(
             continue;
         };
         // The relay may have dropped an emptied batch just ahead of this fate.
-        if !matches!(out.last(), Some(SyncMessage::Rows { extensions, .. }) if extensions.fates.is_empty())
-        {
+        if !matches!(out.last(), Some(SyncMessage::Rows { fates, .. }) if fates.is_empty()) {
             out.push(SyncMessage::Rows {
                 images: Vec::new(),
                 tx_ids: Vec::new(),
-                extensions: RowExtensions::default(),
+                merges: Vec::new(),
+                fates: Vec::new(),
             });
         }
-        let Some(SyncMessage::Rows { extensions, .. }) = out.last_mut() else {
+        let Some(SyncMessage::Rows { merges, fates, .. }) = out.last_mut() else {
             unreachable!("a row batch was inserted for this fate");
         };
         for merge in found.merges {
-            if !extensions.merges.contains(&merge) {
-                extensions.merges.push(merge);
+            if !merges.contains(&merge) {
+                merges.push(merge);
             }
         }
-        extensions.fates.push((id, outcome, global));
+        fates.push((id, outcome, global));
     }
     out
 }

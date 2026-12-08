@@ -204,14 +204,16 @@ silence timeout of its own.
 
 ##### Rows v1
 
-Peers that negotiate `FEATURE_ROWS_V1` (`1 << 18`) can exchange `Rows`
-(postcard tag 8) with a suffix after its existing image vector and
-transaction names. The suffix starts with version byte 1, then three
-postcard vectors in order: merge annotations, fates, and history floors.
-If all three vectors are empty, the sender omits the suffix. A floor
-entry carries an image's zero-based index, its floor as an encoded
-position, and a boolean for a purged tombstone. The SQLite sync wire
-corpus pins the floor shape as `Rows/v1/history-floor`.
+Peers that negotiate `FEATURE_ROWS_V1` (`1 << 18`) can exchange a
+versioned encoding of `Rows` (postcard tag 8). Legacy `Rows` starts with
+the image count. Rows v1 starts with the reserved count `2^32 - 1`, which
+no message can reach within the wire size limit. Then come version byte
+1 and the postcard vectors for images, transaction names, merge
+annotations, fates, and history floors, in that order. A floor entry
+carries an image's zero-based index, its floor as an encoded position,
+and a boolean for a purged tombstone. The SQLite sync wire corpus pins
+the floor shape as `Rows/v1/history-floor`. A batch without merge
+annotations, fates, or floors keeps the original `Rows` encoding.
 
 A marked image carries the oldest accepted version the sender still holds
 in history for that row and branch, bounded by the image's own position.
@@ -279,7 +281,7 @@ behind a negotiated feature, `FEATURE_ENCRYPTED_TEXT_MERGE` (`1 << 17`). Both
 sides advertise it, and only a link that negotiated it carries them: rows of
 `__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22), and row batches
 with merge metadata. Annotations and fates travel with their images in
-the Rows v1 suffix, or the legacy `MergeRows` encoding (tag 23) as
+Rows v1, or the legacy `MergeRows` encoding (tag 23) as
 negotiated. A
 build without encrypted text merges (the gate off, as every build before
 them) never admits a schema version with an encrypted text column: its

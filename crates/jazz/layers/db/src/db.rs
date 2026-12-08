@@ -104,11 +104,11 @@ pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
     MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction,
-    RelationSnapshot, RemoteLinkHint, RowExtensions, SerializedReadResult, Since, SubscriberId,
-    SyncMessage, Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus,
-    Upstream, WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
+    RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
+    Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
+    WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
     WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
-    duplex, encode_frames, validate_frame_batch_for_corpus,
+    duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.

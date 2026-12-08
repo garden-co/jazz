@@ -418,8 +418,19 @@ const LAST_PART: u8 = 0xFE;
 /// message beyond the logical message ceiling no reader joins is refused
 /// here, not sent.
 pub fn encode_frames(message: SyncMessage) -> Result<Vec<Vec<u8>>, TransportError> {
-    let bytes = encode_message(&message, postcard::ser_flavors::AllocVec::new())
-        .map_err(|e| TransportError::Failed(e.to_string()))?;
+    encode_frames_for_peer(message, crate::wire::current_wire_features())
+}
+
+/// Frame a message using the formats the peer negotiated.
+pub fn encode_frames_for_peer(
+    message: SyncMessage,
+    features: crate::wire::WireFeatures,
+) -> Result<Vec<Vec<u8>>, TransportError> {
+    let bytes = postcard::to_allocvec(&rows_wire::ForPeer {
+        message: &message,
+        features,
+    })
+    .map_err(|e| TransportError::Failed(e.to_string()))?;
     if bytes.len() > jazz_protocol::protocol_limits::MAX_LOGICAL_MESSAGE_BYTES {
         return Err(TransportError::Failed(format!(
             "a {} message of {} bytes is over the {}-byte message ceiling: not supported yet",
@@ -444,124 +455,10 @@ pub fn encode_frames(message: SyncMessage) -> Result<Vec<Vec<u8>>, TransportErro
         .collect())
 }
 
-const ROWS_TAG: u8 = 8;
-const LEGACY_MERGE_ROWS_TAG: u8 = 23;
-const ROW_EXTENSIONS_V1: u8 = 1;
-
-fn encode_message<F: postcard::ser_flavors::Flavor>(
-    message: &SyncMessage,
-    flavor: F,
-) -> Result<F::Output, postcard::Error> {
-    if let SyncMessage::Rows {
-        images,
-        tx_ids,
-        extensions,
-    } = message
-    {
-        let RowExtensions {
-            merges,
-            fates,
-            versioned,
-        } = extensions;
-        if *versioned {
-            let floors: Vec<_> = images
-                .iter()
-                .enumerate()
-                .filter_map(|(index, image)| {
-                    Some(WireFloor {
-                        image: index as u32,
-                        floor: image.floor?,
-                        purged: image.purged,
-                    })
-                })
-                .collect();
-            return postcard::serialize_with_flavor(
-                &(
-                    ROWS_TAG,
-                    images,
-                    tx_ids,
-                    ROW_EXTENSIONS_V1,
-                    merges,
-                    fates,
-                    floors,
-                ),
-                flavor,
-            );
-        }
-        if !merges.is_empty() || !fates.is_empty() {
-            return postcard::serialize_with_flavor(
-                &(LEGACY_MERGE_ROWS_TAG, images, merges, tx_ids, fates),
-                flavor,
-            );
-        }
-    }
-    postcard::serialize_with_flavor(message, flavor)
-}
-
-/// One whole message's bytes as a [`SyncMessage`]. Rows can have a
-/// versioned suffix. Every other message must end with its postcard value.
+/// One whole message's bytes as exactly one postcard [`SyncMessage`].
 pub fn decode_message(frame: &[u8]) -> Result<SyncMessage, postcard::Error> {
-    if let Some((&LEGACY_MERGE_ROWS_TAG, body)) = frame.split_first() {
-        let ((images, merges, tx_ids, fates), trailing) = postcard::take_from_bytes(body)?;
-        if !trailing.is_empty() {
-            return Err(postcard::Error::DeserializeBadEncoding);
-        }
-        return Ok(SyncMessage::Rows {
-            images,
-            tx_ids,
-            extensions: RowExtensions {
-                merges,
-                fates,
-                versioned: false,
-            },
-        });
-    }
-    let (message, trailing) = postcard::take_from_bytes(frame)?;
-    match (message, trailing) {
+    match postcard::take_from_bytes(frame)? {
         (message, []) => Ok(message),
-        (
-            SyncMessage::Rows {
-                mut images, tx_ids, ..
-            },
-            [ROW_EXTENSIONS_V1, extensions @ ..],
-        ) => {
-            let ((merges, fates, floors), tail): ((_, _, Vec<WireFloor>), _) =
-                postcard::take_from_bytes(extensions)?;
-            if !tail.is_empty() {
-                return Err(postcard::Error::DeserializeBadEncoding);
-            }
-            for WireFloor {
-                image,
-                floor,
-                purged,
-            } in floors
-            {
-                let image = images
-                    .get_mut(image as usize)
-                    .ok_or(postcard::Error::DeserializeBadEncoding)?;
-                if image.floor.is_some()
-                    || floor > image.at
-                    || (purged
-                        && (!image.at.accepted()
-                            || floor != image.at
-                            || !image.deleted
-                            || image.content))
-                {
-                    return Err(postcard::Error::DeserializeBadEncoding);
-                }
-                image.floor = Some(floor);
-                image.purged = purged;
-            }
-            Ok(SyncMessage::Rows {
-                images,
-                tx_ids,
-                extensions: RowExtensions {
-                    merges,
-                    fates,
-                    versioned: true,
-                },
-            })
-        }
         _ => Err(postcard::Error::DeserializeBadEncoding),
     }
 }
@@ -676,7 +573,7 @@ impl<W: WireTransport> Transport for WireTransportAdapter<W> {
     /// refuses after that wait in `unsent` for [`Transport::flush`].
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
         self.flush()?;
-        let mut frames = encode_frames(message)?.into_iter();
+        let mut frames = encode_frames_for_peer(message, self.features())?.into_iter();
         let first = frames.next().expect("a message encodes to a frame");
         self.wire.send_frame(first)?;
         self.unsent.extend(frames);
@@ -1064,7 +961,8 @@ fn rows_messages(mut images: Vec<Image>, tx_ids: Vec<TxName>, limit: usize) -> V
         return vec![SyncMessage::Rows {
             images,
             tx_ids,
-            extensions: RowExtensions::default(),
+            merges: Vec::new(),
+            fates: Vec::new(),
         }];
     }
     let mut sized: Vec<(usize, Image)> = sizes.into_iter().zip(images.drain(..)).collect();
@@ -1079,7 +977,8 @@ fn rows_messages(mut images: Vec<Image>, tx_ids: Vec<TxName>, limit: usize) -> V
             out.push(SyncMessage::Rows {
                 images: std::mem::take(&mut batch),
                 tx_ids: tx_ids.take().unwrap_or_default(),
-                extensions: RowExtensions::default(),
+                merges: Vec::new(),
+                fates: Vec::new(),
             });
             bytes = 0;
         }
@@ -1089,7 +988,8 @@ fn rows_messages(mut images: Vec<Image>, tx_ids: Vec<TxName>, limit: usize) -> V
     out.push(SyncMessage::Rows {
         images: batch,
         tx_ids: tx_ids.take().unwrap_or_default(),
-        extensions: RowExtensions::default(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     });
     out
 }
@@ -1726,9 +1626,12 @@ fn wire_error_code<S: serde::Serializer>(
     .serialize(serializer)
 }
 
-/// A sync message as the store sees it. Use [`encode_frames`] and
-/// [`decode_message`] on byte links to preserve row extensions.
+#[path = "sync_rows_wire.rs"]
+mod rows_wire;
+
+/// A message exchanged by two sync peers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum SyncMessage {
     // client → server
     /// A read of `query`, kept current until `Unsubscribe` or answered
@@ -1833,8 +1736,10 @@ pub enum SyncMessage {
     Rows {
         images: Vec<Image>,
         tx_ids: Vec<TxName>,
-        #[serde(skip)]
-        extensions: RowExtensions,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        merges: Vec<MergeAnnotation>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fates: Vec<(TxId, Outcome, bool)>,
     },
     /// The row is unavailable to this reader (a write or a policy change
     /// took its read access): the replica drops its copy (INV-SYNC-14).
@@ -1982,37 +1887,8 @@ pub enum SyncMessage {
     },
 }
 
-/// Extra fields of a row batch, applied with its images before settlement.
-#[derive(Clone, Debug, Default)]
-pub struct RowExtensions {
-    pub merges: Vec<MergeAnnotation>,
-    pub fates: Vec<(TxId, Outcome, bool)>,
-    /// Whether the link uses versioned rows for this batch.
-    pub versioned: bool,
-}
-
-/// The floor's index names an image in the enclosing message.
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct WireFloor {
-    image: u32,
-    floor: Pos,
-    purged: bool,
-}
-
-fn prepare_rows_for_link(message: &mut SyncMessage, versioned_rows: bool) {
-    let SyncMessage::Rows {
-        images, extensions, ..
-    } = message
-    else {
-        return;
-    };
-    if versioned_rows {
-        extensions.versioned = !extensions.merges.is_empty()
-            || !extensions.fates.is_empty()
-            || images.iter().any(|image| image.floor.is_some());
-    } else {
-        extensions.versioned = false;
-        // In-process links follow the same feature negotiation as byte links.
+fn strip_history_floors(message: &mut SyncMessage) {
+    if let SyncMessage::Rows { images, .. } = message {
         for image in images {
             image.floor = None;
             image.purged = false;
@@ -2256,7 +2132,8 @@ fn log_message(hop: &'static str, message: &SyncMessage) {
     // The message's own encoding, before the link frames or compresses it.
     // At debug this serializes each message a second time, for its size
     // alone: worth it for a diagnostic, never paid with debug off.
-    let bytes = encode_message(message, postcard::ser_flavors::Size::default()).unwrap_or(0);
+    let bytes = postcard::serialize_with_flavor(message, postcard::ser_flavors::Size::default())
+        .unwrap_or(0);
     let detail = match message {
         SyncMessage::Read {
             id,
@@ -12809,9 +12686,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     SyncMessage::Rows {
                         images,
                         tx_ids,
-                        extensions,
+                        merges,
+                        fates,
                     } => {
-                        let RowExtensions { merges, fates, .. } = extensions;
                         if !merges.is_empty() || !fates.is_empty() {
                             inner.note_received_origins(&merges);
                             merge_tables.extend(merges.iter().map(|merge| merge.table.clone()));
@@ -17207,7 +17084,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             out.push(SyncMessage::Rows {
                                 images: std::mem::take(&mut extras.images),
                                 tx_ids: std::mem::take(&mut extras.tx_ids),
-                                extensions: RowExtensions::default(),
+                                merges: Vec::new(),
+            fates: Vec::new(),
                             });
                         }
                         out.push(message);
@@ -17375,8 +17253,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                     }
                     out.retain(|message| {
-                        !matches!(message, SyncMessage::Rows { images, tx_ids, extensions }
-                                if images.is_empty() && tx_ids.is_empty() && extensions.merges.is_empty() && extensions.fates.is_empty())
+                        !matches!(message, SyncMessage::Rows { images, tx_ids, merges, fates }
+                                if images.is_empty() && tx_ids.is_empty() && merges.is_empty() && fates.is_empty())
                     });
                 }
                 for message in &mut out {
@@ -17426,7 +17304,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let out = with_fate_extras(with_merges(out, merges), fate_extras);
                 let versioned_rows = self.session_features(index) & FEATURE_ROWS_V1 != 0;
                 for mut message in out {
-                    prepare_rows_for_link(&mut message, versioned_rows);
+                    if !versioned_rows {
+                        strip_history_floors(&mut message);
+                    }
                     // A failed or backed-up client is dropped, never waited
                     // on: one slow client must not stall the others, and its
                     // replica is coherent only with every message. It
@@ -17680,10 +17560,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .push(SyncMessage::Rows {
                     images: extras.images,
                     tx_ids: extras.tx_ids,
-                    extensions: RowExtensions {
-                        merges: extras.merges,
-                        ..Default::default()
-                    },
+                    merges: extras.merges,
+                    fates: Vec::new(),
                 });
         }
         Ok(true)

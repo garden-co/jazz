@@ -789,15 +789,18 @@ impl SessionQueues {
 
     /// Queue `message` for the socket, encoded, counting it in the backlog.
     fn queue(&self, message: SyncMessage) -> Result<(), TransportError> {
-        let (frames, bytes) = encode_outbound(message)?;
+        let (frames, bytes) = encode_outbound(message, self.features.get())?;
         self.backlog.queued(bytes);
         self.outbound.borrow_mut().push_back((frames, bytes));
         Ok(())
     }
 }
 
-fn encode_outbound(message: SyncMessage) -> Result<(Vec<AbiBytes>, usize), TransportError> {
-    let frames = jazz::db::encode_frames(message).map_err(|error| {
+fn encode_outbound(
+    message: SyncMessage,
+    features: jazz::wire::WireFeatures,
+) -> Result<(Vec<AbiBytes>, usize), TransportError> {
+    let frames = jazz::db::encode_frames_for_peer(message, features).map_err(|error| {
         tracing::error!(%error, "encode outbound sync message");
         TransportError::Failed(format!("encode outbound sync message: {error}"))
     })?;

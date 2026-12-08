@@ -82,7 +82,7 @@ struct Pipe {
 impl Transport for Pipe {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
         let mut joiner = jazz::db::FrameJoiner::default();
-        for frame in jazz::db::encode_frames(message)? {
+        for frame in jazz::db::encode_frames_for_peer(message, self.features)? {
             if let Some(message) = joiner.push(&frame)? {
                 self.out.borrow_mut().push_back(message);
             }

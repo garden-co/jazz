@@ -349,14 +349,11 @@ impl Net {
                     ..
                 } => Some(as_written.len()),
                 // A fate that settles marks travels with them (SPEC 8 §8.3).
-                SyncMessage::Rows { extensions, .. } => {
-                    extensions
-                        .fates
-                        .iter()
-                        .find_map(|(_, outcome, _)| match outcome {
-                            Outcome::Accepted { as_written, .. } => Some(as_written.len()),
-                            _ => None,
-                        })
+                SyncMessage::Rows { fates, .. } => {
+                    fates.iter().find_map(|(_, outcome, _)| match outcome {
+                        Outcome::Accepted { as_written, .. } => Some(as_written.len()),
+                        _ => None,
+                    })
                 }
                 _ => None,
             })
@@ -1593,7 +1590,9 @@ fn an_inherited_cell_ships_with_its_copy_row_and_the_base_mark() {
     let received = net.logs[0].1.borrow();
     let carried = received.iter().any(|message| {
         let SyncMessage::Rows {
-            images, extensions, ..
+            images,
+            merges: annotations,
+            ..
         } = message
         else {
             return false;
@@ -1609,7 +1608,7 @@ fn an_inherited_cell_ships_with_its_copy_row_and_the_base_mark() {
                     .map(|(_, cell)| cell.clone())
             })
             .collect();
-        extensions.merges.iter().any(|annotation| {
+        annotations.iter().any(|annotation| {
             annotation.key == head
                 && annotation.at == at
                 && annotation.origin == CellOrigin::Pending(branch_key(&main_branch()), mark)

@@ -391,7 +391,7 @@ fn annotations(log: &Log) -> Vec<MergeAnnotation> {
     log.borrow()
         .iter()
         .flat_map(|message| match message {
-            SyncMessage::Rows { extensions, .. } => extensions.merges.clone(),
+            SyncMessage::Rows { merges, .. } => merges.clone(),
             _ => Vec::new(),
         })
         .collect()
@@ -470,7 +470,7 @@ fn the_authority_refuses_an_encrypted_text_write_from_a_link_without_the_feature
         .iter()
         .filter_map(|message| match message {
             SyncMessage::Fate { outcome, .. } => Some(outcome.clone()),
-            SyncMessage::Rows { extensions, .. } => extensions.fates.first().map(|f| f.1.clone()),
+            SyncMessage::Rows { fates, .. } => fates.first().map(|f| f.1.clone()),
             _ => None,
         })
         .collect();
@@ -669,17 +669,14 @@ fn marks_and_annotations_ship_with_their_target_row() {
     assert_eq!(origin, CellOrigin::Pending(MAIN.to_vec(), at));
     // One message carries the row at `at`, its mark and the annotation.
     let carried = net.peers[reader].received.borrow().iter().any(|message| {
-        let SyncMessage::Rows {
-            images, extensions, ..
-        } = message
-        else {
+        let SyncMessage::Rows { images, merges, .. } = message else {
             return false;
         };
         images
             .iter()
             .any(|image| image.table == docs && image.at.seq == at)
             && images.iter().any(|image| image.table != docs)
-            && extensions.merges.contains(&MergeAnnotation {
+            && merges.contains(&MergeAnnotation {
                 table: docs.clone(),
                 id: *doc().0.as_bytes(),
                 key: MAIN.to_vec(),
@@ -768,7 +765,7 @@ fn rows_without_marks_ship_plain_and_cost_one_lookup_per_cell() {
             peer.received
                 .borrow()
                 .iter()
-                .all(|message| !matches!(message, SyncMessage::Rows { extensions, .. } if !extensions.merges.is_empty() || !extensions.fates.is_empty()))
+                .all(|message| !matches!(message, SyncMessage::Rows { merges, fates, .. } if !merges.is_empty() || !fates.is_empty()))
         );
     }
 }
@@ -867,9 +864,9 @@ fn the_writer_gets_its_mark_and_eager_inputs_with_its_fate() {
         .borrow()
         .iter()
         .find_map(|message| match message {
-            SyncMessage::Rows {
-                images, extensions, ..
-            } if !extensions.fates.is_empty() => Some((images.clone(), extensions.fates.clone())),
+            SyncMessage::Rows { images, fates, .. } if !fates.is_empty() => {
+                Some((images.clone(), fates.clone()))
+            }
             _ => None,
         })
         .expect("the fate travels with its marks");
@@ -1148,14 +1145,11 @@ fn docs_annotations(log: &Log, docs: &str, at: u64) -> Vec<Option<CellOrigin>> {
     log.borrow()
         .iter()
         .flat_map(|message| match message {
-            SyncMessage::Rows {
-                images, extensions, ..
-            } => images
+            SyncMessage::Rows { images, merges, .. } => images
                 .iter()
                 .filter(|image| image.table == docs && image.at.seq == at)
                 .map(|image| {
-                    extensions
-                        .merges
+                    merges
                         .iter()
                         .find(|m| m.table == image.table && m.id == image.id && m.at == at)
                         .map(|m| m.origin.clone())
@@ -1430,9 +1424,9 @@ fn a_writer_behind_a_relay_gets_its_mark_with_its_fate() {
         .borrow()
         .iter()
         .find_map(|message| match message {
-            SyncMessage::Rows {
-                images, extensions, ..
-            } if !extensions.fates.is_empty() => Some((images.clone(), extensions.fates.clone())),
+            SyncMessage::Rows { images, fates, .. } if !fates.is_empty() => {
+                Some((images.clone(), fates.clone()))
+            }
             _ => None,
         })
         .expect("the fate travels with the mark through the relay");
@@ -1474,7 +1468,7 @@ fn a_link_without_the_feature_gets_no_merge_rows() {
     assert!(
         received
             .iter()
-            .all(|m| !matches!(m, SyncMessage::Rows { extensions, .. } if !extensions.merges.is_empty() || !extensions.fates.is_empty()))
+            .all(|m| !matches!(m, SyncMessage::Rows { merges, fates, .. } if !merges.is_empty() || !fates.is_empty()))
     );
     assert!(
         !shipped(&net.peers[plain].received, &docs).is_empty(),
@@ -1785,9 +1779,7 @@ fn a_relay_away_for_an_edit_answers_an_effective_input_with_the_version_it_names
         .borrow()
         .iter()
         .filter_map(|message| match message {
-            SyncMessage::Rows {
-                images, extensions, ..
-            } if !extensions.merges.is_empty() => Some(
+            SyncMessage::Rows { images, merges, .. } if !merges.is_empty() => Some(
                 images
                     .iter()
                     .filter(|image| image.table == docs)

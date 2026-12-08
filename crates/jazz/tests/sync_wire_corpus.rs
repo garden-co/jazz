@@ -30,7 +30,7 @@ use jazz::db::{
     Acting, CorpusReader, Db, DbConfig, DbIdentity, FrameJoiner, InsertOptions, Outcome, ReadOpts,
     ReadSpan, ReadTier, Reason, RemoteLinkHint, SyncMessage, Transport, UpdateOptions,
     WireError as SyncWireError, WireKind, WriteIdentity, block_on, encode_frames,
-    validate_frame_batch_for_corpus,
+    encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::model::transaction::OpenTransactionId;
@@ -51,6 +51,14 @@ use common::{compile_schema, read_and_allow_all_writes, session_eq};
 
 const CORPUS: &str = "sqlite_sync_wire_v1.json";
 const FORMAT: &str = "jazz-sqlite-sync-wire-corpus-v1";
+
+fn encode_shape(message: SyncMessage, shape: &str) -> Vec<Vec<u8>> {
+    let mut features = current_wire_features();
+    if shape == "MergeRows/fate" {
+        features &= !jazz::wire::FEATURE_ROWS_V1;
+    }
+    encode_frames_for_peer(message, features).unwrap()
+}
 
 /// Pin the negotiated v1 extension that replaces all of Alice's holds for read 7.
 #[test]
@@ -280,7 +288,7 @@ fn every_pinned_message_shape_decodes_and_reencodes_exactly() {
         });
         assert_eq!(shape(&decoded), Some(name));
         assert_eq!(
-            &encode_frames(decoded).unwrap().remove(0),
+            &encode_shape(decoded, name).remove(0),
             bytes,
             "{name}: re-encoding changed the bytes; the layout changed"
         );
@@ -440,8 +448,10 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
             span: ReadSpan::Once { at },
             ..
         } if since.is_none() && at.is_none() => Some(SHAPES[0]),
-        SyncMessage::Rows { extensions, .. } if extensions.versioned => Some(SHAPES[17]),
-        SyncMessage::Rows { extensions, .. } if !extensions.fates.is_empty() => Some(SHAPES[16]),
+        SyncMessage::Rows { images, .. } if images.iter().any(|image| image.floor.is_some()) => {
+            Some(SHAPES[17])
+        }
+        SyncMessage::Rows { fates, .. } if !fates.is_empty() => Some(SHAPES[16]),
         SyncMessage::Rows { tx_ids, .. } if !tx_ids.is_empty() => Some(SHAPES[1]),
         SyncMessage::Rows { images, .. } if images.iter().any(|image| !image.at.accepted()) => {
             Some(SHAPES[10])
@@ -1065,7 +1075,7 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
         .chain([history_floors_message()])
     {
         let name = shape(&message).expect("a pinned shape");
-        let [frame] = <[Vec<u8>; 1]>::try_from(encode_frames(message).unwrap()).unwrap();
+        let [frame] = <[Vec<u8>; 1]>::try_from(encode_shape(message, name)).unwrap();
         let reader = if name == SHAPES[15] {
             "server"
         } else {
@@ -1079,7 +1089,7 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
 /// A `FetchMergeInputs`, and a `MergeRows` carrying a mark row, the
 /// marked version's annotation and the writer's fate (SPEC 8 §8.3, §8.4).
 fn merge_messages() -> [SyncMessage; 2] {
-    use jazz::db::{CellOrigin, Image, MergeAnnotation, Pos, RowExtensions, SyncCell};
+    use jazz::db::{CellOrigin, Image, MergeAnnotation, Pos, SyncCell};
     let id = [0xd0; 16];
     [
         SyncMessage::FetchMergeInputs {
@@ -1106,41 +1116,38 @@ fn merge_messages() -> [SyncMessage; 2] {
                 purged: false,
             }],
             tx_ids: Vec::new(),
-            extensions: RowExtensions {
-                // Every origin a replica is told, one cell each.
-                merges: [
-                    ("body", CellOrigin::Pending(Vec::new(), 7)),
-                    ("notes", CellOrigin::Resolved(vec![0x2a], 5)),
-                    ("summary", CellOrigin::Stored(Vec::new(), 7)),
-                    ("draft", CellOrigin::Unknown),
-                ]
-                .into_iter()
-                .map(|(column, origin)| MergeAnnotation {
-                    table: "docs".to_owned(),
-                    id,
-                    key: Vec::new(),
+            // Every origin a replica is told, one cell each.
+            merges: [
+                ("body", CellOrigin::Pending(Vec::new(), 7)),
+                ("notes", CellOrigin::Resolved(vec![0x2a], 5)),
+                ("summary", CellOrigin::Stored(Vec::new(), 7)),
+                ("draft", CellOrigin::Unknown),
+            ]
+            .into_iter()
+            .map(|(column, origin)| MergeAnnotation {
+                table: "docs".to_owned(),
+                id,
+                key: Vec::new(),
+                at: 7,
+                column: column.to_owned(),
+                origin,
+            })
+            .collect(),
+            fates: vec![(
+                jazz::tx::TxId::new(jazz::time::TxTime(3), NodeUuid::from_bytes([0x51; 16])),
+                Outcome::Accepted {
                     at: 7,
-                    column: column.to_owned(),
-                    origin,
-                })
-                .collect(),
-                fates: vec![(
-                    jazz::tx::TxId::new(jazz::time::TxTime(3), NodeUuid::from_bytes([0x51; 16])),
-                    Outcome::Accepted {
-                        at: 7,
-                        accepted_at: Some(CORPUS_NOW_MS),
-                        as_written: Vec::new(),
-                    },
-                    true,
-                )],
-                versioned: false,
-            },
+                    accepted_at: Some(CORPUS_NOW_MS),
+                    as_written: Vec::new(),
+                },
+                true,
+            )],
         },
     ]
 }
 
 fn history_floors_message() -> SyncMessage {
-    use jazz::db::{Image, Pos, RowExtensions};
+    use jazz::db::{Image, Pos};
     SyncMessage::Rows {
         images: vec![Image {
             table: "notes".into(),
@@ -1155,10 +1162,8 @@ fn history_floors_message() -> SyncMessage {
             purged: true,
         }],
         tx_ids: Vec::new(),
-        extensions: RowExtensions {
-            versioned: true,
-            ..Default::default()
-        },
+        merges: Vec::new(),
+        fates: Vec::new(),
     }
 }
 
@@ -1167,9 +1172,9 @@ fn history_floors_message() -> SyncMessage {
 #[test]
 fn history_floors_v1_bytes() {
     let bytes = [
-        b"\x08\x01\x05notes".as_slice(),
+        b"\x08\xff\xff\xff\xff\x0f\x01\x01\x05notes".as_slice(),
         &[1; 16],
-        b"\x00\x07\x01\x00\x00\x00\x00\x01\x00\x00\x01\x00\x07\x01",
+        b"\x00\x07\x01\x00\x00\x00\x00\x00\x00\x01\x00\x07\x01",
     ]
     .concat();
     assert_eq!(
@@ -1178,8 +1183,8 @@ fn history_floors_v1_bytes() {
     );
     assert!(matches!(
         jazz::db::decode_message(&bytes),
-        Ok(SyncMessage::Rows { images, extensions, .. })
-            if extensions.versioned && images[0].purged && images[0].floor == Some(jazz::db::Pos::at(7))
+        Ok(SyncMessage::Rows { images, .. })
+            if images[0].purged && images[0].floor == Some(jazz::db::Pos::at(7))
     ));
 }
 
@@ -1188,22 +1193,21 @@ fn history_floors_v1_bytes() {
 #[test]
 fn versioned_rows_carry_merge_metadata_and_a_history_floor_together() {
     let [_, mut rows] = merge_messages();
-    let SyncMessage::Rows {
-        images, extensions, ..
-    } = &mut rows
-    else {
+    let SyncMessage::Rows { images, .. } = &mut rows else {
         unreachable!("the fixture is a row batch");
     };
     images[0].floor = Some(jazz::db::Pos::at(6));
-    extensions.versioned = true;
-    let bytes = encode_frames(rows).unwrap().remove(0);
+    let bytes = postcard::to_allocvec(&rows).unwrap();
     assert_eq!(bytes[0], 8);
-    let decoded = jazz::db::decode_message(&bytes).unwrap();
+    let following = postcard::to_allocvec(&SyncMessage::Unsubscribe { id: 7 }).unwrap();
+    let pair = [bytes.as_slice(), &following].concat();
+    let (decoded, remaining) = postcard::take_from_bytes::<SyncMessage>(&pair).unwrap();
+    assert_eq!(remaining, following);
     assert!(matches!(
         &decoded,
-        SyncMessage::Rows { images, extensions, .. }
+        SyncMessage::Rows { images, merges, fates, .. }
             if images[0].floor == Some(jazz::db::Pos::at(6))
-                && extensions.merges.len() == 4 && extensions.fates.len() == 1
+                && merges.len() == 4 && fates.len() == 1
     ));
     assert_eq!(encode_frames(decoded).unwrap(), [bytes]);
 }
@@ -1219,7 +1223,7 @@ fn merge_message_tags_follow_replace_holds() {
         fetch,
         [b"\x16\x04docs\x00".as_slice(), &[0xd0; 16], b"\x04body\x07"].concat()
     );
-    assert_eq!(encode_frames(rows).unwrap().remove(0)[0], 0x17);
+    assert_eq!(encode_shape(rows, "MergeRows/fate").remove(0)[0], 0x17);
     // The origins' tags (`CellOrigin`, append-only).
     use jazz::db::CellOrigin;
     for (origin, bytes) in [
