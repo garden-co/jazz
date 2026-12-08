@@ -20,6 +20,8 @@ pub mod where_condition;
 
 // Stable public syntax and relation-facade vocabulary.
 include!("query/ast.rs");
+#[path = "query/query_wire.rs"]
+mod query_wire;
 include!("query/relation_codec.rs");
 
 // Relation-facade validation and name resolution into the stable query vocabulary.

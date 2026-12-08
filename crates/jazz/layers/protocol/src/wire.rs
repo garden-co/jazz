@@ -1598,6 +1598,20 @@ mod tests {
         )
     }
 
+    /// Alice's replica rejects a query carrying an unknown field.
+    /// This exercises the exact-byte check used at the sync boundary.
+    #[test]
+    fn a_query_with_an_unknown_field_is_rejected_at_the_sync_boundary() {
+        let mut q = Query::from("documents");
+        q.after = Some(Box::default());
+        let shape = ShapeAst::new(q, SchemaVersionId::from_bytes([0x33; 16]));
+        let mut bytes = postcard::to_allocvec(&shape).unwrap();
+        assert!(bytes.ends_with(&[3, 1, 1, 0]));
+        bytes.truncate(bytes.len() - 4);
+        bytes.extend_from_slice(&[6, 1, 1, 0, 2, 1, 42]);
+        assert!(decode_postcard_exact::<ShapeAst>(&bytes).is_err());
+    }
+
     fn register_shape_with_policy_predicate(predicate: Predicate) -> SyncMessage {
         SyncMessage::RegisterShape {
             shape_id: ShapeId(uuid::Uuid::from_bytes([0x22; 16])),

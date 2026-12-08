@@ -5,6 +5,7 @@ import type {
   JazzCoreOpenContext,
   CoreSocket,
   BackendAccess,
+  BackendLinkDemand,
 } from "./core-provider.js";
 
 import { hasSystemTables } from "../encryption/table-names.js";
@@ -76,7 +77,8 @@ import type { SessionCore } from "../session/state.js";
 import {
   backendDbAttributedTo,
   backendDbForSession,
-  backendHoldsLiveWork,
+  backendNeedsServer,
+  onBackendServerDemand,
   openJazzSession,
   type JazzClient,
 } from "./create-jazz-session.js";
@@ -114,7 +116,10 @@ import {
   isAuthenticationUnavailableError,
   RequestAuthenticationError,
 } from "./request-auth.js";
+import { closeBeforeDeadline } from "./socket-deadline.js";
+import { vercelRequestDeadline } from "./vercel-host.js";
 import { importWs } from "./ws-peer.js";
+import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
 declare const localFirstGuestBrand: unique symbol;
 
@@ -630,6 +635,17 @@ function streamCredentials(request: Request): string {
   return hash.digest("base64url");
 }
 
+/** What {@link Jazz.truncateHistory} did. */
+export interface HistoryTruncation {
+  /** The operation's id, recorded on the core with each truncated row. */
+  operation: string;
+  /** The position below which the rows' history is now missing. */
+  floor: number;
+  /** The rows truncated: those of `ids` the table holds. */
+  rows: string[];
+  /** Superseded versions deleted, over every row and branch. */
+  versionsDeleted: number;
+}
 /** A WebSocket as the `ws` package (and Vercel's `upgradeWebSocket`) hands it over. */
 export interface WsLikeSocket {
   send(data: Uint8Array): void;
@@ -832,6 +848,31 @@ export interface Jazz {
    * method. `to` must not have its own account yet. Returns the account id.
    */
   linkIdentity(link: { from: string; to: string }): Promise<{ account: string }>;
+  /**
+   * Truncate the history of rows `ids` of `table`: each row keeps its current
+   * version (live or deleted) on every branch, and every version it
+   * superseded is deleted on the core, with the large values only those
+   * versions referenced. For retention limits and redaction: update the
+   * row to blank what must go (a soft delete alone keeps the values), then
+   * truncate its history.
+   *
+   * Afterwards, reads at a point in the past before the truncation leave
+   * the row out, and a client's text edit or large-value edit made over a
+   * removed version is refused with reason `base_truncated`. Clients keep
+   * the history they already synced, and until the store scrubs freed
+   * pages the removed versions may remain on the core's disk.
+   *
+   * Ids the table doesn't hold are skipped; at most 1000 per call. Throws
+   * for an unknown table, a system table, or one that isn't supported yet:
+   * a table with `branchBy` (its drafts read frozen bases from history) or
+   * with encrypted text-merge columns. A row that stays busy (written
+   * moments ago, or held by a cross-shard commit) throws with `status` 503
+   * after a few tries: retry later.
+   */
+  truncateHistory(
+    table: { readonly _table: string } | string,
+    ids: readonly string[],
+  ): Promise<HistoryTruncation>;
   /** Close every session, the backend database and the core. */
   close(): Promise<void>;
 }
@@ -1421,26 +1462,68 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     });
   };
 
+  /**
+   * What app work on the backend's own links to the core needs (see
+   * `JazzCore.linkDemand`): the open session's, and those of sessions a
+   * reload retired, until each has closed, so a retiring session's unsent
+   * writes still count. While a session opens, its link connects at once;
+   * one that fails to open leaves the others as they were.
+   */
+  let opening = 0;
+  const linked = new Map<JazzClient, () => void>();
+  const demandListeners = new Set<() => void>();
+  const linkDemand: BackendLinkDemand = {
+    needsServer: () =>
+      opening > 0 || [...linked.keys()].some((client) => backendNeedsServer(client)),
+    onServerDemand(listener) {
+      demandListeners.add(listener);
+      return () => {
+        demandListeners.delete(listener);
+      };
+    },
+  };
+  const linkClient = (client: JazzClient) => {
+    linked.set(
+      client,
+      onBackendServerDemand(client, () => {
+        for (const listener of [...demandListeners]) listener();
+      }),
+    );
+  };
+  const unlinkClient = (client: JazzClient) => {
+    linked.get(client)?.();
+    linked.delete(client);
+  };
+  core.linkDemand?.(linkDemand);
+
   /** Publish `next`'s bundle and open the backend's own session on it. */
   async function backendSession(
     next: CreateJazzOptions,
     published?: string,
   ): Promise<{ session: SessionCore<JazzClient>; client: JazzClient }> {
-    pin = published ?? (await publish(next));
-    const session = await openJazzSession({
-      appId,
-      env: environment,
-      app: next.app,
-      permissions: compiledPermissionsOf(next),
-      serverUrl: core.serverUrl,
-      driver: { type: "memory" },
-      initial: { backendSecret: core.backendSecret },
-    });
+    // Publishing, and the link the new session opens, reach the core at once.
+    opening++;
+    let session: SessionCore<JazzClient>;
+    try {
+      pin = published ?? (await publish(next));
+      session = await openJazzSession({
+        appId,
+        env: environment,
+        app: next.app,
+        permissions: compiledPermissionsOf(next),
+        serverUrl: core.serverUrl,
+        driver: { type: "memory" },
+        initial: { backendSecret: core.backendSecret },
+      });
+    } finally {
+      opening--;
+    }
     const opened = session.getSnapshot();
     if (opened.status !== "ready" || !opened.client) {
       await session.close();
       throw opened.error ?? new Error(`Jazz backend session did not open (${opened.status})`);
     }
+    linkClient(opened.client);
     return { session, client: opened.client };
   }
 
@@ -1486,7 +1569,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           pin = previousPin;
           throw error;
         }
-        retire(session);
+        retire(session, backend);
         ({ session, client: backend } = fresh);
       }
     }
@@ -1503,14 +1586,17 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
    * writes); a close of this Jazz closes those left.
    */
   const retiring = new Set<() => Promise<void>>();
-  function retire(old: SessionCore<JazzClient>): void {
+  function retire(old: SessionCore<JazzClient>, oldClient: JazzClient): void {
     let closed: Promise<void> | undefined;
     const closeOld = (): Promise<void> => {
       clearTimeout(timer);
       return (closed ??= old
         .close()
         .catch((error: unknown) => console.error("jazz: a retired session did not close", error))
-        .finally(() => retiring.delete(closeOld)));
+        .finally(() => {
+          unlinkClient(oldClient);
+          retiring.delete(closeOld);
+        }));
     };
     const timer = setTimeout(closeOld, RETIRED_SESSION_GRACE_MS);
     (timer as { unref?: () => void }).unref?.();
@@ -3165,6 +3251,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       checked?: { credentials: string; userUntil: number; askedAt: number };
       /** Counts asks of `authenticate` for sends, so only the latest one's answer is kept. */
       authAsks: number;
+      /**
+       * Marks a send in progress, which the close before the host's
+       * deadline waits for (see `openStream` and `closeBeforeDeadline`).
+       */
+      busy?(): () => void;
     }
   >();
   // Sockets accepted for clients, so close() can end them.
@@ -3175,15 +3266,24 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   const endedStreams = new Map<string, { key: Buffer; reason: string }>();
   const ENDED_STREAMS_KEPT = 1000;
 
-  function openStream(request: Request): Response {
+  /**
+   * A stream session's response. `deadline` (ms since the epoch) is when the
+   * host ends this request, a Vercel function's `maxDuration`: the stream
+   * then ends a little before it with a close record, as a socket does (see
+   * `closingBeforeDeadline`), so the client reopens it at once on a fresh
+   * invocation, instead of being cut off ("Task timed out") and stalling.
+   */
+  function openStream(request: Request, deadline?: number): Response {
     const id = randomUUID();
     // The id goes in URLs (and so in logs); the key only in a header.
     const key = randomBytes(32);
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     let closed = false;
+    let beforeDeadline: ReturnType<typeof closeBeforeDeadline> | undefined;
     const end = (code: number, reason: string) => {
       if (closed) return;
       closed = true;
+      beforeDeadline?.stop();
       streams.delete(id);
       endedStreams.set(id, { key, reason: reason || `closed (${code})` });
       if (endedStreams.size > ENDED_STREAMS_KEPT) {
@@ -3212,6 +3312,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         (error, event) => {
           if (error) return end(1011, error.message);
           if (event.kind === "message" && event.data) {
+            beforeDeadline?.frame();
             if (!closed) controller.enqueue(encodeStreamRecord(STREAM_RECORD_MESSAGE, event.data));
           } else if (event.kind === "close") {
             end(event.code ?? 1000, event.reason ?? "");
@@ -3222,7 +3323,13 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     } catch (error) {
       return new Response(error instanceof Error ? error.message : String(error), { status: 503 });
     }
-    streams.set(id, { session: socket, key, end, authAsks: 0 });
+    if (deadline !== undefined) {
+      beforeDeadline = closeBeforeDeadline(deadline, () => {
+        end(1012, "reconnect: the function reaches its deadline");
+        socket.close();
+      });
+    }
+    streams.set(id, { session: socket, key, end, authAsks: 0, busy: beforeDeadline?.busy });
     controller.enqueue(
       encodeStreamRecord(
         STREAM_RECORD_SESSION,
@@ -3355,10 +3462,14 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return new Response("a send to this stream is in progress", { status: 409 });
     }
     sendingStreams.add(id);
+    // No quiet moment while the send lasts: the core may hold its records
+    // back for a while, and the stream ending partway would cut the send.
+    const sent = streams.get(id)?.busy?.();
     try {
       return await passStreamRecords(socket, request);
     } finally {
       sendingStreams.delete(id);
+      sent?.();
     }
   }
 
@@ -3878,7 +3989,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     const stream = /^\/apps\/[^/]+\/stream(?:\/([^/]+))?$/.exec(path);
     if (stream) {
       const id = stream[1] && decodeURIComponent(stream[1]);
-      if (!id && request.method === "POST") return openStream(request);
+      if (!id && request.method === "POST") {
+        // A stream session ends with this invocation where the host has a
+        // deadline (Vercel): say when, so it closes first (see `openStream`).
+        return openStream(request, handler && (await vercelRequestDeadline(handler)));
+      }
       if (id && request.method === "POST") return streamSend(id, request);
       if (id && request.method === "DELETE") return endStream(id, request);
       return new Response(null, { status: 405 });
@@ -4104,8 +4219,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (liveSessions.size > 0 || clientSockets.size > 0 || streams.size > 0 || thinClients > 0)
         return "client sessions are open";
       if (retiring.size > 0) return "a session a reload replaced is still closing";
-      if (backendHoldsLiveWork(backend))
-        return "the app holds a subscription, an open transaction or an unsent write on jazz.db";
+      if (backendNeedsServer(backend))
+        return "app work on jazz.db needs the core (a subscription, an open transaction, a remote read, or writes on their way)";
       return undefined;
     },
     async forReqUser(request) {
@@ -4141,6 +4256,45 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     encryption: {
       keyCounts: encryptionKeyCounts,
       setClassicalKeys: setEncryptionClassicalKeys,
+    },
+    async truncateHistory(table, ids) {
+      const name = typeof table === "string" ? table : table?._table;
+      if (typeof name !== "string" || name === "")
+        throw new Error("truncateHistory: pass a table of your app, as in `app.todos`");
+      if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
+        throw new Error("truncateHistory: pass the ids of the rows, as strings");
+      if (ids.length > 1000) throw new Error("truncateHistory: pass at most 1000 ids per call");
+      const request = () =>
+        core.handle(
+          "POST",
+          `/apps/${encodeURIComponent(accountAppId(appId))}/admin/history/truncate`,
+          [
+            ["x-jazz-admin-secret", core.adminSecret],
+            ["content-type", "application/json"],
+          ],
+          new TextEncoder().encode(JSON.stringify({ table: name, ids })),
+          "admin",
+        );
+      // A row written moments ago is busy until the core has sent the
+      // change to its sessions (a tick away): try a few times.
+      let response = await request();
+      for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+        response = await request();
+      }
+      const text = new TextDecoder().decode(response.body);
+      if (response.status !== 200) {
+        let message = text;
+        try {
+          message = (JSON.parse(text) as { error?: string }).error ?? text;
+        } catch {
+          // Not JSON: the body as it is.
+        }
+        throw Object.assign(new Error(`truncateHistory failed (${response.status}): ${message}`), {
+          status: response.status,
+        });
+      }
+      return JSON.parse(text) as HistoryTruncation;
     },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
@@ -4199,6 +4353,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           })
           .finally(() => clearTimeout(timer));
         await session.close();
+        unlinkClient(backend);
         await core.close();
       })();
       return closing;
@@ -4441,9 +4596,9 @@ function newEntry(
  */
 async function settled(entry: Entry, draining = false): Promise<OpenedJazz> {
   for (;;) {
-    if (entry.closing && !draining) throw new Error("createJazz: this Jazz was closed");
+    if (entry.closing && !draining) throw runtimeClosedError("createJazz: this Jazz was closed");
     const opened = await (entry.opening ?? openEntry(entry));
-    if (entry.closing && !draining) throw new Error("createJazz: this Jazz was closed");
+    if (entry.closing && !draining) throw runtimeClosedError("createJazz: this Jazz was closed");
     if (entry.applied === entry.options) return opened;
     await (entry.reloading ??= reloadEntry(entry, opened));
   }
@@ -4878,6 +5033,10 @@ function facade(entry: Entry): Jazz {
         return;
       }
       use().then(
+    encryption: {
+      keyCounts: async (options) => (await use()).encryption.keyCounts(options),
+      setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
+    },
         (opened) => opened.nodeHandler(req, res, next),
         (error: unknown) => {
           logUnavailable(error);
@@ -4918,10 +5077,7 @@ function facade(entry: Entry): Jazz {
       keyCounts: async () => (await use()).deviceAccounts.keyCounts(),
       setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
     },
-    encryption: {
-      keyCounts: async (options) => (await use()).encryption.keyCounts(options),
-      setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
-    },
+    truncateHistory: async (table, ids) => (await use()).truncateHistory(table, ids),
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();

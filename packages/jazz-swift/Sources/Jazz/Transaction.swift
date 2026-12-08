@@ -24,7 +24,7 @@ public final class Transaction: @unchecked Sendable {
     /// Every row `query` matches, with the transaction's own writes.
     public func all<R>(_ query: Query<R>) async throws -> [R] {
         try await Client.typed {
-            let json = try query.json()
+            let json = try query.json(userInfo)
             let rows = try await Client.run { try self.ffi.all(queryJson: json) }
             return try Coding.decode([R].self, rows, userInfo)
         }
@@ -32,7 +32,7 @@ public final class Transaction: @unchecked Sendable {
 
     public func one<R>(_ query: Query<R>) async throws -> R? {
         try await Client.typed {
-            let json = try query.json()
+            let json = try query.json(userInfo)
             guard let row = try await Client.run({ try self.ffi.one(queryJson: json) }) else {
                 return nil
             }

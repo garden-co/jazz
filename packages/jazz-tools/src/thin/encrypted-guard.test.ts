@@ -82,6 +82,15 @@ describe("the thin client's encrypted-column guard", () => {
         ),
     ],
     [
+      "a cursor carrying an encrypted column",
+      () =>
+        JSON.stringify({
+          table: "tasks",
+          select_columns: ["note"],
+          after: { title: { type: "Text", value: "secret" } },
+        }),
+    ],
+    [
       "an ordering by an encrypted column",
       () =>
         runtimeQuery(

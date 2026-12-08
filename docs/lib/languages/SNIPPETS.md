@@ -57,6 +57,7 @@ reference. The table says what each one does; match it.
 | `reading-subscriptions`            | subscribe to open todos, get the whole result on each change, and unsubscribe. A language with both whole results and deltas shows whole results          |
 | `reading-filters`                  | `done = false` and `title` contains `"docs"`                                                                                                              |
 | `reading-sorting`                  | open todos by `title`, ascending                                                                                                                          |
+| `reading-cursor-pagination`        | fetch 20 todos by title, then use the last row to read the next page (TypeScript, Swift, Kotlin, Go)                                                      |
 | `reading-pagination`               | page `page` (counted from 1) of `pageSize` (20) open todos, by `title` then `id`, ascending                                                               |
 | `reading-durability-tier`          | open todos at the `Remote` tier                                                                                                                           |
 | `reading-includes`                 | open todos with their `project`, and their `parent`'s `project`                                                                                           |

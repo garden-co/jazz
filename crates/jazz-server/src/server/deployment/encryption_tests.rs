@@ -17,8 +17,7 @@ use jazz::tools::deployment::artifact::{self, LoadedApp};
 use jazz::tools::public_schema::{ColumnType, SchemaBuilder, SchemaHash, TableSchema};
 use serde_json::{Value, json};
 
-#[path = "test_support.rs"]
-mod test_support;
+use super::test_support;
 
 fn app_id() -> AppId {
     AppId::from_name("encrypted-deployment-tests")

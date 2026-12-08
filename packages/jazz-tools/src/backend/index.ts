@@ -48,6 +48,8 @@ export type {
   DeliveryOutcome,
   Encryption,
   EncryptionReport,
+  MergeResolutionMetrics,
+  UnreadableCode,
   UnreadableRow,
   PrivateStore,
   StoredDocument,

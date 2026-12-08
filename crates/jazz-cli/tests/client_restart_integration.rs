@@ -19,7 +19,8 @@ use tempfile::TempDir;
 
 mod support;
 
-use support::{cargo_binary, publish_allow_all_permissions};
+use jazz_testkit::publish_allow_all_permissions;
+use support::cargo_binary;
 
 const APP_ID_STR: &str = "00000000-0000-0000-0000-000000000001";
 const BACKEND_SECRET: &str = "backend-secret-for-integration-tests";

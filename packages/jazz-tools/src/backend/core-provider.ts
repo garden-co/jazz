@@ -114,6 +114,14 @@ export interface JazzCoreTransport {
   close(): Promise<void>;
 }
 
+/** Whether app work on the backend's own link to its core needs the core (see `JazzCore.linkDemand`). */
+export interface BackendLinkDemand {
+  /** Whether app work needs the core now: a live subscription, an open transaction, a remote read, an unsynced write. */
+  needsServer(): boolean;
+  /** Call `listener`, synchronously, whenever such work starts. Returns an unsubscribe. */
+  onServerDemand(listener: () => void): () => void;
+}
+
 /** The core this backend fronts: in this process, or reached over the network. */
 export interface JazzCore {
   /**
@@ -127,6 +135,14 @@ export interface JazzCore {
   readonly appSecret?: string;
   /** Where this process's own clients reach it. */
   readonly serverUrl: string;
+  /**
+   * For a core that runs, and is paid for, only while something wakes it
+   * (`vercel()`): `createJazz` hands it, once, what app work on the
+   * backend's own links needs (its open session's, those a reload retired,
+   * and any session still opening). The links' reconnects then wait for such
+   * work instead of waking the core (#6372).
+   */
+  linkDemand?(demand: BackendLinkDemand): void;
   /** Local routing for this URL. Omit for a directly reachable network core. */
   readonly clientTransport?: InProcessTransport;
   /**

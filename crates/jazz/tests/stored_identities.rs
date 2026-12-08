@@ -356,7 +356,7 @@ fn a_version_only_the_replica_admitted_has_no_identity_until_the_authority_admit
     let table = server.table_identity("notes").unwrap();
     assert_eq!(client.table_identity("notes").unwrap(), table);
 
-    block_on(client.admit_schema_with_lenses(v2.clone(), &[lens.clone()])).unwrap();
+    block_on(client.admit_schema_with_lenses(v2.clone(), std::slice::from_ref(&lens))).unwrap();
     let ahead = block_on(client.register_schema_view(v2.clone())).unwrap();
     not_observed(block_on(ahead.table_identity("tasks")));
 
@@ -1178,8 +1178,8 @@ fn a_replica_with_bundled_lenses_stores_a_renamed_column_where_the_authority_doe
             .collect()
     };
     let offline = Some(Value::String("offline".into()));
-    assert_eq!(read(&client, "body"), [offline.clone()]);
-    assert_eq!(read(&server, "body"), [offline.clone()]);
+    assert_eq!(read(&client, "body"), std::slice::from_ref(&offline));
+    assert_eq!(read(&server, "body"), std::slice::from_ref(&offline));
     let old = block_on(server.register_schema_view(v1)).unwrap();
     assert_eq!(read(&old, "text"), [offline]);
 }

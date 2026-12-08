@@ -291,6 +291,8 @@ impl<C> Storage<C> {
 impl<C: SqlConnection> Storage<C> {
     /// Prepare SQL, allowing the connection to cache the statement when requested.
     pub fn prepare(&self, sql: &str, cache: bool) -> SqlResult<Statement<'_, C>> {
+        #[cfg(any(test, feature = "testing"))]
+        crate::values::refuse_deferred_tables(self.key, sql);
         self.provider.prepare(sql, cache)
     }
 
