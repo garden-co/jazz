@@ -245,6 +245,46 @@ fn rotate_keys_successor_signed_bytes_are_pinned() {
     );
 }
 
+/// An account epoch's X-Wing sealing key derivation is pinned: the key
+/// pair a reader derives from the epoch key must not change.
+#[test]
+fn account_epoch_x_wing_sealing_key_derivation_is_pinned() {
+    let epoch_key: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let pair =
+        jazz_e2ee::protocol::derive::account_sealing_key_pair(&xwing::Builtin, &epoch_key).unwrap();
+    assert_eq!(pair.public.mechanism.as_mechanism(), xwing::MECHANISM);
+    assert_eq!(
+        sha256_hex(&pair.public.bytes),
+        fixture()["account-epoch-xwing-public-sha256"]
+    );
+}
+
+/// The signed bytes of a post-quantum key row are pinned: the epoch field
+/// carries the account's generation, the subject kind and the key envelope
+/// follow the context.
+#[test]
+fn post_quantum_key_row_signed_bytes_are_pinned() {
+    let env = Env::new(ALICE);
+    let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let signing = jazz_e2ee::agility::Signer::derive_key_pair(&signature::Builtin, &seed).unwrap();
+    let keys = PostQuantumKeys::for_device(&signing).unwrap().unwrap();
+    let row = jazz_e2ee::protocol::records::roster::Commitment {
+        id: "c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1".into(),
+        account_id: ALICE.into(),
+        subject_kind: SubjectKind::Device,
+        subject_id: "11111111-1111-4111-8111-111111111111".into(),
+        mechanism: xwing::MECHANISM.id.into(),
+        version: xwing::MECHANISM.version,
+        commitment: keys.sealing.public.bytes.clone(),
+        signature: Vec::new(),
+    };
+    let bytes = row.signed_bytes(&env.application(), 3).unwrap();
+    assert_eq!(
+        sha256_hex(&bytes),
+        fixture()["post-quantum-key-row-signed-bytes-sha256"]
+    );
+}
+
 /// Under `unpublished-only`, once every active device published its
 /// post-quantum keys, the account starts a `rotate-keys` epoch whose key
 /// reaches the devices only under X-Wing, and the epoch's only sealing key
