@@ -1312,6 +1312,9 @@ export class NativeRuntimeAdapter implements Runtime {
   ): void {
     this.bindEncryption(native, serving, createHandle);
     this.signalEncryptionOnline();
+    // A native host's link is only seen by asking: watch it for as long as
+    // encryption runs, so the runtime's own passes see it come up.
+    this.startNativeLinkPoll();
   }
 
   private bindEncryption(
@@ -1333,6 +1336,7 @@ export class NativeRuntimeAdapter implements Runtime {
     const state = owner.encryptionState;
     if (!state) return operation();
     return retryAfterKey(operation, async (space, startedAt, repeated) => {
+      owner.signalEncryptionOnline();
       const asked = state.native.encryptionCall("retryWrite", { ...space, startedAt, repeated });
       // A view's own close ends its writes' waits; the owner's ends all.
       const waiting = owner.untilClosed(asked);
@@ -1371,7 +1375,25 @@ export class NativeRuntimeAdapter implements Runtime {
     const state = this.ownerRuntime.encryptionState;
     if (!state) return undefined;
     if (!state.handle) {
-      state.handle = state.createHandle(state.native, state.serving.onStateChange);
+      const owner = this.ownerRuntime;
+      const native = state.native;
+      // On a native host each call first tells the runtime the link as it
+      // is now: that link is seen only by asking, and a call made just
+      // after it came up would otherwise find the runtime offline. Other
+      // hosts tell the runtime of each change of their link as it happens.
+      state.handle = state.createHandle(
+        owner.db?.nativeConnectionStatus
+          ? {
+              encryptionCall: (op, args) => {
+                owner.signalEncryptionOnline();
+                return native.encryptionCall(op, args);
+              },
+              takeEncryptionReports: () => native.takeEncryptionReports(),
+              encryptionState: () => native.encryptionState(),
+            }
+          : native,
+        state.serving.onStateChange,
+      );
       if (this.ownerRuntime.closed) state.handle.stop();
       // A refusal that came before the handle did still ends its ready().
       const refusal = this.ownerRuntime.authRefusal;
@@ -1982,9 +2004,9 @@ export class NativeRuntimeAdapter implements Runtime {
   /**
    * A native host owns its socket and exposes status only by request; each
    * request also lets the relay report the link to the core read gate. Poll
-   * only while someone listens and this runtime has issued a read that may
-   * wait for the server (local first with `firstLoadRemoteWaitMs`), so apps
-   * that never wait pay nothing.
+   * only while someone listens, this runtime has issued a read that may
+   * wait for the server (local first with `firstLoadRemoteWaitMs`), or
+   * encryption runs, so apps that do none of these pay nothing.
    */
   private startNativeLinkPoll(): void {
     if (
@@ -2015,14 +2037,16 @@ export class NativeRuntimeAdapter implements Runtime {
   }
 
   /**
-   * Whether someone observes the link: a sync status listener, or a read
-   * gate listener once a read may wait for the server.
+   * Whether someone observes the link: a sync status listener, a read
+   * gate listener once a read may wait for the server, or encryption,
+   * which is told when the link goes away or comes back.
    */
   private linkHasListeners(): boolean {
     return (
       this.syncStatusPublisher.hasListeners ||
       this.linkStatusPublisher.hasListeners ||
-      (this.firstLoadWaitSeen && this.remoteLink.hasListeners)
+      (this.firstLoadWaitSeen && this.remoteLink.hasListeners) ||
+      (this.encryptionState !== undefined && !this.closed)
     );
   }
 
