@@ -60,7 +60,14 @@ jobs:
           pnpm prepare:native
       - name: Build for the iOS simulator
         working-directory: examples/todo-client-localfirst-nitro-ui
-        run: pnpm exec nitro-ui ios --build-only
+        run: |
+          # NitroUI's starter project uses Xcode 27's project format (110). This
+          # image's newest Xcode is 26.6, so for this check only, open it in the
+          # format the project itself prefers (77).
+          if ! xcodebuild -version | grep -q "Xcode 27"; then
+            sed -i '' 's/objectVersion = 110;/objectVersion = 77;/' ios/NitroUI.xcodeproj/project.pbxproj
+          fi
+          pnpm exec nitro-ui ios --build-only
       - name: Typecheck the module against its generated specs
         if: always() && steps.deps.outcome == 'success'
         working-directory: crates/jazz-nitro-ui
