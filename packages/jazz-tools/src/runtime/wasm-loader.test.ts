@@ -192,6 +192,41 @@ describe("browser WASM streaming compilation", () => {
   });
 });
 
+describe("a binary the bundler resolves for wasm-bindgen", () => {
+  const aborted = () =>
+    new TypeError(
+      "WebAssembly compilation aborted: Network error: Response body loading was aborted",
+    );
+
+  it.each(["full", "plain"] as const)(
+    "initializes the %s build again once when the browser fails its download",
+    async (variant) => {
+      const init = variant === "plain" ? initializePlain : initialize;
+      init.mockRejectedValueOnce(aborted());
+
+      await expect(loadWasmModule(undefined, variant)).resolves.toBeDefined();
+      expect(init).toHaveBeenCalledTimes(2);
+      expect(init).toHaveBeenLastCalledWith();
+    },
+  );
+
+  it("fails the load when the second download fails too", async () => {
+    initializePlain.mockRejectedValueOnce(aborted()).mockRejectedValueOnce(aborted());
+
+    await expect(loadWasmModule(undefined, "plain")).rejects.toThrow(
+      "Response body loading was aborted",
+    );
+    expect(initializePlain).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry an error that is not a network error", async () => {
+    initializePlain.mockRejectedValueOnce(new WebAssembly.CompileError("bad binary"));
+
+    await expect(loadWasmModule(undefined, "plain")).rejects.toThrow("bad binary");
+    expect(initializePlain).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("the plain build", () => {
   it("loads only the plain glue, through the bundler's own URL, and checks its own fingerprint", async () => {
     const plain = await loadWasmModule(undefined, "plain");
