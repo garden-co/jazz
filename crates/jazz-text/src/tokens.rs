@@ -153,14 +153,33 @@ impl TokenCache {
 }
 
 /// How many leading and trailing bytes `a` and `b` share, the two not
-/// overlapping in either.
+/// overlapping in either. Compared a block at a time (a slice compare),
+/// then byte by byte inside the first block that differs.
 fn shared_ends(a: &str, b: &str) -> (usize, usize) {
+    const BLOCK: usize = 64;
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let suffix = a[prefix..]
+    let len = a.len().min(b.len());
+    let mut prefix = 0;
+    while prefix + BLOCK <= len && a[prefix..prefix + BLOCK] == b[prefix..prefix + BLOCK] {
+        prefix += BLOCK;
+    }
+    prefix += a[prefix..len]
+        .iter()
+        .zip(&b[prefix..len])
+        .take_while(|(x, y)| x == y)
+        .count();
+    let room = len - prefix;
+    let (a_end, b_end) = (a.len(), b.len());
+    let mut suffix = 0;
+    while suffix + BLOCK <= room
+        && a[a_end - suffix - BLOCK..a_end - suffix] == b[b_end - suffix - BLOCK..b_end - suffix]
+    {
+        suffix += BLOCK;
+    }
+    suffix += a[prefix..a_end - suffix]
         .iter()
         .rev()
-        .zip(b[prefix..].iter().rev())
+        .zip(b[prefix..b_end - suffix].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
     (prefix, suffix)
@@ -422,6 +441,27 @@ mod tests {
                     "round {round}, {format:?}"
                 );
             }
+        }
+    }
+
+    /// The blockwise compare finds what a byte-by-byte one finds.
+    #[test]
+    fn shared_ends_match_a_byte_by_byte_compare() {
+        let mut rng = Rng(3);
+        for _ in 0..2000 {
+            let pieces = rng.below(400);
+            let a = text(&mut rng, pieces);
+            let b = edited(&mut rng, &a);
+            let (x, y) = (a.as_bytes(), b.as_bytes());
+            let prefix = x.iter().zip(y).take_while(|(p, q)| p == q).count();
+            let suffix = x[prefix..]
+                .iter()
+                .rev()
+                .zip(y[prefix..].iter().rev())
+                .take_while(|(p, q)| p == q)
+                .count();
+            assert_eq!(shared_ends(&a, &b), (prefix, suffix));
+            assert_eq!(shared_ends(&a, &a), (a.len(), 0));
         }
     }
 
