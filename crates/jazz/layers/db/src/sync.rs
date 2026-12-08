@@ -4143,6 +4143,13 @@ fn id_watch(table: &str, id: [u8; 16]) -> u64 {
 /// The `_jazz_meta` key of the authority namespace (see `Store::namespace`).
 pub(super) const NAMESPACE_META: &str = "namespace";
 
+/// The `_jazz_meta` key of the encryption stage a replica last received
+/// (encoding `encryption-stage-v1`, the postcard bytes of
+/// [`crate::protocol::EncryptionStages`]), so a replica opened offline
+/// writes under the stage its core last sent (`8_sync_protocol.md`,
+/// Encryption stage).
+pub(super) const ENCRYPTION_STAGES_META: &str = "encryption_stages.v1";
+
 /// The stored tables `support` reads rows of.
 fn support_tables(support: &[Support], out: &mut Vec<String>, seen: &mut HashSet<usize>) {
     for support in support {
@@ -9311,6 +9318,54 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .set(self.encryption_stage_version.get().wrapping_add(1));
     }
 
+    /// The encryption stage a replica last received, as it stored it
+    /// ([`ENCRYPTION_STAGES_META`]); `None` when it never received one. A
+    /// value this build cannot decode (a later build wrote it) reads as
+    /// `Refuse` with its cuts at [`u64::MAX`]: nothing new is classical and
+    /// no verdict on a record already accepted changes (E2EE §2.13).
+    pub(super) async fn stored_encryption_stages(
+        &self,
+    ) -> Result<Option<crate::protocol::EncryptionStages>, Error> {
+        if !self.has_table("_jazz_meta").await? {
+            return Ok(None);
+        }
+        match self
+            .conn
+            .cached_row(
+                "SELECT v FROM _jazz_meta WHERE k = ?1",
+                [ENCRYPTION_STAGES_META],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .await
+        {
+            Ok(bytes) => Ok(Some(postcard::from_bytes(&bytes).unwrap_or_else(|_| {
+                crate::protocol::EncryptionStage::Refuse {
+                    unpublished_from: u64::MAX,
+                    from: u64::MAX,
+                }
+                .into()
+            }))),
+            Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(storage(error)),
+        }
+    }
+
+    /// Store `stages` as the encryption stage this replica last received.
+    pub(super) async fn persist_encryption_stages(
+        &self,
+        stages: &crate::protocol::EncryptionStages,
+    ) -> Result<(), Error> {
+        let bytes = postcard::to_allocvec(stages)
+            .map_err(|error| Error::new(ErrorCode::Storage, error.to_string()))?;
+        self.exec(
+            "INSERT OR REPLACE INTO _jazz_meta (k, v) VALUES (?1, ?2)",
+            crate::storage::params![ENCRYPTION_STAGES_META, bytes],
+        )
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
     /// The seq this store tells its sessions it is complete through. A
     /// relay tells them the authority's seq it knows, with a server or
     /// without one (it numbers no accepted positions: its own writes and
@@ -9827,6 +9882,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)?;
         self.seq
             .set(self.seq.get().max(pending.unwrap_or(0) as u64));
+        if let Some(stages) = self.stored_encryption_stages().await? {
+            self.hold_encryption_stage(stages);
+        }
         let mut client = Client::new(me);
         client.stranded = self.meta("stranded").await?.is_some();
         client.known = self.meta("known").await?.unwrap_or(0);
@@ -13030,10 +13088,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                         client.prune_closed_holds();
                     }
-                    // Kept, and passed on to this store's own sessions
-                    // that negotiated it (a relay's).
+                    // Kept, stored so a restart offline still knows it,
+                    // and passed on to this store's own sessions that
+                    // negotiated it (a relay's).
                     SyncMessage::EncryptionStage(stages) => {
-                        inner.hold_encryption_stage(stages);
+                        let changed = inner.encryption_stage.borrow().as_ref() != Some(&stages);
+                        if changed {
+                            inner.persist_encryption_stages(&stages).await?;
+                            inner.hold_encryption_stage(stages);
+                        }
                     }
                     SyncMessage::ConnectionSettled { through } => {
                         inner.learn_known(through);
@@ -14936,7 +14999,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// The latest encryption stage in force this store knows: its
-    /// upstream's, or on an authority the one its host set. `None` (never told one) reads as
+    /// upstream's (a replica stores it, so it survives a restart), or on an
+    /// authority the one its host set. `None` (never told one) reads as
     /// `Accept`. Rows accepted under a stricter stage the stage was lowered
     /// from are judged by [`Db::encryption_stages`]. See
     /// `8_sync_protocol.md`, Encryption stage.

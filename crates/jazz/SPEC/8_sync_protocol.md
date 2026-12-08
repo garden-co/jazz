@@ -281,8 +281,11 @@ reason `PostQuantumRequired` (tag 6) and a message starting
 runtimes of their own build, and thin links are not sync sessions, so
 neither is affected. A replica keeps the latest it received
 (`Db::encryption_stage` for the stage in force, `Db::encryption_stages`
-with the lowered ones, and `Db::encryption_stage_version` counting
-changes); it is not stored. A client never sends one: a server refuses it as
+with the lowered ones, and `Db::encryption_stage_version` counting changes)
+and stores it in `_jazz_meta` under `encryption_stages.v1` (the postcard
+bytes of `encryption-stage-v1`), so a replica reopened without a
+connection still writes under the stage its core last sent; a stored value
+it cannot decode reads as `Refuse` with its cuts at `u64::MAX`. A client never sends one: a server refuses it as
 it does any server-sent message.
 
 ##### Encrypted text merges
