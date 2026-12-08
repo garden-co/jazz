@@ -2213,11 +2213,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
-        // beta.8 recorded truncated rows in `_jazz_row_history`; nothing
-        // reads it since truncations write a version of their own.
-        conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
-            .await
-            .map_err(storage)?;
+        row_history::migrate_truncated_rows(&conn, &physical).await?;
         let withheld: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_jazz_withheld'",

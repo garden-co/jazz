@@ -13,5 +13,5 @@ history.
 It is a store as beta.8 wrote it. Truncations no longer keep a record of
 their own (they write a version of the row instead, SPEC 4 §4.10), and
 `a_beta_8_store_with_a_row_history_table_reopens_without_it` checks that
-such a store reopens, drops the table and reads as before. The file is
-never regenerated.
+such a store reopens, migrates the markers, drops the table and reads as
+before. The file is never regenerated.
