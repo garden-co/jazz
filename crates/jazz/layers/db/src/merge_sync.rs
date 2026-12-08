@@ -1230,21 +1230,23 @@ pub(crate) struct MergeFetch {
     pub(crate) at: u64,
 }
 
-/// Each `Rows` of `messages` as a `MergeRows` with the annotations of its
-/// images among `merges`, where it has any (SPEC 8 §8.4.1). A message
-/// without them stays `Rows`, byte for byte.
+/// Attach the annotations for images in each row batch (SPEC 8 §8.4.1).
 pub(crate) fn with_merges(
-    messages: Vec<SyncMessage>,
+    mut messages: Vec<SyncMessage>,
     merges: Vec<MergeAnnotation>,
 ) -> Vec<SyncMessage> {
     if merges.is_empty() {
         return messages;
     }
-    messages
-        .into_iter()
-        .map(|message| match message {
-            SyncMessage::Rows { images, tx_ids } => {
-                let mine: Vec<MergeAnnotation> = merges
+    for message in &mut messages {
+        if let SyncMessage::Rows {
+            images, extensions, ..
+        } = message
+            && extensions.merges.is_empty()
+            && extensions.fates.is_empty()
+        {
+            extensions.merges.extend(
+                merges
                     .iter()
                     .filter(|merge| {
                         images.iter().any(|image| {
@@ -1254,27 +1256,14 @@ pub(crate) fn with_merges(
                                 && image.at == Pos::at(merge.at)
                         })
                     })
-                    .cloned()
-                    .collect();
-                if mine.is_empty() {
-                    SyncMessage::Rows { images, tx_ids }
-                } else {
-                    SyncMessage::MergeRows {
-                        images,
-                        merges: mine,
-                        tx_ids,
-                        fates: Vec::new(),
-                    }
-                }
-            }
-            other => other,
-        })
-        .collect()
+                    .cloned(),
+            );
+        }
+    }
+    messages
 }
 
-/// Each accepted fate with extras joined with the `Rows` just ahead of it
-/// (its merge rows and inputs) and their annotations into one
-/// `MergeRows` (SPEC 8 §8.3, `INV-SYNC-53`); every other message as it is.
+/// Join accepted fates with their preceding rows and annotations (SPEC 8 §8.3).
 pub(crate) fn with_fate_extras(
     messages: Vec<SyncMessage>,
     mut extras: HashMap<TxId, MergeExtras>,
@@ -1301,31 +1290,24 @@ pub(crate) fn with_fate_extras(
             });
             continue;
         };
-        // Its rows, if still just ahead (the relay drops an emptied one).
-        let (images, tx_ids, mut merges) = match out.pop() {
-            Some(SyncMessage::Rows { images, tx_ids }) => (images, tx_ids, Vec::new()),
-            Some(SyncMessage::MergeRows {
-                images,
-                merges,
-                tx_ids,
-                fates,
-            }) if fates.is_empty() => (images, tx_ids, merges),
-            other => {
-                out.extend(other);
-                (Vec::new(), Vec::new(), Vec::new())
-            }
+        // The relay may have dropped an emptied batch just ahead of this fate.
+        if !matches!(out.last(), Some(SyncMessage::Rows { extensions, .. }) if extensions.fates.is_empty())
+        {
+            out.push(SyncMessage::Rows {
+                images: Vec::new(),
+                tx_ids: Vec::new(),
+                extensions: RowExtensions::default(),
+            });
+        }
+        let Some(SyncMessage::Rows { extensions, .. }) = out.last_mut() else {
+            unreachable!("a row batch was inserted for this fate");
         };
         for merge in found.merges {
-            if !merges.contains(&merge) {
-                merges.push(merge);
+            if !extensions.merges.contains(&merge) {
+                extensions.merges.push(merge);
             }
         }
-        out.push(SyncMessage::MergeRows {
-            images,
-            merges,
-            tx_ids,
-            fates: vec![(id, outcome, global)],
-        });
+        extensions.fates.push((id, outcome, global));
     }
     out
 }

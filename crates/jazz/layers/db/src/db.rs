@@ -104,9 +104,9 @@ pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
     MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction,
-    RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
-    Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
-    WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireFloor, WireKind, WireOp, WirePull,
+    RelationSnapshot, RemoteLinkHint, RowExtensions, SerializedReadResult, Since, SubscriberId,
+    SyncMessage, Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus,
+    Upstream, WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
     WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
     duplex, encode_frames, validate_frame_batch_for_corpus,
 };

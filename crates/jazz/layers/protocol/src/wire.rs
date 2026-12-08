@@ -88,16 +88,16 @@ pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
 
 /// The peer takes part in encrypted text merges (E2EE §5.7, SPEC 8
 /// §8.1.1): it ships and receives `__e2ee_merge_resolutions` rows with
-/// their target rows, merge annotations ([`SyncMessage`]'s `MergeRows`,
-/// tag 23) and `FetchMergeInputs` (tag 22). A client whose app declares an
+/// their target rows, merge annotations (Rows v1 or legacy `MergeRows`)
+/// and `FetchMergeInputs` (tag 22). A client whose app declares an
 /// encrypted text column refuses to open on a link without it, and the
 /// authority refuses a commit that authors such a column from one
 /// (`encrypted-text-merge-unsupported`). Advertised only by builds with the
 /// `e2ee-text-merge` gate, until the feature ships.
 pub const FEATURE_ENCRYPTED_TEXT_MERGE: WireFeatures = 1 << 17;
 
-/// The peer receives history floors in `RowsWithFloors` (sync message tag 24).
-pub const FEATURE_HISTORY_FLOORS: WireFeatures = 1 << 18;
+/// The peer receives versioned metadata on `Rows` (sync message tag 8).
+pub const FEATURE_ROWS_V1: WireFeatures = 1 << 18;
 
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
@@ -995,7 +995,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_SERIALIZABLE_BRANCH_READS
         | FEATURE_TEXT_AFFIX_PREDICATES
         | FEATURE_REPLACE_HOLDS
-        | FEATURE_HISTORY_FLOORS
+        | FEATURE_ROWS_V1
         | encrypted_text_merge_feature()
         | runtime_transport_compression_features()
 }

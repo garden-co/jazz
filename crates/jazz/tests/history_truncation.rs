@@ -81,7 +81,12 @@ struct Pipe {
 
 impl Transport for Pipe {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
+        let mut joiner = jazz::db::FrameJoiner::default();
+        for frame in jazz::db::encode_frames(message)? {
+            if let Some(message) = joiner.push(&frame)? {
+                self.out.borrow_mut().push_back(message);
+            }
+        }
         Ok(())
     }
 
@@ -492,7 +497,7 @@ fn only_a_link_with_history_floors_prunes_live_history() {
     let _bob_link = link_with_features(
         &bob,
         &server,
-        jazz::wire::current_wire_features() & !jazz::wire::FEATURE_HISTORY_FLOORS,
+        jazz::wire::current_wire_features() & !jazz::wire::FEATURE_ROWS_V1,
     );
     let query = Query::from("notes");
     let _alice =

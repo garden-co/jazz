@@ -363,6 +363,7 @@ fn a_tab_refuses_an_unsettled_version_with_no_writer() {
                 cells: Vec::new(),
             }],
             tx_ids: Vec::new(),
+            extensions: Default::default(),
         })
         .unwrap();
     let error = block_on(tab.tick()).expect_err("the tab refuses the version");

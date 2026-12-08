@@ -995,6 +995,7 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let frames = encode_frames(SyncMessage::Rows {
         images: images.clone(),
         tx_ids: Vec::new(),
+        extensions: Default::default(),
     })
     .unwrap();
     assert!(frames.len() > 1);
@@ -1019,6 +1020,7 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let small = SyncMessage::Rows {
         images: vec![image(1)],
         tx_ids: Vec::new(),
+        extensions: Default::default(),
     };
     assert_eq!(
         encode_frames(small.clone()).unwrap(),

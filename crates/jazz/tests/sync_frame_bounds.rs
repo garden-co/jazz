@@ -27,6 +27,7 @@ fn rows_message(images: Vec<Image>) -> SyncMessage {
     SyncMessage::Rows {
         images,
         tx_ids: vec![],
+        extensions: Default::default(),
     }
 }
 fn raw(message: &SyncMessage) -> Vec<u8> {
