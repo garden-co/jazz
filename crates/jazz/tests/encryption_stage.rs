@@ -403,3 +403,45 @@ fn a_replica_tells_whether_its_upstream_sends_the_stage() {
     pump(&[&server, &bob_db]);
     assert_eq!(bob_db.upstream_sends_encryption_stage(), Some(false));
 }
+
+/// An authority whose host never set a stage tells a negotiated link
+/// `Accept` after its `Welcome` (what a stage never set means), so a client
+/// waiting for its core's stage is not left waiting; a relay that holds
+/// none sends nothing until its upstream's arrives, then passes that on.
+#[test]
+fn an_authority_with_no_stage_set_tells_accept_and_a_relay_waits_for_its_upstream() {
+    let server = authority();
+    let alice_db = open(0x02, alice());
+    let link = connect(&server, &alice_db, current_wire_features());
+    pump(&[&server, &alice_db]);
+    let kinds = link.kinds();
+    let welcome = kinds.iter().position(|kind| *kind == "Welcome").unwrap();
+    assert_eq!(
+        kinds.get(welcome + 1),
+        Some(&"EncryptionStage"),
+        "{kinds:?}"
+    );
+    assert_eq!(link.stages(), [EncryptionStage::Accept]);
+    assert_eq!(alice_db.encryption_stage(), Some(EncryptionStage::Accept));
+
+    // Setting a stage later reaches the client as any change.
+    let refused = EncryptionStage::Refuse {
+        unpublished_from: 3,
+        from: 3,
+    };
+    server.set_encryption_stage(refused);
+    pump(&[&server, &alice_db]);
+    assert_eq!(alice_db.encryption_stage(), Some(refused));
+
+    // A relay with no upstream link yet holds no stage and tells its
+    // sessions nothing; once connected it passes its upstream's on.
+    let relay = open(0x03, alice());
+    let tab = open(0x04, alice());
+    block_on(tab.set_non_durable_client());
+    let tab_link = connect(&relay, &tab, current_wire_features());
+    pump(&[&relay, &tab]);
+    assert_eq!(tab_link.stages(), []);
+    let _upstream = connect(&server, &relay, current_wire_features());
+    pump(&[&server, &relay, &tab]);
+    assert_eq!(tab_link.stages(), [refused]);
+}

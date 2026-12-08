@@ -16903,7 +16903,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // The encryption stage follows the `Welcome`, and again
                 // each time it changes.
                 if let Some(version) = self.stage_owed(index)
-                    && let Some(stages) = inner.encryption_stage.borrow().clone()
+                    && let Some(stages) = self.stages_to_tell()
                 {
                     inner.sessions.borrow_mut()[index].stage_told = Some(version);
                     out.push(SyncMessage::EncryptionStage(stages));
@@ -17594,13 +17594,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// The [`Db::encryption_stage_version`] session `index` is owed: the
-    /// store's, once the session was welcomed over a link that negotiated
-    /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`], unless it was sent it
-    /// already. A store that holds none sends none.
+    /// store's ([`Self::stages_to_tell`]), once the session was welcomed
+    /// over a link that negotiated [`crate::wire::FEATURE_ENCRYPTION_STAGE`],
+    /// unless it was sent it already.
     fn stage_owed(&self, index: usize) -> Option<u64> {
         let inner = self.inner.without_overlay();
         let version = inner.encryption_stage_version.get();
-        inner.encryption_stage.borrow().as_ref()?;
+        self.stages_to_tell()?;
         {
             let sessions = inner.sessions.borrow();
             let session = &sessions[index];
@@ -17614,6 +17614,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         (self.session_features(index) & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
             .then_some(version)
+    }
+
+    /// The encryption stage this store tells its sessions: the one it
+    /// holds; with none, `Accept` on an authority with no upstream (what a
+    /// stage never set means, so a client waiting for its core's stage is
+    /// never left waiting), and nothing on a replica or relay, which passes
+    /// on only what its upstream sent.
+    fn stages_to_tell(&self) -> Option<crate::protocol::EncryptionStages> {
+        let inner = self.inner.without_overlay();
+        if let Some(stages) = inner.encryption_stage.borrow().clone() {
+            return Some(stages);
+        }
+        inner
+            .publishes_catalogue()
+            .then(|| crate::protocol::EncryptionStage::Accept.into())
     }
 
     /// The optional wire features session `index`'s link negotiated.

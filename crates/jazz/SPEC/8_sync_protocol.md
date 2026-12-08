@@ -274,9 +274,11 @@ it); a relay keeps its upstream's and passes it on to its own sessions the
 same way. A host with no stored stage stores the one its backend configured
 for a core it opened in its own process, or else, for an app that has
 Jazz's E2EE system tables, decides one when it opens or first admits them
-(E2EE §2.13 "Default stage"). A link without the feature is never
-sent one and sees no new tag; a client never told one reads its core as
-`Accept`. Under `UnpublishedOnly` and `Refuse`, and under `Accept` once a
+(E2EE §2.13 "Default stage"). An authority whose host set none tells
+`Accept` (what a stage never set means), so a negotiated link always
+receives one after its `Welcome`; a relay sends only what its upstream
+sent. A link without the feature is never sent one and sees no new tag;
+a client never told one reads its core as `Accept`. Under `UnpublishedOnly` and `Refuse`, and under `Accept` once a
 stricter stage was stored (its host keeps the cuts), a core does not open a sync
 session over a link without the feature, and ends one already open on the
 first tick after the stage tightens, with `AuthFailed`, never retried,
