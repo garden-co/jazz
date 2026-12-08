@@ -15,8 +15,8 @@
 //! With the gate off, a text strategy on an encrypted column is refused as
 //! on `main`, and the merge table is an unknown system table.
 
-use jazz::tools::deployment::artifact::system_tables::{MEMBERS, MERGE_RESOLUTIONS};
-use jazz::tools::deployment::artifact::{ArtifactError, load, load_app, rewrite};
+use jazz::tools::deployment::artifact::system_tables::MERGE_RESOLUTIONS;
+use jazz::tools::deployment::artifact::{ArtifactError, load_app};
 use jazz::tools::public_schema::TableName;
 
 /// A notes app whose rows are their own spaces, with `body` as the stored
@@ -37,18 +37,8 @@ fn text_app(strategy: &str) -> String {
     )
 }
 
-const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
-    "tables": { "notes": {
-        "read": "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)",
-        "insert": "$createdBy.account = session.user",
-        "update": "$createdBy.account = session.user" } } }"#;
-
 fn refusal(result: Result<impl std::fmt::Debug, ArtifactError>) -> String {
     result.expect_err("refused").to_string()
-}
-
-fn has_merge_table(schema: &jazz::tools::Schema) -> bool {
-    schema.contains_key(&TableName::from(MERGE_RESOLUTIONS))
 }
 
 /// With the gate off, Jazz behaves as before encrypted text columns: a text
@@ -91,9 +81,11 @@ mod gate_on {
     use jazz::query::Query;
     use jazz::records::Value;
     use jazz::tools::deployment::artifact::load_backend;
+    use jazz::tools::deployment::artifact::system_tables::MEMBERS;
     use jazz::tools::deployment::artifact::system_tables::{
         derive_e2ee_policies, merge_resolutions_table,
     };
+    use jazz::tools::deployment::artifact::{load, rewrite};
     use jazz::tools::deployment::{
         DeploymentCatalogue, DeploymentError, DeploymentRequest, prepare_encrypted_deployment,
     };
@@ -103,6 +95,16 @@ mod gate_on {
     use jazz::tools::{Lens, LensOp, LensTransform, Schema, SchemaHash};
 
     use super::*;
+
+    const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "notes": {
+            "read": "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)",
+            "insert": "$createdBy.account = session.user",
+            "update": "$createdBy.account = session.user" } } }"#;
+
+    fn has_merge_table(schema: &jazz::tools::Schema) -> bool {
+        schema.contains_key(&TableName::from(MERGE_RESOLUTIONS))
+    }
 
     /// An encrypted `string` column takes each text strategy, optional or
     /// not. The version gains the merge table, and the entry the client
@@ -186,13 +188,11 @@ mod gate_on {
             "{error}"
         );
 
-        let indexed = format!(
-            r#"{{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
-            "tables": {{ "notes": {{
-                "columns": {{ "body": {{ "type": "bytes", "merge": "text" }}, "__e2ee_eq_body": "bytes" }},
-                "encryption": {{ "space": "id", "scope": "notes",
-                    "columns": {{ "body": "string" }}, "equality": ["body"] }} }} }} }}"#
-        );
+        let indexed = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+            "tables": { "notes": {
+                "columns": { "body": { "type": "bytes", "merge": "text" }, "__e2ee_eq_body": "bytes" },
+                "encryption": { "space": "id", "scope": "notes",
+                    "columns": { "body": "string" }, "equality": ["body"] } } } }"#;
         let error = refusal(load_app(indexed.as_bytes()));
         assert!(
             error.contains("an encrypted text column takes no equality index"),

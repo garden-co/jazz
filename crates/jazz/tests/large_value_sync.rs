@@ -641,7 +641,7 @@ fn client_edits_push_their_new_nodes_before_the_commit() {
 struct Spy {
     out: Wire,
     inbound: Wire,
-    sizes: Rc<RefCell<Vec<(&'static str, usize, bool)>>>,
+    sizes: Sizes,
 }
 
 impl Transport for Spy {
@@ -3425,7 +3425,7 @@ fn a_row_shared_later_serves_only_its_current_version() {
                 .map(|image| image.at),
             _ => None,
         })
-        .last()
+        .next_back()
         .expect("the new version reaches Bob");
     assert!(latest.seq > current.seq);
     let (sent, _) = answered(vec![pull(latest, root_b)]);

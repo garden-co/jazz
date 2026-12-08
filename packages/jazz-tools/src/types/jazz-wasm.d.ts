@@ -339,7 +339,8 @@ declare module "jazz-wasm" {
     createUpstreamLink(seed: number): UpstreamLink;
     close(): Promise<boolean>;
     setSessionClaims(claims: Record<string, unknown> | null): void | Promise<void>;
-    connectUpstream(): Promise<WasmTransport>;
+    /** `features`: what the carrier negotiated, when it has no session context to pass. */
+    connectUpstream(features?: number): Promise<WasmTransport>;
     connectUpstreamWithSession(
       protocolVersion: number,
       features: number,

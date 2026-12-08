@@ -286,7 +286,7 @@ fn a_row_with_no_creator_code_matches_no_creator_check() {
     let old_sql = |table: &str, filter: &str| -> BTreeSet<RowUuid> {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let check =
-            format!("((SELECT account FROM _jazz_authors WHERE n = t.\"$createdBy\") IS ?1)");
+            "((SELECT account FROM _jazz_authors WHERE n = t.\"$createdBy\") IS ?1)".to_string();
         // The public rows by id: the file stores `body` by another name.
         let public = format!(
             "t.id IN (X'{}', X'{}')",

@@ -11,9 +11,9 @@ use crate::db::sync::Rank;
 use crate::ids::{AuthorSubject, RowUuid};
 use crate::options::Error;
 use crate::query::{
-    ArraySubquery, ArraySubqueryRequirement, JoinTarget, Operand, OrderDirection, Predicate, Query,
-    RecursionBound, RelationCmpOp, RelationColumnRef, RelationExpr, RelationKeyRef,
-    RelationPredicate, RelationProjectExpr, RelationRowIdRef, RelationValueRef,
+    ArraySubquery, ArraySubqueryRequirement, JoinTarget, Operand, OrderBy, OrderDirection,
+    Predicate, Query, RecursionBound, RelationCmpOp, RelationColumnRef, RelationExpr,
+    RelationKeyRef, RelationPredicate, RelationProjectExpr, RelationRowIdRef, RelationValueRef,
 };
 use crate::records::{Value, ValueType};
 use crate::tools::{CmpOp, Operation, PolicyExpr, PolicyValue};
@@ -23,6 +23,7 @@ use crate::values::{
     query_error, quote, to_sql, unsupported, unwrap_nullable_type,
 };
 
+mod cursor;
 mod history;
 
 /// Inherits chains with no explicit bound unroll this deep.
@@ -1001,7 +1002,7 @@ impl<'a> Ctx<'a> {
             ));
         }
         self.pinning = self.hoist_pins;
-        let (table, projection, wheres) = self.root_rows(query, include_deleted)?;
+        let (table, projection, mut wheres) = self.root_rows(query, include_deleted)?;
         let alias = "t";
         if let Some(aggregate) = &query.aggregate {
             if !query.array_subqueries.is_empty() || query.select.is_some() {
@@ -1012,7 +1013,38 @@ impl<'a> Ctx<'a> {
             let from = self.source(table)?;
             return self.compile_aggregate(query, aggregate, table, &from, alias, &wheres);
         }
-        let order = self.order_sql(table, alias, &query.order_by)?;
+        let mut terms = row_order_terms(table, alias, &query.order_by, RowSource::Current)?;
+        if let Some(cursor) = &query.after {
+            if table.branch_by.is_empty()
+                && let Some(id) = terms
+                    .iter()
+                    .position(|term| matches!(term.key, OrderKey::Column("id")))
+            {
+                terms.truncate(id + 1);
+            }
+            let columns: BTreeSet<_> = query.cursor_columns(&table.branch_by).collect();
+            terms.retain(|term| match term.key {
+                OrderKey::Column(name) => columns.contains(name),
+                _ => true,
+            });
+            if let Some(part) = query
+                .partial
+                .iter()
+                .find(|part| columns.contains(part.column.as_str()))
+            {
+                return Err(unsupported(format!(
+                    "cursor pagination with a partial selection of `{}`",
+                    part.column
+                )));
+            }
+            let ranges = self.cursor_ranges(table, &terms, cursor)?;
+            if ranges.len() == 1 {
+                wheres.extend(ranges);
+            } else {
+                return self.compile_cursor_ranges(query, table, projection, wheres, terms, ranges);
+            }
+        }
+        let order = order_clause(&terms);
         let columns = projection
             .iter()
             .map(|(name, ..)| Ok(format!(", {}", column_sql(table, alias, name)?)))
@@ -1162,7 +1194,7 @@ impl<'a> Ctx<'a> {
                 .map(|(i, (name, ..))| Ok(format!(", {} AS c{i}", column_sql(table, alias, name)?)))
                 .collect::<Result<String, Error>>()?;
             let label = self.bind(Sql::Text(label.as_bytes().to_vec()));
-            keys = self.order_terms(table, alias, &plan.order_by)?;
+            keys = sql_order_terms(table, alias, explicit_order(&plan.order_by))?;
             let keys_sql: String = keys
                 .iter()
                 .enumerate()
@@ -1177,7 +1209,12 @@ impl<'a> Ctx<'a> {
             );
             // An arm's own window applies before the union.
             if arm.limit.is_some() || arm.offset != 0 {
-                let order = self.order_sql(table, alias, &arm.order_by)?;
+                let order = order_clause(&row_order_terms(
+                    table,
+                    alias,
+                    &arm.order_by,
+                    RowSource::Current,
+                )?);
                 let limit = self.bind(Sql::Integer(arm.limit.map_or(-1, |l| l as i64)));
                 let offset = self.bind(Sql::Integer(arm.offset as i64));
                 body = format!(
@@ -1194,7 +1231,7 @@ impl<'a> Ctx<'a> {
         let mut order: Vec<String> = keys
             .iter()
             .enumerate()
-            .map(|(i, key)| format!("k{i} {}", key.direction))
+            .map(|(i, key)| format!("k{i} {}", key.sql_direction()))
             .collect();
         order.push(format!("id {tie}"));
         order.push(format!("_arm {tie}"));
@@ -1698,7 +1735,7 @@ impl<'a> Ctx<'a> {
         for filter in &array.filters {
             self.predicate(filter, child, "c")?;
         }
-        self.order_terms(child, "c", &array.order_by)?;
+        sql_order_terms(child, "c", explicit_order(&array.order_by))?;
         check_operators(child, &array.filters, &array.order_by)?;
         for nested in &array.nested_arrays {
             self.check_array(child, nested)?;
@@ -1812,7 +1849,12 @@ impl<'a> Ctx<'a> {
         if let Some(session) = self.policy {
             wheres.push(self.read_policy(child, alias, session)?);
         }
-        let order = self.order_sql(child, alias, &array.order_by)?;
+        let order = order_clause(&row_order_terms(
+            child,
+            alias,
+            &array.order_by,
+            RowSource::Current,
+        )?);
         let columns = projection
             .iter()
             .map(|(name, ..)| column_sql(child, alias, name))
@@ -4676,65 +4718,6 @@ impl Ctx<'_> {
         }
         format!("({} AND {})", guards.join(" AND "), instr(l, r))
     }
-
-    /// `ORDER BY` keys. Ties break by row id in the last key's direction,
-    /// so a declared index (which ends in `id`) supplies the whole order in
-    /// one scan, in either direction, with no sort step.
-    fn order_sql(
-        &mut self,
-        table: &Table,
-        alias: &str,
-        order: &[crate::query::OrderBy],
-    ) -> Result<String, Error> {
-        let mut keys: Vec<String> = self
-            .order_terms(table, alias, order)?
-            .into_iter()
-            .map(|key| format!("{} {}", key.sql, key.direction))
-            .collect();
-        // Ties break by row id, unless the order already ends with it (a
-        // second `id` key orders nothing, and makes SQLite sort more).
-        if order.last().is_none_or(|key| key.column != "id") {
-            let tie = match order.last().map(|key| key.direction) {
-                Some(OrderDirection::Desc) => "DESC",
-                _ => "ASC",
-            };
-            keys.push(format!("{alias}.id {tie}"));
-        }
-        Ok(keys.join(", "))
-    }
-
-    /// Each order key's SQL and direction. A large-capable column orders by
-    /// its cell: SQLite puts a chunked cell (an INTEGER) after NULL and
-    /// before every inline value, so values over the inline threshold sort
-    /// first ascending, among themselves in no meaningful order
-    /// (SPEC 19.5).
-    fn order_terms(
-        &mut self,
-        table: &Table,
-        alias: &str,
-        order: &[crate::query::OrderBy],
-    ) -> Result<Vec<OrderTerm>, Error> {
-        let mut terms = Vec::with_capacity(order.len());
-        for key in order {
-            let direction = match key.direction {
-                OrderDirection::Asc => "ASC",
-                OrderDirection::Desc => "DESC",
-            };
-            if crate::values::author_record(&key.column).is_some() {
-                return Err(unsupported(format!(
-                    "ordering by the author record `{}` (order by its parts)",
-                    key.column
-                )));
-            }
-            let mut sql = column_sql(table, alias, &key.column)?;
-            // An enum column orders by the query schema's declaration order.
-            if let Some(rank) = table.column(&key.column).and_then(|c| c.rank_sql(&sql)) {
-                sql = rank;
-            }
-            terms.push(OrderTerm { sql, direction });
-        }
-        Ok(terms)
-    }
 }
 
 /// Whether a filter `column IS literal` may pin `column` for the root's
@@ -4768,10 +4751,120 @@ fn pinnable(table: &Table, column: &str) -> bool {
         )
 }
 
-/// One order key: its SQL and its direction.
-struct OrderTerm {
+#[derive(Clone, Copy)]
+pub(crate) enum OrderKey<'q> {
+    Column(&'q str),
+    Clock,
+    Branch,
+}
+
+struct OrderTerm<'q> {
+    key: OrderKey<'q>,
     sql: String,
-    direction: &'static str,
+    direction: OrderDirection,
+}
+
+impl OrderTerm<'_> {
+    fn sql_direction(&self) -> &'static str {
+        match self.direction {
+            OrderDirection::Asc => "ASC",
+            OrderDirection::Desc => "DESC",
+        }
+    }
+}
+
+pub(crate) enum RowSource {
+    Current,
+    History,
+}
+
+fn explicit_order(order: &[OrderBy]) -> impl Iterator<Item = (OrderKey<'_>, OrderDirection)> {
+    order
+        .iter()
+        .map(|key| (OrderKey::Column(key.column.as_str()), key.direction))
+}
+
+/// Keep the first explicit ID.
+/// All implicit keys follow the last requested direction (ascending by default).
+pub(crate) fn row_order<'q>(
+    table: &Table,
+    order: &'q [OrderBy],
+    source: RowSource,
+) -> Vec<(OrderKey<'q>, OrderDirection)> {
+    let direction = order
+        .last()
+        .map_or(OrderDirection::Asc, |key| key.direction);
+    let mut keys = Vec::new();
+    let mut has_id = false;
+    for (key, direction) in explicit_order(order) {
+        if matches!(key, OrderKey::Column("id")) {
+            if has_id {
+                continue;
+            }
+            has_id = true;
+        }
+        keys.push((key, direction));
+    }
+    if !has_id {
+        keys.push((OrderKey::Column("id"), direction));
+    }
+    if matches!(source, RowSource::History) {
+        keys.push((OrderKey::Clock, direction));
+    }
+    if !table.branch_by.is_empty() {
+        keys.push((OrderKey::Branch, direction));
+    }
+    keys
+}
+
+fn row_order_terms<'q>(
+    table: &Table,
+    alias: &str,
+    order: &'q [OrderBy],
+    source: RowSource,
+) -> Result<Vec<OrderTerm<'q>>, Error> {
+    sql_order_terms(table, alias, row_order(table, order, source))
+}
+
+fn sql_order_terms<'q>(
+    table: &Table,
+    alias: &str,
+    keys: impl IntoIterator<Item = (OrderKey<'q>, OrderDirection)>,
+) -> Result<Vec<OrderTerm<'q>>, Error> {
+    keys.into_iter()
+        .map(|(key, direction)| {
+            let sql = match key {
+                OrderKey::Column(column) => {
+                    if crate::values::author_record(column).is_some() {
+                        return Err(unsupported(format!(
+                            "ordering by the author record `{column}` (order by its parts)"
+                        )));
+                    }
+                    let sql = column_sql(table, alias, column)?;
+                    // Enums sort in schema declaration order.
+                    table
+                        .column(column)
+                        .and_then(|c| c.rank_sql(&sql))
+                        .unwrap_or(sql)
+                }
+                OrderKey::Clock => format!("{alias}._clock"),
+                OrderKey::Branch => format!("{alias}._branch"),
+            };
+            Ok(OrderTerm {
+                key,
+                sql,
+                direction,
+            })
+        })
+        .collect()
+}
+
+fn order_clause(terms: &[OrderTerm<'_>]) -> String {
+    terms
+        .iter()
+        .map(|term| format!("{} {}", term.sql, term.sql_direction()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn is_id(operand: &Operand) -> bool {

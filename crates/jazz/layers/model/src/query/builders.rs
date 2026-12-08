@@ -121,6 +121,7 @@ impl Query {
             select: None,
             order_by: Vec::new(),
             aggregate: None,
+            after: None,
             limit: None,
             offset: 0,
             relation: None,
@@ -599,6 +600,12 @@ impl Query {
     /// ```
     pub fn select(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.select = Some(columns.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Resume after the saved values of the last row.
+    pub fn after(mut self, cursor: Cursor) -> Self {
+        self.after = Some(Box::new(cursor));
         self
     }
 

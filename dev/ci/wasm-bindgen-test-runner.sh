@@ -20,9 +20,8 @@ if [[ -n "${bindgen}" && ! -x "$(dirname "${bindgen}")/wasm-bindgen-test-runner"
   dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/jazz-${name}"
   if [[ ! -x "${dir}/wasm-bindgen-test-runner" ]]; then
     work="$(mktemp -d)"
-    curl --fail --location --silent --show-error --retry 3 --output "${work}/release.tar.gz" \
+    "${root}/dev/ci/fetch-verified.sh" "${sha256}" "${work}/release.tar.gz" \
       "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/${name}.tar.gz"
-    echo "${sha256}  ${work}/release.tar.gz" | sha256sum --check --strict >/dev/null
     tar -xzf "${work}/release.tar.gz" -C "${work}"
     mkdir -p "${dir}"
     install -m 0755 "${work}/${name}/wasm-bindgen" "${work}/${name}/wasm-bindgen-test-runner" "${dir}/"
