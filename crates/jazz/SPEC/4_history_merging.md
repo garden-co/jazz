@@ -1008,8 +1008,10 @@ state, authors no column (state `NO_CONTENT`), and carries the state bit
 row's current version tells whether its history was ever truncated, and
 the version the truncation superseded stays as the base later writes
 merge over. The new version syncs like any other: replicas holding the
-row in a result receive it. The beta.8 store recorded truncated rows in a table of
-their own, `_jazz_row_history`; a store that has it drops it when opened.
+row in a result receive it. Repeating a truncation before another write leaves
+the existing truncation in place. When reopening a beta.8 store, the authority
+sets `HISTORY_DROPPED` on the current version of each row recorded in
+`_jazz_row_history` and drops that table in the same transaction.
 
 What reads or builds on the removed versions:
 

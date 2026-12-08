@@ -25,10 +25,62 @@
 use super::*;
 use crate::db::sync::{Built, WireBase, WireOp};
 
+/// Carry beta.8's truncation markers over before removing its metadata table.
+pub(super) async fn migrate_truncated_rows<Driver: SqlConnection + Send>(
+    conn: &crate::storage::Storage<Driver>,
+    physical: &Schema,
+) -> Result<(), Error> {
+    conn.scope("migrate_row_history", async |conn| {
+        let exists = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                 WHERE type = 'table' AND name = '_jazz_row_history')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .await
+            .map_err(storage)?;
+        if exists == 0 {
+            return Ok(());
+        }
+        let tables: Vec<String> = conn
+            .prepare("SELECT DISTINCT tbl FROM _jazz_row_history", false)
+            .map_err(storage)?
+            .query_map([], |row| row.get(0))
+            .await
+            .map_err(storage)?
+            .collect()
+            .await
+            .map_err(storage)?;
+        for table in tables {
+            if !physical.tables.contains_key(&table) {
+                continue;
+            }
+            // beta.8 refused truncations on branched tables.
+            conn.execute(
+                &format!(
+                    "UPDATE {} SET _state = _state | {STATE_HISTORY_DROPPED} \
+                     WHERE _branch = X'' AND id IN \
+                     (SELECT id FROM _jazz_row_history WHERE tbl = ?1)",
+                    quote(&table)
+                ),
+                [table],
+            )
+            .await
+            .map_err(storage)?;
+        }
+        conn.execute_batch("DROP TABLE _jazz_row_history")
+            .await
+            .map_err(storage)
+    })
+    .await
+}
+
 /// What [`Db::truncate_history`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryTruncation {
-    /// The position of the version each truncated row got.
+    /// The position of the new versions, or the authority's current position
+    /// if the call wrote none.
     pub at: u64,
     /// The rows truncated: those of `ids` the table holds on some branch.
     pub rows: Vec<RowUuid>,
@@ -104,6 +156,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// version it supersedes stays, as the base of writes made over it;
     /// every older version is deleted, with the large-value chunks only
     /// those versions referenced (reclaimed by their refcounts, SPEC 19).
+    /// Repeating the truncation before another write leaves it in place.
     /// Ids the table does not hold are skipped. All rows go in one
     /// transaction.
     ///
@@ -124,7 +177,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         table: &str,
         ids: &[RowUuid],
     ) -> Result<HistoryTruncation, Error> {
-        let removed = self.remove(Removal::Truncate, table, ids).await?;
+        let removed = self
+            .run_history_removal(Removal::Truncate, table, ids)
+            .await?;
         Ok(HistoryTruncation {
             at: removed.at,
             rows: removed.rows,
@@ -155,7 +210,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ///   or one of them changed since sessions were last sent changes:
     ///   retry later.
     pub async fn erase_rows(&self, table: &str, ids: &[RowUuid]) -> Result<RowErasure, Error> {
-        let removed = self.remove(Removal::Erase, table, ids).await?;
+        let removed = self.run_history_removal(Removal::Erase, table, ids).await?;
         Ok(RowErasure {
             at: removed.at,
             rows: removed.rows,
@@ -163,7 +218,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         })
     }
 
-    async fn remove(
+    /// Validate and apply a batch of row history changes in one authority transaction.
+    async fn run_history_removal(
         &self,
         removal: Removal,
         table: &str,
@@ -266,9 +322,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             })
             .await;
         match removed {
-            Ok(removed) => {
-                if !removed.rows.is_empty() {
+            Ok(mut removed) => {
+                if inner.changed.borrow().len() > mark {
                     inner.seq.set(inner.seq.get().max(seq));
+                } else if removal == Removal::Truncate {
+                    removed.at = inner.seq.get();
                 }
                 drop(_operation);
                 self.notify().await;
@@ -347,6 +405,36 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if state & STATE_PURGED != 0 {
             return Ok(None);
         }
+        let history = quote(&format!("{}__h", table.stored));
+        let id = row.0.as_bytes().to_vec();
+        if state & (STATE_HISTORY_DROPPED | STATE_NO_CONTENT)
+            == STATE_HISTORY_DROPPED | STATE_NO_CONTENT
+        {
+            // A truncation leaves one accepted base and no as-sent copies.
+            // A later deletion can also have no content, but changes the
+            // deletion bit or leaves another accepted version behind.
+            let more = self
+                .conn
+                .cached_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {history} \
+                       WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
+                       AND _clock BETWEEN 0 AND ?3 - 1 LIMIT 1 OFFSET 1) \
+                     OR EXISTS(SELECT 1 FROM {history} \
+                       WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
+                       AND _clock BETWEEN 0 AND ?3 - 1 AND (_state & {STATE_DELETED}) <> ?4) \
+                     OR EXISTS(SELECT 1 FROM {history} WHERE id = ?1 AND _branch = ?2 \
+                       AND _clock < 0 AND (_state & {STATE_AS_SENT}) <> 0)"
+                    ),
+                    crate::storage::params![id.clone(), key, kept, state & STATE_DELETED],
+                    |row| row.get::<_, i64>(0),
+                )
+                .await
+                .map_err(storage)?;
+            if more == 0 {
+                return Ok(Some(0));
+            }
+        }
         // The version superseded stays in history, as the base of writes
         // made over it: it holds what the row holds now.
         self.snapshot(false, table, row, key, seq).await?;
@@ -367,8 +455,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         .await
         .map_err(storage)?;
         self.forget_current(&table.stored, row, key);
-        let history = quote(&format!("{}__h", table.stored));
-        let id = row.0.as_bytes().to_vec();
         // Accepted versions below the one kept, and the as-sent copies text
         // merges keep of their writers' values (at minus their `_clock`,
         // SPEC 4 §4.3), which hold old values too. A pending version (past

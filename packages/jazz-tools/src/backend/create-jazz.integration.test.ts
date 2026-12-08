@@ -3952,7 +3952,7 @@ describe("createJazz", () => {
     const erasure = await jazz.eraseRows(app.todos, [todo.id, randomUUID()]);
 
     expect(erasure.rows).toEqual([todo.id]);
-    expect(erasure.versionsDeleted).toBe(2);
+    expect(erasure.versionsDeleted).toBe(1);
     expect(typeof erasure.at).toBe("number");
     expect((await jazz.db.all(app.todos)).map((row) => row.id)).toEqual([other.id]);
     // Refused locally once the tombstone arrived, or by the core with
