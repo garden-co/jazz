@@ -94,7 +94,7 @@ async function titles(db: any, project: string): Promise<string[]> {
   return rows.map((row) => row.title).sort();
 }
 
-const ITERATIONS = 50;
+const ITERATIONS = 250;
 it("probe: the RN client's own space opens for a Node member it adds, repeated", async () => {
   const failures: string[] = [];
   for (let iteration = 0; iteration < ITERATIONS; iteration++) {
