@@ -2402,6 +2402,74 @@ fn a_device_answers_one_challenge_only() {
     });
 }
 
+/// Contract: a recovery clears what the recovering device verified of its
+/// held keys, in memory and in each held-key document. Memory changed
+/// without a keep, so keeping the same keys again afterwards writes the
+/// document, though nothing in them is new.
+///
+/// ```text
+/// new device ──keep its own space's key──► document written
+/// new device ──recover (secret)──► verification cleared
+/// new device ──keep the same key──► document written again
+/// ```
+#[test]
+fn a_held_document_is_written_again_after_a_recovery_clears_its_verification() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let secret = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([7; 32]);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.register_recovery(&first.db, &secret),
+        )
+        .unwrap();
+        first.status(&server, &[]);
+
+        let store = MemoryStore::new();
+        let recovered = device(&server, alice, Rc::new(store.clone()), 2, &settings);
+        assert_eq!(
+            recovered.status(&server, &[&first]),
+            AccountStatus::AwaitingApproval
+        );
+        let space = project(&first.db, "previous private space");
+        let held = new_space_key(
+            &recovered.client.device().unwrap(),
+            &address(&recovered.db, space),
+        );
+        recovered
+            .client
+            .record_fixture_rotation_check(held.address());
+        block_on(recovered.client.keep(held.clone())).unwrap();
+        let name = format!("held-{}", held.root_id());
+        let revision = || {
+            store
+                .scopes()
+                .into_iter()
+                .find_map(|scope| block_on(store.load(&scope, &name)).unwrap())
+                .unwrap()
+                .revision
+        };
+        let kept = revision();
+        block_on(recovered.client.keep(held.clone())).unwrap();
+        assert_eq!(revision(), kept, "nothing new: nothing written");
+
+        let status = drive(
+            &server,
+            &[&recovered.db, &first.db],
+            recovered.client.recover_device(&recovered.db, &secret),
+        )
+        .unwrap();
+        assert_eq!(status, AccountStatus::Active);
+        let cleared = revision();
+        block_on(recovered.client.keep(held)).unwrap();
+        assert_eq!(revision(), cleared + 1);
+    });
+}
+
 /// Contract: a recovery restores access and its root is retired when the
 /// recovering device is removed: alice registers the root a recovery secret
 /// derives; a new device with only that secret (no other device approves it)

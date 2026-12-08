@@ -3369,7 +3369,9 @@ commit alone and makes no later write of its writer
 `predecessor_rejected`. A `merged` value is always fresh ciphertext, even
 when it equals `sent` (a "same as sent" marker would tell Core whether the
 merge changed anything), sealed under the newest key the resolver holds
-(§5.2), so a merge across a rotation lands in the new version. It is a cell
+(§5.2), so a merge across a rotation lands in the new version. While the
+space waits for a rotation (§3.5) a resolver does not resolve: it neither
+rotates nor reads the device document for the held key (§6.4). It is a cell
 record with the target cell's context (§4.1); `at` is not in the context,
 so the value decrypts exactly as a write of that cell. The resolution row's
 key binds it to its mark instead. On a refusal (§7):
@@ -3870,6 +3872,16 @@ before it, the device has nothing to compare with (§8).
   `device-no-longer-active` (§2.4, "Floors": the account's device record,
   held keys and floors) and explicit deletion. A refused or lost creation's
   key is kept (§3.2). A wiped store is never recreated by a late operation.
+- A held-key document is rewritten only when what it stores changes, so a
+  save no longer notices another runtime's wipe on every acquisition.
+  Instead, every acquisition, whatever its outcome, and every grant of a
+  held or current key to a write without one (a write retry, a host
+  write's fallback, `retryWithCurrentKey`) first reads the device
+  document. Gone, or holding another device, the runtime closes and drops
+  its secrets, as a save into the wiped store would. A host write's
+  fallback, which runs at its deadline, gives the read two seconds; a
+  store that does not answer by then gets the grant, and a wipe is
+  noticed at the next read or save.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local

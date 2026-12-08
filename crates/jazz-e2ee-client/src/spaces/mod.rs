@@ -1091,7 +1091,26 @@ impl E2eeClient {
             .state)
     }
 
+    /// Every outcome, a failure included, then checks that another runtime
+    /// has not wiped the store: a keep that changed nothing saved nothing,
+    /// and a save is where a wipe was noticed (§6.4).
     pub(crate) async fn acquire_full(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+    ) -> Result<Acquired, ClientError> {
+        let acquired = self.acquire_unchecked(db, space).await;
+        if matches!(acquired, Err(ClientError::Closed)) {
+            return acquired;
+        }
+        match self.ensure_not_wiped().await {
+            Ok(()) => acquired,
+            Err(ClientError::Closed) => Err(ClientError::Closed),
+            Err(error) => acquired.and(Err(error)),
+        }
+    }
+
+    async fn acquire_unchecked(
         &self,
         db: &Db,
         space: &SpaceAddress,
@@ -1612,8 +1631,32 @@ impl E2eeClient {
     }
 
     /// Grant a host's next retry the current key if a rotation still needs
-    /// attention. The normal seal checks the key again and consumes the mark.
+    /// attention, once the store is known not to be wiped (§6.4). The
+    /// normal seal checks the key again and consumes the mark.
+    pub async fn retry_with_checked_key(
+        &self,
+        space: &DbSpaceAddress,
+        failure: &str,
+    ) -> Result<bool, ClientError> {
+        self.ensure_not_wiped().await?;
+        self.grant_current_key(space, failure)
+    }
+
+    /// [`Self::retry_with_checked_key`] without the wipe check, for tests of
+    /// the grant itself.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn retry_with_current_key(
+        &self,
+        space: &DbSpaceAddress,
+        failure: &str,
+    ) -> Result<bool, ClientError> {
+        self.grant_current_key(space, failure)
+    }
+
+    /// The grant of [`Self::retry_with_checked_key`]; the host's fallback
+    /// takes it unchecked when the device read does not answer in time.
+    pub(crate) fn grant_current_key(
         &self,
         space: &DbSpaceAddress,
         failure: &str,
@@ -1783,7 +1826,10 @@ impl E2eeClient {
                 crate::hooks::write_key(&keys, &self.shared.creations.borrow().dropped, space)
                     .is_ok()
             };
+            // Granted the held key without a save: checked for a wipe as
+            // an acquisition is.
             if holds_current {
+                self.ensure_not_wiped().await?;
                 return Ok(true);
             }
             if !online {
@@ -1791,6 +1837,7 @@ impl E2eeClient {
             }
         }
         if ready {
+            self.ensure_not_wiped().await?;
             return Ok(true);
         }
         if online {

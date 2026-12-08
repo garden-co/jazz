@@ -929,3 +929,186 @@ fn a_newer_runtime_s_chain_record_is_never_overwritten() {
         }
     });
 }
+
+/// Every document in `store`, with its revision: each save moves one on.
+fn revisions(store: &MemoryStore) -> BTreeMap<String, u64> {
+    let mut revisions = BTreeMap::new();
+    for scope in store.scopes() {
+        for doc in block_on(store.list(&scope)).unwrap() {
+            let stored = block_on(store.load(&scope, &doc)).unwrap().unwrap();
+            revisions.insert(doc, stored.revision);
+        }
+    }
+    revisions
+}
+
+/// The saves since `before`, by kind of document (`held`, `chain`, ...).
+fn saves_since(before: &BTreeMap<String, u64>, store: &MemoryStore) -> BTreeMap<String, u64> {
+    let mut saves = BTreeMap::new();
+    for (doc, revision) in revisions(store) {
+        let made = revision - before.get(&doc).copied().unwrap_or(0);
+        if made > 0 {
+            let kind = doc.split('-').next().unwrap().to_owned();
+            *saves.entry(kind).or_default() += made;
+        }
+    }
+    saves
+}
+
+fn saves(kinds: &[(&str, u64)]) -> BTreeMap<String, u64> {
+    kinds
+        .iter()
+        .map(|(kind, count)| (kind.to_string(), *count))
+        .collect()
+}
+
+/// Contract: an acquisition that changes nothing bob holds writes nothing
+/// to his private store, in the session that acquired the keys and after a
+/// restart; one that adds a key writes the held-key document once and the
+/// deeper held-chain record once; a restart after each reads back the keys
+/// and resumes from the recorded prefix.
+///
+/// ```text
+/// bob ──acquire (K0..K2)──► store ──acquire (nothing new)──► no save
+///     ──reopen──acquire (nothing new)──► no save
+/// alice ──rotate──► bob ──acquire (K3)──► held ×1, chain ×1
+///     ──reopen──acquire (nothing new)──► resumed, no save, K0..K3 held
+/// ```
+#[test]
+fn an_acquisition_that_changes_nothing_writes_nothing() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space), [0, 1, 2]);
+
+        let before = revisions(&bob.store);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(saves_since(&before, &bob.store), saves(&[]), "same session");
+
+        let reopened = Device::open(&server, bob.who, bob.store.clone(), 3);
+        assert_eq!(reopened.held_depths(space), [0, 1, 2]);
+        let before = revisions(&bob.store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(
+            saves_since(&before, &bob.store),
+            saves(&[]),
+            "after a restart"
+        );
+        assert_eq!(counts(&reopened).resumed, 1);
+
+        alice.rotate(&server, space);
+        let before = revisions(&bob.store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(
+            saves_since(&before, &bob.store),
+            saves(&[("chain", 1), ("held", 1)]),
+            "a new key"
+        );
+
+        let again = Device::open(&server, bob.who, bob.store.clone(), 4);
+        assert_eq!(again.held_depths(space), [0, 1, 2, 3]);
+        let before = revisions(&bob.store);
+        assert_eq!(again.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(saves_since(&before, &bob.store), saves(&[]));
+        let resumed = counts(&again);
+        assert_eq!((resumed.resumed, resumed.successor_rows), (1, 1));
+    });
+}
+
+/// Contract: an acquisition that saves nothing still notices that another
+/// runtime wiped the store, as the save it used to make did: it fails
+/// closed and drops the device's secrets. It recreates nothing, and a new
+/// device that another runtime opened since is not taken for its own.
+///
+/// ```text
+/// bob: acquire (held) ── another runtime of bob's device: wipe
+///   [── and, in the second case, a runtime opens a new device there]
+/// bob: acquire (nothing to save) ──► Closed, secrets dropped
+/// ```
+#[test]
+fn an_acquisition_that_saves_nothing_notices_a_wipe() {
+    within(|| {
+        for reopened in [false, true] {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (alice, bob, space) = shared_space(&server);
+            alice.rotate(&server, space);
+            assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+            assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+
+            let open = || {
+                open_account(
+                    Rc::new(bob.store.clone()),
+                    bob.who,
+                    EncryptionSettings::default(),
+                    None,
+                )
+            };
+            block_on(open().wipe()).unwrap();
+            let fresh = reopened.then(open);
+            let closed = bob.acquire(&server, space);
+            assert!(
+                matches!(closed, Err(ClientError::Closed)),
+                "reopened {reopened}: {closed:?}"
+            );
+            assert!(matches!(bob.client.device(), Err(ClientError::Closed)));
+            match fresh {
+                None => assert!(bob.store.scopes().is_empty(), "recreated"),
+                // The new device is untouched: it stays open and stored.
+                Some(fresh) => {
+                    assert!(fresh.device().is_ok());
+                    let scope = bob.store.scopes().pop().unwrap();
+                    assert!(
+                        block_on(bob.store.load(&scope, "device"))
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Contract: an acquisition notices another runtime's wipe whatever it
+/// finds, not only when it keeps keys: a warm runtime that next acquires a
+/// space with no root fails closed and drops the device's secrets, and
+/// recreates nothing.
+///
+/// ```text
+/// bob: acquire (held) ── another runtime of bob's device: wipe
+/// bob: acquire a space with no root ──► Closed, secrets dropped
+/// ```
+#[test]
+fn an_acquisition_of_a_rootless_space_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let rootless = uuid::Uuid::new_v4();
+        assert_eq!(
+            bob.acquire(&server, rootless).unwrap(),
+            SpaceKeyState::NoRoot
+        );
+
+        let other = open_account(
+            Rc::new(bob.store.clone()),
+            bob.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        let closed = bob.acquire(&server, rootless);
+        assert!(matches!(closed, Err(ClientError::Closed)), "{closed:?}");
+        assert!(matches!(bob.client.device(), Err(ClientError::Closed)));
+        assert!(bob.store.scopes().is_empty(), "recreated");
+    });
+}

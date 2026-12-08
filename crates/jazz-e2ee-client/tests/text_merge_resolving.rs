@@ -672,6 +672,39 @@ fn an_explicit_write_resolves() {
     }
 }
 
+/// Contract: a resolution is sealed only under a key a write of its row
+/// would be given at once. While the space needs rotation (a member was
+/// removed and may hold the current version), a write waits for a newer
+/// version or is granted the held one only after the device document is
+/// read (§6.4); the resolver does neither, so it does not resolve. Readers
+/// still derive the merge.
+///
+/// ```text
+/// alice-0, alice-1: concurrent edits ──► one mark
+/// alice-2 (editor, live): the space now needs rotation
+/// the delay passes; alice-2's resolve pass ──► no resolution, still derived
+/// ```
+#[test]
+fn a_space_that_needs_rotation_is_not_resolved() {
+    let net = Net::with(true, "editor");
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.settle(&[2]);
+    let address = common::address(&net.devices[2].db, net.space);
+    net.devices[2]
+        .client
+        .mark_rotation_pending_for_test(&address);
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER + Duration::from_millis(2));
+    net.settle(&[2]);
+    assert!(
+        net.rows("resolution").is_empty(),
+        "sealed under the held key"
+    );
+    assert_eq!(net.read(2, row).as_deref(), Some("a B C"));
+    assert_eq!(net.metrics(2).in_flight, 0, "{:?}", net.metrics(2));
+}
+
 // ---- permissions ----
 
 /// Contract: a read-only member derives every merge but never stores a

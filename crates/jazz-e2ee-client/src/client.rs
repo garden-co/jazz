@@ -77,8 +77,10 @@ pub struct ClientConfig<'a> {
 struct HeldDocumentState {
     /// The store's revision of the document, `None` before it exists.
     revision: Option<u64>,
-    /// Bytes confirmed by a save whose held state still matches memory.
-    confirmed_bytes: Option<Vec<u8>>,
+    /// Whether the document at `revision` stores exactly what memory holds
+    /// of this root (after a clean open, or a save memory still matches):
+    /// a keep that changes nothing then writes nothing.
+    confirmed: bool,
     /// The document's own removal counter (§6.4).
     removals: u64,
     /// Records skipped as unsupported, carried over unchanged (§6.2).
@@ -690,9 +692,14 @@ impl E2eeClient {
         for rejected in &loaded.rejected {
             self.skipped(name, rejection(rejected));
         }
+        // At open, memory then holds what loaded: the document stores it
+        // when nothing was skipped and any verification advance was saved.
+        let mut confirmed = advance_verification
+            && loaded.rejected.is_empty()
+            && self.shared.keys.borrow().held.space(root_id).is_none();
         let mut state = HeldDocumentState {
             revision: Some(stored.revision),
-            confirmed_bytes: None,
+            confirmed: false,
             removals: loaded.revision,
             carried: loaded.unsupported,
             lineage: None,
@@ -718,7 +725,7 @@ impl E2eeClient {
             {
                 Ok(revision) => state.revision = Some(revision),
                 Err(StoreError::Wiped) => return Err(self.close()),
-                Err(_) => {}
+                Err(_) => confirmed = false,
             }
         }
         let space = match loaded.space {
@@ -733,6 +740,7 @@ impl E2eeClient {
             }
             space => space,
         };
+        state.confirmed = confirmed && space.is_some();
         documents.held.insert(root_id.to_owned(), state);
         Ok(space)
     }
@@ -1106,6 +1114,14 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn expire_next_rotation_for_test(&self) {
         self.shared.member_watch.borrow_mut().expire_next_rotation = true;
+    }
+
+    /// Marks `address` as needing rotation, as a pass that read a member's
+    /// removal would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mark_rotation_pending_for_test(&self, address: &SpaceAddress) {
+        self.shared.keys.borrow_mut().mark_pending(address);
     }
 
     /// Makes every delivery pass drop its writes instead of publishing
@@ -1624,7 +1640,9 @@ impl E2eeClient {
     /// save, so a key the device could lose on a restart never seals a
     /// write; a failed save holds nothing. A save that meets another
     /// writer's reads its document again and merges, this device's keys
-    /// winning except over a `refused` mark.
+    /// winning except over a `refused` mark. A keep that changes nothing
+    /// the document stores writes nothing; its caller checks for another
+    /// runtime's wipe instead ([`Self::ensure_not_wiped`]).
     pub async fn keep(&self, space: HeldSpace) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
@@ -1649,33 +1667,37 @@ impl E2eeClient {
                 None => space,
             }
         };
+        let unchanged = |staged: &HeldSpace| {
+            self.shared
+                .keys
+                .borrow()
+                .held
+                .space(&root_id)
+                .is_some_and(|held| held.same_stored_state(staged))
+        };
+        if unchanged(&staged)
+            && documents
+                .held
+                .get(&root_id)
+                .is_some_and(|state| state.confirmed)
+        {
+            return Ok(());
+        }
         for _ in 0..SAVE_ATTEMPTS {
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
             self.ensure_open()?;
             let state = documents.held.entry(root_id.clone()).or_default();
-            let unchanged = || {
-                self.shared
-                    .keys
-                    .borrow()
-                    .held
-                    .space(&root_id)
-                    .is_some_and(|held| held.same_stored_state(&staged))
+            let (bytes, sealed) = {
+                let device = self.shared.device()?;
+                Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
+                    &staged,
+                    &state.carried,
+                    state.removals,
+                    &state.sealed,
+                    &mut **self.shared.random.borrow_mut(),
+                )?
             };
-            let (bytes, sealed) =
-                if let Some(bytes) = state.confirmed_bytes.take().filter(|_| unchanged()) {
-                    (bytes, state.sealed.clone())
-                } else {
-                    let device = self.shared.device()?;
-                    Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
-                        &staged,
-                        &state.carried,
-                        state.removals,
-                        &state.sealed,
-                        &mut **self.shared.random.borrow_mut(),
-                    )?
-                };
-            // The store still checks the incarnation and revision for reused bytes.
             match retry_save(
                 self.store
                     .save(
@@ -1693,7 +1715,7 @@ impl E2eeClient {
                     state.sealed = sealed;
                     self.ensure_open()?;
                     self.shared.keys.borrow_mut().held.hold(staged.clone())?;
-                    state.confirmed_bytes = unchanged().then_some(bytes);
+                    state.confirmed = unchanged(&staged);
                     return Ok(());
                 }
                 Ok(None) => {
@@ -1725,6 +1747,22 @@ impl E2eeClient {
         Err(StoreError::Conflict.into())
     }
 
+    /// Fails closed, as a save into a wiped store does, when the store no
+    /// longer holds this runtime's device: another runtime wiped it, and
+    /// perhaps opened a new device since. One read of the small device
+    /// document, which never creates a scope; a device document this
+    /// runtime cannot read is left to the next save.
+    pub(crate) async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
+        let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
+        self.ensure_open()?;
+        let ours = match stored.map(|stored| decode_device_document(&stored.bytes)) {
+            None | Some(Ok(None)) => false,
+            Some(Ok(Some(device))) => device.id == self.shared.device()?.id,
+            Some(Err(_)) => true,
+        };
+        if ours { Ok(()) } else { Err(self.close()) }
+    }
+
     /// Removes verification hints before publishing an account reset or
     /// recovering an account with the same local device.
     pub(crate) async fn clear_verified_history(&self) -> Result<(), ClientError> {
@@ -1732,7 +1770,7 @@ impl E2eeClient {
         self.ensure_open()?;
         self.shared.keys.borrow_mut().held.clear_verified_history();
         for state in documents.held.values_mut() {
-            state.confirmed_bytes = None;
+            state.confirmed = false;
         }
         for name in self.store.list(&self.scope).await? {
             let Some(root) = name.strip_prefix(HELD_PREFIX) else {

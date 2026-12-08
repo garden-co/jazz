@@ -267,39 +267,45 @@ impl Hooks {
         self.shared.notice_member_changes();
         let mut keys = self.shared.keys.borrow_mut();
         let tried = keys.rotation_tried.remove(&(None, address.clone()));
-        let removal = !self.shared.member_removals.borrow().is_empty();
-        // A key of a space whose mark this runtime has not evaluated may be
-        // one a removed device holds (see `KeyState::needs_evaluation`): the
-        // runtime reads the space first. Only a creation this run prepared
-        // or staged is new to everyone; a key held `unpublished` from an
-        // earlier run may be the space's accepted root, settled later.
-        let unevaluated = keys.needs_evaluation(address)
-            && match keys
-                .held
-                .write_key(address, keys.creation_refused.contains(address))
-            {
-                WriteChoice::Key(key) => {
-                    let creations = self.shared.creations.borrow();
-                    let created_here = matches!(key.mark(), KeyMark::Unpublished { .. })
-                        && (creations.staged.contains(key.root_id())
-                            || creations
-                                .prepared
-                                .get(address)
-                                .is_some_and(|root| root.id == key.root_id()));
-                    !created_here
-                }
-                _ => false,
-            };
-        if keys.online
-            && !tried
-            && (keys.rotation_pending.contains_key(address) || removal || unevaluated)
-        {
+        if !tried && waits_for_rotation(&self.shared, &keys, address) {
             return Err(SealError::Pending(E2eeRefusal::NeedsKey {
                 space: db_address(address),
             }));
         }
         Ok(())
     }
+}
+
+/// Whether a write to `address` waits for a rotation before it is given the
+/// key this device holds (protocol §3.5): online, with the space marked for
+/// rotation, a removal queued, or a mark this runtime has not evaluated.
+/// Such a write either rotates first or is granted the held key after the
+/// device document is read (§6.4), never sealed under it at once.
+pub(crate) fn waits_for_rotation(shared: &Shared, keys: &KeyState, address: &SpaceAddress) -> bool {
+    let removal = !shared.member_removals.borrow().is_empty();
+    // A key of a space whose mark this runtime has not evaluated may be
+    // one a removed device holds (see `KeyState::needs_evaluation`): the
+    // runtime reads the space first. Only a creation this run prepared
+    // or staged is new to everyone; a key held `unpublished` from an
+    // earlier run may be the space's accepted root, settled later.
+    let unevaluated = keys.needs_evaluation(address)
+        && match keys
+            .held
+            .write_key(address, keys.creation_refused.contains(address))
+        {
+            WriteChoice::Key(key) => {
+                let creations = shared.creations.borrow();
+                let created_here = matches!(key.mark(), KeyMark::Unpublished { .. })
+                    && (creations.staged.contains(key.root_id())
+                        || creations
+                            .prepared
+                            .get(address)
+                            .is_some_and(|root| root.id == key.root_id()));
+                !created_here
+            }
+            _ => false,
+        };
+    keys.online && (keys.rotation_pending.contains_key(address) || removal || unevaluated)
 }
 
 /// Whether the stored `cell` names an epoch whose key this device holds only
