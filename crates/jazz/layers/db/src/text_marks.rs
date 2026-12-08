@@ -1120,4 +1120,59 @@ mod tests {
         assert!(cache.get(&key(10)).is_some());
         assert!(cache.get(&key(ORIGIN_CACHE_ENTRIES + 9)).is_some());
     }
+
+    /// A plaintext column's decision has no mark, so a build without the
+    /// test log never reads its chain: a chain value that isn't here is
+    /// neither an error nor a fetch. A build with the log reads it (and
+    /// fails on it, as before). jazz-db's own unit tests build without
+    /// `testing`, so this is the one Rust test of the production branch.
+    #[test]
+    fn a_plaintext_decision_reads_no_chain_values() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use jazz_model::model::public_schema::SchemaBuilder;
+        use jazz_types::large_values::{self as lv, LargeValueKind};
+
+        let schema = crate::schema::JazzSchema::new(&SchemaBuilder::new().build()).unwrap();
+        let db = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let store = db.inner.as_ref();
+        // Never stored here: reading it would need its nodes fetched.
+        let absent = lv::prepare(LargeValueKind::String, &[b'x'; 100_000])
+            .unwrap()
+            .value_ref;
+        let cell = CellRef::Effective(Vec::new(), 1);
+        store.decisions.borrow_mut().insert(
+            (
+                "docs".to_owned(),
+                RowUuid(Uuid::nil()),
+                Vec::new(),
+                "body".to_owned(),
+            ),
+            Some(Decided {
+                at: 7,
+                base: cell.clone(),
+                held: cell.clone(),
+                sent: CellRef::Sent(Vec::new(), 7),
+                sealed: false,
+                chain: vec![Value::Large(Box::new(absent))],
+                last: Value::String("last".to_owned()),
+            }),
+        );
+        let inserted = block_on(store.insert_marks(7, None));
+        if cfg!(feature = "testing") {
+            assert!(inserted.is_err(), "the test log reads the chain");
+        } else {
+            inserted.unwrap();
+            assert!(store.chunks.take_demand().is_empty(), "nothing was read");
+        }
+        assert!(store.decisions.borrow().is_empty());
+    }
 }
