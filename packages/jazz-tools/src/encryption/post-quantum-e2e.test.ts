@@ -204,3 +204,29 @@ it("sets encryption.classicalKeys on a remote core, which keeps it; a backend on
   await open({ classicalKeys: "refuse" });
   await expect(first.encryption.keyCounts()).resolves.toMatchObject({ classicalKeys: "refuse" });
 }, 60_000);
+
+it("the local dev server starts a new encrypting app at its encryptionClassicalKeys, accept unless named, none with null", async () => {
+  const stageOn = async (
+    encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" | null,
+  ) => {
+    const appId = crypto.randomUUID();
+    const core = await startLocalJazzServer({
+      appId,
+      inMemory: true,
+      ...(encryptionClassicalKeys === undefined ? {} : { encryptionClassicalKeys }),
+    });
+    cleanups.push(() => core.stop());
+    const jazz = await createJazz({
+      app,
+      permissions,
+      authenticate: acceptDeviceAccounts,
+      store: remote({ url: core.url, appId, secret: core.adminSecret }),
+    }).ready();
+    cleanups.push(() => jazz.close());
+    return (await jazz.encryption.keyCounts()).classicalKeys;
+  };
+  await expect(stageOn()).resolves.toBe("accept");
+  await expect(stageOn("unpublished-only")).resolves.toBe("unpublished-only");
+  // As an app's own core: a new encrypting app starts at "refuse".
+  await expect(stageOn(null)).resolves.toBe("refuse");
+}, 90_000);

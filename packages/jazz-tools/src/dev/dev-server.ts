@@ -52,6 +52,15 @@ interface LocalJazzServerOptions {
    * stage before.
    */
   classicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
+  /**
+   * The end-to-end encryption stage a new store starts at
+   * (`encryption.classicalKeys`). Like {@link classicalKeys}, this local
+   * server starts at `"accept"` unless you name another, so clients from
+   * before post-quantum keys keep working against it; a store that holds a
+   * stage keeps it. `null` stores none, as an app's own core: it then starts
+   * a new encrypting app at `"refuse"`.
+   */
+  encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
   enableLogs?: boolean;
 }
 
@@ -176,6 +185,10 @@ export async function startLocalJazzServer(
       trustedWorkload: options.trustedWorkload,
       classicalKeys:
         options.classicalKeys === null ? undefined : (options.classicalKeys ?? "accept"),
+      encryptionClassicalKeys:
+        options.encryptionClassicalKeys === null
+          ? undefined
+          : (options.encryptionClassicalKeys ?? "accept"),
     });
   } catch (error) {
     if (ownsDataDir && dataDir) {
