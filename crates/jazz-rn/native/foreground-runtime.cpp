@@ -864,11 +864,14 @@ class ForegroundFactory final : public HostObject {
     }
     if (property == "mintLocalFirstToken") {
       return Function::createFromHostFunction(
-          runtime, PropNameID::forAscii(runtime, "mintLocalFirstToken"), 4,
+          runtime, PropNameID::forAscii(runtime, "mintLocalFirstToken"), 5,
           [lease = lease_](Runtime &runtime, const Value &, const Value *args, size_t count) {
-            if (count != 4 || !args[1].isString() || !args[2].isNumber() || !args[3].isNumber()) {
+            if ((count != 4 && count != 5) || !args[1].isString() || !args[2].isNumber() ||
+                !args[3].isNumber() || (count == 5 && !args[4].isBool())) {
               throw JSError(runtime, "Jazz local-first mint requires seed, audience, TTL, and timestamp");
             }
+            // The composite token, for an identity whose key its backend holds.
+            const bool composite = count == 5 && args[4].getBool();
             const auto seed = copyForegroundCommand(runtime, args[0]);
             const auto audience = args[1].asString(runtime).utf8(runtime);
             const auto ttl = args[2].asNumber();
@@ -882,7 +885,9 @@ class ForegroundFactory final : public HostObject {
             jazz_native_relay_bytes output{nullptr, 0};
             auto lock = lease->lockIfActive();
             if (!lock.owns_lock()) throwClosed(runtime, "Jazz native runtime is closed");
-            const auto status = jazz_native_relay_mint_local_first_token(
+            const auto mint = composite ? jazz_native_relay_mint_local_first_composite_token
+                                        : jazz_native_relay_mint_local_first_token;
+            const auto status = mint(
                 seed.data(), seed.size(), reinterpret_cast<const uint8_t *>(audience.data()),
                 audience.size(), static_cast<uint64_t>(ttl), static_cast<uint64_t>(now), &output);
             lock.unlock();

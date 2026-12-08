@@ -728,6 +728,11 @@ async fn ws_admission(
         crate::portable::guest::bind_account(&mut session, account, assignment).map_err(
             |message| super::accounts::AdmissionError::refused(message, WireErrorReason::Revoked),
         )?;
+    } else if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+        // A backend can state a device account's session, but not what
+        // proved it on a socket: the stage takes it as Ed25519.
+        let principal = crate::portable::guest::principal_of(&session);
+        super::accounts::admit_stage(state, &principal, false).await?;
     }
     ws_validate_session_identity(&session, peer_identity).map_err(|message| {
         super::accounts::AdmissionError::refused(message, WireErrorReason::Invalid)
@@ -5006,11 +5011,11 @@ mod tests {
         .unwrap();
         assert_eq!(published.status(), reqwest::StatusCode::OK);
 
-        let first_frames = |token: String| {
+        let first_frames = |auth: serde_json::Value| {
             let prelude = serde_json::json!({
                 "peer_identity": identity.canonical(),
                 "bundle": core.latest_bundle(),
-                "auth": { "jwt_token": token, "backend_secret": JazzServer::BACKEND_SECRET },
+                "auth": auth,
             });
             let url = format!("ws://127.0.0.1:{}/apps/{}/ws", core.port(), core.app_id());
             async move {
@@ -5042,11 +5047,38 @@ mod tests {
             }
         };
         let admitted = |frames: &[WireFrame]| matches!(frames, [WireFrame::Hello(_), ..]);
-        let ed25519 =
-            || mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, &app, 3600).unwrap();
+        let relayed = |token: String| serde_json::json!({ "jwt_token": token, "backend_secret": JazzServer::BACKEND_SECRET });
+        let ed25519 = || {
+            relayed(mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, &app, 3600).unwrap())
+        };
+        // A session the backend states for the device account: no proof of
+        // its own, so the stage takes it as Ed25519.
+        let stated = || {
+            serde_json::json!({
+                "backend_secret": JazzServer::BACKEND_SECRET,
+                "backend_session": {
+                    "account_id": identity.account_id(),
+                    "issuer": DEVICE_ACCOUNT_ISSUER,
+                    "user_id": subject,
+                    "claims": {},
+                    "authMode": "device-account",
+                },
+            })
+        };
+        let reason_of = |frames: &[WireFrame]| {
+            frames.iter().find_map(|frame| match frame {
+                WireFrame::Error(error) => Some(error.reason),
+                _ => None,
+            })
+        };
 
         let before = first_frames(ed25519()).await;
         assert!(admitted(&before), "accept admits Ed25519: {before:?}");
+        let stated_before = first_frames(stated()).await;
+        assert!(
+            admitted(&stated_before),
+            "accept admits a stated session: {stated_before:?}"
+        );
 
         let raised = admin(
             "device-account-settings",
@@ -5056,18 +5088,21 @@ mod tests {
         .unwrap();
         assert_eq!(raised.status(), reqwest::StatusCode::OK);
 
-        let refused = first_frames(ed25519()).await;
-        let reason = refused.iter().find_map(|frame| match frame {
-            WireFrame::Error(error) => Some(error.reason),
-            _ => None,
-        });
-        assert_eq!(
-            reason,
-            Some(Some(jazz::wire::WireErrorReason::PostQuantumRequired)),
-            "{refused:?}"
-        );
-        let composite =
-            first_frames(mint_jazz_composite_token_at(&seed, &app, 3600, now).unwrap()).await;
+        for (name, auth) in [
+            ("relayed Ed25519 proof", ed25519()),
+            ("stated session", stated()),
+        ] {
+            let refused = first_frames(auth).await;
+            assert_eq!(
+                reason_of(&refused),
+                Some(Some(jazz::wire::WireErrorReason::PostQuantumRequired)),
+                "{name}: {refused:?}"
+            );
+        }
+        let composite = first_frames(relayed(
+            mint_jazz_composite_token_at(&seed, &app, 3600, now).unwrap(),
+        ))
+        .await;
         assert!(
             admitted(&composite),
             "refuse admits the composite: {composite:?}"

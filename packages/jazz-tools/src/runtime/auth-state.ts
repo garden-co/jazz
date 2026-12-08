@@ -11,11 +11,22 @@ import { resolveClientSessionStateSync, type ClientSessionInput } from "./client
  *
  * A new token cannot fix `disabled` or `revoked`.
  */
-export type AuthFailureReason = "expired" | "missing" | "invalid" | "disabled" | "revoked";
+/**
+ * Why the server refused this client's credential. `"update_required"`: the
+ * app's server requires post-quantum sign-in that this device account can't
+ * give; tell the user to update the app.
+ */
+export type AuthFailureReason =
+  | "expired"
+  | "missing"
+  | "invalid"
+  | "disabled"
+  | "revoked"
+  | "update_required";
 
 /** Whether a new token can fix the refusal, so an app renews it. */
 export function isRenewableAuthFailure(reason: AuthFailureReason): boolean {
-  return reason !== "disabled" && reason !== "revoked";
+  return reason !== "disabled" && reason !== "revoked" && reason !== "update_required";
 }
 
 /**
@@ -36,6 +47,7 @@ const AUTH_FAILURE_REASONS: ReadonlySet<string> = new Set<AuthFailureReason>([
   "invalid",
   "disabled",
   "revoked",
+  "update_required",
 ]);
 
 /**
@@ -45,9 +57,20 @@ const AUTH_FAILURE_REASONS: ReadonlySet<string> = new Set<AuthFailureReason>([
  * the message is all there is, and its wording is matched as Rust's
  * `AuthFailureReason::from_message` does.
  */
+/**
+ * The reason for a refusal a native link classified, given with the server's
+ * words. Rust's `AuthFailureReason` has no variant for a refused sign-in
+ * mechanism and reports it as `"disabled"`; the server's message names it.
+ */
+export function authFailureReasonOf(reason: string, message?: string | null): AuthFailureReason {
+  if (message?.toLowerCase().includes("post_quantum_required")) return "update_required";
+  return mapAuthReason(reason);
+}
+
 export function mapAuthReason(reason: string): AuthFailureReason {
   if (AUTH_FAILURE_REASONS.has(reason)) return reason as AuthFailureReason;
   const lower = reason.toLowerCase();
+  if (lower.includes("post_quantum_required")) return "update_required";
   if (lower.includes("expired")) return "expired";
   if (lower.includes("missing")) return "missing";
   if (lower.includes("disabled")) return "disabled";
