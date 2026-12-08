@@ -273,8 +273,9 @@ changes it (the app's backend sets it through the core's
 it); a relay keeps its upstream's and passes it on to its own sessions the
 same way. A host with no stored stage stores the one its backend configured
 for a core it opened in its own process, or else, for an app that has
-Jazz's E2EE system tables, decides one when it opens or first admits them
-(E2EE §2.13 "Default stage"). An authority whose host set none tells
+Jazz's E2EE system tables, stores `Accept` when it opens holding E2EE
+rows, or locks in `Refuse` on the tick that accepts its first E2EE row,
+with both cuts after that row (E2EE §2.13 "Default stage"). An authority whose host set none tells
 `Accept` (what a stage never set means), so a negotiated link always
 receives one after its `Welcome`; a relay sends only what its upstream
 sent. A link without the feature is never sent one and sees no new tag;

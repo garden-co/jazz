@@ -1928,6 +1928,17 @@ impl ServerRuntimeHandle {
             .expect("owner")
     }
 
+    /// Run one owner tick now, as a host does after input.
+    #[cfg(test)]
+    pub(crate) async fn tick_for_test(&self) {
+        self.run(|owner| {
+            owner.tick();
+            Ok(())
+        })
+        .await
+        .expect("owner");
+    }
+
     /// Wait until the owner has run everything queued before this call.
     #[cfg(test)]
     pub(crate) async fn settle_for_test(&self) {
