@@ -853,10 +853,13 @@ impl E2eeClient {
     /// it was taken is taken again, and the write is a conflict, so the
     /// caller reads and stages again under it.
     ///
-    /// A link says whether it sends the stage once its `Welcome` arrives,
-    /// and every core and relay that negotiated it then sends one (a relay
-    /// whose own upstream did not negotiate it sends `accept`), so a settled
-    /// link is never left unknown. Until then, and with no upstream or while
+    /// A link whose transport reports its features says whether it sends
+    /// the stage once its `Welcome` arrives, and every core and relay that
+    /// negotiated it then sends one (a relay whose own upstream did not
+    /// negotiate it sends `accept`). A link whose transport never reports
+    /// its features, such as a plain `connectUpstream` link in wasm or napi,
+    /// stays unknown for good: a client on it writes nothing unless a stage
+    /// arrives over it. Until a link has said, and with no upstream or while
     /// disconnected, nothing is written, as an account write waits for the
     /// authority in any case.
     pub(crate) fn check_stage(&self, db: &Db) -> Result<(), jazz::db::Error> {
