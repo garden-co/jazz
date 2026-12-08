@@ -150,11 +150,16 @@ with no cuts, as an unknown stage does. No stage row means `"accept"`. An
 `encryption-settings` write only raises the stored stage (`accept` <
 `unpublished-only` < `refuse`, an unknown value counting as strictest)
 unless the request says `allowLowering`; a write it ignores changes no row.
-A core writes the rows itself, once, when it opens on a store with no stage
-row: the stage its backend configured for a core it opened in its own
-process, or else, for an app with Jazz's E2EE system tables (E2EE §2.13
-"Default stage"), `"refuse"` with both cuts at its accepted position, or
-`"accept"` with none. Those are the rows and
+A core writes the rows itself, once, on a store with no stage row (E2EE
+§2.13 "Default stage"). When it opens: the stage its backend configured
+for a core it opened in its own process, or else, for an app whose E2EE
+system tables already hold a row, `"accept"` with no cuts. Otherwise an
+app with those tables is provisional (no row written, `Accept` told, no
+older client refused) until the tick that accepts its first E2EE row, as
+the device-account stage locks at the first founding: the core then
+writes `"refuse"` with both cuts at its accepted position after that
+tick, so every row accepted while provisional keeps the `accept` rules.
+A backend's setting before then wins and nothing is locked. Those are the rows and
 values a set stage writes, so the encoding and its corpora are unchanged;
 an older core reads them as it reads a set stage. A stage
 value the core does not know reads as `"refuse"` (fail closed), and a

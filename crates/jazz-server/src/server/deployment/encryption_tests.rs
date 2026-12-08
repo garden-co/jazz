@@ -2540,12 +2540,14 @@ async fn encryption_turned_on_by_a_later_deployment_refuses_foreign_founders_at_
     );
 }
 
-/// A server running an app's plain version decides its encryption stage
-/// when a deployment first brings Jazz's E2EE system tables (E2EE §2.13
-/// "Default stage"): those tables are new, so `refuse`, stored and told at
-/// once, and clients that cannot read the stage are refused from then on.
+/// A server running an app's plain version keeps its encryption stage
+/// provisional when a deployment first brings Jazz's E2EE system tables
+/// (E2EE §2.13 "Default stage"): those tables are new and empty, so nothing
+/// is stored and clients that cannot read the stage are still served. The
+/// app's first E2EE row then locks in `refuse`, stored and told, and such
+/// clients are refused from then on.
 #[tokio::test]
-async fn encryption_turned_on_by_a_later_deployment_decides_the_stage_at_once() {
+async fn encryption_turned_on_by_a_later_deployment_locks_the_stage_at_its_first_row() {
     use crate::portable::encryption_settings::{ClassicalKeys, read};
     let (router, state) = router_and_state().await;
     let (status, deployed) = publish(&router, plain_body()).await;
@@ -2570,6 +2572,46 @@ async fn encryption_turned_on_by_a_later_deployment_decides_the_stage_at_once() 
 
     let (status, deployed) = publish(&router, encryption_turned_on_body()).await;
     assert_eq!(status, StatusCode::OK, "{deployed}");
+    runtime.tick_for_test().await;
+    let (stored, told) = stage().await;
+    assert_eq!(stored.classical_keys, ClassicalKeys::Accept);
+    assert!(stored.refuse_from.is_none());
+    assert_eq!(told, Some(jazz::protocol::EncryptionStage::Accept));
+    assert!(runtime.admits_link_for_test(older).await.unwrap());
+
+    // The first E2EE row: a device key, as the first account writes one,
+    // through the deployed version (the server's own schema stays plain).
+    let deployed_schema = encrypted_app().0;
+    runtime
+        .with_db_for_test(move |db| {
+            use jazz::records::Value;
+            use jazz::tools::deployment::artifact::system_tables::DEVICE_KEYS;
+            let cells = [
+                ("deviceId", Value::Uuid(uuid::Uuid::new_v4())),
+                ("publicKey", Value::Bytes(vec![1; 32])),
+                ("mechanism", Value::String("jazz.wrap.x25519".to_owned())),
+                ("version", Value::I64(1)),
+                ("signingPublicKey", Value::Bytes(vec![2; 32])),
+                (
+                    "signingMechanism",
+                    Value::String("jazz.sign.ed25519".to_owned()),
+                ),
+                ("signingVersion", Value::I64(1)),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+            let schema = jazz::schema::JazzSchema::new(&deployed_schema)
+                .map_err(|error| error.to_string())?;
+            let view = jazz::db::block_on(db.register_schema_view(schema))
+                .map_err(|error| error.to_string())?;
+            jazz::db::block_on(view.insert(DEVICE_KEYS, cells, Default::default()))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap();
+    runtime.tick_for_test().await;
     let (stored, told) = stage().await;
     assert_eq!(stored.classical_keys, ClassicalKeys::Refuse);
     assert!(stored.refuse_from.is_some());
