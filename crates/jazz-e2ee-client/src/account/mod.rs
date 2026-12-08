@@ -123,6 +123,14 @@ pub(crate) fn mismatched_keys(
     .collect()
 }
 
+/// Whether `error`, from publishing post-quantum keys or the rotation to
+/// them, is the core rejecting the write (§2.13): a core that refuses
+/// them stops the upgrade for this run. A conflict, or a storage, network
+/// or other failure, is not.
+pub(crate) fn refuses_post_quantum(error: &jazz::db::Error) -> bool {
+    error.code == ErrorCode::WriteRejected && !error.is_conflict()
+}
+
 trait PublicAccountRow: Sized {
     fn account_id(&self) -> &str;
     fn named_devices(&self) -> Vec<String>;
@@ -900,10 +908,12 @@ impl E2eeClient {
         Ok(())
     }
 
-    /// Publishes post-quantum key rows or the rotation to them. A refusal
-    /// other than a conflict is reported once and stops this client trying
-    /// again in this run; the account carries on with classical keys.
-    /// Returns whether anything was published or refused.
+    /// Publishes post-quantum key rows or the rotation to them. The core
+    /// rejecting the write ([`refuses_post_quantum`]) is reported once and
+    /// stops this client trying again in this run; the account carries on
+    /// with classical keys. Any other error, a conflict included, is
+    /// returned, and a later read tries again. Returns whether anything was
+    /// published or refused.
     async fn publish_post_quantum(
         &self,
         db: &Db,
@@ -911,11 +921,11 @@ impl E2eeClient {
     ) -> Result<bool, ClientError> {
         match self.publish(db, tx).await {
             Ok(()) => Ok(true),
-            Err(error) if error.is_conflict() => Err(error.into()),
-            Err(error) => {
+            Err(error) if refuses_post_quantum(&error) => {
                 self.post_quantum_refused_by(&error);
                 Ok(true)
             }
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1163,5 +1173,34 @@ impl AccountWatch {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit test of which publication errors stop the post-quantum upgrade
+    //! for a run: the integration harness cannot make a commit fail with a
+    //! storage or network error between the read and the publication.
+    use super::*;
+
+    /// Contract: only the core rejecting the write stops the upgrade; a
+    /// conflict or a storage, network or protocol failure is retried by a
+    /// later read.
+    #[test]
+    fn only_a_rejected_write_refuses_post_quantum_keys() {
+        let error = |code| jazz::db::Error::new(code, "test");
+        assert!(refuses_post_quantum(&error(ErrorCode::WriteRejected)));
+        for code in [
+            ErrorCode::TransactionConflict,
+            ErrorCode::Storage,
+            ErrorCode::Protocol,
+            ErrorCode::Backpressure,
+            ErrorCode::NotObserved,
+        ] {
+            assert!(!refuses_post_quantum(&error(code)), "{code:?}");
+        }
+        let mut conflict = error(ErrorCode::WriteRejected);
+        conflict.reason = Some(jazz::db::Reason::SerializationConflict);
+        assert!(!refuses_post_quantum(&conflict));
     }
 }

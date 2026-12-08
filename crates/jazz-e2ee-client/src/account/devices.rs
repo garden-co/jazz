@@ -1155,7 +1155,7 @@ impl E2eeClient {
             .await;
         match outcome {
             Ok(published) => Ok(published),
-            Err(ClientError::Database(error)) if !error.is_conflict() => {
+            Err(ClientError::Database(error)) if super::refuses_post_quantum(&error) => {
                 self.post_quantum_refused_by(&error);
                 Ok(false)
             }
