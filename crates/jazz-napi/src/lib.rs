@@ -876,8 +876,13 @@ mod js {
     pub type Result<T> = std::result::Result<T, super::BindingError>;
 }
 
+/// A call on a closed database: the core's `closed` code, as a wait the
+/// close ended reports it.
 fn closed() -> napi::Error {
-    napi::Error::from_reason("database is closed")
+    host_error(binding_host::HostError::Engine(jazz::db::Error::new(
+        jazz::db::ErrorCode::Closed,
+        "database is closed",
+    )))
 }
 
 // ---- promises --------------------------------------------------------------------------

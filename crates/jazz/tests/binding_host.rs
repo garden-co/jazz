@@ -549,6 +549,7 @@ fn closing_a_runtime_rejects_its_parked_waits_and_lets_go_of_the_database() {
     );
     match parked.as_mut().poll(&mut context) {
         Poll::Ready(Err(HostError::Engine(error))) => {
+            assert_eq!(error.code, ErrorCode::Closed, "{error}");
             assert!(error.to_string().contains("database is closed"), "{error}");
         }
         other => panic!("expected the closed database's error, got {other:?}"),

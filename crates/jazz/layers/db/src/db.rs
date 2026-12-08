@@ -5845,7 +5845,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn require_mutation_admission(&self) -> Result<(), Error> {
         if self.mutation_admission_closed.get() {
             return Err(Error::new(
-                ErrorCode::Storage,
+                ErrorCode::Closed,
                 "database is closing or closed",
             ));
         }

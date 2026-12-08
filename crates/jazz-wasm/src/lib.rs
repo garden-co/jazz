@@ -1098,7 +1098,10 @@ impl WasmDb {
         self.inner
             .borrow()
             .clone()
-            .ok_or_else(|| JsValue::from_str("WasmDb is closed"))
+            // The core's `closed` code, as a wait the close ended reports it.
+            .ok_or_else(|| {
+                core_error_to_js(&Error::new(jazz::db::ErrorCode::Closed, "WasmDb is closed"))
+            })
     }
 
     fn binding(&self) -> Result<Binding, JsValue> {

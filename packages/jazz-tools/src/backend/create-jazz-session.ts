@@ -66,6 +66,7 @@ import {
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
 import { formatUuidAt } from "../runtime/hex.js";
+import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
 export type JazzClientConfig = Omit<
   BackendContextConfig,
@@ -688,7 +689,7 @@ export async function openJazzSession(
       }
       let closed = false;
       const assertActive = () => {
-        if (closed) throw new Error("Backend client is closed");
+        if (closed) throw runtimeClosedError("Backend client is closed");
         getBackendAuth(account, registry);
       };
       const userSessionUrl = `${registry.slice(0, -"/accounts".length)}/backend/user-session`;

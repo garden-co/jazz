@@ -855,7 +855,7 @@ impl Progress {
 
 /// The error a parked future fails with once its runtime closed.
 fn closed_error() -> HostError {
-    HostError::Engine(Error::new(ErrorCode::Storage, "database is closed"))
+    HostError::Engine(Error::new(ErrorCode::Closed, "database is closed"))
 }
 
 /// A future that parks on [`Progress`] while pending, and fails once its
