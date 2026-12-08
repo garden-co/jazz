@@ -1,0 +1,66 @@
+# Throwaway check (not for merging): does the NitroUI example, with
+# jazz-nitro-ui and Jazz's iOS relay, build for the iOS simulator?
+name: NitroUI iOS build check
+
+on:
+  push:
+    branches: [ci/nitro-ui-ios-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: Select Xcode 27 (NitroUI needs it)
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          xcode="$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [[ -z "$xcode" ]]; then echo "::error::No Xcode 27 on this runner image"; exit 1; fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          xcrun simctl list runtimes
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with: { version: 10.14.0 }
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - name: Install Bun (NitroUI's CLI uses it)
+        run: |
+          curl -fsSL https://bun.sh/install | bash
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+      - run: pnpm install --frozen-lockfile
+      - name: Build jazz-tools and jazz-rn's JavaScript
+        run: |
+          pnpm --filter jazz-tools build:react-native
+          pnpm --filter jazz-rn build
+          # Released builds carry the native artifacts' fingerprints; this
+          # check builds no NAPI/WASM, so give the bundler placeholders.
+          echo 'export const EXPECTED_NAPI_ARTIFACT_FINGERPRINT = "local";' > packages/jazz-tools/dist/runtime/native-artifact-fingerprint-napi.js
+          echo 'export const EXPECTED_WASM_ARTIFACT_FINGERPRINT = "local"; export const EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT = "local";' > packages/jazz-tools/dist/runtime/native-artifact-fingerprint-wasm.js
+      - name: Build the iOS relay and stage it into jazz-nitro-ui
+        run: |
+          pnpm --filter jazz-rn build:relay:ios
+          pnpm --filter jazz-nitro-ui stage
+      - name: Install the example and prepare NitroUI
+        working-directory: examples/todo-client-localfirst-nitro-ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm prepare:native
+      - name: Build for the iOS simulator
+        working-directory: examples/todo-client-localfirst-nitro-ui
+        run: pnpm exec nitro-ui ios --build-only
+      - name: Typecheck the module against its generated specs
+        if: always()
+        working-directory: crates/jazz-nitro-ui
+        run: pnpm typecheck
