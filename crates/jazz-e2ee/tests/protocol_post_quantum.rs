@@ -22,7 +22,7 @@ use jazz_e2ee::protocol::account::{
 };
 use jazz_e2ee::protocol::derive::{RecoveryKeys, RecoverySecret};
 use jazz_e2ee::protocol::error::{ProtocolError, RefusalCode};
-use jazz_e2ee::protocol::post_quantum::{ClassicalKeys, PostQuantumKeys};
+use jazz_e2ee::protocol::post_quantum::{ClassicalKeys, EarlierStage, PostQuantumKeys};
 use jazz_e2ee::protocol::records::account::{
     AccountAction, AccountSuccessor, AccountSuccessorColumns,
 };
@@ -468,6 +468,53 @@ fn classical_signatures_count_only_before_their_cut() {
         unpublished_from: after,
         from: after,
     }));
+}
+
+/// Lowering the stage does not re-judge the records accepted while the
+/// stricter stage was in force (§2.13): an Ed25519 approval accepted under
+/// `refuse` stays refused once the app is back at `accept`, and one
+/// accepted after the lowering counts.
+///
+/// ```text
+/// refuse from p, lowered at p or later: tablet not active
+/// refuse from p, lowered before p:      tablet active
+/// ```
+#[test]
+fn a_lowered_stage_keeps_judging_the_records_accepted_under_it() {
+    let (env, mut ledger, mut rng, laptop, _) = laptop_and_phone(43);
+    publish(&mut ledger, &env, &laptop, &mut rng);
+    let mut tablet = env.device(&mut rng);
+    ledger.request(&tablet, &mut rng);
+    let (at, _) = approve(
+        &mut ledger,
+        &env,
+        ClassicalKeys::Accept,
+        &laptop,
+        &mut tablet,
+        &mut rng,
+    )
+    .unwrap();
+    let refused = ClassicalKeys::Refuse {
+        unpublished_from: Position(at.0),
+        from: Position(at.0),
+    };
+    let active = |until: Position| {
+        ledger
+            .replay(&env)
+            .with_stage_history(
+                ClassicalKeys::Accept,
+                &[EarlierStage {
+                    stage: refused,
+                    until,
+                }],
+            )
+            .current()
+            .unwrap()
+            .expect("a root")
+            .is_active(&tablet.id)
+    };
+    assert!(!active(Position(at.0 + 1)), "lowered after the approval");
+    assert!(active(Position(at.0)), "lowered before the approval");
 }
 
 /// Under `unpublished-only` an approver whose composite key counts signs

@@ -124,6 +124,31 @@ pub enum ClassicalKeys {
     },
 }
 
+/// A stricter stage the app lowered (§2.13): it held for records accepted
+/// from the previous lowered stage's `until` and strictly before its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlierStage {
+    pub stage: ClassicalKeys,
+    /// The first position the stage no longer judges: the one after the
+    /// newest position the core had accepted when it lowered it.
+    pub until: Position,
+}
+
+/// The stage a record accepted at `position` is judged under: the first of
+/// `earlier` (oldest first) still in force there, else `current`. Records
+/// accepted at or before a cut keep the rules they were written under,
+/// also after the stage is lowered.
+pub fn stage_at(
+    current: ClassicalKeys,
+    earlier: &[EarlierStage],
+    position: Position,
+) -> ClassicalKeys {
+    earlier
+        .iter()
+        .find(|earlier| position < earlier.until)
+        .map_or(current, |earlier| earlier.stage)
+}
+
 impl ClassicalKeys {
     /// The column-style name: `accept`, `unpublished-only` or `refuse`.
     pub fn as_str(&self) -> &'static str {

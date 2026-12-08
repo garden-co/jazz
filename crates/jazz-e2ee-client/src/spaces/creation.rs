@@ -43,7 +43,7 @@ impl E2eeClient {
                 &self.shared.registry,
                 account.public.through,
             )?
-            .with_stage(self.classical_keys());
+            .with_stage_history(self.classical_keys(), &self.earlier_classical_keys());
             let device = self.shared.device()?.clone();
             let author = Author::new(&directory, &self.shared.account_id, &account.key, &device)?;
             let suite = self.shared.registry.select(&self.shared.selected)?;

@@ -1083,6 +1083,11 @@ pub(crate) struct Shared {
     /// it (protocol §2.13); `None` until it has: a core that predates the
     /// setting, which means `accept`.
     pub(crate) classical_keys: std::cell::Cell<Option<ClassicalKeys>>,
+    /// The stricter stages the core lowered `classical_keys` from, oldest
+    /// first, as it last sent them: records accepted while one was in
+    /// force keep its rules (protocol §2.13).
+    pub(crate) earlier_classical_keys:
+        RefCell<Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>>,
     /// The collectors of the repair reads in flight, each registered for the
     /// duration of its read (protocol §3.2).
     pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
@@ -1137,6 +1142,7 @@ impl Shared {
             member_removals: Default::default(),
             held_clock: Default::default(),
             classical_keys: Default::default(),
+            earlier_classical_keys: Default::default(),
             merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),

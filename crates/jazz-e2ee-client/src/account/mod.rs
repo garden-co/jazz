@@ -797,13 +797,16 @@ impl E2eeClient {
         self.shared.classical_keys.get().unwrap_or_default()
     }
 
-    /// Takes the stage `db`'s core last sent (§2.13). The core's cut is the
-    /// newest position it had accepted when the stage began, and the rule
-    /// holds for rows accepted after it: a record at `cut + 1` on.
+    /// Takes the stage `db`'s core last sent (§2.13), with the stricter
+    /// stages it was lowered from. The core's cut is the newest position
+    /// it had accepted when the stage began, and the rule holds for rows
+    /// accepted after it: a record at `cut + 1` on. A lowered stage held
+    /// through the newest position accepted when it was lowered.
     pub(crate) fn observe_stage(&self, db: &Db) {
         use jazz::db::EncryptionStage;
+        use jazz_e2ee::protocol::post_quantum::EarlierStage;
         let after = |cut: u64| Position(cut.saturating_add(1));
-        let stage = db.encryption_stage().map(|stage| match stage {
+        let keys = |stage: EncryptionStage| match stage {
             EncryptionStage::Accept => ClassicalKeys::Accept,
             EncryptionStage::UnpublishedOnly { from } => {
                 ClassicalKeys::UnpublishedOnly { from: after(from) }
@@ -815,8 +818,29 @@ impl E2eeClient {
                 unpublished_from: after(unpublished_from),
                 from: after(from),
             },
+        };
+        let stages = db.encryption_stages();
+        let earlier = stages.as_ref().map_or_else(Vec::new, |stages| {
+            stages
+                .earlier
+                .iter()
+                .map(|earlier| EarlierStage {
+                    stage: keys(earlier.stage),
+                    until: after(earlier.through),
+                })
+                .collect()
         });
-        self.shared.classical_keys.set(stage);
+        self.shared
+            .classical_keys
+            .set(stages.map(|stages| keys(stages.current)));
+        *self.shared.earlier_classical_keys.borrow_mut() = earlier;
+    }
+
+    /// The stricter stages the core lowered [`Self::classical_keys`] from.
+    pub(crate) fn earlier_classical_keys(
+        &self,
+    ) -> Vec<jazz_e2ee::protocol::post_quantum::EarlierStage> {
+        self.shared.earlier_classical_keys.borrow().clone()
     }
 
     /// Whether the core sent the stage: a core that predates it refuses
@@ -832,7 +856,7 @@ impl E2eeClient {
     ) -> Result<AccountReplay<'a>, ClientError> {
         Ok(
             AccountReplay::new(public, &self.shared.domain, &self.shared.registry)?
-                .with_stage(self.classical_keys()),
+                .with_stage_history(self.classical_keys(), &self.earlier_classical_keys()),
         )
     }
 

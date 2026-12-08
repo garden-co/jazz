@@ -18,7 +18,7 @@ use super::super::error::{
 };
 use super::super::json;
 use super::super::position::{Accepted, Position, by_position_then_id, sort_by_position_then_id};
-use super::super::post_quantum::ClassicalKeys;
+use super::super::post_quantum::{self, ClassicalKeys, EarlierStage};
 use super::super::records::KeyColumns;
 use super::super::records::account::{
     AccountAction, AccountKind, AccountRoot, DeviceKeysRow, LEDGER_VERSION, PublicAccountSuccessor,
@@ -310,6 +310,8 @@ pub struct AccountReplay<'a> {
     device_account_key: RefCell<Option<Option<Vec<u8>>>>,
     states: RefCell<BTreeMap<Position, Option<AccountState>>>,
     stage: ClassicalKeys,
+    /// The stricter stages `stage` was lowered from, oldest first (§2.13).
+    earlier: Vec<EarlierStage>,
     pub(super) published: RefCell<BTreeMap<(SubjectKind, String), Rc<SubjectKeys>>>,
 }
 
@@ -345,6 +347,7 @@ impl<'a> AccountReplay<'a> {
             device_account_key: RefCell::new(None),
             states: RefCell::new(BTreeMap::new()),
             stage: ClassicalKeys::Accept,
+            earlier: Vec::new(),
             published: RefCell::new(BTreeMap::new()),
         })
     }
@@ -357,16 +360,31 @@ impl<'a> AccountReplay<'a> {
         self
     }
 
-    pub(crate) fn set_stage(&mut self, stage: ClassicalKeys) {
+    /// [`Self::with_stage`], with the stricter stages `stage` was lowered
+    /// from, oldest first: a record accepted while one was in force is
+    /// judged under it ([`Self::stage_at`]).
+    pub fn with_stage_history(mut self, stage: ClassicalKeys, earlier: &[EarlierStage]) -> Self {
         self.stage = stage;
+        self.earlier = earlier.to_vec();
+        self
+    }
+
+    pub(crate) fn set_stage_history(&mut self, stage: ClassicalKeys, earlier: &[EarlierStage]) {
+        self.stage = stage;
+        self.earlier = earlier.to_vec();
         self.published.borrow_mut().clear();
         self.states.borrow_mut().clear();
         self.recovery_validity.borrow_mut().clear();
     }
 
-    /// The stage this replay applies.
+    /// The stage this replay applies to new records.
     pub fn stage(&self) -> &ClassicalKeys {
         &self.stage
+    }
+
+    /// The stage a record accepted at `position` is judged under (§2.13).
+    pub fn stage_at(&self, position: Position) -> ClassicalKeys {
+        post_quantum::stage_at(self.stage, &self.earlier, position)
     }
 
     /// The account domain the replayed records are signed in.
@@ -847,16 +865,14 @@ impl<'a> AccountReplay<'a> {
     /// `refuse`, at or after the cut, its classical keys predate the cut
     /// and it had not published both post-quantum keys before `position`.
     pub(super) fn frozen_at(&self, device: &str, position: Position) -> ProtocolResult<bool> {
-        let Some(cut) = self.stage.refuse_cut() else {
+        let stage = self.stage_at(position);
+        let Some(cut) = stage.refuse_cut() else {
             return Ok(false);
         };
         if position < cut {
             return Ok(false);
         }
-        Ok(self
-            .device_keys(device)?
-            .before(position)
-            .is_frozen(&self.stage))
+        Ok(self.device_keys(device)?.before(position).is_frozen(&stage))
     }
 
     /// The devices of `active` with a valid removal request in `view`
