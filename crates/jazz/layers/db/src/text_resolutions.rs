@@ -174,9 +174,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         seq: u64,
     ) -> Result<MergeInsert, Error> {
         let table = &write.table;
-        if !cfg!(feature = "e2ee-text-merge")
-            || Self::logical_table_name(&self.names(), table) != MERGE_RESOLUTIONS_TABLE
-        {
+        if Self::logical_table_name(&self.names(), table) != MERGE_RESOLUTIONS_TABLE {
             return Ok(MergeInsert::Other);
         }
         if self.core_merge_write.get() {
@@ -530,9 +528,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             table: op.table().to_owned(),
             row: op.write.row(),
         };
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(own);
-        }
         let Ok(merges) = self.merge_table() else {
             return Ok(own);
         };

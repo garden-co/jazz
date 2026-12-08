@@ -71,18 +71,14 @@ mod e2ee_client_hooks;
 mod e2ee_declarations;
 #[path = "../e2ee_system_tables.rs"]
 mod e2ee_system_tables;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_marks.rs"]
 mod e2ee_text_merge_marks;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_resolutions.rs"]
 mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_serializable.rs"]
 mod e2ee_text_merge_serializable;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
 #[path = "../enum_tags.rs"]

@@ -1057,8 +1057,8 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
     }
     let mut recorded = recorded.borrow().clone();
     // Encrypted text merges (tags 22 and 23) travel only over a link that
-    // negotiated them, which a build without the gate never does: pinned
-    // as the production encoder writes them.
+    // negotiated them, which an older build never does: pinned as the
+    // production encoder writes them.
     for message in merge_messages() {
         let name = shape(&message).expect("a pinned shape");
         let [frame] = <[Vec<u8>; 1]>::try_from(encode_frames(message).unwrap()).unwrap();

@@ -1,7 +1,7 @@
 # Merge annotations in private state: encoding and compatibility
 
-Status: new with encrypted text merges, step 7 (behind the `e2ee-text-merge`
-gate). Nothing is migrated: no store holds this document before it.
+Status: new with encrypted text merges, step 7 (always on since step 10).
+Nothing is migrated: no store holds this document before it.
 
 ## 1. What is stored
 

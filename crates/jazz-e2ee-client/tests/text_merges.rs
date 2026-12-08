@@ -10,10 +10,6 @@
 //!                                                "hello brave world!"
 //! ```
 
-// Behind the `e2ee-text-merge` gate (this crate's feature): CI runs it in its
-// own gate-on step, so the workspace build keeps testing the gate off.
-#![cfg(feature = "e2ee-text-merge")]
-
 mod common;
 
 use std::cell::RefCell;

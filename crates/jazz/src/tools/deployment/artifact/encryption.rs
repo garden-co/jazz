@@ -307,14 +307,9 @@ pub fn check_version_entry(
     Ok(())
 }
 
-/// Whether this build accepts encrypted text columns (E2EE §1.5): the
-/// `e2ee-text-merge` gate, until they ship.
-pub const TEXT_MERGES_ON_ENCRYPTED_COLUMNS: bool = cfg!(feature = "e2ee-text-merge");
-
 /// Check a merge strategy declared on an encrypted column's stored `bytes`
-/// (E2EE §1.5): only a text strategy, on an encrypted `string` column, and
-/// only with the `e2ee-text-merge` gate on. The server can't merge
-/// ciphertext, so `counter` and `g-set` stay refused.
+/// (E2EE §1.5): only a text strategy, on an encrypted `string` column. The
+/// server can't merge ciphertext, so `counter` and `g-set` stay refused.
 fn check_encrypted_merge(
     table: &str,
     name: &str,
@@ -327,7 +322,7 @@ fn check_encrypted_merge(
              merge ciphertext, so its writes are last-writer-wins."
         )
     };
-    if !TEXT_MERGES_ON_ENCRYPTED_COLUMNS || !strategy.is_text() {
+    if !strategy.is_text() {
         return Err(last_writer_wins());
     }
     if *plain != ColumnType::Text {

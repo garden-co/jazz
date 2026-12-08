@@ -19,9 +19,6 @@
 //! still and steps it ([`E2eeClient::advance_settle_clock`]), and runs the
 //! resolve pass ([`E2eeClient::resolve_merges`]) where a runtime would.
 
-// Behind the `e2ee-text-merge` gate (this crate's feature).
-#![cfg(feature = "e2ee-text-merge")]
-
 mod common;
 
 use std::cell::RefCell;

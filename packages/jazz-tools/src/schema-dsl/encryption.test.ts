@@ -15,7 +15,6 @@ import {
 } from "../dev/codegen-napi.js";
 import { createAppMigration, generateApp } from "../dev/project.js";
 import { printTs } from "../printer/cli.js";
-import { loadNapiModule } from "../runtime/testing/napi-runtime-test-utils.js";
 
 const { createWorkspace } = createCliFixtures(import.meta.url);
 
@@ -48,21 +47,6 @@ async function generated(root: string): Promise<{ app: string; permissions: stri
 async function written(handWritten: string, files: { app: string; permissions: string }) {
   const by = (JSON.parse(files.app) as { $generated: { by: string } }).$generated.by;
   return (await writeAppFiles(handWritten, files.permissions, { generated: { by } })).app;
-}
-
-/**
- * Whether the jazz-napi under test takes encrypted text columns (the
- * `e2ee-text-merge` gate). CI's gate-on job sets JAZZ_E2EE_TEXT_MERGE=1, where
- * a gate-off binding is a failure, not a reason to test `main`'s refusal.
- */
-async function textMergeGate(): Promise<boolean> {
-  const napi = (await loadNapiModule()) as { __testE2eeTextMerge?: () => boolean };
-  const gated = napi.__testE2eeTextMerge?.() === true;
-  if (process.env.JAZZ_E2EE_TEXT_MERGE === "1" && !gated)
-    throw new Error(
-      "JAZZ_E2EE_TEXT_MERGE=1, but the jazz-napi under test is built without the gate",
-    );
-  return gated;
 }
 
 function withoutMarker(text: string): unknown {
@@ -317,7 +301,6 @@ describe("later versions of an encrypted app", () => {
   // The migration's witnesses spell an encrypted text column as it is
   // stored, `s.bytes().merge("markdown")`: loading them must not refuse it.
   it("generates a second version that adds a table with an encrypted text column", async () => {
-    if (!(await textMergeGate())) return;
     const root = await firstVersion();
     const files = await secondVersion(
       root,
@@ -358,7 +341,6 @@ const { definePermissions`,
   // text column: on a plain one, the version it describes has no such
   // column, and generate refuses it.
   it("refuses a migration witness with a text strategy on a plain bytes column", async () => {
-    if (!(await textMergeGate())) return;
     const root = await firstVersion();
     await secondVersion(
       root,
@@ -732,11 +714,9 @@ messages: s.table(
   });
 
   // A text strategy on an encrypted string column makes an encrypted text
-  // column (E2EE §1.5), behind the `e2ee-text-merge` gate: without it the
-  // column is refused as before; with it, the strategy goes on the stored
-  // `bytes` column and the entry declares the string.
+  // column (E2EE §1.5): the strategy goes on the stored `bytes` column and
+  // the entry declares the string.
   it("a text strategy on an encrypted string column, declared before or after", async () => {
-    const gated = await textMergeGate();
     for (const text of [
       's.string().merge("text").encrypted()',
       's.string().encrypted().merge("markdown")',
@@ -748,12 +728,6 @@ messages: s.table(
   { room: s.rel("rooms", "roomId") },
   { space: "room" },
 ),`;
-      if (!gated) {
-        expect(await refusal(tables)).toMatch(
-          /messages\.text: an encrypted column takes no merge strategy/,
-        );
-        continue;
-      }
       // A space table's read rule must come from its members table.
       const root = await project(`
 import { schema as s } from "jazz-tools";
@@ -779,8 +753,7 @@ export const permissions = definePermissions({
     }
   });
 
-  it("an equality index on an encrypted text column, where the gate takes them", async () => {
-    const gated = await textMergeGate();
+  it("an equality index on an encrypted text column", async () => {
     expect(
       await refusal(`${ROOMS}
 messages: s.table(
@@ -788,11 +761,7 @@ messages: s.table(
   { room: s.rel("rooms", "roomId") },
   { space: "room" },
 ),`),
-    ).toMatch(
-      gated
-        ? /an encrypted text column takes no equality index/
-        : /messages\.text: an encrypted column takes no merge strategy/,
-    );
+    ).toMatch(/an encrypted text column takes no equality index/);
   });
 });
 

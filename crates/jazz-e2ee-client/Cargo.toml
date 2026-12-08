@@ -12,9 +12,8 @@ include = ["src/**"]
 [features]
 # Test-only hooks (a stepped settle clock); the crate's own tests enable it.
 testing = []
-# Encrypted text merges (protocol §5.7), until they ship: reads derive the
-# effective values of encrypted text cells from what Core gathers.
-e2ee-text-merge = ["jazz/e2ee-text-merge"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 
 [dependencies]
 base64 = "0.22"

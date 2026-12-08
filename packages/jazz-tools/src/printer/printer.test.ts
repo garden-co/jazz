@@ -187,6 +187,34 @@ describe("the permissions printer", () => {
     expect(readablePermissions(printed)).toEqual(original);
   });
 
+  // An encrypted text column's strategy is on its stored `bytes` column
+  // (E2EE protocol §1.5); schema.ts declares it on the encrypted string.
+  it("round-trips an encrypted text column with its strategy", () => {
+    const original = app({
+      notes: {
+        columns: { body: { type: "bytes", merge: "markdown" } },
+        encryption: { scope: "notes", space: "id", columns: { body: "string" } },
+      },
+    });
+    const permissions: PermissionsJson = {
+      format: 1,
+      tables: {
+        notes: {
+          read: "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)",
+        },
+      },
+    };
+    const out = printSchemaTs(original, permissions);
+    expect(out.unsupported).toEqual([]);
+    expect(out.files["schema.ts"]).toContain('body: s.string().merge("markdown").encrypted()');
+    const printed: { schema: unknown } = new Function(
+      "s",
+      out.files["schema.ts"]!.replace(/^import .*$/m, "").replaceAll("export const", "const") +
+        "\nreturn { schema, permissions };",
+    )(s);
+    expect({ format: 1, ...readableSchema(printed.schema) }).toEqual(original);
+  });
+
   it("round-trips isMember from a plain table to a space defined by another table", () => {
     const room = { rel: "rooms", column: "roomId" };
     const original = app({

@@ -9310,9 +9310,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 MergeStrategy::Lww => continue,
                 // An encrypted text column's stored `bytes` (SPEC 4
                 // `INV-HIST-24`): Core cannot read its values, so it never
-                // merges them. Without the `e2ee-text-merge` gate its writes
-                // stand as sent, as an LWW column's do; with it, Core decides
-                // and records its merges as marks (E2EE §5.7, `text_merged`).
+                // merges them: it decides and records its merges as marks
+                // (E2EE §5.7, `text_merged`).
                 MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html
                     if matches!(column.ty, ValueType::Bytes)
                         && !text_marks::sealed_text(column) =>

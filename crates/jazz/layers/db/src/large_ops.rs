@@ -2258,17 +2258,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Whether `column` of `table` is an encrypted text column this
-    /// client's hooks open (E2EE §1.5), with the `e2ee-text-merge` gate.
+    /// client's hooks open (E2EE §1.5).
     pub(crate) fn sealed_text_column(&self, table: &str, column: &str) -> bool {
-        cfg!(feature = "e2ee-text-merge")
-            && self.e2ee_hooks().is_some_and(|hooks| {
-                hooks
-                    .declarations()
-                    .tables
-                    .get(table)
-                    .and_then(|entry| entry.columns.get(column))
-                    .is_some_and(|column| column.merge.is_some())
-            })
+        self.e2ee_hooks().is_some_and(|hooks| {
+            hooks
+                .declarations()
+                .tables
+                .get(table)
+                .and_then(|entry| entry.columns.get(column))
+                .is_some_and(|column| column.merge.is_some())
+        })
     }
 
     /// The effective value of an encrypted text cell, as text, read

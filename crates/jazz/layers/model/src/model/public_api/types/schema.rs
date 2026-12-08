@@ -454,9 +454,9 @@ impl ColumnDescriptor {
                 | ColumnMergeStrategy::Html),
             ) => {
                 // The one exception (SPEC 4 `INV-HIST-24`): the stored
-                // `bytes` column of an encrypted text column, behind the
-                // `e2ee-text-merge` gate. Core never merges its values.
-                if cfg!(feature = "e2ee-text-merge") && self.is_sealed_text() {
+                // `bytes` column of an encrypted text column. Core never
+                // merges its values.
+                if self.is_sealed_text() {
                     Ok(())
                 } else if !matches!(self.column_type, ColumnType::Text) {
                     Err(format!(
