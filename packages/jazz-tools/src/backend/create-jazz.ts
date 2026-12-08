@@ -4905,7 +4905,7 @@ function facade(entry: Entry): Jazz {
       setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
     },
     encryption: {
-      keyCounts: async () => (await use()).encryption.keyCounts(),
+      keyCounts: async (options) => (await use()).encryption.keyCounts(options),
       setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
     },
     linkIdentity: async (link) => (await use()).linkIdentity(link),
