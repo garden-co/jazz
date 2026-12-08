@@ -815,18 +815,19 @@ mod tests {
         assert_eq!(stages.current, EncryptionStage::Accept);
         // Refusal held for (4, 10], then unpublished-only (from 4) for
         // (10, 15], `accept` for (15, 20], refusal again (from 20) for
-        // (20, 25], and `accept` after.
+        // (20, 25], and `accept` after. A row is judged under the first
+        // closed stage it falls at or before; that stage's own cuts leave
+        // the rows before them unjudged (3 under the first refusal, 17
+        // under the second), as when it was in force.
         assert_eq!(stages.at(3), refused(4));
         assert_eq!(stages.at(7), refused(4));
         assert_eq!(stages.at(12), EncryptionStage::UnpublishedOnly { from: 4 });
-        assert_eq!(stages.at(17), EncryptionStage::Accept);
-        assert_eq!(
-            stages.at(22),
-            EncryptionStage::Refuse {
-                unpublished_from: 20,
-                from: 20
-            }
-        );
+        let refused_again = EncryptionStage::Refuse {
+            unpublished_from: 20,
+            from: 20,
+        };
+        assert_eq!(stages.at(17), refused_again);
+        assert_eq!(stages.at(22), refused_again);
         assert_eq!(stages.at(30), EncryptionStage::Accept);
         assert!(settings.refuses_older_clients());
 
