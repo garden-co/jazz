@@ -491,10 +491,15 @@ describe("vercel() store following a handover", () => {
     // Older deployments follow it through the base's forwarder.
     expect(DEFAULT_ROTATE_AFTER_MS).toBe(20 * 60 * 60_000);
     const base = await busyOldCore({});
-    // Once per 30 s per instance at most (the requests of these 35 s and
-    // the keepalive's tick trigger once); it writes the driver and its
-    // config, and starts it, since the fake reports neither.
-    expect(triggers(base)).toEqual(["run jazz-trigger-handover", "run jazz-start-driver"]);
+    // At the wake, then at most once per 30 s per instance (here the
+    // keepalive's tick): it writes the driver and its config, and starts it,
+    // since the fake reports neither.
+    expect(triggers(base)).toEqual([
+      "run jazz-trigger-handover",
+      "run jazz-start-driver",
+      "run jazz-trigger-handover",
+      "run jazz-start-driver",
+    ]);
     const config = JSON.parse(
       base.files.get(`/tmp/jazz-driver/config-${base.startedAt.getTime()}.json`)!.toString("utf8"),
     );
@@ -561,7 +566,7 @@ describe("vercel() store following a handover", () => {
     }
   }, 60_000);
 
-  it("triggers a due handover from a request, keeping the function alive only for the trigger", async () => {
+  it("triggers a due handover from a cold instance's first request, keeping the function alive only for the trigger", async () => {
     // As Vercel's runtime provides it to @vercel/functions' waitUntil.
     const kept: Promise<unknown>[] = [];
     const context = Symbol.for("@vercel/request-context");
@@ -573,11 +578,10 @@ describe("vercel() store following a handover", () => {
     base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
     const { core } = await open(new Map([[BASE, base]]), {});
     try {
-      // The wake itself starts nothing; the first request past the
-      // ensure cache does, long before the keepalive's first tick (30 s).
-      expect(triggers(base)).toEqual([]);
-      await sleep(11_000);
-      await core.handle("GET", "/health", [], new Uint8Array());
+      // The first request's wake (a cold instance finds the core running)
+      // triggers it at once, not a later check or the keepalive's tick
+      // (30 s): a function that is frozen right after one request still
+      // started the handover.
       await sleep(1_000);
       expect(triggers(base)).toEqual(["run jazz-trigger-handover", "run jazz-start-driver"]);
       expect(kept).toHaveLength(1);
@@ -591,9 +595,10 @@ describe("vercel() store following a handover", () => {
     }
   }, 30_000);
 
-  it("triggers a due handover from the keepalive, without any request", async () => {
+  it("triggers a handover that comes due later from the keepalive, without any request", async () => {
     const base = await box();
-    base.startedAt = new Date(Date.now() - DEFAULT_ROTATE_AFTER_MS - 60_000);
+    // Not due at the wake; due by the keepalive's first tick (30 s).
+    base.startedAt = new Date(Date.now() - DEFAULT_ROTATE_AFTER_MS + 5_000);
     const { core } = await open(new Map([[BASE, base]]), {});
     try {
       await sleep(31_000);
