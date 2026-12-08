@@ -2168,6 +2168,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
             : (await sbx.readFileToBuffer({ path: "/data/app-id" }))?.toString("utf8").trim();
         if (!coreAppId) throw new Error(`vercel(): core ${name} has no app id on its Drive`);
         await refuseForeignPin(sbx);
+        // A cold instance's first request comes through here even to a
+        // core that runs: a due handover starts now, not at a later check.
+        maybeTrigger(sbx, "request");
         if (live?.base === base) {
           live.sbx = sbx;
           live.name = name;
