@@ -27,7 +27,7 @@ use jazz_e2ee::protocol::records::space::{SpaceRoot, SpaceSuccessor};
 use jazz_e2ee::protocol::space::build::SpaceWriter;
 use jazz_e2ee::protocol::space::members::{CurrentVersion, DeliveryChain, ReplayedSpaceChain};
 use jazz_e2ee::protocol::space::{
-    AccountDirectory, Acquisition, SpaceChain, SpaceLedger, VerifiedPrefix, acquire_seeded,
+    AccountDirectory, SpaceChain, SpaceLedger, VerifiedPrefix, acquire,
 };
 use jazz_e2ee::protocol::{Position, ProtocolError};
 
@@ -498,7 +498,9 @@ impl E2eeClient {
             ledger.through,
         )?;
         let acquire_read = |chain: &ReplayedSpaceChain, ledger: &SpaceLedger| {
-            self.acquire_seeded(chain, ledger, &directory)
+            let own = self.account.borrow();
+            let own = own.as_ref().ok_or(ClientError::NoAccount)?;
+            Ok::<_, ClientError>(acquire(chain, ledger, &directory, &own.epoch_keys)?)
         };
         let mut acquisition = None;
         let mut rotation_epochs = None;
@@ -640,26 +642,6 @@ impl E2eeClient {
             accounts,
             skipped: skipped.get(),
         })
-    }
-
-    /// [`acquire_seeded`] with this account's epoch keys and the keys this
-    /// device holds under the chain's root.
-    fn acquire_seeded(
-        &self,
-        chain: &SpaceChain,
-        ledger: &SpaceLedger,
-        directory: &AccountDirectory<'_>,
-    ) -> Result<Acquisition, ClientError> {
-        let own = self.account.borrow();
-        let own = own.as_ref().ok_or(ClientError::NoAccount)?;
-        let keys = self.shared.keys.borrow();
-        Ok(acquire_seeded(
-            chain,
-            ledger,
-            directory,
-            &own.epoch_keys,
-            keys.held.space(&chain.root().row.id),
-        )?)
     }
 
     /// Every successor of `address`.
@@ -1047,16 +1029,7 @@ impl E2eeClient {
                 Some(chain) => {
                     let acquisition = match acquisition.take() {
                         Some(acquired) => acquired,
-                        None => {
-                            let keys = self.shared.keys.borrow();
-                            acquire_seeded(
-                                &chain,
-                                ledger,
-                                &directory,
-                                &account.epoch_keys,
-                                keys.held.space(&chain.root().row.id),
-                            )?
-                        }
+                        None => acquire(&chain, ledger, &directory, &account.epoch_keys)?,
                     };
                     let held = HeldSpace::from_acquisition(&chain, &acquisition.keys)?;
                     Replayed {

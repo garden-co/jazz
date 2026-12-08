@@ -28,7 +28,7 @@ pub use chain::{
 };
 pub use keys::{
     Acquisition, BrokenHistory, HeldVersion, InvalidDelivery, KeyCheck, NonDerivedDelivery,
-    SpaceKeys, acquire, acquire_seeded,
+    SpaceKeys, acquire,
 };
 pub use ledger::{AccountDirectory, AuthorCheck, Recipient, SpaceLedger};
 pub use members::{
