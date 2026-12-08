@@ -289,7 +289,10 @@ with the lowered ones, and `Db::encryption_stage_version` counting changes)
 and stores it in `_jazz_meta` under `encryption_stages.v1` (the postcard
 bytes of `encryption-stage-v1`), so a replica reopened without a
 connection still writes under the stage its core last sent; a stored value
-it cannot decode reads as `Refuse` with its cuts at `u64::MAX`. A client never sends one: a server refuses it as
+it cannot decode reads as `Refuse` with its cuts at `u64::MAX`. A
+replica with no stage held tells one on its way from a core that predates
+it with `Db::upstream_sends_encryption_stage`: `None` before its
+connection's `Welcome`, then whether the link negotiated the feature. A client never sends one: a server refuses it as
 it does any server-sent message.
 
 ##### Encrypted text merges

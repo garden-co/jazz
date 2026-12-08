@@ -15282,6 +15282,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .clone()
     }
 
+    /// Whether this replica's upstream connection sends the encryption
+    /// stage: `None` until the connection's `Welcome` arrived (and with no
+    /// upstream), then whether its link negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`]. A core that sends it does
+    /// so right after the `Welcome`, so with `Some(true)` and no stage held
+    /// yet ([`Db::encryption_stage`] `None`) the stage is on its way; with
+    /// `Some(false)` the core predates the stage, which reads as `Accept`.
+    pub fn upstream_sends_encryption_stage(&self) -> Option<bool> {
+        let inner = self.inner.without_overlay();
+        let client = inner.client()?;
+        client.context?;
+        if !client.port.connected() {
+            return None;
+        }
+        let transport = client.port.transport.borrow();
+        let features = transport.as_ref()?.borrow().features();
+        Some(features & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
+    }
+
     /// Counts the changes of [`Db::encryption_stage`], from 0, so a caller
     /// notices one by comparing without subscribing.
     pub fn encryption_stage_version(&self) -> u64 {

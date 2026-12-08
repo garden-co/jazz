@@ -372,3 +372,34 @@ fn a_replica_keeps_the_stage_across_a_restart() {
     let reopened = open_alice();
     assert_eq!(reopened.encryption_stages(), Some(told));
 }
+
+/// A replica tells whether its upstream sends the stage: not before the
+/// connection's `Welcome`, then as its link negotiated it, so a client can
+/// tell a stage on its way from a core that predates it.
+#[test]
+fn a_replica_tells_whether_its_upstream_sends_the_stage() {
+    let server = authority();
+    let alice_db = open(0x02, alice());
+    assert_eq!(
+        alice_db.upstream_sends_encryption_stage(),
+        None,
+        "no upstream"
+    );
+    let _link = connect(&server, &alice_db, current_wire_features());
+    assert_eq!(
+        alice_db.upstream_sends_encryption_stage(),
+        None,
+        "not welcomed yet"
+    );
+    pump(&[&server, &alice_db]);
+    assert_eq!(alice_db.upstream_sends_encryption_stage(), Some(true));
+
+    let bob_db = open(0x03, alice());
+    let _older = connect(
+        &server,
+        &bob_db,
+        current_wire_features() & !FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&[&server, &bob_db]);
+    assert_eq!(bob_db.upstream_sends_encryption_stage(), Some(false));
+}
