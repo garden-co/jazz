@@ -3083,6 +3083,7 @@ dependencies = [
 name = "jazz-text"
 version = "2.0.0-beta.8"
 dependencies = [
+ "jazz-text",
  "serde",
  "serde_json",
 ]
