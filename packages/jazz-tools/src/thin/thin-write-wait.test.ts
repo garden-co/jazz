@@ -49,6 +49,21 @@ describe("thin write outcome observation", () => {
     expect(report).toHaveBeenCalledOnce();
   });
 
+  it("reports a failure whose only wait is cancelled in the same tick it arrives", async () => {
+    const { runtime, txId, report } = queuedWrite();
+    const control = new AbortController();
+    const wait = runtime.waitForTransaction(txId, "global", { signal: control.signal });
+    await Promise.resolve();
+    const cancelled = new Error("wait timed out");
+    // The write fails, and before its outcome reaches the wait, the wait ends.
+    runtime.close();
+    control.abort(cancelled);
+    await expect(wait).rejects.toBe(cancelled);
+    await runtime.waitForPendingWrites();
+    expect(report).toHaveBeenCalledOnce();
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ code: "not_sent" }));
+  });
+
   it("counts the concurrent wait that received the actual write failure", async () => {
     const { runtime, txId, report } = queuedWrite();
     const cancelled = new AbortController();
