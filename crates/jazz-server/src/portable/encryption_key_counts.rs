@@ -1,31 +1,26 @@
 //! `encryption-key-counts` (E2EE_PROTOCOL.md §2.13): the active devices of
 //! encrypted accounts, and how many of them published both post-quantum
-//! keys, judged from the core's rows with the protocol's signature checks.
+//! keys, from the core's rows.
 //!
-//! The count is verified but is not a full replay of each account. Where it
-//! can disagree with replay, it errs toward showing more devices as
-//! unpublished, never fewer, since an admin raises the stage when
-//! `unpublished` reaches 0:
+//! Each account is replayed as its clients replay it (`AccountReplay`, §2.4)
+//! over its public ledger as the core accepted it, under the stage in force
+//! where each row was accepted. A device counts when the replay has it
+//! active, and as published when the replay counts both its post-quantum
+//! keys. The one thing replay weighs that the core cannot is the private
+//! evidence (§2.6): a public successor whose private half a client refuses.
+//! Only a device of the account can sign one, and its clients then refuse
+//! the account until it is repaired.
 //!
-//! - A device counts as active once a root or a public approval of its
-//!   account names it, and stops counting only when a `remove-device`
-//!   successor removes it, and that successor verifies on an unforked chain
-//!   from one of the account's roots, signed by a device of the account that
-//!   chain has not removed. Anything else that replay would weigh (a reset,
-//!   an approval replay rejects, a successor replay rejects for its private
-//!   evidence) leaves the device counted.
-//! - A device counts as published only when, for both post-quantum
-//!   mechanisms, a row verifies: the device's key row was accepted no later
-//!   than it, its signature verifies under the device's classical key over
-//!   the bytes signed for the account's newest root generation accepted
-//!   before it, and, under `refuse`, it is not a row a device enrolled before
-//!   the cut wrote after it. Each row is judged under the stage in force
-//!   where it was accepted, also after the stage was lowered.
+//! An account whose replay fails, or that has no counting root, counts every
+//! device a root or public approval of it names, none as published: more
+//! devices unpublished, never fewer.
 //!
 //! Signatures bind the app's domain, its ID and the environment label the
 //! clients open it in. The core does not store that label, so the caller
-//! names it. A device whose key rows exist but none of them verifies (a
-//! wrong label, or a row its device did not sign) is counted in `unverified`.
+//! names it. Under a wrong label nothing an approval or a key row signs
+//! verifies. An unpublished device with post-quantum key rows that do not
+//! count, not being frozen (a wrong label, or rows its device did not
+//! sign), is counted in `unverified`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,19 +29,21 @@ use jazz::query::Query;
 use jazz::records::Value;
 use jazz::storage::SqlConnection;
 use jazz::tools::deployment::artifact::system_tables::{
-    ACCOUNT_ROOTS, COMMITMENTS, DEVICE_KEYS, PUBLIC_ACCOUNT_SUCCESSORS, PUBLIC_DEVICE_APPROVALS,
+    ACCOUNT_KEYS, ACCOUNT_ROOTS, COMMITMENTS, DEVICE_KEYS, DEVICE_REMOVAL_REQUESTS,
+    PUBLIC_ACCOUNT_SUCCESSORS, PUBLIC_DEVICE_APPROVALS, RECOVERY_ROOTS,
 };
-use jazz_e2ee::agility::PublicKey;
-use jazz_e2ee::envelope::Mechanism;
-use jazz_e2ee::protocol::Position;
-use jazz_e2ee::protocol::account::published::{PublishedKey, SubjectKeys, verify_under};
-use jazz_e2ee::protocol::domain::{AccountDomain, AppDomain};
+use jazz_e2ee::protocol::account::ledger::PublicAccountLedger;
+use jazz_e2ee::protocol::account::replay::AccountReplay;
+use jazz_e2ee::protocol::domain::AppDomain;
 use jazz_e2ee::protocol::post_quantum::{self, ClassicalKeys, EarlierStage};
 use jazz_e2ee::protocol::records::KeyColumns;
 use jazz_e2ee::protocol::records::account::{
-    AccountAction, AccountSuccessorColumns, PublicAccountSuccessor,
+    AccountAction, AccountKind, AccountRoot, AccountSealingKey, AccountSuccessorColumns,
+    DeviceKeysRow, DeviceRemovalRequest, PublicAccountSuccessor, PublicDeviceApproval,
+    RecoveryRoot,
 };
 use jazz_e2ee::protocol::records::roster::{Commitment, SubjectKind};
+use jazz_e2ee::protocol::{Accepted, Position};
 use jazz_e2ee::registry::Registry;
 
 use super::encryption_settings::EncryptionSettings;
@@ -56,17 +53,11 @@ use super::encryption_settings::EncryptionSettings;
 pub struct DeviceKeyCounts {
     /// Active devices of encrypted accounts.
     pub total: u64,
-    /// Those whose two post-quantum keys verify and count.
+    /// Those whose two post-quantum keys count.
     pub published: u64,
-    /// Of the rest, those with post-quantum key rows of which none verifies
-    /// under the label given.
+    /// Of the rest, those that are not frozen and have post-quantum key rows
+    /// that do not count (a wrong label, or rows their device did not sign).
     pub unverified: u64,
-}
-
-/// One accepted row, as this module reads it.
-struct Accepted<T> {
-    at: Position,
-    record: T,
 }
 
 /// [`DeviceKeyCounts`] over `db`'s current rows, for app `app_id` (its UUID)
@@ -78,14 +69,76 @@ pub fn device_key_counts<C: SqlConnection + Send>(
     environment: &str,
     settings: &EncryptionSettings,
 ) -> Result<DeviceKeyCounts, jazz::db::Error> {
-    if !db.admits_table(DEVICE_KEYS) {
-        return Ok(DeviceKeyCounts::default());
-    }
     let refused = |error: jazz_e2ee::protocol::ProtocolError| {
         jazz::db::Error::new(jazz::db::ErrorCode::Query, error.to_string())
     };
     let domain = AppDomain::new(app_id, (!environment.is_empty()).then_some(environment))
         .map_err(refused)?;
+    let (stage, earlier) = stages(settings);
+    let registry = Registry::builtin();
+    let mut counts = DeviceKeyCounts::default();
+    for ledger in public_ledgers(db)? {
+        let state = AccountReplay::new(&ledger, &domain, &registry)
+            .map(|replay| replay.with_stage_history(stage, &earlier))
+            .and_then(|replay| replay.current());
+        let pq_rows = |device: &str| {
+            ledger.commitments.iter().any(|row| {
+                row.row.subject_kind == SubjectKind::Device
+                    && row.row.subject_id == device
+                    && is_post_quantum(&row.row)
+            })
+        };
+        match state {
+            Ok(Some(state)) => {
+                for device in &state.active {
+                    counts.total += 1;
+                    if state
+                        .device_keys(device)
+                        .is_some_and(|keys| keys.is_published())
+                    {
+                        counts.published += 1;
+                    } else if !state.is_frozen(device) && pq_rows(device) {
+                        counts.unverified += 1;
+                    }
+                }
+            }
+            // Not replayable: every device it names, none published.
+            _ => {
+                let named: BTreeSet<&str> = ledger
+                    .roots
+                    .iter()
+                    .map(|root| root.row.device_id.as_str())
+                    .chain(ledger.approvals.iter().map(|a| a.row.device_id.as_str()))
+                    .collect();
+                for device in named {
+                    counts.total += 1;
+                    if pq_rows(device) {
+                        counts.unverified += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn is_post_quantum(row: &Commitment) -> bool {
+    let mechanism = jazz_e2ee::envelope::Mechanism::new(&row.mechanism, row.version);
+    mechanism == post_quantum::SEALING || mechanism == post_quantum::SIGNING
+}
+
+/// Every account's public ledger (§2.4) from `db`'s current rows, as a
+/// client reads it: each account with a root, approval, successor, recovery
+/// root, account key, removal request or commitment, with the key rows of
+/// the devices those rows name, through the newest position among them.
+/// The authority holds only accepted versions, whose seq is the position.
+#[doc(hidden)]
+pub fn public_ledgers<C: SqlConnection + Send>(
+    db: &Db<C>,
+) -> Result<Vec<PublicAccountLedger>, jazz::db::Error> {
+    if !db.admits_table(ACCOUNT_ROOTS) {
+        return Ok(Vec::new());
+    }
     let rows = |table: &str| -> Result<Vec<CurrentRow>, jazz::db::Error> {
         if !db.admits_table(table) {
             return Ok(Vec::new());
@@ -99,16 +152,101 @@ pub fn device_key_counts<C: SqlConnection + Send>(
             },
         ))
     };
-    let ledger = Ledger {
-        keys: decoded(rows(DEVICE_KEYS)?, device_keys),
-        roots: decoded(rows(ACCOUNT_ROOTS)?, root),
-        approvals: decoded(rows(PUBLIC_DEVICE_APPROVALS)?, approval),
-        successors: decoded(rows(PUBLIC_ACCOUNT_SUCCESSORS)?, successor),
-        commitments: decoded(rows(COMMITMENTS)?, commitment),
-        stages: stages(settings),
-        registry: Registry::builtin(),
+    let mut through = 0;
+    let mut accounts: BTreeMap<String, (PublicAccountLedger, BTreeSet<String>)> = BTreeMap::new();
+    let mut add = |at: Position,
+                   account: &str,
+                   named: Vec<String>,
+                   push: &mut dyn FnMut(&mut PublicAccountLedger)| {
+        through = through.max(at.0);
+        let (ledger, devices) = accounts.entry(account.to_owned()).or_insert_with(|| {
+            (
+                PublicAccountLedger::new(account, Position(0)),
+                BTreeSet::new(),
+            )
+        });
+        devices.extend(named);
+        push(ledger);
     };
-    ledger.counts(&domain).map_err(refused)
+    for (at, row) in decoded(rows(ACCOUNT_ROOTS)?, root) {
+        let named = vec![row.device_id.clone()];
+        let account = row.account_id.clone();
+        let mut row = Some(Accepted::new(at, row));
+        add(at, &account, named, &mut |ledger| {
+            ledger.roots.extend(row.take())
+        });
+    }
+    for (at, row) in decoded(rows(PUBLIC_DEVICE_APPROVALS)?, approval) {
+        let named = vec![row.device_id.clone(), row.signer_id.clone()];
+        let account = row.account_id.clone();
+        let mut row = Some(Accepted::new(at, row));
+        add(at, &account, named, &mut |ledger| {
+            ledger.approvals.extend(row.take())
+        });
+    }
+    for (at, row) in decoded(rows(PUBLIC_ACCOUNT_SUCCESSORS)?, successor) {
+        let mut named = vec![row.columns.signer_id.clone()];
+        named.extend(row.columns.removed_device_id.clone());
+        let account = row.columns.account_id.clone();
+        let mut row = Some(Accepted::new(at, row));
+        add(at, &account, named, &mut |ledger| {
+            ledger.successors.extend(row.take())
+        });
+    }
+    for (at, row) in decoded(rows(RECOVERY_ROOTS)?, recovery_root) {
+        let named = vec![row.signer_id.clone()];
+        let account = row.account_id.clone();
+        let mut row = Some(Accepted::new(at, row));
+        add(at, &account, named, &mut |ledger| {
+            ledger.recovery_roots.extend(row.take())
+        });
+    }
+    for (at, row) in decoded(rows(ACCOUNT_KEYS)?, account_key) {
+        let account = row.account_id.clone();
+        let mut row = Some(Accepted::new(at, row));
+        add(at, &account, Vec::new(), &mut |ledger| {
+            ledger.account_keys.extend(row.take())
+        });
+    }
+    for (at, row) in decoded(rows(DEVICE_REMOVAL_REQUESTS)?, removal_request) {
+        let named = vec![row.device_id.clone()];
+        let account = row.account_id.clone();
+        let mut row = Some(Accepted::new(at, row));
+        add(at, &account, named, &mut |ledger| {
+            ledger.removal_requests.extend(row.take())
+        });
+    }
+    for (at, row) in decoded(rows(COMMITMENTS)?, commitment) {
+        let named = if row.subject_kind == SubjectKind::Device {
+            vec![row.subject_id.clone()]
+        } else {
+            Vec::new()
+        };
+        let account = row.account_id.clone();
+        let mut row = Some(Accepted::new(at, row));
+        add(at, &account, named, &mut |ledger| {
+            ledger.commitments.extend(row.take())
+        });
+    }
+    let mut keys: BTreeMap<String, Vec<Accepted<DeviceKeysRow>>> = BTreeMap::new();
+    for (at, row) in decoded(rows(DEVICE_KEYS)?, device_keys) {
+        through = through.max(at.0);
+        keys.entry(row.device_id.clone())
+            .or_default()
+            .push(Accepted::new(at, row));
+    }
+    Ok(accounts
+        .into_values()
+        .map(|(mut ledger, devices)| {
+            ledger.through = Position(through);
+            for device in devices {
+                ledger
+                    .keys
+                    .extend(keys.get(&device).into_iter().flatten().cloned());
+            }
+            ledger
+        })
+        .collect())
 }
 
 /// The stage in force and the stricter stages it was lowered from, from
@@ -142,280 +280,12 @@ fn stages(settings: &EncryptionSettings) -> (ClassicalKeys, Vec<EarlierStage>) {
     (keys(stages.current), earlier)
 }
 
-/// The public rows the counts read.
-struct Ledger {
-    keys: Vec<Accepted<(String, KeyColumns)>>,
-    roots: Vec<Accepted<Root>>,
-    approvals: Vec<Accepted<(String, String)>>,
-    successors: Vec<Accepted<PublicAccountSuccessor>>,
-    commitments: Vec<Accepted<Commitment>>,
-    /// The stage in force and the stricter ones it was lowered from.
-    stages: (ClassicalKeys, Vec<EarlierStage>),
-    registry: Registry,
-}
-
-/// A root's account, generation, device and first epoch.
-struct Root {
-    account_id: String,
-    generation: u64,
-    device_id: String,
-    epoch_id: String,
-}
-
-/// What a device's key rows show.
-#[derive(Default)]
-struct Published {
-    keys: SubjectKeys,
-    /// Some post-quantum row of the device failed its signature.
-    unverified: bool,
-}
-
-impl Ledger {
-    /// The stage a row accepted at `at` is judged under.
-    fn stage_at(&self, at: Position) -> ClassicalKeys {
-        post_quantum::stage_at(self.stages.0, &self.stages.1, at)
-    }
-
-    fn counts(&self, domain: &AppDomain) -> jazz_e2ee::protocol::ProtocolResult<DeviceKeyCounts> {
-        // The accounts that admitted each device: a root or a public
-        // approval naming it. A device named by two accounts counts once.
-        let mut admitted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for root in &self.roots {
-            admitted
-                .entry(root.record.account_id.clone())
-                .or_default()
-                .insert(root.record.device_id.clone());
-        }
-        for approval in &self.approvals {
-            let (account, device) = &approval.record;
-            admitted
-                .entry(account.clone())
-                .or_default()
-                .insert(device.clone());
-        }
-        let mut counts = DeviceKeyCounts::default();
-        let mut seen = BTreeSet::new();
-        for (account, devices) in &admitted {
-            let application = domain.account(account)?;
-            let published: BTreeMap<&str, Published> = devices
-                .iter()
-                .map(|device| {
-                    Ok((
-                        device.as_str(),
-                        self.published(&application, account, device)?,
-                    ))
-                })
-                .collect::<jazz_e2ee::protocol::ProtocolResult<_>>()?;
-            let removed = self.removed(&application, account, devices, &published)?;
-            for device in devices {
-                if removed.contains(device) || !seen.insert(device.clone()) {
-                    continue;
-                }
-                counts.total += 1;
-                let shown = &published[device.as_str()];
-                if shown.keys.is_published() {
-                    counts.published += 1;
-                } else if shown.unverified {
-                    counts.unverified += 1;
-                }
-            }
-        }
-        Ok(counts)
-    }
-
-    /// The device's classical signing key and the position of its first key
-    /// row accepted no later than `through`. Key rows that disagree on the
-    /// key verify nothing.
-    fn device_key(&self, device: &str, through: Position) -> Option<(PublicKey, Position)> {
-        let mut rows = self
-            .keys
-            .iter()
-            .filter(|row| row.record.0 == device && row.at <= through);
-        let first = rows.clone().min_by_key(|row| row.at)?;
-        let key = first.record.1.signing_key();
-        rows.all(|row| row.record.1.signing_key() == key)
-            .then_some((key, first.at))
-    }
-
-    /// The account's generation for a row accepted at `at`: that of its
-    /// newest root accepted before it, 0 before any.
-    fn generation_before(&self, account: &str, at: Position) -> u64 {
-        self.roots
-            .iter()
-            .filter(|root| root.record.account_id == account && root.at < at)
-            .map(|root| root.record.generation)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Which of the device's post-quantum keys count, and whether any of
-    /// its rows failed its signature.
-    fn published(
-        &self,
-        application: &AccountDomain,
-        account: &str,
-        device: &str,
-    ) -> jazz_e2ee::protocol::ProtocolResult<Published> {
-        let mut rows: Vec<&Accepted<Commitment>> = self
-            .commitments
-            .iter()
-            .filter(|row| {
-                row.record.subject_kind == SubjectKind::Device
-                    && row.record.subject_id == device
-                    && row.record.account_id == account
-            })
-            .collect();
-        rows.sort_by(|a, b| (a.at, &a.record.id).cmp(&(b.at, &b.record.id)));
-        let mut shown = Published::default();
-        for row in rows {
-            let record = &row.record;
-            let mechanism = Mechanism::new(&record.mechanism, record.version);
-            let slot = if mechanism == post_quantum::SEALING {
-                &mut shown.keys.sealing
-            } else if mechanism == post_quantum::SIGNING {
-                &mut shown.keys.signing
-            } else {
-                continue;
-            };
-            if slot.is_some()
-                || record.validate().is_err()
-                || post_quantum::key_length(mechanism) != Some(record.commitment.len())
-            {
-                continue;
-            }
-            let Some((classical, enrolled)) = self.device_key(device, row.at) else {
-                continue;
-            };
-            if let Some(cut) = self.stage_at(row.at).refuse_cut()
-                && row.at >= cut
-                && enrolled < cut
-            {
-                continue;
-            }
-            let generation = self.generation_before(account, row.at);
-            let verified = record
-                .signed_bytes(application, generation)
-                .and_then(|bytes| {
-                    jazz_e2ee::protocol::signing::verify(
-                        &self.registry,
-                        &classical,
-                        &bytes,
-                        &record.signature,
-                    )
-                })
-                .unwrap_or(false);
-            if !verified {
-                shown.unverified = true;
-                continue;
-            }
-            *slot = Some(PublishedKey {
-                row_id: record.id.clone(),
-                position: row.at,
-                key: PublicKey {
-                    mechanism: mechanism.into(),
-                    bytes: record.commitment.clone(),
-                },
-            });
-        }
-        Ok(shown)
-    }
-
-    /// The devices of `account` that a verified `remove-device` successor
-    /// removes, walking each root's chain while it has exactly one verified
-    /// successor, whose signer is a device of the account the chain has not
-    /// removed.
-    fn removed(
-        &self,
-        application: &AccountDomain,
-        account: &str,
-        devices: &BTreeSet<String>,
-        published: &BTreeMap<&str, Published>,
-    ) -> jazz_e2ee::protocol::ProtocolResult<BTreeSet<String>> {
-        let mut next: BTreeMap<&str, Vec<&Accepted<PublicAccountSuccessor>>> = BTreeMap::new();
-        for successor in &self.successors {
-            if successor.record.columns.account_id == account {
-                next.entry(successor.record.columns.predecessor.as_str())
-                    .or_default()
-                    .push(successor);
-            }
-        }
-        let mut removed = BTreeSet::new();
-        for root in self
-            .roots
-            .iter()
-            .filter(|root| root.record.account_id == account)
-        {
-            let mut chain_removed = BTreeSet::new();
-            let mut visited = BTreeSet::new();
-            let mut epoch = root.record.epoch_id.as_str();
-            while visited.insert(epoch) {
-                let [successor] = next.get(epoch).map_or(&[][..], Vec::as_slice) else {
-                    break;
-                };
-                if !self.verifies(application, successor, devices, &chain_removed, published) {
-                    break;
-                }
-                let columns = &successor.record.columns;
-                if columns.action == AccountAction::RemoveDevice
-                    && let Some(device) = &columns.removed_device_id
-                {
-                    chain_removed.insert(device.clone());
-                }
-                epoch = columns.epoch_id.as_str();
-            }
-            removed.extend(chain_removed);
-        }
-        Ok(removed)
-    }
-
-    /// Whether `successor` is well formed and signed, under the stage, by a
-    /// device of the account the chain has not removed.
-    fn verifies(
-        &self,
-        application: &AccountDomain,
-        successor: &Accepted<PublicAccountSuccessor>,
-        devices: &BTreeSet<String>,
-        removed: &BTreeSet<String>,
-        published: &BTreeMap<&str, Published>,
-    ) -> bool {
-        let AccountSuccessorColumns { signer_id, .. } = &successor.record.columns;
-        if !devices.contains(signer_id) || removed.contains(signer_id) {
-            return false;
-        }
-        let Some((classical, _)) = self.device_key(signer_id, successor.at) else {
-            return false;
-        };
-        let Ok(bytes) = successor
-            .record
-            .validate()
-            .and_then(|_| successor.record.signed_bytes(application))
-        else {
-            return false;
-        };
-        verify_under(
-            &self.registry,
-            &self.stage_at(successor.at),
-            published.get(signer_id.as_str()).map(|shown| &shown.keys),
-            &classical,
-            successor.at,
-            &bytes,
-            &successor.record.signature,
-        )
-        .unwrap_or(false)
-    }
-}
-
-/// Each row's record, at its position, leaving out rows that are not one.
-/// The authority holds only accepted versions, whose seq is the position.
-fn decoded<T>(rows: Vec<CurrentRow>, decode: fn(&Cells<'_>) -> Option<T>) -> Vec<Accepted<T>> {
+/// Each row's record at its position, leaving out rows that are not one:
+/// the decoding of `jazz-e2ee-client`'s `account::rows`, which a client
+/// replays from (`public_ledgers_match_the_clients` checks they agree).
+fn decoded<T>(rows: Vec<CurrentRow>, decode: fn(&Cells<'_>) -> Option<T>) -> Vec<(Position, T)> {
     rows.iter()
-        .filter_map(|row| {
-            let record = decode(&Cells(row))?;
-            Some(Accepted {
-                at: Position(row.seq().seq),
-                record,
-            })
-        })
+        .filter_map(|row| Some((Position(row.seq().seq), decode(&Cells(row))?)))
         .collect()
 }
 
@@ -457,6 +327,14 @@ impl Cells<'_> {
         }
     }
 
+    fn maybe_bytes(&self, column: &str) -> Option<Option<Vec<u8>>> {
+        match self.value(column) {
+            None => Some(None),
+            Some(Value::Bytes(bytes)) => Some(Some(bytes)),
+            Some(_) => None,
+        }
+    }
+
     fn text(&self, column: &str) -> Option<String> {
         match self.value(column)? {
             Value::String(text) => Some(text),
@@ -476,31 +354,50 @@ impl Cells<'_> {
     }
 }
 
-fn device_keys(row: &Cells<'_>) -> Option<(String, KeyColumns)> {
-    Some((
-        row.id("deviceId")?,
-        KeyColumns {
-            public_key: row.bytes("publicKey")?,
-            mechanism: row.text("mechanism")?,
-            version: row.version("version")?,
-            signing_public_key: row.bytes("signingPublicKey")?,
-            signing_mechanism: row.text("signingMechanism")?,
-            signing_version: row.version("signingVersion")?,
-        },
-    ))
-}
-
-fn root(row: &Cells<'_>) -> Option<Root> {
-    Some(Root {
-        account_id: row.id("accountId")?,
-        generation: row.number("generation")?,
+fn device_keys(row: &Cells<'_>) -> Option<DeviceKeysRow> {
+    Some(DeviceKeysRow {
+        id: row.row_id(),
         device_id: row.id("deviceId")?,
-        epoch_id: row.id("epochId")?,
+        keys: device_keys_columns(row)?,
     })
 }
 
-fn approval(row: &Cells<'_>) -> Option<(String, String)> {
-    Some((row.id("accountId")?, row.id("deviceId")?))
+/// A root of a kind this core does not know stays a root whose columns do
+/// not match its kind, which replay rejects, as a client decodes it.
+fn root(row: &Cells<'_>) -> Option<AccountRoot> {
+    let (kind, device_account_public_key, device_account_signature) =
+        match AccountKind::parse(&row.text("kind")?) {
+            Ok(kind) => (
+                kind,
+                row.maybe_bytes("deviceAccountPublicKey")?,
+                row.maybe_bytes("deviceAccountSignature")?,
+            ),
+            Err(_) => (AccountKind::App, Some(Vec::new()), None),
+        };
+    Some(AccountRoot {
+        id: row.row_id(),
+        ledger_version: row.version("ledgerVersion")?,
+        generation: row.number("generation")?,
+        account_id: row.id("accountId")?,
+        device_id: row.id("deviceId")?,
+        epoch_id: row.id("epochId")?,
+        kind,
+        device_account_public_key,
+        device_account_signature,
+    })
+}
+
+fn approval(row: &Cells<'_>) -> Option<PublicDeviceApproval> {
+    Some(PublicDeviceApproval {
+        id: row.row_id(),
+        account_id: row.id("accountId")?,
+        epoch_id: row.id("epochId")?,
+        device_id: row.id("deviceId")?,
+        signer_id: row.id("signerId")?,
+        signature: row.bytes("signature")?,
+        recovery_root_id: row.maybe_id("recoveryRootId")?,
+        recovery_signature: row.maybe_bytes("recoverySignature")?,
+    })
 }
 
 fn successor(row: &Cells<'_>) -> Option<PublicAccountSuccessor> {
@@ -517,6 +414,51 @@ fn successor(row: &Cells<'_>) -> Option<PublicAccountSuccessor> {
             membership: row.bytes("membership")?,
         },
         revision: row.bytes("revision")?,
+        signature: row.bytes("signature")?,
+    })
+}
+
+fn recovery_root(row: &Cells<'_>) -> Option<RecoveryRoot> {
+    Some(RecoveryRoot {
+        id: row.row_id(),
+        account_id: row.id("accountId")?,
+        signer_id: row.id("signerId")?,
+        epoch_id: row.id("epochId")?,
+        keys: device_keys_columns(row)?,
+        signature: row.bytes("signature")?,
+    })
+}
+
+fn device_keys_columns(row: &Cells<'_>) -> Option<KeyColumns> {
+    Some(KeyColumns {
+        public_key: row.bytes("publicKey")?,
+        mechanism: row.text("mechanism")?,
+        version: row.version("version")?,
+        signing_public_key: row.bytes("signingPublicKey")?,
+        signing_mechanism: row.text("signingMechanism")?,
+        signing_version: row.version("signingVersion")?,
+    })
+}
+
+fn account_key(row: &Cells<'_>) -> Option<AccountSealingKey> {
+    Some(AccountSealingKey {
+        id: row.row_id(),
+        account_id: row.id("accountId")?,
+        epoch_id: row.id("epochId")?,
+        signer_id: row.id("signerId")?,
+        mechanism: row.text("mechanism")?,
+        version: row.version("version")?,
+        public_key: row.bytes("publicKey")?,
+        signature: row.bytes("signature")?,
+    })
+}
+
+fn removal_request(row: &Cells<'_>) -> Option<DeviceRemovalRequest> {
+    Some(DeviceRemovalRequest {
+        id: row.row_id(),
+        account_id: row.id("accountId")?,
+        epoch_id: row.id("epochId")?,
+        device_id: row.id("deviceId")?,
         signature: row.bytes("signature")?,
     })
 }

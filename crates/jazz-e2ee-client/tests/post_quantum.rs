@@ -904,15 +904,15 @@ fn key_counts(server: &Db, environment: &str) -> (u64, u64, u64) {
 /// verified successor is not counted; a key row its device did not sign
 /// (here forged by a session of the account, with a zero signature) does not
 /// make it published, and counts it as unverified. Under another environment
-/// label than the clients sign with, nothing verifies: no device is
-/// published, every device with key rows is unverified, and the removal no
-/// longer counts, so the counts err toward more unpublished devices.
+/// label than the clients sign with, nothing an approval or a key row signs
+/// verifies: only the root's device is active in the replay, and it is
+/// unpublished and unverified, so `unpublished` is never 0.
 ///
 /// ```text
 /// laptop, phone (publish) · tablet, desk (classical) ── laptop removes tablet
 /// desk's account ──forged X-Wing and composite rows for desk──► server
 /// counts under "test": 3 devices, 2 published, 1 unverified
-/// counts under "prod": 4 devices, 0 published, 3 unverified
+/// counts under "prod": 1 device (laptop, the root's), 0 published, 1 unverified
 /// ```
 #[test]
 fn the_cores_key_counts_are_verified() {
@@ -988,8 +988,8 @@ fn the_cores_key_counts_are_verified() {
     );
     assert_eq!(
         key_counts(&server, "prod"),
-        (4, 0, 3),
-        "under another label nothing verifies"
+        (1, 0, 1),
+        "under another label no approval or key row verifies"
     );
 }
 
@@ -1235,4 +1235,329 @@ fn the_first_user_keeps_writing_after_the_lock(mid_bootstrap: bool) {
     )
     .unwrap();
     assert_eq!((counts.total, counts.published), (2, 2));
+}
+
+/// Regression: a row for a device's key, written by any session of its
+/// account but not counting (a bad signature), does not stop the device
+/// publishing its own.
+#[test]
+fn a_bogus_key_row_does_not_block_publishing() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xc7);
+    let store = MemoryStore::new();
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    let id = old.id();
+    let row = std::collections::BTreeMap::from([
+        (
+            "accountId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&account_id(alice)).unwrap()),
+        ),
+        ("subjectKind".to_owned(), text("device")),
+        (
+            "subjectId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&id).unwrap()),
+        ),
+        ("mechanism".to_owned(), text(xwing::MECHANISM.id)),
+        ("version".to_owned(), jazz::records::Value::I64(1)),
+        (
+            "commitment".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 1216]),
+        ),
+        (
+            "signature".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 64]),
+        ),
+    ]);
+    jazz::db::block_on(old.db.insert("__e2ee_commitments", row, Default::default())).unwrap();
+    pump(&server, &old.db);
+    drop(old);
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+    pump(&server, &laptop.db);
+    laptop.status(&server, &[]);
+    laptop.status(&server, &[]);
+    assert!(
+        laptop.published(&id),
+        "the device never publishes its own keys"
+    );
+}
+
+/// Regression: a device never approved (only the account's sign-in) writes
+/// a public approval of itself, then signs a `remove-device` successor for
+/// an unpublished device. Replay counts neither, so the core's key counts
+/// still show the unpublished device.
+#[test]
+fn an_unapproved_device_cannot_hide_an_unpublished_one_from_key_counts() {
+    use jazz::db::InsertOptions;
+    use jazz::ids::RowUuid;
+    use jazz::records::Value;
+    use jazz::tools::OpenTransactionId;
+    use jazz_e2ee::protocol::domain::AppDomain;
+    use jazz_e2ee::protocol::json;
+    use jazz_e2ee::protocol::records::account::{
+        AccountAction, AccountSuccessorColumns, PublicAccountSuccessor,
+    };
+
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xd1);
+    let open = |node: u8, settings: EncryptionSettings| {
+        let device = Device::open(&server, alice, Rc::new(MemoryStore::new()), node, settings);
+        pump(&server, &device.db);
+        device
+    };
+    let laptop = open(1, EncryptionSettings::default());
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let desk = open(2, classical_only());
+    desk.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &desk);
+    assert_eq!(
+        key_counts(&server, ENVIRONMENT),
+        (2, 1, 0),
+        "desk is unpublished"
+    );
+
+    let mallory = open(3, EncryptionSettings::default());
+    assert_eq!(
+        mallory.status(&server, &[&laptop]),
+        AccountStatus::AwaitingApproval
+    );
+    let me = mallory.id();
+    let epoch = laptop
+        .client
+        .with_account(|account| account.state.epoch_id().to_owned())
+        .unwrap();
+    let uuid = |id: &str| Value::Uuid(uuid::Uuid::parse_str(id).unwrap());
+    let bytes = |b: Vec<u8>| Value::Bytes(b);
+    let new_id = || uuid::Uuid::new_v4().to_string();
+    let commit = |rows: Vec<(&str, String, Vec<(&str, Value)>)>| {
+        let db = &mallory.db;
+        let tx = OpenTransactionId::new();
+        jazz::db::block_on(db.begin_serializable(tx)).unwrap();
+        for (table, id, cells) in rows {
+            let cells: std::collections::BTreeMap<String, Value> =
+                cells.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+            jazz::db::block_on(db.tx_ref(tx).insert(
+                table,
+                cells,
+                InsertOptions {
+                    row_id: Some(RowUuid(uuid::Uuid::parse_str(&id).unwrap())),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        jazz::db::block_on(db.commit_serializable_handle(tx)).unwrap();
+        pump(&server, db);
+    };
+    let account = account_id(alice);
+    // Mallory's own challenge, then a private and public approval of itself.
+    let challenge = new_id();
+    commit(vec![(
+        "__e2ee_device_challenges",
+        challenge.clone(),
+        vec![
+            ("deviceId", uuid(&me)),
+            ("epochId", uuid(&epoch)),
+            ("envelope", bytes(vec![1])),
+            ("nonce", bytes(vec![1])),
+            ("signerId", uuid(&me)),
+            ("signature", bytes(vec![1])),
+        ],
+    )]);
+    let approval = new_id();
+    commit(vec![
+        (
+            "__e2ee_device_approvals",
+            approval.clone(),
+            vec![
+                ("challengeId", uuid(&challenge)),
+                ("signerId", uuid(&me)),
+                ("verification", bytes(vec![1])),
+                ("signature", bytes(vec![1])),
+            ],
+        ),
+        (
+            "__e2ee_public_device_approvals",
+            approval.clone(),
+            vec![
+                ("accountId", uuid(&account)),
+                ("epochId", uuid(&epoch)),
+                ("deviceId", uuid(&me)),
+                ("signerId", uuid(&me)),
+                ("signature", bytes(vec![1])),
+            ],
+        ),
+    ]);
+    // A remove-device successor of the current epoch, signed by Mallory.
+    let id = new_id();
+    let columns = AccountSuccessorColumns {
+        id: id.clone(),
+        account_id: account.clone(),
+        predecessor: epoch.clone(),
+        epoch_id: new_id(),
+        signer_id: me.clone(),
+        action: AccountAction::RemoveDevice,
+        removed_device_id: Some(desk.id()),
+        retired_recovery_root_ids: json::encode_root_id_list(Vec::<String>::new()).unwrap(),
+        membership: json::encode_id_list([laptop.id(), me.clone()]).unwrap(),
+    };
+    let mut public = PublicAccountSuccessor {
+        columns: columns.clone(),
+        revision: json::encode_revision(Vec::<String>::new()).unwrap(),
+        signature: Vec::new(),
+    };
+    let domain = AppDomain::new(
+        &app_id().as_object_id().uuid().to_string(),
+        Some(ENVIRONMENT),
+    )
+    .unwrap();
+    let signed = public
+        .signed_bytes(&domain.account(&account).unwrap())
+        .unwrap();
+    let signing = mallory.client.device().unwrap().signing.clone();
+    public.signature = Registry::builtin()
+        .signer(signing.public.mechanism.as_mechanism())
+        .unwrap()
+        .sign(&signing, &signed)
+        .unwrap();
+    let common = |revision: Vec<u8>| {
+        vec![
+            ("accountId", uuid(&account)),
+            ("predecessor", uuid(&columns.predecessor)),
+            ("epochId", uuid(&columns.epoch_id)),
+            ("signerId", uuid(&me)),
+            ("action", text("remove-device")),
+            ("removedDeviceId", uuid(&desk.id())),
+            (
+                "retiredRecoveryRootIds",
+                bytes(columns.retired_recovery_root_ids.clone()),
+            ),
+            ("membership", bytes(columns.membership.clone())),
+            ("revision", bytes(revision)),
+        ]
+    };
+    let mut private = common(public.revision.clone());
+    private.extend([
+        ("verification", bytes(vec![1])),
+        ("history", bytes(vec![1])),
+        ("deliveries", bytes(vec![1])),
+        ("signature", bytes(vec![1])),
+    ]);
+    let mut public_cells = common(public.revision.clone());
+    public_cells.push(("signature", bytes(public.signature.clone())));
+    commit(vec![
+        ("__e2ee_account_successors", id.clone(), private),
+        ("__e2ee_public_account_successors", id.clone(), public_cells),
+    ]);
+
+    let counts = key_counts(&server, ENVIRONMENT);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(
+        laptop
+            .client
+            .with_account(|account| account.state.is_active(&desk.id())),
+        Some(true),
+        "the replay keeps desk"
+    );
+    assert_eq!(
+        counts.0 - counts.1,
+        1,
+        "desk is still active and unpublished, so keyCounts must still show it"
+    );
+}
+
+/// Contract: the core's key counts replay the same public ledger a client
+/// replays. After an approval, a recovery root, key rows, a removal and a
+/// stricter stage, the ledger the core builds from its rows equals the one
+/// the client read, row for row (the cut aside).
+///
+/// ```text
+/// laptop (root) ── approves phone, registers a recovery root ── removes phone
+/// core ──stage: unpublished-only──► laptop reads again
+/// core's public ledger == laptop's public ledger
+/// ```
+#[test]
+fn the_cores_public_ledgers_match_the_clients() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xd4);
+    let open = |node: u8| {
+        let device = Device::open(
+            &server,
+            alice,
+            Rc::new(MemoryStore::new()),
+            node,
+            EncryptionSettings::default(),
+        );
+        pump(&server, &device.db);
+        device
+    };
+    let laptop = open(1);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let phone = open(2);
+    phone.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &phone);
+    let secret = RecoverySecret::from_bytes([0x5a; 32]);
+    drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.register_recovery(&laptop.db, &secret),
+    )
+    .unwrap();
+    drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.remove_device(&laptop.db, &phone.id()),
+    )
+    .unwrap();
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+    pump(&server, &laptop.db);
+    laptop.status(&server, &[]);
+    laptop.status(&server, &[]);
+    assert!(count(&server, "__e2ee_account_successors") >= 1);
+
+    let sorted = |mut ledger: jazz_e2ee::protocol::account::ledger::PublicAccountLedger| {
+        macro_rules! by_position {
+            ($($field:ident),*) => {
+                $(ledger.$field.sort_by(|a, b| {
+                    (a.position, format!("{:?}", a.row)).cmp(&(b.position, format!("{:?}", b.row)))
+                });)*
+            };
+        }
+        by_position!(
+            roots,
+            keys,
+            approvals,
+            successors,
+            recovery_roots,
+            account_keys,
+            removal_requests,
+            commitments
+        );
+        ledger.through = jazz_e2ee::protocol::Position(0);
+        ledger
+    };
+    let client = laptop
+        .client
+        .with_account(|account| account.public.clone())
+        .unwrap();
+    let core = jazz_server::portable::encryption_key_counts::public_ledgers(&server)
+        .unwrap()
+        .into_iter()
+        .find(|ledger| ledger.account_id == account_id(alice))
+        .unwrap();
+    assert_eq!(sorted(core), sorted(client));
 }
