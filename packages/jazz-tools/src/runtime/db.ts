@@ -104,6 +104,9 @@ import {
 import { createAuthStateStore, type AuthState, type AuthStateStoreOptions } from "./auth-state.js";
 import { AuthRenewalBackoff } from "./auth-renewal-backoff.js";
 import { accountAppId } from "../accounts/local-first.js";
+import { accountRegistryUrl } from "../accounts/context.js";
+import { publishBeforeSignIn } from "./local-first-sign-in.js";
+import { AUTH_SECRET_PREFIX } from "./auth-secret-codec.js";
 import {
   LOCAL_FIRST_JWT_ISSUER,
   parseJwtPayload,
@@ -3559,6 +3562,14 @@ export class Db {
    * other `audience` returns `null`, as does one with under 30 seconds left
    * (the session renews it). Ask for one per request, and don't log or
    * forward it: until it expires it also opens this account's sync.
+   *
+   * Once the account has published its post-quantum key, the proof is a
+   * post-quantum (ML-DSA-65 + Ed25519) token, checked against that key. Only
+   * `createJazz` from this version on checks it (`forReqUser`,
+   * `accountFor`, `withAttribution`): update every backend that checks these
+   * proofs before your clients. There is no Ed25519 fallback on purpose: under
+   * `deviceAccounts.classicalKeys` `"unpublished-only"` or `"refuse"` the core
+   * refuses a published account's Ed25519 proof anyway.
    */
   getDeviceAccountProof(options?: { ttlSeconds?: number; audience?: string }): string | null {
     if (!this._localFirstSecret) {
@@ -5872,6 +5883,16 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
     const secret = localFirstSecret;
 
     if (!config.jwtToken) {
+      // An updated client publishes its post-quantum key before it signs in,
+      // and from then on signs in with it.
+      if (config.serverUrl) {
+        await publishBeforeSignIn({
+          secret: `${AUTH_SECRET_PREFIX}${secret}`,
+          audience: clientScope(config),
+          registry: accountRegistryUrl(config.serverUrl, clientScope(config)),
+          appId: accountAppId(config.localFirstFounding ?? config.appId ?? clientScope(config)),
+        });
+      }
       const jwtToken = runtimeSource.mintLocalFirstToken(
         createRuntimeTokenOptions(secret, clientScope(config), 3600),
       );

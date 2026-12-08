@@ -455,6 +455,8 @@ describe("Inspector reads", () => {
     expect(await ok(api(jazz, { op: "sessions" }, STAFF))).toEqual({
       scope: "this backend instance",
       sessions: [],
+      // No device account yet: a new app's stage is decided at its first sign-in.
+      deviceAccountKeyCounts: { total: 0, published: 0, unpublished: 0, classicalKeys: "accept" },
     });
   });
 

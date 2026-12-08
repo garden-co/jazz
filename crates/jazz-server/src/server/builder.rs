@@ -89,6 +89,7 @@ pub struct ServerBuilder {
     max_websocket_connections: usize,
     max_websocket_connections_per_user: usize,
     store_stack: Option<usize>,
+    classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
 }
 
 impl ServerBuilder {
@@ -108,7 +109,21 @@ impl ServerBuilder {
             max_websocket_connections_per_user:
                 crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS_PER_IDENTITY,
             store_stack: None,
+            classical_keys: None,
         }
+    }
+
+    /// The device-account stage the app's backend configured, for a core it
+    /// opens itself: stored when the store holds none yet, before the runtime
+    /// opens (so before any device-account founding could store the new
+    /// app's stage). A store that holds a stage
+    /// keeps it (a backend's setting then only raises it).
+    pub fn with_classical_keys(
+        mut self,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
+    ) -> Self {
+        self.classical_keys = Some(stage);
+        self
     }
 
     pub fn with_auth_config(mut self, auth_config: AuthConfig) -> Self {
@@ -293,6 +308,12 @@ impl ServerBuilder {
             }
         }
         store.set_app(self.app_id.to_string());
+        if let Some(stage) = self.classical_keys {
+            store
+                .sql()?
+                .request(|reply| crate::runtime::HostJob::ConfigureClassicalKeys(stage, reply))
+                .map_err(|error| format!("store deviceAccounts.classicalKeys: {error}"))?;
+        }
         let (catalogue_store, latest_catalogue_schema) = self.build_catalogue_store(&store)?;
         let core_server_shell = self.build_core_server_shell(latest_catalogue_schema, &store)?;
 
@@ -887,6 +908,39 @@ mod tests {
                     .column("body", jazz::tools::public_schema::ColumnType::Text),
             )
             .build()
+    }
+
+    /// The stage a new in-process core starts at: the one its backend
+    /// configured, or else none stored (read as `accept`) until its first
+    /// device-account founding stores the new app's stage.
+    #[tokio::test]
+    async fn a_configured_stage_is_stored_in_place_of_the_decided_one() {
+        use crate::portable::device_account_keys::ClassicalKeys;
+        for (configured, expected) in [
+            (None, ClassicalKeys::Accept),
+            (Some(ClassicalKeys::Accept), ClassicalKeys::Accept),
+            (
+                Some(ClassicalKeys::UnpublishedOnly),
+                ClassicalKeys::UnpublishedOnly,
+            ),
+        ] {
+            let mut builder = ServerBuilder::new(AppId::random())
+                .with_storage(StorageBackend::InMemory)
+                .with_schema(dynamic_bootstrap_schema());
+            if let Some(stage) = configured {
+                builder = builder.with_classical_keys(stage);
+            }
+            let built = builder.build().await.expect("build");
+            let stage = built
+                .state
+                .accounts
+                .as_ref()
+                .unwrap()
+                .classical_keys()
+                .await
+                .unwrap();
+            assert_eq!(stage, expected, "configured {configured:?}");
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,6 @@
 import { textAnchorsFrom, type TextAnchors } from "../runtime/text-anchors.js";
+import { accountAppId } from "../accounts/local-first.js";
+import { publishBeforeSignIn } from "../runtime/local-first-sign-in.js";
 import { refuseInvalidSessionConfig } from "../session/config-options.js";
 import { createHash, randomUUID } from "node:crypto";
 import { clientScope } from "../runtime/client-scope.js";
@@ -568,6 +570,20 @@ export async function openJazzSession(
       : {}),
     mintToken: (secret, audience) =>
       mintLocalFirstTokenFromSeed(authSecretSeedForMinting(secret), audience, 3600),
+    // Published once, before the first sign-in; then it signs in with it.
+    publish: (secret) =>
+      publishBeforeSignIn({
+        secret,
+        audience: clientScope(config),
+        registry,
+        appId: config.appId?.trim()
+          ? accountAppId(config.appId.trim())
+          : () =>
+              learnFounding(registry, foundingFetch).then((answer) =>
+                answer.answered ? answer.appId : undefined,
+              ),
+        fetch: foundingFetch,
+      }),
     backend: {
       async admitBackend({ backendSecret }) {
         await admitBackendSecret(

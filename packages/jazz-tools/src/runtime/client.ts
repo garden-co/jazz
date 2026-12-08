@@ -22,7 +22,7 @@ import {
   trustedReservedSessionToken,
 } from "./client-session.js";
 import { getTrustedReservedSession, setTrustedReservedSession } from "./db-internal-session.js";
-import { isRenewableAuthFailure, mapAuthReason } from "./auth-state.js";
+import { authFailureReasonOf, isRenewableAuthFailure } from "./auth-state.js";
 import { httpUrlToWs } from "./url.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
 import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
@@ -366,7 +366,7 @@ export interface Runtime {
   /** End waits held for a refused credential that nothing will renew. */
   endCredentialWait?(): void;
   /** Register a callback invoked when the Rust transport rejects the JWT. */
-  onAuthFailure(callback: (reason: string) => void): void;
+  onAuthFailure(callback: (reason: string, message?: string) => void): void;
   /** Register a callback invoked when the server admits this client's link again. */
   onAuthRestored?(callback: () => void): void;
 }
@@ -1441,8 +1441,10 @@ export class JazzClient {
     this.runtime.useSession?.(this.resolvedSession);
 
     const onAuthFailure = runtimeOptions?.onAuthFailure;
-    this.runtime.onAuthFailure((rawReason: string) => {
-      const reason = mapAuthReason(rawReason);
+    this.runtime.onAuthFailure((rawReason: string, message?: string) => {
+      // A refused sign-in mechanism reaches a native link as "disabled",
+      // named only in the server's message.
+      const reason = authFailureReasonOf(rawReason, message);
       this.handleCredentialRefusal(reason);
       onAuthFailure?.(reason);
     });
@@ -1764,7 +1766,10 @@ export class JazzClient {
    * remote subscriptions as a terminal failure (#3923).
    */
   handleCredentialRefusal(reason: AuthFailureReason): void {
-    if (isRenewableAuthFailure(reason) && credentialRenewal.get(this)?.(reason) === true) return;
+    // A device account refused for want of its post-quantum key renews too:
+    // it publishes the key again and signs in with it.
+    const renewable = isRenewableAuthFailure(reason) || reason === "update_required";
+    if (renewable && credentialRenewal.get(this)?.(reason) === true) return;
     this.runtime.endCredentialWait?.();
   }
 
