@@ -2069,19 +2069,23 @@ written under.
   follow the looser one. Each lowering closes its own span, and the core
   sends the earlier stages with the current one. Lowering never re-judges
   history.
-- **Default stage.** A core with no stored stage, opened in its backend's
-  own process with a configured stage, stores that one when it opens, with
-  cuts as if the backend had set it then. Otherwise it decides one once,
-  when it opens with a version that has the system tables or first admits
-  one, and stores it as if the backend had set it: `refuse`, with both cuts at
-  its accepted position, while the system tables hold no rows, so a new
-  app is post-quantum from its first record; `accept` once any holds one
-  (or one an admitted version has cannot be read), so an existing app
-  upgrades without refusing anyone. Tables a running core has just
-  admitted for the first time hold no rows and are not read. A stored
-  stage is never decided again, and a stage the backend sets moves it
-  under the rules above. An app without the system tables gets no stage
-  stored, and serves as `accept`.
+- **Default stage.** With no stage stored, an app's stage is decided as
+  the device-account stage is: when its first user arrives. A core opened
+  by its backend with a configured stage stores that one when it opens.
+  Otherwise, a core that opens on a store whose E2EE tables already hold a
+  row stores `accept` with no cuts, so an existing app upgrades without
+  refusing anyone. Otherwise the stage is **provisional**: nothing is
+  stored, the core tells `accept` with no cuts, and clients that cannot
+  read the stage are still served. A backend's setting sent while
+  provisional is stored and wins, `accept` included. On the tick that
+  accepts the app's first E2EE row (its first user's account), the core
+  stores `refuse` with both cuts at its accepted position after that tick.
+  Rows accepted while provisional, the first account among them, keep the
+  `accept` rules they were written under. A preview, a CLI deploy, a
+  restart, or a deployment that brings the E2EE tables locks nothing in.
+  The lock is made once; from then on the backend moves the stage under
+  the rules above, and lowering keeps the earlier stages as above. An app
+  without the system tables gets no stage stored, and serves as `accept`.
 - **Older clients.** Under `unpublished-only` and `refuse`, the core
   refuses sync from a client whose link did not negotiate the stage
   (`FEATURE_ENCRYPTION_STAGE`, `8_sync_protocol.md`), with the update
@@ -2166,11 +2170,12 @@ publishes an X-Wing and a classical sealing key record, and a reader
 allowing only classical mechanisms follows it and selects the classical
 one; the core refuses a link without the stage under `unpublished-only`
 and `refuse`, serves it under `accept`, and ends one already open when the
-stage tightens; with no stage stored, the core decides `refuse` for an app
-whose system tables hold no rows (at open, and when a running core first
-admits them) and `accept` for one whose tables hold rows, keeps the
-decision across a restart, decides nothing for an app without the
-tables, and a stage the backend set first wins; under `refuse` nothing is sealed
+stage tightens; with no stage stored, a new encrypting app stays
+provisional (serving older clients) until its first E2EE row, locks
+`refuse` on that row's tick (also when a later deployment brings the
+tables), an app whose tables hold rows at open stores `accept`, the
+decision survives a restart, an app without the tables gets none, and a
+stage the backend set first wins, `accept` before the first row included; under `refuse` nothing is sealed
 to a classical key; an Ed25519 approval by a published signer is refused
 from the `unpublished-only` cut and counts before it, and every Ed25519
 approval from the `refuse` cut; a composite signature with either half

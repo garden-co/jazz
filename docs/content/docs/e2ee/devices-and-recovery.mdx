@@ -94,12 +94,15 @@ one that only post-quantum keys receive, and new space keys reach the account th
 - A recovery key that hasn't published still receives the account's key under X25519, except under
   `"refuse"`.
 
-New apps are post-quantum from the start. The first time an app's core runs with the encryption
-system tables and finds no rows in them, it settles on `"refuse"` and keeps it. An app whose
-encryption system tables already hold rows when its core updates settles on `"accept"`, so it
-upgrades silently: its users see no change, and you can tighten it later. The core decides once,
-and only when no setting was sent. With `sqlite()` or `memory()`, where your backend opens the core
-itself, a new store starts at the setting below instead.
+New apps are post-quantum from their first user. Until a new encrypting app's first user signs
+in, nothing is decided: the core behaves as under `"accept"` and still serves clients on older
+releases. When it accepts the app's first encrypted account, it settles on `"refuse"` and keeps it;
+from then on, clients on older releases are refused. Deploys, previews and restarts don't decide
+anything. An app whose encryption system tables already hold rows when its core updates settles on
+`"accept"` when the core opens, so it upgrades silently: its users see no change, and you can
+tighten it later. The core decides once, and only when no setting was sent. With `sqlite()` or
+`memory()`, where your backend opens the core itself, a new store starts at the setting below
+instead.
 
 Your backend can set how long classical-only keys stay allowed, overriding the core's choice. Only
 a TypeScript backend sets it, through `createJazz` or when it opens `sqlite()` or `memory()`; the
@@ -135,7 +138,7 @@ ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"re
 that starts with a less strict value, such as an old deployment or a preview, leaves the stricter one
 in force and logs a warning. If several backends share a core, give them the same value. Left unset,
 it sends nothing and the core keeps what it has. So setting `"accept"` after a new app's core has
-stored `"refuse"` changes nothing: set it before the app's first deploy, or call
+stored `"refuse"` changes nothing: set it before the app's first user signs in, or call
 `jazz.encryption.setClassicalKeys("accept")` instead.
 
 To lower it on purpose, call `setClassicalKeys` once, from an admin route or a script, not on every
