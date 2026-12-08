@@ -52,7 +52,8 @@ using facebook::jsi::Value;
  * One platform-scheduled wake sink for one foreground Db in one JS runtime.
  *
  * Rust may signal this object from its owner thread. The trampoline retains no
- * JavaScript values and only queues a CallInvoker task. That task reacquires
+ * JavaScript values and only queues a JsInvoker task (React Native's CallInvoker
+ * or Nitro's Dispatcher). That task reacquires
  * the callback from a runtime-local private object and invokes it after every
  * host/relay lock has been released. A pending bit coalesces bursts; a wake
  * that arrives while JS is delivering one callback schedules one later turn,
@@ -63,7 +64,7 @@ class ForegroundWakeRegistration final
  public:
   ForegroundWakeRegistration(
       uint64_t foreground,
-      std::shared_ptr<facebook::react::CallInvoker> callInvoker)
+      std::shared_ptr<JsInvoker> callInvoker)
       : foreground_(foreground), callInvoker_(std::move(callInvoker)) {}
 
   void installCallback(Runtime &runtime, Function callback) {
@@ -129,7 +130,7 @@ class ForegroundWakeRegistration final
   }
 
   void requestWake(uint64_t foreground, uint8_t kind, uint64_t delayMs) noexcept {
-    std::shared_ptr<facebook::react::CallInvoker> invoker;
+    std::shared_ptr<JsInvoker> invoker;
     bool traceRequested = false;
     const char *traceRejected = nullptr;
     {
@@ -166,7 +167,7 @@ class ForegroundWakeRegistration final
     schedule(std::move(invoker));
   }
 
-  void schedule(std::shared_ptr<facebook::react::CallInvoker> invoker) noexcept {
+  void schedule(std::shared_ptr<JsInvoker> invoker) noexcept {
     try {
       auto self = shared_from_this();
       bool traceScheduled = false;
@@ -224,12 +225,12 @@ class ForegroundWakeRegistration final
       }
     } catch (const JSError &) {
       // A scheduler callback is application-controlled. Do not let a thrown
-      // JS callback unwind through CallInvoker or leave the coalescer stuck.
+      // JS callback unwind through the JsInvoker or leave the coalescer stuck.
     } catch (...) {
       // Same guarantee for an engine-specific exception type.
     }
 
-    std::shared_ptr<facebook::react::CallInvoker> invoker;
+    std::shared_ptr<JsInvoker> invoker;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       delivering_ = false;
@@ -267,7 +268,7 @@ class ForegroundWakeRegistration final
   }
 
   uint64_t foreground_;
-  std::shared_ptr<facebook::react::CallInvoker> callInvoker_;
+  std::shared_ptr<JsInvoker> callInvoker_;
   std::mutex mutex_;
   bool active_{true};
   bool pending_{false};
