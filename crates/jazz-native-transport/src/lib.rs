@@ -650,6 +650,11 @@ impl WireTransport for WebSocketTransport {
     fn features(&self) -> jazz::wire::WireFeatures {
         self.features
     }
+
+    /// Negotiated before the transport is built.
+    fn features_known(&self) -> bool {
+        true
+    }
 }
 
 #[derive(serde::Serialize)]

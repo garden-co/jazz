@@ -2692,6 +2692,9 @@ pub struct WireQueues {
     /// The optional features the host negotiated with the peer
     /// ([`Link::set_features`]).
     features: Rc<std::cell::Cell<crate::wire::WireFeatures>>,
+    /// Whether the host reported them ([`Link::set_features`]): until it
+    /// does, the link's features are unknown, not absent.
+    features_known: Rc<std::cell::Cell<bool>>,
 }
 
 struct QueueTransport {
@@ -2713,6 +2716,10 @@ impl WireTransport for QueueTransport {
 
     fn features(&self) -> crate::wire::WireFeatures {
         self.queues.features.get()
+    }
+
+    fn features_known(&self) -> bool {
+        self.queues.features_known.get()
     }
 }
 
@@ -2745,8 +2752,13 @@ impl<Driver: SqlConnection + Send> Link<Driver> {
     /// its `Hello`. An upstream link uses them to decide what it may send:
     /// a serializable commit that read through a branch view goes only to
     /// a peer with [`crate::wire::FEATURE_SERIALIZABLE_BRANCH_READS`].
+    ///
+    /// Until the host calls it, the link's features are unknown: an
+    /// upstream link is not read as one that predates a feature
+    /// ([`crate::wire::WireTransport::features_known`]).
     pub fn set_features(&self, features: crate::wire::WireFeatures) {
         self.queues.features.set(features);
+        self.queues.features_known.set(true);
         self.binding.hooks.schedule_tick();
     }
 
