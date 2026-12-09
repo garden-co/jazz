@@ -23,7 +23,9 @@ use jazz::tools::deployment::artifact::encryption::equality_column;
 use jazz_e2ee::Zeroizing;
 use jazz_e2ee::agility::StreamWriter;
 use jazz_e2ee::primitives::hash::sha256;
-use jazz_e2ee::protocol::content::cells::{CellInput, Opened, begin_stream, open_cell, seal_cells};
+use jazz_e2ee::protocol::content::cells::{
+    CellInput, KeyLookups, Opened, begin_stream, open_cell_with, seal_cells,
+};
 use jazz_e2ee::protocol::content::equality::{
     QueryPlan as EqualityPlan, TableTarget, plan_equality,
 };
@@ -670,6 +672,9 @@ impl E2eeHooks for Hooks {
             self.shared.report(Report::Unreadable(unreadable.clone()));
             outcome.unreadable.push(unreadable);
         };
+        // The held keys are borrowed for the whole read, so each epoch's
+        // keys are looked up once for all its cells.
+        let mut lookups = KeyLookups::new(&keys.held);
         let mut kept = Vec::with_capacity(rows.len());
         for mut row in rows.drain(..) {
             let row_uuid: RowUuid = row.row_uuid();
@@ -809,10 +814,14 @@ impl E2eeHooks for Hooks {
                     (None, Ok(Some(_))) if codec.merge_unsupported => {
                         Opened::Unreadable(DataError::UnsupportedFormat)
                     }
-                    (None, Ok(Some(stored))) => {
-                        open_cell(&self.shared.registry, &keys.held, &target, &column, stored)
-                            .map_err(failed)?
-                    }
+                    (None, Ok(Some(stored))) => open_cell_with(
+                        &mut lookups,
+                        &self.shared.registry,
+                        &target,
+                        &column,
+                        stored,
+                    )
+                    .map_err(failed)?,
                 };
                 let stored = stored.ok().flatten();
                 // The stored value's record, read once for what follows.
