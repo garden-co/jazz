@@ -19,6 +19,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::agility::{KeyPair, KeySealer};
@@ -160,15 +161,16 @@ impl AccountEpochKeys {
         epoch_key: &[u8; 32],
     ) -> ProtocolResult<KeyPair> {
         let mechanism = sealer.mechanism();
-        if !self.keys.iter().any(|(_, key)| **key == *epoch_key) {
+        if !self
+            .keys
+            .iter()
+            .any(|(_, key)| bool::from(key.ct_eq(epoch_key)))
+        {
             return derive::account_sealing_key_pair(sealer, epoch_key);
         }
-        if let Some(derived) = self
-            .derived
-            .borrow()
-            .iter()
-            .find(|derived| derived.mechanism == mechanism && *derived.epoch_key == *epoch_key)
-        {
+        if let Some(derived) = self.derived.borrow().iter().find(|derived| {
+            derived.mechanism == mechanism && bool::from(derived.epoch_key.ct_eq(epoch_key))
+        }) {
             return Ok(derived.pair.clone());
         }
         let pair = derive::account_sealing_key_pair(sealer, epoch_key)?;
