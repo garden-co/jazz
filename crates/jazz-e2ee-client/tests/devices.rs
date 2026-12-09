@@ -2827,6 +2827,163 @@ fn a_withdrawn_or_empty_recovery_at_start_leaves_the_verification_as_it_is() {
     });
 }
 
+/// The account and device tables a recovery could write to.
+const ACCOUNT_TABLES: [&str; 16] = [
+    "__e2ee_account_roots",
+    "__e2ee_account_identities",
+    "__e2ee_account_keys",
+    "__e2ee_account_successors",
+    "__e2ee_public_account_successors",
+    "__e2ee_recovery_roots",
+    "__e2ee_recovery_deliveries",
+    "__e2ee_commitments",
+    "__e2ee_device_keys",
+    "__e2ee_device_proofs",
+    "__e2ee_device_requests",
+    "__e2ee_device_challenges",
+    "__e2ee_device_approvals",
+    "__e2ee_public_device_approvals",
+    "__e2ee_device_removal_requests",
+    "__e2ee_device_deliveries",
+];
+
+/// The rows of every table in [`ACCOUNT_TABLES`] that `db` holds.
+fn account_rows(db: &Db) -> Vec<(&'static str, usize)> {
+    ACCOUNT_TABLES
+        .into_iter()
+        .map(|table| (table, count(db, table)))
+        .collect()
+}
+
+/// Contract: a recovery handed to the runtime before its loop has verified
+/// the account (`recoveryAtStart`) runs only on a status the loop verified.
+/// When verification fails, here because the server holds a root for
+/// lena's account that her identity did not sign (`root-not-mine`), the
+/// secret stays unused: the runtime's status stays unset, the handed call
+/// never answers with a recovery (once withdrawn, it answers `closed`), and
+/// the rows written are exactly those of the same failed verification with
+/// no secret handed over: no recovery root, delivery or account row.
+///
+/// ```text
+/// server ──root "app" for lena's account──► (stored)
+/// lena's device ──recoveryAtStart (secret)──► (loop not run yet)
+/// loop ──verify──✗ root-not-mine   (secret unused)
+/// lena's device ──recoveryWithdraw──► handed call answers closed
+/// rows written == rows of the same verification without the secret
+/// ```
+#[test]
+fn a_recovery_handed_over_before_a_failed_verification_stays_unused() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let with_secret = failed_verification(Some(RecoverySecret::from_bytes([0x3c; 32])));
+        let without = failed_verification(None);
+        assert_eq!(with_secret, without, "the secret wrote nothing");
+        let (server_rows, device_rows) = with_secret;
+        for rows in [&server_rows, &device_rows] {
+            for (table, count) in rows {
+                if table.contains("recovery")
+                    || table.starts_with("__e2ee_account_") && *table != "__e2ee_account_roots"
+                {
+                    assert_eq!(*count, 0, "{table}: {rows:?}");
+                }
+            }
+        }
+    });
+}
+
+/// Runs lena's device against a server holding a root of her account that
+/// her identity did not sign, handing `secret` over with `recoveryAtStart`
+/// before the loop verifies, until verification has failed with
+/// `root-not-mine`. Checks that the status stays unset and that the handed
+/// call does not answer with a recovery, then returns the rows of
+/// [`ACCOUNT_TABLES`] on the server and on the device.
+fn failed_verification(
+    secret: Option<jazz_e2ee_client::host::RecoverySecret>,
+) -> (Vec<(&'static str, usize)>, Vec<(&'static str, usize)>) {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let (lena, _) = device_account(0x3c);
+    let device = uuid::Uuid::new_v4();
+    let mut key_row =
+        std::collections::BTreeMap::from([("deviceId".to_owned(), Value::Uuid(device))]);
+    key_row.insert("publicKey".to_owned(), Value::Bytes(vec![7; 32]));
+    key_row.insert("mechanism".to_owned(), text("jazz.wrap.hpke-x25519"));
+    key_row.insert("version".to_owned(), Value::I64(1));
+    key_row.insert("signingPublicKey".to_owned(), Value::Bytes(vec![8; 32]));
+    key_row.insert("signingMechanism".to_owned(), text("jazz.sodium.sign"));
+    key_row.insert("signingVersion".to_owned(), Value::I64(1));
+    block_on(server.insert("__e2ee_device_keys", key_row, Default::default())).unwrap();
+    block_on(server.insert(
+        "__e2ee_account_roots",
+        std::collections::BTreeMap::from([
+            ("ledgerVersion".to_owned(), Value::I64(1)),
+            ("generation".to_owned(), Value::I64(0)),
+            (
+                "accountId".to_owned(),
+                Value::Uuid(lena.account_id().unwrap().0),
+            ),
+            ("deviceId".to_owned(), Value::Uuid(device)),
+            ("epochId".to_owned(), Value::Uuid(uuid::Uuid::new_v4())),
+            ("kind".to_owned(), text("app")),
+        ]),
+        Default::default(),
+    ))
+    .unwrap();
+
+    let (lena_device, _) = lena_device(&server, 0x3c, 1);
+    let (runtime, _client, db, _link) = unstarted_runtime(lena_device);
+    let mut handed = secret.map(|secret| {
+        runtime.call(
+            "recoveryAtStart".to_owned(),
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+    });
+    let mut answer = None;
+    drive(
+        &server,
+        &[&db],
+        std::future::poll_fn(|context| {
+            if answer.is_none()
+                && let Some(handed) = handed.as_mut()
+                && let std::task::Poll::Ready(outcome) = handed.as_mut().poll(context)
+            {
+                answer = Some(outcome);
+            }
+            runtime.drive();
+            if runtime.state()["error"].is_null() {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        }),
+    );
+    let state = runtime.state();
+    let error = state["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("root-not-mine"), "{state}");
+    assert!(state["status"].is_null(), "{state}");
+    if let Some(handed) = handed {
+        let answer = match answer {
+            Some(answer) => answer,
+            None => {
+                drive(
+                    &server,
+                    &[&db],
+                    runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
+                )
+                .unwrap();
+                futures::FutureExt::now_or_never(handed).expect("answered once withdrawn")
+            }
+        };
+        let refused = answer.expect_err("the secret was not used");
+        assert!(
+            refused.starts_with("closed") || refused.starts_with("root-not-mine"),
+            "{refused}"
+        );
+    }
+    let state = runtime.state();
+    assert!(state["status"].is_null(), "{state}");
+    (account_rows(&server), account_rows(&db))
+}
+
 /// Contract: a device account registers the recovery root its account
 /// secret derives when it starts (§2.9, "Register"), without the
 /// application asking: lena's first device starts, and a new device of hers
