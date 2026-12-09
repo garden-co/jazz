@@ -616,11 +616,15 @@ pub enum Reason {
     /// truncation removed: it has no base to merge or apply over (code
     /// `WriteRejected`, SPEC 4 §4.10).
     BaseTruncated,
+    /// A write to a row an erasure removed: an erased row is never
+    /// updated, deleted, restored or re-created (code `WriteRejected`,
+    /// SPEC 4 §4.11).
+    RowErased,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 23] = [
+    pub const ALL: [Reason; 24] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -644,6 +648,7 @@ impl Reason {
         Reason::StaleInputs,
         Reason::Malformed,
         Reason::BaseTruncated,
+        Reason::RowErased,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -680,6 +685,7 @@ impl Reason {
             Reason::StaleInputs => "stale-inputs",
             Reason::Malformed => "malformed",
             Reason::BaseTruncated => "base_truncated",
+            Reason::RowErased => "row_erased",
         }
     }
 

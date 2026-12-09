@@ -237,6 +237,8 @@ mod reopened_admitted_versions;
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../row_erasure.rs"]
+mod row_erasure;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
