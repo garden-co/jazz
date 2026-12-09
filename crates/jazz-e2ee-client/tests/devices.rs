@@ -2847,8 +2847,11 @@ const ACCOUNT_TABLES: [&str; 16] = [
     "__e2ee_device_deliveries",
 ];
 
+/// How many rows each table in [`ACCOUNT_TABLES`] holds.
+type TableRows = Vec<(&'static str, usize)>;
+
 /// The rows of every table in [`ACCOUNT_TABLES`] that `db` holds.
-fn account_rows(db: &Db) -> Vec<(&'static str, usize)> {
+fn account_rows(db: &Db) -> TableRows {
     ACCOUNT_TABLES
         .into_iter()
         .map(|table| (table, count(db, table)))
@@ -2899,7 +2902,7 @@ fn a_recovery_handed_over_before_a_failed_verification_stays_unused() {
 /// [`ACCOUNT_TABLES`] on the server and on the device.
 fn failed_verification(
     secret: Option<jazz_e2ee_client::host::RecoverySecret>,
-) -> (Vec<(&'static str, usize)>, Vec<(&'static str, usize)>) {
+) -> (TableRows, TableRows) {
     let server = secure_authority_with(&EncryptionSettings::default(), None);
     let (lena, _) = device_account(0x3c);
     let device = uuid::Uuid::new_v4();
