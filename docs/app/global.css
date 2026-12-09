@@ -1603,11 +1603,22 @@ nav.astryx-side-nav .astryx-side-nav-item {
   }
 }
 
+/* Eight cards: four across on wide screens, two on tablets, one on phones. */
 .wrapped-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--spacing-4);
   margin-top: var(--spacing-10);
+}
+@media (min-width: 640px) {
+  .wrapped-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1200px) {
+  .wrapped-cards {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 .wrapped-card {
   display: flex;

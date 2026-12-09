@@ -140,6 +140,11 @@ const hits = [
     href: "/docs/why-jazz",
   },
   {
+    title: "The thin client",
+    body: "The same Db API and React hooks in about 86 KB gzipped, with queries run on your server. Go local-first only where you want it.",
+    href: "/docs/setup/web-client/thin-client",
+  },
+  {
     title: "Rich text that merges",
     body: "Concurrent edits merge on the server, moves included, while values stay plain Markdown or HTML for any editor.",
     href: "/docs/writing/text",
@@ -147,11 +152,6 @@ const hits = [
 ];
 
 const alsoNew = [
-  {
-    title: "The thin client",
-    body: "About 86 KB gzipped, with queries run on your server",
-    href: "/docs/setup/web-client/thin-client",
-  },
   {
     title: "Edit history",
     body: "Every past version of a row, one query away",
