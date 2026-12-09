@@ -332,15 +332,26 @@ fn parse(bytes: &[u8], list_only: bool) -> ProtocolResult<Value> {
 /// value if it was built, and the exact bytes the value was parsed from.
 pub(crate) type ObjectPart<'a> = (String, Option<Value>, &'a [u8]);
 
+/// How [`parse_object_parts`] parses one field's value.
+pub(crate) enum Part {
+    /// Builds the value.
+    Build,
+    /// Checks the value's grammar without building it; refused alike.
+    Scan,
+    /// The caller has read the value: the next `n` bytes are its canonical
+    /// encoding, which the grammar accepts as exactly one value.
+    Read(usize),
+}
+
 /// Parses a JSON object of the store's shapes, whitespace allowed, into its
 /// fields, each with the exact bytes its value was parsed from, so that a
-/// caller can check each part's canonical form on its own. The value of a
-/// field is built only where `build` says so; the others are checked to be
-/// of the same grammar, and refused alike, without building them.
-pub(crate) fn parse_object_parts(
-    bytes: &[u8],
-    build: impl Fn(&str) -> bool,
-) -> ProtocolResult<Vec<ObjectPart<'_>>> {
+/// caller can check each part's canonical form on its own. `part` is given
+/// each field's name and the bytes from its value on, and says how to parse
+/// it.
+pub(crate) fn parse_object_parts<'a>(
+    bytes: &'a [u8],
+    mut part: impl FnMut(&str, &'a [u8]) -> Part,
+) -> ProtocolResult<Vec<ObjectPart<'a>>> {
     let mut parser = Parser {
         bytes,
         at: 0,
@@ -349,16 +360,23 @@ pub(crate) fn parse_object_parts(
     };
     parser.skip_whitespace();
     parser.expect(b'{')?;
-    let mut fields: Vec<ObjectPart<'_>> = Vec::new();
+    let mut fields: Vec<ObjectPart<'a>> = Vec::new();
     if parser.token() != Some(b'}') {
         loop {
             let name = parser.string()?;
             parser.expect(b':')?;
-            let (value, raw) = if build(&name) {
-                let (value, raw) = parser.part::<Value>(1)?;
-                (Some(value), raw)
-            } else {
-                (None, parser.part::<()>(1)?.1)
+            parser.skip_whitespace();
+            let (value, raw) = match part(&name, &bytes[parser.at..]) {
+                Part::Build => {
+                    let (value, raw) = parser.part::<Value>(1)?;
+                    (Some(value), raw)
+                }
+                Part::Scan => (None, parser.part::<()>(1)?.1),
+                Part::Read(length) => {
+                    let start = parser.at;
+                    parser.at += length;
+                    (None, &bytes[start..parser.at])
+                }
             };
             if fields.iter().any(|(field, _, _)| *field == name) {
                 return invalid("repeated JSON field");
@@ -493,13 +511,9 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
-    /// Fails unless every byte was read.
-    pub(crate) fn finish(self) -> ProtocolResult<()> {
-        if self.0.at == self.0.bytes.len() {
-            Ok(())
-        } else {
-            invalid("trailing bytes after JSON")
-        }
+    /// How many bytes were read.
+    pub(crate) fn position(&self) -> usize {
+        self.0.at
     }
 }
 

@@ -26,7 +26,7 @@ use crate::agility::{MechanismId, PublicKey};
 use crate::primitives::hash::sha256;
 
 use super::super::canonical::{
-    self, MAX_SAFE_INTEGER, Reader, Ref, Value, invalid, parse_canonical,
+    self, MAX_SAFE_INTEGER, Part, Reader, Ref, Value, invalid, parse_canonical,
 };
 use super::super::error::{ProtocolError, ProtocolResult};
 use super::super::records::space::{SpaceRoot, SpaceSuccessor};
@@ -415,14 +415,23 @@ impl LineageRecord {
     /// generic decoder accepts `bytes` as this record; anything else is
     /// left to the generic decoder, so its errors are unchanged.
     pub fn decode(bytes: &[u8]) -> ProtocolResult<Self> {
-        match Self::read(bytes) {
-            Ok(record) if record.encode().is_ok_and(|encoded| encoded == bytes) => Ok(record),
+        match Self::read_canonical(bytes) {
+            Some((record, length)) if length == bytes.len() => Ok(record),
             _ => Self::from_value(&parse_canonical(bytes)?),
         }
     }
 
-    fn read(bytes: &[u8]) -> ProtocolResult<Self> {
+    /// The record whose canonical encoding `bytes` starts with, and that
+    /// encoding's length; `None` if `bytes` does not start with one.
+    fn read_canonical(bytes: &[u8]) -> Option<(Self, usize)> {
         let mut reader = Reader::new(bytes);
+        let record = Self::read(&mut reader).ok()?;
+        let length = reader.position();
+        (record.encode().ok()? == bytes[..length]).then_some((record, length))
+    }
+
+    /// The fields of a record, from the start of `reader`'s bytes.
+    fn read(reader: &mut Reader<'_>) -> ProtocolResult<Self> {
         let (mut binding, mut format, mut root, mut successors, mut signature) =
             (None, false, None, None, None);
         reader.object(|name, reader| {
@@ -448,7 +457,6 @@ impl LineageRecord {
             }
             Ok(())
         })?;
-        reader.finish()?;
         let missing = || ProtocolError::InvalidRecord("missing field");
         if !format {
             return Err(missing());
@@ -661,9 +669,30 @@ pub(super) type DocumentVerification = (u64, [u8; 32]);
 pub(super) fn decode_stored_document(
     bytes: &[u8],
 ) -> Result<(DecodedDocument, &[u8], Option<DocumentVerification>), UnrecognisedDocument> {
-    // The records are checked one by one below: here only their extent.
-    let fields = canonical::parse_object_parts(bytes, |name| !matches!(name, "keys" | "lineage"))
-        .map_err(|_| UnrecognisedDocument)?;
+    decode_stored_document_with(bytes, true)
+}
+
+/// [`decode_stored_document`]; with `fast` false, as it was before the
+/// lineage had a fast path, for tests to compare.
+fn decode_stored_document_with(
+    bytes: &[u8],
+    fast: bool,
+) -> Result<(DecodedDocument, &[u8], Option<DocumentVerification>), UnrecognisedDocument> {
+    // The records are checked one by one below: here only their extent. A
+    // lineage that is a canonical record is read once, here.
+    let mut read_lineage = None;
+    let fields = canonical::parse_object_parts(bytes, |name, rest| match name {
+        "lineage" if fast => match LineageRecord::read_canonical(rest) {
+            Some((record, length)) => {
+                read_lineage = Some(record);
+                Part::Read(length)
+            }
+            None => Part::Scan,
+        },
+        "keys" | "lineage" => Part::Scan,
+        _ => Part::Build,
+    })
+    .map_err(|_| UnrecognisedDocument)?;
     let [
         (format_name, format, _),
         (keys_name, _, keys),
@@ -735,7 +764,13 @@ pub(super) fn decode_stored_document(
     Ok((
         DecodedDocument {
             revision,
-            lineage: LineageRecord::decode(lineage).ok(),
+            lineage: match read_lineage {
+                Some(record) => Some(record),
+                None if fast => LineageRecord::decode(lineage).ok(),
+                None => parse_canonical(lineage)
+                    .and_then(|value| LineageRecord::from_value(&value))
+                    .ok(),
+            },
             keys: keys
                 .iter()
                 .map(|key| HeldKeyRecord::decode(key).ok())
@@ -918,9 +953,9 @@ mod tests {
         }
         let mut accepted = 0;
         for input in &inputs {
-            let fast = LineageRecord::read(input)
-                .ok()
-                .filter(|read| read.encode().unwrap() == *input);
+            let fast = LineageRecord::read_canonical(input)
+                .filter(|(_, length)| *length == input.len())
+                .map(|(record, _)| record);
             let generic = generic(input);
             match (&fast, &generic) {
                 (Some(fast), Ok(generic)) => {
@@ -942,5 +977,67 @@ mod tests {
         // or a byte's value (still canonical, another record), decode;
         // every refused variant was refused by both.
         assert!(accepted > 1 && accepted < inputs.len() / 2, "{accepted}");
+    }
+
+    /// The document decoder with the lineage's fast path decodes exactly
+    /// what it decoded before, on a stored document and on every deletion,
+    /// duplication and inserted space.
+    #[test]
+    fn a_document_decodes_as_before_the_fast_lineage() {
+        let lineage = lineage();
+        let key = HeldKeyRecord {
+            binding: lineage.binding.clone(),
+            root_id: lineage.root.id.clone(),
+            epoch_id: EPOCHS[2].into(),
+            depth: 2,
+            prefix: "cd".repeat(32),
+            unpublished: None,
+            refused: false,
+            envelope: vec![5, 200],
+            signature: vec![6],
+        };
+        let body = HeldDocument {
+            revision: 3,
+            lineage,
+            keys: vec![key],
+        }
+        .encode()
+        .unwrap();
+        let bytes = encode_verified_document(&body[..body.len() - 1], 2, &[7; 32]).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        let mut inputs = vec![bytes.clone(), body];
+        for at in 0..bytes.len() {
+            let mut deleted = bytes.clone();
+            deleted.remove(at);
+            let mut duplicated = bytes.clone();
+            duplicated.insert(at, bytes[at]);
+            let mut spaced = bytes.clone();
+            spaced.insert(at, b' ');
+            inputs.extend([deleted, duplicated, spaced]);
+        }
+        inputs.push(
+            text.replacen(r#""lineage":"#, r#""lineage": "#, 1)
+                .into_bytes(),
+        );
+        inputs.push(
+            text.replacen(r#""lineage":{"#, r#""lineage":{ "#, 1)
+                .into_bytes(),
+        );
+        inputs.push(
+            text.replacen(r#","revision":3"#, r#","revision":3,"lineage":{}"#, 1)
+                .into_bytes(),
+        );
+        let mut decoded = 0;
+        for input in &inputs {
+            let fast = decode_stored_document_with(input, true);
+            assert_eq!(
+                fast,
+                decode_stored_document_with(input, false),
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+            decoded += usize::from(fast.is_ok_and(|(document, _, _)| document.lineage.is_some()));
+        }
+        assert!(decoded > 1, "{decoded}");
     }
 }
