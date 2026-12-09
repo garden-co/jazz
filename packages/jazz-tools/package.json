@@ -157,6 +157,10 @@
       "react-native": "./dist/expo/index.js",
       "default": "./dist/expo/index.js"
     },
+    "./nitro-ui": {
+      "types": "./dist/nitro-ui/index.d.ts",
+      "default": "./dist/nitro-ui/index.js"
+    },
     "./expo/polyfills": {
       "types": "./dist/expo/polyfills.d.ts",
       "react-native": "./dist/expo/polyfills.js",
@@ -291,6 +295,7 @@
     "expo-crypto": ">=14.0.0",
     "expo-secure-store": ">=14.0.0",
     "jazz-rn": "workspace:*",
+    "nitro-ui-renderer": ">=0.4.0",
     "prosemirror-model": "^1.22.0",
     "prosemirror-state": "^1.4.0",
     "prosemirror-view": "^1.33.0",
@@ -318,6 +323,9 @@
       "optional": true
     },
     "jazz-rn": {
+      "optional": true
+    },
+    "nitro-ui-renderer": {
       "optional": true
     },
     "prosemirror-model": {
