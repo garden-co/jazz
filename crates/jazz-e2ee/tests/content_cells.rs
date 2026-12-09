@@ -26,7 +26,7 @@ use jazz_e2ee::protocol::content::{
 use jazz_e2ee::protocol::domain::{AppDomain, SharedDomain};
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::protocol::space::build::{self, Author, RootRecords};
-use jazz_e2ee::records::{CELL_RECORD, EqualityValue};
+use jazz_e2ee::records::{CELL_RECORD, EqualityValue, read_stored_record};
 use jazz_e2ee::registry::Registry;
 use jazz_e2ee::{Error, Zeroizing};
 
@@ -791,6 +791,23 @@ fn a_reads_shared_key_lookups_open_each_cell_as_alone() {
     assert_eq!(alone[3].report(), Some(DataError::StaleSpace));
     assert!(matches!(alone[4], Opened::Missing { .. }));
     assert_eq!(alone[5], Opened::Empty);
+    // Whether a cell's epoch key is held only under a refused root, as the
+    // read decided it before it kept lookups.
+    let refused_in = |held: &HeldKeys, stored: &[u8]| {
+        let epoch = read_stored_record(stored).unwrap().epoch_id;
+        held.roots_of(&address).into_iter().any(|space| {
+            space
+                .depth_of(epoch)
+                .is_some_and(|depth| space.mark(depth) == Some(&KeyMark::Refused))
+        })
+    };
+    let refused = |stored: &[u8]| refused_in(&device, stored);
+    assert!(refused(&mine));
+    assert!(!refused(&missing));
+    // A device holding the space's key and no refused root.
+    let epoch = read_stored_record(&theirs).unwrap().epoch_id;
+    assert!(!refused_in(&real, &theirs));
+    assert!(!KeyLookups::new(&real).under_refused_key(&address, epoch));
     for order in [[0, 1, 2, 3, 4, 5], [4, 3, 2, 1, 0, 5], [2, 0, 4, 1, 3, 5]] {
         let mut lookups = KeyLookups::new(&device);
         for _ in 0..2 {
@@ -798,6 +815,14 @@ fn a_reads_shared_key_lookups_open_each_cell_as_alone() {
                 let opened =
                     open_cell_with(&mut lookups, registry, &target, &title(), cells[at]).unwrap();
                 assert_eq!(opened, alone[at], "cell {at}");
+                if !cells[at].is_empty() {
+                    let epoch = read_stored_record(cells[at]).unwrap().epoch_id;
+                    assert_eq!(
+                        lookups.under_refused_key(&address, epoch),
+                        refused(cells[at]),
+                        "cell {at}"
+                    );
+                }
             }
         }
     }

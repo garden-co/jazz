@@ -33,7 +33,7 @@ use jazz_e2ee::protocol::content::{
     ContentError, DataError, EncryptedColumn, KeyMark, RowTarget, WriteChoice, WriteKey,
 };
 use jazz_e2ee::protocol::records::space::SpaceAddress;
-use jazz_e2ee::records::{EqualityValue, RecordKind, StoredRecord, read_stored_record};
+use jazz_e2ee::records::{EqualityValue, RecordKind, read_stored_record};
 
 use crate::account::rows::{Row, SPACE_ROOTS, unwrap_optional};
 use crate::merges::{Deriver, Effective, Notice};
@@ -302,16 +302,6 @@ impl Hooks {
         }
         Ok(())
     }
-}
-
-/// Whether a stored cell, read as `record`, names an epoch whose key this
-/// device holds only as the key of a refused or lost creation of `address`.
-fn under_refused_key(keys: &KeyState, address: &SpaceAddress, record: &StoredRecord<'_>) -> bool {
-    keys.held.roots_of(address).into_iter().any(|space| {
-        space
-            .depth_of(record.epoch_id)
-            .is_some_and(|depth| space.mark(depth) == Some(&KeyMark::Refused))
-    })
 }
 
 /// The key a write to `address` seals under, or the reason it cannot yet
@@ -910,7 +900,7 @@ impl E2eeHooks for Hooks {
                 // A cell that opened under the key of a refused or lost
                 // creation is for the repair to rewrite (protocol §3.2).
                 if let Some(record) = &record
-                    && under_refused_key(&keys, &address, record)
+                    && lookups.under_refused_key(&address, record.epoch_id)
                 {
                     self.shared
                         .note_repairable(site.table, row_uuid, &address, name);

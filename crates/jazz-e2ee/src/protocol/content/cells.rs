@@ -31,7 +31,7 @@ use crate::registry::{Registry, Suite};
 
 use super::super::error::ProtocolError;
 use super::super::records::space::SpaceAddress;
-use super::held::{HeldKeys, HeldSpace, WriteKey};
+use super::held::{HeldKeys, HeldSpace, KeyMark, WriteKey};
 use super::{ContentError, ContentResult, DataError, EncryptedColumn, RowTarget};
 
 /// The length of the shortest stored cell record (header plus 47 payload
@@ -321,12 +321,16 @@ pub fn open_cell(
 /// return.
 pub struct KeyLookups<'k> {
     held: &'k HeldKeys,
-    found: BTreeMap<SpaceAddress, BTreeMap<String, OwnKeys<'k>>>,
+    found: BTreeMap<SpaceAddress, BTreeMap<String, Lookup<'k>>>,
 }
 
-/// The held keys of one epoch under one address, each with whether it
-/// decides a cell.
-type OwnKeys<'k> = Vec<(&'k HeldSpace, &'k [u8; 32], bool)>;
+/// What one address and epoch's lookup found.
+struct Lookup<'k> {
+    /// The held keys of the epoch, each with whether it decides a cell.
+    own: Vec<(&'k HeldSpace, &'k [u8; 32], bool)>,
+    /// Whether a root of the address holds the epoch's key marked refused.
+    refused: bool,
+}
 
 impl<'k> KeyLookups<'k> {
     pub fn new(held: &'k HeldKeys) -> Self {
@@ -336,19 +340,34 @@ impl<'k> KeyLookups<'k> {
         }
     }
 
-    fn keys_of(&mut self, address: &SpaceAddress, epoch_id: &str) -> &OwnKeys<'k> {
+    fn lookup(&mut self, address: &SpaceAddress, epoch_id: &str) -> &Lookup<'k> {
         let held = self.held;
         if !self
             .found
             .get(address)
             .is_some_and(|epochs| epochs.contains_key(epoch_id))
         {
+            let lookup = Lookup {
+                own: held.keys_of(address, epoch_id),
+                refused: held.roots_of(address).into_iter().any(|space| {
+                    space
+                        .depth_of(epoch_id)
+                        .is_some_and(|depth| space.mark(depth) == Some(&KeyMark::Refused))
+                }),
+            };
             self.found
                 .entry(address.clone())
                 .or_default()
-                .insert(epoch_id.to_owned(), held.keys_of(address, epoch_id));
+                .insert(epoch_id.to_owned(), lookup);
         }
         &self.found[address][epoch_id]
+    }
+
+    /// Whether a root of `address` holds the key of `epoch_id` marked
+    /// refused: a cell that opened under it is one this device sealed under
+    /// a creation that lost.
+    pub fn under_refused_key(&mut self, address: &SpaceAddress, epoch_id: &str) -> bool {
+        self.lookup(address, epoch_id).refused
     }
 }
 
@@ -373,7 +392,7 @@ pub fn open_cell_with(
     }
     let held = lookups.held;
     let epoch_id = record.epoch_id;
-    let own = lookups.keys_of(row.space, epoch_id);
+    let own = &lookups.lookup(row.space, epoch_id).own;
     let candidates = own.iter().map(|(space, key, _)| (*space, *key));
     match try_keys(registry, candidates, row, column, &record)? {
         Some(Ok((value, _))) => return Ok(Opened::Value(value)),
