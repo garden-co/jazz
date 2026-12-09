@@ -29,7 +29,6 @@ use super::super::derive;
 use super::super::error::{ProtocolError, ProtocolResult, UnsupportedCapability};
 use super::super::position::{Accepted, Position, by_position_then_id};
 use super::super::records::account::AccountSealingKey;
-use super::super::signing;
 use super::key::AccountEpochKeys;
 use super::replay::{AccountReplay, AccountState, collect_keys};
 
@@ -332,9 +331,10 @@ impl AccountReplay<'_> {
         let Some(signer) = keys.get(&row.signer_id) else {
             return Ok(Validity::Invalid);
         };
-        match signing::verify(
-            self.registry(),
+        match self.verify_device_signature(
+            &row.signer_id,
             &signer.signing_key(),
+            record.position,
             &bytes,
             &row.signature,
         ) {

@@ -813,18 +813,27 @@ pub struct EncryptionSettingsRequest {
 /// clients are told).
 pub type EncryptionSettingsAnswer = DeviceAccountSettings;
 
-/// `encryption-key-counts`.
+/// `encryption-key-counts`: the environment label the app's clients open it
+/// in, which their key rows' signatures bind (`""` for none).
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EncryptionKeyCountsRequest {}
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EncryptionKeyCountsRequest {
+    pub environment: String,
+}
 
 /// What the encryption routes need of the core that serves the store:
 /// its accepted position, its device rows, and its clients.
 pub trait EncryptionCore {
     /// The core's accepted position now: the cut a stricter stage records.
     fn accepted_through(&self) -> Result<u64, RegistryError>;
-    /// `(total, published)` of [`encryption_settings::EncryptionKeyCounts`].
-    fn device_key_counts(&self) -> Result<(u64, u64), RegistryError>;
+    /// The device counts of [`encryption_settings::EncryptionKeyCounts`],
+    /// verified under `environment` and `settings`
+    /// ([`super::encryption_key_counts::device_key_counts`]).
+    fn device_key_counts(
+        &self,
+        environment: &str,
+        settings: &encryption_settings::EncryptionSettings,
+    ) -> Result<super::encryption_key_counts::DeviceKeyCounts, RegistryError>;
     /// Serve the core's clients under `settings` from now on: tell them
     /// its stage, and refuse older clients as it says
     /// ([`encryption_settings::EncryptionSettings::refuses_older_clients`]).
@@ -839,7 +848,11 @@ impl EncryptionCore for WithoutCore {
     fn accepted_through(&self) -> Result<u64, RegistryError> {
         Err(unavailable("encryption settings need the app's core"))
     }
-    fn device_key_counts(&self) -> Result<(u64, u64), RegistryError> {
+    fn device_key_counts(
+        &self,
+        _: &str,
+        _: &encryption_settings::EncryptionSettings,
+    ) -> Result<super::encryption_key_counts::DeviceKeyCounts, RegistryError> {
         Err(unavailable("encryption key counts need the app's core"))
     }
     fn tell(&self, _: encryption_settings::EncryptionSettings) {}
@@ -875,20 +888,22 @@ pub async fn encryption_settings_route(
     })
 }
 
-/// `encryption-key-counts`: `core`'s device counts and the setting.
+/// `encryption-key-counts`: `core`'s device counts, verified under the
+/// request's environment, and the setting.
 pub async fn encryption_key_counts_route(
     storage: &Storage<impl SqlConnection + Send>,
+    request: EncryptionKeyCountsRequest,
     core: &dyn EncryptionCore,
 ) -> Result<encryption_settings::EncryptionKeyCounts, RouteFailure> {
-    let (total, published) = core.device_key_counts().map_err(registry_failure)?;
     let settings = encryption_settings::encryption_settings(storage)
         .await
         .map_err(registry_failure)?;
-    let classical_keys = settings.classical_keys;
+    let counts = core
+        .device_key_counts(&request.environment, &settings)
+        .map_err(registry_failure)?;
     Ok(encryption_settings::EncryptionKeyCounts::new(
-        total,
-        published,
-        classical_keys,
+        counts,
+        settings.classical_keys,
     ))
 }
 
@@ -1362,8 +1377,7 @@ pub async fn serve_with_core(
                 json(encryption_settings_route(storage, parse(body)?, core).await)
             }
             AccountRoute::EncryptionKeyCounts => {
-                let EncryptionKeyCountsRequest {} = parse(body)?;
-                json(encryption_key_counts_route(storage, core).await)
+                json(encryption_key_counts_route(storage, parse(body)?, core).await)
             }
         })
     }
