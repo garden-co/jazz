@@ -1009,9 +1009,8 @@ row's current version tells whether its history was ever truncated, and
 the version the truncation superseded stays as the base later writes
 merge over. The new version syncs like any other: replicas holding the
 row in a result receive it. Repeating a truncation before another write leaves
-the existing truncation in place. When reopening a beta.8 store, the authority
-sets `HISTORY_DROPPED` on the current version of each row recorded in
-`_jazz_row_history` and drops that table in the same transaction.
+the existing truncation in place. Opening a beta.8 store drops its
+`_jazz_row_history` table and the truncation markers it held.
 
 What reads or builds on the removed versions:
 

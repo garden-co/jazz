@@ -25,57 +25,6 @@
 use super::*;
 use crate::db::sync::{Built, WireBase, WireOp};
 
-/// Carry beta.8's truncation markers over before removing its metadata table.
-pub(super) async fn migrate_truncated_rows<Driver: SqlConnection + Send>(
-    conn: &crate::storage::Storage<Driver>,
-    physical: &Schema,
-) -> Result<(), Error> {
-    conn.scope("migrate_row_history", async |conn| {
-        let exists = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-                 WHERE type = 'table' AND name = '_jazz_row_history')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .await
-            .map_err(storage)?;
-        if exists == 0 {
-            return Ok(());
-        }
-        let tables: Vec<String> = conn
-            .prepare("SELECT DISTINCT tbl FROM _jazz_row_history", false)
-            .map_err(storage)?
-            .query_map([], |row| row.get(0))
-            .await
-            .map_err(storage)?
-            .collect()
-            .await
-            .map_err(storage)?;
-        for table in tables {
-            if !physical.tables.contains_key(&table) {
-                continue;
-            }
-            // beta.8 refused truncations on branched tables.
-            conn.execute(
-                &format!(
-                    "UPDATE {} SET _state = _state | {STATE_HISTORY_DROPPED} \
-                     WHERE _branch = X'' AND id IN \
-                     (SELECT id FROM _jazz_row_history WHERE tbl = ?1)",
-                    quote(&table)
-                ),
-                [table],
-            )
-            .await
-            .map_err(storage)?;
-        }
-        conn.execute_batch("DROP TABLE _jazz_row_history")
-            .await
-            .map_err(storage)
-    })
-    .await
-}
-
 /// What [`Db::truncate_history`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryTruncation {
