@@ -522,8 +522,18 @@ impl RowDescriptor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShardingRule {
+    Root,
+    Routed { column: String, root: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableSchema {
+    /// Partition identity is part of every structural schema version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharding: Option<ShardingRule>,
     /// Row structure definition.
     pub columns: RowDescriptor,
     /// User columns that should have secondary indexes.
@@ -589,6 +599,7 @@ impl PartialEq for TableSchema {
             && canonical_composite_index_order(&self.composite_indexes)
                 == canonical_composite_index_order(&other.composite_indexes)
             && self.policies == other.policies
+            && self.sharding == other.sharding
             && self.branch_by == other.branch_by
             && self.history == other.history
     }
@@ -656,6 +667,7 @@ impl TableSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: TablePolicies::default(),
+            sharding: None,
             branch_by: Vec::new(),
             history: HistoryRetention::Full,
         }
@@ -668,6 +680,7 @@ impl TableSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies,
+            sharding: None,
             branch_by: Vec::new(),
             history: HistoryRetention::Full,
         }
@@ -715,6 +728,7 @@ pub struct TableSchemaBuilder {
     indexed_columns: Option<Vec<ColumnName>>,
     composite_indexes: Vec<Vec<ColumnName>>,
     policies: TablePolicies,
+    sharding: Option<ShardingRule>,
     branch_by: Vec<ColumnName>,
     history: HistoryRetention,
 }
@@ -728,6 +742,7 @@ impl TableSchemaBuilder {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: TablePolicies::default(),
+            sharding: None,
             branch_by: Vec::new(),
             history: HistoryRetention::Full,
         }
@@ -795,6 +810,12 @@ impl TableSchemaBuilder {
         self
     }
 
+    /// Declare how this table belongs to a partition.
+    pub fn sharding(mut self, rule: ShardingRule) -> Self {
+        self.sharding = Some(rule);
+        self
+    }
+
     /// Add an ordinary application column to this table's branch key.
     pub fn branch_by(mut self, column: impl Into<ColumnName>) -> Self {
         self.branch_by.push(column.into());
@@ -842,6 +863,7 @@ impl TableSchemaBuilder {
             indexed_columns: self.indexed_columns,
             composite_indexes: canonicalize_composite_indexes(self.composite_indexes),
             policies: self.policies,
+            sharding: self.sharding,
             branch_by: self.branch_by,
             history: self.history,
         }
@@ -855,6 +877,7 @@ impl TableSchemaBuilder {
             indexed_columns: self.indexed_columns,
             composite_indexes: canonicalize_composite_indexes(self.composite_indexes),
             policies: self.policies,
+            sharding: self.sharding,
             branch_by: self.branch_by,
             history: self.history,
         };

@@ -32,7 +32,7 @@ import type {
   TypedClaims,
 } from "../permissions/types.js";
 import { readableApp, type ReadableApp } from "./readable-app.js";
-import { isDefinedTable, type DefinedTable } from "./table.js";
+import { TABLE_SHARDING, isDefinedTable, type DefinedTable } from "./table.js";
 import { assertSchemaNameAllowed } from "../schema-name.js";
 
 const SCHEMA_BRAND: unique symbol = Symbol.for("jazz.schema") as never;
@@ -94,6 +94,24 @@ function checkRelations(tables: Record<string, DefinedTable>): void {
   }
 }
 
+function validateSharding(tables: Record<string, DefinedTable>, meta: SchemaMeta): void {
+  for (const [name, table] of Object.entries(tables)) {
+    const rule = table[TABLE_SHARDING];
+    if (rule?.kind !== "routed") continue;
+    const { column } = rule;
+    const stored = meta.get(name)?.columns.get(column);
+    if (stored?.sqlType !== "UUID" || stored.nullable) {
+      throw new Error(`${name}.routedBy("${column}") requires a stored, non-null UUID column.`);
+    }
+    const relation = Object.values(table.relations).find(
+      (candidate) => candidate.kind === "forward" && candidate.column === column,
+    );
+    if (!relation || tables[relation.table]?.[TABLE_SHARDING]?.kind !== "root") {
+      throw new Error(`${name}.routedBy("${column}") requires a relation to a root table.`);
+    }
+  }
+}
+
 /**
  * Define the app's schema from its tables (`s.table(...)`). The result
  * holds the tables under `.tables` and the permission tools
@@ -115,6 +133,7 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
     meta.set(name, tableMetaOf(table));
   }
   checkRelations(tables);
+  validateSharding(tables, meta);
   const app = readableApp(tables);
   if (options.encryption !== undefined) app.encryption = options.encryption;
   // The space tables: what `isMember` accepts, each encryption entry's scope.
@@ -127,7 +146,8 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
   for (const [name, table] of Object.entries(tables)) {
     const view: Record<string | symbol, unknown> = Object.create(table) as Record<string, unknown>;
     for (const column of meta.get(name)!.columns.keys()) {
-      if (column in table) continue;
+      // Preserve column handles using names that became sharding builder methods.
+      if (column in table && column !== "root" && column !== "routedBy") continue;
       Object.defineProperty(view, column, {
         enumerable: false,
         value: handle({ k: "tableColumn", table: name, column }),

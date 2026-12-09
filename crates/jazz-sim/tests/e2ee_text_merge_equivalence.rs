@@ -160,6 +160,7 @@ fn schema(encrypted: bool, config: Config) -> JazzSchema {
         indexed_columns: None,
         composite_indexes: Vec::new(),
         policies: policies.with_select(read),
+        sharding: None,
         branch_by: branch_by.into_iter().map(Into::into).collect(),
         history: Default::default(),
     };

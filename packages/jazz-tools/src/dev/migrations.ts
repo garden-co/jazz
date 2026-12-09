@@ -12,6 +12,7 @@ import {
 import { isDefinedTable } from "../schema-dsl/table.js";
 import {
   readableColumn,
+  readableSharding,
   type ReadableJson,
   type ReadableTable,
 } from "../schema-dsl/readable-app.js";
@@ -196,13 +197,19 @@ function renderSchemaWitness(schema: WasmSchema): string {
       const compositeIndexes = (tableSchema.composite_indexes ?? [])
         .map((columns) => `.compositeIndex(${JSON.stringify(columns)})`)
         .join("");
+      const rule = tableSchema.sharding;
+      const sharding = !rule
+        ? ""
+        : rule.kind === "root"
+          ? ".root()"
+          : `.routedBy(${JSON.stringify(rule.column)})`;
       const branch =
         tableSchema.branchBy === undefined
           ? ""
           : `.branchBy(${JSON.stringify(tableSchema.branchBy)})`;
       const history =
         tableSchema.history === undefined ? "" : `.history(${JSON.stringify(tableSchema.history)})`;
-      return `${JSON.stringify(tableName)}: s.table({\n${indentBlock(columnLines.join("\n"), 2)}\n}, {\n${indentBlock(relationLines.join("\n"), 2)}\n})${index}${compositeIndexes}${branch}${history}`;
+      return `${JSON.stringify(tableName)}: s.table({\n${indentBlock(columnLines.join("\n"), 2)}\n}, {\n${indentBlock(relationLines.join("\n"), 2)}\n})${index}${compositeIndexes}${branch}${sharding}${history}`;
     });
 
   if (tableEntries.length === 0) {
@@ -642,6 +649,8 @@ function witnessVersionTable(table: unknown): ReadableTable {
       ...(table.compositeIndexes ?? []).map((index) => [...index]),
     ];
     if (indexes.length > 0) entry.indexes = indexes;
+    const sharding = readableSharding(table);
+    if (sharding) entry.sharding = sharding;
     if (table.branchColumns?.length) entry.branchBy = [...table.branchColumns];
     if (table.historyRetention) entry.history = table.historyRetention;
   }

@@ -2437,6 +2437,59 @@ fn keys(list: &[&str]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Alice's routing declarations survive rewriting and reach the deployed schema.
+/// Exercise the JSON boundary directly because the artifact format is the contract.
+#[test]
+fn app_sharding_survives_rewrite() {
+    let written = write(todo_server()).unwrap();
+    let mut app: serde_json::Value = serde_json::from_str(&written.app).unwrap();
+    app["tables"]["todos"]["columns"]["project"] = serde_json::json!("uuid");
+    let without = load(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+    )
+    .unwrap();
+    let sharding = serde_json::json!({
+        "projects": { "kind": "root" },
+        "todos": { "kind": "routed", "column": "project", "root": "projects" }
+    });
+    for name in ["projects", "todos"] {
+        app["tables"][name]["sharding"] = sharding[name].clone();
+    }
+    let rewritten = rewrite(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+        Some("test"),
+    )
+    .unwrap();
+    let after: serde_json::Value = serde_json::from_str(&rewritten.app).unwrap();
+    assert!(after.get("sharding").is_none());
+    for name in ["projects", "todos"] {
+        assert_eq!(after["tables"][name]["sharding"], sharding[name]);
+    }
+    let loaded = load(rewritten.app.as_bytes(), rewritten.permissions.as_bytes()).unwrap();
+    assert_ne!(loaded.current_hash(), without.current_hash());
+    assert_ne!(loaded.bundle(), without.bundle());
+    assert_eq!(loaded.codegen().sharding.len(), 2);
+    let body = loaded.deployment_body(false);
+    assert_eq!(
+        body["schemas"][0]["schema"]["tables"]["todos"]["sharding"],
+        sharding["todos"]
+    );
+    let before = crate::schema::JazzSchema::new(without.current_schema()).unwrap();
+    let current = crate::schema::JazzSchema::new(loaded.current_schema()).unwrap();
+    assert_ne!(current.version_id(), before.version_id());
+    assert_eq!(
+        rewritten,
+        rewrite(
+            rewritten.app.as_bytes(),
+            rewritten.permissions.as_bytes(),
+            Some("test")
+        )
+        .unwrap()
+    );
+}
+
 #[test]
 fn the_json_schemas_take_the_keys_the_readers_take() {
     let app = json_schema("jazz.app.v1.json");
@@ -3683,6 +3736,7 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: Default::default(),
+                sharding: None,
                 branch_by: Vec::new(),
                 history: Default::default(),
             },

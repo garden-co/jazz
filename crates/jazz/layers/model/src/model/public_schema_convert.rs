@@ -17,7 +17,7 @@ use jazz_types::records::{
 use crate::model::public_api::policy::{CmpOp, PolicyValue};
 use crate::model::public_schema::{
     ColumnDescriptor, ColumnMergeStrategy, ColumnType, HistoryRetention, Operation, PolicyExpr,
-    Schema, TableName, TableSchema, Value,
+    Schema, ShardingRule, TableName, TableSchema, Value,
 };
 use crate::query::{
     RecursionBound, RelationColumnRef, RelationExpr, RelationJoinKind, RelationPredicate,
@@ -119,7 +119,39 @@ impl fmt::Display for SchemaConversionError {
 
 impl std::error::Error for SchemaConversionError {}
 
+/// Validate both readable artifacts and engine schemas submitted directly.
+pub fn validate_sharding(schema: &Schema, path: &str) -> Result<(), SchemaConversionError> {
+    for (name, table) in schema {
+        if let Some(ShardingRule::Routed { column, root }) = &table.sharding {
+            let path = format!("{path}.{}.sharding", name.as_str());
+            if !matches!(
+                schema
+                    .get(&TableName::from(root.as_str()))
+                    .and_then(|t| t.sharding.as_ref()),
+                Some(ShardingRule::Root)
+            ) {
+                return Err(err(&path, format!("`{root}` must be declared as a root")));
+            }
+            if !table.columns.column(column).is_some_and(|stored| {
+                stored.column_type == ColumnType::Uuid
+                    && !stored.nullable
+                    && stored
+                        .references
+                        .as_ref()
+                        .is_some_and(|target| target.as_str() == root)
+            }) {
+                return Err(err(
+                    &path,
+                    format!("`{column}` must be a non-null UUID reference to `{root}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn convert_public_schema(schema: &Schema) -> Result<JazzSchema, SchemaConversionError> {
+    validate_sharding(schema, "$")?;
     let mut converted = schema
         .iter()
         .map(|(name, table)| convert_table(schema, name, table))
@@ -1487,6 +1519,7 @@ fn convert_table(
     }
 
     let mut converted = CoreTableSchema::new(name.as_str(), columns);
+    converted.sharding = table.sharding.clone();
     converted.branch_by = table
         .branch_by
         .iter()
