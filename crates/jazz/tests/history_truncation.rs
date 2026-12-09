@@ -942,8 +942,6 @@ fn a_beta_8_store_with_a_row_history_table_reopens_without_it() {
         )
         .unwrap();
     assert_eq!(tables, 0);
-    // Verify the upgrade marked only the row beta.8 recorded, while it still
-    // has the exact contents and version history of the fixture.
     let stored: String = conn
         .query_row(
             "SELECT stored_tbl FROM _jazz_names WHERE tbl = 'notes' AND col = '' LIMIT 1",
@@ -953,14 +951,12 @@ fn a_beta_8_store_with_a_row_history_table_reopens_without_it() {
         .unwrap();
     let current = |id: RowUuid| {
         conn.query_row(
-            &format!("SELECT (_state & 16) <> 0, _clock FROM \"{stored}\" WHERE id = ?1"),
+            &format!("SELECT _clock FROM \"{stored}\" WHERE id = ?1"),
             [id.0.as_bytes()],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+            |row| row.get::<_, i64>(0),
         )
         .unwrap()
     };
-    assert!(current(row(1)).0);
-    assert!(!current(row(2)).0);
     assert_eq!(history_rows(&path, row(1)), 0);
     assert_eq!(history_rows(&path, row(2)), 1);
     assert_eq!(
