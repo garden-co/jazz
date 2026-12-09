@@ -1556,8 +1556,17 @@ async fn main_loop(this: Rc<Encryption>) {
         if let Some(native) = &this.native {
             verify |= native.requested.get() > native.started.get();
         }
+        // Told offline after the session had been online (an outage), the
+        // loop's account steps (the check, the removal completions after
+        // it, the challenge check) wait for the next connection instead of
+        // starting: started offline, their reads would wait for it inside
+        // the loop, which must go on answering the app's calls. The check
+        // stays due, and `set_online(true)` verifies again. A session told
+        // offline before it was ever online runs its check as before.
+        let told_offline =
+            || this.told.get() && this.been_online.get() && !client.shared.keys.borrow().online;
         let account_changed = verify;
-        if verify {
+        if verify && !told_offline() {
             verify = false;
             if let Some(native) = &this.native {
                 native.started.set(native.started.get() + 1);
@@ -1808,6 +1817,11 @@ async fn main_loop(this: Rc<Encryption>) {
                         noticed = false;
                     }
                     retry_challenge_at = None;
+                } else if told_offline() {
+                    // Looked at again once the connection is back: its
+                    // verification wakes this watch.
+                    retry_challenge_at = None;
+                    recheck_at = None;
                 } else if woke || recheck || retry_challenge_at.is_some_and(|at| now >= at) {
                     // A watch only tells us when looking could help. A
                     // challenge still needs the account's authoritative cut.

@@ -1129,6 +1129,191 @@ fn an_explicit_delivery_after_a_reconnect_whose_account_check_waits_ends_offline
     });
 }
 
+/// Contract: an account check that went offline is retried after its
+/// back-off only once the connection is back: still offline when it comes
+/// due, it is not started (its read would wait for the connection inside
+/// the loop), and a delivery the app asks for meanwhile settles at once
+/// with offline failures.
+///
+/// ```text
+/// flap: account check (server silent) ── offline ──► retry due in 250 ms
+/// 600 ms later, still offline: app: keysDeliver ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn an_account_check_due_while_offline_waits_for_the_connection() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(runtime.state()["stage"], "verifying the account");
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let _first = answer.unwrap();
+        // Still offline: the check's retry (RETRY_FIRST, 250 ms) comes due.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let mut answered = None;
+        for _ in 0..200 {
+            runtime.drive();
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                answered = Some(answer);
+                break;
+            }
+            block_on(db.tick()).unwrap();
+        }
+        let Some(answer) = answered else {
+            panic!("a deliver() made offline waits: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Contract: a link that comes back and drops again before the runtime
+/// loop runs leaves its account check for the next connection: the app's
+/// delivery, called meanwhile, settles at once with offline failures.
+///
+/// ```text
+/// online, idle ── offline ── online ── offline (before the loop runs)
+/// app: keysDeliver ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn a_quick_flap_leaves_the_account_check_for_the_connection() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        runtime.set_online(false);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        // The call starts when first polled.
+        let mut answered = None;
+        for _ in 0..50 {
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                answered = Some(answer);
+                break;
+            }
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let Some(answer) = answered else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
 /// Polls `step` while only `device`'s store runs (the server answers
 /// nothing), checks it waits for the authority, then tells the client it
 /// is offline and returns what the step settles with on its next poll.
