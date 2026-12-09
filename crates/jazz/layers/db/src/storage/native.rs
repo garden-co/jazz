@@ -45,11 +45,6 @@ impl<'a> NativeStatement<'a> {
 }
 
 impl SqlConnection for rusqlite::Connection {
-    fn schema_stamp(&self) -> SchemaStamp {
-        // A read of the file's header: no schema object is visited.
-        self.pragma_query_value(None, "schema_version", |row| row.get(0))
-            .map_or(SchemaStamp::Unknown, SchemaStamp::Version)
-    }
     type Stmt<'a> = NativeStatement<'a>;
     type Rows<'a> = rusqlite::Rows<'a>;
     type Row<'a> = &'a rusqlite::Row<'a>;

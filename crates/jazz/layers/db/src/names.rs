@@ -603,28 +603,10 @@ impl Names {
         schema: &Schema,
     ) -> Result<(), Error> {
         let owned = self.stored_tables();
-        // Every schema object, read once: `sqlite_master` has no index, so
-        // a lookup per name would visit all of it once per table and index
-        // of the schema. Keyed as `COLLATE NOCASE` compares (ASCII case
-        // folded), keeping the first in table order, as a lookup finds it.
-        let objects: HashMap<String, (String, String, String)> =
-            crate::master::with_master(conn, |master| {
-                let mut objects = HashMap::new();
-                for object in master.objects() {
-                    objects
-                        .entry(object.name.to_ascii_lowercase())
-                        .or_insert_with(|| {
-                            (
-                                object.name.clone(),
-                                object.kind.clone(),
-                                object.table.clone(),
-                            )
-                        });
-                }
-                objects
-            })
-            .await?;
-        let existing = |name: &str| objects.get(&name.to_ascii_lowercase());
+        // Each name is asked through pragmas, which read no stored row
+        // (`sqlite_master` has no index: a lookup there visits every
+        // object). Names match as SQLite matches identifiers, ASCII case
+        // folded.
         for table in schema
             .tables
             .values()
@@ -635,9 +617,9 @@ impl Names {
                 &format!("{}__h", table.stored),
                 &format!("{}__by_clock", table.stored),
             ] {
-                if let Some((existing, _, _)) = existing(name) {
+                if crate::schema_objects::has_object(conn, name).await? {
                     return Err(schema_error(format!(
-                        "Cannot create Jazz table {}: SQLite object {existing} already exists outside Jazz's schema catalogue",
+                        "Cannot create Jazz table {}: SQLite object {name} already exists outside Jazz's schema catalogue",
                         table.stored
                     )));
                 }
@@ -648,13 +630,17 @@ impl Names {
         for table in schema.tables.values() {
             for index in &table.indexes {
                 let name = table.index_name(index);
-                if let Some((existing, kind, owner)) = existing(&name)
-                    && !(owned.contains(&table.stored)
-                        && kind == "index"
-                        && owner.eq_ignore_ascii_case(&table.stored))
-                {
+                if !crate::schema_objects::has_object(conn, &name).await? {
+                    continue;
+                }
+                let own_index = owned.contains(&table.stored)
+                    && crate::schema_objects::indexes_of(conn, &table.stored)
+                        .await?
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&name));
+                if !own_index {
                     return Err(schema_error(format!(
-                        "Cannot create Jazz index {name}: SQLite object {existing} already exists outside its catalogue-owned table",
+                        "Cannot create Jazz index {name}: SQLite object {name} already exists outside its catalogue-owned table",
                     )));
                 }
             }
@@ -1500,7 +1486,7 @@ async fn table_exists<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     name: &str,
 ) -> Result<bool, Error> {
-    crate::master::with_master(conn, |master| master.named(name).is_some()).await
+    crate::schema_objects::has_object(conn, name).await
 }
 
 async fn ddl_default<Driver: SqlConnection + Send>(

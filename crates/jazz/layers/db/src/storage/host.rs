@@ -393,9 +393,6 @@ macro_rules! host_sql_handles {
                 $scopes: self.$scopes.reader(),
             })
         }
-        fn schema_stamp(&self) -> $crate::storage::SchemaStamp {
-            $crate::storage::SchemaStamp::Process
-        }
         fn is_autocommit(&self) -> bool {
             self.$scopes.is_autocommit()
         }

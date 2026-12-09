@@ -64,17 +64,15 @@ fn undo_key<Driver: SqlConnection>(conn: &Storage<Driver>) -> usize {
 pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
     let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
     let _ = ROLLBACKS.try_with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
-    crate::master::forget(undo_key(conn));
 }
 
-/// Whether `conn` holds Jazz table `name`, answered from its schema
-/// objects ([`crate::master`]), which a store reads once rather than once
-/// per question: `sqlite_master` has no index.
+/// Whether `conn` holds Jazz table `name`, asked through `PRAGMA
+/// table_list` ([`crate::schema_objects`]), which reads no stored row.
 pub(crate) async fn has_jazz_table<Driver: SqlConnection>(
     conn: &Storage<Driver>,
     name: &'static str,
 ) -> Result<bool, Error> {
-    crate::master::with_master(conn, |master| master.has_table(name)).await
+    crate::schema_objects::has_table(conn, name).await
 }
 
 thread_local! {
@@ -102,7 +100,6 @@ pub(crate) fn rollbacks<Driver: SqlConnection>(conn: &Storage<Driver>) -> u64 {
 /// Count a rollback on the connection whose [`rollback_key`] is `key`.
 pub(crate) fn note_rollback(key: usize) {
     let _ = ROLLBACKS.try_with(|rollbacks| *rollbacks.borrow_mut().entry(key).or_default() += 1);
-    crate::master::note_rollback();
 }
 
 /// `conn`'s key for [`note_rollback`], for a hook that cannot borrow it.

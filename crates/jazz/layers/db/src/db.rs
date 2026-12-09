@@ -1359,9 +1359,10 @@ async fn stored_schema<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     jazz: &JazzSchema,
     names: &BTreeSet<String>,
+    triggers: &[crate::schema_objects::Trigger],
 ) -> Result<Schema, Error> {
     let mut tables = BTreeMap::new();
-    let large = crate::large::stored_large_columns(conn, names).await?;
+    let large = crate::large::stored_large_columns(triggers, names)?;
     for name in names {
         let columns: Vec<String> = (async {
             let mut statement =
@@ -2186,6 +2187,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
         let mut deferred = None;
+        let mut triggers = None;
         let physical = if fresh {
             let mut physical = Schema {
                 tables: BTreeMap::new(),
@@ -2213,7 +2215,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // store's union grew: the opening schema is not always the
             // newest (a server core reopens under its genesis while later
             // versions' tables and columns take writes, #4769).
-            let mut physical = stored_schema(&conn, &config.schema, &owned_tables).await?;
+            // The store's triggers, read once (`sqlite_master` has no
+            // index): their large-value column lists here, and below the
+            // commit seq's, which only `commit_seq::recover` creates.
+            let read = crate::schema_objects::triggers(&conn).await?;
+            let mut physical = stored_schema(&conn, &config.schema, &owned_tables, &read).await?;
+            triggers = Some(read);
             let mut ddl = String::new();
             for (version, earlier) in &admitted {
                 if *version == config.schema.version_id() {
@@ -2236,9 +2243,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
-        let withheld = i64::from(
-            crate::master::with_master(&conn, |master| master.has_table("_jazz_withheld")).await?,
-        );
+        let withheld = i64::from(crate::schema_objects::has_table(&conn, "_jazz_withheld").await?);
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
@@ -2248,6 +2253,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             &conn,
             physical.tables.keys().filter(|_| deferred.is_none()),
             crate::commit_seq::Cover::Read,
+            triggers.as_deref(),
         )
         .await?;
         let seq = recovered.seq;
@@ -5452,6 +5458,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             &self.conn,
             self.physical().tables.keys(),
             crate::commit_seq::Cover::Write,
+            None,
         )
         .await?;
         #[cfg(any(test, feature = "testing"))]

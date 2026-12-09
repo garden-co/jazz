@@ -32,19 +32,11 @@ impl<C: SqlConnection> Storage<C> {
 
     /// Run statements with no parameters and no results.
     pub async fn execute_batch(&self, sql: &str) -> SqlResult<()> {
-        crate::master::note_sql(self.key, sql);
         self.provider.execute_batch(sql).await
     }
 
     pub(crate) async fn execute_schema_script(&self, sql: &str) -> SqlResult<()> {
-        crate::master::note_sql(self.key, sql);
         self.provider.execute_schema_script(sql).await
-    }
-
-    /// How a kept copy of this store's schema objects can tell it is out
-    /// of date ([`SchemaStamp`]).
-    pub(crate) fn schema_stamp(&self) -> SchemaStamp {
-        self.provider.schema_stamp()
     }
 
     /// Whether no transaction or scope is open.

@@ -1,0 +1,252 @@
+//! Whether a store holds a table, view or index, asked through SQLite's
+//! schema pragmas rather than `sqlite_master`.
+//!
+//! SQLite keeps no index on `sqlite_master`, so every statement reading it
+//! visits every table, index and trigger the store holds, and a Durable
+//! Object bills each of those rows. `PRAGMA table_list(name)` and
+//! `PRAGMA index_info(name)` look a name up in SQLite's in-memory schema
+//! instead, and visit no stored row. Durable Objects allow both.
+//!
+//! Each answer is asked again, never kept: the pragmas see DDL from
+//! earlier in the same transaction and forget it on rollback, and they see
+//! what another connection to the file created. Names match as SQLite
+//! matches identifiers (ASCII case folded); a missing name answers no rows.
+//!
+//! Triggers have no such pragma: [`triggers`] reads them from
+//! `sqlite_master`, once per question.
+
+use crate::options::Error;
+use crate::storage::{SqlConnection, Storage};
+use crate::values::storage;
+
+/// `name` as an SQL string literal. The plain `PRAGMA name(arg)` form binds
+/// no parameters, so the argument is written into the statement.
+fn literal(name: &str) -> String {
+    format!("'{}'", name.replace('\'', "''"))
+}
+
+/// The type `PRAGMA table_list` gives table or view `name` of the main
+/// schema (`table`, `view`, `virtual` or `shadow`), if there is one.
+pub(crate) async fn table_kind<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    name: &str,
+) -> Result<Option<String>, Error> {
+    let kinds: Vec<String> = (async {
+        let mut statement =
+            conn.prepare(&format!("PRAGMA main.table_list({})", literal(name)), false)?;
+        {
+            statement
+                .query_map([], |row| row.get(2))
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
+    Ok(kinds.into_iter().next())
+}
+
+/// Whether table `name` (not a view) is in the main schema.
+pub(crate) async fn has_table<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    name: &str,
+) -> Result<bool, Error> {
+    Ok(table_kind(conn, name).await?.as_deref() == Some("table"))
+}
+
+/// Whether index `name` is in the main schema. Asks `PRAGMA index_info`,
+/// which also answers for a `WITHOUT ROWID` table's primary key: a table
+/// of that name is not an index.
+pub(crate) async fn has_index<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    name: &str,
+) -> Result<bool, Error> {
+    if table_kind(conn, name).await?.is_some() {
+        return Ok(false);
+    }
+    let columns: Vec<i64> = (async {
+        let mut statement =
+            conn.prepare(&format!("PRAGMA main.index_info({})", literal(name)), false)?;
+        {
+            statement
+                .query_map([], |row| {
+                    let seqno: i64 = row.get(0)?;
+                    Ok(seqno)
+                })
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
+    Ok(!columns.is_empty())
+}
+
+/// The indexes of table `table`, by name.
+pub(crate) async fn indexes_of<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    table: &str,
+) -> Result<Vec<String>, Error> {
+    (async {
+        let mut statement = conn.prepare(
+            &format!("PRAGMA main.index_list({})", literal(table)),
+            false,
+        )?;
+        {
+            statement
+                .query_map([], |row| row.get(1))
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)
+}
+
+/// Whether table, view or index `name` is in the main schema (`WHERE name
+/// = ?` over `sqlite_master`, triggers aside).
+pub(crate) async fn has_object<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    name: &str,
+) -> Result<bool, Error> {
+    Ok(table_kind(conn, name).await?.is_some() || has_index(conn, name).await?)
+}
+
+/// One trigger, as `sqlite_master` stores it.
+#[derive(Debug, Clone)]
+pub(crate) struct Trigger {
+    pub name: String,
+    pub table: String,
+    pub sql: Option<String>,
+}
+
+/// Every trigger the store holds: one read of `sqlite_master`, which visits
+/// every schema object (no pragma lists triggers).
+pub(crate) async fn triggers<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+) -> Result<Vec<Trigger>, Error> {
+    (async {
+        let mut statement = conn.prepare(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'",
+            false,
+        )?;
+        {
+            statement
+                .query_map([], |row| {
+                    Ok(Trigger {
+                        name: row.get(0)?,
+                        table: row.get(1)?,
+                        sql: row.get(2)?,
+                    })
+                })
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::block_on;
+
+    fn store() -> Storage {
+        Storage::open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn names_are_asked_as_sqlite_matches_them() {
+        let conn = store();
+        block_on(conn.execute_batch(
+            "CREATE TABLE t (a); CREATE INDEX t_a ON t (a); CREATE VIEW v AS SELECT 1; \
+             CREATE TABLE w (a PRIMARY KEY) WITHOUT ROWID; CREATE TABLE \"it's\" (a);",
+        ))
+        .unwrap();
+        assert!(block_on(has_table(&conn, "t")).unwrap());
+        assert!(block_on(has_table(&conn, "T")).unwrap(), "case folded");
+        assert!(
+            block_on(has_table(&conn, "it's")).unwrap(),
+            "quotes escaped"
+        );
+        assert!(
+            !block_on(has_table(&conn, "v")).unwrap(),
+            "a view is no table"
+        );
+        assert_eq!(
+            block_on(table_kind(&conn, "v")).unwrap().as_deref(),
+            Some("view")
+        );
+        assert!(!block_on(has_table(&conn, "missing")).unwrap());
+        assert!(block_on(has_index(&conn, "t_a")).unwrap());
+        assert!(
+            !block_on(has_index(&conn, "w")).unwrap(),
+            "a WITHOUT ROWID table"
+        );
+        assert!(!block_on(has_index(&conn, "missing")).unwrap());
+        assert_eq!(
+            block_on(indexes_of(&conn, "t")).unwrap(),
+            vec!["t_a".to_owned()]
+        );
+        assert!(block_on(has_object(&conn, "t_a")).unwrap());
+        assert!(block_on(has_object(&conn, "v")).unwrap());
+    }
+
+    /// A second handle on one host database (a Durable Object's chunk
+    /// reader beside its store) sees a table its writer creates after it
+    /// first looked.
+    #[test]
+    fn a_shared_reader_sees_a_table_its_writer_creates() {
+        let writer = Storage::managed_emulation_in_memory().unwrap();
+        let reader = writer.shared_reader().expect("a host shares its SQL");
+        let has = |conn: &Storage<_>| block_on(has_table(conn, "t")).unwrap();
+        assert!(!has(&reader));
+        block_on(writer.execute_batch("CREATE TABLE t (a)")).unwrap();
+        assert!(has(&reader));
+    }
+
+    /// The writer creates a table in a scope, the shared reader sees it
+    /// there, and the scope rolls back:
+    ///
+    /// ```text
+    /// writer ──scope{ CREATE t ──► reader: t ✓ ──► rollback }──► reader: t ✗
+    /// ```
+    #[test]
+    fn a_shared_reader_drops_a_table_its_writer_rolled_back() {
+        let writer = Storage::managed_emulation_in_memory().unwrap();
+        let reader = writer.shared_reader().expect("a host shares its SQL");
+        let has = |conn: &Storage<_>| block_on(has_table(conn, "t")).unwrap();
+        assert!(!has(&reader));
+        let rolled_back = block_on(writer.scope("deploy", async |tx| {
+            tx.execute_batch("CREATE TABLE t (a)")
+                .await
+                .map_err(storage)?;
+            assert!(has(&reader), "the reader sees the open scope");
+            Err::<(), _>(Error::new(crate::options::ErrorCode::Storage, "undo"))
+        }));
+        assert!(rolled_back.is_err());
+        assert!(!has(&writer));
+        assert!(!has(&reader));
+    }
+
+    /// A pragma sees a table another connection to the file creates after
+    /// its first answer: nothing is kept.
+    #[test]
+    fn another_connections_table_is_seen() {
+        let dir = std::env::temp_dir().join(format!("jazz-schema-objects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let writer = Storage::open(&path).unwrap();
+        let reader = Storage::open(&path).unwrap();
+        assert!(!block_on(has_table(&reader, "t")).unwrap());
+        block_on(writer.execute_batch("CREATE TABLE t (a)")).unwrap();
+        assert!(block_on(has_table(&reader, "t")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

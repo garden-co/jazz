@@ -357,9 +357,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             self.resumes_after
                 .set(Some(clock().saturating_add(HLC_MAX_OFFSET_MS)));
         }
-        let kept =
-            crate::master::with_master(&self.conn, |master| master.has_table("_jazz_shard_holds"))
-                .await?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }
@@ -637,9 +635,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(());
         }
-        let kept =
-            crate::master::with_master(&self.conn, |master| master.has_table("_jazz_shard_holds"))
-                .await?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }

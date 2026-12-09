@@ -4,21 +4,6 @@ use super::*;
 /// Implements the SQL primitives used by [`Storage`]. Statement, cursor and row
 /// handles borrow their owner. A driver can bind borrowed cells and stream rows
 /// without allocating a trait object for either.
-/// What tells a kept copy of a connection's schema objects (`sqlite_master`)
-/// that it is out of date.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaStamp {
-    /// SQLite's `schema_version`, which every schema change on any
-    /// connection to the file moves (and a rollback moves back).
-    Version(i64),
-    /// Every connection to this database is in this process and changes
-    /// its schema only through [`Storage`] (a Durable Object's or an
-    /// actor's own SQL), which notes each change.
-    Process,
-    /// Neither: nothing is kept, and each question reads `sqlite_master`.
-    Unknown,
-}
-
 #[allow(async_fn_in_trait)]
 pub trait SqlConnection: Sized + 'static {
     /// Run the body once in an atomic scope. Supply a scoped connection when the host
@@ -42,12 +27,6 @@ pub trait SqlConnection: Sized + 'static {
     fn commit_hook(&self, hook: Option<Box<dyn FnMut() -> bool + Send>>) -> SqlResult<()>;
     fn rollback_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) -> SqlResult<()>;
     fn shared_reader(&self) -> Option<Self>;
-    /// How a copy of this connection's schema objects, kept between calls,
-    /// can tell that the schema changed ([`SchemaStamp`]). By default it
-    /// can't, and nothing is kept.
-    fn schema_stamp(&self) -> SchemaStamp {
-        SchemaStamp::Unknown
-    }
     fn configure_for_db(&self) -> SqlResult<()> {
         Ok(())
     }

@@ -58,27 +58,27 @@ pub(crate) async fn admit(conn: &Storage<impl SqlConnection>) -> Result<(), Erro
 /// Validate without writing. Whether the store already has a valid stamp.
 pub(crate) async fn check(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
     // Only Jazz owns this namespace; other tables may share the file.
-    let stamp: Option<String> = crate::master::with_master(conn, |master| {
-        master
-            .named_nocase(STAMP_TABLE)
-            .map(|object| object.kind.clone())
-    })
-    .await?;
+    // Asked through pragmas, which read no stored row: a Durable Object
+    // core checks this on every open.
+    let stamp: Option<String> = match crate::schema_objects::table_kind(conn, STAMP_TABLE).await? {
+        Some(kind) => Some(kind),
+        None => crate::schema_objects::has_index(conn, STAMP_TABLE)
+            .await?
+            .then(|| "index".to_owned()),
+    };
     if stamp.is_none() {
         // Durable Object hosts can create their own tables before the core opens.
         // Their indexes also belong to the host, not to the core storage format.
-        let unstamped = crate::master::with_master(conn, |master| {
-            let starts = |name: &str, prefix: &str| {
-                name.len() >= prefix.len()
-                    && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-            };
-            master.objects().iter().any(|object| {
-                starts(&object.name, "_jazz_")
-                    && !(starts(&object.name, "_jazz_host_")
-                        && starts(&object.table, "_jazz_host_"))
-            })
-        })
-        .await?;
+        // Only a store without its stamp (a new one) reads every object.
+        let unstamped: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE lower(name) GLOB '_jazz_*'
+                 AND NOT (lower(name) GLOB '_jazz_host_*' AND lower(tbl_name) GLOB '_jazz_host_*'))",
+                [],
+                |row| row.get(0),
+            )
+            .await
+            .map_err(storage)?;
         if unstamped || is_groove_sqlite(conn).await? {
             return Err(unsupported(
                 "Jazz storage metadata exists without its format stamp, or the file contains a legacy Groove store",
@@ -115,13 +115,7 @@ pub(crate) async fn check(conn: &Storage<impl SqlConnection>) -> Result<bool, Er
 
 /// Recognize the legacy format by indexed metadata, not by the spelling of DDL.
 async fn is_groove_sqlite(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
-    let exists = crate::master::with_master(conn, |master| {
-        master
-            .objects()
-            .iter()
-            .any(|object| object.kind == "table" && object.name.eq_ignore_ascii_case("meta"))
-    })
-    .await?;
+    let exists = crate::schema_objects::has_table(conn, "meta").await?;
     if !exists {
         return Ok(false);
     }

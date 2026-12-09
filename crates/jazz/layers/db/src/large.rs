@@ -160,8 +160,7 @@ pub(crate) async fn open_offload<Driver: SqlConnection + Send>(
     conn: &crate::storage::Storage<Driver>,
     chunks: &Chunks,
 ) -> Result<(), Error> {
-    let exists =
-        crate::master::with_master(conn, |master| master.has_table("_jazz_lv_offload")).await?;
+    let exists = crate::schema_objects::has_table(conn, "_jazz_lv_offload").await?;
     match (exists, chunks.offload_store().is_some()) {
         (true, false) => Err(unconfigured()),
         (false, false) | (true, true) => Ok(()),
@@ -417,38 +416,29 @@ pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) ->
 /// The stored columns of each of `tables` that the refcount triggers of
 /// [`triggers`] watch: its large-capable columns, under every schema
 /// version the store has held. Read from the `AFTER UPDATE OF` column
-/// list of each `__lv_upd` trigger, in one read of `sqlite_master` for
-/// all of them: it has no index, so a read per table would visit every
-/// schema object once per table. A table with none is left out.
-pub(crate) async fn stored_large_columns<Driver: SqlConnection + Send>(
-    conn: &Storage<Driver>,
+/// list of each `__lv_upd` trigger among `triggers`, the store's triggers
+/// as one read of `sqlite_master` lists them
+/// ([`crate::schema_objects::triggers`]): it has no index, so a read per
+/// table would visit every schema object once per table. A table with none
+/// is left out.
+pub(crate) fn stored_large_columns(
+    triggers: &[crate::schema_objects::Trigger],
     tables: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
-    let sqls: Vec<(String, String, String)> = crate::master::with_master(conn, |master| {
-        master
-            .triggers()
-            .map(|object| {
-                (
-                    object.table.clone(),
-                    object.name.clone(),
-                    object.sql.clone().unwrap_or_default(),
-                )
-            })
-            .collect()
-    })
-    .await?;
     let mut columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (table, name, sql) in sqls {
-        if !tables.contains(&table) || !name.starts_with(&format!("{table}__lv_upd")) {
+    for trigger in triggers {
+        let (table, name) = (&trigger.table, &trigger.name);
+        let sql = trigger.sql.as_deref().unwrap_or_default();
+        if !tables.contains(table) || !name.starts_with(&format!("{table}__lv_upd")) {
             continue;
         }
-        let watched = update_of_columns(&sql).ok_or_else(|| {
+        let watched = update_of_columns(sql).ok_or_else(|| {
             Error::new(
                 ErrorCode::Storage,
                 format!("large value: unreadable refcount trigger {name}"),
             )
         })?;
-        columns.entry(table).or_default().extend(watched);
+        columns.entry(table.clone()).or_default().extend(watched);
     }
     Ok(columns)
 }
@@ -2970,8 +2960,9 @@ mod tests {
         let expected: BTreeSet<String> = [names[0], names[1], names[3]].map(str::to_owned).into();
         let tables: BTreeSet<String> = [docs.to_owned(), "plain".to_owned()].into();
         crate::db::take_schema_reads_for_test();
+        let triggers = crate::options::block_on(crate::schema_objects::triggers(&conn)).unwrap();
         assert_eq!(
-            crate::options::block_on(stored_large_columns(&conn, &tables)).unwrap(),
+            stored_large_columns(&triggers, &tables).unwrap(),
             BTreeMap::from([(docs.to_owned(), expected)])
         );
         assert_eq!(
