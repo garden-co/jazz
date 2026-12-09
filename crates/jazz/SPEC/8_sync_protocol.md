@@ -160,8 +160,8 @@ Messages, with their postcard variant tags:
 | 19  | `ConnectionSettled`  | server → client | The position the whole connection is settled through (§8.4)                                                                      |
 | 20  | `Holds`              | server → client | Rows a live read holds: all with its opening, then changes (§8.4)                                                                |
 | 21  | `ReplaceHolds`       | server → client | A reopened live read's whole held set on its surviving socket, only with `FEATURE_REPLACE_HOLDS`                                 |
-| 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by `MergeRows` |
-| 23  | `MergeRows`          | server → client | `Rows` with merge annotations, and the fates they settle (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                |
+| 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by a row batch |
+| 23  | `MergeRows`          | server → client | Legacy row batch with merge annotations and fates (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                       |
 | 24  | `EncryptionStage`    | server → client | The encryption stage the authority holds, after `Welcome` and on each change (§8.1.1), only with `FEATURE_ENCRYPTION_STAGE`      |
 
 A replica stores pending uploads as rows of their parts, never as encoded
@@ -202,6 +202,32 @@ sent, so 120 s also bounds the slowest link a whole 2 MiB message survives
 it on every link and drops the frame before the runtime sees it. The native
 Rust transport (NAPI `remote()`, React Native) does not ask yet and has no
 silence timeout of its own.
+
+##### Rows v1
+
+Peers that negotiate `FEATURE_ROWS_V1` (`1 << 19`) can exchange a
+versioned encoding of `Rows` (postcard tag 8). Legacy `Rows` starts with
+the image count. Rows v1 starts with the reserved count `2^32 - 1`, which
+no message can reach within the wire size limit. Then come version byte
+1 and the postcard vectors for images, transaction names, merge
+annotations, fates, and history floors, in that order. A floor entry
+carries an image's zero-based index, its floor as an encoded position,
+and a boolean for a purged tombstone. The SQLite sync wire corpus pins
+the floor shape as `Rows/v1/history-floor`. A batch without merge
+annotations, fates, or floors keeps the original `Rows` encoding.
+
+A marked image carries the oldest accepted version the sender still holds
+in history for that row and branch, bounded by the image's own position.
+A purged tombstone carries its own position and discards the row's entire
+history. The receiver applies the image and floor together before settling
+accompanying fates or acknowledging progress. A relay stores the row state
+and supplies the floor when serving the row downstream.
+
+On a link missing the feature, the sender uses legacy `Rows` for ordinary
+batches and legacy `MergeRows` (tag 23) for merge annotations and fates
+when the link supports encrypted text merges. Both preserve their existing
+bytes. A truncation on a link without Rows v1 leaves the replica's
+previously cached versions intact.
 
 ##### Typed error reasons
 
@@ -305,10 +331,10 @@ it does any server-sent message.
 The frames and fields of encrypted text merges (E2EE §5.7; §8.3, §8.4) are
 behind a negotiated feature, `FEATURE_ENCRYPTED_TEXT_MERGE` (`1 << 17`). Both
 sides advertise it, and only a link that negotiated it carries them: rows of
-`__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22) and `MergeRows`
-(tag 23). Every other message keeps its bytes: `Rows` and `Image` are
-unchanged on every link, the annotations travel in `MergeRows` beside the
-images they describe, and a link without the feature sees no new tag. A
+`__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22), and row batches
+with merge metadata. Annotations and fates travel with their images in
+Rows v1, or the legacy `MergeRows` encoding (tag 23) as
+negotiated. A
 build without encrypted text merges (the gate off, as every build before
 them) never admits a schema version with an encrypted text column: its
 loaders refuse the app, and a catalogue holding such a version fails to
@@ -522,7 +548,7 @@ only if all of these hold:
    and the row stays `as_written`. An `as_written` row does not ship, so
    the commit's mark rows (and the writer's eager merge inputs, §8.4)
    travel in the same message as the fate and are installed with it, whole
-   (`INV-SYNC-10`): a `MergeRows` that carries the fate after its rows and
+   (`INV-SYNC-10`): a row batch that carries the fate after its rows and
    annotations, in the fate's place among the session's messages, applied
    as its rows and then its fates: the writer never shows or builds on the value as sent
    of a cell its own commit left pending (`INV-E2EE-MERGE-3`), and needs no
@@ -738,10 +764,10 @@ current connection's `Settled`. A node with no upstream settles locally
   same message, installed atomically with the row (§8.4.2), each as far as
   the reader may read it (R19; an inherited origin's through the head
   image, E2EE R19), and the cell's own newest mark or copy row
-  on the image's key always (admitted with the image, E2EE R19). The message is a `MergeRows`: the images,
-  and per such cell a transient annotation (§8.4.1), the derived origin. It
+  on the image's key always (admitted with the image, E2EE R19). The batch
+  carries the images and, per such cell, a transient annotation (§8.4.1), the derived origin. It
   is sync metadata only: never stored as history, never part of the version
-  digest. Rows with no marks carry nothing extra and ship as `Rows`.
+  digest. Rows without marks need no merge annotations.
   Mark and resolution rows are watched, fanned out and resumed through
   their target row's watch, as supporting rows are: a read of the target
   table carries them though it does not name `__e2ee_merge_resolutions`.
@@ -756,7 +782,7 @@ current connection's `Settled`. A node with no upstream settles locally
   themselves, bounded by the cell's unresolved marks.
 - **Merge inputs, lazy for everyone else.** A replica that lacks an input
   sends `FetchMergeInputs { table, branch, row, column, at }` (stored names,
-  the target's branch key). The server answers in a `MergeRows` message with
+  the target's branch key). The server answers with a row batch carrying
   the referenced versions and their annotations, and their mark and
   resolution rows, recursively through unresolved marks, each version under
   the row's read policy as of that version: a read of history the replica
@@ -791,9 +817,8 @@ client reads a new server's rows through the same lenses the server would use.
 knows its `$transactionId`. It is empty for current rows.
 
 On a link with `FEATURE_ENCRYPTED_TEXT_MERGE`, a message whose images
-have cells of an encrypted text column whose origin has a mark or a copy is
-a `MergeRows { images, merges, tx_ids, fates }`: the `Rows` fields, then
-one `MergeAnnotation { table, id, key, at, column, origin }` per such cell,
+have cells of an encrypted text column whose origin has a mark or copy
+carries one `MergeAnnotation { table, id, key, at, column, origin }` per such cell,
 naming the image by (stored table, row, branch key, seq) and the cell by
 stored column, with its origin: `Pending(key, at)` or `Resolved(key, at)`,
 the mark the cell takes its value from, or `Stored(key, at)`, the stored
