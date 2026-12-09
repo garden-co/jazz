@@ -675,7 +675,7 @@ impl StoreOwner<'_> {
     /// except that a `refused` mark is final. A provider failure fails the
     /// load.
     pub fn load(&self, document: &DecodedDocument) -> ProtocolResult<Loaded> {
-        self.load_with_verification(document, None)
+        self.load_with_verification(document.clone(), None)
     }
 
     /// Reopens the stored bytes. A missing or invalid authenticator uses
@@ -697,7 +697,7 @@ impl StoreOwner<'_> {
                     .as_ref()
                     .is_some_and(|lineage| depth <= lineage.successors.len())
             });
-        let mut loaded = self.load_with_verification(&document, verified)?;
+        let mut loaded = self.load_with_verification(document, verified)?;
         if let (Some(space), Some(key)) = (&mut loaded.space, key)
             && loaded.rejected.is_empty()
         {
@@ -725,31 +725,38 @@ impl StoreOwner<'_> {
         Ok(Some(loaded))
     }
 
+    /// Takes the document, so that its lineage moves into the held space.
     fn load_with_verification(
         &self,
-        document: &DecodedDocument,
+        document: DecodedDocument,
         verified_through: Option<usize>,
     ) -> ProtocolResult<Loaded> {
-        let Some(lineage) = &document.lineage else {
-            return Ok(Self::skipped(document, Rejection::Malformed));
+        let DecodedDocument {
+            revision,
+            lineage,
+            keys,
+        } = document;
+        let Some(lineage) = lineage else {
+            return Ok(Self::skipped(revision, Rejection::Malformed));
         };
         let binding = self.binding()?;
-        if let Err(reason) = self.check_lineage(lineage, &binding)? {
-            return Ok(Self::skipped(document, reason));
+        if let Err(reason) = self.check_lineage(&lineage, &binding)? {
+            return Ok(Self::skipped(revision, reason));
         }
-        let root = &lineage.root;
+        let LineageRecord {
+            root, successors, ..
+        } = lineage;
         let mut space = HeldSpace {
             application: self.domain.account(&root.creator_account_id)?,
             scope: root.scope()?,
-            root: root.clone(),
-            successors: lineage.successors.clone(),
+            root,
+            successors,
             keys: BTreeMap::new(),
             verified_through: None,
         };
         // Hash the lineage once, then check keys in document order so
         // duplicate and refused records keep their existing precedence.
-        let prefix_count = document
-            .keys
+        let prefix_count = keys
             .iter()
             .flatten()
             .filter_map(|record| usize::try_from(record.depth).ok())
@@ -761,7 +768,7 @@ impl StoreOwner<'_> {
         let mut rejected = Vec::new();
         let mut unsupported = Vec::new();
         let mut sealed = SealedKeys::default();
-        for (index, record) in document.keys.iter().enumerate() {
+        for (index, record) in keys.iter().enumerate() {
             let outcome = match record {
                 Some(record) => {
                     self.check_key(&space, &prefixes, record, &binding, verified_through)?
@@ -796,7 +803,7 @@ impl StoreOwner<'_> {
         }
         self.derive_held_keys(&mut space, &unsupported)?;
         Ok(Loaded {
-            revision: document.revision,
+            revision,
             space: Some(space),
             rejected,
             unsupported,
@@ -805,9 +812,9 @@ impl StoreOwner<'_> {
         })
     }
 
-    fn skipped(document: &DecodedDocument, reason: Rejection) -> Loaded {
+    fn skipped(revision: u64, reason: Rejection) -> Loaded {
         Loaded {
-            revision: document.revision,
+            revision,
             space: None,
             rejected: vec![Rejected {
                 record: RejectedRecord::Lineage,
