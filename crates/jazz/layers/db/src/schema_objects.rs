@@ -3,17 +3,14 @@
 //!
 //! SQLite keeps no index on `sqlite_master`, so every statement reading it
 //! visits every table, index and trigger the store holds, and a Durable
-//! Object bills each of those rows. The pragmas `table_list`, `index_info`
-//! and `index_list` look a name up in SQLite's in-memory schema instead,
-//! and visit no stored row: a Durable Object bills only the rows they
-//! answer, one for a name found and none for a miss.
-//!
-//! They are asked as table-valued functions (`SELECT … FROM
-//! pragma_table_list(?1)`), never as `PRAGMA` statements: the name is a
-//! bound parameter, and every host reads them as an ordinary `SELECT`. A
-//! Durable Object wraps each read in a subquery, which a `PRAGMA` cannot
-//! be, and Rivet reads only `SELECT`s and a few named pragmas. The `main`
-//! schema is named in each statement (the hidden `schema` argument, or
+//! Object bills each of those rows. The pragma functions
+//! `pragma_table_list(name)`, `pragma_index_info(name)` and
+//! `pragma_index_list(table)` look a name up in SQLite's in-memory schema
+//! instead, visiting no stored row: a Durable Object bills only the rows
+//! they return (0 or 1 for a name). Durable Objects allow them, and as
+//! functions they take a bound name and fit the typed read every host
+//! wraps a query in (a plain `PRAGMA` does not). The `main` schema is
+//! named in each statement (the hidden `schema` argument, or
 //! `table_list`'s `schema` column): a function's `main.` prefix would not
 //! keep out `temp`.
 //!
@@ -53,7 +50,7 @@ pub(crate) async fn table_kind<Driver: SqlConnection>(
         return Ok(None);
     }
     let kinds: Vec<String> = (async {
-        let mut statement = conn.prepare(TABLE_KIND, false)?;
+        let mut statement = conn.prepare(TABLE_KIND, true)?;
         {
             statement
                 .query_map([name], |row| row.get(0))
@@ -86,7 +83,7 @@ pub(crate) async fn has_index<Driver: SqlConnection>(
         return Ok(false);
     }
     let columns: Vec<i64> = (async {
-        let mut statement = conn.prepare(INDEX_COLUMNS, false)?;
+        let mut statement = conn.prepare(INDEX_COLUMNS, true)?;
         {
             statement
                 .query_map([name], |row| {
@@ -112,7 +109,7 @@ pub(crate) async fn indexes_of<Driver: SqlConnection>(
         return Ok(Vec::new());
     }
     (async {
-        let mut statement = conn.prepare(INDEXES_OF, false)?;
+        let mut statement = conn.prepare(INDEXES_OF, true)?;
         {
             statement
                 .query_map([table], |row| row.get(0))
@@ -288,6 +285,7 @@ mod tests {
         assert!(block_on(has_table(&reader, "t")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
     /// Objects of the `temp` schema are not the store's: a temp table or
     /// index answers as missing, and a main table shadowed by a temp one
     /// of the same name answers as the main one.

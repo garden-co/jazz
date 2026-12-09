@@ -1357,14 +1357,14 @@ pub(crate) fn note_statement_for_test(sql: &str) {
     if sql.contains("sqlite_master") {
         let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
     }
-    if sql.contains("FROM pragma_table_list(") || sql.contains("FROM pragma_index_") {
+    if sql.contains("FROM pragma_") {
         let _ = SCHEMA_PRAGMAS.try_with(|n| n.set(n.get() + 1));
     }
 }
 
 /// Tests only: how many schema pragmas ([`crate::schema_objects`]) this
 /// thread prepared since the last call. They read no stored row: a
-/// statement each, billed only the row it answers (none for a miss).
+/// Durable Object bills only the rows each returns (0 or 1 for a name).
 #[cfg(any(test, feature = "testing"))]
 pub fn take_schema_pragmas_for_test() -> usize {
     SCHEMA_PRAGMAS.with(|n| n.replace(0))
