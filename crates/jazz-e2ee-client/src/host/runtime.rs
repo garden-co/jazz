@@ -1594,6 +1594,25 @@ async fn main_loop(this: Rc<Encryption>) {
         }
         yield_now().await;
     }
+    // A device this store never verified writes its request in its first
+    // verification, and a write needs the core's encryption stage. Arriving
+    // during that verification's read, the stage makes the write a conflict
+    // and the account is read again in full; so while it may still come, it
+    // is waited for first, for a little while. Only when the first attempt
+    // starts changes: every read, check and write is the same.
+    if !client.verified_before().await && client.stage_awaited(&db) {
+        this.stage.set("waiting for the core's encryption stage");
+        // Polled again until the deadline, which wakes it, so it needs no
+        // waker of its own.
+        let awaited = std::future::poll_fn(|_| {
+            if client.stage_awaited(&db) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        this.within(awaited, STAGE_WAIT).await;
+    }
     let mut account = None;
     let mut spaces = None;
     let mut verify = true;
@@ -2678,6 +2697,10 @@ const APPROVAL_RECHECK_FIRST: Duration = Duration::from_secs(2);
 /// authoritative challenge read at most this often while a device waits
 /// for approval with nothing changing.
 const APPROVAL_RECHECK_LAST: Duration = Duration::from_secs(30);
+
+/// How long a new device's first verification waits for the core's
+/// encryption stage, while the link may still send it, before it reads.
+const STAGE_WAIT: Duration = Duration::from_millis(250);
 
 /// How long a call that waits for the loop's delivery pass may wait.
 const DELIVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);

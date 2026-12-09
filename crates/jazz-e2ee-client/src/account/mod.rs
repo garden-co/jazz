@@ -868,10 +868,7 @@ impl E2eeClient {
     /// disconnected, nothing is written, as an account write waits for the
     /// authority in any case.
     pub(crate) fn check_stage(&self, db: &Db) -> Result<(), jazz::db::Error> {
-        if db.encryption_stages().is_none()
-            && !db.is_authority()
-            && db.upstream_sends_encryption_stage() != Some(false)
-        {
+        if self.stage_awaited(db) {
             return Err(jazz::db::Error::new(
                 ErrorCode::NotObserved,
                 "the core's encryption stage has not arrived yet",
@@ -885,6 +882,22 @@ impl E2eeClient {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a write would be refused now for want of the core's
+    /// encryption stage, which the link may still send: the `not-observed`
+    /// case of [`Self::check_stage`].
+    pub(crate) fn stage_awaited(&self, db: &Db) -> bool {
+        db.encryption_stages().is_none()
+            && !db.is_authority()
+            && db.upstream_sends_encryption_stage() != Some(false)
+    }
+
+    /// Whether this device ever verified its account on this store (it
+    /// stores a floor when it does): one that never did writes its request
+    /// in its first verification.
+    pub(crate) async fn verified_before(&self) -> bool {
+        self.floor(&self.shared.account_id).await.is_some()
     }
 
     /// The stricter stages the core lowered [`Self::classical_keys`] from.

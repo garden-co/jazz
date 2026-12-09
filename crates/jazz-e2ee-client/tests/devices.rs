@@ -2798,6 +2798,140 @@ fn a_recovery_at_start_runs_on_the_read_its_verification_made() {
     });
 }
 
+/// Contract: a new device's first verification waits, a little while, for
+/// the core's encryption stage its link may still send, so the stage does
+/// not arrive during the account read the request is written on (the write
+/// would be a conflict and the account read again). Lena's new device has
+/// the catalogue and the account's identities already, and is now behind a
+/// worker, on a link that negotiated the stage; the worker links to the
+/// core, and so gets the stage, a few turns into the loop. Her device's
+/// account is read once per verification pass, as when the stage was there
+/// from the start.
+///
+/// ```text
+/// lena's new device ──link (stage negotiated)──► worker (not linked yet)
+/// loop ──waits──► worker ──link──► core ──► stage reaches the device
+/// loop ──read──► no request ──publish request──►
+/// loop ──read──► awaiting-approval ──recover on that read──► publish recovery
+/// loop ──read──► active
+/// ```
+#[test]
+fn a_new_devices_first_verification_waits_for_the_stage_its_link_will_send() {
+    use jazz_e2ee_client::host::{RecoverySecret, bridge::JsStore, runtime};
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4e; 32]);
+        let (first, _) = lena_device(&server, 0x4e, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (lena, identity) = device_account(0x4e);
+        let client = Rc::new(open_account(
+            memory(),
+            lena,
+            EncryptionSettings::default(),
+            Some(identity),
+        ));
+        // A worker between the device and the core, as in a browser, not
+        // linked to the core yet: it has no stage to pass on.
+        let settings = EncryptionSettings::default();
+        let worker = block_on(Db::open(
+            jazz::db::DbConfig::new(
+                secure_schema_with(&settings),
+                jazz::db::DbIdentity {
+                    node: jazz::ids::NodeUuid::from_bytes([7; 16]),
+                    author: lena,
+                },
+            )
+            .with_e2ee(jazz_e2ee_client::KeylessHooks::hooks(declarations_with(
+                settings.clone(),
+            ))),
+        ))
+        .unwrap();
+        let db = Rc::new(
+            block_on(Db::open(
+                jazz::db::DbConfig::new(
+                    secure_schema_with(&settings),
+                    jazz::db::DbIdentity {
+                        node: jazz::ids::NodeUuid::from_bytes([2; 16]),
+                        author: lena,
+                    },
+                )
+                .with_e2ee(client.hooks()),
+            ))
+            .unwrap(),
+        );
+        // What the device read before, as a page that synced the catalogue
+        // and the account's identities already has.
+        {
+            let _earlier = link_as(&db, &server, lena);
+            pump(&server, &db);
+            assert!(
+                block_on(client.prepare(&db)).unwrap(),
+                "identities after one sync"
+            );
+        }
+        let (_link, _) = link_with_features(
+            &db,
+            &worker,
+            lena,
+            None,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        );
+        pump(&worker, &db);
+        assert_eq!(db.upstream_sends_encryption_stage(), Some(true));
+        assert_eq!(db.encryption_stage(), None);
+        let runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            Rc::clone(&db),
+        );
+        client.take_public_account_reads();
+        let mut call = runtime.call(
+            "recoveryAtStart".to_owned(),
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        );
+        let mut turns = 0;
+        let mut worker_link = None;
+        let answer = drive(
+            &server,
+            &[&db, &worker, &first.db],
+            std::future::poll_fn(|context| {
+                turns += 1;
+                if turns == 4 {
+                    worker_link = Some(link_with_features(
+                        &worker,
+                        &server,
+                        lena,
+                        None,
+                        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+                    ));
+                }
+                let answer = call.as_mut().poll(context);
+                runtime.drive();
+                answer
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(
+            client.take_public_account_reads(),
+            3,
+            "one read per verification: none lost to the stage arriving during it"
+        );
+    });
+}
+
 /// Contract: only the recovery that runs right after a verification takes
 /// that verification's read. Lena's new device verifies awaiting approval;
 /// her first device then approves it; an explicit recovery afterwards reads
