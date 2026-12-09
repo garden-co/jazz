@@ -3945,7 +3945,7 @@ describe("createJazz", () => {
 
     expect(truncation.rows).toEqual([todo.id]);
     expect(truncation.versionsDeleted).toBe(1);
-    expect(typeof truncation.operation).toBe("string");
+    expect(typeof truncation.at).toBe("number");
     expect((await jazz.db.all(app.todos)).map((row) => row.title)).toEqual([
       "redacted",
       "redacted",
@@ -3953,6 +3953,40 @@ describe("createJazz", () => {
     // Truncating again finds nothing left to delete.
     expect((await jazz.truncateHistory(app.todos, [todo.id])).versionsDeleted).toBe(0);
     await expect(jazz.truncateHistory("no_such_table", [todo.id])).rejects.toMatchObject({
+      status: 400,
+    });
+  }, 60_000);
+
+  it("erases a row and refuses every later write of it", async () => {
+    const appId = randomUUID();
+    const core = await startLocalJazzServer({ appId, inMemory: true });
+    cleanups.push(() => core.stop());
+    const store = remote({ url: core.url, appId, secret: core.adminSecret });
+    const jazz = await createJazz({ app, permissions, store, authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    const owner = randomUUID();
+    const todo = await jazz.db
+      .insert(app.todos, { title: "call +1 555 0100", owner })
+      .wait({ tier: "global" });
+    await jazz.db.update(app.todos, todo.id, { title: "call later" }).wait({ tier: "global" });
+    const other = await jazz.db
+      .insert(app.todos, { title: "keep me", owner })
+      .wait({ tier: "global" });
+
+    const erasure = await jazz.eraseRows(app.todos, [todo.id, randomUUID()]);
+
+    expect(erasure.rows).toEqual([todo.id]);
+    expect(erasure.versionsDeleted).toBe(1);
+    expect(typeof erasure.at).toBe("number");
+    expect((await jazz.db.all(app.todos)).map((row) => row.id)).toEqual([other.id]);
+    // Refused locally once the tombstone arrived, or by the core with
+    // `row_erased` if it had not yet.
+    await expect(
+      jazz.db.update(app.todos, todo.id, { title: "back" }).wait({ tier: "global" }),
+    ).rejects.toThrow();
+    // Erasing again finds nothing left.
+    expect((await jazz.eraseRows(app.todos, [todo.id])).rows).toEqual([]);
+    await expect(jazz.eraseRows("no_such_table", [todo.id])).rejects.toMatchObject({
       status: 400,
     });
   }, 60_000);
