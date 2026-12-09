@@ -22,7 +22,8 @@ use crate::agility::StreamWriter;
 use crate::error::Error;
 use crate::random::RandomSource;
 use crate::records::{
-    self, CELL_RECORD, EqualityValue, MIN_RECORD_PAYLOAD, RecordKind, read_stored_record,
+    self, CELL_RECORD, EqualityValue, MIN_RECORD_PAYLOAD, RecordKind, StoredRecord,
+    read_stored_record,
 };
 use crate::registry::{Registry, Suite};
 
@@ -225,23 +226,21 @@ fn unreadable(error: Error) -> ContentResult<DataError> {
     }
 }
 
-/// Decrypts a whole stored value of `kind` under `key` for `row`.
+/// Decrypts a whole stored value, read as `record`, under `key` for `row`.
 pub(crate) fn decrypt_with(
     registry: &Registry,
     key: &[u8; 32],
     row: &RowTarget<'_>,
     column: &EncryptedColumn<'_>,
-    kind: RecordKind,
-    epoch_id: &str,
-    stored: &[u8],
+    record: &StoredRecord<'_>,
 ) -> ContentResult<Result<Zeroizing<Vec<u8>>, DataError>> {
-    let identity = row.cell(column.column_id, epoch_id);
-    let result = match kind {
+    let identity = row.cell(column.column_id, record.epoch_id);
+    let result = match record.kind {
         RecordKind::Cell => {
-            records::decrypt_cell_value(registry, key, &identity, column.cell_type, stored)
+            records::decrypt_cell_record(registry, key, &identity, column.cell_type, record)
         }
         RecordKind::Stream => {
-            records::decrypt_stream_value(registry, key, &identity, column.cell_type, stored)
+            records::decrypt_stream_record(registry, key, &identity, column.cell_type, record)
         }
     };
     match result {
@@ -262,14 +261,12 @@ fn try_keys(
     candidates: &[(&HeldSpace, &[u8; 32])],
     row: &RowTarget<'_>,
     column: &EncryptedColumn<'_>,
-    kind: RecordKind,
-    epoch_id: &str,
-    stored: &[u8],
+    record: &StoredRecord<'_>,
 ) -> ContentResult<Option<Attempt>> {
     let mut outcome = None;
     for (index, (space, key)) in candidates.iter().enumerate() {
         let target = row.in_space(space.address());
-        match decrypt_with(registry, key, &target, column, kind, epoch_id, stored)? {
+        match decrypt_with(registry, key, &target, column, record)? {
             Ok(value) => return Ok(Some(Ok((value, index)))),
             Err(DataError::UnsupportedFormat) => {
                 return Ok(Some(Err(DataError::UnsupportedFormat)));
@@ -325,15 +322,7 @@ pub fn open_cell(
     let epoch_id = record.epoch_id;
     let own = held.keys_of(row.space, epoch_id);
     let candidates: Vec<_> = own.iter().map(|(space, key, _)| (*space, *key)).collect();
-    match try_keys(
-        registry,
-        &candidates,
-        row,
-        column,
-        record.kind,
-        epoch_id,
-        stored,
-    )? {
+    match try_keys(registry, &candidates, row, column, &record)? {
         Some(Ok((value, _))) => return Ok(Opened::Value(value)),
         Some(Err(code))
             if code == DataError::UnsupportedFormat || own.iter().any(|(_, _, own)| *own) =>
@@ -345,15 +334,7 @@ pub fn open_cell(
         Some(Err(_)) | None => {}
     }
     let elsewhere = held.keys_elsewhere(row.space, epoch_id);
-    if let Some(opened) = try_keys(
-        registry,
-        &elsewhere,
-        row,
-        column,
-        record.kind,
-        epoch_id,
-        stored,
-    )? {
+    if let Some(opened) = try_keys(registry, &elsewhere, row, column, &record)? {
         match opened {
             Ok((value, index)) => {
                 let space = elsewhere[index].0.address().clone();
