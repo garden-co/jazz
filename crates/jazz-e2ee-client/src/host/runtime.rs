@@ -324,6 +324,9 @@ pub struct Encryption {
     last_error: RefCell<Option<String>>,
     /// What the loop is doing or waiting on, for a call that waits on it.
     stage: Cell<&'static str>,
+    /// Every stage the loop has set, in order (see [`Encryption::set_stage`]).
+    #[cfg(test)]
+    stages: RefCell<Vec<&'static str>>,
     /// The send batch for which a wake was last requested.
     woken_batch: Cell<Option<u64>>,
     preparations: super::PromiseQueue,
@@ -584,6 +587,8 @@ impl Encryption {
             native,
             last_error: RefCell::default(),
             stage: Cell::new("starting"),
+            #[cfg(test)]
+            stages: RefCell::default(),
             woken_batch: Cell::new(None),
             preparations: Default::default(),
             main: RefCell::default(),
@@ -753,6 +758,13 @@ impl Encryption {
         if let Some(store) = &self.bridge_store {
             store.notify_store(StoreWake::EncryptionState);
         }
+    }
+
+    /// Names the step the loop is on now, for [`Encryption::state`].
+    fn set_stage(&self, stage: &'static str) {
+        self.stage.set(stage);
+        #[cfg(test)]
+        self.stages.borrow_mut().push(stage);
     }
 
     fn set_status(&self, status: AccountStatus) {
@@ -1508,9 +1520,9 @@ async fn main_loop(this: Rc<Encryption>) {
     let mut recheck_at: Option<web_time::Instant> = None;
     let mut recheck_backoff = APPROVAL_RECHECK_FIRST;
     loop {
-        this.stage.set("waiting for its turn");
+        this.set_stage("waiting for its turn");
         let turn = this.gate.enter().await;
-        this.stage.set("watching the account");
+        this.set_stage("watching the account");
         if account.is_none() {
             match Box::pin(client.watch_account(&db)).await {
                 Ok(watch) => account = Some(watch),
@@ -1550,7 +1562,7 @@ async fn main_loop(this: Rc<Encryption>) {
             if let Some(native) = &this.native {
                 native.started.set(native.started.get() + 1);
             }
-            this.stage.set("verifying the account");
+            this.set_stage("verifying the account");
             let recovering = this.native.as_ref().filter(|native| {
                 !matches!(
                     *native.result.borrow(),
@@ -1570,7 +1582,7 @@ async fn main_loop(this: Rc<Encryption>) {
             let mut verified = Box::pin(client.ensure_account(&db)).await.map(Some);
             if let (Ok(Some(status)), Some(native)) = (&verified, recovering) {
                 this.set_status(*status);
-                this.stage.set("preparing account-secret recovery");
+                this.set_stage("preparing account-secret recovery");
                 let secret = native.recovery.borrow().clone();
                 if let Some(secret) = secret {
                     verified =
@@ -1716,7 +1728,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 && retry_challenge_at.is_none_or(|at| web_time::Instant::now() >= at)
             {
                 retry_challenge_at = None;
-                this.stage.set("watching for approval");
+                this.set_stage("watching for approval");
                 let opened = Box::pin(client.watch_approval(&db)).await;
                 #[cfg(any(test, feature = "testing"))]
                 let opened = if this.approval_watch_fault.get() == Some(ApprovalWatchFault::Install)
@@ -1825,26 +1837,25 @@ async fn main_loop(this: Rc<Encryption>) {
         }
         // Reads that left rows out for want of a key: acquire the keys and
         // settle what they reported.
-        this.stage.set("settling reads that lacked a key");
-        if this.status.get() == Some(AccountStatus::Active)
-            && let Err(error) = Box::pin(client.settle_reads(&db)).await
-        {
-            *this.last_error.borrow_mut() = Some(describe(error));
+        if this.status.get() == Some(AccountStatus::Active) {
+            this.set_stage("settling reads that lacked a key");
+            if let Err(error) = Box::pin(client.settle_reads(&db)).await {
+                *this.last_error.borrow_mut() = Some(describe(error));
+            }
         }
         // Merge annotations received since the last pass, kept for a restart.
-        this.stage.set("keeping merge annotations");
+        this.set_stage("keeping merge annotations");
         if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
         // Encrypted text merges this client saves (protocol §5.7,
         // "Resolving"): fates of resolutions sent, rows it wrote, marks
         // due. Each resolution is a commit of its own, never an app's.
-        this.stage.set("resolving text merges");
-        if this.status.get() == Some(AccountStatus::Active)
-            && client.resolving()
-            && let Err(error) = Box::pin(client.resolve_merges(&db)).await
-        {
-            *this.last_error.borrow_mut() = Some(describe(error));
+        if this.status.get() == Some(AccountStatus::Active) && client.resolving() {
+            this.set_stage("resolving text merges");
+            if let Err(error) = Box::pin(client.resolve_merges(&db)).await {
+                *this.last_error.borrow_mut() = Some(describe(error));
+            }
         }
         if this.status.get() == Some(AccountStatus::Active) {
             if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
@@ -1886,7 +1897,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         watch.release_space(&space);
                     }
                 }
-                this.stage.set("syncing the watched spaces");
+                this.set_stage("syncing the watched spaces");
                 let synced = Box::pin(client.sync_spaces(&db, watch)).await;
                 let covered = synced.is_ok();
                 if let Err(error) = synced {
@@ -2054,7 +2065,7 @@ async fn main_loop(this: Rc<Encryption>) {
                     && let Some(queue) = background.as_mut()
                     && let Some(mut step) = queue.next_due(now)
                 {
-                    this.stage.set("background pass");
+                    this.set_stage("background pass");
                     // A step never holds the loop: when a read is due, the
                     // app queued work, a call waits for its turn, or the
                     // connection changed (its requests went to the old
@@ -2179,7 +2190,7 @@ async fn main_loop(this: Rc<Encryption>) {
         let background_now = background
             .as_ref()
             .is_some_and(|queue| queue.due(client.shared.now()));
-        this.stage.set(if background_now {
+        this.set_stage(if background_now {
             "background pass"
         } else {
             "idle"
@@ -3385,6 +3396,27 @@ mod tests {
         assert_eq!(notices.get(), 1);
         runtime.set_status(AccountStatus::Active);
         assert_eq!(notices.get(), 2);
+        runtime.stop();
+    }
+
+    /// A device that is not active has no keys to settle reads with: the
+    /// loop never names that step while it waits for its account.
+    #[test]
+    fn an_inactive_device_never_reports_settling_reads() {
+        let runtime = native_runtime(true, true, None);
+        for _ in 0..5 {
+            runtime.drive();
+        }
+        assert_ne!(runtime.status.get(), Some(AccountStatus::Active));
+        let stages = runtime.stages.borrow().clone();
+        assert!(
+            stages.contains(&"keeping merge annotations"),
+            "the loop ran: {stages:?}"
+        );
+        assert!(
+            !stages.contains(&"settling reads that lacked a key"),
+            "{stages:?}"
+        );
         runtime.stop();
     }
 
