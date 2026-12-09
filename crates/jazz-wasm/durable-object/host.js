@@ -869,7 +869,8 @@ export function jazzCoreClass(wasm, blobs) {
       this.alarmAt = undefined;
       const core = this.current();
       if (core === null) return;
-      const dueIn = this.guard(() => core.nextTickMs());
+      const dueIn = this.dueIn(core);
+      if (this.current() !== core) return;
       if (this.sockets.size > 0 || dueIn === 0 || this.guard(() => core.wantsTick())) this.flush();
       else this.scheduleAlarm(dueIn);
     }

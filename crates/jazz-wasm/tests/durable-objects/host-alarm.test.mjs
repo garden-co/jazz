@@ -222,6 +222,21 @@ test("a reloaded object keeps the earlier alarm its previous load stored", async
   assert.equal(fixture.alarmAt(), undefined);
 });
 
+test("an alarm whose back-off throws still leaves an alarm", async (t) => {
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  const fixture = retryingHost(t);
+  await fixture.request(10_000);
+  assert.equal(fixture.alarmAt(), 11_000);
+  fixture.core.nextTickMs = () => {
+    throw new Error("back-off unreadable");
+  };
+
+  await fixture.fireAlarm(10_500);
+  assert.equal(fixture.alarmAt(), 11_500, "the idle interval");
+  assert.match(errors.join("\n"), /back-off unreadable/);
+});
+
 test("a core dropped by a trap in its back-off is not called again", async (t) => {
   t.mock.method(console, "error", () => {});
   const callsAfterDrop = [];
