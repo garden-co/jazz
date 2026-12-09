@@ -238,6 +238,15 @@ export function sourcePathFlags(buildWorkspace) {
   return `--remap-path-prefix=${path.resolve(buildWorkspace)}=${measurementWorkspace}`;
 }
 
+// RUSTFLAGS replaces the rustflags of .cargo/config.toml, so the cfgs that
+// config sets for shipped builds are repeated here; the benches then
+// measure the code that ships.
+export const shippedCfgFlags = `--cfg poly1305_backend="soft"`;
+
+export function rustflags(buildWorkspace) {
+  return `${sourcePathFlags(buildWorkspace)} ${shippedCfgFlags}`;
+}
+
 export function verifyMeasurementWorkspace(workspace) {
   assert.equal(workspace, measurementWorkspace, "measurement checkout path changed");
 }
@@ -364,7 +373,7 @@ async function checkExecutable(file, debug = false) {
 async function main() {
   const [action, workload] = process.argv.slice(2);
   if (action === "rustflags") {
-    console.log(sourcePathFlags(process.cwd()));
+    console.log(rustflags(process.cwd()));
     return;
   }
   if (action === "matrix") {

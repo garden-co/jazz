@@ -18,6 +18,8 @@ import {
   runArgs,
   runCommand,
   seal,
+  rustflags,
+  shippedCfgFlags,
   sourcePathFlags,
   suiteGroups,
   suiteWorkloads,
@@ -218,8 +220,18 @@ test("source remapping uses the exact measurement root and rejects checkout drif
       cwd: root,
       encoding: "utf8",
     }).trim(),
-    sourcePathFlags(root),
+    rustflags(root),
   );
+  assert.equal(rustflags(root), `${sourcePathFlags(root)} ${shippedCfgFlags}`);
+});
+
+test("rustflags repeat every cfg that .cargo/config.toml sets", async () => {
+  const config = await readFile(path.join(root, ".cargo/config.toml"), "utf8");
+  const cfgs = [...config.matchAll(/"--cfg",\s*'([^']+)'/g)].map((match) => match[1]);
+  assert.deepEqual(cfgs, ['poly1305_backend="soft"']);
+  for (const cfg of cfgs) {
+    assert.ok(rustflags(root).split(/\s+/).includes(cfg), `${cfg} missing from rustflags`);
+  }
 });
 
 test("timing shim adds only --timings to build, preserving all arguments", async () => {
