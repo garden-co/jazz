@@ -21,7 +21,7 @@ and list it in `app.json`, with its bundler plugin:
 
 - `JazzRelay` (C++, `cpp/`) is a Nitro hybrid object. Its `install(platform)` creates the same JSI foreground host that `jazz-rn` installs in React Native apps (`crates/jazz-rn/native/foreground-runtime.cpp`) over the relay's C ABI. It schedules JS work through Nitro's dispatcher instead of React Native's `CallInvoker`.
 - `JazzPlatform` provides the storage root and secure storage: C++/Objective-C on iOS (Application Support, Keychain, CommonCrypto); Kotlin on Android (`noBackupFilesDir`, values sealed with an Android Keystore AES-GCM key, `MessageDigest`).
-- `bundler.js` is a NitroUI bundler plugin. It replaces Jazz's browser runtime (`jazz-wasm`, OpenTelemetry) with a module that throws if loaded: NitroUI apps never load it, and OpenTelemetry's Node build can't be bundled. It also resolves React, NitroUI's packages and `jazz-nitro-ui` itself from the app, so only one copy of each is bundled and `jazz-tools` finds this module without declaring it.
+- `bundler.js` is a NitroUI bundler plugin. It replaces Jazz's browser runtime (`jazz-wasm`, OpenTelemetry) with a module that throws if loaded: NitroUI apps never load it, and OpenTelemetry's Node build can't be bundled. It also resolves React, NitroUI's packages and `jazz-nitro-ui` itself from the app, so only one copy of each is bundled and `jazz-tools` finds this module without declaring it. And it makes the app's entry import `jazz-tools/nitro-ui/globals` first, which installs the web globals Jazz uses that NitroUI's Hermes lacks (`structuredClone`, `AbortController`, `AbortSignal`) before any module that needs them loads.
 
 ## Building in this repository
 
