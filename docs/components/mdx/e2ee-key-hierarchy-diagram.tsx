@@ -1,5 +1,5 @@
 /**
- * The key hierarchy in the "Introducing E2EE in Jazz 2.0" post: each key
+ * The key hierarchy in the E2EE launch blog post: each key
  * unlocks the next, from device to encrypted column, with the server beside
  * them. Drawn in currentColor so it follows the site theme.
  */
