@@ -1669,6 +1669,13 @@ async fn main_loop(this: Rc<Encryption>) {
                                         (Vec::new(), Err(crate::spaces::offline()))
                                     }
                                 }
+                            } else if told_offline() {
+                                // Told offline as the check ended (its answer
+                                // and the notice in one turn): not started,
+                                // and due again with the next connection's
+                                // verification.
+                                verify = true;
+                                (Vec::new(), Ok(()))
                             } else {
                                 completion.await
                             }

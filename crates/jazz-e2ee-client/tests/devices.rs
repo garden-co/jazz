@@ -5278,6 +5278,112 @@ fn a_challenge_check_due_while_offline_waits_for_the_connection() {
     });
 }
 
+/// Alice's first device, active, with a runtime that is online and idle,
+/// and her second device's removal request at the authority, not yet seen
+/// by the runtime.
+fn removal_requested(server: &Db) -> (Device, Rc<Encryption>, Rc<Db>, Rc<E2eeClient>) {
+    let settings = EncryptionSettings::default();
+    let alice = account(0xa1);
+    let first = device(server, alice, memory(), 1, &settings);
+    first.status(server, &[]);
+    let second = device(server, alice, memory(), 2, &settings);
+    second.status(server, &[&first]);
+    approve(server, &first, &second);
+    assert_eq!(second.status(server, &[&first]), AccountStatus::Active);
+    let client = Rc::new(first.client);
+    let db = Rc::new(first.db);
+    let runtime = Encryption::new(
+        Built {
+            spaces: serde_json::json!({}),
+            client: client.clone(),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        db.clone(),
+    );
+    runtime.set_online(true);
+    drive(server, &[&db], async {
+        loop {
+            runtime.drive();
+            let state = runtime.state();
+            if state["status"] == "active" && state["stage"] == "idle" {
+                break;
+            }
+            futures::pending!();
+        }
+    });
+    drive(
+        server,
+        &[&second.db, &db],
+        second.client.request_removal(&second.db),
+    )
+    .unwrap();
+    (second, runtime, db, client)
+}
+
+/// Contract: when the account check's answer and the notice that the
+/// client is offline land in the same turn of the loop, the check ends
+/// with the answer, and the removal completion after it is not started
+/// (offline, its read would wait for the connection inside the loop): the
+/// app's delivery, called meanwhile, answers at once, and the completion
+/// is due again with the next connection.
+///
+/// ```text
+/// second ──request removal──► authority
+/// first's runtime: account check … its answer arrives; offline; the loop turns
+///   └─► check done, completion not started ──► app: keysDeliver answered
+/// ```
+#[test]
+fn a_removal_completion_is_not_started_when_offline_lands_with_the_check() {
+    within(|| {
+        // The turns the loop takes to finish the check, online.
+        let turns = {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (_second, runtime, db, _client) = removal_requested(&server);
+            let mut turns = None;
+            for turn in 1..=2_000 {
+                runtime.drive();
+                if runtime.state()["stage"] == "completing removal requests" {
+                    turns = Some(turn);
+                    break;
+                }
+                block_on(db.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+            runtime.stop();
+            turns.expect("the runtime completes the removal")
+        };
+
+        // The same again, told offline just before the turn that finishes
+        // the check.
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (_second, runtime, db, client) = removal_requested(&server);
+        for _ in 1..turns {
+            runtime.drive();
+            assert_eq!(runtime.state()["stage"], "verifying the account");
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        runtime.set_online(false);
+        runtime.drive();
+        let state = runtime.state();
+        assert_eq!(state["status"], "active", "{state}");
+        assert_ne!(
+            state["stage"], "verifying the account",
+            "the check ended: {state}"
+        );
+        assert!(state["error"].is_null(), "the check passed: {state}");
+
+        let answer = deliver_while_offline(&runtime, &db).unwrap();
+        assert_eq!(answer["failed"], 0, "{answer}");
+        assert!(
+            client.removal_completion_devices_for_test().is_empty(),
+            "no completion started"
+        );
+        runtime.stop();
+    });
+}
+
 /// Contract: when the runtime's completion of another device's removal
 /// request fails (here the random source refuses once, so its rotation
 /// fails), the runtime reports it and tries again after a wait, with no
