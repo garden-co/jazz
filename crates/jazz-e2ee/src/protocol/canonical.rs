@@ -156,6 +156,8 @@ pub(crate) enum Ref<'a> {
     Number(u64),
     /// A number written as a decimal string, as big integers are.
     Decimal(u64),
+    /// A value already encoded canonically, written as it is.
+    Encoded(&'a [u8]),
     String(&'a str),
     /// A byte string: encoded as an array of numbers.
     Bytes(&'a [u8]),
@@ -220,6 +222,7 @@ impl<'a> Ref<'a> {
                 out.push(b'"');
             }
             Self::String(value) => push_string(out, value),
+            Self::Encoded(bytes) => out.extend_from_slice(bytes),
             Self::Bytes(bytes) => {
                 out.reserve(bytes.len() * 4 + 2);
                 out.push(b'[');

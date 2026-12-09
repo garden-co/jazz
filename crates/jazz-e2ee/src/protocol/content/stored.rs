@@ -265,35 +265,141 @@ pub(super) fn prefix_hashes(
     successors: &[SpaceSuccessor],
     depths: impl ExactSizeIterator<Item = usize>,
 ) -> ProtocolResult<Vec<String>> {
-    let mut prefixes = Vec::with_capacity(depths.len());
     if depths.len() == 0 {
-        return Ok(prefixes);
+        return Ok(Vec::new());
     }
+    let (prefixes, _hashed_depth) =
+        hash_prefixes(&root.borrowed().encode()?, depths, |depth, hash| {
+            hash.update(successors[depth].borrowed().encode()?);
+            Ok(())
+        })?;
+    #[cfg(test)]
+    PREFIX_ROWS_ENCODED.set(PREFIX_ROWS_ENCODED.get() + _hashed_depth + 1);
+    Ok(prefixes)
+}
 
+/// `<lineage prefix hash>` at each of `depths`, ascending, from the root's
+/// encoding and `row`, which hashes the encoding of the successor at a
+/// depth (0 for the first). Returns how many successors were hashed.
+fn hash_prefixes(
+    root: &[u8],
+    depths: impl ExactSizeIterator<Item = usize>,
+    mut row: impl FnMut(usize, &mut Sha256) -> ProtocolResult<()>,
+) -> ProtocolResult<(Vec<String>, usize)> {
+    let mut prefixes = Vec::with_capacity(depths.len());
     // B(format, [root, [successors]]), with the closing brackets added
     // only to the copy we finalize at each held depth.
     let mut hash = Sha256::new();
     hash.update(b"[");
     hash.update(Value::string(PREFIX_FORMAT).encode()?);
     hash.update(b",[");
-    hash.update(root.borrowed().encode()?);
+    hash.update(root);
     hash.update(b",[");
     let mut hashed_depth = 0;
     for depth in depths {
-        for successor in &successors[hashed_depth..depth] {
+        while hashed_depth < depth {
             if hashed_depth > 0 {
                 hash.update(b",");
             }
-            hash.update(successor.borrowed().encode()?);
+            row(hashed_depth, &mut hash)?;
             hashed_depth += 1;
         }
         let mut prefix = hash.clone();
         prefix.update(b"]]]");
         prefixes.push(hex(&prefix.finalize()));
     }
-    #[cfg(test)]
-    PREFIX_ROWS_ENCODED.set(PREFIX_ROWS_ENCODED.get() + hashed_depth + 1);
-    Ok(prefixes)
+    Ok((prefixes, hashed_depth))
+}
+
+/// A lineage's root and successor rows, each encoded once, from which a
+/// seal writes the signed bytes, the prefix hashes and the document.
+pub(super) struct EncodedLineage {
+    root: Vec<u8>,
+    successors: Vec<Vec<u8>>,
+}
+
+impl EncodedLineage {
+    pub(super) fn new(root: &SpaceRoot, successors: &[SpaceSuccessor]) -> ProtocolResult<Self> {
+        Ok(Self {
+            root: root.borrowed().encode()?,
+            successors: successors
+                .iter()
+                .map(|row| row.borrowed().encode())
+                .collect::<ProtocolResult<_>>()?,
+        })
+    }
+
+    /// The lineage record of these rows, with `signature` if given.
+    pub(super) fn record<'a>(
+        &'a self,
+        binding: &'a Binding,
+        signature: Option<&'a [u8]>,
+    ) -> Ref<'a> {
+        lineage_value(
+            binding,
+            Ref::Encoded(&self.root),
+            self.successors
+                .iter()
+                .map(|row| Ref::Encoded(row))
+                .collect(),
+            signature,
+        )
+    }
+
+    /// [`LineageRecord::signed_bytes`] of these rows.
+    pub(super) fn signed_bytes(&self, binding: &Binding) -> ProtocolResult<Vec<u8>> {
+        canonical::framed_ref(LINEAGE_FORMAT, self.record(binding, None))
+    }
+
+    /// [`prefix_hashes`] of these rows.
+    pub(super) fn prefix_hashes(
+        &self,
+        depths: impl ExactSizeIterator<Item = usize>,
+    ) -> ProtocolResult<Vec<String>> {
+        hash_prefixes(&self.root, depths, |depth, hash| {
+            hash.update(&self.successors[depth]);
+            Ok(())
+        })
+        .map(|(prefixes, _)| prefixes)
+    }
+}
+
+/// The lineage record's value: what [`LineageRecord`] encodes and signs.
+fn lineage_value<'a>(
+    binding: &'a Binding,
+    root: Ref<'a>,
+    successors: Vec<Ref<'a>>,
+    signature: Option<&'a [u8]>,
+) -> Ref<'a> {
+    Ref::object(vec![
+        ("format", Some(Ref::string(LINEAGE_FORMAT))),
+        ("binding", Some(binding.borrowed())),
+        ("root", Some(root)),
+        ("successors", Some(Ref::Array(successors))),
+        ("signature", signature.map(Ref::bytes)),
+    ])
+}
+
+/// A held-key document's value: what [`HeldDocument::encode`] writes.
+pub(super) fn document_value<'a>(
+    revision: u64,
+    lineage: Ref<'a>,
+    keys: &'a [HeldKeyRecord],
+) -> ProtocolResult<Ref<'a>> {
+    if revision > MAX_SAFE_INTEGER {
+        return invalid("revision beyond the safe integer range");
+    }
+    Ok(Ref::object(vec![
+        ("format", Some(Ref::string(DOCUMENT_FORMAT))),
+        ("revision", Some(Ref::Number(revision))),
+        ("lineage", Some(lineage)),
+        (
+            "keys",
+            Some(Ref::Array(
+                keys.iter().map(|key| key.borrowed(true, true)).collect(),
+            )),
+        ),
+    ]))
 }
 
 /// What a record is bound to: `{ application: Dₐ(self), device: deviceId,
@@ -385,18 +491,12 @@ impl LineageRecord {
 
     /// [`Self::value`], borrowed: the same encoding without a node per byte.
     fn borrowed(&self, signature: bool) -> Ref<'_> {
-        Ref::object(vec![
-            ("format", Some(Ref::string(LINEAGE_FORMAT))),
-            ("binding", Some(self.binding.borrowed())),
-            ("root", Some(self.root.borrowed())),
-            (
-                "successors",
-                Some(Ref::Array(
-                    self.successors.iter().map(Row::borrowed).collect(),
-                )),
-            ),
-            ("signature", signature.then(|| Ref::bytes(&self.signature))),
-        ])
+        lineage_value(
+            &self.binding,
+            self.root.borrowed(),
+            self.successors.iter().map(Row::borrowed).collect(),
+            signature.then_some(self.signature.as_slice()),
+        )
     }
 
     /// `B(format, record without signature)`: the bytes the device signs.
@@ -613,24 +713,7 @@ pub struct HeldDocument {
 
 impl HeldDocument {
     pub fn encode(&self) -> ProtocolResult<Vec<u8>> {
-        if self.revision > MAX_SAFE_INTEGER {
-            return invalid("revision beyond the safe integer range");
-        }
-        Ref::object(vec![
-            ("format", Some(Ref::string(DOCUMENT_FORMAT))),
-            ("revision", Some(Ref::Number(self.revision))),
-            ("lineage", Some(self.lineage.borrowed(true))),
-            (
-                "keys",
-                Some(Ref::Array(
-                    self.keys
-                        .iter()
-                        .map(|key| key.borrowed(true, true))
-                        .collect(),
-                )),
-            ),
-        ])
-        .encode()
+        document_value(self.revision, self.lineage.borrowed(true), &self.keys)?.encode()
     }
 }
 
