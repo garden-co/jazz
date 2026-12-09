@@ -4,7 +4,12 @@ import { reportCredentialRefusal } from "../client.js";
 import type { JazzClient, AuthUpdate } from "../client.js";
 import { resolveClientInternalSessionSync } from "../client-session.js";
 import { getTrustedReservedSession, setTrustedReservedSession } from "../db-internal-session.js";
-import type { BrowserForegroundNodeLease, BrowserWorkerConnection } from "../runtime-source.js";
+import type {
+  BrowserForegroundNodeLease,
+  BrowserWorkerConnection,
+  BrowserWorkerConnectionContext,
+  EarlyBrowserWorkerConnection,
+} from "../runtime-source.js";
 import type { RemoteLinkState } from "../remote-link-state.js";
 import { CONNECTED, CONNECTING, offlineLink, type LinkStatus } from "../sync-status.js";
 import { reloadAfterStorageInvalidation } from "../browser-storage-invalidation.js";
@@ -99,6 +104,8 @@ export class BrowserConnectionManager extends ConnectionManager {
     host: DbForConnection,
     /** A lease whose acquisition already started the worker, in parallel with runtime loading. */
     private readonly earlyLease?: Promise<BrowserForegroundNodeLease>,
+    /** A worker connection started before the runtime loaded: the client adopts it if it matches. */
+    private earlyConnection?: EarlyBrowserWorkerConnection,
   ) {
     super(host);
   }
@@ -226,7 +233,7 @@ export class BrowserConnectionManager extends ConnectionManager {
     copyAccountConfigAdmission(this.host.config, workerConfig);
     setTrustedReservedSession(workerConfig, getTrustedReservedSession(this.host.config));
     let scope: BrowserConnectionScope;
-    const connection = this.host.runtimeSource.createBrowserWorkerConnection({
+    const context: BrowserWorkerConnectionContext = {
       config: workerConfig,
       schema: input.schema,
       client: input.client,
@@ -242,7 +249,15 @@ export class BrowserConnectionManager extends ConnectionManager {
       onStorageReset: (resetId) => this.beginStorageReset(scope, resetId),
       onStorageInvalidated: () => this.reloadAfterStorageInvalidation(connection),
       onNewerBuild: () => this.yieldToNewerBuild(connection),
-    });
+    };
+    // The first connection may already be under way (see `earlyConnection`);
+    // any later one, or one for another schema, connects here.
+    const early = this.earlyConnection;
+    this.earlyConnection = undefined;
+    const adopted =
+      early?.schemaKey === input.schemaKey ? early.adopt(context) : void early?.shutdown();
+    const connection: BrowserWorkerConnection =
+      adopted ?? this.host.runtimeSource.createBrowserWorkerConnection(context);
     scope = {
       connection,
       lease: this.foregroundNodeLease,
@@ -814,6 +829,10 @@ export class BrowserConnectionManager extends ConnectionManager {
     if (this.heldPatienceTimer !== null) clearTimeout(this.heldPatienceTimer);
     this.heldPatienceTimer = null;
     this.wakeReplacementWaiters();
+    // Started before the runtime and never adopted: nothing else holds it.
+    const early = this.earlyConnection;
+    this.earlyConnection = undefined;
+    void early?.shutdown();
     const connection = this.connection;
     const scope = this.connectionScope;
     const admissionError = this.connectionError;

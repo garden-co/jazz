@@ -27,7 +27,9 @@ import {
   type BrowserWorkerLifecycleTrace,
   type BrowserSharedWorkerConnectRequest,
   type BrowserSharedWorkerConnectResponse,
+  type BrowserSharedWorkerAttachRequest,
   type BrowserSharedWorkerBootstrapCancelRequest,
+  type BrowserSharedWorkerBootstrapLivenessRequest,
   type BrowserDeleteStoreRequest,
   type BrowserDeleteStoreResponse,
   type BrowserWorkerInitOptions,
@@ -470,6 +472,9 @@ function attachBootstrapPort(
   let operationStarted = false;
   let runtimeAdmission = false;
   const parentLifetime = new AbortController();
+  // A tab that connected before its runtime existed asks to attach here.
+  let askToAttach!: () => void;
+  const attachAsked = new Promise<void>((resolve) => (askToAttach = resolve));
   // A vanished page or iframe may never deliver a close message. Probe-only
   // ports remain unclaimed; starting runtime admission or lease allocation
   // clears this timer and uses that operation's own cancellation protocol.
@@ -497,6 +502,8 @@ function attachBootstrapPort(
   function onBootstrapMessage(
     messageEvent: MessageEvent<
       | BrowserSharedWorkerConnectRequest
+      | BrowserSharedWorkerAttachRequest
+      | BrowserSharedWorkerBootstrapLivenessRequest
       | BrowserSharedWorkerBootstrapCancelRequest
       | BrowserForegroundNodeLeaseProbeRequest
       | BrowserForegroundNodeLeaseAcquireRequest
@@ -512,6 +519,25 @@ function attachBootstrapPort(
       post(port, { type: "runtime-bootstrap-cancelled" });
       detachBootstrapListeners();
       finishBootstrap();
+      return;
+    }
+    if (message?.type === "attach-runtime" && runtimeAdmission) {
+      askToAttach();
+      return;
+    }
+    if (message?.type === "bootstrap-liveness-lock" && runtimeAdmission) {
+      // The page went away before it attached: fence the admission as a
+      // cancel does. Attaching (which detaches these listeners) or a cancel
+      // stops the watch.
+      const locks = (globalThis.navigator as Navigator | undefined)?.locks;
+      locks
+        ?.request(message.name, { signal: parentLifetime.signal }, () => {
+          if (bootstrapFinished) return;
+          parentLifetime.abort();
+          detachBootstrapListeners();
+          finishBootstrap();
+        })
+        .catch(() => undefined);
       return;
     }
     if (operationStarted) return;
@@ -606,10 +632,16 @@ function attachBootstrapPort(
         message.options.authSessionKey,
       );
       post(port, { type: "worker-alive" });
-      void connectTab(port, message, parentLifetime.signal, () => {
-        detachBootstrapListeners();
-        finishBootstrap();
-      });
+      void connectTab(
+        port,
+        message,
+        parentLifetime.signal,
+        () => {
+          detachBootstrapListeners();
+          finishBootstrap();
+        },
+        message.attachWhenAsked ? attachAsked : null,
+      );
     } else {
       detachBootstrapListeners();
       if (probedLeaseAttemptId !== null && message.attemptId !== probedLeaseAttemptId) {
@@ -1059,6 +1091,8 @@ async function connectTab(
   message: BrowserSharedWorkerConnectRequest,
   signal: AbortSignal,
   finishBootstrap: () => void,
+  /** Set when the tab connected before its runtime existed: resolves when it asks to attach. */
+  attachAsked: Promise<void> | null = null,
 ): Promise<void> {
   const claim = Symbol("runtime-admission");
   let claimedContext: RuntimeContext | undefined;
@@ -1152,6 +1186,30 @@ async function connectTab(
       return configureServer(context, message.options);
     });
     assertAdmission();
+    if (attachAsked) {
+      const admitted = context;
+      // The store is open and this tab admitted: dial the server now, as
+      // the tab's first message would, so the link is up when the tab's
+      // runtime comes. The claim stays held meanwhile, as for a connect in
+      // flight: the context is not released, and another sign-in or build
+      // is refused just as while this tab connects.
+      await enqueueTransportTransition(admitted, () => {
+        assertAdmission();
+        if (!admitted.explicitlyDisconnected) ensureServerConnection(admitted);
+      });
+      assertAdmission();
+      post(port, { type: "runtime-prepared" });
+      await new Promise<void>((resolve, reject) => {
+        const aborted = () => reject(signal.reason);
+        if (signal.aborted) return aborted();
+        signal.addEventListener("abort", aborted, { once: true });
+        void attachAsked.then(() => {
+          signal.removeEventListener("abort", aborted);
+          resolve();
+        });
+      });
+      assertAdmission();
+    }
     // No await between the final fence, peer publication and listener handoff.
     attachTab(context, message.tabId, port, message.options.author);
     releaseClaim();
