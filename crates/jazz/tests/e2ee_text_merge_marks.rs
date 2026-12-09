@@ -349,7 +349,7 @@ impl Net {
                     ..
                 } => Some(as_written.len()),
                 // A fate that settles marks travels with them (SPEC 8 §8.3).
-                SyncMessage::MergeRows { fates, .. } => {
+                SyncMessage::Rows { fates, .. } => {
                     fates.iter().find_map(|(_, outcome, _)| match outcome {
                         Outcome::Accepted { as_written, .. } => Some(as_written.len()),
                         _ => None,
@@ -1589,7 +1589,7 @@ fn an_inherited_cell_ships_with_its_copy_row_and_the_base_mark() {
     let merges = net.core.stored_column_for_test(MERGE_RESOLUTIONS, "id").0;
     let received = net.logs[0].1.borrow();
     let carried = received.iter().any(|message| {
-        let SyncMessage::MergeRows {
+        let SyncMessage::Rows {
             images,
             merges: annotations,
             ..

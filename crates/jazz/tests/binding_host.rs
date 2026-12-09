@@ -981,6 +981,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     use jazz::db::{FrameJoiner, Image, SyncCell, SyncMessage, encode_frames};
     let image = |n: u8| Image {
         written: None,
+        floor: None,
+        purged: false,
         table: "todos".into(),
         id: [n; 16],
         key: Vec::new(),
@@ -993,6 +995,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let frames = encode_frames(SyncMessage::Rows {
         images: images.clone(),
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     })
     .unwrap();
     assert!(frames.len() > 1);
@@ -1017,6 +1021,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let small = SyncMessage::Rows {
         images: vec![image(1)],
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     };
     assert_eq!(
         encode_frames(small.clone()).unwrap(),

@@ -111,7 +111,7 @@ pub use sync::{
     Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
     WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
     WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
-    duplex, encode_frames, validate_frame_batch_for_corpus,
+    duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
