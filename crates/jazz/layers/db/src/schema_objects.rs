@@ -3,9 +3,13 @@
 //!
 //! SQLite keeps no index on `sqlite_master`, so every statement reading it
 //! visits every table, index and trigger the store holds, and a Durable
-//! Object bills each of those rows. `PRAGMA table_list(name)` and
-//! `PRAGMA index_info(name)` look a name up in SQLite's in-memory schema
-//! instead, and visit no stored row. Durable Objects allow both.
+//! Object bills each of those rows. The pragma functions
+//! `pragma_table_list(name)`, `pragma_index_info(name)` and
+//! `pragma_index_list(table)` look a name up in SQLite's in-memory schema
+//! instead, visiting no stored row: a Durable Object bills only the rows
+//! they return (0 or 1 for a name). Durable Objects allow them, and as
+//! functions they take a bound name and fit the typed read every host
+//! wraps a query in (a plain `PRAGMA` does not).
 //!
 //! Each answer is asked again, never kept: the pragmas see DDL from
 //! earlier in the same transaction and forget it on rollback, and they see
@@ -19,24 +23,20 @@ use crate::options::Error;
 use crate::storage::{SqlConnection, Storage};
 use crate::values::storage;
 
-/// `name` as an SQL string literal. The plain `PRAGMA name(arg)` form binds
-/// no parameters, so the argument is written into the statement.
-fn literal(name: &str) -> String {
-    format!("'{}'", name.replace('\'', "''"))
-}
-
-/// The type `PRAGMA table_list` gives table or view `name` of the main
+/// The type `pragma_table_list` gives table or view `name` of the main
 /// schema (`table`, `view`, `virtual` or `shadow`), if there is one.
 pub(crate) async fn table_kind<Driver: SqlConnection>(
     conn: &Storage<Driver>,
     name: &str,
 ) -> Result<Option<String>, Error> {
     let kinds: Vec<String> = (async {
-        let mut statement =
-            conn.prepare(&format!("PRAGMA main.table_list({})", literal(name)), false)?;
+        let mut statement = conn.prepare(
+            "SELECT type FROM pragma_table_list(?1) WHERE schema = 'main'",
+            true,
+        )?;
         {
             statement
-                .query_map([], |row| row.get(2))
+                .query_map([name], |row| row.get(0))
                 .await?
                 .collect::<_>()
                 .await
@@ -55,7 +55,7 @@ pub(crate) async fn has_table<Driver: SqlConnection>(
     Ok(table_kind(conn, name).await?.as_deref() == Some("table"))
 }
 
-/// Whether index `name` is in the main schema. Asks `PRAGMA index_info`,
+/// Whether index `name` is in the main schema. Asks `pragma_index_info`,
 /// which also answers for a `WITHOUT ROWID` table's primary key: a table
 /// of that name is not an index.
 pub(crate) async fn has_index<Driver: SqlConnection>(
@@ -67,10 +67,10 @@ pub(crate) async fn has_index<Driver: SqlConnection>(
     }
     let columns: Vec<i64> = (async {
         let mut statement =
-            conn.prepare(&format!("PRAGMA main.index_info({})", literal(name)), false)?;
+            conn.prepare("SELECT seqno FROM pragma_index_info(?1, 'main')", true)?;
         {
             statement
-                .query_map([], |row| {
+                .query_map([name], |row| {
                     let seqno: i64 = row.get(0)?;
                     Ok(seqno)
                 })
@@ -90,13 +90,10 @@ pub(crate) async fn indexes_of<Driver: SqlConnection>(
     table: &str,
 ) -> Result<Vec<String>, Error> {
     (async {
-        let mut statement = conn.prepare(
-            &format!("PRAGMA main.index_list({})", literal(table)),
-            false,
-        )?;
+        let mut statement = conn.prepare("SELECT name FROM pragma_index_list(?1, 'main')", true)?;
         {
             statement
-                .query_map([], |row| row.get(1))
+                .query_map([table], |row| row.get(0))
                 .await?
                 .collect::<_>()
                 .await

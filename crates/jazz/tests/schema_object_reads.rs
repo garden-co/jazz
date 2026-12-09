@@ -130,7 +130,7 @@ struct Costs {
     objects: i64,
     fresh_open: Vec<String>,
     reopen: Vec<String>,
-    /// Schema pragmas the reopen asked: no rows billed, recorded only.
+    /// Schema pragma functions the reopen asked: each bills only the rows it returns (0 or 1), recorded only.
     reopen_pragmas: usize,
     thin_writes: Vec<String>,
     served_reads: Vec<String>,
@@ -252,7 +252,7 @@ fn a_core_reads_sqlite_master_a_fixed_number_of_times() {
         report("fresh open", costs.objects, &costs.fresh_open);
         report("reopen", costs.objects, &costs.reopen);
         eprintln!(
-            "  reopen: {} schema pragmas (no rows)",
+            "  reopen: {} schema pragmas (each bills only the rows it returns)",
             costs.reopen_pragmas
         );
         report("thin writes", costs.objects, &costs.thin_writes);
