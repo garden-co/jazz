@@ -66,6 +66,23 @@ test("drops only the legacy mangling hash from function names", () => {
   assert.ok(WebAssembly.validate(stripSymbolHashes(before)));
 });
 
+test("drops v0 crate disambiguators and keeps repeat markers", () => {
+  const before = moduleWithNames([
+    "<jazz_db[405d24ad9e1d6810]::db::Db>::insert::{closure#0}",
+    "<rusqlite[b6695afde5fe1697]::Connection as jazz_db[5d24ad9e1d68100]::Conn>::run[1]",
+    "core::ptr::drop_in_place::<[u8; 32usize]>",
+    "not_a_crate[abc]::f",
+  ]);
+  const after = moduleWithNames([
+    "<jazz_db::db::Db>::insert::{closure#0}",
+    "<rusqlite::Connection as jazz_db::Conn>::run[1]",
+    "core::ptr::drop_in_place::<[u8; 32usize]>",
+    "not_a_crate[abc]::f",
+  ]);
+  assert.deepEqual(stripSymbolHashes(before), after);
+  assert.ok(WebAssembly.validate(stripSymbolHashes(before)));
+});
+
 test("leaves a module without hashes byte-identical", () => {
   const module = moduleWithNames(["a", "b::c"]);
   assert.deepEqual(stripSymbolHashes(module), module);
