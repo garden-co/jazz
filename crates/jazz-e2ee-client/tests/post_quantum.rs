@@ -812,11 +812,14 @@ fn a_counting_key_that_is_not_the_devices_own_is_reported() {
 
 /// Contract: under `refuse`, a device that had not published its keys
 /// before the cut is frozen: it reports `device-frozen` once, so the app can
-/// say so, and writes no key rows that would never count.
+/// say so, and writes no key rows that would never count. The core's key
+/// counts show it unpublished but not unverified, even with a post-quantum
+/// key row for it after the cut.
 ///
 /// ```text
 /// old device (classical) ──enrol──► server
 /// stage refuse ──► laptop (same device, upgraded) ──read, read──► one device-frozen, no key rows
+/// X-Wing row for it after the cut ──► counts (1, 0, 0)
 /// ```
 #[test]
 fn a_frozen_device_reports_it() {
@@ -861,7 +864,59 @@ fn a_frozen_device_reports_it() {
     );
     assert_eq!(
         &*reports.borrow(),
-        &[Report::DeviceFrozen { device_id: id }]
+        &[Report::DeviceFrozen {
+            device_id: id.clone()
+        }]
+    );
+
+    // A post-quantum key row for it after the cut never counts, as the
+    // device is frozen: the core's counts show it unpublished, and not
+    // unverified (that is for rows that should have counted).
+    let row = std::collections::BTreeMap::from([
+        (
+            "accountId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&account_id(alice)).unwrap()),
+        ),
+        ("subjectKind".to_owned(), text("device")),
+        (
+            "subjectId".to_owned(),
+            jazz::records::Value::Uuid(uuid::Uuid::parse_str(&id).unwrap()),
+        ),
+        ("mechanism".to_owned(), text(xwing::MECHANISM.id)),
+        ("version".to_owned(), jazz::records::Value::I64(1)),
+        (
+            "commitment".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 1216]),
+        ),
+        (
+            "signature".to_owned(),
+            jazz::records::Value::Bytes(vec![0u8; 64]),
+        ),
+    ]);
+    jazz::db::block_on(
+        laptop
+            .db
+            .insert("__e2ee_commitments", row, Default::default()),
+    )
+    .unwrap();
+    pump(&server, &laptop.db);
+    assert_eq!(key_rows(&server, "device"), 1);
+    let counts = jazz_server::portable::encryption_key_counts::device_key_counts(
+        &server,
+        &app_id().as_object_id().uuid().to_string(),
+        ENVIRONMENT,
+        &jazz_server::portable::encryption_settings::EncryptionSettings {
+            classical_keys: jazz_server::portable::encryption_settings::ClassicalKeys::Refuse,
+            unpublished_from: Some(cut),
+            refuse_from: Some(cut),
+            earlier: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (counts.total, counts.published, counts.unverified),
+        (1, 0, 0),
+        "the frozen device is unpublished, not unverified"
     );
 }
 
@@ -1525,15 +1580,124 @@ fn an_unapproved_device_cannot_hide_an_unpublished_one_from_key_counts() {
     );
 }
 
-/// Contract: the core's key counts replay the same public ledger a client
-/// replays. After an approval, a recovery root, key rows, a removal and a
-/// stricter stage, the ledger the core builds from its rows equals the one
-/// the client read, row for row (the cut aside).
+/// Contract: an account the core cannot replay (here a root of a ledger
+/// version no client knows) counts every device its roots and
+/// approvals name, and none as published, though both devices published
+/// their post-quantum keys: more devices unpublished, never fewer.
 ///
 /// ```text
-/// laptop (root) ── approves phone, registers a recovery root ── removes phone
+/// laptop (root) + phone, both published ──► counts (2, 2, 0)
+/// a root of an unknown ledger version ──► counts (2, 0, 2)
+/// ```
+#[test]
+fn an_account_the_core_cannot_replay_counts_no_device_as_published() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xd6);
+    let open = |node: u8| {
+        let device = Device::open(
+            &server,
+            alice,
+            Rc::new(MemoryStore::new()),
+            node,
+            EncryptionSettings::default(),
+        );
+        pump(&server, &device.db);
+        device
+    };
+    let laptop = open(1);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let phone = open(2);
+    phone.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &phone);
+    assert_eq!(phone.status(&server, &[&laptop]), AccountStatus::Active);
+    assert_eq!(key_counts(&server, ENVIRONMENT), (2, 2, 0));
+
+    // A second root of the account in a ledger version no client knows.
+    let root = laptop
+        .client
+        .with_account(|account| account.state.root.row.clone())
+        .unwrap();
+    let uuid = |id: &str| jazz::records::Value::Uuid(uuid::Uuid::parse_str(id).unwrap());
+    let cells = std::collections::BTreeMap::from([
+        ("ledgerVersion".to_owned(), jazz::records::Value::I64(999)),
+        ("generation".to_owned(), jazz::records::Value::I64(0)),
+        ("accountId".to_owned(), uuid(&root.account_id)),
+        ("deviceId".to_owned(), uuid(&root.device_id)),
+        ("epochId".to_owned(), uuid(&root.epoch_id)),
+        ("kind".to_owned(), text(root.kind.as_str())),
+        (
+            "deviceAccountPublicKey".to_owned(),
+            jazz::records::Value::Nullable(None),
+        ),
+        (
+            "deviceAccountSignature".to_owned(),
+            jazz::records::Value::Nullable(None),
+        ),
+    ]);
+    jazz::db::block_on(server.insert("__e2ee_account_roots", cells, Default::default())).unwrap();
+    assert_eq!(
+        key_counts(&server, ENVIRONMENT),
+        (2, 0, 2),
+        "both devices counted, neither as published"
+    );
+}
+
+/// The core's public ledger for `client`'s account, asserted equal row for
+/// row to the one `client` read (the cut aside), and returned.
+fn assert_core_ledger_matches(
+    server: &Db,
+    client: &jazz_e2ee_client::E2eeClient,
+) -> jazz_e2ee::protocol::account::ledger::PublicAccountLedger {
+    let sorted = |mut ledger: jazz_e2ee::protocol::account::ledger::PublicAccountLedger| {
+        macro_rules! by_position {
+            ($($field:ident),*) => {
+                $(ledger.$field.sort_by(|a, b| {
+                    (a.position, format!("{:?}", a.row)).cmp(&(b.position, format!("{:?}", b.row)))
+                });)*
+            };
+        }
+        by_position!(
+            roots,
+            keys,
+            approvals,
+            successors,
+            recovery_roots,
+            account_keys,
+            removal_requests,
+            commitments
+        );
+        ledger.through = jazz_e2ee::protocol::Position(0);
+        ledger
+    };
+    let client = client
+        .with_account(|account| account.public.clone())
+        .unwrap();
+    let core = jazz_server::portable::encryption_key_counts::public_ledgers(server)
+        .unwrap()
+        .into_iter()
+        .find(|ledger| ledger.account_id == client.account_id)
+        .unwrap();
+    let (core, client) = (sorted(core), sorted(client));
+    assert_eq!(core, client);
+    core
+}
+
+/// Contract: the core's key counts replay the same public ledger a client
+/// replays, decoding every kind of public row as the client does. An app
+/// account with approvals (one a recovery root signed), a recovery root,
+/// key rows, a removal request, a removal and a stricter stage, and a
+/// device account's start: the ledger the core builds from its rows
+/// equals the one the client read, row for row (the cut aside), and every
+/// kind of row is in one of them.
+///
+/// ```text
+/// laptop (root) ── approves phone and tablet, registers a recovery root
+/// tablet ── requests its removal; laptop removes phone
+/// spare ── recovers with the secret (an approval the recovery root signs)
 /// core ──stage: unpublished-only──► laptop reads again
 /// core's public ledger == laptop's public ledger
+/// lena (device account) ── starts ── core's ledger == lena's
 /// ```
 #[test]
 fn the_cores_public_ledgers_match_the_clients() {
@@ -1556,6 +1720,10 @@ fn the_cores_public_ledgers_match_the_clients() {
     let phone = open(2);
     phone.status(&server, &[&laptop]);
     approve_device(&server, &laptop, &phone);
+    let tablet = open(3);
+    tablet.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &tablet);
+    assert_eq!(tablet.status(&server, &[&laptop]), AccountStatus::Active);
     let secret = RecoverySecret::from_bytes([0x5a; 32]);
     drive(
         &server,
@@ -1565,10 +1733,27 @@ fn the_cores_public_ledgers_match_the_clients() {
     .unwrap();
     drive(
         &server,
+        &[&tablet.db, &laptop.db],
+        tablet.client.request_removal(&tablet.db),
+    )
+    .unwrap();
+    drive(
+        &server,
         &[&laptop.db],
         laptop.client.remove_device(&laptop.db, &phone.id()),
     )
     .unwrap();
+    let spare = open(4);
+    spare.status(&server, &[&laptop]);
+    assert_eq!(
+        drive(
+            &server,
+            &[&spare.db, &laptop.db],
+            spare.client.recover_device(&spare.db, &secret),
+        )
+        .unwrap(),
+        AccountStatus::Active
+    );
     let cut = server.accepted_through();
     server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
     pump(&server, &laptop.db);
@@ -1576,37 +1761,63 @@ fn the_cores_public_ledgers_match_the_clients() {
     laptop.status(&server, &[]);
     assert!(count(&server, "__e2ee_account_successors") >= 1);
 
-    let sorted = |mut ledger: jazz_e2ee::protocol::account::ledger::PublicAccountLedger| {
-        macro_rules! by_position {
-            ($($field:ident),*) => {
-                $(ledger.$field.sort_by(|a, b| {
-                    (a.position, format!("{:?}", a.row)).cmp(&(b.position, format!("{:?}", b.row)))
-                });)*
-            };
-        }
-        by_position!(
-            roots,
-            keys,
-            approvals,
-            successors,
-            recovery_roots,
-            account_keys,
-            removal_requests,
-            commitments
-        );
-        ledger.through = jazz_e2ee::protocol::Position(0);
+    let ledger = assert_core_ledger_matches(&server, &laptop.client);
+    macro_rules! present {
+        ($($field:ident),*) => {
+            $(assert!(!ledger.$field.is_empty(), concat!("no ", stringify!($field)));)*
+        };
+    }
+    present!(
+        roots,
+        keys,
+        approvals,
+        successors,
+        recovery_roots,
+        account_keys,
+        removal_requests,
+        commitments
+    );
+    assert!(
         ledger
-    };
-    let client = laptop
-        .client
-        .with_account(|account| account.public.clone())
-        .unwrap();
-    let core = jazz_server::portable::encryption_key_counts::public_ledgers(&server)
-        .unwrap()
-        .into_iter()
-        .find(|ledger| ledger.account_id == account_id(alice))
-        .unwrap();
-    assert_eq!(sorted(core), sorted(client));
+            .approvals
+            .iter()
+            .any(|approval| approval.row.recovery_root_id.is_some()
+                && approval.row.recovery_signature.is_some()),
+        "an approval the recovery root signed"
+    );
+
+    // A device account's start: its root is of the device-account kind.
+    let (lena, identity) = device_account(0x5d);
+    let lena_secret = RecoverySecret::from_bytes([0x5d; 32]);
+    let client = open_account(
+        Rc::new(MemoryStore::new()),
+        lena,
+        EncryptionSettings::default(),
+        Some(identity),
+    );
+    let (db, _link) = session(
+        &client,
+        &server,
+        lena,
+        &EncryptionSettings::default(),
+        5,
+        None,
+    );
+    assert_eq!(
+        drive(
+            &server,
+            &[&db],
+            client.start_device_account(&db, &lena_secret)
+        )
+        .unwrap(),
+        AccountStatus::Active
+    );
+    let ledger = assert_core_ledger_matches(&server, &client);
+    assert!(
+        ledger.roots.iter().any(|root| root.row.kind
+            == jazz_e2ee::protocol::records::account::AccountKind::DeviceAccount),
+        "a device-account root"
+    );
 }
 
 /// Contract: a client whose upstream negotiated the stage but has not sent
