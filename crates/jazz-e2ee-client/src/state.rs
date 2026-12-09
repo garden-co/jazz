@@ -961,6 +961,24 @@ pub(crate) struct MemberWatch {
     #[cfg(any(test, feature = "testing"))]
     pub work: Vec<(&'static str, SpaceAddress)>,
     pub by_account: BTreeMap<(&'static str, String), BTreeSet<SpaceAddress>>,
+    /// What [`Self::by_account`] was last built from: each watched space
+    /// with its members, holders and waiting accounts. A refresh whose
+    /// watched spaces and accounts are the same keeps it as built.
+    pub by_account_inputs: Option<BTreeMap<SpaceAddress, WatchedAccounts>>,
+    /// The accounts of [`Self::by_account`], one set per watched account
+    /// table, in the order of the account watch's tables.
+    pub accounts_by_table: std::rc::Rc<[BTreeSet<String>; 3]>,
+}
+
+/// A watched space's members, holders and waiting accounts, as
+/// [`WatchedMembers`] keeps them.
+pub(crate) type WatchedAccounts = [BTreeSet<String>; 3];
+
+impl WatchedMembers {
+    /// Its members, holders and waiting accounts, in that order.
+    pub(crate) fn accounts(&self) -> [&BTreeSet<String>; 3] {
+        [&self.members, &self.holders, &self.waiting]
+    }
 }
 
 /// The rest of a rotation this device made: the members it still delivers
