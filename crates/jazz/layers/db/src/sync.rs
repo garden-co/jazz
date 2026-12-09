@@ -21619,4 +21619,70 @@ mod tests {
         assert_eq!(stored(carol), Some(carol_code));
         assert_eq!(block_on(store.node_code(bob)).unwrap(), bob_code);
     }
+
+    /// Alice's tab (a thin runtime that bounds its resends) writes on the
+    /// authority inside a transaction that rolls back after the write
+    /// created `_jazz_origin_entries`; then her old tab (an unmarked node)
+    /// writes. The rollback undid the table, so the old tab's write must
+    /// not take the table's creation as still known: it would read entries
+    /// from a table that is gone and fail with "no such table".
+    ///
+    /// A unit test: no public call rolls back after the entry is noted
+    /// (it is the last step of a thin write's scope), so this drives the
+    /// store's own scope and returns an error from it.
+    ///
+    /// ```text
+    /// scope: tab's bounded entry -> CREATE _jazz_origin_entries, roll back
+    /// old tab's entry            -> no table, nothing to prune, no error
+    /// ```
+    #[test]
+    fn a_rolled_back_origin_entry_table_is_not_taken_as_created() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use jazz_model::model::public_schema::SchemaBuilder;
+
+        let schema = crate::schema::JazzSchema::new(&SchemaBuilder::new().build()).unwrap();
+        let core = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let store = core.inner.as_ref();
+        let alice = AuthorSubject::for_test_bytes([1; 16]);
+        // A client node marked as bounding its resends (`jzRB`, version 8).
+        let mut tab = [0x7c; 16];
+        tab[..4].copy_from_slice(b"jzRB");
+        tab[6] = 0x8c;
+        tab[8] = 0xbc;
+        let tab = super::origin_node(&alice, tab);
+        let old_tab = super::origin_node(&alice, [0x7f; 16]);
+        assert!(super::is_bounded_origin_node(tab));
+        assert!(!super::is_bounded_origin_node(old_tab));
+        let on_disk = || -> bool {
+            block_on(store.conn.query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE name = '_jazz_origin_entries'",
+                [],
+                |r| r.get(0),
+            ))
+            .unwrap()
+        };
+
+        let undone = block_on(store.conn.db_scope("w", async || {
+            store.note_origin_entry(tab, 1, true).await?;
+            assert!(on_disk());
+            Err::<(), _>(Error::new(
+                ErrorCode::Storage,
+                "the write fails after its entry",
+            ))
+        }));
+        assert!(undone.is_err());
+        assert!(!on_disk(), "the scope rolled the table's creation back");
+
+        block_on(store.note_origin_entry(old_tab, 1, false))
+            .expect("the old tab's entry is noted without the rolled-back table");
+    }
 }
