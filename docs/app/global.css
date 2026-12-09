@@ -1453,11 +1453,22 @@ nav.astryx-side-nav .astryx-side-nav-item {
 
 .wrapped-stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  /* Six stats: two rows of three, three of two on tablets, one column on phones. */
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 2px;
   margin-top: var(--spacing-10);
   border: 2px solid rgb(255 255 255 / 0.25);
   background-color: rgb(255 255 255 / 0.25);
+}
+@media (max-width: 1023px) {
+  .wrapped-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 479px) {
+  .wrapped-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .wrapped-stat {
   display: grid;
