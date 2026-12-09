@@ -97,10 +97,12 @@ pub use crate::protocol::{EarlierEncryptionStage, EncryptionStage, EncryptionSta
 use crate::result_tree::{ResultNode, ResultRelation, ResultTree};
 pub use crate::values::CurrentRow;
 use crate::values::{
-    AuthorKey, STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, author_key,
-    cell_from_sql, column_from_sql, quote, storage, to_sql, unsupported,
+    AuthorKey, STATE_AS_SENT, STATE_DELETED, STATE_HISTORY_DROPPED, STATE_NO_CONTENT, STATE_PURGED,
+    Schema, Sql, Table, author_key, cell_from_sql, column_from_sql, quote, storage, to_sql,
+    unsupported,
 };
-pub use row_history::{HistoryTruncation, MAX_TRUNCATED_ROWS};
+use row_history::row_erased;
+pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
@@ -2214,6 +2216,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
+        // beta.8 recorded truncated rows in `_jazz_row_history`; nothing
+        // reads it since truncations write a version of their own.
+        conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
+            .await
+            .map_err(storage)?;
         let withheld: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_jazz_withheld'",
@@ -2419,7 +2426,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 non_durable: Default::default(),
                 pins_required: Default::default(),
                 pruned_txs: std::cell::Cell::new(None),
-                row_history: std::cell::Cell::new(None),
                 reopenable,
                 seed_floor: Default::default(),
                 slow: Default::default(),
@@ -10130,7 +10136,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             "_base = NULL, _touched = NULL".to_owned(),
             format!(
                 "_state = (CASE WHEN _clock = ?1 THEN _state & {no_content} ELSE {no_content} END) \
-                 | {deletion}"
+                 | {deletion} | (_state & {STATE_HISTORY_DROPPED})"
             ),
         ];
         for (name, value) in cells {
@@ -10236,6 +10242,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let cells = self.merged_cells(table, row, None, None, cells).await?;
         self.refuse_withheld(table, row, &key).await?;
         match self.existing(&table.stored, row, &key).await? {
+            Some((_, true)) if self.purged(&table.stored, row, &key).await? => {
+                return Err(row_erased(&table_name.to_string(), row));
+            }
             Some((_, true)) => return Err(row_already_deleted(row)),
             Some((_, false)) => return Err(row_already_exists(row)),
             None => {}
@@ -10429,6 +10438,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 unreadable_target(verb, &table.name)
             });
         }
+        if self.purged(&table.stored, row, key).await? {
+            return Ok(row_erased(&table.name.to_string(), row));
+        }
         Ok(row_already_deleted(row))
     }
 
@@ -10518,6 +10530,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let table_name = &write.source.name;
         self.validate_write_cells(write, &cells)?;
         let located = self.locate(table, row, target).await?;
+        // An erased row is never written again, merged edits and upserts
+        // included (SPEC 4 §4.11).
+        if let Located::Row {
+            deleted: true, key, ..
+        } = &located
+            && self.purged(&table.stored, row, key).await?
+        {
+            return Err(self
+                .refuse_deleted(&write.policies, &write.source, row, key, &who, verb)
+                .await?);
+        }
         // A system table's rows are never updated, by any writer: the
         // system, trusted backends and sessions alike, before any policy.
         if jazz_model::schema::is_system_table(table_name)
@@ -10820,7 +10843,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             Ok(())
         };
-        match self.locate(table, row, target).await? {
+        let located = self.locate(table, row, target).await?;
+        // A merged delete of an erased row is refused too: it is never
+        // written again (SPEC 4 §4.11).
+        if let Located::Row {
+            deleted: true, key, ..
+        } = &located
+            && self.purged(&table.stored, row, key).await?
+        {
+            return Err(self
+                .refuse_deleted(&write.policies, &write.source, row, key, &who, "DELETE")
+                .await?);
+        }
+        match located {
             Located::Row {
                 key,
                 deleted: false,
@@ -10938,6 +10973,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             Located::Row { .. } | Located::Inherited { .. } => return Err(row_not_deleted(row)),
         };
+        // An erased row is never revived (SPEC 4 §4.11).
+        if self.purged(&table.stored, row, &key).await? {
+            return Err(self
+                .refuse_deleted(&write.policies, &write.source, row, &key, &who, "RESTORE")
+                .await?);
+        }
         self.snapshot(prune, table, row, &key, seq).await?;
         let mut cells = BTreeMap::new();
         if let Some(content) = &content {
@@ -12147,9 +12188,6 @@ struct Store<
     /// Whether `_jazz_pruned_txs` exists, as last read (see
     /// `sync::has_pruned_txs`).
     pruned_txs: std::cell::Cell<Option<sync::Known>>,
-    /// Whether `_jazz_row_history` exists, as last read (see
-    /// `row_history::Store::has_row_history`).
-    row_history: std::cell::Cell<Option<sync::Known>>,
     /// Sessions the server ended, with why, until the host takes them
     /// ([`Db::take_closed_subscribers`]). Kept only for a host that does
     /// ([`Db::track_closed_subscribers`]), so that one which never takes
