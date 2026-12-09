@@ -5,7 +5,8 @@
 //! visits every table, index and trigger the store holds, and a Durable
 //! Object bills each of those rows. The pragmas `table_list`, `index_info`
 //! and `index_list` look a name up in SQLite's in-memory schema instead,
-//! and visit no stored row.
+//! and visit no stored row: a Durable Object bills only the rows they
+//! answer, one for a name found and none for a miss.
 //!
 //! They are asked as table-valued functions (`SELECT … FROM
 //! pragma_table_list(?1)`), never as `PRAGMA` statements: the name is a

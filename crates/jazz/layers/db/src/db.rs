@@ -1363,8 +1363,8 @@ pub(crate) fn note_statement_for_test(sql: &str) {
 }
 
 /// Tests only: how many schema pragmas ([`crate::schema_objects`]) this
-/// thread prepared since the last call. They read no stored row, so they
-/// cost a statement each but no billed rows.
+/// thread prepared since the last call. They read no stored row: a
+/// statement each, billed only the row it answers (none for a miss).
 #[cfg(any(test, feature = "testing"))]
 pub fn take_schema_pragmas_for_test() -> usize {
     SCHEMA_PRAGMAS.with(|n| n.replace(0))
