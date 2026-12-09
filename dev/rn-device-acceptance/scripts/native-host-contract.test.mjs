@@ -892,8 +892,15 @@ test("protocol receipt builds its workspace API prerequisites from clean outputs
 });
 
 test("the React Native public entrypoint cannot reach the browser WASM loader", () => {
-  const runtimeSource = fs.readFileSync(
+  // React Native's runtime source is a thin wrapper over the runtime source it
+  // shares with other native hosts (NitroUI): both must stay free of the
+  // browser runtime, and the shared one carries the memory refusal.
+  const wrapperSource = fs.readFileSync(
     path.resolve(root, "../../packages/jazz-tools/src/react-native/runtime-source.ts"),
+    "utf8",
+  );
+  const runtimeSource = fs.readFileSync(
+    path.resolve(root, "../../packages/jazz-tools/src/native-host/runtime-source.ts"),
     "utf8",
   );
   const browserRuntimeLoader = fs.readFileSync(
@@ -912,6 +919,10 @@ test("the React Native public entrypoint cannot reach the browser WASM loader", 
     assert.match(source, /REACT_NATIVE_MEMORY_RUNTIME_UNSUPPORTED_ERROR/);
   };
   assertNoBrowserRuntime(runtimeSource);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*DefaultRuntimeSource/m);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*wasm-loader/m);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*jazz-wasm/m);
+  assert.match(wrapperSource, /from "\.\.\/native-host\/runtime-source\.js"/);
   assert.match(browserRuntimeLoader, /wasm-loader/);
 
   // Plant the historical fallback. The receipt must fail rather than relying
