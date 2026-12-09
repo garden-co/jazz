@@ -128,8 +128,11 @@ pub enum RelayCommandRequest {
     },
     /// Report the wire features the host negotiated with the server on the
     /// upstream it carries. Until then they are unknown: the relay tells its
-    /// clients no encryption stage it has not heard from the server. Last,
-    /// so the earlier commands keep their postcard tags.
+    /// clients no encryption stage it has not heard from the server. Report
+    /// once frames have crossed the upstream ([`Self::SendRelayFrame`],
+    /// [`Self::ReceiveRelayFrames`]): it is refused while the relay has no
+    /// upstream its host carries. Last, so the earlier commands keep their
+    /// postcard tags.
     SetRelayFeatures {
         relay: u64,
         features: u64,

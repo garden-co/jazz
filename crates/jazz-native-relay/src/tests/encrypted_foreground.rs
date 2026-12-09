@@ -946,6 +946,55 @@ fn a_host_carried_upstream_tells_no_stage_until_the_host_reports_features() {
     }
 }
 
+/// A host that reports its upstream negotiated no features has the relay
+/// tell its foregrounds `accept`, as a core that predates the stage means,
+/// with no frame from the authority needed after the report.
+///
+/// ```text
+/// relay ──host-carried upstream, features unreported──► authority: foreground holds no stage
+/// host ──SetRelayFeatures(none)──► relay ──accept──► foreground
+/// ```
+#[test]
+fn a_host_reporting_no_features_has_its_foregrounds_told_accept() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, schema) = encrypted_schema();
+    let (author, request) = device_account_request([0x44; 32]);
+    unsafe {
+        let host = jazz_native_relay_host_new();
+        let lease = jazz_native_relay_host_retain(host, 1);
+        let foreground = open_account_foreground(
+            &*lease,
+            root.path().to_str().unwrap().as_bytes(),
+            &serde_json::to_vec(&request).unwrap(),
+            &schema,
+        );
+        let execute = |command| leased_execute(&*lease, foreground, command).unwrap();
+        finish_store_open(&execute, &serve(Rc::new(MemoryStore::new())));
+        let relay = foreground_relay(&*lease, foreground);
+        let (pump, _, _report) = connect_authority_unreported(&relay, &app, author, true);
+        for _ in 0..20 {
+            relay.pump().unwrap();
+            pump();
+        }
+        relay.pump().unwrap();
+        assert_eq!(relay.foreground_stages(), vec![None], "nothing told yet");
+
+        relay
+            .set_upstream_features(jazz::wire::FEATURE_NONE)
+            .unwrap();
+        for _ in 0..3 {
+            relay.pump().unwrap();
+        }
+        assert_eq!(
+            relay.foreground_stages(),
+            vec![Some(jazz::db::EncryptionStage::Accept)],
+            "the foreground is told accept"
+        );
+        jazz_native_relay_host_lease_free(lease);
+        jazz_native_relay_host_free(host);
+    }
+}
+
 /// A device account derived from `seed`: its author, and the admission
 /// request that hands its secret to the host.
 fn device_account_request(seed: [u8; 32]) -> (AuthorSubject, serde_json::Value) {
