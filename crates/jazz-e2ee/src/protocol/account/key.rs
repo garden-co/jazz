@@ -685,7 +685,10 @@ impl AccountKeyEvidence<'_> {
         if candidates.is_empty() {
             return Err(ProtocolError::Recovery(RecoveryFailure::DeliveryMissing));
         }
-        let keys = core::slice::from_ref(&recovery.sealing);
+        let keys = &[
+            recovery.sealing.clone(),
+            recovery.post_quantum.sealing.clone(),
+        ][..];
         let mut unsupported_delivery = false;
         for delivery in candidates {
             let context =

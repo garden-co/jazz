@@ -3651,6 +3651,10 @@ struct JazzServerStartOptions {
     /// The device-account stage a new store starts at, before any sign-in
     /// (`ServerBuilder::with_classical_keys`); a store that holds one keeps it.
     classical_keys: Option<jazz_server::portable::device_account_keys::ClassicalKeys>,
+    /// The `encryption.classicalKeys` stage a new store starts at
+    /// (`ServerBuilder::with_encryption_classical_keys`); a store that holds
+    /// one keeps it.
+    encryption_classical_keys: Option<jazz_server::portable::encryption_settings::ClassicalKeys>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3743,7 +3747,7 @@ impl JazzServer {
     #[napi(factory, ts_return_type = "Promise<JazzServer>")]
     pub async fn start(
         #[napi(
-            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\" }"
+            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\"; encryptionClassicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\" }"
         )]
         options: JsonValue,
     ) -> napi::Result<Self> {
@@ -3806,6 +3810,9 @@ impl JazzServer {
         }
         if let Some(stage) = opts.classical_keys {
             server_builder = server_builder.with_classical_keys(stage);
+        }
+        if let Some(stage) = opts.encryption_classical_keys {
+            server_builder = server_builder.with_encryption_classical_keys(stage);
         }
         if let Some(schema) = core_server_shell_schema {
             server_builder = server_builder.with_core_server_shell_schema(schema);

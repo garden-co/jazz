@@ -32,7 +32,7 @@ export declare class EncryptionRuntime {
 
 export declare class JazzCore {
   /** Open the core's storage and serve it in this process. */
-  static open(options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }): Promise<JazzCore>
+  static open(options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse"; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }): Promise<JazzCore>
   /**
    * The app this core serves: the one its store keeps, or the one it was
    * opened with in memory.
@@ -78,7 +78,7 @@ export declare class JazzCoreSocket {
 }
 
 export declare class JazzServer {
-  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: "accept" | "unpublished-only" | "refuse" }): Promise<JazzServer>
+  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" }): Promise<JazzServer>
   get appId(): string
   get url(): string
   get port(): number

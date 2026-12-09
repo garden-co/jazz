@@ -203,9 +203,16 @@ pub(crate) enum HostJob {
         bool,
         WriteReply<crate::portable::encryption_settings::EncryptionSettings>,
     ),
-    /// `(total, published)` device counts over the running core's rows;
-    /// none for a store with no schema.
-    EncryptionKeyCounts(WriteReply<(u64, u64)>),
+    /// The device counts over the running core's rows, for the app (its
+    /// UUID) its clients open in the environment, under the settings
+    /// ([`crate::portable::encryption_key_counts::device_key_counts`]); none
+    /// for a store with no schema.
+    EncryptionKeyCounts(
+        String,
+        String,
+        crate::portable::encryption_settings::EncryptionSettings,
+        WriteReply<crate::portable::encryption_key_counts::DeviceKeyCounts>,
+    ),
 }
 
 impl HostJob {
@@ -273,12 +280,16 @@ impl HostJob {
                     Ok(settings)
                 }));
             }
-            Self::EncryptionKeyCounts(reply) => {
+            Self::EncryptionKeyCounts(app_id, environment, settings, reply) => {
                 let _ = reply.send(state.core_db().and_then(|db| {
-                    db.map_or(
-                        Ok((0, 0)),
-                        crate::portable::encryption_settings::device_key_counts,
-                    )
+                    db.map_or(Ok(Default::default()), |db| {
+                        crate::portable::encryption_key_counts::device_key_counts(
+                            db,
+                            &app_id,
+                            &environment,
+                            &settings,
+                        )
+                    })
                 }));
             }
             Self::BackendSigningKey(reply) => state.write(

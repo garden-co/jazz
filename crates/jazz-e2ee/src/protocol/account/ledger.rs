@@ -9,6 +9,7 @@ use super::super::records::account::{
     DeviceChallenge, DeviceDelivery, DeviceKeysRow, DeviceProof, DeviceRemovalRequest,
     DeviceRequest, PublicAccountSuccessor, PublicDeviceApproval, RecoveryDelivery, RecoveryRoot,
 };
+use super::super::records::roster::Commitment;
 
 /// The public rows of one account at cut `through` (R10). Device keys are
 /// the account's `__e2ee_device_keys` rows; the other tables may hold rows
@@ -27,6 +28,9 @@ pub struct PublicAccountLedger {
     pub account_keys: Vec<Accepted<AccountSealingKey>>,
     /// `__e2ee_device_removal_requests` (§2.8).
     pub removal_requests: Vec<Accepted<DeviceRemovalRequest>>,
+    /// `__e2ee_commitments`: recovery root commitments (§2.9) and published
+    /// post-quantum keys (§2.13).
+    pub commitments: Vec<Accepted<Commitment>>,
 }
 
 impl PublicAccountLedger {
@@ -51,7 +55,8 @@ impl PublicAccountLedger {
         check_read(&self.successors, self.through)?;
         check_read(&self.recovery_roots, self.through)?;
         check_read(&self.account_keys, self.through)?;
-        check_read(&self.removal_requests, self.through)
+        check_read(&self.removal_requests, self.through)?;
+        check_read(&self.commitments, self.through)
     }
 
     /// The rows accepted strictly before `cut` (§2.4, "State as of a
@@ -67,6 +72,7 @@ impl PublicAccountLedger {
             recovery_roots: before(&self.recovery_roots, cut),
             account_keys: before(&self.account_keys, cut),
             removal_requests: before(&self.removal_requests, cut),
+            commitments: before(&self.commitments, cut),
         }
     }
 

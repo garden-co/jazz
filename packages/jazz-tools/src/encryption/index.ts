@@ -180,6 +180,35 @@ export type EncryptionReport =
    * reports are challenges, only a new challenge can replace the oldest.
    */
   | { type: "reports-dropped"; count: number }
+  /**
+   * The core refused this device's post-quantum keys, or the rotation that
+   * moves the account's key to them, for `reason`. The account carries on
+   * with classical keys, and this client doesn't try again until it restarts.
+   */
+  | { type: "post-quantum-keys-refused"; reason: string }
+  /**
+   * The post-quantum key of `mechanism` that counts for this device or one of
+   * this account's recovery roots is not the one it derives. It publishes no
+   * other key for that mechanism, and while its post-quantum signing key
+   * doesn't count it signs with Ed25519 alone. Told once per subject and
+   * mechanism.
+   */
+  | {
+      type: "post-quantum-key-mismatch";
+      subjectKind: "device" | "recovery-root";
+      subjectId: string;
+      mechanism: string;
+    }
+  /**
+   * Under `encryption.classicalKeys` `"refuse"`, this device hadn't published
+   * its post-quantum keys before the stage began, and keys it publishes later
+   * never count. Nothing new is sealed to it, it can't write key records,
+   * approvals or rotations, and it can't be removed. The account's next read
+   * on another device moves the account to a new key without it; this device
+   * then finds it is no longer active, wipes its keys and enrolls again as a
+   * new device (`"reenrolled"`), for another device to approve.
+   */
+  | { type: "device-frozen"; deviceId: string }
   /** A new listener could not replay existing reports and will receive live reports. */
   | { type: "report-replay-failed"; code: string; message: string }
   | { type: string; [key: string]: unknown };
@@ -872,8 +901,11 @@ export class Recovery {
     return this.call("recoveryRestore", { secret: await this.phraseSecret(phrase) });
   }
 
-  /** The recovery credentials registered for this account. */
-  list(): Promise<{ id: string; device: string }[]> {
+  /**
+   * The recovery credentials registered for this account. `postQuantum` says
+   * whether the credential has published its post-quantum keys.
+   */
+  list(): Promise<{ id: string; device: string; postQuantum: boolean }[]> {
     return this.call("recoveryList");
   }
 

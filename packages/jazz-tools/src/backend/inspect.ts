@@ -51,6 +51,7 @@ import {
   type InspectRequest,
   type InspectSessionInfo,
   type InspectDeviceAccountKeyCounts,
+  type InspectEncryptionKeyCounts,
   type InspectVia,
   type InspectWhoami,
   type InspectWriteOp,
@@ -145,6 +146,8 @@ export interface InspectorDeps {
   sessions(): InspectSessionInfo[];
   /** How many device accounts published their post-quantum key, or null when the core can't say. */
   deviceAccountKeyCounts?(): Promise<InspectDeviceAccountKeyCounts | null>;
+  /** How many encrypted devices published their post-quantum keys, or null when the core can't say. */
+  encryptionKeyCounts?(): Promise<InspectEncryptionKeyCounts | null>;
   hook: InspectHook | undefined;
   options: InspectorOptions;
   /** The secret agent tokens are signed with, or null where the store has none. */
@@ -1173,6 +1176,7 @@ export function createInspector(deps: InspectorDeps) {
             scope: "this backend instance",
             sessions: deps.sessions(),
             deviceAccountKeyCounts: (await deps.deviceAccountKeyCounts?.()) ?? null,
+            encryptionKeyCounts: (await deps.encryptionKeyCounts?.()) ?? null,
           },
           event: {},
         };

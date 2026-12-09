@@ -124,6 +124,9 @@ async function openInProcessCore(
     backendSecret,
     adminSecret,
     ...(context.classicalKeys === undefined ? {} : { classicalKeys: context.classicalKeys }),
+    ...(context.encryptionClassicalKeys === undefined
+      ? {}
+      : { encryptionClassicalKeys: context.encryptionClassicalKeys }),
     storage:
       store.kind === "sqlite"
         ? {

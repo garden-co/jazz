@@ -380,3 +380,34 @@ impl Suite<'_> {
         self.key_seal.seal(recipient, context, key, rng)
     }
 }
+
+impl Registry {
+    /// Seals `key` to the first mechanism of `preference` that the
+    /// recipient advertises a key of. If it advertises none of them, this
+    /// is [`Error::RecipientUnsupported`]. A preferred mechanism this
+    /// registry lacks is skipped.
+    pub fn seal_preferring(
+        &self,
+        advertised: &[PublicKey],
+        preference: &[Mechanism<'_>],
+        context: &[u8],
+        key: &[u8; 32],
+        rng: &mut dyn RandomSource,
+    ) -> Result<Vec<u8>> {
+        for mechanism in preference {
+            let Some(recipient) = advertised
+                .iter()
+                .find(|public| public.mechanism == *mechanism)
+            else {
+                continue;
+            };
+            let sealer = match self.key_sealer(*mechanism) {
+                Ok(sealer) => sealer,
+                Err(Error::UnknownMechanism) => continue,
+                Err(error) => return Err(error),
+            };
+            return sealer.seal(recipient, context, key, rng);
+        }
+        Err(Error::RecipientUnsupported)
+    }
+}

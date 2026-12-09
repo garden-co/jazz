@@ -76,6 +76,9 @@ export interface JazzCoreOpenContext {
    * opens its core in this process hands it to the open, so a new store
    * starts at it rather than at the stage the core would decide. */
   classicalKeys?: ClassicalKeys;
+  /** The backend's `encryption.classicalKeys`, if set, handed to an
+   * in-process core's open the same way. */
+  encryptionClassicalKeys?: ClassicalKeys;
   connect(
     transport: JazzCoreTransport,
     options?: {

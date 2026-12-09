@@ -21,14 +21,14 @@ use super::super::commitment::MECHANISM as COMMITMENT_MECHANISM;
 use super::super::derive::{self, RecoveryKeys, RecoverySecret};
 use super::super::device_account::DeviceAccountIdentity;
 use super::super::domain::{AccountDomain, AppDomain};
-use super::super::error::{
-    IntrinsicContradiction, ProtocolError, ProtocolResult, RecoveryFailure, RefusalCode,
-};
+use super::super::error::{ProtocolError, ProtocolResult, RecoveryFailure, RefusalCode};
 use super::super::ids;
 use super::super::json;
 use super::super::key_crypto::{
     self, Key32, Outcome, Z32, provider_check, random_key, read_back, refuse,
 };
+use super::super::position::Position;
+use super::super::post_quantum::{self, ClassicalKeys, PostQuantumKeys};
 use super::super::records::KeyColumns;
 use super::super::records::account::{
     AccountAction, AccountIdentity, AccountKind, AccountRoot, AccountSealingKey, AccountSuccessor,
@@ -42,7 +42,9 @@ use super::super::records::roster::{Commitment, SubjectKind};
 use super::super::signing;
 use super::key::AccountKey;
 use super::ledger::{PrivateAccountLedger, PublicAccountLedger};
-use super::replay::{AccountState, roots_held_by};
+use super::published::SubjectKeys;
+use super::replay::{AccountReplay, AccountState, roots_held_by};
+use std::collections::BTreeSet;
 use subtle::ConstantTimeEq;
 
 /// A device's approval nonce `n_R` (§2.5): committed in its request,
@@ -72,6 +74,10 @@ pub struct LocalDevice {
     pub approval_commitment: [u8; 32],
     /// The approval nonce until a challenge was answered with it.
     pub approval_nonce: Option<ApprovalNonce>,
+    /// The post-quantum keys derived from the signing key (§2.13), filled
+    /// by [`LocalDevice::with_post_quantum_keys`]; `None` for a signing key
+    /// that is not Ed25519.
+    pub post_quantum: Option<PostQuantumKeys>,
 }
 
 impl LocalDevice {
@@ -91,9 +97,51 @@ impl LocalDevice {
             id,
             sealing: suite.key_seal.generate_key_pair(rng)?,
             signing: suite.signature.generate_key_pair(rng)?,
-        };
+            post_quantum: None,
+        }
+        .with_post_quantum_keys()?
+        .allowed_by(registry);
         device.check(suite, registry, scope, rng)?;
         Ok(device)
+    }
+
+    /// The device with its post-quantum keys derived from its signing key
+    /// (§2.13). Nothing new is stored.
+    pub fn with_post_quantum_keys(mut self) -> ProtocolResult<Self> {
+        self.post_quantum = PostQuantumKeys::for_device(&self.signing)?;
+        Ok(self)
+    }
+
+    /// The device without its post-quantum keys when `registry` does not
+    /// allow both post-quantum mechanisms: an app whose explicit allow-list
+    /// leaves them out never publishes or uses them (§2.13).
+    pub fn allowed_by(mut self, registry: &Registry) -> Self {
+        if registry.key_sealer(post_quantum::SEALING).is_err()
+            || registry.signer(post_quantum::SIGNING).is_err()
+        {
+            self.post_quantum = None;
+        }
+        self
+    }
+
+    /// Every key pair the device opens sealed keys with: its classical
+    /// sealing pair, then its X-Wing pair.
+    pub fn sealing_pairs(&self) -> Vec<KeyPair> {
+        let mut pairs = vec![self.sealing.clone()];
+        pairs.extend(self.post_quantum.iter().map(|keys| keys.sealing.clone()));
+        pairs
+    }
+
+    /// The key pair the device signs a record with in `state` (§2.13): its
+    /// composite pair when the stage is not `accept` and that key counts
+    /// for the device, else its classical pair.
+    pub fn signer(&self, state: &AccountState) -> &KeyPair {
+        subject_signer(
+            &self.signing,
+            self.post_quantum.as_ref(),
+            state.device_keys(&self.id),
+            &state.stage,
+        )
     }
 
     /// The local check (§2.1): a seal/open and a sign/verify over
@@ -113,7 +161,13 @@ impl LocalDevice {
             &probe,
             rng,
         )?;
-        key_crypto::check_sealed(registry, &self.sealing, &bytes, &sealed, &probe)?;
+        key_crypto::check_sealed(
+            registry,
+            core::slice::from_ref(&self.sealing),
+            &bytes,
+            &sealed,
+            &probe,
+        )?;
         key_crypto::sign(registry, &self.signing, &bytes)?;
         Ok(())
     }
@@ -148,6 +202,34 @@ impl LocalDevice {
     }
 }
 
+/// The pair a subject signs with (§2.13): its composite pair when `stage`
+/// is not `accept` and its counting composite key is this pair's, else its
+/// classical pair.
+fn subject_signer<'k>(
+    classical: &'k KeyPair,
+    post_quantum: Option<&'k PostQuantumKeys>,
+    published: Option<&SubjectKeys>,
+    stage: &ClassicalKeys,
+) -> &'k KeyPair {
+    match (
+        post_quantum,
+        published.and_then(|keys| keys.signing.as_ref()),
+    ) {
+        (Some(keys), Some(counted))
+            if stage.signs_with_composite() && counted.key == keys.signing.public =>
+        {
+            &keys.signing
+        }
+        _ => classical,
+    }
+}
+
+/// A subject's counting X-Wing key.
+fn x_wing(keys: Option<&SubjectKeys>) -> Option<&PublicKey> {
+    keys.and_then(|keys| keys.sealing.as_ref())
+        .map(|key| &key.key)
+}
+
 /// What a writer for one account needs: the configured mechanisms, the
 /// registry to read back with, and the account's domain.
 #[derive(Clone, Copy)]
@@ -167,14 +249,48 @@ impl AccountWriter<'_> {
         self.domain.account(self.account_id)
     }
 
-    fn seal(
+    /// Seals to a subject under `stage` (§2.13): to its X-Wing key when it
+    /// has one, else (unless the stage refuses classical keys) to
+    /// `classical`.
+    #[allow(clippy::too_many_arguments)]
+    fn seal_to(
         &self,
-        recipient: &PublicKey,
+        stage: &ClassicalKeys,
+        x_wing: Option<&PublicKey>,
+        classical: &PublicKey,
         context: &[u8],
         key: &[u8; 32],
         rng: &mut dyn RandomSource,
     ) -> ProtocolResult<Vec<u8>> {
-        key_crypto::seal(&self.suite, recipient, context, key, rng)
+        let advertised: Vec<PublicKey> = x_wing.into_iter().chain([classical]).cloned().collect();
+        key_crypto::seal_preferring(
+            self.registry,
+            &advertised,
+            &stage.sealing_preference(self.suite.key_seal.mechanism()),
+            context,
+            key,
+            rng,
+        )
+    }
+
+    /// Seals to a device of `state`'s account.
+    fn seal_to_device(
+        &self,
+        state: &AccountState,
+        device_id: &str,
+        classical: &PublicKey,
+        context: &[u8],
+        key: &[u8; 32],
+        rng: &mut dyn RandomSource,
+    ) -> ProtocolResult<Vec<u8>> {
+        self.seal_to(
+            &state.stage,
+            x_wing(state.device_keys(device_id)),
+            classical,
+            context,
+            key,
+            rng,
+        )
     }
 
     /// `wrap(K, C, p)` with the configured key wrapper, read back.
@@ -248,6 +364,9 @@ pub struct RootRecords {
 pub struct RootPermit {
     device_id: String,
     generation: u64,
+    stage: ClassicalKeys,
+    /// The device's counting post-quantum keys at the check.
+    device_keys: SubjectKeys,
 }
 
 impl RootPermit {
@@ -265,13 +384,30 @@ pub fn check_bootstrap(
     public: &PublicAccountLedger,
     private: &PrivateAccountLedger,
 ) -> ProtocolResult<RootPermit> {
+    check_bootstrap_under(writer, ClassicalKeys::Accept, device, public, private)
+}
+
+/// [`check_bootstrap`] under `stage` (§2.13): the root's key is sealed to
+/// the device's X-Wing key, and the epoch gets an X-Wing sealing key
+/// record, when the device's post-quantum keys count.
+pub fn check_bootstrap_under(
+    writer: &AccountWriter<'_>,
+    stage: ClassicalKeys,
+    device: &LocalDevice,
+    public: &PublicAccountLedger,
+    private: &PrivateAccountLedger,
+) -> ProtocolResult<RootPermit> {
     if !public.is_empty() || private.has_history() {
         return refuse(RefusalCode::AccountHasHistory);
     }
     writer.check_device_request(device, public, private)?;
+    let replay = AccountReplay::new(public, writer.domain, writer.registry)?.with_stage(stage);
+    let device_keys = (*replay.device_keys(&device.id)?).clone();
     Ok(RootPermit {
         device_id: device.id.clone(),
         generation: 0,
+        stage,
+        device_keys,
     })
 }
 
@@ -311,6 +447,8 @@ pub fn check_reset(
     Ok(RootPermit {
         device_id: device.id.clone(),
         generation,
+        stage: state.stage,
+        device_keys: state.device_keys(&device.id).cloned().unwrap_or_default(),
     })
 }
 
@@ -361,10 +499,17 @@ pub fn account_root(
         "envelope",
         &device.id,
     )?;
-    let envelope = writer.seal(&device.sealing.public, &envelope_context, &key, rng)?;
+    let envelope = writer.seal_to(
+        &permit.stage,
+        x_wing(Some(&permit.device_keys)),
+        &device.sealing.public,
+        &envelope_context,
+        &key,
+        rng,
+    )?;
     key_crypto::check_sealed(
         writer.registry,
-        &device.sealing,
+        &device.sealing_pairs(),
         &envelope_context,
         &envelope,
         &key,
@@ -403,7 +548,24 @@ pub fn account_root(
         ))?)?;
         root.device_account_signature = Some(signature);
     }
-    let account_key = sealing_key_record(writer, device, &epoch_id, &key, rng)?;
+    let signer = subject_signer(
+        &device.signing,
+        device.post_quantum.as_ref(),
+        Some(&permit.device_keys),
+        &permit.stage,
+    );
+    let account_key = sealing_key_record(
+        writer,
+        &device.id,
+        signer,
+        &epoch_id,
+        &key,
+        // Under `refuse` the root epoch's key is X-Wing at once; otherwise
+        // it is classical, so members on older releases can seal to the new
+        // account, and the upgrade rotation follows (§2.13).
+        permit.stage.refuse_cut().is_some() && permit.device_keys.sealing.is_some(),
+        rng,
+    )?;
     Ok(RootRecords {
         identity: AccountIdentity {
             id: identity_id,
@@ -420,28 +582,37 @@ pub fn account_root(
     })
 }
 
-/// The sealing key record of account epoch `epoch_id` with key `key`, for
-/// the selected key sealing mechanism (§2.12), signed by `signer`.
+/// The sealing key record of account epoch `epoch_id` with key `key`
+/// (§2.12), signed by device `signer_id` with `signer`: of X-Wing when
+/// `post_quantum` (every device the key was delivered to got it under its
+/// X-Wing key, §2.13), else of the selected key sealing mechanism.
 fn sealing_key_record(
     writer: &AccountWriter<'_>,
-    signer: &LocalDevice,
+    signer_id: &str,
+    signer: &KeyPair,
     epoch_id: &str,
     key: &[u8; 32],
+    post_quantum: bool,
     rng: &mut dyn RandomSource,
 ) -> ProtocolResult<AccountSealingKey> {
-    let pair = derive::account_sealing_key_pair(writer.suite.key_seal, key)?;
+    let sealer = if post_quantum {
+        writer.registry.key_sealer(post_quantum::SEALING)?
+    } else {
+        writer.suite.key_seal
+    };
+    let pair = derive::account_sealing_key_pair(sealer, key)?;
     let mut record = AccountSealingKey {
         id: ids::random_v4(rng)?,
         account_id: writer.account_id.to_owned(),
         epoch_id: epoch_id.to_owned(),
-        signer_id: signer.id.clone(),
+        signer_id: signer_id.to_owned(),
         mechanism: pair.public.mechanism.id.clone(),
         version: pair.public.mechanism.version,
         public_key: pair.public.bytes.clone(),
         signature: Vec::new(),
     };
     let bytes = record.signed_bytes(&writer.application()?)?;
-    record.signature = writer.sign(&signer.signing, &bytes)?;
+    record.signature = writer.sign(signer, &bytes)?;
     Ok(record)
 }
 
@@ -501,9 +672,9 @@ pub fn challenge(
     let id = ids::random_v4(rng)?;
     let challenge = signed_challenge(
         writer,
+        state,
         &application,
         &id,
-        state.epoch_id(),
         approver,
         requester,
         &secret,
@@ -521,21 +692,29 @@ pub fn challenge(
 #[allow(clippy::too_many_arguments)]
 fn signed_challenge(
     writer: &AccountWriter<'_>,
+    state: &AccountState,
     application: &AccountDomain,
     id: &str,
-    epoch_id: &str,
     approver: &LocalDevice,
     requester: &DeviceRequest,
     secret: &[u8; 32],
     rng: &mut dyn RandomSource,
 ) -> ProtocolResult<DeviceChallenge> {
+    let epoch_id = state.epoch_id();
     let coordinates = ChallengeCoordinates {
         id,
         device_id: &requester.id,
         epoch_id,
     };
     let context = approval_context(application, writer.account_id, coordinates, "challenge")?;
-    let envelope = writer.seal(&requester.keys.sealing_key(), &context, secret, rng)?;
+    let envelope = writer.seal_to_device(
+        state,
+        &requester.id,
+        &requester.keys.sealing_key(),
+        &context,
+        secret,
+        rng,
+    )?;
     let nonce = random_key(rng)?;
     let bytes = challenge_signed_bytes(
         application,
@@ -551,7 +730,7 @@ fn signed_challenge(
         device_id: requester.id.clone(),
         epoch_id: epoch_id.to_owned(),
         signer_id: approver.id.clone(),
-        signature: writer.sign(&approver.signing, &bytes)?,
+        signature: writer.sign(approver.signer(state), &bytes)?,
         envelope,
         nonce: nonce.to_vec(),
     })
@@ -574,12 +753,6 @@ pub fn respond(
     if challenge.validate().is_err() || !state.is_active(&challenge.signer_id) {
         return refuse(RefusalCode::InvalidChallenge);
     }
-    let signer_keys = state
-        .keys
-        .get(&challenge.signer_id)
-        .ok_or(ProtocolError::Intrinsic(
-            IntrinsicContradiction::MissingSignerKey,
-        ))?;
     let bytes = challenge_signed_bytes(
         &writer.application()?,
         writer.account_id,
@@ -589,9 +762,9 @@ pub fn respond(
         &challenge.envelope,
         &challenge.nonce,
     )?;
-    if !signing::verify(
+    if !state.verify_device(
         writer.registry,
-        &signer_keys.signing_key(),
+        &challenge.signer_id,
         &bytes,
         &challenge.signature,
     )? {
@@ -602,7 +775,7 @@ pub fn respond(
     let Some(nonce) = device.approval_nonce.take() else {
         return refuse(RefusalCode::InvalidChallenge);
     };
-    prove(writer, device, challenge, &nonce, rng)
+    prove(writer, state, device, challenge, &nonce, rng)
 }
 
 /// A failure to read an envelope of the approval exchange (the challenge's
@@ -623,6 +796,7 @@ fn envelope_error(error: Error) -> ProtocolError {
 /// device wrote its own challenge in this process.
 fn prove(
     writer: &AccountWriter<'_>,
+    state: &AccountState,
     device: &LocalDevice,
     challenge: &DeviceChallenge,
     nonce: &ApprovalNonce,
@@ -633,11 +807,7 @@ fn prove(
     let context = approval_context(&application, writer.account_id, coordinates, "challenge")?;
     let secret = writer
         .registry
-        .open_sealed(
-            core::slice::from_ref(&device.sealing),
-            &context,
-            &challenge.envelope,
-        )
+        .open_sealed(&device.sealing_pairs(), &context, &challenge.envelope)
         .map_err(envelope_error)?;
     let proof_context = approval_context(&application, writer.account_id, coordinates, "proof")?;
     let proof = writer.wrap(&secret, &proof_context, &Z32, rng)?;
@@ -646,7 +816,7 @@ fn prove(
     Ok(DeviceProof {
         id: challenge.id.clone(),
         challenge_id: challenge.id.clone(),
-        signature: writer.sign(&device.signing, &bytes)?,
+        signature: writer.sign(device.signer(state), &bytes)?,
         proof,
         nonce,
     })
@@ -659,6 +829,30 @@ fn prove(
 /// stays one.
 pub fn verify_possession(
     writer: &AccountWriter<'_>,
+    challenge: &DeviceChallenge,
+    proof: &DeviceProof,
+    requester: &DeviceRequest,
+    secret: &[u8; 32],
+) -> ProtocolResult<()> {
+    possession(writer, None, challenge, proof, requester, secret)
+}
+
+/// [`verify_possession`] in `state`: the proof's signature is checked
+/// under the stage (§2.13), with the requester's counting keys.
+pub fn verify_possession_in(
+    writer: &AccountWriter<'_>,
+    state: &AccountState,
+    challenge: &DeviceChallenge,
+    proof: &DeviceProof,
+    requester: &DeviceRequest,
+    secret: &[u8; 32],
+) -> ProtocolResult<()> {
+    possession(writer, Some(state), challenge, proof, requester, secret)
+}
+
+fn possession(
+    writer: &AccountWriter<'_>,
+    state: Option<&AccountState>,
     challenge: &DeviceChallenge,
     proof: &DeviceProof,
     requester: &DeviceRequest,
@@ -689,12 +883,24 @@ pub fn verify_possession(
         &proof.proof,
         &proof.nonce,
     )?;
-    if !signing::verify(
-        writer.registry,
-        &requester.keys.signing_key(),
-        &bytes,
-        &proof.signature,
-    )? {
+    let valid = match state {
+        None => signing::verify(
+            writer.registry,
+            &requester.keys.signing_key(),
+            &bytes,
+            &proof.signature,
+        )?,
+        Some(state) => super::published::verify_under(
+            writer.registry,
+            &state.stage,
+            state.device_keys(&requester.id),
+            &requester.keys.signing_key(),
+            Position(u64::MAX),
+            &bytes,
+            &proof.signature,
+        )?,
+    };
+    if !valid {
         return refuse(RefusalCode::InvalidPossessionProof);
     }
     Ok(())
@@ -736,7 +942,7 @@ fn approval_records(
         id: challenge.id.clone(),
         challenge_id: challenge.id.clone(),
         signer_id: approver.id.clone(),
-        signature: writer.sign(&approver.signing, &approval_bytes)?,
+        signature: writer.sign(approver.signer(state), &approval_bytes)?,
         verification,
     };
     // The public approval shares the challenge's ID, so private
@@ -752,13 +958,21 @@ fn approval_records(
         recovery_signature: None,
     };
     let public_bytes = public.signed_bytes(&application, &requester.keys)?;
-    public.signature = writer.sign(&approver.signing, &public_bytes)?;
+    public.signature = writer.sign(approver.signer(state), &public_bytes)?;
     if let Some(recovery) = recovery {
-        public.recovery_signature = Some(writer.sign(&recovery.signing, &public_bytes)?);
+        let signer = subject_signer(
+            &recovery.signing,
+            Some(&recovery.post_quantum),
+            state.root_keys(&recovery.root_id),
+            &state.stage,
+        );
+        public.recovery_signature = Some(writer.sign(signer, &public_bytes)?);
     }
     let delivery_context =
         approval_context(&application, writer.account_id, coordinates, "delivery")?;
-    let envelope = writer.seal(
+    let envelope = writer.seal_to_device(
+        state,
+        &requester.id,
         &requester.keys.sealing_key(),
         &delivery_context,
         account_key,
@@ -804,8 +1018,9 @@ pub fn approve(
     if state.is_removed(&requester.id) {
         return refuse(RefusalCode::DeviceRemoved);
     }
-    verify_possession(
+    verify_possession_in(
         writer,
+        state,
         &challenge.challenge,
         proof,
         requester,
@@ -857,6 +1072,15 @@ pub fn recovery_approve(
     if state.is_active(&device.id) {
         return Ok(None);
     }
+    // Under `refuse`, the root's signature must be its composite one
+    // (§2.13): a root that never published it cannot approve.
+    if state.stage.refuse_cut().is_some()
+        && state
+            .root_keys(&recovery.root_id)
+            .is_none_or(|keys| keys.signing.is_none())
+    {
+        return refuse(RefusalCode::PostQuantumKeyRequired);
+    }
     let request = device.request();
     if state.keys.get(&device.id) != Some(&request.keys) {
         return refuse(RefusalCode::DeviceKeysMismatch);
@@ -867,9 +1091,9 @@ pub fn recovery_approve(
     // Recovery uses a challenge the recovering device signs for itself.
     let challenge = signed_challenge(
         writer,
+        state,
         &application,
         &id,
-        state.epoch_id(),
         device,
         &request,
         &secret,
@@ -878,8 +1102,8 @@ pub fn recovery_approve(
     let Some(approval_nonce) = device.approval_nonce.take() else {
         return refuse(RefusalCode::InvalidChallenge);
     };
-    let proof = prove(writer, device, &challenge, &approval_nonce, rng)?;
-    verify_possession(writer, &challenge, &proof, &request, &secret)?;
+    let proof = prove(writer, state, device, &challenge, &approval_nonce, rng)?;
+    verify_possession_in(writer, state, &challenge, &proof, &request, &secret)?;
     let records = approval_records(
         writer,
         state,
@@ -902,6 +1126,9 @@ pub fn recovery_approve(
 pub enum RotationTarget {
     RemoveDevice(String),
     RetireRecoveryRoot(String),
+    /// No target: a new epoch for the same devices (`rotate-keys`), so
+    /// that the account's key moves to post-quantum keys (§2.13).
+    RotateKeys,
 }
 
 /// The rows of an account rotation, the sealing key record of its new
@@ -912,6 +1139,11 @@ pub struct RotationRecords {
     pub public: PublicAccountSuccessor,
     pub recovery_deliveries: Vec<RecoveryDelivery>,
     pub account_key: AccountSealingKey,
+    /// Under `accept`, beside an X-Wing `account_key`: a record of the
+    /// selected classical mechanism for the same epoch, so that members on
+    /// older releases, which seal only to that mechanism, follow the
+    /// rotation (§2.13). Published with the other records.
+    pub classical_account_key: Option<AccountSealingKey>,
     pub key: Key32,
 }
 
@@ -921,7 +1153,8 @@ pub struct RotationRecords {
 /// authenticated with the key, the public one the public approvals replay
 /// accepted in it. Recovery roots whose key is not of the selected sealing
 /// mechanism get no delivery (§0, mechanism agility) and do not block the
-/// rotation. The new epoch's sealing key record is signed by the author. A
+/// rotation. The new epoch's sealing key record is signed by the author;
+/// under `accept` an X-Wing one has a classical one beside it (§2.13). A
 /// device never removes itself (`self-removal`): it generated `K'`, so it
 /// would keep the new epoch's key.
 pub fn rotate(
@@ -937,7 +1170,14 @@ pub fn rotate(
     }
     let authenticated = account_key.authenticated();
     let account_key = current_key(state, account_key)?;
-    let mut members = state.active.clone();
+    // Under `refuse`, frozen devices are left out: they get nothing new
+    // (§2.13).
+    let mut members: BTreeSet<String> = state
+        .active
+        .iter()
+        .filter(|device| !state.is_frozen(device))
+        .cloned()
+        .collect();
     let (action, removed, retired) = match target {
         RotationTarget::RemoveDevice(device) => {
             // The author generates K'; a device removing itself would keep
@@ -971,6 +1211,7 @@ pub fn rotate(
             }
             (AccountAction::RetireRecoveryRoot, None, vec![root.clone()])
         }
+        RotationTarget::RotateKeys => (AccountAction::RotateKeys, None, Vec::new()),
     };
     let retired_ids = json::encode_root_id_list(&retired)?;
     let application = writer.application()?;
@@ -987,7 +1228,9 @@ pub fn rotate(
             .keys
             .get(member)
             .ok_or(ProtocolError::Refused(RefusalCode::UnsupportedRecipient))?;
-        let envelope = writer.seal(
+        let envelope = writer.seal_to_device(
+            state,
+            member,
             &keys.sealing_key(),
             &context("delivery", member)?,
             &key,
@@ -995,6 +1238,13 @@ pub fn rotate(
         )?;
         deliveries.push((member.clone(), envelope));
     }
+    // The new epoch's sealing key is X-Wing when every member got the key
+    // under its X-Wing key.
+    let post_quantum = !deliveries.is_empty()
+        && deliveries.iter().all(|(_, envelope)| {
+            crate::envelope::parse(envelope)
+                .is_ok_and(|(mechanism, _)| mechanism == post_quantum::SEALING)
+        });
     let membership = json::encode_id_list(&members)?;
     let private_revision = json::encode_id_list(&authenticated.approval_ids)?;
     let public_revision = json::encode_revision(
@@ -1025,30 +1275,52 @@ pub fn rotate(
         deliveries: json::encode_delivery_map(deliveries)?,
         signature: Vec::new(),
     };
-    private.signature = writer.sign(&author.signing, &private.signed_bytes(&application)?)?;
+    let signer = author.signer(state);
+    private.signature = writer.sign(signer, &private.signed_bytes(&application)?)?;
     let mut public = PublicAccountSuccessor {
         columns,
         revision: public_revision,
         signature: Vec::new(),
     };
-    public.signature = writer.sign(&author.signing, &public.signed_bytes(&application)?)?;
+    public.signature = writer.sign(signer, &public.signed_bytes(&application)?)?;
     let mut recovery_deliveries = Vec::new();
     for root in &state.recovery_roots {
-        if retired.contains(&root.row.id)
-            || root.row.keys.sealing_key().mechanism != writer.suite.key_seal.mechanism()
-        {
+        if retired.contains(&root.row.id) {
             continue;
         }
-        recovery_deliveries.push(recovery_delivery_for(
-            writer, &root.row, &epoch_id, &key, rng,
-        )?);
+        // A root with no key this stage seals to gets no delivery and does
+        // not block the rotation.
+        match recovery_delivery_for(writer, state, &root.row, None, &epoch_id, &key, rng) {
+            Ok(delivery) => recovery_deliveries.push(delivery),
+            Err(ProtocolError::Refused(RefusalCode::UnsupportedRecipient)) => {}
+            Err(error) => return Err(error),
+        }
     }
-    let account_key = sealing_key_record(writer, author, &epoch_id, &key, rng)?;
+    let account_key = sealing_key_record(
+        writer,
+        &author.id,
+        signer,
+        &epoch_id,
+        &key,
+        post_quantum,
+        rng,
+    )?;
+    // Under `accept`, members on older releases still seal to this account:
+    // an X-Wing epoch also gets a classical record, or they would keep
+    // sealing to the previous epoch, which a removed device holds.
+    let classical_account_key = if post_quantum && state.stage == ClassicalKeys::Accept {
+        Some(sealing_key_record(
+            writer, &author.id, signer, &epoch_id, &key, false, rng,
+        )?)
+    } else {
+        None
+    };
     Ok(RotationRecords {
         private,
         public,
         recovery_deliveries,
         account_key,
+        classical_account_key,
         key: key.into(),
     })
 }
@@ -1095,7 +1367,7 @@ pub fn removal_request(
         signature: Vec::new(),
     };
     request.signature = writer.sign(
-        &device.signing,
+        device.signer(state),
         &request.signed_bytes(&writer.application()?)?,
     )?;
     Ok(request)
@@ -1120,7 +1392,10 @@ pub fn recovery_root(
         keys: KeyColumns::new(&recovery.sealing.public, &recovery.signing.public),
         signature: Vec::new(),
     };
-    root.signature = writer.sign(&signer.signing, &root.signed_bytes(&writer.application()?)?)?;
+    root.signature = writer.sign(
+        signer.signer(state),
+        &root.signed_bytes(&writer.application()?)?,
+    )?;
     Ok(root)
 }
 
@@ -1199,12 +1474,42 @@ pub fn recovery_delivery(
     rng: &mut dyn RandomSource,
 ) -> ProtocolResult<RecoveryDelivery> {
     let account_key = current_key(state, account_key)?;
-    recovery_delivery_for(writer, root, state.epoch_id(), account_key, rng)
+    recovery_delivery_for(
+        writer,
+        state,
+        root,
+        None,
+        state.epoch_id(),
+        account_key,
+        rng,
+    )
 }
 
+/// [`recovery_delivery`] by the holder of the root's secret, which
+/// publishes the root's post-quantum keys `publishing` in the same
+/// transaction (§2.13): the key is sealed to the root's X-Wing key even
+/// though it does not count yet at the read. Under `refuse` a new root can
+/// only get its delivery this way.
+pub fn recovery_delivery_publishing(
+    writer: &AccountWriter<'_>,
+    state: &AccountState,
+    root: &RecoveryRoot,
+    publishing: &PostQuantumKeys,
+    account_key: &AccountKey,
+    rng: &mut dyn RandomSource,
+) -> ProtocolResult<RecoveryDelivery> {
+    let key = current_key(state, account_key)?;
+    let x_wing = Some(&publishing.sealing.public);
+    recovery_delivery_for(writer, state, root, x_wing, state.epoch_id(), key, rng)
+}
+
+/// A recovery delivery to `root`, sealed to `x_wing` when given, else to
+/// the root's counting X-Wing key.
 fn recovery_delivery_for(
     writer: &AccountWriter<'_>,
+    state: &AccountState,
     root: &RecoveryRoot,
+    x_wing: Option<&PublicKey>,
     epoch_id: &str,
     key: &[u8; 32],
     rng: &mut dyn RandomSource,
@@ -1216,6 +1521,74 @@ fn recovery_delivery_for(
         envelope: Vec::new(),
     };
     let context = recovery_delivery_context(&writer.application()?, writer.account_id, &delivery)?;
-    delivery.envelope = writer.seal(&root.keys.sealing_key(), &context, key, rng)?;
+    delivery.envelope = writer.seal_to(
+        &state.stage,
+        x_wing.or(self::x_wing(state.root_keys(&root.id))),
+        &root.keys.sealing_key(),
+        &context,
+        key,
+        rng,
+    )?;
     Ok(delivery)
+}
+
+/// The rows that publish a subject's post-quantum keys (§2.13): one
+/// `__e2ee_commitments` row per key, of the mechanisms in `missing` (the
+/// keys that do not count yet), each signed by the subject's classical
+/// signing key `classical` over the context of the account's `generation`
+/// as of the rows. A subject publishes in the transaction of its key row or
+/// registration, or in a later one.
+#[allow(clippy::too_many_arguments)]
+pub fn post_quantum_key_rows(
+    writer: &AccountWriter<'_>,
+    generation: u64,
+    kind: SubjectKind,
+    subject_id: &str,
+    classical: &KeyPair,
+    keys: &PostQuantumKeys,
+    missing: &[crate::envelope::Mechanism<'_>],
+    rng: &mut dyn RandomSource,
+) -> ProtocolResult<Vec<Commitment>> {
+    let application = writer.application()?;
+    let mut rows = Vec::new();
+    for pair in keys.pairs() {
+        let mechanism = pair.public.mechanism.as_mechanism();
+        if !missing.contains(&mechanism) {
+            continue;
+        }
+        let mut record = Commitment {
+            id: ids::random_v4(rng)?,
+            account_id: writer.account_id.to_owned(),
+            subject_kind: kind,
+            subject_id: subject_id.to_owned(),
+            mechanism: mechanism.id.to_owned(),
+            version: mechanism.version,
+            commitment: pair.public.bytes.clone(),
+            signature: Vec::new(),
+        };
+        record.signature =
+            writer.sign(classical, &record.signed_bytes(&application, generation)?)?;
+        rows.push(record);
+    }
+    Ok(rows)
+}
+
+/// The mechanisms of the keys a subject still has to publish: those of
+/// `published` that do not count (§2.13). Empty when both count, or when
+/// the subject is frozen under the stage (its rows would not count).
+pub fn missing_post_quantum_keys(
+    published: &SubjectKeys,
+    stage: &ClassicalKeys,
+) -> Vec<crate::envelope::Mechanism<'static>> {
+    if published.is_frozen(stage) {
+        return Vec::new();
+    }
+    let mut missing = Vec::new();
+    if published.sealing.is_none() {
+        missing.push(post_quantum::SEALING);
+    }
+    if published.signing.is_none() {
+        missing.push(post_quantum::SIGNING);
+    }
+    missing
 }

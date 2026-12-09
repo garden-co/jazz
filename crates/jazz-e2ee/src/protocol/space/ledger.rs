@@ -20,11 +20,11 @@ use super::super::domain::AppDomain;
 use super::super::error::{IntrinsicContradiction, ProtocolError, ProtocolResult};
 use super::super::ids::{self, IdForm};
 use super::super::position::{Accepted, Position, check_read};
+use super::super::post_quantum::ClassicalKeys;
 use super::super::records::account::AccountSealingKey;
 use super::super::records::space::{
     SpaceAddress, SpaceDelivery, SpaceMember, SpaceRoot, SpaceSuccessor,
 };
-use super::super::signing;
 
 /// The rows of one space at cut `through`: its member rows as the read sees
 /// them, and its roots, successors and deliveries (R12, R14). Rows naming
@@ -256,6 +256,25 @@ impl<'a> AccountDirectory<'a> {
         &self.domain
     }
 
+    /// Replays every account under `stage` (§2.13).
+    pub fn with_stage(self, stage: ClassicalKeys) -> Self {
+        self.with_stage_history(stage, &[])
+    }
+
+    /// [`Self::with_stage`], with the stricter stages `stage` was lowered
+    /// from, oldest first: a record accepted while one was in force is
+    /// judged under it.
+    pub fn with_stage_history(
+        mut self,
+        stage: ClassicalKeys,
+        earlier: &[crate::protocol::post_quantum::EarlierStage],
+    ) -> Self {
+        for replay in self.replays.values_mut() {
+            replay.set_stage_history(stage, earlier);
+        }
+        self
+    }
+
     pub fn registry(&self) -> &'a Registry {
         self.registry
     }
@@ -326,7 +345,13 @@ impl<'a> AccountDirectory<'a> {
         let key = state.keys.get(device_id).ok_or(ProtocolError::Intrinsic(
             IntrinsicContradiction::MissingSignerKey,
         ))?;
-        if signing::verify(self.registry, &key.signing_key(), bytes, signature)? {
+        if self.replay(account_id)?.verify_device_signature(
+            device_id,
+            &key.signing_key(),
+            position,
+            bytes,
+            signature,
+        )? {
             Ok(AuthorCheck::Valid)
         } else {
             Ok(AuthorCheck::SignatureInvalid)
@@ -343,11 +368,24 @@ impl<'a> AccountDirectory<'a> {
         account_id: &str,
         mechanism: Mechanism<'_>,
     ) -> ProtocolResult<Option<Recipient>> {
+        self.preferred_recipient(account_id, &[mechanism])
+    }
+
+    /// [`Self::recipient`] for the first of `preference` (§2.13) that the
+    /// account's current epoch has a valid record of: under the stage, its
+    /// X-Wing key when it published one, else (unless refused) its classical
+    /// key.
+    pub fn preferred_recipient(
+        &self,
+        account_id: &str,
+        preference: &[Mechanism<'_>],
+    ) -> ProtocolResult<Option<Recipient>> {
         let Some(keys) = self.sealing_keys(account_id)? else {
             return Ok(None);
         };
-        Ok(keys
-            .current(mechanism)
+        Ok(preference
+            .iter()
+            .find_map(|mechanism| keys.current(*mechanism))
             .map(|record| self.stamp(account_id, &keys, record)))
     }
 
