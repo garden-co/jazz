@@ -1595,9 +1595,6 @@ nav.astryx-side-nav .astryx-side-nav-item {
   font-size: clamp(1.75rem, 3.4vw, 2.5rem);
   color: #62f5c0;
 }
-.wrapped-saga li[data-kind="cut"] h3 {
-  color: #ff8a7a;
-}
 @media (max-width: 639px) {
   .wrapped-saga li {
     grid-template-columns: minmax(0, 1fr);
@@ -1727,4 +1724,13 @@ nav.astryx-side-nav .astryx-side-nav-item {
 .wrapped-releases span[data-beta] {
   background-color: #62f5c0;
   opacity: 1;
+}
+
+.wrapped-also {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  gap: var(--spacing-4) var(--spacing-8);
+  margin: var(--spacing-4) 0 0;
+  padding: 0;
+  list-style: none;
 }

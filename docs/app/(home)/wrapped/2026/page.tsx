@@ -3,14 +3,16 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { Link as AstryxLink } from "@astryxdesign/core/Link";
 import { Text } from "@astryxdesign/core/Text";
 import { AppLink } from "@/components/design/app-link";
+import { AgentPrompt } from "@/components/home/agent-prompt";
 import { CodeWindow } from "@/components/home/code-window";
 import { FrameworkLogos } from "@/components/home/framework-logos";
 import { HeroPattern } from "@/components/home/hero-pattern";
+import { quickstart, quickstartDisplay } from "@/lib/quickstart";
 
 export const metadata: Metadata = {
   title: "Jazz Wrapped 2026",
   description:
-    "Jazz's 2026 in one page: a rewrite, two engine swaps, 3,959 merged pull requests and the first 2.0 beta.",
+    "Jazz's 2026 in one page: a rebuilt relational database, 3,959 merged pull requests and the first 2.0 beta.",
 };
 
 /*
@@ -50,7 +52,7 @@ const busiest = Math.max(...months.map(([, count]) => count));
 const monthNotes = [
   {
     title: "751 in August",
-    body: "The month the new relational core landed, in one pull request of 3,290 commits.",
+    body: "The summer of speed: new query, storage and browser runtimes, benchmarked side by side.",
   },
   {
     title: "1,165 in November",
@@ -62,128 +64,118 @@ const monthNotes = [
   },
 ];
 
-const saga: { when: string; title: string; body: string; kind?: "big" | "cut" }[] = [
+const saga: { when: string; title: string; body: string; kind?: "big" }[] = [
   {
     when: "January",
     title: "A Rust core from scratch",
-    body: "Object storage, sync, live queries and a relationship-based policy system, all in the first month.",
+    body: "Storage, sync, live queries and relation-based permissions, all in the first month.",
   },
   {
-    when: "14 Feb",
-    title: "SurrealKV and an OPFS B-tree",
-    body: "RocksDB makes way for SurrealKV on servers and a hand-rolled B-tree in the browser's private file system.",
+    when: "February",
+    title: "Purpose-built stores",
+    body: "SurrealKV on servers and our own B-tree on the browser's private file system, to see how far a store built for Jazz could go.",
   },
   {
-    when: "10 Mar",
-    title: "All in on Fjall",
-    body: "Including a fork that skips file locks on Android. Gone again by 7 April.",
+    when: "March",
+    title: "Embedded Rust storage",
+    body: "Fjall, an embedded store written in Rust, running all the way down to Android.",
   },
   {
-    when: "Early April",
-    title: "RocksDB and SQLite backends",
-    body: "Both arrive as options behind storage feature flags.",
+    when: "April",
+    title: "RocksDB and SQLite, head to head",
+    body: "Both behind feature flags, benchmarked against each other on real app workloads.",
   },
   {
-    when: "25 Jun",
-    title: "The OPFS B-tree gets fast",
-    body: "alpha.52: about five times faster reads and four times faster writes in the browser.",
+    when: "June",
+    title: "Browser storage, tuned",
+    body: "alpha.52 made our browser B-tree about five times faster to read and four times faster to write.",
   },
   {
-    when: "23 Aug",
-    title: "A new relational core",
-    body: "Groove, an in-process database whose only query engine is incremental view maintenance, with all of Jazz built on top. +715,761 / −650,653 lines.",
-    kind: "big",
+    when: "August",
+    title: "Incremental view maintenance",
+    body: "Groove, an engine that keeps every live query up to date incrementally, with all of Jazz built on top of it.",
   },
   {
-    when: "23 Aug",
-    title: "One shared worker per browser session",
-    body: "Tab leader election retires: a SharedWorker owns storage and sync for every tab.",
-  },
-  {
-    when: "27 Oct",
-    title: "SQLite, and only SQLite",
-    body: "Groove and every dual code path go: 537,474 lines deleted in one pull request.",
-    kind: "cut",
+    when: "October",
+    title: "Everything we learnt, on SQLite",
+    body: "The fastest ideas from every experiment, rebuilt on the most battle-tested database there is, with one code path to make fast.",
   },
   {
     when: "Today",
     title: "SQLite everywhere",
-    body: "On your servers, in Durable Objects, on Rivet, and in the browser on IndexedDB.",
+    body: "The same tuned engine on your servers, in Durable Objects, on Rivet, and in the browser on IndexedDB.",
+    kind: "big",
   },
 ];
 
 const hits = [
   {
-    title: "The thin client",
-    body: "The same Db API and React hooks in about 86 KB gzipped, with queries evaluated on your server. Go local-first only when you want it.",
-    href: "/docs/setup/web-client/thin-client",
-    pr: 4508,
+    title: "A fast storage engine",
+    body: "SQLite, tuned for Jazz, under every core: on your servers, in Durable Objects and in the browser, with one code path to keep fast.",
+    href: "/docs/how-jazz-works",
+  },
+  {
+    title: "Reactive queries",
+    body: "Live queries from your backend or straight from a component, with filters, joins and includes. Results update the moment anyone writes.",
+    href: "/docs/reading/queries",
+  },
+  {
+    title: "Relation-based access control",
+    body: "Policies follow your data's relations, such as who is in a chat or owns a project. Checked on every query, denied by default, and testable.",
+    href: "/docs/schemas/policies",
   },
   {
     title: "End-to-end encryption",
-    body: "One Rust implementation for every binding: encrypted cells, key rotation, and recovery across devices.",
+    body: "One Rust implementation shared by every client: encrypted cells, key rotation, and recovery across devices.",
     href: "/docs/e2ee/getting-started",
-    pr: 5896,
+  },
+  {
+    title: "Large values, streamed",
+    body: "Files, JSON and long text are ordinary columns. Stream them in and out, or read just part of one, even inside a transaction.",
+    href: "/docs/writing/writing-data",
+  },
+  {
+    title: "Simpler infrastructure",
+    body: "Jazz runs inside your backend as a library, on Vercel, Cloudflare, Rivet or your own server. No database server to run, and no extra vendors for blobs or real-time.",
+    href: "/docs/why-jazz",
+  },
+  {
+    title: "Rich text that merges",
+    body: "Concurrent edits merge on the server, moves included, while values stay plain Markdown or HTML for any editor.",
+    href: "/docs/writing/text",
+  },
+];
+
+const alsoNew = [
+  {
+    title: "The thin client",
+    body: "About 86 KB gzipped, with queries run on your server",
+    href: "/docs/setup/web-client/thin-client",
   },
   {
     title: "Edit history",
-    body: "Every table gets a history companion, so every past version of a row is one query away.",
+    body: "Every past version of a row, one query away",
     href: "/docs/reading/history",
-    pr: 4166,
-  },
-  {
-    title: "Collaborative rich text",
-    body: "Move-aware merges on the server and stable anchors on the client. Values stay plain Markdown or HTML.",
-    href: "/docs/writing/text",
-    pr: 4497,
-  },
-  {
-    title: "Large values as columns",
-    body: "Files, JSON and long text in ordinary columns, with streaming writes, partial reads and streaming inside transactions.",
-    href: "/docs/writing/writing-data",
-    pr: 1706,
-  },
-  {
-    title: "Deny by default",
-    body: "A table with no policy denies reads and writes. Permissions are explicit, checked per query and testable.",
-    href: "/docs/schemas/policies",
-    pr: 3083,
   },
   {
     title: "Two kinds of transaction",
-    body: "Mergeable transactions for local-first edits, serializable ones for invariants like stock counts and unique names.",
+    body: "Mergeable for local-first, serializable for invariants",
     href: "/docs/writing/transactions",
-    pr: 724,
   },
   {
     title: "Drafts and branches",
-    body: "Write on a branch, capture snapshots, and merge back with an ordinary transaction.",
+    body: "Write on a branch, then merge it back",
     href: "/docs/recipes/drafts-and-branches",
-    pr: 1324,
-  },
-  {
-    title: "Readable app files",
-    body: "jazz.app.json and jazz.permissions.json: one source of schema and permissions for every language.",
-    href: "/docs/reference/app-files",
-    pr: 5576,
-  },
-  {
-    title: "The Inspector",
-    body: "Browse tables, run queries and view your data as any user.",
-    href: "/docs/tooling/inspector",
-    pr: 165,
-  },
-  {
-    title: "npm create jazz",
-    body: "A scaffolder with starter templates, from an empty folder to a synced app in one command.",
-    href: "/docs/setup/run-locally",
-    pr: 524,
   },
   {
     title: "Cursor pagination",
-    body: "Pass the last row to .after() and the query resumes exactly where the previous page ended.",
+    body: "Resume a sorted query exactly where the last page ended",
     href: "/docs/reading/filters-and-sorting",
-    pr: 6600,
+  },
+  {
+    title: "The Inspector",
+    body: "Browse your data and view it as any user",
+    href: "/docs/tooling/inspector",
   },
 ];
 
@@ -205,22 +197,15 @@ const nextPage = lastRow ? await db.all(newest.after(lastRow)) : [];`;
 
 const biggest = [
   {
-    pr: 1094,
-    title: "A new relational core",
-    meta: "23 Aug · 1,876 files · 3,290 commits",
-    added: 715761,
-    removed: 650653,
-  },
-  {
     pr: 4190,
-    title: "SQLite engine only",
+    title: "Jazz on SQLite",
     meta: "27 Oct · 959 files",
     added: 71184,
     removed: 537474,
   },
   {
     pr: 6407,
-    title: "End-to-end encryption joins main",
+    title: "End-to-end encryption",
     meta: "27 Nov · 774 files",
     added: 166116,
     removed: 6226,
@@ -233,11 +218,18 @@ const biggest = [
     removed: 89000,
   },
   {
-    pr: 316,
-    title: "TypeScript-only schemas",
-    meta: "29 Mar · 530 files",
-    added: 17882,
-    removed: 32665,
+    pr: 4166,
+    title: "Edit history",
+    meta: "22 Oct · 107 files",
+    added: 7789,
+    removed: 868,
+  },
+  {
+    pr: 4497,
+    title: "Rich text merging",
+    meta: "3 Nov · 67 files",
+    added: 6204,
+    removed: 44,
   },
 ];
 
@@ -296,8 +288,8 @@ export default function Wrapped2026Page() {
             </Heading>
             <Text as="p" display="block" className="max-w-[40em] text-xl leading-relaxed">
               This year Jazz was rebuilt from an empty repository into a relational database that
-              runs in your own cloud. One rewrite, two engine swaps, 3,959 merged pull requests and
-              a beta. Here&apos;s how it went.
+              runs in your own cloud: reactive, permissioned, encrypted end to end, and fast on
+              every platform. 3,959 merged pull requests and a beta later, here&apos;s how it went.
             </Text>
           </div>
         </div>
@@ -357,11 +349,12 @@ export default function Wrapped2026Page() {
 
       <section className="wrapped-band wrapped-band-ink" aria-labelledby="storage">
         <div className="home-container">
-          <SectionTitle id="storage" kicker="The plot twist" title="the storage saga" />
+          <SectionTitle id="storage" kicker="Under the hood" title="the search for speed" />
           <p className="wrapped-lede">
-            Most databases pick a storage engine once. Jazz went through RocksDB, SurrealKV, an OPFS
-            B-tree, Fjall, Groove and IndexedDB this year, then landed on the one everyone already
-            trusts.
+            We wanted the fastest way to run Jazz on every platform, so we didn&apos;t stop at the
+            first engine that worked. This year we built and benchmarked purpose-built stores,
+            embedded Rust databases, RocksDB, SQLite and an incremental query engine, then put
+            everything we learnt into one engine on SQLite.
           </p>
           <ol className="wrapped-saga">
             {saga.map((step) => (
@@ -379,7 +372,7 @@ export default function Wrapped2026Page() {
 
       <section className="home-section">
         <div className="home-container">
-          <SectionTitle id="hits" kicker="Headline features" title="the hits" />
+          <SectionTitle id="hits" kicker="What Jazz does today" title="the hits" />
           <div className="wrapped-cards">
             {hits.map((hit) => (
               <article key={hit.title} className="wrapped-card">
@@ -391,13 +384,25 @@ export default function Wrapped2026Page() {
                   <AppLink href={hit.href} className="font-medium">
                     Docs →
                   </AppLink>
-                  <AstryxLink href={pr(hit.pr)} className="wrapped-mono">
-                    #{hit.pr}
-                  </AstryxLink>
                 </div>
               </article>
             ))}
           </div>
+          <Heading level={3} className="mt-12">
+            And also new this year
+          </Heading>
+          <ul className="wrapped-also">
+            {alsoNew.map((item) => (
+              <li key={item.title}>
+                <AppLink href={item.href} className="font-medium">
+                  {item.title} →
+                </AppLink>
+                <Text as="p" display="block" color="secondary">
+                  {item.body}
+                </Text>
+              </li>
+            ))}
+          </ul>
         </div>
       </section>
 
@@ -415,10 +420,9 @@ export default function Wrapped2026Page() {
 
       <section className="wrapped-band wrapped-band-periwinkle" aria-labelledby="biggest">
         <div className="home-container">
-          <SectionTitle id="biggest" kicker="Biggest pull requests" title="the top tracks" />
+          <SectionTitle id="biggest" kicker="Big pull requests" title="the top tracks" />
           <p className="wrapped-lede">
-            By lines changed. Long-running branches inflate these, so read them as how much moved,
-            not how much was typed.
+            Five of the biggest pull requests behind what ships today, by lines changed.
           </p>
           <ol className="wrapped-top">
             {biggest.map((item) => (
@@ -508,18 +512,33 @@ export default function Wrapped2026Page() {
       </section>
 
       <section className="home-section home-cta">
-        <div className="home-container grid gap-6">
-          <Heading level={2} type="display-2">
-            see you in 2027
-          </Heading>
-          <Text as="p" display="block" type="large" color="secondary" className="max-w-[40em]">
-            Start your next app with <code>npm create jazz</code>, read the{" "}
-            <AppLink href="/docs/setup/run-locally">quickstart</AppLink>, follow the{" "}
-            <AstryxLink href="https://github.com/garden-co/jazz/milestones">roadmap</AstryxLink>{" "}
-            or come and say hello on the{" "}
-            <AstryxLink href="https://discord.gg/RN9UKh52be">Jazz Discord</AstryxLink>.
-          </Text>
-          <Text as="p" display="block" type="supporting" color="secondary" className="max-w-[60em]">
+        <div className="home-container grid gap-8 lg:grid-cols-12 lg:items-start">
+          <div className="lg:col-span-6">
+            <Heading level={2} type="display-2">
+              see you in 2027
+            </Heading>
+            <Text as="p" display="block" type="large" color="secondary" className="mt-4">
+              Start your next app with your coding agent: paste this in and it sets Jazz up in your
+              backend, for a new project or one you already have.
+            </Text>
+            <Text as="p" display="block" color="secondary" className="mt-4">
+              Or have it run <code>npm create jazz</code>. Read the{" "}
+              <AppLink href="/docs/setup/run-locally">quickstart</AppLink>, follow the{" "}
+              <AstryxLink href="https://github.com/garden-co/jazz/milestones">roadmap</AstryxLink>{" "}
+              or come and say hello on the{" "}
+              <AstryxLink href="https://discord.gg/RN9UKh52be">Jazz Discord</AstryxLink>.
+            </Text>
+          </div>
+          <div className="flex flex-col gap-4 lg:col-span-6 lg:items-end">
+            <AgentPrompt quickstart={quickstart} display={quickstartDisplay} />
+          </div>
+          <Text
+            as="p"
+            display="block"
+            type="supporting"
+            color="secondary"
+            className="lg:col-span-12"
+          >
             Figures come from the garden-co/jazz repository and the GitHub API, counted on 9
             December 2026 for pull requests merged from 1 January to 9 December 2026.
           </Text>
