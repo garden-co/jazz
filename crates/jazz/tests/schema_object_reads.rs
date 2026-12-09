@@ -227,15 +227,15 @@ fn report(phase: &str, objects: i64, statements: &[String]) {
 }
 
 /// An authority core with 2 tables and one with 18 read `sqlite_master`
-/// the same number of times to open a new store and to reopen it: the
-/// schema's size changes the rows each read visits, never how many reads
-/// there are. Alice's thin writes (an unmarked node, writing a table with
+/// the same number of times to open a new store, and once to reopen it:
+/// the schema's size changes the rows each read visits, never how many
+/// reads there are. Alice's thin writes (an unmarked node, writing a table with
 /// history) ask whether `_jazz_origin_entries` exists once, not once per
 /// write, and the reads the core serves to Bob's replica ask nothing.
 ///
 /// ```
 /// core: open new file ─► reopen ─► alice: 20 thin writes ─► bob: 20 remote reads
-///         fixed            fixed          ≤ 1                       0
+///         fixed              1            ≤ 1                       0
 /// ```
 #[test]
 fn a_core_reads_sqlite_master_a_fixed_number_of_times() {
@@ -258,8 +258,8 @@ fn a_core_reads_sqlite_master_a_fixed_number_of_times() {
     );
     assert_eq!(
         large.reopen.len(),
-        small.reopen.len(),
-        "reopen: {:#?}",
+        1,
+        "reopen reads every schema object once: {:#?}",
         large.reopen
     );
     assert!(

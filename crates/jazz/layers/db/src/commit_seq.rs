@@ -243,24 +243,25 @@ async fn read<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Result<Op
 async fn existing(
     conn: &Storage<impl SqlConnection + Send>,
 ) -> Result<BTreeMap<String, (String, String)>, Error> {
-    let triggers: Vec<(String, String, Option<String>)> = (async {
-        let mut statement = conn.prepare(
-            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' \
-             AND (name GLOB ('*' || ?1) OR name GLOB ('*' || ?2))",
-            false,
-        )?;
-        {
-            statement
-                .query_map([INSERT_TRIGGER, UPDATE_TRIGGER], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    // `GLOB '*' || suffix`: case-sensitive, and the suffixes hold no
+    // GLOB wildcards.
+    let triggers: Vec<(String, String, Option<String>)> =
+        crate::master::with_master(conn, |master| {
+            master
+                .triggers()
+                .filter(|object| {
+                    object.name.ends_with(INSERT_TRIGGER) || object.name.ends_with(UPDATE_TRIGGER)
                 })
-                .await?
-                .collect::<_>()
-                .await
-        }
-    })
-    .await
-    .map_err(storage)?;
+                .map(|object| {
+                    (
+                        object.name.clone(),
+                        object.table.clone(),
+                        object.sql.clone(),
+                    )
+                })
+                .collect()
+        })
+        .await?;
     Ok(triggers
         .into_iter()
         .map(|(name, on, sql)| (name, (on, sql.unwrap_or_default())))

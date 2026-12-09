@@ -357,14 +357,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             self.resumes_after
                 .set(Some(clock().saturating_add(HLC_MAX_OFFSET_MS)));
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept =
+            crate::master::with_master(&self.conn, |master| master.has_table("_jazz_shard_holds"))
+                .await?;
         if !kept {
             return Ok(());
         }
@@ -642,14 +637,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(());
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept =
+            crate::master::with_master(&self.conn, |master| master.has_table("_jazz_shard_holds"))
+                .await?;
         if !kept {
             return Ok(());
         }

@@ -607,22 +607,23 @@ impl Names {
         // a lookup per name would visit all of it once per table and index
         // of the schema. Keyed as `COLLATE NOCASE` compares (ASCII case
         // folded), keeping the first in table order, as a lookup finds it.
-        let mut objects: HashMap<String, (String, String, String)> = HashMap::new();
-        {
-            let mut statement = conn
-                .prepare("SELECT name, type, tbl_name FROM sqlite_master", false)
-                .map_err(storage)?;
-            let mut rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                .await
-                .map_err(storage)?;
-            while let Some(row) = rows.next().await {
-                let (name, kind, owner): (String, String, String) = row.map_err(storage)?;
+        let objects: HashMap<String, (String, String, String)> =
+            crate::master::with_master(conn, |master| {
+                let mut objects = HashMap::new();
+                for object in master.objects() {
+                    objects
+                        .entry(object.name.to_ascii_lowercase())
+                        .or_insert_with(|| {
+                            (
+                                object.name.clone(),
+                                object.kind.clone(),
+                                object.table.clone(),
+                            )
+                        });
+                }
                 objects
-                    .entry(name.to_ascii_lowercase())
-                    .or_insert((name, kind, owner));
-            }
-        }
+            })
+            .await?;
         let existing = |name: &str| objects.get(&name.to_ascii_lowercase());
         for table in schema
             .tables
@@ -1499,13 +1500,7 @@ async fn table_exists<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     name: &str,
 ) -> Result<bool, Error> {
-    conn.query_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE name = ?1",
-        [name],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+    crate::master::with_master(conn, |master| master.named(name).is_some()).await
 }
 
 async fn ddl_default<Driver: SqlConnection + Send>(

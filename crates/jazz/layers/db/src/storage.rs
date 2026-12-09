@@ -295,6 +295,7 @@ impl<C: SqlConnection> Storage<C> {
         crate::values::refuse_deferred_tables(self.key, sql);
         #[cfg(any(test, feature = "testing"))]
         crate::db::note_statement_for_test(sql);
+        crate::master::note_sql(self.key, sql);
         self.provider.prepare(sql, cache)
     }
 

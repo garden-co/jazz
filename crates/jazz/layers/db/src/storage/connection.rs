@@ -32,10 +32,12 @@ impl<C: SqlConnection> Storage<C> {
 
     /// Run statements with no parameters and no results.
     pub async fn execute_batch(&self, sql: &str) -> SqlResult<()> {
+        crate::master::note_sql(self.key, sql);
         self.provider.execute_batch(sql).await
     }
 
     pub(crate) async fn execute_schema_script(&self, sql: &str) -> SqlResult<()> {
+        crate::master::note_sql(self.key, sql);
         self.provider.execute_schema_script(sql).await
     }
 

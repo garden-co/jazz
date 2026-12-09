@@ -8638,13 +8638,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     async fn has_rejected_store(&self) -> Result<bool, Error> {
-        self.conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_rejected'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)
+        crate::master::with_master(&self.conn, |master| master.has_table("_jazz_rejected")).await
     }
 
     /// Forget settled commit `tx`: its items, rows and version go with it
@@ -8698,15 +8692,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 return Ok(false);
             }
         }
-        let count: i64 = self
-            .conn
-            .cached_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [name],
-                |r| r.get(0),
-            )
-            .await
-            .map_err(storage)?;
+        let count = i64::from(
+            crate::master::with_master(&self.conn, |master| master.has_table(name)).await?,
+        );
         // These tables are created when first needed, only by this store
         // ([`Store::created_table`]), and never dropped: either answer is
         // kept until then, or until a rollback.

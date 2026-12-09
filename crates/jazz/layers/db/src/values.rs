@@ -64,56 +64,17 @@ fn undo_key<Driver: SqlConnection>(conn: &Storage<Driver>) -> usize {
 pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
     let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
     let _ = ROLLBACKS.try_with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
-    let _ = TABLES_SEEN.try_with(|seen| seen.borrow_mut().remove(&undo_key(conn)));
+    crate::master::forget(undo_key(conn));
 }
 
-thread_local! {
-    /// By connection: Jazz's own tables it was seen to hold, and its
-    /// rollback count then ([`ROLLBACKS`]). Jazz creates these and never
-    /// drops them, so one seen stays until a rollback may have undone it.
-    static TABLES_SEEN: RefCell<std::collections::HashMap<usize, (u64, std::collections::HashSet<&'static str>)>> =
-        RefCell::default();
-}
-
-/// Whether `conn` holds Jazz table `name`, from [`TABLES_SEEN`] or else
-/// `sqlite_master`. A table found is kept: `sqlite_master` has no index,
-/// so each answer read again would visit every schema object. Only for
-/// tables Jazz creates and never drops; one found missing is asked again.
+/// Whether `conn` holds Jazz table `name`, answered from its schema
+/// objects ([`crate::master`]), which a store reads once rather than once
+/// per question: `sqlite_master` has no index.
 pub(crate) async fn has_jazz_table<Driver: SqlConnection>(
     conn: &Storage<Driver>,
     name: &'static str,
 ) -> Result<bool, Error> {
-    let key = undo_key(conn);
-    let at = rollbacks(conn);
-    let seen = TABLES_SEEN
-        .try_with(|seen| {
-            seen.borrow()
-                .get(&key)
-                .is_some_and(|(since, tables)| *since == at && tables.contains(name))
-        })
-        .unwrap_or(false);
-    if seen {
-        return Ok(true);
-    }
-    let found: bool = conn
-        .cached_row(
-            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [name],
-            |r| r.get(0),
-        )
-        .await
-        .map_err(storage)?;
-    if found {
-        let _ = TABLES_SEEN.try_with(|seen| {
-            let mut seen = seen.borrow_mut();
-            let entry = seen.entry(key).or_insert_with(|| (at, Default::default()));
-            if entry.0 != at {
-                *entry = (at, Default::default());
-            }
-            entry.1.insert(name);
-        });
-    }
-    Ok(found)
+    crate::master::with_master(conn, |master| master.has_table(name)).await
 }
 
 thread_local! {

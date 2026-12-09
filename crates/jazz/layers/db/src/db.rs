@@ -2236,13 +2236,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
-        let withheld: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_jazz_withheld'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let withheld = i64::from(
+            crate::master::with_master(&conn, |master| master.has_table("_jazz_withheld")).await?,
+        );
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the

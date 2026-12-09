@@ -160,15 +160,8 @@ pub(crate) async fn open_offload<Driver: SqlConnection + Send>(
     conn: &crate::storage::Storage<Driver>,
     chunks: &Chunks,
 ) -> Result<(), Error> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
-             AND name = '_jazz_lv_offload')",
-            [],
-            |r| r.get(0),
-        )
-        .await
-        .map_err(storage)?;
+    let exists =
+        crate::master::with_master(conn, |master| master.has_table("_jazz_lv_offload")).await?;
     match (exists, chunks.offload_store().is_some()) {
         (true, false) => Err(unconfigured()),
         (false, false) | (true, true) => Ok(()),
@@ -431,21 +424,19 @@ pub(crate) async fn stored_large_columns<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     tables: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
-    let sqls: Vec<(String, String, String)> = (async {
-        let mut statement = conn.prepare(
-            "SELECT tbl_name, name, sql FROM sqlite_master WHERE type = 'trigger'",
-            false,
-        )?;
-        {
-            statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                .await?
-                .collect::<_>()
-                .await
-        }
+    let sqls: Vec<(String, String, String)> = crate::master::with_master(conn, |master| {
+        master
+            .triggers()
+            .map(|object| {
+                (
+                    object.table.clone(),
+                    object.name.clone(),
+                    object.sql.clone().unwrap_or_default(),
+                )
+            })
+            .collect()
     })
-    .await
-    .map_err(storage)?;
+    .await?;
     let mut columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (table, name, sql) in sqls {
         if !tables.contains(&table) || !name.starts_with(&format!("{table}__lv_upd")) {
