@@ -2750,6 +2750,105 @@ fn a_recovery_handed_over_before_the_first_verification_runs_on_it() {
     });
 }
 
+/// Contract: the recovery handed over at start runs on the read its
+/// verification found the device awaiting approval in, rather than reading
+/// the account again: the same checks on the read a read of its own made
+/// right after would return. Lena's new device starts with her account
+/// secret, and the account's history is read once per verification pass
+/// (request, awaiting approval, active after the recovery's write).
+///
+/// ```text
+/// loop ──read──► no request ──publish request──►
+/// loop ──read──► awaiting-approval ──recover on that read──► publish recovery
+/// loop ──read──► active
+/// ```
+#[test]
+fn a_recovery_at_start_runs_on_the_read_its_verification_made() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, client, db, _link) = unstarted_runtime(second);
+        client.take_public_account_reads();
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(
+            client.take_public_account_reads(),
+            3,
+            "one read per verification, none of the recovery's own"
+        );
+    });
+}
+
+/// Contract: only the recovery that runs right after a verification takes
+/// that verification's read. Lena's new device verifies awaiting approval;
+/// her first device then approves it; an explicit recovery afterwards reads
+/// the account again, finds the device's proof published and answers
+/// `ApprovalAnswered`, as before, rather than recovering on the read from
+/// before the approval (which shows no proof, and would enrol the device
+/// again).
+///
+/// ```text
+/// lena's new device ──start──► awaiting-approval
+/// lena's first device ──challenge──► new device ──proof──► approval
+/// lena's new device ──recover (secret)──► reads again ──► approval answered
+/// ```
+#[test]
+fn a_recovery_after_an_approval_elsewhere_reads_the_account_again() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        assert_eq!(
+            drive(
+                &server,
+                &[&second.db, &first.db],
+                second.client.start_device_account(&second.db, &secret),
+            )
+            .unwrap(),
+            AccountStatus::AwaitingApproval
+        );
+        let enrolled = second.id();
+        approve(&server, &first, &second);
+        let outcome = drive(
+            &server,
+            &[&second.db, &first.db],
+            second.client.recover_device(&second.db, &secret),
+        );
+        assert!(
+            matches!(outcome, Err(ClientError::ApprovalAnswered)),
+            "{outcome:?}"
+        );
+        assert_eq!(second.id(), enrolled, "not enrolled again");
+    });
+}
+
 /// Contract: a recovery handed over and then withdrawn before the loop
 /// verified (`recoveryWithdraw`, as a caller whose deadline passed does)
 /// never runs: the device stays awaiting approval, and the handed call

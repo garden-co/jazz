@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::account::AccountRead;
 use crate::state::{RETRY_FIRST, RETRY_LAST};
 use crate::{
     AccountStatus, ClientConfig, ClientError, DeviceStatus, E2eeClient, PendingApproval,
@@ -1035,11 +1036,14 @@ impl Encryption {
 
     /// Run one recovery step for the status the host just verified. With no
     /// recovery evidence yet, the host decides whether to wait or return.
+    /// `awaiting` is the read that verification found this device awaiting
+    /// approval in, when nothing else has run since it.
     async fn recover_after_verification(
         &self,
         status: AccountStatus,
         secret: &RecoverySecret,
         verify_registration: bool,
+        awaiting: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, ClientError> {
         match status {
             AccountStatus::Active => {
@@ -1062,7 +1066,7 @@ impl Encryption {
             AccountStatus::AwaitingApproval => {
                 match self
                     .client
-                    .recover_device_when_available(&self.db, secret)
+                    .recover_device_when_available(&self.db, secret, awaiting)
                     .await
                 {
                     Err(ClientError::ApprovalAnswered) => {
@@ -1082,9 +1086,10 @@ impl Encryption {
         &self,
         status: AccountStatus,
         secret: &RecoverySecret,
+        awaiting: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, String> {
         let restored = self
-            .recover_after_verification(status, secret, false)
+            .recover_after_verification(status, secret, false, awaiting)
             .await
             .map_err(describe)?;
         if status == AccountStatus::AwaitingApproval
@@ -1115,13 +1120,15 @@ impl Encryption {
         };
         let _turn = self.gate.enter().await;
         self.client.ensure_open().map_err(describe)?;
-        let restored = self.automatic_recovery(status, &secret).await?;
+        let restored = self.automatic_recovery(status, &secret, None).await?;
         Ok((status, restored))
     }
 
     /// Runs the recoveries handed to the loop, once it holds a verified
-    /// status, each on the status as it stands when it runs.
-    async fn run_handed(&self) {
+    /// status, each on the status as it stands when it runs. `awaiting` is
+    /// the read of the verification that just ran, if any: the first may run
+    /// on it.
+    async fn run_handed(&self, mut awaiting: Option<Rc<AccountRead>>) {
         loop {
             let Some(status) = self.status.get() else {
                 return;
@@ -1129,7 +1136,9 @@ impl Encryption {
             let Some(handed) = self.handed.borrow_mut().pop_front() else {
                 return;
             };
-            let outcome = self.automatic_recovery(status, &handed.secret).await;
+            let outcome = self
+                .automatic_recovery(status, &handed.secret, awaiting.take())
+                .await;
             let _ = handed
                 .answer
                 .send(outcome.map(|restored| (status, restored)));
@@ -1398,7 +1407,7 @@ impl Encryption {
                     None => AccountStatus::AwaitingApproval,
                 };
                 let secret = recovery_secret(args, phrase, secret)?;
-                let restored = self.automatic_recovery(status, &secret).await?;
+                let restored = self.automatic_recovery(status, &secret, None).await?;
                 if op == "recoveryRegister" {
                     Value::Null
                 } else {
@@ -1631,7 +1640,7 @@ async fn main_loop(this: Rc<Encryption>) {
             // A status another call verified: the recoveries handed over
             // run on it, as their callers would have once they saw it.
             this.stage.set("recovering with the account secret");
-            Box::pin(this.run_handed()).await;
+            Box::pin(this.run_handed(None)).await;
         }
         this.stage.set("watching the account");
         if account.is_none() {
@@ -1691,13 +1700,21 @@ async fn main_loop(this: Rc<Encryption>) {
                 }
             }
             let mut verified = Box::pin(client.ensure_account(&db)).await.map(Some);
+            // Only the recovery that runs next, on this verification's
+            // status, may take its read.
+            let mut awaiting = client.take_awaiting_read();
             if let (Ok(Some(status)), Some(native)) = (&verified, recovering) {
                 this.set_status(*status);
                 this.stage.set("preparing account-secret recovery");
                 let secret = native.recovery.borrow().clone();
                 if let Some(secret) = secret {
-                    verified =
-                        Box::pin(this.recover_after_verification(*status, &secret, true)).await;
+                    verified = Box::pin(this.recover_after_verification(
+                        *status,
+                        &secret,
+                        true,
+                        awaiting.take(),
+                    ))
+                    .await;
                 }
             }
             if let Some(native) = &this.native {
@@ -1713,7 +1730,7 @@ async fn main_loop(this: Rc<Encryption>) {
             {
                 this.set_status(status);
                 this.stage.set("recovering with the account secret");
-                Box::pin(this.run_handed()).await;
+                Box::pin(this.run_handed(awaiting.take())).await;
                 verified = Ok(this.status.get());
             }
             match verified {

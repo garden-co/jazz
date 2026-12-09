@@ -640,6 +640,7 @@ impl E2eeClient {
     ///
     /// Needs the authority: every read is a ledger read.
     pub async fn ensure_account(&self, db: &Db) -> Result<AccountStatus, ClientError> {
+        self.awaiting_read.borrow_mut().take();
         let mut reenrolled = false;
         for _ in 0..ATTEMPTS {
             self.ensure_open()?;
@@ -741,6 +742,8 @@ impl E2eeClient {
         let floor = state.floor(through, Some(&device.id));
         if !state.is_active(&device.id) {
             self.advance_floor(&self.shared.account_id, &floor).await?;
+            drop(replay);
+            *self.awaiting_read.borrow_mut() = Some(Rc::new(read));
             return Ok(Step::Done(AccountStatus::AwaitingApproval));
         }
         let evidence = verify_private(&replay, &state, &read.private)?;
@@ -1184,6 +1187,7 @@ impl E2eeClient {
         ) {
             *self.account.borrow_mut() = None;
             *self.verified_read.borrow_mut() = None;
+            *self.awaiting_read.borrow_mut() = None;
         }
         error
     }
