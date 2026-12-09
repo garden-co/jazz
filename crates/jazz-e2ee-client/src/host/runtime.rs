@@ -626,8 +626,14 @@ impl Encryption {
         }
     }
 
-    /// Lets the loop run as far as it can without waiting.
+    /// Lets the loop run as far as it can without waiting, on one reading
+    /// of the clock ([`crate::state::DriveClock`]).
     pub fn drive(&self) {
+        let shared = Rc::clone(&self.client.shared);
+        shared.drive_clock.during(|| self.drive_once());
+    }
+
+    fn drive_once(&self) {
         self.preparations.settle();
         let turn_was_held = self.gate.held.get();
         let mut main = self.main.borrow_mut();

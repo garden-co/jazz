@@ -1094,6 +1094,8 @@ pub(crate) struct Shared {
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
+    /// The runtime clock while the host drives the runtime.
+    pub(crate) drive_clock: DriveClock,
     /// The app's `encryption.classicalKeys` stage as the core last sent
     /// it (protocol §2.13); `None` until it has: a core that predates the
     /// setting, which means `accept`.
@@ -1159,6 +1161,7 @@ impl Shared {
             member_changes: Default::default(),
             member_removals: Default::default(),
             held_clock: Default::default(),
+            drive_clock: Default::default(),
             classical_keys: Default::default(),
             earlier_classical_keys: Default::default(),
             classical_keys_version: Default::default(),
@@ -1368,7 +1371,10 @@ impl Shared {
     }
 
     pub(crate) fn now(&self) -> web_time::Instant {
-        self.held_clock.get().unwrap_or_else(web_time::Instant::now)
+        self.held_clock
+            .get()
+            .or(self.drive_clock.get())
+            .unwrap_or_else(web_time::Instant::now)
     }
 
     /// The random part of a live read's resolution delay: 0–2 s, in
@@ -1582,6 +1588,82 @@ mod watch_tests {
             reopened.rows = before.rows;
             assert_eq!(reopened.changes(owner), (BTreeSet::from(["bob"]), false));
         });
+    }
+}
+
+/// The runtime clock during one drive of the runtime by its host: read
+/// once when the drive starts and answered for all of it, so a turn's many
+/// checks of the time cost one clock read. A drive runs without waiting, so
+/// the instant is behind by at most the drive's own run: what the drive
+/// schedules, it schedules as if it ran at its start. That start is also no
+/// earlier than the instant from which the host keeps the deadlines the
+/// drive publishes (`JsStore::check_clock`), so none it publishes is
+/// dropped as past.
+#[derive(Debug, Default)]
+pub(crate) struct DriveClock(std::cell::Cell<Option<web_time::Instant>>);
+
+impl DriveClock {
+    /// The drive's instant, `None` outside a drive.
+    pub(crate) fn get(&self) -> Option<web_time::Instant> {
+        self.0.get()
+    }
+
+    /// Runs `drive` on one reading of the clock. A drive inside another
+    /// keeps the outer one's instant; the instant ends with the outermost
+    /// drive, also when it unwinds.
+    pub(crate) fn during<R>(&self, drive: impl FnOnce() -> R) -> R {
+        if self.0.get().is_some() {
+            return drive();
+        }
+        struct End<'a>(&'a std::cell::Cell<Option<web_time::Instant>>);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        self.0.set(Some(web_time::Instant::now()));
+        let _end = End(&self.0);
+        drive()
+    }
+}
+
+#[cfg(test)]
+mod drive_clock_tests {
+    use super::DriveClock;
+
+    /// Every check of the time in one drive answers the instant the drive
+    /// started at; a nested drive keeps it, and the instant ends with the
+    /// outermost drive, so the next drive reads the clock again.
+    #[test]
+    fn one_drive_reads_the_clock_once() {
+        let clock = DriveClock::default();
+        assert_eq!(clock.get(), None);
+        let before = web_time::Instant::now();
+        let (first, second, nested) = clock.during(|| {
+            let first = clock.get().expect("inside a drive");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let second = clock.get();
+            let nested = clock.during(|| clock.get());
+            (first, second, nested)
+        });
+        assert!(first >= before);
+        assert_eq!(second, Some(first));
+        assert_eq!(nested, Some(first));
+        assert_eq!(clock.get(), None);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let next = clock.during(|| clock.get()).expect("inside a drive");
+        assert!(next > first, "a new drive reads the clock again");
+    }
+
+    /// A drive that unwinds leaves no instant behind.
+    #[test]
+    fn an_unwinding_drive_ends_its_instant() {
+        let clock = DriveClock::default();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clock.during(|| panic!("the drive failed"))
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(clock.get(), None);
     }
 }
 
