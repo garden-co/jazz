@@ -5,7 +5,7 @@
 //! failed check. A provider failure, an unsupported capability and an
 //! intrinsic contradiction stop replay with their own error.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -308,7 +308,12 @@ pub struct AccountReplay<'a> {
     recovery_validity: RefCell<BTreeMap<String, bool>>,
     root_checks: RefCell<BTreeMap<String, Option<RootRejection>>>,
     device_account_key: RefCell<Option<Option<Vec<u8>>>>,
-    states: RefCell<BTreeMap<Position, Option<AccountState>>>,
+    /// The ledger's row positions ([`PublicAccountLedger::row_positions`]),
+    /// computed on the first [`Self::as_of`].
+    row_positions: OnceCell<Vec<Position>>,
+    /// States as of a position, keyed by the rows before it
+    /// ([`Self::view_key`]). Every result but a provider failure is kept.
+    states: RefCell<BTreeMap<Position, ProtocolResult<Option<AccountState>>>>,
     stage: ClassicalKeys,
     /// The stricter stages `stage` was lowered from, oldest first (§2.13).
     earlier: Vec<EarlierStage>,
@@ -345,6 +350,7 @@ impl<'a> AccountReplay<'a> {
             recovery_validity: RefCell::new(BTreeMap::new()),
             root_checks: RefCell::new(BTreeMap::new()),
             device_account_key: RefCell::new(None),
+            row_positions: OnceCell::new(),
             states: RefCell::new(BTreeMap::new()),
             stage: ClassicalKeys::Accept,
             earlier: Vec::new(),
@@ -414,12 +420,38 @@ impl<'a> AccountReplay<'a> {
         if position.0 > self.ledger.through.0.saturating_add(1) {
             return Err(ProtocolError::InconsistentEvidence);
         }
-        if let Some(state) = self.states.borrow().get(&position) {
-            return Ok(state.clone());
+        let key = self.view_key(position);
+        if let Some(state) = self.states.borrow().get(&key) {
+            return state.clone();
         }
-        let state = self.replay(&self.ledger.before(position))?;
-        self.states.borrow_mut().insert(position, state.clone());
-        Ok(state)
+        let state = self.replay(&self.ledger.before(position));
+        // A provider failure says nothing about the rows: the next call
+        // tries again. Every other result is a function of the rows alone.
+        if state != Err(ProtocolError::ProviderFailure) {
+            self.states.borrow_mut().insert(key, state.clone());
+        }
+        state
+    }
+
+    /// One past the last row position before `position` (0 if none): the
+    /// smallest cut whose view has the same rows as `position`'s.
+    ///
+    /// Two positions with the same key have the same state. Replay reads
+    /// only its view's rows, and its cut only to keep the published keys
+    /// before it ([`super::published::SubjectKeys::before`]), whose
+    /// positions are those of commitment, key and recovery root rows: none
+    /// lies between the two positions. So a space chain whose successors
+    /// all follow the author's last account row replays that account
+    /// once, not once per successor.
+    fn view_key(&self, position: Position) -> Position {
+        let positions = self
+            .row_positions
+            .get_or_init(|| self.ledger.row_positions());
+        let before = positions.partition_point(|row| *row < position);
+        match before.checked_sub(1) {
+            Some(last) => Position(positions[last].0.saturating_add(1)),
+            None => Position(0),
+        }
     }
 
     /// The roots at the cut that do not count, with their reasons.
