@@ -1,6 +1,6 @@
-//! HPKE (RFC 9180) in base mode, single-shot, with the suite
-//! DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20Poly1305
-//! (KEM `0x0020`, KDF `0x0001`, AEAD `0x0003`), from the `hpke` crate.
+//! Single-shot HPKE Base with HKDF-SHA256 and ChaCha20Poly1305. The public
+//! functions use DHKEM(X25519, HKDF-SHA256). The X-Wing mechanism shares
+//! their key schedule and AEAD through the KEM-parameterized helpers.
 
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
@@ -98,13 +98,23 @@ pub fn seal(
     plaintext: &[u8],
     rng: &mut (impl RandomSource + ?Sized),
 ) -> Result<([u8; ENCAPSULATED_BYTES], Vec<u8>)> {
-    let recipient =
-        <Suite as Kem>::PublicKey::from_bytes(public_key).map_err(|_| Error::InvalidInput)?;
+    let (enc, ciphertext) = seal_with::<Suite>(public_key, info, aad, plaintext, rng)?;
+    Ok((enc.to_bytes().into(), ciphertext))
+}
+
+pub(crate) fn seal_with<K: Kem>(
+    public_key: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    rng: &mut (impl RandomSource + ?Sized),
+) -> Result<(K::EncappedKey, Vec<u8>)> {
+    let recipient = K::PublicKey::from_bytes(public_key).map_err(|_| Error::InvalidInput)?;
     let mut rng = Rng {
         source: rng,
         failed: false,
     };
-    let sealed = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, Suite>(
+    let sealed = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, K>(
         &OpModeS::Base,
         &recipient,
         info,
@@ -117,11 +127,10 @@ pub fn seal(
     }
     // A small-order recipient key yields an all-zero shared secret, which
     // the KEM refuses: invalid input. Anything else is a provider failure.
-    let (encapsulated, ciphertext) = sealed.map_err(|error| match error {
+    sealed.map_err(|error| match error {
         HpkeError::EncapError | HpkeError::ValidationError => Error::InvalidInput,
         _ => Error::CryptoFailure,
-    })?;
-    Ok((encapsulated.to_bytes().into(), ciphertext))
+    })
 }
 
 /// Single-shot base-mode open. Authentication failure and malformed input
@@ -134,11 +143,20 @@ pub fn open(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let secret =
-        <Suite as Kem>::PrivateKey::from_bytes(secret_key).map_err(|_| Error::InvalidInput)?;
-    let encapsulated = <Suite as Kem>::EncappedKey::from_bytes(encapsulated)
-        .map_err(|_| Error::InvalidCiphertext)?;
-    hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Suite>(
+    open_with::<Suite>(secret_key, encapsulated, info, aad, ciphertext)
+}
+
+pub(crate) fn open_with<K: Kem>(
+    secret_key: &[u8],
+    encapsulated: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let secret = K::PrivateKey::from_bytes(secret_key).map_err(|_| Error::InvalidInput)?;
+    let encapsulated =
+        K::EncappedKey::from_bytes(encapsulated).map_err(|_| Error::InvalidCiphertext)?;
+    hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, K>(
         &OpModeR::Base,
         &secret,
         &encapsulated,
