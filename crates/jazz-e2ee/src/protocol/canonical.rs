@@ -152,7 +152,10 @@ impl Value {
 /// encoding is exactly that of the equal [`Value`].
 #[derive(Debug, Clone)]
 pub(crate) enum Ref<'a> {
+    Bool(bool),
     Number(u64),
+    /// A number written as a decimal string, as big integers are.
+    Decimal(u64),
     String(&'a str),
     /// A byte string: encoded as an array of numbers.
     Bytes(&'a [u8]),
@@ -210,6 +213,12 @@ impl<'a> Ref<'a> {
                 out.extend_from_slice(value.to_string().as_bytes());
             }
             Self::Number(_) => return invalid("number beyond the safe integer range"),
+            Self::Bool(value) => out.extend_from_slice(if *value { b"true" } else { b"false" }),
+            Self::Decimal(value) => {
+                out.push(b'"');
+                out.extend_from_slice(value.to_string().as_bytes());
+                out.push(b'"');
+            }
             Self::String(value) => push_string(out, value),
             Self::Bytes(bytes) => {
                 out.reserve(bytes.len() * 4 + 2);

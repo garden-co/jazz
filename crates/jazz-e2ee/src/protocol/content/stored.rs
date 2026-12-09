@@ -529,6 +529,27 @@ impl HeldKeyRecord {
         ])
     }
 
+    /// [`Self::value`], borrowed: the same encoding without a node per byte.
+    fn borrowed(&self, envelope: bool, signature: bool) -> Ref<'_> {
+        Ref::object(vec![
+            ("format", Some(Ref::string(KEY_FORMAT))),
+            ("binding", Some(self.binding.borrowed())),
+            ("rootId", Some(Ref::string(&self.root_id))),
+            ("epochId", Some(Ref::string(&self.epoch_id))),
+            ("depth", Some(Ref::Decimal(self.depth))),
+            ("prefix", Some(Ref::string(&self.prefix))),
+            (
+                "unpublished",
+                self.unpublished.as_ref().map(|transaction| {
+                    Ref::object(vec![("transaction", Some(Ref::string(transaction)))])
+                }),
+            ),
+            ("refused", self.refused.then_some(Ref::Bool(true))),
+            ("envelope", envelope.then(|| Ref::bytes(&self.envelope))),
+            ("signature", signature.then(|| Ref::bytes(&self.signature))),
+        ])
+    }
+
     /// `B(format, body)`, `body` the record without envelope and signature:
     /// the context the key is sealed with.
     pub fn body_bytes(&self) -> ProtocolResult<Vec<u8>> {
@@ -595,14 +616,17 @@ impl HeldDocument {
         if self.revision > MAX_SAFE_INTEGER {
             return invalid("revision beyond the safe integer range");
         }
-        Value::object(vec![
-            ("format", Some(Value::string(DOCUMENT_FORMAT))),
-            ("revision", Some(Value::Number(self.revision))),
-            ("lineage", Some(self.lineage.value(true))),
+        Ref::object(vec![
+            ("format", Some(Ref::string(DOCUMENT_FORMAT))),
+            ("revision", Some(Ref::Number(self.revision))),
+            ("lineage", Some(self.lineage.borrowed(true))),
             (
                 "keys",
-                Some(Value::Array(
-                    self.keys.iter().map(|key| key.value(true, true)).collect(),
+                Some(Ref::Array(
+                    self.keys
+                        .iter()
+                        .map(|key| key.borrowed(true, true))
+                        .collect(),
                 )),
             ),
         ])
@@ -1039,5 +1063,57 @@ mod tests {
             decoded += usize::from(fast.is_ok_and(|(document, _, _)| document.lineage.is_some()));
         }
         assert!(decoded > 1, "{decoded}");
+    }
+
+    /// A document encodes as it did through [`Value`], with key records of
+    /// every mark.
+    #[test]
+    fn a_document_encodes_as_its_value() {
+        let lineage = lineage();
+        let key = |depth: u64, unpublished: Option<&str>, refused: bool| HeldKeyRecord {
+            binding: lineage.binding.clone(),
+            root_id: lineage.root.id.clone(),
+            epoch_id: EPOCHS[depth.min(2) as usize].into(),
+            depth,
+            prefix: "cd".repeat(32),
+            unpublished: unpublished.map(str::to_owned),
+            refused,
+            envelope: (0..=255).collect(),
+            signature: vec![6],
+        };
+        let document = HeldDocument {
+            revision: MAX_SAFE_INTEGER,
+            keys: vec![
+                key(0, None, false),
+                key(1, Some("tx \"1\""), false),
+                key(2, None, true),
+                key(u64::MAX, None, false),
+            ],
+            lineage: lineage.clone(),
+        };
+        let value = Value::object(vec![
+            ("format", Some(Value::string(DOCUMENT_FORMAT))),
+            ("revision", Some(Value::Number(document.revision))),
+            ("lineage", Some(document.lineage.value(true))),
+            (
+                "keys",
+                Some(Value::Array(
+                    document
+                        .keys
+                        .iter()
+                        .map(|key| key.value(true, true))
+                        .collect(),
+                )),
+            ),
+        ]);
+        assert_eq!(document.encode().unwrap(), value.encode().unwrap());
+        for key in &document.keys {
+            for (envelope, signature) in [(false, false), (true, false), (true, true)] {
+                assert_eq!(
+                    key.borrowed(envelope, signature).encode().unwrap(),
+                    key.value(envelope, signature).encode().unwrap()
+                );
+            }
+        }
     }
 }
