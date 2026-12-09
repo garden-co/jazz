@@ -2662,6 +2662,171 @@ fn a_device_accounts_automatic_registration_refuses_another_identitys_secret() {
     });
 }
 
+/// A browser-style runtime (`Encryption::new`) over `device`, whose loop has
+/// not run yet.
+fn unstarted_runtime(
+    device: Device,
+) -> (
+    Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    Rc<E2eeClient>,
+    Rc<Db>,
+    jazz::db::Upstream,
+) {
+    use jazz_e2ee_client::host::{bridge::JsStore, runtime};
+    let client = Rc::new(device.client);
+    let db = Rc::new(device.db);
+    let runtime = runtime::Encryption::new(
+        runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        Rc::clone(&db),
+    );
+    (runtime, client, db, device._link)
+}
+
+/// Runs `op` on `runtime` while driving its loop, until the call answers.
+fn call_driving(
+    server: &Db,
+    dbs: &[&Db],
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    op: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut call = runtime.call(op.to_owned(), args);
+    drive(
+        server,
+        dbs,
+        std::future::poll_fn(|context| {
+            let answer = call.as_mut().poll(context);
+            runtime.drive();
+            answer
+        }),
+    )
+}
+
+/// Contract: an automatic recovery handed to the runtime before its loop
+/// has verified the account (`recoveryAtStart`) runs on the status that
+/// verification reaches, and answers with that status and the one recovery
+/// reached: lena's new device, awaiting approval, recovers with her account
+/// secret, and the runtime's status is then `active`.
+///
+/// ```text
+/// lena's first device ──start──► root + delivery
+/// lena's new device ──recoveryAtStart (secret)──► (loop not run yet)
+/// loop ──verify──► awaiting-approval ──recover──► active
+/// ```
+#[test]
+fn a_recovery_handed_over_before_the_first_verification_runs_on_it() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, _client, db, _link) = unstarted_runtime(second);
+        assert!(runtime.state()["status"].is_null());
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(runtime.state()["status"], "active");
+    });
+}
+
+/// Contract: a recovery handed over and then withdrawn before the loop
+/// verified (`recoveryWithdraw`, as a caller whose deadline passed does)
+/// never runs: the device stays awaiting approval, and the handed call
+/// answers `closed`. A secret with nothing to recover from (mallory's)
+/// answers the verified status and no recovery, and leaves the loop's
+/// verification as it was.
+///
+/// ```text
+/// lena's new device ──recoveryAtStart──► ──recoveryWithdraw──► closed
+/// loop ──verify──► awaiting-approval (nothing recovered)
+/// lena's new device ──recoveryAtStart (mallory's secret)──► awaiting-approval, none
+/// runtime status still awaiting-approval, no error
+/// ```
+#[test]
+fn a_withdrawn_or_empty_recovery_at_start_leaves_the_verification_as_it_is() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, _client, db, _link) = unstarted_runtime(second);
+        let args = |secret: &RecoverySecret| serde_json::json!({ "secret": secret.format().as_str(), "automatic": true });
+        let mut handed = runtime.call("recoveryAtStart".to_owned(), args(&secret));
+        assert!(
+            futures::FutureExt::now_or_never(&mut handed).is_none(),
+            "handed to the loop"
+        );
+        drive(
+            &server,
+            &[&db],
+            runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
+        )
+        .unwrap();
+        let withdrawn = futures::FutureExt::now_or_never(handed)
+            .expect("answered once withdrawn")
+            .unwrap_err();
+        assert!(withdrawn.starts_with("closed"), "{withdrawn}");
+        drive(
+            &server,
+            &[&db, &first.db],
+            std::future::poll_fn(|_| {
+                runtime.drive();
+                if runtime.state()["status"].is_null() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            }),
+        );
+        assert_eq!(runtime.state()["status"], "awaiting-approval");
+
+        let mallory = RecoverySecret::from_bytes([0x5f; 32]);
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            args(&mallory),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": null })
+        );
+        let state = runtime.state();
+        assert_eq!(state["status"], "awaiting-approval", "{state}");
+        assert!(state["error"].is_null(), "{state}");
+    });
+}
+
 /// Contract: a device account registers the recovery root its account
 /// secret derives when it starts (§2.9, "Register"), without the
 /// application asking: lena's first device starts, and a new device of hers
