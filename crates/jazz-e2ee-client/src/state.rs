@@ -1121,6 +1121,10 @@ pub(crate) struct Shared {
     /// merge budget, the mismatch check, and received annotations not yet
     /// kept in the private store.
     pub(crate) merges: RefCell<crate::merges::MergeState>,
+    /// The tasks waiting on the authority that end once this client is
+    /// told it is offline (`E2eeClient::while_online`): woken
+    /// then, so a wait that began online does not outlast the link.
+    pub(crate) offline_waiters: RefCell<Vec<std::task::Waker>>,
 }
 
 impl Shared {
@@ -1156,6 +1160,7 @@ impl Shared {
             missing: Default::default(),
             settling: Default::default(),
             settle_backoff: Default::default(),
+            offline_waiters: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
             held_clock: Default::default(),

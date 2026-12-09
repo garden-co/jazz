@@ -626,6 +626,48 @@ impl E2eeClient {
                 .invalidate_rotation_checks(&mut keys);
         }
         keys.online = online;
+        drop(keys);
+        if !online {
+            for waiter in self.shared.offline_waiters.take() {
+                waiter.wake();
+            }
+        }
+    }
+
+    /// Runs `work`, a read or commit that waits for the authority, unless
+    /// this client is told it is offline first ([`Self::set_online`]): then
+    /// `work` is dropped (its serializable transaction abandoned) and the
+    /// outcome is the error of a step that started offline. The core keeps
+    /// such a wait for the next upstream, however long that takes, and the
+    /// runtime's loop, which answers the app's calls, must not wait with it.
+    pub(crate) async fn while_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        let work = std::pin::pin!(work);
+        let gone = std::pin::pin!(self.until_offline());
+        match futures::future::select(work, gone).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(((), _)) => Err(crate::spaces::offline()),
+        }
+    }
+
+    /// Settles once this client is told it is offline, at once if it is.
+    fn until_offline(&self) -> impl std::future::Future<Output = ()> + '_ {
+        std::future::poll_fn(move |context| {
+            if self.shared.keys.borrow().online {
+                let mut waiters = self.shared.offline_waiters.borrow_mut();
+                if !waiters
+                    .iter()
+                    .any(|waiter| waiter.will_wake(context.waker()))
+                {
+                    waiters.push(context.waker().clone());
+                }
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
     }
 
     /// How many staged member rows are still waited for.

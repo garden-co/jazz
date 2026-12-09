@@ -876,12 +876,15 @@ impl E2eeClient {
         if !self.shared.keys.borrow().online {
             return Err(offline());
         }
-        let read = crate::account::serializable(db, ATTEMPTS, async |tx| {
-            self.read_space_of(db, tx, space, SpaceReadPurpose::Acquire)
-                .await
-                .map_err(|error| self.forget_account_on(error))
-        })
-        .await?;
+        // Going offline ends the read's wait for the authority, as in a
+        // delivery pass.
+        let read = self
+            .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                self.read_space_of(db, tx, space, SpaceReadPurpose::Acquire)
+                    .await
+                    .map_err(|error| self.forget_account_on(error))
+            }))
+            .await?;
         self.take_space(db, space, read).await
     }
 

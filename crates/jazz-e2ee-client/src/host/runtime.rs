@@ -1716,6 +1716,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 && retry_challenge_at.is_none_or(|at| web_time::Instant::now() >= at)
             {
                 retry_challenge_at = None;
+                this.stage.set("watching for approval");
                 let opened = Box::pin(client.watch_approval(&db)).await;
                 #[cfg(any(test, feature = "testing"))]
                 let opened = if this.approval_watch_fault.get() == Some(ApprovalWatchFault::Install)
@@ -1824,18 +1825,21 @@ async fn main_loop(this: Rc<Encryption>) {
         }
         // Reads that left rows out for want of a key: acquire the keys and
         // settle what they reported.
+        this.stage.set("settling reads that lacked a key");
         if this.status.get() == Some(AccountStatus::Active)
             && let Err(error) = Box::pin(client.settle_reads(&db)).await
         {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
         // Merge annotations received since the last pass, kept for a restart.
+        this.stage.set("keeping merge annotations");
         if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
         // Encrypted text merges this client saves (protocol §5.7,
         // "Resolving"): fates of resolutions sent, rows it wrote, marks
         // due. Each resolution is a commit of its own, never an app's.
+        this.stage.set("resolving text merges");
         if this.status.get() == Some(AccountStatus::Active)
             && client.resolving()
             && let Err(error) = Box::pin(client.resolve_merges(&db)).await
@@ -1882,6 +1886,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         watch.release_space(&space);
                     }
                 }
+                this.stage.set("syncing the watched spaces");
                 let synced = Box::pin(client.sync_spaces(&db, watch)).await;
                 let covered = synced.is_ok();
                 if let Err(error) = synced {
@@ -1899,6 +1904,8 @@ async fn main_loop(this: Rc<Encryption>) {
                     let Some(reply) = next else {
                         break;
                     };
+                    this.stage
+                        .set("running the delivery pass the app asked for");
                     let outcome = match Box::pin(client.deliver_keys(&db)).await {
                         Ok(results) => {
                             // Each failure is answered with its space and

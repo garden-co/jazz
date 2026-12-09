@@ -966,6 +966,86 @@ fn an_explicit_delivery_answers_each_failed_space_with_its_reason() {
     });
 }
 
+/// Contract: an explicit delivery pass that started online and waits for
+/// the authority's read ends as soon as the runtime is told the link went
+/// away: the app's call answers the space's offline failure at once, as a
+/// pass that started offline does, instead of waiting for the next
+/// connection, which the core keeps the read for. Meanwhile the runtime's
+/// stage names the pass, not an earlier step of its loop.
+///
+/// ```text
+/// alice holds "plans" ──keysDeliver──► pass reads the authority ┐ server silent
+///   stage: "running the delivery pass the app asked for"         │
+/// runtime: offline ──────────────────► { failed: 1, reason: "…offline" } ┘
+/// ```
+#[test]
+fn an_explicit_delivery_waiting_for_the_authority_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(
+            runtime.state()["stage"],
+            "running the delivery pass the app asked for"
+        );
+
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
 /// Alice rotates for eight other members. Selection reads everyone's
 /// public history in one batch, and acquiring the new key reads hers.
 #[test]

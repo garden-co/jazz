@@ -511,11 +511,16 @@ impl E2eeClient {
         let mut previous = None;
         let mut first_lacking = None;
         for _ in 0..self.max_batches() {
-            let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
-                self.deliver_step(db, tx, space, &mut previous, resume)
-                    .await
-            })
-            .await;
+            // Each batch reads the authority, which the core waits for
+            // across reconnects. Going offline ends the wait: the batch's
+            // transaction is abandoned, and the pass fails as one that
+            // started offline does, to be tried again online.
+            let outcome = self
+                .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    self.deliver_step(db, tx, space, &mut previous, resume)
+                        .await
+                }))
+                .await;
             match outcome {
                 Ok((0, read, _)) => return Ok((total, read)),
                 Ok((written, _, lacking)) => {
