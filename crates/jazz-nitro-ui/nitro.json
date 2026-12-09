@@ -1,0 +1,13 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "environment": "bare",
+  "cxxNamespace": ["jazz"],
+  "apple": {
+    "moduleName": "JazzNitroUI"
+  },
+  "android": {
+    "namespace": ["jazz"],
+    "cxxLibName": "JazzNitroUI"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm", "**/__tests__"]
+}

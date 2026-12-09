@@ -14,6 +14,7 @@
 use std::sync::{Arc, mpsc};
 
 use crate::portable::accounts::{self, RegistryError};
+use crate::portable::device_account_keys;
 use jazz::account_registry::{Assignment, Principal};
 use jazz::db::Error;
 use jazz::host::HostReader;
@@ -31,6 +32,16 @@ pub(crate) trait CommittedReader: Send + Sync {
         &self,
         principal: &Principal,
     ) -> Result<Result<Option<u64>, RegistryError>, Error>;
+    fn device_account_key(
+        &self,
+        subject: &str,
+    ) -> Result<Result<Option<device_account_keys::PublishedKey>, RegistryError>, Error>;
+    fn device_account_key_counts(
+        &self,
+    ) -> Result<Result<device_account_keys::KeyCounts, RegistryError>, Error>;
+    fn classical_keys(
+        &self,
+    ) -> Result<Result<device_account_keys::ClassicalKeys, RegistryError>, Error>;
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
     #[cfg(test)]
@@ -57,6 +68,26 @@ impl<C: jazz::storage::SqlConnection + Send> CommittedReader for HostReader<C> {
                 s, principal,
             )))
         })
+    }
+    fn device_account_key(
+        &self,
+        subject: &str,
+    ) -> Result<Result<Option<device_account_keys::PublishedKey>, RegistryError>, Error> {
+        self.sql(|s| {
+            Ok(jazz::db::block_on(device_account_keys::published_key(
+                s, subject,
+            )))
+        })
+    }
+    fn device_account_key_counts(
+        &self,
+    ) -> Result<Result<device_account_keys::KeyCounts, RegistryError>, Error> {
+        self.sql(|s| Ok(jazz::db::block_on(device_account_keys::counts(s))))
+    }
+    fn classical_keys(
+        &self,
+    ) -> Result<Result<device_account_keys::ClassicalKeys, RegistryError>, Error> {
+        self.sql(|s| Ok(jazz::db::block_on(device_account_keys::classical_keys(s))))
     }
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {

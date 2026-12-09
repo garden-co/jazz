@@ -69,7 +69,8 @@ export function normalizeAudience(audience: string): string {
   return uuidV5(DNS_NAMESPACE, utf8(audience));
 }
 
-function signingKey(secret: string): Uint8Array {
+/** @internal The Ed25519 secret key a secret derives. */
+export function ed25519KeyOf(secret: string): Uint8Array {
   const seed = parseSecret(secret);
   // SHA-512(domain || seed)[..32] is the Ed25519 secret key, as in Jazz's Rust core.
   const domain = utf8(SIGN_DOMAIN);
@@ -79,13 +80,14 @@ function signingKey(secret: string): Uint8Array {
   return sha512(input).slice(0, 32);
 }
 
-function subjectOf(publicKey: Uint8Array): string {
+/** @internal The subject an Ed25519 public key stands for. */
+export function subjectOf(publicKey: Uint8Array): string {
   return uuidV5(SUBJECT_NAMESPACE, publicKey);
 }
 
 /** The identity a secret stands for. Pure and offline. */
 export function identityOf(secret: string): LocalFirstIdentity {
-  const publicKey = ed25519.getPublicKey(signingKey(secret));
+  const publicKey = ed25519.getPublicKey(ed25519KeyOf(secret));
   return { issuer: LOCAL_FIRST_ISSUER, subject: subjectOf(publicKey), publicKey };
 }
 
@@ -120,7 +122,7 @@ export function signToken(secret: string, options: SignTokenOptions): string {
   if (!Number.isSafeInteger(iat) || iat < 0) {
     throw new LocalFirstTokenError("now must be a non-negative integer");
   }
-  const key = signingKey(secret);
+  const key = ed25519KeyOf(secret);
   const publicKey = ed25519.getPublicKey(key);
   const header = base64urlEncode(utf8(JSON.stringify({ alg: "EdDSA", typ: "JWT" })));
   const claims = base64urlEncode(
@@ -240,7 +242,8 @@ export function verifyToken(token: string, options: VerifyTokenOptions): LocalFi
 
 const CHALLENGE_DOMAIN = "local-first-auth-challenge-v1\0";
 
-function challengeMessage(challenge: string): Uint8Array {
+/** @internal The bytes a challenge proof signs. */
+export function challengeMessage(challenge: string): Uint8Array {
   if (typeof challenge !== "string" || challenge.length === 0) {
     throw new TypeError("challenge must be a non-empty string");
   }
@@ -256,7 +259,7 @@ function challengeMessage(challenge: string): Uint8Array {
  */
 export function signChallenge(secret: string, challenge: string): string {
   const message = challengeMessage(challenge);
-  const key = signingKey(secret);
+  const key = ed25519KeyOf(secret);
   const publicKey = ed25519.getPublicKey(key);
   const signature = ed25519.sign(message, key);
   return `${base64urlEncode(publicKey)}.${base64urlEncode(signature)}`;

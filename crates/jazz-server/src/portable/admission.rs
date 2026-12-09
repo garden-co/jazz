@@ -200,7 +200,12 @@ pub struct UpgradeCredential<'a> {
 /// Admits a relayed guest by its own proof: given the proof, the peer it
 /// must be, the audience the backend stated and the app id it states the
 /// guest's account was founded under, the session to serve it as.
-pub type GuestVerifier<'a> = dyn FnMut(&str, AuthorSubject, Option<&str>, Option<&str>) -> Result<jazz::tools::Session, String>
+pub type GuestVerifier<'a> = dyn FnMut(
+        &str,
+        AuthorSubject,
+        Option<&str>,
+        Option<&str>,
+    ) -> Result<jazz::tools::Session, CoreSecretRefusal>
     + 'a;
 
 /// Why [`admit_by_core_secret`] refused a connection: its message, and the
@@ -234,6 +239,20 @@ impl From<String> for CoreSecretRefusal {
         Self {
             message,
             reason: None,
+        }
+    }
+}
+
+/// A guest's refusal as the client is told it: a stage that needs a
+/// post-quantum proof is [`WireErrorReason::PostQuantumRequired`] (tag 6),
+/// whichever access relayed the guest; anything else keeps its message.
+impl From<crate::portable::guest::GuestRefusal> for CoreSecretRefusal {
+    fn from(refusal: crate::portable::guest::GuestRefusal) -> Self {
+        match refusal {
+            crate::portable::guest::GuestRefusal::PostQuantumRequired => {
+                Self::because(refusal.to_string(), WireErrorReason::PostQuantumRequired)
+            }
+            other => Self::from(other.to_string()),
         }
     }
 }
@@ -381,7 +400,10 @@ pub fn admit_by_core_secret(
             prelude.local_first_audience.as_deref(),
             prelude.local_first_founding.as_deref(),
         )
-        .map_err(|message| CoreSecretRefusal::because(message, WireErrorReason::Invalid))?;
+        .map_err(|refusal| CoreSecretRefusal {
+            reason: refusal.reason.or(Some(WireErrorReason::Invalid)),
+            ..refusal
+        })?;
         return Ok(WebSocketAdmission {
             identity: peer_identity,
             claims: crate::portable::session::session_claims(session)?,
@@ -462,7 +484,7 @@ mod core_secret_tests {
         upgrade: Option<UpgradeCredential<'_>>,
     ) -> Result<WebSocketAdmission, CoreSecretRefusal> {
         admit_by_core_secret(prelude, upgrade, SECRET, NOW, &mut |token, _, _, _| {
-            Err(format!("no guest verifier in this test (proof `{token}`)"))
+            Err(format!("no guest verifier in this test (proof `{token}`)").into())
         })
     }
 
@@ -539,6 +561,48 @@ mod core_secret_tests {
             .into_wire();
         assert_eq!(error.code, WireErrorCode::AuthFailed);
         assert_eq!(error.reason, Some(WireErrorReason::Missing));
+    }
+
+    /// A guest refused because the app's stage needs a post-quantum proof is
+    /// told so as tag 6 (`PostQuantumRequired`) whether the guest came on
+    /// session access or relayed on backend access; another refusal keeps
+    /// its reason (`Invalid` on backend access, none on session access).
+    #[test]
+    fn a_post_quantum_refusal_is_tag_6_on_either_access() {
+        use crate::portable::guest::GuestRefusal;
+        let guest = prelude(serde_json::json!({ "jwt_token": "a.b.c" }), &alice());
+        let session_access = || {
+            Some(UpgradeCredential {
+                credential: SECRET,
+                access: None,
+            })
+        };
+        let refused = |upgrade, refusal: fn() -> GuestRefusal| {
+            admit_by_core_secret(&guest, upgrade, SECRET, NOW, &mut |_, _, _, _| {
+                Err(refusal().into())
+            })
+            .unwrap_err()
+        };
+        for (name, upgrade) in [
+            ("session access", session_access()),
+            ("backend access", upgrade(SECRET, "backend")),
+        ] {
+            let error = refused(upgrade, || GuestRefusal::PostQuantumRequired);
+            assert!(error.contains("post_quantum_required"), "{name}: {error}");
+            let wire = error.into_wire();
+            assert_eq!(
+                wire.reason,
+                Some(WireErrorReason::PostQuantumRequired),
+                "{name}"
+            );
+            assert_eq!(wire.reason.map(|reason| reason as u8), Some(6), "{name}");
+        }
+        let denied = || GuestRefusal::Denied("not the peer".to_owned());
+        assert_eq!(refused(session_access(), denied).reason, None);
+        assert_eq!(
+            refused(upgrade(SECRET, "backend"), denied).reason,
+            Some(WireErrorReason::Invalid)
+        );
     }
 
     /// Without an upgrade credential, the prelude's secrets admit as the
@@ -748,7 +812,7 @@ mod core_secret_tests {
             let mut asked = false;
             let refused = admit_by_core_secret(&guest, upgrade, SECRET, NOW, &mut |_, _, _, _| {
                 asked = true;
-                Err("asked".to_owned())
+                Err("asked".to_owned().into())
             });
             assert!(
                 refused.is_err(),
@@ -764,7 +828,7 @@ mod core_secret_tests {
         let refused =
             admit_by_core_secret(&guest, without_access, SECRET, NOW, &mut |_, _, _, _| {
                 asked = true;
-                Err("asked".to_owned())
+                Err("asked".to_owned().into())
             });
         assert!(refused.is_err() && !asked);
     }

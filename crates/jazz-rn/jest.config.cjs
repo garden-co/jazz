@@ -11,5 +11,8 @@ module.exports = {
   transform: {
     "^.+\\.[jt]sx?$": ["babel-jest", { presets: ["module:@react-native/babel-preset"] }],
   },
+  // Sources import siblings with the `.js` specifier their published
+  // declarations need under NodeNext resolution.
+  moduleNameMapper: { "^(\\.{1,2}/.*)\\.js$": "$1" },
   modulePathIgnorePatterns: ["<rootDir>/example/node_modules", "<rootDir>/lib/"],
 };

@@ -93,6 +93,57 @@ impl StoredAccountRegistry {
             .map_err(unavailable)
     }
 
+    /// Store a verified publish in one savepoint (see
+    /// [`crate::portable::device_account_keys::apply_publish`]).
+    pub(crate) fn publish_device_account_key(
+        &mut self,
+        verified: &jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
+    ) -> Result<crate::portable::device_account_keys::PublishOutcome, RegistryError> {
+        self.storage
+            .request(|reply| HostJob::PublishDeviceAccountKey {
+                verified: verified.clone(),
+                reply,
+            })
+            .map_err(unavailable)?
+    }
+
+    /// The composite key `subject` published, if any.
+    pub(crate) fn device_account_key(
+        &mut self,
+        subject: &str,
+    ) -> Result<Option<crate::portable::device_account_keys::PublishedKey>, RegistryError> {
+        self.storage
+            .read(|reader| reader.device_account_key(subject))
+            .map_err(unavailable)?
+    }
+
+    /// Counts over device-account identities.
+    pub(crate) fn device_account_key_counts(
+        &mut self,
+    ) -> Result<crate::portable::device_account_keys::KeyCounts, RegistryError> {
+        self.storage
+            .read(|reader| reader.device_account_key_counts())
+            .map_err(unavailable)?
+    }
+
+    pub(crate) fn classical_keys(
+        &mut self,
+    ) -> Result<crate::portable::device_account_keys::ClassicalKeys, RegistryError> {
+        self.storage
+            .read(|reader| reader.classical_keys())
+            .map_err(unavailable)?
+    }
+
+    pub(crate) fn set_classical_keys(
+        &mut self,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
+        allow_lowering: bool,
+    ) -> Result<(), RegistryError> {
+        self.storage
+            .request(|reply| HostJob::SetClassicalKeys(stage, allow_lowering, reply))
+            .map_err(unavailable)
+    }
+
     /// The latest session revocation mark recorded for `principal`.
     pub(crate) fn sessions_revoked_before(
         &mut self,

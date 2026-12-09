@@ -362,6 +362,54 @@ fn two_people_typing_at_once_merge_as_edits() {
     }
 }
 
+/// The authority's merges over a chunked value travel as splices of the
+/// held value, which the merging write derives (and, when the splice fills
+/// the tail, a consolidated tree whose nodes it stores). Once the upload
+/// has applied, the authority holds none of them: it used to keep them for
+/// the life of the process, scanning every derived value on each later
+/// bind and storing a consolidation's nodes again for every later write
+/// over its tree.
+#[test]
+fn an_authority_keeps_no_merge_derivations_after_an_upload() {
+    const LEN: usize = 16 * 1024;
+    // Keys of 200 bytes (an edit holds at most 256) fill the tail within
+    // a few rounds, so some merges consolidate on the authority. With the
+    // fix reverted the counts after each key run (1, 0), (2, 0), ... and
+    // reach (8, 1) at key 8; clearing only `derived` leaves (0, 1) there:
+    // a consolidation's nodes, which every later write stored again.
+    const KEYS: usize = 12;
+    const KEY: usize = 200;
+    let server = block_on(Db::open(config(0x51))).unwrap();
+    let mut a = connect(block_on(Db::open(config(0x83))).unwrap(), &server);
+    let mut b = connect(block_on(Db::open(config(0x84))).unwrap(), &server);
+    let start = text(LEN, 12);
+    insert(&a.db, &start);
+    settle(&server, &mut [&mut a, &mut b]);
+    for key in 0..KEYS {
+        // Each types before the other's keystroke arrives: merges.
+        splice(&a.db, 10 + key, &"a".repeat(KEY));
+        splice(&b.db, LEN + 2 * KEY * key, &"b".repeat(KEY));
+        settle(&server, &mut [&mut a, &mut b]);
+        assert_eq!(
+            block_on(server.derived_for_test()),
+            (0, 0),
+            "after key {key}"
+        );
+    }
+    let merged = body(&server);
+    assert_eq!(body(&a.db), merged);
+    assert_eq!(body(&b.db), merged);
+    let typed = KEYS * KEY;
+    assert_eq!(
+        merged.matches('a').count(),
+        start.matches('a').count() + typed
+    );
+    assert_eq!(
+        merged.matches('b').count(),
+        start.matches('b').count() + typed
+    );
+}
+
 /// A text-merge column chunks values over 4 KiB, which queries no longer
 /// read (SPEC 19.5); a plain text column keeps the 64 KiB threshold.
 #[test]

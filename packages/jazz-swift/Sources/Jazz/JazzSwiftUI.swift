@@ -217,7 +217,7 @@
         private var key: String?
 
         func follow(_ client: Client?, _ query: Query<R>) {
-            let key = try? query.json()
+            let key = try? query.json(client?.userInfo ?? [:])
             guard client !== self.client || key != self.key else { return }
             self.query?.cancel()
             self.client = client

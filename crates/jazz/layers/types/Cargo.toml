@@ -31,6 +31,7 @@ sha2 = "0.10"
 base64 = "0.22"
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.3"
 
 # Standalone users of the identity types also build for the browser.

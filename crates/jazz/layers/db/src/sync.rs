@@ -1571,6 +1571,21 @@ impl Acting {
     }
 }
 
+/// How an [`ErrorCode`] crosses the sync wire (postcard, by variant
+/// index): every code as itself except [`ErrorCode::Closed`], which is
+/// local and crosses as [`ErrorCode::Storage`], what a closing database
+/// refused with before `Closed` existed.
+fn wire_error_code<S: serde::Serializer>(
+    code: &ErrorCode,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match code {
+        ErrorCode::Closed => ErrorCode::Storage,
+        code => *code,
+    }
+    .serialize(serializer)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SyncMessage {
     // client → server
@@ -1693,6 +1708,9 @@ pub enum SyncMessage {
     /// read ends with this error instead of waiting for an answer.
     Refused {
         id: u64,
+        /// [`ErrorCode::Closed`] is local: it crosses as
+        /// [`ErrorCode::Storage`], so a peer that predates it decodes it.
+        #[serde(serialize_with = "wire_error_code")]
         code: ErrorCode,
         message: String,
     },
@@ -6387,6 +6405,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         filter: &str,
         params: &[&dyn crate::storage::ToSql],
     ) -> Result<Vec<Image>, Error> {
+        let mut images = self
+            .raw_images_where(table, history, filter, params)
+            .await?;
+        for image in &mut images {
+            self.finish_image(image).await?;
+        }
+        Ok(images)
+    }
+
+    /// [`Self::images_where`]'s rows before [`Self::finish_image`]: their
+    /// position, writer and state are final, their cells still as stored.
+    async fn raw_images_where(
+        &self,
+        table: &str,
+        history: bool,
+        filter: &str,
+        params: &[&dyn crate::storage::ToSql],
+    ) -> Result<Vec<Image>, Error> {
         let name = if history {
             format!("{table}__h")
         } else {
@@ -6457,11 +6493,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ if image.at.accepted() => None,
                 written => written.map(|(_, node, tx)| (image.at.seq, node, tx)),
             };
-            self.resolve_authors(image).await?;
-            self.portable_large(image).await?;
-            self.portable_enums(image)?;
         }
         Ok(images)
+    }
+
+    /// A [`Self::raw_images_where`] image's cells as images carry them:
+    /// authors resolved, chunked values as descriptors and enums by name.
+    async fn finish_image(&self, image: &mut Image) -> Result<(), Error> {
+        self.resolve_authors(image).await?;
+        self.portable_large(image).await?;
+        self.portable_enums(image)
     }
 
     /// Images carry enum cells by their variant names: a store's tags are
@@ -7811,8 +7852,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(Some(image));
         }
-        Ok(self
-            .images_where(
+        // Only the version found is finished: a row's history holds every
+        // version it had, and finishing one re-encodes its chunked cells.
+        let Some(mut image) = self
+            .raw_images_where(
                 table,
                 true,
                 "id = ?1 AND _branch = ?2 AND _clock >= 0 ORDER BY _clock DESC, _writer DESC",
@@ -7820,7 +7863,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await?
             .into_iter()
-            .find(|image| !self.own_version(image)))
+            .find(|image| !self.own_version(image))
+        else {
+            return Ok(None);
+        };
+        self.finish_image(&mut image).await?;
+        Ok(Some(image))
     }
 
     /// Whether `image` is a version of one of this store's own unsettled
@@ -16975,15 +17023,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     ).await?
                                     .into_iter()
                                     .next(),
-                                None => inner
-                                    .images_where(
+                                // Only the newest is finished (see
+                                // `upstream_baseline`).
+                                None => match inner
+                                    .raw_images_where(
                                         &image.table,
                                         true,
                                         "id = ?1 AND _branch = ?2 AND _clock >= 0 AND _clock < ?3 ORDER BY _clock DESC",
                                         &[&id, &image.key, &band_start(PENDING)],
                                     ).await?
                                     .into_iter()
-                                    .next(),
+                                    .next()
+                                {
+                                    Some(mut base) => {
+                                        inner.finish_image(&mut base).await?;
+                                        Some(base)
+                                    }
+                                    None => None,
+                                },
                             };
                             // Read access is the base version's own: the
                             // session's pending write may be what lets it read
@@ -19477,7 +19534,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
                     for op in &prepared {
-                        inner.apply_as(op, who, seq, None, Some(retention)).await?;
+                        let applied = inner.apply_as(op, who, seq, None, Some(retention)).await;
+                        // What the write's text merges derived (a spliced
+                        // value, a consolidation's new nodes) is bound by
+                        // the write itself. Kept, a later write of a value
+                        // over the same tree would store those nodes again,
+                        // and every later bind would scan them.
+                        inner.clear_derived();
+                        applied?;
                     }
                     // Encrypted text cells whose merge decision said
                     // "merge" get their marks with the writes (E2EE §5.7).
@@ -20593,7 +20657,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 /// here; other rejections reach remote readers as they did before.
 fn store_refusal(id: u64, event: &SubscriptionEvent) -> Option<SyncMessage> {
     match event {
-        SubscriptionEvent::Rejected { code, message, .. } if *code == ErrorCode::Storage => {
+        // A closing store refuses as a failing one did (and `Closed` crosses
+        // the wire as `Storage`).
+        SubscriptionEvent::Rejected { code, message, .. }
+            if matches!(code, ErrorCode::Storage | ErrorCode::Closed) =>
+        {
             Some(SyncMessage::Refused {
                 id,
                 code: *code,

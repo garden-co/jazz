@@ -3,7 +3,14 @@ import { describe, expect, it } from "vitest";
 
 // This module is functionally a separate library: it may import its own files
 // and its npm dependencies, never the rest of jazz-tools.
-const ALLOWED_PACKAGES = ["@noble/curves", "@noble/hashes", "@scure/bip39", "vitest", "node:fs"];
+const ALLOWED_PACKAGES = [
+  "@noble/curves",
+  "@noble/hashes",
+  "@noble/post-quantum",
+  "@scure/bip39",
+  "vitest",
+  "node:fs",
+];
 
 describe("local-first-auth module boundary", () => {
   const dir = new URL("./", import.meta.url);

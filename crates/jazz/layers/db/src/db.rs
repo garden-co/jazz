@@ -2408,6 +2408,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ),
                 kept_variants: Default::default(),
                 merge_budget: Cell::new(jazz_text::MERGE_WORK_BUDGET),
+                merge_tokens: RefCell::new(jazz_text::TokenCache::new()),
                 merge_fallbacks: Default::default(),
                 mutation_admission_closed: Default::default(),
                 non_durable: Default::default(),
@@ -3456,6 +3457,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             inner.existing(&stored, row, &[]).await?,
             Some((_, false))
         ))
+    }
+
+    /// Diagnostics: the values this store's large-value edits derived and
+    /// the prepared trees whose nodes are pending, still held for the write
+    /// being applied (none between writes).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub async fn derived_for_test(&self) -> (usize, usize) {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        (
+            inner.derived.borrow().len(),
+            inner.pending_nodes.borrow().len(),
+        )
     }
 
     /// Diagnostics: stored large-value nodes, and roots referenced by cells.
@@ -5906,7 +5921,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn require_mutation_admission(&self) -> Result<(), Error> {
         if self.mutation_admission_closed.get() {
             return Err(Error::new(
-                ErrorCode::Storage,
+                ErrorCode::Closed,
                 "database is closing or closed",
             ));
         }
@@ -9728,13 +9743,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let format = column.merge.text_format().expect("a text strategy");
         // The column's pinned merge-function version (SPEC 4 INV-HIST-24),
         // never this build's newest: every Core merges a column alike.
-        let Some(merged) = jazz_text::merge(
+        let Some(merged) = jazz_text::merge_with(
             column.merge_fn,
             format,
             &base,
             &current,
             &incoming,
             self.merge_budget.get(),
+            &mut self.merge_tokens.borrow_mut(),
         )
         .map_err(|unsupported| unsupported_merge_fn(&table.name, &column.name, unsupported))?
         else {
@@ -12119,6 +12135,10 @@ struct Store<
     /// The diff steps a text merge may take ([`jazz_text::MERGE_WORK_BUDGET`]
     /// unless a test lowers it).
     merge_budget: Cell<u64>,
+    /// The tokens of the values text merges cut lately: a merge of a value
+    /// a few edits from one of them reuses its cut. Only speeds merges up;
+    /// never changes one ([`jazz_text::merge_with`]).
+    merge_tokens: RefCell<jazz_text::TokenCache>,
     /// A wall clock tests set (see `Db::set_clock_for_test`).
     clock_for_test: Cell<Option<i64>>,
     seed_floor: Cell<u64>,

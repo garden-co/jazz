@@ -2,11 +2,15 @@ packages:
   - docs
   - packages/*
   - crates/jazz-rn
+  - crates/jazz-nitro-ui
   - crates/jazz-rn/npm/*
   - examples/*
   - examples/*/apps/*
   - examples/docs/*
   - "!examples/docs/todo-client-localfirst-expo"
+  # A NitroUI app, installed on its own: NitroUI's toolchain (React 19.3, its
+  # Vite-based bundler) would otherwise move shared peers across the workspace.
+  - "!examples/todo-client-localfirst-nitro-ui"
   - dev/stress-tests/*
   - "!dev/stress-tests/stress-test-expo"
   - dev/local-telemetry/web

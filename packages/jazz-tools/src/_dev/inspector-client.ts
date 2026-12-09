@@ -4,6 +4,7 @@ import type { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runt
 import { SharedBrowserForegroundNodeLease } from "../runtime/native-runtime/browser-shared-worker-connection.js";
 /** Private diagnostic clients. Public application contexts require AccountHandle. */
 import { createDbWithRuntimeSource, type DbConfig } from "../runtime/db.js";
+import { withAuthorToken } from "../runtime/local-first-sign-in.js";
 import {
   DefaultRuntimeSource,
   trustAttachedBrowserWorkerSession,
@@ -105,6 +106,8 @@ export async function createInspectorAttachmentClient(
   try {
     if (!host.jwtToken)
       throw new Error("Inspector attachment requires the host's resolved client token");
+    // The host's composite token's Ed25519 copy, for this realm's runtime.
+    if (host.authorToken) withAuthorToken(host.jwtToken, host.authorToken);
     const config: DbConfig = {
       appId,
       jwtToken: host.jwtToken,

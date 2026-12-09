@@ -6,6 +6,7 @@
 #[path = "bindings/todos.rs"]
 mod bindings;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -133,6 +134,8 @@ struct App {
     url: String,
     /// Who each socket was admitted as.
     admitted: Arc<Mutex<Vec<Admitted>>>,
+    /// How many of the next key publishes the host answers 503.
+    failed_publishes: Arc<AtomicUsize>,
     host: tokio::task::JoinHandle<()>,
 }
 
@@ -155,8 +158,17 @@ impl App {
         service: &str,
         configure: impl FnOnce(Endpoint) -> Endpoint,
     ) -> Self {
+        Self::start_on(|server| server, files, service, configure).await
+    }
+
+    async fn start_on(
+        server: impl FnOnce(jazz_server::JazzServerBuilder) -> jazz_server::JazzServerBuilder,
+        files: AppFiles,
+        service: &str,
+        configure: impl FnOnce(Endpoint) -> Endpoint,
+    ) -> Self {
         let app_id = AppId::random();
-        let server = JazzServer::builder()
+        let server = server(JazzServer::builder())
             .with_app_id(app_id)
             .start()
             .await
@@ -177,7 +189,13 @@ impl App {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/jazz", listener.local_addr().unwrap());
         let admitted = Arc::new(Mutex::new(Vec::new()));
-        let host = tokio::spawn(host(listener, endpoint.clone(), admitted.clone()));
+        let failed_publishes = Arc::new(AtomicUsize::new(0));
+        let host = tokio::spawn(host(
+            listener,
+            endpoint.clone(),
+            admitted.clone(),
+            failed_publishes.clone(),
+        ));
         Self {
             app_id,
             server,
@@ -185,6 +203,7 @@ impl App {
             endpoint,
             url,
             admitted,
+            failed_publishes,
             host,
         }
     }
@@ -207,12 +226,22 @@ impl App {
 
 /// A host's HTTP server, as small as it gets: requests go to
 /// `Endpoint::handle`, upgraded sockets to `Endpoint::serve_socket`.
-async fn host(listener: TcpListener, endpoint: Endpoint, admitted: Arc<Mutex<Vec<Admitted>>>) {
+async fn host(
+    listener: TcpListener,
+    endpoint: Endpoint,
+    admitted: Arc<Mutex<Vec<Admitted>>>,
+    failed_publishes: Arc<AtomicUsize>,
+) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             return;
         };
-        tokio::spawn(serve(stream, endpoint.clone(), admitted.clone()));
+        tokio::spawn(serve(
+            stream,
+            endpoint.clone(),
+            admitted.clone(),
+            failed_publishes.clone(),
+        ));
     }
 }
 
@@ -220,7 +249,12 @@ async fn host(listener: TcpListener, endpoint: Endpoint, admitted: Arc<Mutex<Vec
     clippy::result_large_err,
     reason = "tungstenite's handshake callback fixes its error type to an HTTP response"
 )]
-async fn serve(stream: TcpStream, endpoint: Endpoint, admitted: Arc<Mutex<Vec<Admitted>>>) {
+async fn serve(
+    stream: TcpStream,
+    endpoint: Endpoint,
+    admitted: Arc<Mutex<Vec<Admitted>>>,
+    failed_publishes: Arc<AtomicUsize>,
+) {
     let mut head = vec![0; 16384];
     let n = loop {
         let n = stream.peek(&mut head).await.unwrap_or(0);
@@ -338,6 +372,18 @@ async fn serve(stream: TcpStream, endpoint: Endpoint, admitted: Arc<Mutex<Vec<Ad
         .unwrap_or(0);
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await.unwrap();
+    if path.ends_with("/accounts/device-account-key")
+        && failed_publishes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    {
+        let _ = stream
+            .write_all(b"HTTP/1.1 503 X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await;
+        return;
+    }
     let response = endpoint
         .handle(Request {
             method: method.into(),
@@ -494,6 +540,121 @@ async fn a_device_account_syncs_when_the_app_lets_it_in() {
             .unwrap()
             .contains(&Admitted::DeviceAccount)
     );
+    phone.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// Where the app refuses Ed25519 sign-in, a device account publishes its
+/// composite key on its first open, marks that in its store, and syncs
+/// signing in with the composite key; it opens again the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_account_publishes_its_key_and_syncs_where_ed25519_is_refused() {
+    let app = App::start_on(
+        |server| {
+            server.with_classical_keys(
+                jazz_server::portable::device_account_keys::ClassicalKeys::Refuse,
+            )
+        },
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        "todo-service",
+        |endpoint| endpoint,
+    )
+    .await;
+    let key = DeviceKey::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        app.user(Auth::Device(key.clone()))
+            .storage(jazz_app_support::Storage::Dir(dir.path().to_owned()))
+    };
+    let phone = Jazz::open(client_files(), config())
+        .await
+        .expect("open as a device account");
+    let mark = dir
+        .path()
+        .join(key.account(app.app_id).0.to_string())
+        .join("device-account-key-published");
+    assert!(mark.exists(), "the published key is marked in the store");
+    let todo = phone
+        .insert(NewTodo::new("From the phone", false))
+        .await
+        .unwrap();
+    let seen = eventually(async || {
+        let rows = app
+            .backend
+            .all_with(todos::query(), ReadTier::Remote)
+            .await
+            .unwrap();
+        (!rows.is_empty()).then_some(rows)
+    })
+    .await;
+    assert_eq!(seen, vec![todo]);
+    phone.shutdown().await.unwrap();
+    let again = Jazz::open(client_files(), config())
+        .await
+        .expect("open again");
+    again.insert(NewTodo::new("Again", false)).await.unwrap();
+    eventually(async || {
+        let rows = app
+            .backend
+            .all_with(todos::query(), ReadTier::Remote)
+            .await
+            .unwrap();
+        (rows.len() == 2).then_some(())
+    })
+    .await;
+    again.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// A device account whose key publish fails signs in with Ed25519, which a
+/// new app refuses. Each refusal renews, publishing again, until a publish
+/// goes through: then it signs in with the composite key and syncs what it
+/// wrote meanwhile, without reopening.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_account_whose_publish_failed_publishes_again_and_syncs() {
+    let app = App::start_on(
+        |server| {
+            server.with_classical_keys(
+                jazz_server::portable::device_account_keys::ClassicalKeys::Refuse,
+            )
+        },
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        "todo-service",
+        |endpoint| endpoint,
+    )
+    .await;
+    // The publish at open and the first renewal's fail.
+    app.failed_publishes.store(2, Ordering::SeqCst);
+    let key = DeviceKey::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let phone = Jazz::open(
+        client_files(),
+        app.user(Auth::Device(key.clone()))
+            .storage(jazz_app_support::Storage::Dir(dir.path().to_owned())),
+    )
+    .await
+    .expect("open as a device account");
+    let mark = dir
+        .path()
+        .join(key.account(app.app_id).0.to_string())
+        .join("device-account-key-published");
+    assert!(!mark.exists(), "its publish failed");
+    let todo = phone
+        .insert(NewTodo::new("Written while refused", false))
+        .await
+        .unwrap();
+    let seen = eventually(async || {
+        let rows = app
+            .backend
+            .all_with(todos::query(), ReadTier::Remote)
+            .await
+            .unwrap();
+        (!rows.is_empty()).then_some(rows)
+    })
+    .await;
+    assert_eq!(seen, vec![todo]);
+    assert_eq!(app.failed_publishes.load(Ordering::SeqCst), 0);
+    assert!(mark.exists(), "the published key is marked in the store");
     phone.shutdown().await.unwrap();
     app.stop().await;
 }
@@ -2842,4 +3003,248 @@ async fn a_browsers_thin_transaction_commits_under_its_founding() {
         let () = seen;
     }
     app.stop().await;
+}
+
+/// Under "refuse", a device account publishes its composite key through the
+/// endpoint (which founds nothing: the answer names no account yet; the same
+/// key again answers the same, another key 409), then proves itself with the
+/// composite only: its composite founding proof (larger than an Ed25519 one)
+/// is read and finds no account yet, and its composite link proof founds and
+/// links it, the endpoint forwarding what proved it. The same identity's
+/// Ed25519 link proof is refused with 426.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() {
+    use jazz_app_support::jazz::tools::identity::{
+        mint_jazz_composite_token_at, sign_device_account_challenge_composite,
+        sign_device_account_key_publish, sign_device_account_key_publish_with_ml_dsa_seed,
+    };
+    let app_id = AppId::random();
+    let server = JazzServer::builder()
+        .with_app_id(app_id)
+        .with_classical_keys(jazz_server::portable::device_account_keys::ClassicalKeys::Refuse)
+        .start()
+        .await
+        .expect("start a Jazz server");
+    let backend = Jazz::open(
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        Config::new(app_id)
+            .server(server.base_url())
+            .backend(Backend::new(
+                server.backend_secret(),
+                server.admin_secret(),
+                "todo-service",
+            )),
+    )
+    .await
+    .expect("open the app's backend");
+    let endpoint = Endpoint::new(&backend, authenticate).unwrap();
+    let path = |route: &str| format!("/jazz/apps/{app_id}/{route}");
+    let post = async |route: &str, body: Vec<u8>| {
+        let mut request = Request::new("POST", path(route));
+        request.body = body;
+        endpoint.handle(request).await
+    };
+
+    let key = DeviceKey::generate().unwrap();
+    let seed = seed_of(&key);
+    let publish = sign_device_account_key_publish(&seed, &app_id.to_string(), now()).unwrap();
+    let first = post(
+        "accounts/device-account-key",
+        serde_json::to_vec(&publish).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        first.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let first: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(first["account"], Value::Null, "a publish founds nothing");
+    let again = post(
+        "accounts/device-account-key",
+        serde_json::to_vec(&publish).unwrap(),
+    )
+    .await;
+    assert_eq!(again.status, 200);
+    let other = sign_device_account_key_publish_with_ml_dsa_seed(
+        &seed,
+        &[1; 32],
+        &app_id.to_string(),
+        now(),
+    )
+    .unwrap();
+    let conflict = post(
+        "accounts/device-account-key",
+        serde_json::to_vec(&other).unwrap(),
+    )
+    .await;
+    assert_eq!(conflict.status, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&conflict.body).unwrap(),
+        json!({ "error": "device_account_key_conflict" })
+    );
+
+    let token = mint_jazz_composite_token_at(&seed, &app_id.to_string(), 3600, now()).unwrap();
+    assert!(token.len() > 4096, "a composite proof outgrows the old cap");
+    let founding = post("accounts/founding", token.into_bytes()).await;
+    assert_eq!(founding.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&founding.body).unwrap()["founded"],
+        Value::Null,
+        "no account until a sign-in founds one"
+    );
+
+    let challenge = challenge_for_app(&endpoint, &path, "ruth").await;
+    let link = |proof: String, challenge: String| {
+        let mut request = Request::new("POST", path("accounts/backend-link"))
+            .header("authorization", "Bearer token-ruth");
+        request.body =
+            serde_json::to_vec(&json!({ "challenge": challenge, "proof": proof })).unwrap();
+        endpoint.handle(request)
+    };
+    let refused = link(sign(&seed, &challenge), challenge.clone()).await;
+    assert_eq!(refused.status, 426, "an Ed25519 link proof under refuse");
+    let linked = link(
+        sign_device_account_challenge_composite(&seed, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        linked.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&linked.body)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&linked.body).unwrap()["account"],
+        json!(key.account(app_id).0.to_string())
+    );
+    endpoint.shutdown().await.unwrap();
+    backend.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
+/// A composite link proof counts only with the key its account published:
+/// an account that published another composite key (its own Ed25519 half,
+/// another ML-DSA-65 half) can't link with a proof by its derived key (401),
+/// one by the key it published links, and a core that can't answer the
+/// lookup is an outage (503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_composite_link_proof_needs_the_key_its_account_published() {
+    use jazz_app_support::jazz::tools::identity::{
+        sign_device_account_challenge_composite, sign_device_account_key_publish,
+        sign_device_account_key_publish_with_ml_dsa_seed,
+    };
+    let app_id = AppId::random();
+    let server = JazzServer::builder()
+        .with_app_id(app_id)
+        .start()
+        .await
+        .expect("start a Jazz server");
+    let backend = Jazz::open(
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        Config::new(app_id)
+            .server(server.base_url())
+            .backend(Backend::new(
+                server.backend_secret(),
+                server.admin_secret(),
+                "todo-service",
+            )),
+    )
+    .await
+    .expect("open the app's backend");
+    let endpoint = Endpoint::new(&backend, authenticate).unwrap();
+    let path = |route: &str| format!("/jazz/apps/{app_id}/{route}");
+    let publish = async |body: Vec<u8>| {
+        let mut request = Request::new("POST", path("accounts/device-account-key"));
+        request.body = body;
+        endpoint.handle(request).await.status
+    };
+    let link = async |user: &str, proof: String, challenge: String| {
+        let mut request = Request::new("POST", path("accounts/backend-link"))
+            .header("authorization", format!("Bearer token-{user}"));
+        request.body =
+            serde_json::to_vec(&json!({ "challenge": challenge, "proof": proof })).unwrap();
+        endpoint.handle(request).await
+    };
+
+    let alice = seed_of(&DeviceKey::generate().unwrap());
+    let other = sign_device_account_key_publish_with_ml_dsa_seed(
+        &alice,
+        &[2; 32],
+        &app_id.to_string(),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(publish(serde_json::to_vec(&other).unwrap()).await, 200);
+    let challenge = challenge_for_app(&endpoint, &path, "ruth").await;
+    let refused = link(
+        "ruth",
+        sign_device_account_challenge_composite(&alice, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        401,
+        "{}",
+        String::from_utf8_lossy(&refused.body)
+    );
+
+    let bob = seed_of(&DeviceKey::generate().unwrap());
+    let own = sign_device_account_key_publish(&bob, &app_id.to_string(), now()).unwrap();
+    assert_eq!(publish(serde_json::to_vec(&own).unwrap()).await, 200);
+    let challenge = challenge_for_app(&endpoint, &path, "sam").await;
+    let linked = link(
+        "sam",
+        sign_device_account_challenge_composite(&bob, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        linked.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&linked.body)
+    );
+
+    // A core that can't answer the key lookup is an outage (503), never a
+    // bad proof (401).
+    let carol = seed_of(&DeviceKey::generate().unwrap());
+    let challenge = challenge_for_app(&endpoint, &path, "tess").await;
+    server.shutdown().await;
+    let unavailable = link(
+        "tess",
+        sign_device_account_challenge_composite(&carol, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        unavailable.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&unavailable.body)
+    );
+    endpoint.shutdown().await.ok();
+    backend.shutdown().await.ok();
+}
+
+/// A link challenge the endpoint issues for `user`.
+async fn challenge_for_app(
+    endpoint: &Endpoint,
+    path: &dyn Fn(&str) -> String,
+    user: &str,
+) -> String {
+    let issued = endpoint
+        .handle(
+            Request::new("POST", path("accounts/backend-link/challenge"))
+                .header("authorization", format!("Bearer token-{user}")),
+        )
+        .await;
+    assert_eq!(issued.status, 200);
+    serde_json::from_slice::<Value>(&issued.body).unwrap()["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }

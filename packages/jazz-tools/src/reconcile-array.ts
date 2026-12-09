@@ -181,7 +181,8 @@ function clampIndex(index: number, length: number): number {
 
 /**
  * Reconcile a target array in-place to match a source array,
- * preserving object identity for items with matching `id` fields.
+ * preserving object identity for items with matching result keys (or `id`
+ * fields when no occurrence key is present).
  *
  * Designed for reactive proxy systems (Svelte 5 $state, Vue ref) where
  * minimising property writes avoids unnecessary signal triggers.
@@ -199,12 +200,12 @@ function clampIndex(index: number, length: number): number {
 export function reconcileArray<T extends { id: string }>(target: T[], source: T[]): void {
   const existing = new Map<string, T>();
   for (const item of target) {
-    existing.set(item.id, item);
+    existing.set(resultIdentity(item), item);
   }
 
   const result: T[] = [];
   for (const srcItem of source) {
-    const prev = existing.get(srcItem.id);
+    const prev = existing.get(resultIdentity(srcItem));
     if (prev) {
       deepMerge(prev as Record<string, unknown>, srcItem as Record<string, unknown>);
       result.push(prev);

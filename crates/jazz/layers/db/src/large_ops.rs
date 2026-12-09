@@ -1341,7 +1341,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ) -> Result<StreamingValueUpload<Driver>, Error> {
         if self.inner.mutation_admission_closed.get() {
             return Err(Error::new(
-                ErrorCode::Storage,
+                ErrorCode::Closed,
                 "database is closing or closed",
             ));
         }
@@ -1382,7 +1382,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ) -> Result<StreamingValueUpload<Driver>, Error> {
         if self.inner.mutation_admission_closed.get() {
             return Err(Error::new(
-                ErrorCode::Storage,
+                ErrorCode::Closed,
                 "database is closing or closed",
             ));
         }

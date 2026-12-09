@@ -1,12 +1,12 @@
 #ifndef JAZZ_RN_FOREGROUND_RUNTIME_H
 #define JAZZ_RN_FOREGROUND_RUNTIME_H
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
-#include <ReactCommon/CallInvoker.h>
 #include <jsi/jsi.h>
 
 #include "jazz_native_relay.h"
@@ -14,6 +14,20 @@
 namespace jazz::rn {
 
 class ForegroundWakeRegistration;
+
+/** Queues work onto the thread that owns one JS runtime.
+ *
+ * The foreground host never calls JSI from Rust's owner thread: it queues a
+ * task here, and the task runs later on the runtime's own thread. Each host
+ * adapts its scheduler: React Native's CallInvoker (`react-call-invoker.h`)
+ * or NitroUI's Nitro Dispatcher. Keeping this seam host-neutral lets one
+ * foreground HostObject serve every Hermes host. An implementation must never
+ * run the task synchronously inside `invokeAsync`. */
+class JsInvoker {
+ public:
+  virtual ~JsInvoker() = default;
+  virtual void invokeAsync(std::function<void(facebook::jsi::Runtime &)> &&work) = 0;
+};
 
 /** A platform-retained liveness lease shared by the factory and every opened
  * foreground HostObject. Invalidation marks handles dead before the platform
@@ -26,7 +40,7 @@ class ForegroundRuntimeLease {
   ForegroundRuntimeLease(
       jazz_native_relay_host *host,
       uint64_t runtime_token,
-      std::shared_ptr<facebook::react::CallInvoker> callInvoker,
+      std::shared_ptr<JsInvoker> callInvoker,
       std::string storageRoot = {})
       : lease_(jazz_native_relay_host_retain(host, runtime_token)),
         callInvoker_(std::move(callInvoker)), storageRoot_(std::move(storageRoot)) {}
@@ -40,7 +54,7 @@ class ForegroundRuntimeLease {
   std::unique_lock<std::mutex> lockIfActive();
   jazz_native_relay_host_lease *nativeLease() const { return lease_; }
   const std::string &storageRoot() const { return storageRoot_; }
-  const std::shared_ptr<facebook::react::CallInvoker> &callInvoker() const {
+  const std::shared_ptr<JsInvoker> &callInvoker() const {
     return callInvoker_;
   }
   bool active() const;
@@ -55,7 +69,7 @@ class ForegroundRuntimeLease {
 
  private:
   jazz_native_relay_host_lease *lease_;
-  std::shared_ptr<facebook::react::CallInvoker> callInvoker_;
+  std::shared_ptr<JsInvoker> callInvoker_;
   std::string storageRoot_;
   mutable std::mutex mutex_;
   bool active_{true};

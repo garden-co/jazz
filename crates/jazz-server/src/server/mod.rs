@@ -11,6 +11,8 @@ mod catalogue;
 mod catalogue_storage;
 #[cfg(test)]
 mod data_dir_corpus;
+#[cfg(test)]
+mod device_account_corpus;
 #[cfg(feature = "embedded-server")]
 mod embedded;
 mod identity;

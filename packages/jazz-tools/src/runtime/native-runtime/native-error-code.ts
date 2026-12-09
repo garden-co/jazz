@@ -23,7 +23,11 @@ export type NativeCoreErrorCode =
   | "historical_read_requires_server"
   | "unsupported_storage_codecs"
   | "authority_changed"
-  | "store_opened_without_migrations";
+  | "store_opened_without_migrations"
+  // The database (or the runtime the call went through) is closing or
+  // closed: the call was refused, or a wait still pending was ended by the
+  // close. Writes already made are kept and sync on the next open.
+  | "closed";
 
 /** Read the string `code` of a thrown value, or `undefined` when it has none. */
 export function nativeErrorCode(error: unknown): string | undefined {
@@ -45,6 +49,7 @@ const NATIVE_CORE_ERROR_CODES: ReadonlySet<string> = new Set<NativeCoreErrorCode
   "unsupported_storage_codecs",
   "authority_changed",
   "store_opened_without_migrations",
+  "closed",
 ]);
 
 /** The core `ErrorCode` a thrown value carries, or `undefined` for any other value. */
@@ -53,6 +58,15 @@ export function nativeCoreErrorCode(error: unknown): NativeCoreErrorCode | undef
   return code !== undefined && NATIVE_CORE_ERROR_CODES.has(code)
     ? (code as NativeCoreErrorCode)
     : undefined;
+}
+
+/**
+ * The error a TypeScript runtime throws for a call it refuses, or a wait it
+ * ends, because it closed: code `"closed"`, as a native binding reports a
+ * closed database, so callers classify both alike.
+ */
+export function runtimeClosedError(message: string): Error & { code: "closed" } {
+  return Object.assign(new Error(message), { code: "closed" as const });
 }
 
 /**

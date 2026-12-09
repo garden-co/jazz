@@ -4,6 +4,7 @@ import {
   internalSessionFromVerifiedReservedJwtPayload,
   type JwtPayload,
 } from "../runtime/client-session.js";
+import { authorTokenFor } from "../runtime/local-first-sign-in.js";
 import type { Session } from "../runtime/context.js";
 import { localFirstAccountId } from "../accounts/local-first.js";
 import { verifyLocalFirstToken } from "../runtime/local-first-token.js";
@@ -69,7 +70,7 @@ export function isAuthenticationUnavailableError(
 // endpoint URL an app-less browser names): the account's namespace too.
 const localFirstProofs = new WeakMap<
   Session,
-  Readonly<{ token: string; appId: string; audience?: string }>
+  Readonly<{ token: string; appId: string; audience?: string; publishedKey?: Uint8Array }>
 >();
 export function verifiedLocalFirstRequestProof(session: Session) {
   return localFirstProofs.get(session);
@@ -105,7 +106,11 @@ function localFirstSessionFromVerifiedProof(payload: JwtPayload, verifiedUserId:
  *
  * @internal
  */
-export function localFirstSessionFromToken(token: string, appId: string): Session {
+export function localFirstSessionFromToken(minted: string, appId: string): Session {
+  // The harness minted this token itself. A composite one has no published
+  // key to check here, and its runtime admits only Ed25519: use the Ed25519
+  // twin minted beside it, which proves the same subject.
+  const token = authorTokenFor(minted);
   const payload = requireJwtPayload(token);
   let subject: string;
   try {
@@ -140,7 +145,7 @@ export function deviceProofOf(request: Request): string | null {
  * while the proof is unexpired.
  */
 export function deviceAccountSession(
-  proof: { token: string; subject: string; account: string },
+  proof: { token: string; subject: string; account: string; publishedKey?: Uint8Array },
   appId: string,
   audience: string,
 ): Session {
@@ -150,6 +155,7 @@ export function deviceAccountSession(
     token: proof.token,
     appId,
     ...(audience === appId ? {} : { audience }),
+    ...(proof.publishedKey ? { publishedKey: proof.publishedKey } : {}),
   });
   return session;
 }

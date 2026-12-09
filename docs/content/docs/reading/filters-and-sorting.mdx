@@ -182,17 +182,38 @@ Jazz supports both **cursor-based** and **offset-based** pagination. Use cursor 
 
 ### Cursor-based pagination
 
-Use `limit(n)` to set the page size and pass the last row of one page to `.after(lastRow)` to fetch the next page. This example shows the newest messages first:
+Use `limit(n)` to set the page size. To fetch the next page, pass the last row of the previous page to `.after(lastRow)` (`.After(lastRow)` in Go). These examples read 20 todos at a time in title order.
 
-```ts
-const newest = app.messages.orderBy("sentAt", "desc").limit(50);
-const firstPage = await db.all(newest);
-const lastRow = firstPage.at(-1);
-const nextPage = lastRow ? await db.all(newest.after(lastRow)) : [];
-```
+<Tabs
+  groupId="jazz-environment"
+  items={["TypeScript", "Swift", "Kotlin", "Go"]}
+  persist
+  updateAnchor
+>
+  <Tab value="TypeScript">
+    <include cwd lang="ts">
+      ../examples/docs/todo-client-localfirst-ts/src/docs-snippets.ts#reading-cursor-pagination-ts
+    </include>
+  </Tab>
+  <Tab value="Swift">
+    <include cwd lang="swift">
+      ../examples/docs/todo-client-swift/Sources/TodoDocs/DocsSnippets.swift#reading-cursor-pagination-swift
+    </include>
+  </Tab>
+  <Tab value="Kotlin">
+    <include cwd lang="kotlin">
+      ../examples/docs/todo-client-kotlin/src/main/kotlin/todoclient/DocsSnippets.kt#reading-cursor-pagination-kotlin
+    </include>
+  </Tab>
+  <Tab value="Go">
+    <include cwd lang="go">
+      ../examples/docs/todo-client-go/snippets_test.go#reading-cursor-pagination-go
+    </include>
+  </Tab>
+</Tabs>
 
 The cursor uses the selected sort values and the row ID. Jazz breaks ties by ID
-in the final sort column's direction, so messages with the same timestamp can span
+in the final sort column's direction, so todos with the same title can span
 pages. The next page starts just after the last row you saw, even if that row has since been deleted.
 Each page reads the current data, so edits to a sort value can move a row across the boundary.
 

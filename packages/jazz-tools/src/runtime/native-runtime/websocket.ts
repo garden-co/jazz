@@ -1201,6 +1201,7 @@ const WIRE_ERROR_REASON_TAGS = {
   disabled: 3,
   revoked: 4,
   reauthenticate: 5,
+  post_quantum_required: 6,
 } as const;
 export type WireErrorReasonName = keyof typeof WIRE_ERROR_REASON_TAGS;
 
@@ -1263,6 +1264,8 @@ function wireErrorReasonName(tag: number): string {
       return "revoked";
     case 5:
       return "reauthenticate";
+    case 6:
+      return "post_quantum_required";
     default:
       // A reason from a newer server: still a refusal, read from its message.
       return `unknown:${tag}`;

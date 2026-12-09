@@ -1,0 +1,29 @@
+{
+  "name": "todo-client-localfirst-nitro-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "relay:android": "pnpm -C ../.. --filter jazz-rn build:relay:android && pnpm -C ../.. --filter jazz-nitro-ui stage",
+    "relay:ios": "pnpm -C ../.. --filter jazz-rn build:relay:ios && pnpm -C ../.. --filter jazz-nitro-ui stage",
+    "prepare:native": "nitro-ui prepare",
+    "start": "nitro-ui start",
+    "ios": "nitro-ui ios",
+    "android": "nitro-ui android",
+    "backend": "tsx server.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "jazz-nitro-ui": "link:../../crates/jazz-nitro-ui",
+    "jazz-tools": "link:../../packages/jazz-tools",
+    "nitro-ui-cli": "0.4.0",
+    "nitro-ui-core": "0.4.0",
+    "nitro-ui-renderer": "0.4.0",
+    "react": "19.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "tsx": "^4.0.0",
+    "typescript": "6.0.2"
+  }
+}

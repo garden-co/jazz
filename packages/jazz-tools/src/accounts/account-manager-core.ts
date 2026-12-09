@@ -1,4 +1,5 @@
 import { accountRegistryUrl } from "./context.js";
+import { publishBeforeSignIn } from "../runtime/local-first-sign-in.js";
 import { accountAppId } from "./local-first.js";
 import { clientScope, DEFAULT_SERVER_URL } from "../runtime/client-scope.js";
 import {
@@ -82,6 +83,8 @@ export async function createAccountManagerWithMinter(
      * encryption domain), rather than found it under the endpoint offline.
      */
     encrypts?: boolean;
+    /** This host's tokens can be the composite kind: publish its key before it signs in. */
+    publishesKeys?: boolean;
   } = {},
 ) {
   if (config.bearer !== undefined) {
@@ -124,6 +127,7 @@ export async function createAccountManagerWithMinter(
     registry,
     store,
     mintToken,
+    ...(options.publishesKeys ? publishOption(config, registry, scope) : {}),
     fetch:
       config.serverUrl === null
         ? deviceOnlyFetch
@@ -164,6 +168,35 @@ export function watchStoredSelection(accounts: object, onChange: () => void): ()
   };
   window.addEventListener("storage", listener);
   return () => window.removeEventListener("storage", listener);
+}
+
+/**
+ * @internal `prepareAccountManager`'s `publish` option: an updated client of
+ * the backend at `registry` publishes a device account's composite key before
+ * it signs in (see `publishBeforeSignIn`); a device-only client has no
+ * backend to publish to.
+ */
+export function publishOption(
+  config: { appId?: string; serverUrl?: string | null; fetch?: typeof fetch },
+  registry: string,
+  scope: string,
+): { publish?: (secret: string) => Promise<void> } {
+  if (config.serverUrl === null) return {};
+  return {
+    publish: (secret: string) =>
+      publishBeforeSignIn({
+        secret,
+        audience: scope,
+        registry,
+        appId: config.appId?.trim()
+          ? accountAppId(config.appId.trim())
+          : () =>
+              learnFounding(registry, config.fetch).then((answer) =>
+                answer.answered ? answer.appId : undefined,
+              ),
+        fetch: config.fetch,
+      }),
+  };
 }
 
 /**

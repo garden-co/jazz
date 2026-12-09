@@ -7,7 +7,7 @@
 #include <map>
 #include <mutex>
 
-#include "../native/foreground-runtime.h"
+#include "../native/react-call-invoker.h"
 #include "jazz_native_relay.h"
 
 namespace {
@@ -40,7 +40,7 @@ struct ForegroundRuntimeInstallation {
       const std::shared_ptr<facebook::react::CallInvoker> &callInvoker,
       const std::string &storageRoot)
       : lease(std::make_shared<jazz::rn::ForegroundRuntimeLease>(
-            host, static_cast<uint64_t>(runtime_token), callInvoker, storageRoot)) {}
+            host, static_cast<uint64_t>(runtime_token), jazz::rn::ReactCallInvoker::wrap(callInvoker), storageRoot)) {}
 
   std::mutex mutex;
   std::shared_ptr<jazz::rn::ForegroundRuntimeLease> lease;

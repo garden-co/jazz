@@ -29,6 +29,7 @@ async function open(): Promise<Jazz> {
     permissions,
     store: memory(),
     authenticate: (request) => acceptDeviceAccounts(request),
+    deviceAccounts: { classicalKeys: "accept" },
   }).ready();
   cleanups.push(() => jazz.close());
   return jazz;

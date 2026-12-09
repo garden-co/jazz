@@ -13,6 +13,8 @@ use crate::config::Backend;
 use crate::error::{Error, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a device opening its session waits to publish its key.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn http() -> Result<reqwest::Client> {
     jazz_native_transport::http_client_builder()
@@ -225,6 +227,42 @@ pub(crate) async fn try_sign_in(endpoint: &str, app_id: AppId, bearer: &str) -> 
     Ok(SignIn::SignedIn(signed_in))
 }
 
+/// The refusal of a sign-in the app no longer accepts from this build.
+pub(crate) const UPDATE_REQUIRED: &str = "post_quantum_required: this app accepts only post-quantum sign-in for this account; update the app";
+
+/// `true` once the backend holds the key, `false` to stay on Ed25519 for now
+/// (404, failure or timeout), an error on 426.
+pub(crate) async fn publish_key(
+    endpoint: &str,
+    app_id: AppId,
+    key: &crate::auth::DeviceKey,
+) -> Result<bool> {
+    let publish = key.publish(app_id)?;
+    let Ok(response) = http()?
+        .post(app_url(endpoint, app_id, "accounts/device-account-key"))
+        .json(&publish)
+        .timeout(PUBLISH_TIMEOUT)
+        .send()
+        .await
+    else {
+        return Ok(false);
+    };
+    match response.status().as_u16() {
+        // A 200 counts only with the answer a backend that took the publish
+        // gives (a proxy or an unrelated route can also say 200).
+        200 => Ok(response
+            .json::<serde_json::Value>()
+            .await
+            // `account` is null until a sign-in founds the identity's account.
+            .is_ok_and(|answer| {
+                answer["published"] == true
+                    && (answer["account"].is_string() || answer["account"].is_null())
+            })),
+        426 => Err(Error::Refused(UPDATE_REQUIRED.into())),
+        _ => Ok(false),
+    }
+}
+
 /// Links the device account `key` to the user the app's backend names from
 /// `bearer`, as TypeScript's `linkWithBackend`: the device signs a challenge
 /// the backend issued for that user (never its sync token), so a proof links
@@ -235,6 +273,7 @@ pub(crate) async fn link(
     app_id: AppId,
     bearer: &str,
     key: &crate::auth::DeviceKey,
+    composite: bool,
 ) -> Result<SignedIn> {
     let response = http()?
         .post(app_url(endpoint, app_id, "accounts/backend-link/challenge"))
@@ -256,7 +295,7 @@ pub(crate) async fn link(
         .json()
         .await
         .map_err(|error| Error::Server(format!("asking for a link challenge: {error}")))?;
-    let proof = key.sign_challenge(&challenge)?;
+    let proof = key.sign_challenge(&challenge, composite)?;
     let response = http()?
         .post(app_url(endpoint, app_id, "accounts/backend-link"))
         .bearer_auth(bearer)
@@ -281,6 +320,9 @@ pub(crate) async fn link(
             return Err(Error::Refused(
                 "the backend refused the link: its user already has another account".into(),
             ));
+        }
+        reqwest::StatusCode::UPGRADE_REQUIRED => {
+            return Err(Error::Refused(UPDATE_REQUIRED.into()));
         }
         status if !status.is_success() => {
             return Err(refusal("linking the device account", response).await);

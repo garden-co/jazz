@@ -195,3 +195,71 @@ describe("storage-format refusal", () => {
     }
   });
 });
+
+describe("a closed database", () => {
+  // One code, "closed", whether a call reaches a database after its close,
+  // a read it was still waiting on is ended by the close, or the TypeScript
+  // runtime over it refuses first. Neither is a storage failure.
+  it("reports code closed through NAPI, for pending reads and later calls", async () => {
+    const db = NapiDb.openMemory(
+      encodeSchema(app.wasmSchema),
+      openConfig(new Uint8Array(16).fill(33), testAuthorBytes("closed-code")),
+    );
+    const silent = db.connectUpstream();
+    db.tick();
+    silent.recvWireFrames(); // A server that never answers: the read stays pending.
+    const pending = db.all(queryFromTable("notes"), { tier: "remote" });
+    if (pending instanceof Uint8Array) throw new Error("a remote read answered without a server");
+    expect(pending.poll()).toBeNull();
+
+    await db.close();
+
+    let ended: unknown;
+    try {
+      pending.poll();
+    } catch (error) {
+      ended = error;
+    }
+    expect(nativeCoreErrorCode(ended)).toBe("closed");
+    expect(String(ended)).toContain("database is closed");
+
+    let refused: unknown;
+    try {
+      db.all(queryFromTable("notes"), { tier: "local" });
+    } catch (error) {
+      refused = error;
+    }
+    expect(nativeCoreErrorCode(refused)).toBe("closed");
+  });
+
+  it("reports code closed from the native runtime adapter after its close", async () => {
+    const runtime = new NativeRuntimeAdapter(
+      {
+        openMemory: (schema, configBytes) => NapiDb.openMemory(schema, configBytes) as never,
+        openPersistent: (path, schema, configBytes) =>
+          NapiDb.openPersistent(path, schema, configBytes) as never,
+      },
+      app.wasmSchema,
+      new Uint8Array(16).fill(34),
+      testAuthorBytes("closed-adapter"),
+      1,
+      false,
+    );
+    await runtime.close();
+
+    const snapshot = await runtime.captureSnapshot().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(nativeCoreErrorCode(snapshot)).toBe("closed");
+    expect(String(snapshot)).toContain("native runtime is closed");
+
+    let refused: unknown;
+    try {
+      runtime.commitTransaction("open-tx" as never);
+    } catch (error) {
+      refused = error;
+    }
+    expect(nativeCoreErrorCode(refused)).toBe("closed");
+  });
+});

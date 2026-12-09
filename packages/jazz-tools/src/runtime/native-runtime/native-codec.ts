@@ -59,6 +59,8 @@ export type NativeSelfSignedClientProof = {
    * founded under `appId`.
    */
   founding?: string;
+  /** The account's published composite key, for a composite token. */
+  publishedKey?: Uint8Array;
 };
 
 // The proof-bearing native open ABI is the only authority that may derive a

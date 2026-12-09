@@ -1045,7 +1045,19 @@ async fn a_server_with_another_history_is_reported_as_authority_changed() {
     let phone = open(&second)
         .await
         .expect("an authority change still opens");
-    let stopped = sync_until(&phone, |status| matches!(status.link, Link::Offline { .. })).await;
+    // The new store doesn't hold the key the phone published to the first
+    // one: its composite sign-in is refused once, it publishes again, and
+    // then finds the other history.
+    let stopped = sync_until(&phone, |status| {
+        matches!(
+            status.link,
+            Link::Offline {
+                reason: jazz_app_support::Offline::AuthorityChanged,
+                ..
+            }
+        )
+    })
+    .await;
     assert_eq!(
         stopped.link,
         Link::Offline {

@@ -320,6 +320,7 @@ export async function openBrowserSessionCore(
       // An app that encrypts founds its first device account under the app id
       // its backend names (its encryption domain), so it waits to be online once.
       encrypts: !!rest.encryption && declaresEncryption(rest.encryption.app),
+      publishesKeys: true,
     },
   );
   const registry = clientRegistryUrl({ ...config, serverUrl });

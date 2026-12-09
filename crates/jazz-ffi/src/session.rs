@@ -26,7 +26,7 @@ use crate::gate::HostGate;
 pub(crate) struct SessionCore {
     session: JazzSession,
     schema: OnceLock<Arc<Schema>>,
-    relations: convert::Relations,
+    relations: convert::QueryMetadata,
     pub(crate) contract: u64,
     closed: Closed,
     /// Shared by every handle the session hands out: their transaction and
@@ -47,7 +47,7 @@ impl SessionCore {
         let (files, config, app_text, contract) = session_config(config_json, tokens)?;
         // Before opening, so an app whose relations don't resolve opens
         // nothing.
-        let relations = convert::Relations::read(&app_text)?;
+        let relations = convert::QueryMetadata::read(&app_text)?;
         let session = block_on(JazzSession::open(files, config))?;
         Ok(Self {
             session,

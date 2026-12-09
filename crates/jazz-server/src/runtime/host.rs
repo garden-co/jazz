@@ -175,6 +175,23 @@ pub(crate) enum HostJob {
         reply: WriteReply<u64>,
     },
     BackendSigningKey(WriteReply<signing::Key>),
+    PublishDeviceAccountKey {
+        verified: jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
+        reply:
+            WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
+    },
+    /// With no stage stored, store this one: the one the app's backend
+    /// configured, before the runtime opens.
+    ConfigureClassicalKeys(
+        crate::portable::device_account_keys::ClassicalKeys,
+        WriteReply<Option<crate::portable::device_account_keys::ClassicalKeys>>,
+    ),
+    /// The stage, and whether it may lower the stored one.
+    SetClassicalKeys(
+        crate::portable::device_account_keys::ClassicalKeys,
+        bool,
+        WriteReply<()>,
+    ),
 }
 
 impl HostJob {
@@ -201,6 +218,30 @@ impl HostJob {
             } => state.write(
                 "jazz_account_session_revocation",
                 async |conn| registry::record_revocation(conn, &principal, before_ms, now_ms).await,
+                reply,
+            ),
+            Self::PublishDeviceAccountKey { verified, reply } => state.write(
+                "jazz_device_account_key_publish",
+                async |conn| {
+                    crate::portable::device_account_keys::apply_publish(conn, &verified).await
+                },
+                reply,
+            ),
+            Self::ConfigureClassicalKeys(stage, reply) => state.write(
+                "jazz_device_account_settings_decide",
+                async |conn| crate::portable::device_account_keys::decide(conn, Some(stage)).await,
+                reply,
+            ),
+            Self::SetClassicalKeys(stage, allow_lowering, reply) => state.write(
+                "jazz_device_account_settings",
+                async |conn| {
+                    crate::portable::device_account_keys::store_classical_keys(
+                        conn,
+                        stage,
+                        allow_lowering,
+                    )
+                    .await
+                },
                 reply,
             ),
             Self::BackendSigningKey(reply) => state.write(

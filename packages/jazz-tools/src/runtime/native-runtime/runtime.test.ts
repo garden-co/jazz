@@ -8915,3 +8915,76 @@ describe("a tab's encryption follows its worker's server link", () => {
     }
   });
 });
+
+describe("encryption follows a native host's server link", () => {
+  // A React Native host owns its socket: the adapter sees the link only by
+  // asking `nativeConnectionStatus`. Encryption attaches before the socket
+  // connects, so it starts offline, and must hear the link come up.
+  function nativeHost() {
+    const link = { connected: false };
+    const runtime = NativeRuntimeAdapter.fromDb(
+      fakeDb({
+        tick: () => undefined,
+        nativeConnectionStatus: () => ({
+          configured: true,
+          explicitlyOffline: false,
+          connected: link.connected,
+          authRejected: null,
+        }),
+        isNativeForegroundClosed: () => false,
+      }),
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    const told: string[] = [];
+    let native: { encryptionCall(op: string): Promise<string> } | undefined;
+    runtime.attachEncryption(
+      {
+        encryptionSetOnline: (online: boolean) => told.push(online ? "online" : "offline"),
+        encryptionSpaces: () => "{}",
+        encryptionCall: async (op: string) => {
+          told.push(op);
+          return "null";
+        },
+      } as never,
+      { stop: () => undefined },
+      (adapter) => {
+        native = adapter as never;
+        return { stop: () => undefined } as never;
+      },
+    );
+    runtime.encryptionHandle();
+    return { runtime, link, told, call: (op: string) => native!.encryptionCall(op) };
+  }
+
+  it("tells the runtime the link is up before a call made as soon as it connected", async () => {
+    const { runtime, link, told, call } = nativeHost();
+    try {
+      expect(told).toEqual(["offline"]);
+      link.connected = true;
+      await call("keysDeliver");
+      expect(told).toEqual(["offline", "online", "keysDeliver"]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("tells the runtime the link came up with no one else watching it", async () => {
+    vi.useFakeTimers();
+    const { runtime, link, told } = nativeHost();
+    try {
+      link.connected = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(told).toEqual(["offline", "online"]);
+      link.connected = false;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(told).toEqual(["offline", "online", "offline"]);
+    } finally {
+      await runtime.close();
+      vi.useRealTimers();
+    }
+  });
+});

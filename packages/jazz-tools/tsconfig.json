@@ -14,7 +14,11 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "jsx": "react-jsx",
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "jazz-nitro-ui": ["./src/nitro-ui/peers/jazz-nitro-ui.d.ts"],
+      "nitro-ui-renderer": ["./src/nitro-ui/peers/nitro-ui-renderer.d.ts"]
+    }
   },
   "include": ["src/**/*"],
   "exclude": [

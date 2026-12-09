@@ -127,8 +127,10 @@ impl WasmDb {
         }))
     }
 
-    /// Admit a verified device account for this backend runtime only.
-    /// (napi: `admitLocalFirstSession`, the name jazz-tools calls.)
+    /// Admit a verified device account for this backend runtime only; a
+    /// composite token is checked against `published_key`, the account's
+    /// published composite key. (napi: `admitLocalFirstSession`, the name
+    /// jazz-tools calls.)
     #[wasm_bindgen(js_name = admitLocalFirstSession)]
     pub fn admit_local_first_session(
         &self,
@@ -136,13 +138,15 @@ impl WasmDb {
         app_id: String,
         claimed_author: String,
         founding: Option<String>,
+        published_key: Option<Vec<u8>>,
     ) -> Result<(), JsValue> {
         self.binding()?
-            .admit_founded_device_account_session(
+            .admit_founded_device_account_session_with_key(
                 &token,
                 &app_id,
                 founding.as_deref(),
                 &claimed_author,
+                published_key.as_deref(),
             )
             .map_err(host_error)
     }

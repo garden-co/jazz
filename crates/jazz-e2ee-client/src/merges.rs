@@ -76,6 +76,11 @@ pub(crate) struct MergeState {
     /// Which derived marks this client saves, and when
     /// ([`crate::resolve`]).
     pub(crate) resolver: crate::resolve::Resolver,
+    /// The tokens of the values merged lately: a mark chain merges each
+    /// step over the one before it, so each value is a few edits from one
+    /// already cut ([`jazz_text::merge_with`]). Only speeds merges up;
+    /// never changes one. Holds plaintext, wiped when dropped or cleared.
+    tokens: jazz_text::TokenCache,
 }
 
 impl Default for MergeState {
@@ -92,6 +97,7 @@ impl Default for MergeState {
             noted: 0,
             restored: Vec::new(),
             resolver: Default::default(),
+            tokens: jazz_text::TokenCache::new(),
         }
     }
 }
@@ -158,6 +164,7 @@ impl MergeState {
         self.unopened.clear();
         self.newly_unopened.clear();
         self.resolver.clear();
+        self.tokens.clear();
     }
 
     /// Forget the derived value of one mark: its inputs are fetched and
@@ -486,8 +493,20 @@ impl Deriver<'_> {
         let Some((function, format)) = self.codec.merge else {
             return Input::Value(Some(sent_text));
         };
-        let budget = self.state.borrow().budget;
-        match jazz_text::merge(function, format, base, held, &sent_text, budget) {
+        let merged = {
+            let mut state = self.state.borrow_mut();
+            let budget = state.budget;
+            jazz_text::merge_with(
+                function,
+                format,
+                base,
+                held,
+                &sent_text,
+                budget,
+                &mut state.tokens,
+            )
+        };
+        match merged {
             Ok(Some(merged)) => Input::Value(Some(merged)),
             Ok(None) => {
                 self.notices.push(Notice::Fallback(key.clone()));

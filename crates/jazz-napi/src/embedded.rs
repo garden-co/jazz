@@ -23,6 +23,9 @@ struct JazzCoreOpenOptions {
     admin_secret: String,
     telemetry_collector_url: Option<String>,
     storage: CoreStorage,
+    /// The backend's `deviceAccounts.classicalKeys`: stored when the store
+    /// holds no stage yet, in place of the one the core would decide.
+    classical_keys: Option<jazz_server::portable::device_account_keys::ClassicalKeys>,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +78,7 @@ impl JazzCore {
     /// Open the core's storage and serve it in this process.
     #[napi(
         factory,
-        ts_args_type = r#"options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }"#,
+        ts_args_type = r#"options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }"#,
         ts_return_type = "Promise<JazzCore>"
     )]
     pub async fn open(options: serde_json::Value) -> napi::Result<Self> {
@@ -111,13 +114,14 @@ impl JazzCore {
             }
         };
         let app_id = AppId::from_text(&app_id_text);
-        let built = ServerBuilder::new(app_id)
+        let mut builder = ServerBuilder::new(app_id)
             .with_auth_config(auth_config)
             .with_storage(storage)
-            .with_blob_store(blobs)
-            .build()
-            .await
-            .map_err(napi::Error::from_reason)?;
+            .with_blob_store(blobs);
+        if let Some(stage) = opts.classical_keys {
+            builder = builder.with_classical_keys(stage);
+        }
+        let built = builder.build().await.map_err(napi::Error::from_reason)?;
         Ok(Self {
             server: Arc::new(EmbeddedServer::new(built)),
             dir_lock: Mutex::new(dir_lock),

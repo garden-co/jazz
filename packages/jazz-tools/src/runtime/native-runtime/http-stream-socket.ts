@@ -144,14 +144,14 @@ export class HttpStreamSocket extends SocketEvents implements BrowserWebSocket {
     void this.flush();
   }
 
-  close(): void {
+  close(code = 1000, reason = "client closed"): void {
     if (this.readyState >= 2) return;
     const session = this.session;
-    if (!session) return this.finish(1000, "client closed");
+    if (!session) return this.finish(code, reason);
     // The DELETE ends the session on the backend, and only then does the
     // response go: aborted first, it would end the session on its own,
     // and the DELETE would find it gone (a 404 the browser logs, #5187).
-    this.finish(1000, "client closed", false);
+    this.finish(code, reason, false);
     void this.request(`${this.streamUrl}/${encodeURIComponent(session.id)}`, {
       method: "DELETE",
       credentials: "same-origin",
@@ -270,15 +270,56 @@ export class HttpStreamSocket extends SocketEvents implements BrowserWebSocket {
  * Endpoints in this process (page) that sync over the HTTP stream instead of a
  * socket. Two answers to a plain request for the socket path, after a socket
  * failed before it opened, switch an endpoint:
- * - a createJazz backend that can't upgrade sockets: 426 with the stream marker;
+ * - a createJazz backend that can't upgrade sockets: 426 with the stream
+ *   marker. That holds (in `streamEndpoints`, and across page loads).
  * - a createJazz backend that does upgrade them (426, no marker), reached
  *   this way while `UPGRADE_FAILURES_BEFORE_STREAM` sockets in a row failed:
  *   something in between (a proxy, a dev server, a PaaS edge) doesn't pass
- *   upgrades on.
+ *   upgrades on, or the backend behind can't take sockets for a while (a
+ *   core restarting). That is a guess, so it expires (in
+ *   `inBetweenStreams`): see {@link IN_BETWEEN_STREAM_RETRY_MS}.
  * A socket that fails for any other reason (a restart, a proxy to a sync
  * server that has no stream) fails as a socket would.
  */
 const streamEndpoints = new Set<string>();
+
+/**
+ * How long an endpoint switched to the stream because upgrades didn't get
+ * through ("stream-in-between") stays on it before a socket is tried again,
+ * in the background, while the stream keeps syncing. If that socket opens,
+ * the stream ends and the next session is a socket; if not, the stream
+ * stays and the wait doubles, up to {@link IN_BETWEEN_STREAM_RETRY_MAX_MS}.
+ * Upgrades that stopped for a while (a core restarting behind a host that
+ * upgrades) come back; a proxy that never passes them costs one failed
+ * socket an hour.
+ */
+export const IN_BETWEEN_STREAM_RETRY_MS = 5 * 60_000;
+export const IN_BETWEEN_STREAM_RETRY_MAX_MS = 60 * 60_000;
+/**
+ * Each wait is shortened by up to this share of it, at random, so clients
+ * that fell back together (a core restarting under many of them) don't all
+ * try their sockets at the same moment. A wait is so never longer than
+ * {@link IN_BETWEEN_STREAM_RETRY_MS} at first, nor than the cap later.
+ */
+export const IN_BETWEEN_STREAM_RETRY_JITTER = 0.2;
+
+/** When to try a socket again, `wait` from now, less the jitter. */
+function retryAtAfter(wait: number): number {
+  return Date.now() + wait - Math.floor(Math.random() * IN_BETWEEN_STREAM_RETRY_JITTER * wait);
+}
+
+/** Endpoints on the stream because upgrades didn't get through, with when to try a socket again. */
+const inBetweenStreams = new Map<
+  string,
+  {
+    retryAt: number;
+    wait: number;
+    /** A socket is being tried (one at a time, whatever number of clients use the endpoint). */
+    trying: boolean;
+    /** A tried socket opened: every stream to the endpoint ends. */
+    through?: boolean;
+  }
+>();
 
 /** Sockets in a row that failed to an endpoint whose backend answers and upgrades. */
 const failedUpgrades = new Map<string, number>();
@@ -395,16 +436,49 @@ async function servesStreamInstead(
   if (failures < UPGRADE_FAILURES_BEFORE_STREAM && !hangsSwitch) return answer;
   failedUpgrades.delete(url);
   hungUpgrades.delete(url);
+  const retryIn = `trying WebSockets again in ${IN_BETWEEN_STREAM_RETRY_MS / 60_000} min`;
   if (hangsSwitch) {
     console.warn(
-      `jazz: ${hangs} WebSockets in a row to ${url} got no answer in ${SOCKET_OPEN_DEADLINE_MS / 1000} s, although the backend answers and upgrades them: something in between (a proxy or dev server) doesn't pass WebSocket upgrades on. Syncing over the HTTP stream instead, for as long as this client runs.`,
+      `jazz: ${hangs} WebSockets in a row to ${url} got no answer in ${SOCKET_OPEN_DEADLINE_MS / 1000} s, although the backend answers and upgrades them: something in between (a proxy or dev server) doesn't pass WebSocket upgrades on. Syncing over the HTTP stream instead, ${retryIn}.`,
     );
     return "stream-in-between";
   }
   console.warn(
-    `jazz: ${failures} WebSockets in a row to ${url} failed, although the backend answers and upgrades them: something in between (a proxy or dev server) doesn't pass WebSocket upgrades on. Syncing over the HTTP stream instead, for as long as this client runs.`,
+    `jazz: ${failures} WebSockets in a row to ${url} failed, although the backend answers and upgrades them: something in between (a proxy or dev server) doesn't pass WebSocket upgrades on. Syncing over the HTTP stream instead, ${retryIn}.`,
   );
   return "stream-in-between";
+}
+
+/**
+ * Whether a native socket to `url` opens within
+ * {@link SOCKET_OPEN_DEADLINE_MS}. It is closed right away either way: it
+ * only tells whether upgrades get through now.
+ */
+function trySocket(native: WebSocketConstructor, url: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let socket: BrowserWebSocket;
+    try {
+      socket = new native(url);
+    } catch {
+      return resolve(false);
+    }
+    let done = false;
+    const settle = (through: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      try {
+        socket.close();
+      } catch {
+        // Already gone.
+      }
+      resolve(through);
+    };
+    const deadline = setTimeout(() => settle(false), SOCKET_OPEN_DEADLINE_MS);
+    socket.addEventListener("open", () => settle(true));
+    socket.addEventListener("error", () => settle(false));
+    socket.addEventListener("close", () => settle(false));
+  });
 }
 
 export type HttpStreamFallbackOptions = {
@@ -446,12 +520,14 @@ export function httpStreamFallbackWebSocket(
     private probing = false;
     /** Ends a socket that stays connecting (see {@link SOCKET_OPEN_DEADLINE_MS}). */
     private openDeadline: ReturnType<typeof setTimeout> | undefined;
+    /** Tries a socket again, on a stream chosen because upgrades didn't get through. */
+    private retryTimer: ReturnType<typeof setTimeout> | undefined;
     /** Cancels `describeFailedUpgrade` when the socket is closed. */
     private readonly abort = new AbortController();
 
     constructor(private readonly url: string) {
       super();
-      if (streamEndpoints.has(url)) {
+      if (streamEndpoints.has(url) || inBetweenStreams.has(url)) {
         this.openStream();
         return;
       }
@@ -509,20 +585,82 @@ export function httpStreamFallbackWebSocket(
     }
 
     private openStream(): void {
+      // Taken now, not once the stream opens: a trial may get through (and
+      // end the entry) while this stream's opening request is in flight.
+      const inBetween = inBetweenStreams.get(this.url);
       const stream = new HttpStreamSocket(this.url, request);
       let opened = false;
       stream.addEventListener("open", () => {
         opened = true;
+        this.retrySocketLater(stream, inBetween);
       });
       stream.addEventListener("close", () => {
+        clearTimeout(this.retryTimer);
         // Refused before it opened: the next session tries a socket again.
         if (!opened && !this.closedByClient) {
           streamEndpoints.delete(this.url);
+          inBetweenStreams.delete(this.url);
           void forgetStreamEndpoint(this.url);
         }
       });
       this.inner = stream;
       this.forward(stream);
+    }
+
+    /**
+     * On a stream chosen because upgrades didn't get through, try a socket
+     * once its wait is over (see {@link IN_BETWEEN_STREAM_RETRY_MS}),
+     * beside the stream, which keeps syncing meanwhile. A socket that opens
+     * is closed at once, and so is the stream: the client reconnects, as a
+     * socket now. One that doesn't leaves the stream, for twice as long.
+     * `entry` is the endpoint's in `inBetweenStreams` when the stream was
+     * opened: a stream that opens after a trial got through ends at once.
+     */
+    private retrySocketLater(
+      stream: HttpStreamSocket,
+      entry: NonNullable<ReturnType<typeof inBetweenStreams.get>> | undefined,
+    ): void {
+      const url = this.url;
+      if (!entry) return;
+      const reconnect = () => stream.close(1012, "reconnect: WebSocket upgrades get through again");
+      if (entry.through) {
+        // After the open event has reached the client, as any close does.
+        queueMicrotask(() => {
+          if (stream.readyState === 1) reconnect();
+        });
+        return;
+      }
+      clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(
+        () => {
+          if (stream.readyState !== 1) return;
+          // Another client's socket got through.
+          if (entry.through) return reconnect();
+          if (inBetweenStreams.get(url) !== entry) return;
+          // One trial at a time; and the wait may have grown since this was set.
+          if (entry.trying || Date.now() < entry.retryAt) {
+            return this.retrySocketLater(stream, entry);
+          }
+          entry.trying = true;
+          void trySocket(native, url).then((through) => {
+            entry.trying = false;
+            if (inBetweenStreams.get(url) !== entry) return;
+            if (!through) {
+              entry.wait = Math.min(entry.wait * 2, IN_BETWEEN_STREAM_RETRY_MAX_MS);
+              entry.retryAt = retryAtAfter(entry.wait);
+              if (stream.readyState === 1) this.retrySocketLater(stream, entry);
+              return;
+            }
+            entry.through = true;
+            inBetweenStreams.delete(url);
+            failedUpgrades.delete(url);
+            hungUpgrades.delete(url);
+            console.info(`jazz: WebSocket upgrades get through to ${url} again; reconnecting.`);
+            if (stream.readyState === 1) reconnect();
+          });
+        },
+        entry.trying ? SOCKET_OPEN_DEADLINE_MS : Math.max(0, entry.retryAt - Date.now()),
+      );
     }
 
     private openNative(): BrowserWebSocket {
@@ -551,10 +689,19 @@ export function httpStreamFallbackWebSocket(
           if (this.settled) return;
           this.settled = true;
           if (stream) {
-            streamEndpoints.add(this.url);
-            // The backend's own word lasts across page loads; a proxy's
-            // doing only for this process (it may be fixed meanwhile).
-            if (answer === "stream") void rememberStreamEndpoint(this.url);
+            // The backend's own word lasts, across page loads too; a
+            // proxy's doing only for a while, in this process (it may be
+            // fixed meanwhile, or have been a backend restarting).
+            if (answer === "stream") {
+              streamEndpoints.add(this.url);
+              void rememberStreamEndpoint(this.url);
+            } else {
+              inBetweenStreams.set(this.url, {
+                retryAt: retryAtAfter(IN_BETWEEN_STREAM_RETRY_MS),
+                wait: IN_BETWEEN_STREAM_RETRY_MS,
+                trying: false,
+              });
+            }
             this.openStream();
             return;
           }

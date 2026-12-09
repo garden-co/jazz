@@ -69,6 +69,13 @@ jazz_native_relay_status jazz_native_relay_mint_local_first_token(
     const uint8_t *audience, size_t audience_len,
     uint64_t ttl_seconds, uint64_t now_seconds,
     jazz_native_relay_bytes *out);
+/* The composite (ML-DSA-65 + Ed25519) sign-in token, for a device account whose
+ * composite key its app's backend holds. Same arguments and output. */
+jazz_native_relay_status jazz_native_relay_mint_local_first_composite_token(
+    const uint8_t *seed, size_t seed_len,
+    const uint8_t *audience, size_t audience_len,
+    uint64_t ttl_seconds, uint64_t now_seconds,
+    jazz_native_relay_bytes *out);
 
 /* Stateless text anchors and ranges (jazz-text). request is UTF-8 JSON
  * {"op": "captureAnchor" | "resolveAnchor" | "captureRange" | "resolveRange", ...};

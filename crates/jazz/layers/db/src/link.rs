@@ -107,6 +107,11 @@ impl AuthFailureReason {
             WireErrorReason::Invalid | WireErrorReason::Reauthenticate => Self::Invalid,
             WireErrorReason::Disabled => Self::Disabled,
             WireErrorReason::Revoked => Self::Revoked,
+            // A device account whose post-quantum key isn't published yet
+            // (its publish failed) fixes it with a new credential: it
+            // publishes again and signs in with that key. Its message names
+            // the code.
+            WireErrorReason::PostQuantumRequired => Self::Invalid,
         }
     }
 

@@ -9,7 +9,8 @@
 mod account_crypto;
 mod account_session;
 pub use account_crypto::{
-    jazz_native_relay_account_secret, jazz_native_relay_mint_local_first_token,
+    jazz_native_relay_account_secret, jazz_native_relay_mint_local_first_composite_token,
+    jazz_native_relay_mint_local_first_token,
 };
 pub use account_session::{
     jazz_native_relay_host_lease_attach_account_schema_json,

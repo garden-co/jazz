@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   proveForegroundByteAbi,
+  proveForegroundClosed,
   proveForegroundRevoked,
   proveForegroundScopeIsolation,
   proveSameJsiRuntimeWriteSubscription,
@@ -92,6 +93,32 @@ test("foreground receipt rejects a live alias after claimed revocation", () => {
   assert.throws(
     () => proveForegroundRevoked(liveForeground, codec.encode),
     /revoked foreground accepted Probe/,
+  );
+});
+
+test("a closed foreground's refusals carry code closed", () => {
+  const closed = () => {
+    throw Object.assign(new Error("Jazz native foreground runtime is closed"), { code: "closed" });
+  };
+  proveForegroundClosed({ execute: closed, tick: closed, close: () => false }, codec.encode);
+});
+
+test("a closed foreground's refusal without code closed fails the receipt", () => {
+  const uncoded = () => {
+    throw new Error("Jazz native foreground runtime is closed");
+  };
+  assert.throws(
+    () =>
+      proveForegroundClosed({ execute: uncoded, tick: uncoded, close: () => false }, codec.encode),
+    /refused Probe with code undefined, not "closed"/,
+  );
+  assert.throws(
+    () =>
+      proveForegroundClosed(
+        { execute: () => Uint8Array.of(0, NATIVE_RELAY_ABI_V1), tick() {}, close: () => false },
+        codec.encode,
+      ),
+    /closed foreground accepted Probe/,
   );
 });
 

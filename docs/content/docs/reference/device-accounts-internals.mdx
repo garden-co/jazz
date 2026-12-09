@@ -21,6 +21,72 @@ This proves control of the identity without an external JWKS provider. The deter
 
 The core registry records the exact identity-to-account assignment. A signed-in user of the app's own auth gets an account when the app's backend vouches for them (`refresh()`), or joins an existing device account when the backend links them (`linkDeviceAccount()`).
 
+## Post-quantum sign-in
+
+The secret also derives an ML-DSA-65 key (FIPS 204 key generation from the seed
+`SHA-512("jazz-auth-pq-sign-v1" ‖ secret)[0..32]`). The account's composite key is that ML-DSA-65
+public key followed by its existing Ed25519 public key (1,984 bytes), mechanism
+`jazz.sign.mldsa65-ed25519`, version 1. A composite signature is the ML-DSA-65 signature followed by
+the Ed25519 signature, both over the RFC 10073 representative of the message under a per-use
+context; it is valid only if both verify. Its Ed25519 half is the account's existing key, so the
+subject and founder account are unchanged.
+
+Before it signs in, an updated client posts the composite public key to
+`<basePath>/apps/<app>/accounts/device-account-key`, signed by the composite key over the identity's
+subject, the app ID and the time (context `jazz-local-first-publish-v1`). The backend forwards it to
+the core, which checks both halves and that the Ed25519 half derives the subject, and stores the first
+key per identity and mechanism: the same key again succeeds, another key is refused (409). A publish
+never founds an account: the client's sign-in does, in its own namespace, so the answer's `account`
+is `null` until then. Under `"refuse"`, a first key for an identity the core already knows is refused
+(426); a brand-new identity's key is stored and its composite sign-in founds the account. A backend or core from before published keys answers
+404 and the client stays on Ed25519.
+
+A 200 counts only with the backend's answer (`{"account", "published": true}`, `account` possibly
+`null`); the client then keeps
+a mark, per server registry URL, audience and subject, and signs in with the composite key. A
+restore (`restoreDeviceAccount`) publishes before its founding lookup, so the lookup's proof is
+composite. A composite sign-in or lookup the server refuses as invalid drops the subject's marks and
+publishes again (the server may have lost the key). An Ed25519 sign-in refused with
+`post_quantum_required` (its publish failed or timed out) publishes again and retries, after each
+such refusal, with the auth renewal backoff (1 second doubling, at most 5 minutes); writes waiting
+for the server stay pending meanwhile.
+
+A composite sign-in token is a JWT with header `alg: "ML-DSA-65-Ed25519"`, `jazz_mech` and
+`jazz_mech_v`, the usual claims and no embedded key (context `jazz-local-first-token-v1`). Verifiers
+look up the account's published key; a composite token for an account with none is refused, never
+read as Ed25519. A link proof from a published account is the composite key and signature over the
+challenge (context `jazz-local-first-challenge-v1`), checked against the published key. Backends
+forward each proof's mechanism to the core, which applies `deviceAccounts.classicalKeys`. The client's
+own runtime still receives an Ed25519 proof, only to open its local database: it has no registry to
+look a published key up in. The sync connection and the backend's routes get the composite token.
+
+The core stores the setting as `device-account-settings` sends it. Without `allowLowering` it only
+raises the stored value (`accept` < `unpublished-only` < `refuse`, a value it doesn't know counting as
+strictest) in one conditional write, and answers the value in force; `createJazz` sends the option
+that way at start, and `jazz.deviceAccounts.setClassicalKeys()` sends `allowLowering`.
+
+A store with no value reads as `accept`. When an app's core opens on a registry that already holds a
+device-account identity and no value (an existing app, upgraded), it stores `accept`. A new app's
+value is decided at its first device-account founding instead: the transaction that founds the
+account also stores `refuse`, only if no value is stored by then (`INSERT … ON CONFLICT DO NOTHING`),
+so a backend's value sent before any sign-in wins and two first foundings store it once. An open by a
+preview, a CLI deploy or a restart decides nothing. An in-process core (`sqlite()`, `memory()`) opened
+with the option stores it before it opens.
+
+A session a backend states for a device account on a socket (`backend_session`, with the backend
+secret) can't say what proved it, so the core applies the setting to it as to an Ed25519 proof.
+`createJazz` never states device-account sessions; a custom backend that does is refused under
+`refuse`. Device accounts that connect straight to a core with an Ed25519 key, with no backend that
+publishes their key, are no longer supported: a new app refuses them from its first sign-in on.
+
+A published key can't be changed or removed. So whoever holds an account's Ed25519 key can publish
+their own post-quantum key for it while the account has none, and can found an identity Jazz has
+never seen under any setting. That is an accepted risk: no practical attack on Ed25519 is known
+today. If that changes, an admin route could delete a published key. Under `"refuse"`, recovery
+would need a replace instead, because a first publish of an existing account is refused there.
+Either would also have to clear `createJazz`'s cache of published keys and the clients' published
+marks.
+
 ## Linking a signed-in user
 
 The provider keeps its normal user ID. It does not rewrite it, accept a Jazz-specific signup proof, or mint custom linking claims.

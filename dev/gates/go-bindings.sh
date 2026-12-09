@@ -12,10 +12,14 @@ go_sha256="6924efde5de86fe277676e929dc9917d466efa02fb934197bc2eba35d5680971"
 if ! command -v go >/dev/null 2>&1; then
   go_root="${RUNNER_TEMP:-/tmp}/go-${go_version}"
   if [ ! -x "${go_root}/go/bin/go" ]; then
-    curl -fsSL "https://go.dev/dl/go${go_version}.linux-amd64.tar.gz" -o /tmp/go.tgz
-    echo "${go_sha256}  /tmp/go.tgz" | sha256sum -c -
+    go_tgz="$(mktemp -d)/go.tgz"
+    # dl.google.com serves the same files as go.dev/dl.
+    dev/ci/fetch-verified.sh "${go_sha256}" "${go_tgz}" \
+      "https://go.dev/dl/go${go_version}.linux-amd64.tar.gz" \
+      "https://dl.google.com/go/go${go_version}.linux-amd64.tar.gz"
     mkdir -p "${go_root}"
-    tar -C "${go_root}" -xzf /tmp/go.tgz
+    tar -C "${go_root}" -xzf "${go_tgz}"
+    rm -rf "$(dirname "${go_tgz}")"
   fi
   export PATH="${go_root}/go/bin:${PATH}"
 fi

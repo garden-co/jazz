@@ -2,7 +2,7 @@
 
 #[cfg(any(test, feature = "testing"))]
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -858,11 +858,49 @@ impl ConsolidationContinuation {
         {
             return Err(Error::DescriptorMismatch.into());
         }
+        let staged_chunks = final_tree_chunks(&current, std::mem::take(&mut self.staged_chunks))?;
         Ok(Some(PreparedLargeValue {
             value_ref: current,
-            staged_chunks: std::mem::take(&mut self.staged_chunks),
+            staged_chunks,
         }))
     }
+}
+
+/// The chunks of `staged` that `value`'s tree holds, in their order, each
+/// once. A consolidation applies its tail one edit at a time, and each
+/// edit stages the nodes of an intermediate tree that the next replaces:
+/// only the final tree's are stored. Every new node of that tree is
+/// staged, and so is each of its ancestors (a node's hash names its
+/// children), so a walk down from the root through staged nodes finds them
+/// all.
+fn final_tree_chunks(
+    value: &LargeValueRef,
+    staged: Vec<StagedChunk>,
+) -> Result<Vec<StagedChunk>, Error> {
+    let by_hash: HashMap<[u8; 32], usize> = staged
+        .iter()
+        .enumerate()
+        .map(|(at, chunk)| (chunk.node_ref.object_hash.0, at))
+        .collect();
+    let mut kept = HashSet::new();
+    let mut walk = vec![value.root.object_hash.0];
+    while let Some(hash) = walk.pop() {
+        let Some(&at) = by_hash.get(&hash) else {
+            continue; // held already, with everything below it
+        };
+        if !kept.insert(hash) {
+            continue;
+        }
+        if let ChunkNode::Branch { children, .. } =
+            decode_node_untyped_verified(&staged[at].encoded)?
+        {
+            walk.extend(children.iter().map(|child| child.node_ref.object_hash.0));
+        }
+    }
+    Ok(staged
+        .into_iter()
+        .filter(|chunk| kept.remove(&chunk.node_ref.object_hash.0))
+        .collect())
 }
 
 /// A descriptor with one more tail edit, and whether that tail has reached
@@ -7244,6 +7282,115 @@ mod tests {
         assert!(
             max_completed_before_block > 0,
             "at least one completed splice should survive a later chunk suspension"
+        );
+    }
+
+    /// A consolidation applies its tail one edit at a time, and each edit
+    /// makes an intermediate tree. Only the final tree's new nodes are
+    /// staged, each once, and with the source tree's nodes they are all a
+    /// read of the consolidated value needs.
+    #[test]
+    fn a_consolidation_stages_only_its_final_trees_new_nodes() {
+        let mut state = 0x05ee_d0fc_0ffe_e123_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let base = (0..LEAF_TARGET_BYTES * 6)
+            .map(|_| b'a' + (next() % 26) as u8)
+            .collect::<Vec<_>>();
+        let prepared = prepare(LargeValueKind::Bytes, &base).unwrap();
+        let source: std::collections::BTreeMap<_, _> = prepared
+            .staged_chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    ChunkRequest {
+                        object_hash: chunk.node_ref.object_hash.0,
+                    },
+                    bytes::Bytes::copy_from_slice(&chunk.encoded),
+                )
+            })
+            .collect();
+        let mut logical = base;
+        let mut with_tail = prepared.value_ref;
+        let mut no_reads = ChunkInputs::default();
+        for _ in 0..60 {
+            let offset = (next() as usize) % logical.len();
+            let insert = vec![b'A' + (next() % 26) as u8; 1 + (next() % 3) as usize];
+            let TailEditOutcome::Updated(updated) =
+                replace_tail_attempt(&with_tail, offset as u64, 0, insert.clone(), &mut no_reads)
+                    .unwrap()
+            else {
+                panic!("a keystroke fits the tail");
+            };
+            with_tail = updated;
+            logical.splice(offset..offset, insert);
+        }
+        let mut continuation = ConsolidationContinuation::new(with_tail).unwrap();
+        let mut inputs = ChunkInputs::default();
+        let consolidated = loop {
+            match continuation.step(&mut inputs) {
+                Ok(Some(value)) => break value,
+                Ok(None) => unreachable!(),
+                Err(AttemptError::Blocked) => {
+                    for request in inputs.take_missing_chunks() {
+                        inputs.install_chunk(request.clone(), source[&request].clone());
+                    }
+                }
+                Err(error) => panic!("unexpected continuation failure: {error}"),
+            }
+        };
+        assert!(consolidated.value_ref.edit_tail.is_empty());
+        // Each staged node once, and each in the final tree: reached from its
+        // root through staged nodes, past which the source tree holds the rest.
+        let staged: std::collections::BTreeMap<_, _> = consolidated
+            .staged_chunks
+            .iter()
+            .map(|chunk| (chunk.node_ref.object_hash.0, chunk.encoded.clone()))
+            .collect();
+        assert_eq!(
+            staged.len(),
+            consolidated.staged_chunks.len(),
+            "staged twice"
+        );
+        let mut reached = std::collections::BTreeSet::new();
+        let mut walk = vec![consolidated.value_ref.root.object_hash.0];
+        while let Some(hash) = walk.pop() {
+            let Some(encoded) = staged.get(&hash) else {
+                assert!(source.contains_key(&ChunkRequest { object_hash: hash }));
+                continue;
+            };
+            reached.insert(hash);
+            if let ChunkNode::Branch { children, .. } =
+                decode_node_untyped_verified(encoded).unwrap()
+            {
+                walk.extend(children.iter().map(|child| child.node_ref.object_hash.0));
+            }
+        }
+        assert_eq!(
+            reached.len(),
+            staged.len(),
+            "a staged node outside the final tree"
+        );
+        // The source tree's nodes and the staged ones read it whole.
+        let mut inputs = ChunkInputs::default();
+        for (request, bytes) in &source {
+            inputs.install_chunk(request.clone(), bytes.clone());
+        }
+        for chunk in &consolidated.staged_chunks {
+            inputs.install_chunk(
+                ChunkRequest {
+                    object_hash: chunk.node_ref.object_hash.0,
+                },
+                bytes::Bytes::copy_from_slice(&chunk.encoded),
+            );
+        }
+        assert_eq!(
+            materialize_attempt(&consolidated.value_ref, &mut inputs).unwrap(),
+            logical
         );
     }
 

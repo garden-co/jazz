@@ -99,6 +99,22 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
         )
         .route("/accounts/link", post(accounts::link_for_admin))
         .route(
+            "/accounts/publish-device-account-key",
+            post(accounts::publish_device_account_key_for_admin),
+        )
+        .route(
+            "/accounts/device-account-key",
+            post(accounts::device_account_key_for_admin),
+        )
+        .route(
+            "/accounts/device-account-keys",
+            post(accounts::device_account_keys_for_admin),
+        )
+        .route(
+            "/accounts/device-account-settings",
+            post(accounts::device_account_settings_for_admin),
+        )
+        .route(
             "/accounts/found-local-first",
             post(accounts::found_device_account_for_admin),
         )

@@ -4,6 +4,7 @@ import { UnsupportedSnapshotError } from "../runtime/snapshot-ref.js";
 import { NO_UPLOADS, uploadStatusFromCount, type UploadStatus } from "../runtime/sync-status.js";
 import { formatUuid } from "../runtime/hex.js";
 import { REACT_NATIVE_UNSUPPORTED_ERROR } from "./errors.js";
+import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
 // The foreground command vocabulary is owned by jazz-rn. This module is
 // internal: no public declaration of jazz-tools reaches it, so applications
@@ -394,7 +395,7 @@ export class NativeForegroundDb {
    * had not confirmed it dropped.
    */
   deleteNativeStore(): { pendingUploads: number } {
-    if (this.closed) throw new Error("React Native native foreground runtime is closed");
+    if (this.closed) throw runtimeClosedError("React Native native foreground runtime is closed");
     const response = this.execute({ type: "deleteStore" });
     if (response.type !== "storeDeleted") return unexpected("deleteStore", response.type);
     this.phase = "storeDeleted";
@@ -760,7 +761,7 @@ export class NativeForegroundDb {
   }
 
   private assertOpen(): void {
-    if (this.closed) throw new Error("React Native native foreground runtime is closed");
+    if (this.closed) throw runtimeClosedError("React Native native foreground runtime is closed");
   }
 
   // The admitted native host already owns and validates the schema. A schema

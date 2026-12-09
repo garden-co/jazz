@@ -28,9 +28,8 @@ swift_major=$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9]*\)
 if [[ -z "$swift_major" || "$swift_major" -lt 6 ]]; then
   swift_version=6.2.1
   swift_sha256=4022cb64faf7e2681c19f9b62a22fb7d9055db6194d9e4a4bef9107b6ce10946
-  curl -sSfL -o "$work/swift.tgz" \
+  "$root/dev/ci/fetch-verified.sh" "$swift_sha256" "$work/swift.tgz" \
     "https://download.swift.org/swift-$swift_version-release/ubuntu2404/swift-$swift_version-RELEASE/swift-$swift_version-RELEASE-ubuntu24.04.tar.gz"
-  echo "$swift_sha256  $work/swift.tgz" | sha256sum -c -
   mkdir -p "$work/swift" && tar xzf "$work/swift.tgz" -C "$work/swift" --strip-components=1
   PATH="$work/swift/usr/bin:$PATH"
 fi

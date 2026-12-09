@@ -748,7 +748,8 @@ companion on each foreground handle. The callback receives `"immediate"`,
 `"deferred"`, or `"after:<milliseconds>"`; it schedules the adapter's normal
 JS-side tick and does not synchronously call the native handle. Rust records
 one opaque platform callback per foreground Db. The C++ registration coalesces
-owner-thread signals per foreground/runtime through that runtime's `CallInvoker`,
+owner-thread signals per foreground/runtime through that runtime's `JsInvoker`
+(React Native's `CallInvoker`, or Nitro's `Dispatcher` under NitroUI),
 chooses the most urgent pending wake, and never invokes JavaScript while a host
 or relay mutex is held. Teardown synchronously clears Rust's callback before
 freeing its platform context; scope revocation sends a terminal cancel signal,
@@ -771,8 +772,9 @@ it must not block the JS thread while waiting for storage or the network.
   its dedicated owner thread. JSI calls copy an encoded request into that
   thread's bounded command queue and copy the response back. A JSI object never
   retains a Rust `Db` pointer.
-- Core wakeups cross from the owner thread through React Native's `CallInvoker`
-  to a registered JavaScript scheduler callback. They are coalesced by runtime
+- Core wakeups cross from the owner thread through the host's `JsInvoker`
+  (React Native's `CallInvoker`; Nitro's `Dispatcher` under NitroUI) to a
+  registered JavaScript scheduler callback. They are coalesced by runtime
   and only schedule an ordinary adapter tick; they never invoke JavaScript while
   holding a host/relay mutex.
 - Subscription delivery crosses as encoded batches. The JS adapter owns user

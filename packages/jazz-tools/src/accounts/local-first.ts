@@ -46,6 +46,11 @@ export function localFirstFactory(options: {
   retainSecret(secret: string): void | Promise<void>;
   generateSecret?(): string;
   isSecretRetained?(secret: string): Promise<boolean>;
+  /**
+   * Publish the secret's post-quantum key before it signs in (see
+   * `publishBeforeSignIn`), where this host signs in with it.
+   */
+  publish?(secret: string): Promise<void>;
   founding?: {
     of(secret: string): string | undefined;
     create(secret: string): string | undefined;
@@ -69,6 +74,7 @@ export function localFirstFactory(options: {
         // Checking durability never changes selection or invents another handle.
         if (!(await options.isSecretRetained?.(secret))) throw failure;
       });
+      await options.publish?.(secret);
       return options.mintToken(secret, request?.audience ?? options.appId, request);
     };
     return {

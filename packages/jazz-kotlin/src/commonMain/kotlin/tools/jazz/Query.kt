@@ -4,6 +4,7 @@ import kotlin.jvm.JvmName
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -167,11 +168,20 @@ public data class Query<Row : Any>(
     val history: Boolean = false,
     /** Deleted rows too. */
     val includeDeleted: Boolean = false,
+    val cursor: JsonObject? = null,
 ) {
     public fun where(vararg conditions: Condition): Query<Row> = copy(conditions = this.conditions + conditions)
     public fun orderBy(vararg orders: Order): Query<Row> = copy(orders = this.orders + orders)
     public fun limit(limit: Int): Query<Row> = copy(limit = limit)
     public fun offset(offset: Int): Query<Row> = copy(offset = offset)
+
+    /** Continue after the last row returned by this ordered query. */
+    public fun after(lastRow: Row): Query<Row> {
+        require(unionOf == null && hopFrom == null && gatherRelation == null && !history) {
+            "Cursor pagination requires a table query"
+        }
+        return copy(cursor = cursorJson.encodeToJsonElement(rowSerializer, lastRow) as JsonObject)
+    }
 
     /** Deleted rows too (as TS's `includeDeleted`). */
     public fun includeDeleted(): Query<Row> = copy(includeDeleted = true)
@@ -207,6 +217,7 @@ public data class Query<Row : Any>(
         }
         return buildJsonObject {
             put("table", table)
+            cursor?.let { put("cursor", it) }
             if (conditions.isNotEmpty()) put("where", whereJson(conditions))
             if (orders.isNotEmpty()) put("orderBy", orderJson(orders))
             limit?.let { put("limit", it) }
@@ -239,6 +250,11 @@ public data class Query<Row : Any>(
         }
         return rows.sortedWith(comparator)
     }
+}
+
+private val cursorJson = Json(jazzJson) {
+    encodeDefaults = true
+    explicitNulls = true
 }
 
 /** Nulls first, then numbers, booleans and strings by value. */
@@ -274,7 +290,7 @@ internal fun JsonArray.objects(): List<JsonObject> = map { it as JsonObject }
 
 /** Brings the rows [relations] lead to along with each row: read them with [JazzRow.get]. */
 public fun <Row : Any> Query<Row>.include(vararg relations: Relation<Row, *>): Query<JazzRow<Row>> =
-    Query(table, JazzRowSerializer(rowSerializer), conditions, orders, limit, offset, includes + relations, columns, source)
+    Query(table, JazzRowSerializer(rowSerializer), conditions, orders, limit, offset, includes + relations, columns, source, cursor = cursor)
 
 /** More relations for a query that already includes some. */
 @JvmName("includeMore")
@@ -283,7 +299,7 @@ public fun <Row : Any> Query<JazzRow<Row>>.include(vararg relations: Relation<Ro
 
 /** Only these columns of each row (and its `id`): read them with [JazzRow.get]. */
 public fun <Row : Any> Query<Row>.select(vararg columns: Selection): Query<JazzRow<Row>> =
-    Query(table, JazzRowSerializer(rowSerializer), conditions, orders, limit, offset, includes, columns.map { it.selectJson() }, source)
+    Query(table, JazzRowSerializer(rowSerializer), conditions, orders, limit, offset, includes, columns.map { it.selectJson() }, source, cursor = cursor)
 
 /** Only these columns, for a query that already includes relations. */
 @JvmName("selectMore")
@@ -390,7 +406,7 @@ internal class HistoryRowSerializer<Row : Any>(private val base: KSerializer<Row
  * them keeps each version.
  */
 public fun <Row : Any> Query<Row>.history(): Query<HistoryRow<Row>> =
-    Query(table, HistoryRowSerializer(rowSerializer), conditions, orders, limit, offset, source = source, history = true, includeDeleted = includeDeleted)
+    Query(table, HistoryRowSerializer(rowSerializer), conditions, orders, limit, offset, source = source, history = true, includeDeleted = includeDeleted, cursor = cursor)
 
 /** Columns every table has: when a row was created and last updated (ms since the epoch), and, for [history] rows, when the server accepted a version. */
 public object JazzColumns {

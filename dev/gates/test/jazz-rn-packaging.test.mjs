@@ -331,6 +331,17 @@ function exportedStatements(surface, source) {
   );
 }
 
+/** Every name a statement exports; `*` for a star re-export, which hides them. */
+function exportedNames(statement) {
+  if (ts.isExportDeclaration(statement)) {
+    if (!statement.exportClause) return ["*"];
+    if (!ts.isNamedExports(statement.exportClause)) return ["*"];
+    return statement.exportClause.elements.map((item) => item.name.text);
+  }
+  const name = exportedDeclarationName(statement);
+  return name ? [name] : ["<unnamed export>"];
+}
+
 function exportedDeclarationName(statement) {
   if (
     ts.isInterfaceDeclaration(statement) ||
@@ -468,10 +479,14 @@ function assertExactTsRelaySurface(nativeSpec, relay, index) {
   );
   assert.notEqual(specExports[1].isExportEquals, true);
 
+  // relay.ts declares the React Native entry points and re-exports the rest of
+  // the fixed ABI, by name, from the host-neutral foreground host.
   assertExactNames(
     "relay TypeScript module",
-    new Set(relayExports.map(exportedDeclarationName).filter(Boolean)),
+    new Set(relayExports.flatMap(exportedNames)),
     new Set([
+      "NATIVE_RELAY_ABI",
+      "NATIVE_RELAY_ABI_V1",
       "NativeRelayAbiRange",
       "NativeForegroundRuntimeFactory",
       "NativeForegroundRuntime",
@@ -486,7 +501,6 @@ function assertExactTsRelaySurface(nativeSpec, relay, index) {
       "executeNativeRelayCommand",
     ]),
   );
-  assert.equal(relayExports.length, 13, "relay must expose exactly its fixed ABI declarations");
 
   assert.equal(
     indexExports.length,
@@ -2072,7 +2086,13 @@ test("jazz-rn reserves a thin binary relay TurboModule boundary for matching nat
   assert.equal(packageJson.scripts["test:codegen"], "bash scripts/test-codegen.sh");
   assert.match(nativeSpec, /TurboModuleRegistry\.get<Spec>\(["']JazzRelay["']\)/);
   assert.match(nativeSpec, /execute\(commandBase64: string\): Promise<string>/);
-  assert.match(relay, /getAbiVersion\(\)/);
+  const foregroundHost = await readFile(
+    new URL("../../../crates/jazz-rn/src/foreground-host.ts", import.meta.url),
+    "utf8",
+  );
+  // relay.ts probes the TurboModule; the shared foreground host checks its ABI.
+  assert.match(relay, /installForegroundRuntimeFactory\(nativeRelay, /);
+  assert.match(foregroundHost, /getAbiVersion\(\)/);
   assert.match(relay, /matching native development or release build/);
   assert.match(codegenGate, /for platform in android ios/);
   assert.match(codegenGate, /NativeJazzRelay/);
@@ -2085,6 +2105,41 @@ test("jazz-rn reserves a thin binary relay TurboModule boundary for matching nat
   assert.match(androidRelay, /class JazzRelayModule extends NativeJazzRelaySpec/);
   assert.match(androidRelay, /double getAbiVersion\(\)/);
   assert.match(androidRelay, /E_JAZZ_RELAY_UNAVAILABLE/);
+});
+
+test("the foreground host shared with NitroUI imports nothing from React Native", async () => {
+  const foregroundHost = await readFile(
+    new URL("../../../crates/jazz-rn/src/foreground-host.ts", import.meta.url),
+    "utf8",
+  );
+  assert.equal(packageJson.exports["./foreground-host"].source, "./src/foreground-host.ts");
+  const file = ts.createSourceFile("foreground-host.ts", foregroundHost, ts.ScriptTarget.Latest);
+  const imports = file.statements
+    .filter((statement) => ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
+    .map((statement) => statement.moduleSpecifier?.text)
+    .filter(Boolean);
+  assert.deepEqual(imports, ["./native-relay-abi.js"]);
+  assertExactNames(
+    "foreground host",
+    new Set(exportedStatements("foreground host", foregroundHost).flatMap(exportedNames)),
+    new Set([
+      "NATIVE_RELAY_ABI",
+      "NATIVE_RELAY_ABI_V1",
+      "NativeRelayAbiRange",
+      "NativeRelayProbe",
+      "NativeForegroundRuntimeFactory",
+      "NativeForegroundRuntime",
+      "NativeForegroundCommand",
+      "NativeForegroundPermissionAdviceAction",
+      "NativeForegroundTransactionKind",
+      "NativeForegroundResponse",
+      "NativeForegroundSubscriptionEvent",
+      "requireCompatibleRelay",
+      "installForegroundRuntimeFactory",
+      "encodeNativeForegroundCommand",
+      "decodeNativeForegroundResponse",
+    ]),
+  );
 });
 
 test("trusted relay admission stays outside the JavaScript command channel", async () => {

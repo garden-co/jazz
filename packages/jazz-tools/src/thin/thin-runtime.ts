@@ -1555,18 +1555,27 @@ export class ThinRuntime implements Runtime {
     }
     // The server confirms a thin write only once it committed on the
     // authority, which meets every durability tier.
-    if (!options?.observeOnly) write.observed = true;
-    if (!options?.signal) return write.done;
-    const signal = options.signal;
-    signal.throwIfAborted();
-    return Promise.race([
-      write.done,
-      new Promise<never>((_, reject) =>
-        signal.addEventListener("abort", () => reject(signal.reason), {
-          once: true,
-        }),
-      ),
-    ]);
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => reject(signal?.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+      void write.done.then(
+        () => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        },
+        (error: unknown) => {
+          signal?.removeEventListener("abort", abort);
+          // Starting a wait does not observe a write's failure if the wait
+          // ended first (e.g. on its timeout). Concurrent waits can still take
+          // that outcome; a wait that did so cannot later undo observation.
+          if (signal?.aborted) return;
+          if (!options?.observeOnly) write.observed = true;
+          reject(error);
+        },
+      );
+    });
   }
 
   private writtenRowsReader: ((rows: readonly WrittenRow[]) => Promise<void>) | undefined;
@@ -1804,8 +1813,9 @@ export class ThinRuntime implements Runtime {
           this.lastRejection = { code: failure.code, message: failure.message, at: Date.now() };
         }
         // A failure no wait observes is reported once, like a local-first
-        // client's rejected write.
-        queueMicrotask(() => {
+        // client's rejected write. Check after write.done's reactions have
+        // let the waits that are still alive take the failure.
+        const reportUnobserved = () => {
           if (write.observed) return;
           // Only the server's answer is a rejection. A write whose
           // connection ended unanswered may have committed: its fate is
@@ -1834,7 +1844,8 @@ export class ThinRuntime implements Runtime {
                 : { kind: "missing", transactionId: txId },
             },
           });
-        });
+        };
+        void write.done.catch(() => queueMicrotask(reportUnobserved));
         throw failure;
       },
     );
