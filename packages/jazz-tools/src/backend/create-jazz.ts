@@ -1358,7 +1358,10 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     next: CreateJazzOptions,
     published?: string,
   ): Promise<{ session: SessionCore<JazzClient>; client: JazzClient }> {
-    // Publishing, and the link the new session opens, reach the core at once.
+    // The link the new session opens reaches the core at once, and so does
+    // the first open's publish. A hot reload publishes before this, through
+    // the backend's in-process HTTP, which resumes the core but creates one
+    // only for app work that needs it (see `vercel()`'s `route.fetch`).
     opening++;
     let session: SessionCore<JazzClient>;
     try {
