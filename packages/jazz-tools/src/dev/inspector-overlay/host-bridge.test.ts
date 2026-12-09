@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { installInspectorHost } from "./host-bridge.js";
 import { INSPECTOR_HOST_GLOBAL } from "./inspector-host-types.js";
 import { resolveDefaultPersistentDbName } from "../../runtime/db.js";
+import { withAuthorToken } from "../../runtime/local-first-sign-in.js";
 
 function makeFakeDb(overrides: Record<string, unknown> = {}) {
   let changeCb: () => void = () => {};
@@ -189,6 +190,23 @@ describe("installInspectorHost", () => {
     expect(resolveDefaultPersistentDbName(config)).toBe(
       config.runtimeSources.inspectorHostPhysicalDbName,
     );
+  });
+
+  it("hands the overlay a composite token's Ed25519 copy, which only the host's realm holds", () => {
+    const iframeWindow = { postMessage: () => {} } as unknown as Window;
+    const composite = "composite.eyJzdWIiOiJ1c2VyIn0.signature";
+    const ed25519 = "ed25519.eyJzdWIiOiJ1c2VyIn0.signature";
+    withAuthorToken(composite, ed25519);
+    const config = (jwtToken: string) => {
+      const fake = makeFakeDb({
+        getConfig: () => ({ appId: "app1", serverUrl: "http://server", env: "dev", jwtToken }),
+      });
+      installInspectorHost(fake.db, iframeWindow, "http://localhost");
+      return (window as any)[INSPECTOR_HOST_GLOBAL].getConnectionConfig();
+    };
+    expect(config(composite)).toMatchObject({ jwtToken: composite, authorToken: ed25519 });
+    // An Ed25519 token is its own author proof: nothing more to hand over.
+    expect(config(ed25519).authorToken).toBeUndefined();
   });
 
   it("forwards a resolved local-first session from the host JWT when private session state is unavailable", () => {

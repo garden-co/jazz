@@ -522,9 +522,22 @@ jobs:
 
       - name: Install Go
         run: |
-          curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "${RUNNER_TEMP}/go.tgz"
-          echo "${GO_SHA256}  ${RUNNER_TEMP}/go.tgz" | sha256sum -c -
-          tar -C "${RUNNER_TEMP}" -xzf "${RUNNER_TEMP}/go.tgz"
+          # Inline rather than dev/ci/fetch-verified.sh: the checkout is a
+          # release ref that may predate it. Retried on any error, then the
+          # dl.google.com mirror of the same files; a fresh temp file each time.
+          go_tgz="$(mktemp "${RUNNER_TEMP}/go.XXXXXX.tgz")"
+          for url in "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+                     "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz"; do
+            curl --fail --location --silent --show-error --connect-timeout 20 \
+              --retry 5 --retry-all-errors -o "${go_tgz}" "${url}" \
+              && echo "${GO_SHA256}  ${go_tgz}" | sha256sum --check --strict \
+              && break
+            echo "::warning::Go download from ${url} failed or mismatched; trying the next source"
+            : > "${go_tgz}"
+          done
+          echo "${GO_SHA256}  ${go_tgz}" | sha256sum --check --strict
+          tar -C "${RUNNER_TEMP}" -xzf "${go_tgz}"
+          rm -f "${go_tgz}"
           echo "${RUNNER_TEMP}/go/bin" >> "${GITHUB_PATH}"
 
       - name: Download the libjazz_ffi archives

@@ -1316,7 +1316,17 @@ impl Encryption {
                             .state
                             .recovery_roots
                             .iter()
-                            .map(|root| json!({ "id": root.row.id, "device": root.row.signer_id }))
+                            .map(|root| {
+                                let post_quantum = account
+                                    .state
+                                    .root_keys(&root.row.id)
+                                    .is_some_and(|keys| keys.is_published());
+                                json!({
+                                    "id": root.row.id,
+                                    "device": root.row.signer_id,
+                                    "postQuantum": post_quantum,
+                                })
+                            })
                             .collect::<Vec<_>>()
                     })
                     .ok_or_else(|| describe(ClientError::NoAccount))?
@@ -2690,6 +2700,20 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
             "type": "conflicting-account-key", "recordId": record_id,
             "signerId": signer_id, "epochId": epoch_id,
         }),
+        Report::PostQuantumKeysRefused { reason } => {
+            json!({ "type": "post-quantum-keys-refused", "reason": reason })
+        }
+        Report::PostQuantumKeyMismatch {
+            subject_kind,
+            subject_id,
+            mechanism,
+        } => json!({
+            "type": "post-quantum-key-mismatch", "subjectKind": subject_kind.as_str(),
+            "subjectId": subject_id, "mechanism": mechanism,
+        }),
+        Report::DeviceFrozen { device_id } => {
+            json!({ "type": "device-frozen", "deviceId": device_id })
+        }
         Report::UnsupportedAccountKey {
             record_id,
             signer_id,

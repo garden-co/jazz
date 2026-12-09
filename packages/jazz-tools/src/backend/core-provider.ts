@@ -1,4 +1,4 @@
-import type { WsLikeSocket } from "./create-jazz.js";
+import type { ClassicalKeys, WsLikeSocket } from "./create-jazz.js";
 import { randomUUID } from "node:crypto";
 import {
   registerInProcessTransport,
@@ -72,6 +72,13 @@ export interface JazzCoreOpenContext {
   /** Wrap the backend client's fetch and WebSocket, e.g. to wake a suspended
    * core before reconnect. The returned route belongs to the calling host. */
   routeClient: typeof routeJazzCoreClient;
+  /** The backend's `deviceAccounts.classicalKeys`, if set. A provider that
+   * opens its core in this process hands it to the open, so a new store
+   * starts at it rather than at the stage the core would decide. */
+  classicalKeys?: ClassicalKeys;
+  /** The backend's `encryption.classicalKeys`, if set, handed to an
+   * in-process core's open the same way. */
+  encryptionClassicalKeys?: ClassicalKeys;
   connect(
     transport: JazzCoreTransport,
     options?: {

@@ -13,7 +13,7 @@ func HopTo[R, T any](q *Query[R], rel Relation[R, T]) *Query[T] {
 	if from.HopTo != nil && from.After == nil {
 		// Chaining straight from a hop: the next relation joins the chain.
 		from.HopTo = append(append([]string(nil), from.HopTo...), rel.name)
-		return &Query[T]{table: q.table, raw: &from, afterHop: true}
+		return derivedQuery[T](q, &from, true)
 	}
 	if from.HopTo != nil {
 		// A hop from filtered hop results isn't expressible as one chain.
@@ -21,7 +21,7 @@ func HopTo[R, T any](q *Query[R], rel Relation[R, T]) *Query[T] {
 	} else {
 		from.HopTo = []string{rel.name}
 	}
-	return &Query[T]{table: q.table, raw: &from, afterHop: true}
+	return derivedQuery[T](q, &from, true)
 }
 
 // Gather is the rows reachable from the rows start keeps by following rel
@@ -29,7 +29,7 @@ func HopTo[R, T any](q *Query[R], rel Relation[R, T]) *Query[T] {
 // (0: only the start rows).
 func Gather[R any](start *Query[R], rel Relation[R, R], maxDepth int) *Query[R] {
 	from := start.toJSON()
-	g := &Query[R]{table: start.table, raw: from.cloneParts()}
+	g := derivedQuery[R](start, from.cloneParts(), false)
 	g.raw.Gather = &gatherJSON{Relation: rel.name, MaxDepth: maxDepth}
 	return g
 }
@@ -81,7 +81,7 @@ func (v *HistoryRow[R]) UnmarshalJSON(data []byte) error {
 // versions apart). Order by AcceptedAt to list them as the server
 // applied them.
 func History[R any](q *Query[R]) *Query[HistoryRow[R]] {
-	h := &Query[HistoryRow[R]]{table: q.table, raw: q.toJSON().cloneParts()}
+	h := derivedQuery[HistoryRow[R]](q, q.toJSON().cloneParts(), false)
 	h.raw.History = true
 	return h
 }
@@ -153,7 +153,7 @@ func AcceptedAt[R any]() Column[HistoryRow[R], Timestamp] {
 
 // IncludeDeleted is q reading deleted rows too (to show or Restore them).
 func IncludeDeleted[R any](q *Query[R]) *Query[R] {
-	c := &Query[R]{table: q.table, raw: q.toJSON().cloneParts()}
+	c := derivedQuery[R](q, q.toJSON().cloneParts(), false)
 	c.raw.IncludeDeleted = true
 	return c
 }

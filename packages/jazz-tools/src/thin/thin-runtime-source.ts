@@ -1,4 +1,5 @@
 import type { ConnectRuntimeOptions } from "../runtime/client.js";
+import { mintThinLocalFirstToken } from "./local-first-token.js";
 import { JazzClient } from "../runtime/client.js";
 import { canonicalAuthorSubject } from "../runtime/author-id.js";
 import { clientScope } from "../runtime/client-scope.js";
@@ -91,7 +92,7 @@ export class ThinRuntimeSource extends RuntimeSource<DbConfig> {
   }
 
   override mintLocalFirstToken(options: RuntimeTokenOptions): string {
-    return mintSelfSignedToken(LOCAL_FIRST_ISSUER, options);
+    return mintThinLocalFirstToken(options);
   }
 
   override mintAnonymousToken(options: RuntimeTokenOptions): string {

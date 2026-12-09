@@ -118,6 +118,10 @@ pub enum RefusalCode {
     RotationKeyStateUnconfirmed,
     NotAMember,
     DeviceAccountIdentityMismatch,
+    /// Under `refuse` (§2.13), a record that only a classical key of its
+    /// author or recovery root could sign: the author or root has not
+    /// published its post-quantum keys.
+    PostQuantumKeyRequired,
 }
 
 impl RefusalCode {
@@ -143,6 +147,7 @@ impl RefusalCode {
             Self::RotationNeedsKey | Self::RotationKeyStateUnconfirmed => "rotation-needs-key",
             Self::NotAMember => "not-a-member",
             Self::DeviceAccountIdentityMismatch => "device-account-identity-mismatch",
+            Self::PostQuantumKeyRequired => "post-quantum-key-required",
         }
     }
 }

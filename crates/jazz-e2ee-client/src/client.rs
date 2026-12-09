@@ -112,6 +112,9 @@ pub struct E2eeClient {
     pub(crate) account: RefCell<Option<OwnAccount>>,
     /// Whether this run reconciled the creations it found stored.
     pub(crate) reconciled: Cell<bool>,
+    /// Whether the core refused this device's post-quantum keys or a
+    /// rotation to them in this run: not tried again until the next run.
+    pub(crate) post_quantum_refused: Cell<bool>,
     /// Every store write and the wipe run under this lock, so a wipe waits
     /// for writes in flight and no write follows it (§6.4).
     documents: Mutex<Documents>,
@@ -295,6 +298,7 @@ impl E2eeClient {
             account_secret_root_id,
             account: RefCell::new(None),
             reconciled: Cell::new(false),
+            post_quantum_refused: Cell::new(false),
             documents: Mutex::new(Documents::default()),
         };
         client.load_documents(bulk).await?;
@@ -340,7 +344,7 @@ impl E2eeClient {
                                     StoredApproval::Spent => None,
                                 },
                             };
-                            let device = device.into_local(secrets)?;
+                            let device = device.into_local(secrets)?.allowed_by(registry);
                             check_device(registry, &device, scope, random)?;
                             return Ok(device);
                         }
@@ -629,6 +633,16 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn pending_member_changes(&self) -> usize {
         self.shared.member_changes.borrow().len()
+    }
+
+    /// Whether this client may write account records over `db` now, under
+    /// the stage `db`'s core sent (`publish`'s check). Only for tests of a
+    /// stage not heard yet, which no account read reaches on its own.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn may_write_under_stage(&self, db: &jazz::db::Db) -> Result<(), jazz::db::Error> {
+        self.observe_stage(db);
+        self.check_stage(db)
     }
 
     /// How many member removals this client wrote whose space's pass has not

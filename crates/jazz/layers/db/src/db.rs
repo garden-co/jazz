@@ -91,6 +91,9 @@ pub(crate) mod row_history;
 pub mod shard;
 pub use crate::names::LensEffects;
 pub use crate::options::REMOTE_LINK_ATTEMPT_WINDOW;
+/// The encryption stage a [`SyncMessage::EncryptionStage`] carries (see
+/// [`Db::encryption_stage`] and [`Db::encryption_stages`]).
+pub use crate::protocol::{EarlierEncryptionStage, EncryptionStage, EncryptionStages};
 use crate::result_tree::{ResultNode, ResultRelation, ResultTree};
 pub use crate::values::CurrentRow;
 use crate::values::{
@@ -2280,6 +2283,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 failing_ticks: Default::default(),
                 replayed_commits: Cell::default(),
                 echo_probes: Cell::default(),
+                encryption_stage: RefCell::default(),
+                encryption_stage_version: Cell::default(),
                 next_advice: Cell::new(sync::fresh_advice_base()),
                 upstream: RefCell::default(),
                 transports: RefCell::default(),
@@ -2415,6 +2420,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ),
                 kept_variants: Default::default(),
                 merge_budget: Cell::new(jazz_text::MERGE_WORK_BUDGET),
+                merge_tokens: RefCell::new(jazz_text::TokenCache::new()),
                 merge_fallbacks: Default::default(),
                 mutation_admission_closed: Default::default(),
                 non_durable: Default::default(),
@@ -3446,6 +3452,32 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// keeps at its first while deployments admit later versions.
     pub fn admits_table(&self, logical: &str) -> bool {
         self.inner.names().stored_table_of(logical).is_some()
+    }
+
+    /// Whether the store holds any live row, on any branch, of the table
+    /// the admitted versions name `logical` (false when none names it):
+    /// the admitted versions, as [`Db::admits_table`], so a table a later
+    /// deployment admitted is seen while the owner's schema stays at its
+    /// first.
+    pub async fn holds_live_rows(&self, logical: &str) -> Result<bool, Error> {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        let Some(stored) = inner.names().stored_table_of(logical).map(str::to_owned) else {
+            return Ok(false);
+        };
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE (_state & {STATE_DELETED}) = 0 LIMIT 1",
+            quote(&stored)
+        );
+        match inner
+            .conn
+            .cached_row(&sql, crate::storage::params![], |r| r.get::<_, i64>(0))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
+            Err(error) => Err(storage(error)),
+        }
     }
 
     /// Whether the store holds a live row `row` of the table the admitted
@@ -9684,13 +9716,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let format = column.merge.text_format().expect("a text strategy");
         // The column's pinned merge-function version (SPEC 4 INV-HIST-24),
         // never this build's newest: every Core merges a column alike.
-        let Some(merged) = jazz_text::merge(
+        let Some(merged) = jazz_text::merge_with(
             column.merge_fn,
             format,
             &base,
             &current,
             &incoming,
             self.merge_budget.get(),
+            &mut self.merge_tokens.borrow_mut(),
         )
         .map_err(|unsupported| unsupported_merge_fn(&table.name, &column.name, unsupported))?
         else {
@@ -12110,6 +12143,10 @@ struct Store<
     /// The diff steps a text merge may take ([`jazz_text::MERGE_WORK_BUDGET`]
     /// unless a test lowers it).
     merge_budget: Cell<u64>,
+    /// The tokens of the values text merges cut lately: a merge of a value
+    /// a few edits from one of them reuses its cut. Only speeds merges up;
+    /// never changes one ([`jazz_text::merge_with`]).
+    merge_tokens: RefCell<jazz_text::TokenCache>,
     /// A wall clock tests set (see `Db::set_clock_for_test`).
     clock_for_test: Cell<Option<i64>>,
     seed_floor: Cell<u64>,
@@ -12262,6 +12299,10 @@ struct Store<
     /// Echoes a serving pass examined to match its images (see
     /// `Db::echo_probes`).
     echo_probes: Cell<u64>,
+    /// See `Db::encryption_stages`.
+    encryption_stage: RefCell<Option<crate::protocol::EncryptionStages>>,
+    /// See `Db::encryption_stage_version`.
+    encryption_stage_version: Cell<u64>,
     released_reads: RefCell<Vec<sync::ReadCleanup>>,
     /// Schema available to synchronous callers while execution is suspended.
     published_schema: RefCell<Rc<Schema>>,

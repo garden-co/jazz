@@ -40,6 +40,9 @@ export const JazzBackend = jazzBackend((env: Env) => {
         : durableObjects({ url: env.TEST_CORE_URL, secret })
       : durableObjects({ binding: env.JAZZ, secret }),
     authenticate: (request) => (env.TEST_REFUSE_ALL ? null : acceptDeviceAccounts(request)),
+    // These tests' device clients sign in with Ed25519 keys they never
+    // publish: keep accepting them, as an app keeping older clients does.
+    deviceAccounts: { classicalKeys: "accept" },
   });
   return {
     jazz,

@@ -1158,6 +1158,14 @@ pub fn derive_e2ee_policies(
                         column: "removedDeviceId".to_owned(),
                     },
                 ]),
+                // A new epoch with no target, delivered to post-quantum keys
+                // (protocol §2.13).
+                PolicyExpr::And(vec![
+                    literal("action", Value::Text("rotate-keys".to_owned())),
+                    PolicyExpr::IsNull {
+                        column: "removedDeviceId".to_owned(),
+                    },
+                ]),
             ]),
         ]
     };

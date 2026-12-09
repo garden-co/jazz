@@ -283,12 +283,21 @@ export const FEATURE_SERIALIZABLE_BRANCH_READS = 1 << 12;
  * server cannot decode (and would drop the link over).
  */
 export const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
+/**
+ * `FEATURE_ENCRYPTION_STAGE` in `crates/jazz/layers/protocol/src/wire.rs`:
+ * the server tells the client its encryption stage (`encryption.classicalKeys`)
+ * after `Welcome` and on each change. Without it, a client reads its core as
+ * `"accept"`, so it never seals post-quantum only and never moves its account
+ * to a post-quantum key.
+ */
+export const FEATURE_ENCRYPTION_STAGE = 1 << 18;
 export const CLIENT_WIRE_FEATURES =
   FEATURE_PAYLOAD_ZSTD |
   FEATURE_AUTHORIZATION_SCOPE_VIEWS |
   FEATURE_AUXILIARY_CHUNKS |
   FEATURE_SERIALIZABLE_BRANCH_READS |
-  FEATURE_TEXT_AFFIX_PREDICATES;
+  FEATURE_TEXT_AFFIX_PREDICATES |
+  FEATURE_ENCRYPTION_STAGE;
 
 // The server route accepts WebSocket messages up to one MiB. Reserve enough
 // postcard framing bytes that a burst of otherwise-valid wire frames remains
@@ -1201,6 +1210,7 @@ const WIRE_ERROR_REASON_TAGS = {
   disabled: 3,
   revoked: 4,
   reauthenticate: 5,
+  post_quantum_required: 6,
 } as const;
 export type WireErrorReasonName = keyof typeof WIRE_ERROR_REASON_TAGS;
 
@@ -1263,6 +1273,8 @@ function wireErrorReasonName(tag: number): string {
       return "revoked";
     case 5:
       return "reauthenticate";
+    case 6:
+      return "post_quantum_required";
     default:
       // A reason from a newer server: still a refusal, read from its message.
       return `unknown:${tag}`;

@@ -268,6 +268,24 @@ export interface InspectSessionInfo {
   openedAt: number;
 }
 
+/** Device accounts and their post-quantum keys, app-wide: counts only. */
+export interface InspectDeviceAccountKeyCounts {
+  total: number;
+  published: number;
+  unpublished: number;
+  classicalKeys: "accept" | "unpublished-only" | "refuse";
+}
+
+/** Encrypted accounts' active devices and their post-quantum keys, app-wide: counts only. */
+export interface InspectEncryptionKeyCounts {
+  total: number;
+  published: number;
+  unpublished: number;
+  /** Of the unpublished, those whose key rows don't verify. */
+  unverified: number;
+  classicalKeys: "accept" | "unpublished-only" | "refuse";
+}
+
 /** The error codes an answer can carry, with the HTTP status it comes with. */
 export const INSPECT_ERRORS = {
   bad_request: 400,

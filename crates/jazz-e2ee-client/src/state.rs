@@ -2,6 +2,7 @@
 //! device, the held keys, the catalogue identities the cell contexts name,
 //! and the reports reads leave for the runtime.
 
+use jazz_e2ee::protocol::post_quantum::ClassicalKeys;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
@@ -96,6 +97,28 @@ pub enum Report {
         signer_id: String,
         epoch_id: String,
     },
+    /// The core refused this device's post-quantum keys or the account
+    /// rotation that moves its key to them (protocol §2.13): the account
+    /// carries on with classical keys, and this runtime does not try again.
+    PostQuantumKeysRefused { reason: String },
+    /// The post-quantum key that counts for this device or one of this
+    /// account's recovery roots (protocol §2.13) is not the one it
+    /// derives: it publishes nothing more for that mechanism, and while
+    /// its composite key does not count it signs with its classical key.
+    PostQuantumKeyMismatch {
+        subject_kind: jazz_e2ee::protocol::records::roster::SubjectKind,
+        subject_id: String,
+        mechanism: String,
+    },
+    /// Under `refuse`, this device had not published its post-quantum
+    /// keys before the cut, and keys it publishes later never count
+    /// (protocol §2.13): nothing new is sealed to it, it cannot write key
+    /// records, approvals or rotations, and it cannot be removed. The
+    /// account's next read on another device rotates the account key
+    /// without it; this device then finds it is no longer active, wipes its
+    /// keys and enrols again as a new device
+    /// ([`crate::AccountStatus::Reenrolled`]).
+    DeviceFrozen { device_id: String },
     /// A sealing key record whose signature this device cannot verify.
     UnsupportedAccountKey {
         record_id: String,
@@ -1071,6 +1094,18 @@ pub(crate) struct Shared {
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
+    /// The app's `encryption.classicalKeys` stage as the core last sent
+    /// it (protocol §2.13); `None` until it has: a core that predates the
+    /// setting, which means `accept`.
+    pub(crate) classical_keys: std::cell::Cell<Option<ClassicalKeys>>,
+    /// The stricter stages the core lowered `classical_keys` from, oldest
+    /// first, as it last sent them: records accepted while one was in
+    /// force keep its rules (protocol §2.13).
+    pub(crate) earlier_classical_keys:
+        RefCell<Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>>,
+    /// The core's stage version (`Db::encryption_stage_version`) when
+    /// `classical_keys` was last taken; `None` before it was.
+    pub(crate) classical_keys_version: std::cell::Cell<Option<u64>>,
     /// The collectors of the repair reads in flight, each registered for the
     /// duration of its read (protocol §3.2).
     pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
@@ -1124,6 +1159,9 @@ impl Shared {
             member_changes: Default::default(),
             member_removals: Default::default(),
             held_clock: Default::default(),
+            classical_keys: Default::default(),
+            earlier_classical_keys: Default::default(),
+            classical_keys_version: Default::default(),
             merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),

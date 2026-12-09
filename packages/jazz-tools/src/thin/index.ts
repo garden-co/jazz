@@ -12,6 +12,7 @@
  */
 import { createAccountDbWithRuntimeSource, type AccountDbConfig } from "../accounts/context.js";
 import { authSecretSeedForMinting } from "../runtime/auth-secret-codec.js";
+import { mintThinLocalFirstToken } from "./local-first-token.js";
 import type { Db } from "../runtime/db.js";
 import {
   hasLocalFirstUpgrader,
@@ -254,7 +255,7 @@ function thinRuntimeOf(thin: Db): ThinRuntime | null {
 
 /** @internal Sign a local-first token in JS, byte-identical to the WASM runtime. */
 export function mintLocalFirstTokenInJs(secret: string, audience: string): string {
-  return mintSelfSignedToken(LOCAL_FIRST_ISSUER, {
+  return mintThinLocalFirstToken({
     secret: authSecretSeedForMinting(secret),
     audience,
     ttlSeconds: 3600,

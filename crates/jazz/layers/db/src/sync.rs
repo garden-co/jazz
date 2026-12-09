@@ -337,6 +337,14 @@ pub trait Transport {
     fn features(&self) -> crate::wire::WireFeatures {
         crate::wire::FEATURE_NONE
     }
+    /// Whether [`Self::features`] reports what the link negotiated, rather
+    /// than none for want of knowing (see
+    /// [`crate::wire::WireTransport::features_known`]). False by default:
+    /// a transport that never reports its features is not read as an
+    /// upstream that predates one ([`Db::upstream_sends_encryption_stage`]).
+    fn features_known(&self) -> bool {
+        false
+    }
 }
 
 /// An in-process link (a worker and its tab, or tests): each side's sends
@@ -359,6 +367,10 @@ impl Transport for InProcess {
     /// Both ends run this build.
     fn features(&self) -> crate::wire::WireFeatures {
         crate::wire::current_wire_features()
+    }
+
+    fn features_known(&self) -> bool {
+        true
     }
 }
 
@@ -603,6 +615,10 @@ impl<W: WireTransport> Transport for WireTransportAdapter<W> {
 
     fn features(&self) -> crate::wire::WireFeatures {
         self.wire.features()
+    }
+
+    fn features_known(&self) -> bool {
+        self.wire.features_known()
     }
 }
 
@@ -1851,6 +1867,10 @@ pub enum SyncMessage {
         tx_ids: Vec<TxName>,
         fates: Vec<(TxId, Outcome, bool)>,
     },
+    /// Server → client (tag 24), only with
+    /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`]: the authority's encryption
+    /// stage (`8_sync_protocol.md`, Encryption stage).
+    EncryptionStage(crate::protocol::EncryptionStages),
 }
 
 /// The transient merge annotation of one encrypted text cell of an image
@@ -2071,6 +2091,7 @@ impl SyncMessage {
             Self::ConnectionSettled { .. } => "ConnectionSettled",
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::MergeRows { .. } => "MergeRows",
+            Self::EncryptionStage(_) => "EncryptionStage",
         }
     }
 }
@@ -2136,6 +2157,7 @@ fn log_message(hop: &'static str, message: &SyncMessage) {
         SyncMessage::Fate { id, global, .. } => format!("tx={id:?} global={global}"),
         SyncMessage::Commit { id, ops, .. } => format!("tx={id:?} ops={}", ops.len()),
         SyncMessage::ConnectionSettled { through } => format!("through={through}"),
+        SyncMessage::EncryptionStage(stages) => format!("stage={stages:?}"),
         _ => String::new(),
     };
     tracing::debug!(target: "jazz::sync", hop, kind = message.kind(), bytes, "{detail}");
@@ -3646,6 +3668,9 @@ pub(crate) struct Session {
     /// settled: as far as its upstream read's own settle, which may pass
     /// what the relay knows of the connection.
     settles: BTreeMap<u64, RelayedSettle>,
+    /// The [`Db::encryption_stage_version`] of the encryption stage the
+    /// client was last sent.
+    stage_told: Option<u64>,
 }
 
 /// A relayed subscription's settle, forwarded from its upstream read.
@@ -3721,6 +3746,7 @@ impl Session {
             merge_awaited: BTreeSet::new(),
             merge_rechecks: BTreeSet::new(),
             merge_fetches: Vec::new(),
+            stage_told: None,
         }
     }
 
@@ -4227,6 +4253,13 @@ fn id_watch(table: &str, id: [u8; 16]) -> u64 {
 
 /// The `_jazz_meta` key of the authority namespace (see `Store::namespace`).
 pub(super) const NAMESPACE_META: &str = "namespace";
+
+/// The `_jazz_meta` key of the encryption stage a replica last received
+/// (encoding `encryption-stage-v1`, the postcard bytes of
+/// [`crate::protocol::EncryptionStages`]), so a replica opened offline
+/// writes under the stage its core last sent (`8_sync_protocol.md`,
+/// Encryption stage).
+pub(super) const ENCRYPTION_STAGES_META: &str = "encryption_stages.v1";
 
 /// The stored tables `support` reads rows of.
 fn support_tables(support: &[Support], out: &mut Vec<String>, seen: &mut HashSet<usize>) {
@@ -9482,6 +9515,65 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 })
     }
 
+    /// Hold `stages` as the encryption stage this store knows and tells
+    /// its sessions; counts a change.
+    pub(crate) fn hold_encryption_stage(&self, stages: crate::protocol::EncryptionStages) {
+        if self.encryption_stage.borrow().as_ref() == Some(&stages) {
+            return;
+        }
+        *self.encryption_stage.borrow_mut() = Some(stages);
+        self.encryption_stage_version
+            .set(self.encryption_stage_version.get().wrapping_add(1));
+    }
+
+    /// The encryption stage a replica last received, as it stored it
+    /// ([`ENCRYPTION_STAGES_META`]); `None` when it never received one. A
+    /// value this build cannot decode (a later build wrote it) reads as
+    /// `Refuse` with its cuts at [`u64::MAX`]: nothing new is classical and
+    /// no verdict on a record already accepted changes (E2EE §2.13).
+    pub(super) async fn stored_encryption_stages(
+        &self,
+    ) -> Result<Option<crate::protocol::EncryptionStages>, Error> {
+        if !self.has_table("_jazz_meta").await? {
+            return Ok(None);
+        }
+        match self
+            .conn
+            .cached_row(
+                "SELECT v FROM _jazz_meta WHERE k = ?1",
+                [ENCRYPTION_STAGES_META],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .await
+        {
+            Ok(bytes) => Ok(Some(postcard::from_bytes(&bytes).unwrap_or_else(|_| {
+                crate::protocol::EncryptionStage::Refuse {
+                    unpublished_from: u64::MAX,
+                    from: u64::MAX,
+                }
+                .into()
+            }))),
+            Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(storage(error)),
+        }
+    }
+
+    /// Store `stages` as the encryption stage this replica last received.
+    pub(super) async fn persist_encryption_stages(
+        &self,
+        stages: &crate::protocol::EncryptionStages,
+    ) -> Result<(), Error> {
+        let bytes = postcard::to_allocvec(stages)
+            .map_err(|error| Error::new(ErrorCode::Storage, error.to_string()))?;
+        self.exec(
+            "INSERT OR REPLACE INTO _jazz_meta (k, v) VALUES (?1, ?2)",
+            crate::storage::params![ENCRYPTION_STAGES_META, bytes],
+        )
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
     /// The seq this store tells its sessions it is complete through. A
     /// relay tells them the authority's seq it knows, with a server or
     /// without one (it numbers no accepted positions: its own writes and
@@ -9998,6 +10090,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)?;
         self.seq
             .set(self.seq.get().max(pending.unwrap_or(0) as u64));
+        if let Some(stages) = self.stored_encryption_stages().await? {
+            self.hold_encryption_stage(stages);
+        }
         let mut client = Client::new(me);
         client.stranded = self.meta("stranded").await?.is_some();
         client.known = self.meta("known").await?.unwrap_or(0);
@@ -12486,8 +12581,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     other => queue.push_back(other),
                 }
             }
-            // What the upstream sent about rows reaches this store's own
-            // subscribers on the serving pass that follows.
+            // What the upstream sent about rows, and its encryption stage,
+            // reach this store's own subscribers on the serving pass that
+            // follows.
             if queue.iter().any(|message| {
                 matches!(
                     message,
@@ -12496,6 +12592,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         | SyncMessage::AccessLost { .. }
                         | SyncMessage::Settled { .. }
                         | SyncMessage::ConnectionSettled { .. }
+                        | SyncMessage::EncryptionStage(_)
                 )
             }) && !inner.sessions.borrow().is_empty()
             {
@@ -13231,6 +13328,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             }
                         }
                         client.prune_closed_holds();
+                    }
+                    // Kept, stored so a restart offline still knows it,
+                    // and passed on to this store's own sessions that
+                    // negotiated it (a relay's).
+                    SyncMessage::EncryptionStage(stages) => {
+                        let changed = inner.encryption_stage.borrow().as_ref() != Some(&stages);
+                        if changed {
+                            inner.persist_encryption_stages(&stages).await?;
+                            inner.hold_encryption_stage(stages);
+                        }
                     }
                     SyncMessage::ConnectionSettled { through } => {
                         inner.learn_known(through);
@@ -15166,6 +15273,80 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .map_or(0, |queue| queue.borrow().settled_upstream)
     }
 
+    /// The latest encryption stage in force this store knows: its
+    /// upstream's (a replica stores it, so it survives a restart), or on an
+    /// authority the one its host set. `None` (never told one) reads as
+    /// `Accept`. Rows accepted under a stricter stage the stage was lowered
+    /// from are judged by [`Db::encryption_stages`]. See
+    /// `8_sync_protocol.md`, Encryption stage.
+    pub fn encryption_stage(&self) -> Option<crate::protocol::EncryptionStage> {
+        self.inner
+            .without_overlay()
+            .encryption_stage
+            .borrow()
+            .as_ref()
+            .map(|stages| stages.current)
+    }
+
+    /// [`Db::encryption_stage`] with the stricter stages it was lowered
+    /// from, each with the position through which it held.
+    pub fn encryption_stages(&self) -> Option<crate::protocol::EncryptionStages> {
+        self.inner
+            .without_overlay()
+            .encryption_stage
+            .borrow()
+            .clone()
+    }
+
+    /// Whether this replica's upstream connection sends the encryption
+    /// stage: `None` until the connection's `Welcome` arrived (and with no
+    /// upstream), then whether its link negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`]. A core that sends it does
+    /// so right after the `Welcome`, so with `Some(true)` and no stage held
+    /// yet ([`Db::encryption_stage`] `None`) the stage is on its way; with
+    /// `Some(false)` the core predates the stage, which reads as `Accept`.
+    pub fn upstream_sends_encryption_stage(&self) -> Option<bool> {
+        let inner = self.inner.without_overlay();
+        let client = inner.client()?;
+        client.context?;
+        if !client.port.connected() {
+            return None;
+        }
+        let transport = client.port.transport.borrow();
+        let transport = transport.as_ref()?.borrow();
+        // A link that never reported its features says nothing either way.
+        if !transport.features_known() {
+            return None;
+        }
+        Some(transport.features() & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
+    }
+
+    /// Counts the changes of [`Db::encryption_stage`], from 0, so a caller
+    /// notices one by comparing without subscribing.
+    pub fn encryption_stage_version(&self) -> u64 {
+        self.inner.without_overlay().encryption_stage_version.get()
+    }
+
+    /// Set the encryption stage this store, an authority, tells its
+    /// sessions that negotiated it, never lowered from a stricter one; an
+    /// upstream's replaces it.
+    pub fn set_encryption_stage(&self, stage: crate::protocol::EncryptionStage) {
+        self.set_encryption_stages(stage.into());
+    }
+
+    /// [`Db::set_encryption_stage`], with the stricter stages it was
+    /// lowered from.
+    pub fn set_encryption_stages(&self, stages: crate::protocol::EncryptionStages) {
+        self.inner.without_overlay().hold_encryption_stage(stages);
+    }
+
+    /// The authority position this store has accepted everything through
+    /// (on a replica, as far as it knows): the cut an encryption stage
+    /// records.
+    pub fn accepted_through(&self) -> u64 {
+        self.inner.without_overlay().served_through()
+    }
+
     /// Sessions currently served (for tests and metrics).
     pub fn open_subscribers(&self) -> usize {
         self.inner.transports.borrow().len()
@@ -15821,6 +16002,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     && masking.is_empty()
                     && inner.sessions.borrow()[index].idle()
                     && !inner.sessions.borrow()[index].catalogue_owed
+                    && self.stage_owed(index).is_none()
                     && !(relaying && inner.owes_positions(index, through))
                     && !written_keys.iter().any(|(_, keys)| {
                         keys.iter()
@@ -16738,6 +16920,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         SyncMessage::Catalogue(catalogue)
                     });
                 }
+                // The encryption stage follows the `Welcome`, and again
+                // each time it changes.
+                if let Some(version) = self.stage_owed(index)
+                    && let Some(stages) = self.stages_to_tell()
+                {
+                    inner.sessions.borrow_mut()[index].stage_told = Some(version);
+                    out.push(SyncMessage::EncryptionStage(stages));
+                }
                 // Encrypted text merges (SPEC 8 §8.3, §8.4): annotations and
                 // merge rows with the rows, and with each accepted fate its
                 // commit's marks and eager inputs. A relay ships a cell it
@@ -17421,6 +17611,46 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .merge_fetches
             .extend(still);
         Ok(())
+    }
+
+    /// The [`Db::encryption_stage_version`] session `index` is owed: the
+    /// store's ([`Self::stages_to_tell`]), once the session was welcomed
+    /// over a link that negotiated [`crate::wire::FEATURE_ENCRYPTION_STAGE`],
+    /// unless it was sent it already.
+    fn stage_owed(&self, index: usize) -> Option<u64> {
+        let inner = self.inner.without_overlay();
+        let version = inner.encryption_stage_version.get();
+        self.stages_to_tell()?;
+        {
+            let sessions = inner.sessions.borrow();
+            let session = &sessions[index];
+            if !session.open
+                || session.welcome_owed
+                || session.known_catalogue.is_none()
+                || session.stage_told == Some(version)
+            {
+                return None;
+            }
+        }
+        (self.session_features(index) & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
+            .then_some(version)
+    }
+
+    /// The encryption stage this store tells its sessions: the one it
+    /// holds; with none, `Accept` on an authority with no upstream (what a
+    /// stage never set means, so a client waiting for its core's stage is
+    /// never left waiting), and on a replica or relay whose upstream link
+    /// was welcomed without [`crate::wire::FEATURE_ENCRYPTION_STAGE`] (an
+    /// upstream that will send none, which its own clients read as
+    /// `Accept`); otherwise nothing, so a replica or relay passes on only
+    /// what its upstream sent.
+    fn stages_to_tell(&self) -> Option<crate::protocol::EncryptionStages> {
+        let inner = self.inner.without_overlay();
+        if let Some(stages) = inner.encryption_stage.borrow().clone() {
+            return Some(stages);
+        }
+        (inner.publishes_catalogue() || self.upstream_sends_encryption_stage() == Some(false))
+            .then(|| crate::protocol::EncryptionStage::Accept.into())
     }
 
     /// The optional wire features session `index`'s link negotiated.

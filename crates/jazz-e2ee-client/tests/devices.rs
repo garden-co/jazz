@@ -1810,7 +1810,7 @@ fn the_host_only_rereads_the_account_for_a_pending_removal() {
             }
         });
         let verification = take_ledger_tables();
-        assert_eq!(verification.len(), 15, "{verification:?}");
+        assert_eq!(verification.len(), 16, "{verification:?}");
 
         drive(
             &server,
@@ -1834,7 +1834,7 @@ fn the_host_only_rereads_the_account_for_a_pending_removal() {
         });
         let removal = take_ledger_tables();
         assert_eq!(
-            removal.get(..30),
+            removal.get(..32),
             Some(
                 [verification.as_slice(), verification.as_slice()]
                     .concat()
@@ -3722,19 +3722,37 @@ fn a_recovery_delivery_that_does_not_open_does_not_skip_the_registration() {
     });
 }
 
-/// The built-in key sealing, except that opening a recovery delivery is a
+/// A built-in key sealer, except that opening a recovery delivery is a
 /// provider failure while `fails` is set.
-struct RecoveryOpenFails(std::sync::Arc<std::sync::atomic::AtomicBool>);
+struct RecoveryOpenFails(std::sync::Arc<std::sync::atomic::AtomicBool>, Sealer);
+
+/// A built-in key sealer a test hook wraps.
+type Sealer = std::sync::Arc<dyn jazz_e2ee::agility::KeySealer>;
+
+/// The built-in registry with `hook` wrapped around both built-in key
+/// sealers, so the hook sees a recovery delivery whichever mechanism the
+/// root's keys select (X25519, or X-Wing once its post-quantum keys count).
+fn hooked_registry(hook: impl Fn(Sealer) -> Sealer) -> jazz_e2ee::registry::Registry {
+    let mut registry = jazz_e2ee::registry::Registry::builtin();
+    let builtins: [Sealer; 2] = [
+        std::sync::Arc::new(jazz_e2ee::mechanisms::key_seal::Builtin),
+        std::sync::Arc::new(jazz_e2ee::mechanisms::xwing::Builtin),
+    ];
+    for builtin in builtins {
+        registry.replace_key_sealer(hook(builtin)).unwrap();
+    }
+    registry
+}
 
 impl jazz_e2ee::agility::MechanismImpl for RecoveryOpenFails {
     fn mechanism(&self) -> jazz_e2ee::envelope::Mechanism<'static> {
-        jazz_e2ee::mechanisms::key_seal::MECHANISM
+        self.1.mechanism()
     }
 }
 
 impl jazz_e2ee::agility::KeySealer for RecoveryOpenFails {
     fn derive_key_pair(&self, ikm: &[u8]) -> jazz_e2ee::Result<jazz_e2ee::agility::KeyPair> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.derive_key_pair(ikm)
+        self.1.derive_key_pair(ikm)
     }
 
     fn seal(
@@ -3744,7 +3762,7 @@ impl jazz_e2ee::agility::KeySealer for RecoveryOpenFails {
         key: &[u8; 32],
         rng: &mut dyn jazz_e2ee::RandomSource,
     ) -> jazz_e2ee::Result<Vec<u8>> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.seal(recipient, context, key, rng)
+        self.1.seal(recipient, context, key, rng)
     }
 
     fn open(
@@ -3759,7 +3777,7 @@ impl jazz_e2ee::agility::KeySealer for RecoveryOpenFails {
         {
             return Err(jazz_e2ee::Error::CryptoFailure);
         }
-        jazz_e2ee::mechanisms::key_seal::Builtin.open(recipient, context, envelope)
+        self.1.open(recipient, context, envelope)
     }
 }
 
@@ -3780,10 +3798,9 @@ fn a_provider_failure_opening_the_recovery_delivery_fails_the_registration() {
         let server = secure_authority_with(&settings, None);
         let alice = account(0xa1);
         let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut registry = jazz_e2ee::registry::Registry::builtin();
-        registry
-            .replace_key_sealer(std::sync::Arc::new(RecoveryOpenFails(fails.clone())))
-            .unwrap();
+        let registry = hooked_registry(|builtin| {
+            std::sync::Arc::new(RecoveryOpenFails(fails.clone(), builtin))
+        });
         let first = device_with_registry(&server, alice, memory(), 1, &settings, registry);
         first.status(&server, &[]);
         let secret = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([9; 32]);
@@ -3840,7 +3857,7 @@ fn rewriting_a_registered_roots_delivery_commits_nothing() {
             )
             .unwrap();
             pump(&server, &first.db);
-            assert_eq!(count(&server, "__e2ee_commitments"), 1);
+            assert_eq!(slh_dsa_commitments(&server), 1);
             std::mem::forget(first);
         }
         delete_rows(&path, "__e2ee_recovery_deliveries");
@@ -3857,7 +3874,7 @@ fn rewriting_a_registered_roots_delivery_commits_nothing() {
         .unwrap();
         pump(&server, &again.db);
         assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
-        assert_eq!(count(&server, "__e2ee_commitments"), 1);
+        assert_eq!(slh_dsa_commitments(&server), 1);
     });
 }
 
@@ -3891,7 +3908,7 @@ fn a_recovery_delivery_of_an_unsupported_format_is_written_again() {
             )
             .unwrap();
             pump(&server, &first.db);
-            assert_eq!(count(&server, "__e2ee_commitments"), 1);
+            assert_eq!(slh_dsa_commitments(&server), 1);
             std::mem::forget(first);
         }
         let unsupported = jazz_e2ee::envelope::encode(
@@ -3907,10 +3924,7 @@ fn a_recovery_delivery_of_an_unsupported_format_is_written_again() {
         );
 
         let server = secure_authority_with(&settings, Some(&path));
-        let mut registry = jazz_e2ee::registry::Registry::builtin();
-        registry
-            .replace_key_sealer(std::sync::Arc::new(RecoverySealHook))
-            .unwrap();
+        let registry = hooked_registry(|builtin| std::sync::Arc::new(RecoverySealHook(builtin)));
         let again = device_with_registry(&server, alice, store, 1, &settings, registry);
         again.status(&server, &[]);
         let sealed = Rc::new(std::cell::Cell::new(false));
@@ -3925,7 +3939,7 @@ fn a_recovery_delivery_of_an_unsupported_format_is_written_again() {
         pump(&server, &again.db);
         assert!(sealed.get(), "the delivery is sealed again");
         assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
-        assert_eq!(count(&server, "__e2ee_commitments"), 1);
+        assert_eq!(slh_dsa_commitments(&server), 1);
     });
 }
 
@@ -4220,7 +4234,7 @@ fn an_open_space_stays_ready_to_write_between_messages() {
     });
 }
 
-const FIRST_LOAD_TABLES: [&str; 26] = [
+const FIRST_LOAD_TABLES: [&str; 28] = [
     "__e2ee_account_identities",
     "__e2ee_device_requests",
     "__e2ee_device_challenges",
@@ -4235,6 +4249,7 @@ const FIRST_LOAD_TABLES: [&str; 26] = [
     "__e2ee_recovery_roots",
     "__e2ee_account_keys",
     "__e2ee_device_removal_requests",
+    "__e2ee_commitments",
     "__e2ee_device_keys",
     "__e2ee_spaces",
     "__e2ee_space_successors",
@@ -4245,6 +4260,7 @@ const FIRST_LOAD_TABLES: [&str; 26] = [
     "__e2ee_recovery_roots",
     "__e2ee_account_keys",
     "__e2ee_device_removal_requests",
+    "__e2ee_commitments",
     "__e2ee_device_keys",
     "__e2ee_space_deliveries",
 ];
@@ -4364,7 +4380,7 @@ fn approved_device_first_load_takes_eight_authority_waves() {
     approved_reader_test(|server, second, space, wire, _| {
         let waves = first_load(server, second, space, wire);
         let widths: Vec<_> = waves.iter().map(Vec::len).collect();
-        assert_eq!(widths, [1, 13, 1, 1, 2, 6, 1, 1]);
+        assert_eq!(widths, [1, 14, 1, 1, 2, 7, 1, 1]);
     });
 }
 
@@ -4425,18 +4441,18 @@ fn approved_device_first_load_keeps_its_reads_plaintext_and_refusal() {
         for read in [0, 1, 2, 3, 4, 5, 7] {
             assert!(filtered_columns(read).is_empty());
         }
-        for read in [6].into_iter().chain(8..14).chain(18..24) {
+        for read in [6].into_iter().chain(8..15).chain(19..26) {
             assert_eq!(filtered_columns(read), ["accountId"]);
         }
-        for read in [14, 24] {
+        for read in [15, 26] {
             assert_eq!(filtered_columns(read), ["deviceId"]);
         }
-        for read in [15, 16] {
+        for read in [16, 17] {
             assert_eq!(filtered_columns(read), ["scopeId", "identifier"]);
         }
-        assert_eq!(filtered_columns(17), ["scopeId", "identifier", "accountId"]);
+        assert_eq!(filtered_columns(18), ["scopeId", "identifier", "accountId"]);
         assert_eq!(
-            filtered_columns(25),
+            filtered_columns(27),
             ["scopeId", "identifier", "keyEpochId", "recipientAccountId"]
         );
         let read_cut = |range: std::ops::Range<usize>| {
@@ -4445,8 +4461,8 @@ fn approved_device_first_load_keeps_its_reads_plaintext_and_refusal() {
             let cut = ranges.next().unwrap().1.expect("first read pinned its cut");
             assert!(ranges.all(|(_, at)| *at == Some(cut)));
         };
-        read_cut(0..15);
-        read_cut(15..26);
+        read_cut(0..16);
+        read_cut(16..28);
         second.follow_notes(server);
         let rows = notes_of(server, second, space);
         assert_eq!(rows.len(), 1);
@@ -4489,7 +4505,8 @@ fn check_root_commitment(
     let mut rows = all(server, Query::from("__e2ee_commitments"))
         .unwrap()
         .into_iter()
-        .filter(|row| row.cell("subjectId") == Some(Value::Uuid(root_id)));
+        .filter(|row| row.cell("subjectId") == Some(Value::Uuid(root_id)))
+        .filter(is_slh_dsa_commitment);
     let (Some(row), None) = (rows.next(), rows.next()) else {
         panic!("one commitment for the root");
     };
@@ -4577,8 +4594,14 @@ fn every_recovery_root_an_app_account_registers_is_committed() {
         let alice = account(0xa1);
         let laptop = device(&server, alice, memory(), 1, &settings);
         assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
-        let commitments = || count(&server, "__e2ee_commitments");
+        let commitments = || slh_dsa_commitments(&server);
         assert_eq!(commitments(), 0, "a device's bootstrap commits nothing");
+        assert_eq!(
+            post_quantum_key_rows(&server, "device"),
+            2,
+            "a device's bootstrap writes only its own post-quantum keys"
+        );
+        assert_eq!(post_quantum_key_rows(&server, "recovery-root"), 0);
 
         let phrase = RecoverySecret::from_bytes([0x31; 32]);
         drive(
@@ -4659,6 +4682,7 @@ fn every_recovery_root_an_app_account_registers_is_committed() {
             tablet.status(&server, &[&laptop]),
             AccountStatus::AwaitingApproval
         );
+        let root_key_rows = post_quantum_key_rows(&server, "recovery-root");
         let status = drive(
             &server,
             &[&tablet.db, &laptop.db],
@@ -4668,6 +4692,16 @@ fn every_recovery_root_an_app_account_registers_is_committed() {
         assert_eq!(status, AccountStatus::Active);
         pump(&server, &tablet.db);
         assert_eq!(commitments(), 2, "a restore writes none");
+        assert_eq!(
+            post_quantum_key_rows(&server, "recovery-root"),
+            root_key_rows,
+            "a restore writes no key rows for a root that published"
+        );
+        assert_eq!(
+            post_quantum_key_rows(&server, "device"),
+            6,
+            "each device's own two, the tablet's with its request"
+        );
     });
 }
 
@@ -4700,7 +4734,7 @@ fn a_device_account_commits_its_recovery_root_at_first_start() {
         check_root_commitment(&server, &account_id(lena), &secret, 0);
         assert_eq!(start(), AccountStatus::Active);
         pump(&server, &first.db);
-        assert_eq!(count(&server, "__e2ee_commitments"), 1);
+        assert_eq!(slh_dsa_commitments(&server), 1);
 
         let (second, _) = lena_device(&server, 0x7f, 2);
         assert_eq!(
@@ -4712,6 +4746,7 @@ fn a_device_account_commits_its_recovery_root_at_first_start() {
             .unwrap(),
             AccountStatus::AwaitingApproval
         );
+        let root_key_rows = post_quantum_key_rows(&server, "recovery-root");
         let status = drive(
             &server,
             &[&second.db, &first.db],
@@ -4720,10 +4755,11 @@ fn a_device_account_commits_its_recovery_root_at_first_start() {
         .unwrap();
         assert_eq!(status, AccountStatus::Active);
         pump(&server, &second.db);
+        assert_eq!(slh_dsa_commitments(&server), 1, "a restore writes none");
         assert_eq!(
-            count(&server, "__e2ee_commitments"),
-            1,
-            "a restore writes none"
+            post_quantum_key_rows(&server, "recovery-root"),
+            root_key_rows,
+            "a restore writes no key rows for a root that published"
         );
     });
 }
@@ -4772,7 +4808,7 @@ fn a_reset_account_commits_the_root_it_registers_again() {
         .unwrap();
         pump(&server, &phone.db);
         check_root_commitment(&server, &account_id(alice), &phrase, 1);
-        assert_eq!(count(&server, "__e2ee_commitments"), 2);
+        assert_eq!(slh_dsa_commitments(&server), 2);
     });
 }
 
@@ -4782,19 +4818,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The built-in key sealing, except that sealing a recovery delivery first
+/// A built-in key sealer, except that sealing a recovery delivery first
 /// runs the closure in [`ON_RECOVERY_SEAL`], once.
-struct RecoverySealHook;
+struct RecoverySealHook(Sealer);
 
 impl jazz_e2ee::agility::MechanismImpl for RecoverySealHook {
     fn mechanism(&self) -> jazz_e2ee::envelope::Mechanism<'static> {
-        jazz_e2ee::mechanisms::key_seal::MECHANISM
+        self.0.mechanism()
     }
 }
 
 impl jazz_e2ee::agility::KeySealer for RecoverySealHook {
     fn derive_key_pair(&self, ikm: &[u8]) -> jazz_e2ee::Result<jazz_e2ee::agility::KeyPair> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.derive_key_pair(ikm)
+        self.0.derive_key_pair(ikm)
     }
 
     fn seal(
@@ -4810,7 +4846,7 @@ impl jazz_e2ee::agility::KeySealer for RecoverySealHook {
         {
             hook();
         }
-        jazz_e2ee::mechanisms::key_seal::Builtin.seal(recipient, context, key, rng)
+        self.0.seal(recipient, context, key, rng)
     }
 
     fn open(
@@ -4819,7 +4855,7 @@ impl jazz_e2ee::agility::KeySealer for RecoverySealHook {
         context: &[u8],
         envelope: &[u8],
     ) -> jazz_e2ee::Result<jazz_e2ee::Zeroizing<[u8; 32]>> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.open(recipient, context, envelope)
+        self.0.open(recipient, context, envelope)
     }
 }
 
@@ -4844,10 +4880,7 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
         let server = Rc::new(secure_authority_with(&settings, None));
         let alice = account(0xa2);
         let phrase = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([0x33; 32]);
-        let mut registry = jazz_e2ee::registry::Registry::builtin();
-        registry
-            .replace_key_sealer(std::sync::Arc::new(RecoverySealHook))
-            .unwrap();
+        let registry = hooked_registry(|builtin| std::sync::Arc::new(RecoverySealHook(builtin)));
         let laptop = device_with_registry(&server, alice, memory(), 1, &settings, registry);
         assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
         let phone = Rc::new(device(&server, alice, memory(), 2, &settings));
@@ -4885,7 +4918,12 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
         );
         pump(&server, &laptop.db);
         assert_eq!(count(&server, "__e2ee_recovery_roots"), 0);
-        assert_eq!(count(&server, "__e2ee_commitments"), 0);
+        assert_eq!(slh_dsa_commitments(&server), 0);
+        assert_eq!(
+            post_quantum_key_rows(&server, "recovery-root"),
+            0,
+            "the failed root left no post-quantum key rows"
+        );
     });
 }
 
@@ -5425,4 +5463,32 @@ fn an_apps_completion_call_failing_before_any_request_is_the_failure_alone() {
         );
         runtime.stop();
     });
+}
+
+/// Whether a `__e2ee_commitments` row is a recovery root's SLH-DSA
+/// commitment (§2.9), not a post-quantum key (§2.13).
+fn is_slh_dsa_commitment(row: &jazz::db::CurrentRow) -> bool {
+    row.cell("mechanism") == Some(text("jazz.commit.slh-dsa-sha2-128s"))
+}
+
+/// The post-quantum key rows (any `__e2ee_commitments` row but an SLH-DSA
+/// commitment) of subjects of `kind` on the server.
+fn post_quantum_key_rows(server: &Db, kind: &str) -> usize {
+    all(
+        server,
+        Query::from("__e2ee_commitments").filter(eq(col("subjectKind"), lit(text(kind)))),
+    )
+    .unwrap()
+    .iter()
+    .filter(|row| !is_slh_dsa_commitment(row))
+    .count()
+}
+
+/// The recovery roots' SLH-DSA commitments on the server.
+fn slh_dsa_commitments(server: &Db) -> usize {
+    all(server, Query::from("__e2ee_commitments"))
+        .unwrap()
+        .iter()
+        .filter(|row| is_slh_dsa_commitment(row))
+        .count()
 }

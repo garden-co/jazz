@@ -42,6 +42,26 @@ interface LocalJazzServerOptions {
   maxConnectionsPerUser?: number;
   /** Trust only this OIDC workload instead of the shared secrets. */
   trustedWorkload?: { issuer: string; audience: string; subject: string };
+  /**
+   * The device-account stage a new store starts at (`deviceAccounts.classicalKeys`).
+   * This local server is for tests and development, where device clients
+   * often connect straight to it with Ed25519 keys, so it starts at
+   * `"accept"` unless you name another; a store that holds a stage keeps it.
+   * `null` stores none, as an app's own core: it then starts a new app at
+   * `"refuse"` at its first device-account sign-in, unless a backend set a
+   * stage before.
+   */
+  classicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
+  /**
+   * The end-to-end encryption stage a new store starts at
+   * (`encryption.classicalKeys`). Like {@link classicalKeys}, this local
+   * server starts at `"accept"` unless you name another, so clients from
+   * before post-quantum keys keep working against it; a store that holds a
+   * stage keeps it. `null` stores none, as an app's own core: a new
+   * encrypting app then serves as `"accept"` until its first E2EE row, which
+   * locks `"refuse"`.
+   */
+  encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
   enableLogs?: boolean;
 }
 
@@ -164,6 +184,12 @@ export async function startLocalJazzServer(
       maxConnectionsPerUser: options.maxConnectionsPerUser,
       schema: schema ? [...schema] : undefined,
       trustedWorkload: options.trustedWorkload,
+      classicalKeys:
+        options.classicalKeys === null ? undefined : (options.classicalKeys ?? "accept"),
+      encryptionClassicalKeys:
+        options.encryptionClassicalKeys === null
+          ? undefined
+          : (options.encryptionClassicalKeys ?? "accept"),
     });
   } catch (error) {
     if (ownsDataDir && dataDir) {
