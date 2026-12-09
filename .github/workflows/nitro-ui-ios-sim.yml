@@ -107,12 +107,29 @@ jobs:
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
-          # Builds Release (JS bundled, no dev server), installs and launches.
+          # Release: JS bundled, no dev server. NitroUI's CLI builds with
+          # CODE_SIGNING_ALLOWED=NO, so the app has no Keychain entitlement on
+          # the simulator (OSStatus -34018). Sign it ad hoc with one first.
           pnpm exec nitro-ui ios --device "$udid" --release
+          xcrun simctl terminate "$udid" com.example.todonitroui || true
+          app=.nitro/build/Build/Products/Release-iphonesimulator/NitroUI.app
+          cat > "$RUNNER_TEMP/entitlements.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>application-identifier</key><string>SIMULATOR.com.example.todonitroui</string>
+            <key>keychain-access-groups</key><array><string>SIMULATOR.com.example.todonitroui</string></array>
+          </dict></plist>
+          PLIST
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/entitlements.plist" --timestamp=none "$app"
+          codesign -d --entitlements - "$app" || true
+          xcrun simctl uninstall "$udid" com.example.todonitroui
+          xcrun simctl install "$udid" "$app"
+          xcrun simctl launch "$udid" com.example.todonitroui
           sleep 30
           mkdir -p "$RUNNER_TEMP/sim"
           xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/sim/after-launch.png"
-          xcrun simctl spawn "$udid" log show --last 3m --style compact \
+          xcrun simctl spawn "$udid" log show --last 3m --info --debug --style compact \
             --predicate 'process == "NitroUI"' > "$RUNNER_TEMP/sim/app.log" || true
           grep -E "JAZZPROBE" "$RUNNER_TEMP/sim/app.log" || true
           grep -iE "jazz|error|exception|fatal" "$RUNNER_TEMP/sim/app.log" | tail -60 || true
