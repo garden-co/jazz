@@ -79,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           runtime="$(xcrun simctl list runtimes -j | jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable and (.version | startswith("27")))][0].identifier')"
-          devtype="$(xcrun simctl list devicetypes -j | jq -r '[.devicetypes[] | select(.name | test("^iPhone [0-9]+$"))] | last | .identifier')"
+          devtype="$(xcrun simctl list runtimes -j | jq -r --arg r "$runtime" '[.runtimes[] | select(.identifier == $r) | .supportedDeviceTypes[] | select(.productFamily == "iPhone")] | last | .identifier')"
           echo "::notice::Simulator $devtype on $runtime"
           udid="$(xcrun simctl create jazz-nitro-ui "$devtype" "$runtime")"
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
