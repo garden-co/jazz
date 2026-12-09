@@ -35,7 +35,11 @@ describe("jazz-nitro-ui/bundler", () => {
   });
 
   it("resolves React, NitroUI and jazz-nitro-ui from the app, wherever they are imported", async () => {
-    const appPlugin = jazzNitroUI({ root: "/app", platform: "ios", mode: "development" });
+    const appPlugin = jazzNitroUI({
+      root: "/app",
+      platform: "ios",
+      mode: "development",
+    });
     const calls = [];
     const context = {
       async resolve(source, importer, options) {
@@ -62,5 +66,32 @@ describe("jazz-nitro-ui/bundler", () => {
     }
     // Its own lookup from the app's folder goes to the bundler.
     assert.equal(appPlugin.resolveId.call(context, "react", "/app/package.json"), null);
+  });
+
+  it("makes the app's entry import jazz-tools/nitro-ui/globals first", async () => {
+    const appPlugin = jazzNitroUI({
+      root: "/app",
+      platform: "ios",
+      mode: "production",
+    });
+    const calls = [];
+    const context = {
+      async resolve(source, importer, options) {
+        calls.push([source, importer, options]);
+        return { id: `/app/${source.replace("./", "")}` };
+      },
+    };
+    const entry = await appPlugin.resolveId.call(context, "./src/index.tsx", undefined, {
+      isEntry: true,
+    });
+    assert.deepEqual(entry, { id: "/app/src/index.tsx" });
+    assert.deepEqual(calls, [["./src/index.tsx", undefined, { isEntry: true, skipSelf: true }]]);
+
+    const source = 'import { registerApp } from "nitro-ui-renderer";\nregisterApp(App);\n';
+    const { code } = appPlugin.transform(source, "/app/src/index.tsx");
+    // Prepended on the first line, so the entry's other lines don't move.
+    assert.equal(code, `import "jazz-tools/nitro-ui/globals";${source}`);
+    assert.equal(code.split("\n").length, source.split("\n").length);
+    assert.equal(appPlugin.transform(source, "/app/src/App.tsx"), null);
   });
 });
