@@ -171,6 +171,9 @@ test("each workload builds and runs exactly what it measured on the macro runner
     "music-agent": native("music-agent"),
     "big-label": "--package jazz-example-big-label-benchmark --bench ingest_walltime --bench loads",
     "permissioned-resources": native("permissioned-resources"),
+    // Added after the move, measured as built here from the start.
+    "e2ee-primitives": "--package jazz-e2ee --bench post_quantum",
+    "e2ee-reopen": "--package jazz-e2ee-client --bench reopen",
   };
   assert.deepEqual(workloads, Object.keys(previous));
   for (const [workload, args] of Object.entries(previous)) {
@@ -287,6 +290,8 @@ test("measurement keeps each workload's former thread stack and timeout", () => 
     "music-agent": { min_stack: stack, timeout: 20 },
     "big-label": { min_stack: "", timeout: 25 },
     "permissioned-resources": { min_stack: stack, timeout: 20 },
+    "e2ee-primitives": { min_stack: "", timeout: 10 },
+    "e2ee-reopen": { min_stack: "", timeout: 15 },
   });
 
   const cli = (action) =>
