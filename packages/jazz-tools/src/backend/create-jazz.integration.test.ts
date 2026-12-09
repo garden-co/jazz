@@ -595,7 +595,13 @@ describe("createJazz", () => {
   }, 60_000);
 
   it("links only a guest whose proof is for this app or this endpoint", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -640,6 +646,7 @@ describe("createJazz", () => {
       store: memory(),
       authenticate,
       publicUrl: "https://app.example.com/api/jazz/",
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
@@ -1543,7 +1550,13 @@ describe("createJazz", () => {
   }, 60_000);
 
   it("links a guest only on a fresh proof for one challenge, never on its token", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1636,6 +1649,7 @@ describe("createJazz", () => {
         store: memory(),
         authenticate,
         guestKeyAfterLink,
+        deviceAccounts: { classicalKeys: "accept" },
       }).ready();
       const appId = jazz.appId;
       cleanups.push(() => jazz.close());
@@ -1675,7 +1689,13 @@ describe("createJazz", () => {
   );
 
   it("says who is signed in without giving them an account, so a guest can still link", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1743,6 +1763,7 @@ describe("createJazz", () => {
         store: memory(),
         authenticate,
         guestKeyAfterLink,
+        deviceAccounts: { classicalKeys: "accept" },
       }).ready();
       const appId = jazz.appId;
       cleanups.push(() => jazz.close());
@@ -1838,6 +1859,7 @@ describe("createJazz", () => {
       store: remote({ url, appId, secret: core.adminSecret }),
       authenticate,
       guestKeyAfterLink: "revoke",
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1887,6 +1909,7 @@ describe("createJazz", () => {
       permissions,
       store: remote({ url, appId, secret: core.adminSecret }),
       authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1929,6 +1952,7 @@ describe("createJazz", () => {
         store,
         authenticate,
         guestKeyAfterLink,
+        deviceAccounts: { classicalKeys: "accept" },
       }).ready();
       cleanups.push(() => jazz.close());
       const origin = await serve(jazz, { sockets: true });

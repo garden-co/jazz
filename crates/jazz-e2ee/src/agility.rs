@@ -349,14 +349,20 @@ pub struct MechanismAllowList {
 }
 
 impl Default for MechanismAllowList {
-    /// The built-in mechanism of every role.
+    /// All built-in readers, including both key sealers.
     fn default() -> Self {
         let builtins = MechanismConfig::default();
         Self {
             cell: vec![builtins.cell],
             key_wrap: vec![builtins.key_wrap],
-            key_seal: vec![builtins.key_seal],
-            signature: vec![builtins.signature],
+            key_seal: vec![
+                builtins.key_seal,
+                crate::mechanisms::xwing::MECHANISM.into(),
+            ],
+            signature: vec![
+                builtins.signature,
+                crate::mechanisms::composite_signature::MECHANISM.into(),
+            ],
             equality: vec![builtins.equality],
             stream: vec![builtins.stream],
         }

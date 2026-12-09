@@ -11,7 +11,9 @@
     "inlineSources": false,
     "paths": {
       "jazz-tools": ["./src/index.ts"],
-      "jazz-tools/*": ["./src/*"]
+      "jazz-tools/*": ["./src/*"],
+      "jazz-nitro-ui": ["./src/nitro-ui/peers/jazz-nitro-ui.d.ts"],
+      "nitro-ui-renderer": ["./src/nitro-ui/peers/nitro-ui-renderer.d.ts"]
     }
   },
   "include": ["src/**/*", "tests/typed-app/**/*.ts"],

@@ -144,7 +144,9 @@ async function initializeWasmModule(
       typeof location !== "undefined" ? browserWasmUrl(runtime, variant, location.href) : null;
     if (wasmUrl) await initializeWasmFromUrl(wasmModule, wasmUrl, variant);
     else if (typeof location !== "undefined" && isMetroBundle()) throw new Error(METRO_SETUP_ERROR);
-    else await wasmModule.default();
+    // wasm-bindgen downloads the binary the bundler resolved, and downloads
+    // again on a second call after a failed one.
+    else await retryOnceAfterNetworkError(() => wasmModule.default());
   }
 
   return readyWasmModule(wasmModule, variant);
@@ -189,6 +191,34 @@ async function initializeWasmFromUrl(
   // successful URL load across account-manager and database initialization.
   if (initializedWasmUrls.get(variant) === wasmUrl) return;
 
+  const compiled = await retryOnceAfterNetworkError(() => downloadWasm(wasmUrl));
+  await wasmModule.default({ module_or_path: compiled });
+  initializedWasmUrls.set(variant, wasmUrl);
+}
+
+/**
+ * Run a browser WASM download, and once more if it fails with a network error.
+ *
+ * A page and its broker worker download the same binary at once, in different
+ * realms. Chromium may fail one of two such downloads, with a network error,
+ * when the response is too large for its HTTP cache entry (an Incognito
+ * window's or an automated browser's in-memory cache holds at most about 6 MB
+ * per entry). By the time that error arrives the other download has its own
+ * copy, so one fresh attempt loads the binary. Only network errors (a
+ * TypeError from fetch or from reading the body) are retried; HTTP errors and
+ * non-WebAssembly bodies fail as before.
+ */
+async function retryOnceAfterNetworkError<T>(download: () => Promise<T>): Promise<T> {
+  try {
+    return await download();
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return await download();
+  }
+}
+
+/** Download `wasmUrl` and compile it while it streams, or return its validated bytes. */
+async function downloadWasm(wasmUrl: string): Promise<WebAssembly.Module | Uint8Array> {
   const response = await fetch(wasmUrl);
   if (!response.ok) {
     throw new Error(
@@ -200,9 +230,8 @@ async function initializeWasmFromUrl(
     // Compile while the body downloads. compileStreaming requires the exact
     // application/wasm content type; any other response takes the buffered
     // path below, which also validates the magic bytes.
-    let compiled: WebAssembly.Module;
     try {
-      compiled = await WebAssembly.compileStreaming(response);
+      return await WebAssembly.compileStreaming(response);
     } catch (error) {
       if (error instanceof WebAssembly.CompileError) {
         throw new Error(
@@ -211,9 +240,6 @@ async function initializeWasmFromUrl(
       }
       throw error;
     }
-    await wasmModule.default({ module_or_path: compiled });
-    initializedWasmUrls.set(variant, wasmUrl);
-    return;
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (
@@ -227,8 +253,7 @@ async function initializeWasmFromUrl(
       `WASM asset response is not a WebAssembly binary for ${wasmUrl} (${contentType ?? "unknown content type"})`,
     );
   }
-  await wasmModule.default({ module_or_path: bytes });
-  initializedWasmUrls.set(variant, wasmUrl);
+  return bytes;
 }
 
 function canCompileStreaming(contentType: string | null): boolean {

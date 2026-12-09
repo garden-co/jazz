@@ -2390,3 +2390,25 @@ fn a_link_without_features_refuses_a_serializable_branch_read() {
         "{error}"
     );
 }
+
+/// A host-carried link whose host never reported its features
+/// ([`Link::set_features`]) does not read as an upstream that predates the
+/// encryption stage: after its `Welcome` the store still cannot tell
+/// (`None`), so neither a client nor a relay acts as if told `accept`.
+/// Once the host reports them, the store can tell either way.
+#[test]
+fn a_link_whose_host_never_reported_its_features_does_not_read_as_older() {
+    let server = authority();
+    let client = open(0xa1);
+    let upstream = client.connect_upstream();
+    let subscriber = server
+        .accept_subscriber(client.author(), Default::default())
+        .unwrap();
+    pump(&[(&upstream, &subscriber)]);
+    assert_eq!(client.db.upstream_sends_encryption_stage(), None);
+
+    upstream.set_features(jazz::wire::FEATURE_NONE);
+    assert_eq!(client.db.upstream_sends_encryption_stage(), Some(false));
+    upstream.set_features(jazz::wire::current_wire_features());
+    assert_eq!(client.db.upstream_sends_encryption_stage(), Some(true));
+}

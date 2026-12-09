@@ -318,12 +318,14 @@ impl E2eeClient {
         let mut accounts = self
             .read_public_many(db, tx, &account_skipped, &named_ids)
             .await?;
+        self.observe_stage(db);
         let directory = AccountDirectory::new(
             &accounts,
             &self.shared.domain,
             &self.shared.registry,
             ledger.through,
-        )?;
+        )?
+        .with_stage_history(self.classical_keys(), &self.earlier_classical_keys());
         self.space_floors(&accounts, &directory).await?;
         let chain = if let SpaceReadPurpose::Deliver(previous) = &mut purpose {
             let reused = match previous.as_ref() {
@@ -650,12 +652,14 @@ impl E2eeClient {
                     members.len() + deliveries.len() + history;
             }
             let through = Position(through);
+            self.observe_stage(db);
             let directory = AccountDirectory::new(
                 &accounts,
                 &self.shared.domain,
                 &self.shared.registry,
                 through,
-            )?;
+            )?
+            .with_stage_history(self.classical_keys(), &self.earlier_classical_keys());
             let floors = self.space_floors(&accounts, &directory).await?;
             let marked = version
                 .rotation_mark(space, through, &members, &deliveries, &directory)?
@@ -741,7 +745,8 @@ impl E2eeClient {
             &self.shared.domain,
             &self.shared.registry,
             ledger.through,
-        )?;
+        )?
+        .with_stage_history(self.classical_keys(), &self.earlier_classical_keys());
         let floors = self.space_floors(accounts, &directory).await?;
         let member = ledger.is_member(own);
         let replayed = {

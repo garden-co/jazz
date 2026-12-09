@@ -11,8 +11,12 @@ mod catalogue;
 mod catalogue_storage;
 #[cfg(test)]
 mod data_dir_corpus;
+#[cfg(test)]
+mod device_account_corpus;
 #[cfg(feature = "embedded-server")]
 mod embedded;
+#[cfg(test)]
+mod encryption_settings_corpus;
 mod identity;
 pub use crate::runtime::{ServerRuntimeActivity, ServerRuntimeFrameStream, ServerRuntimeHandle};
 pub(crate) mod deployment;

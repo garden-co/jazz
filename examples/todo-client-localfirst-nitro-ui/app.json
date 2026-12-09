@@ -1,0 +1,7 @@
+{
+  "name": "TodoNitroUI",
+  "modules": ["node_modules/jazz-nitro-ui"],
+  "bundler": {
+    "plugins": ["jazz-nitro-ui/bundler"]
+  }
+}

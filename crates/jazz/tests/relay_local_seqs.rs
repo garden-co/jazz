@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use duplex_transport::duplex;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ErrorCode, Image, ReadOpts, RemoteLinkHint, SyncCell, SyncMessage,
-    Transport, TransportError, Upstream, block_on,
+    BuiltOn, Db, DbConfig, DbIdentity, ErrorCode, Image, ReadOpts, RemoteLinkHint, SyncCell,
+    SyncMessage, Transport, TransportError, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
@@ -90,10 +90,12 @@ fn body(text: &str) -> BTreeMap<String, Value> {
     BTreeMap::from([("body".to_owned(), Value::String(text.to_owned()))])
 }
 
-/// Records what one side sends.
+/// Records what one side sends; renames, as `rename` says, the bases of
+/// the commits it receives.
 struct Tap {
     inner: Box<dyn Transport>,
     sent: Rc<RefCell<VecDeque<SyncMessage>>>,
+    rename: Rc<RefCell<Option<BuiltOn>>>,
 }
 
 impl Transport for Tap {
@@ -103,7 +105,13 @@ impl Transport for Tap {
     }
 
     fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inner.try_recv()
+        let mut message = self.inner.try_recv()?;
+        if let (SyncMessage::Commit { ops, .. }, Some(on)) = (&mut message, *self.rename.borrow()) {
+            for base in ops.iter_mut().flat_map(|op| op.bases.iter_mut()) {
+                base.on = on;
+            }
+        }
+        Some(message)
     }
 }
 
@@ -118,6 +126,8 @@ struct Net {
     tabs: Vec<Db>,
     /// What the worker sent each tab.
     to_tabs: Vec<Rc<RefCell<VecDeque<SyncMessage>>>>,
+    /// What the worker takes the bases of the tabs' commits to name.
+    rename: Rc<RefCell<Option<BuiltOn>>>,
 }
 
 impl Net {
@@ -142,6 +152,7 @@ impl Net {
             worker_as: worker_author,
             tabs: Vec::new(),
             to_tabs: Vec::new(),
+            rename: Rc::default(),
         };
         net.worker_online();
         for i in 0..tabs {
@@ -156,6 +167,7 @@ impl Net {
                     Box::new(Tap {
                         inner: server_side,
                         sent: Rc::clone(&sent),
+                        rename: Rc::clone(&net.rename),
                     }),
                     tab_author,
                 )
@@ -589,6 +601,7 @@ fn a_closed_tabs_pending_commit_uploads_after_its_worker_restarts() {
         let up = block_on(worker.connect_upstream(Box::new(Tap {
             inner: client_side,
             sent: Rc::clone(&uploads),
+            rename: Rc::default(),
         })));
         core.accept_subscriber(server_side, author(WORKER)).unwrap();
         jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
@@ -1684,5 +1697,116 @@ fn a_tabs_global_insert_is_at_its_workers_cut_for_a_ledger_read() {
                 jazz::e2ee::Provisional::Own(_) => panic!("watch={watch}: the write is Global"),
             }
         }
+    }
+}
+
+/// Two tabs of one worker both write one row. Tab 1 holds tab 0's write
+/// as the worker shipped it, unsettled, and writes the row again on it
+/// only once the worker has settled that commit upstream, before tab 1
+/// hears so. The worker resolves tab 1's base where tab 0's commit landed,
+/// and the write commits, for a latest-only table (a presence beat, which
+/// two tabs write in turn) as for a full-history one.
+///
+/// ```text
+/// tab0 ──"a1"──► worker ──► tab1 (unsettled)
+///                  └──► core ✓ (tabs not told yet)
+/// tab1 ──"b1", base: tab0's commit──► worker ──► core ✓
+/// ```
+#[test]
+fn a_tab_writes_over_another_tabs_commit_its_worker_has_settled() {
+    for (name, schema) in [
+        ("latest-only", latest_only_schema as fn() -> JazzSchema),
+        ("full history", schema),
+    ] {
+        let net = tab_writes_over_another_tabs_settled_commit(schema);
+        let tx = net.update(net.tab(1), net.row, "b1");
+        net.settle(net.tab(1), tx);
+        let status = net.tab(1).upload_status();
+        assert_eq!((status.pending, status.rejected), (0, 0), "{name}");
+        assert_eq!(net.bodies(&net.core), ["b1"], "{name}");
+        for db in [&net.worker, net.tab(0), net.tab(1)] {
+            assert_eq!(net.bodies(db), ["b1"], "{name}: replicas converge");
+        }
+    }
+}
+
+/// A tab's write whose base names another node's commit the worker never
+/// carried is still refused, for a latest-only table as for any other:
+/// only a commit the worker settled resolves.
+#[test]
+fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
+    for (name, schema) in [
+        ("latest-only", latest_only_schema as fn() -> JazzSchema),
+        ("full history", schema),
+    ] {
+        let net = tab_writes_over_another_tabs_settled_commit(schema);
+        *net.rename.borrow_mut() = Some(BuiltOn::Commit {
+            node: [0x77; 16],
+            tx: 1,
+        });
+        let tx = net.update(net.tab(1), net.row, "b1");
+        for _ in 0..4 {
+            net.pump();
+        }
+        let error =
+            block_on(net.tab(1).wait_for_transaction(tx, DurabilityTier::Global)).expect_err(name);
+        assert!(
+            error.to_string().contains("cannot resolve"),
+            "{name}: {error}"
+        );
+        assert_eq!(net.bodies(&net.core), ["a1"], "{name}");
+    }
+}
+
+/// `notes(body)`, latest-only (SPEC 4 §4.9).
+fn latest_only_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("body", ColumnType::Text)
+                    .policies(allow_all_policies())
+                    .latest_only(),
+            )
+            .build(),
+    )
+}
+
+/// Two tabs over one note: tab 0 writes "a1", which tab 1 receives from
+/// the worker unsettled; the worker then settles it, neither tab told.
+fn tab_writes_over_another_tabs_settled_commit(schema: fn() -> JazzSchema) -> SettledNet {
+    let mut net = Net::with_schema(2, schema, author(WORKER), author(WORKER));
+    let row = net.insert(net.tab(0), "seed");
+    let watch = [net.watch(net.tab(0)), net.watch(net.tab(1))];
+    net.pump();
+    net.worker_offline();
+    net.update(net.tab(0), row, "a1");
+    net.pump();
+    assert_eq!(net.bodies(net.tab(1)), ["a1"]);
+
+    net.worker_online();
+    for _ in 0..4 {
+        block_on(net.worker.tick()).unwrap();
+        block_on(net.core.tick()).unwrap();
+    }
+    block_on(net.worker.tick()).unwrap();
+    assert_eq!(net.bodies(&net.core), ["a1"]);
+    SettledNet {
+        net,
+        row,
+        _watch: watch,
+    }
+}
+
+struct SettledNet {
+    net: Net,
+    row: RowUuid,
+    _watch: [jazz::db::SubscriptionStream; 2],
+}
+
+impl std::ops::Deref for SettledNet {
+    type Target = Net;
+    fn deref(&self) -> &Net {
+        &self.net
     }
 }
