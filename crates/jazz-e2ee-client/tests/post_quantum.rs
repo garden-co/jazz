@@ -258,6 +258,55 @@ fn an_older_device_and_its_recovery_root_publish_their_keys_after_upgrade() {
     assert_eq!(listed[0]["postQuantum"], json!(true), "{listed}");
 }
 
+/// Contract: registering a recovery root that is registered already, with a
+/// delivery that opens, still publishes the root's keys when it has none:
+/// finding the registration complete does not end the call before the keys.
+///
+/// ```text
+/// laptop (classical) ──register root──► root + delivery, no key rows
+/// laptop (upgraded)  ──register again──► root key rows    list: postQuantum true
+///                    ──register again──► nothing more
+/// ```
+#[test]
+fn registering_a_registered_root_without_keys_publishes_its_keys() {
+    let server = current_core();
+    let alice = account(0xb4);
+    let store = MemoryStore::new();
+    let secret = RecoverySecret::from_bytes([0x34; 32]);
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    drive(
+        &server,
+        &[&old.db],
+        old.client.register_recovery(&old.db, &secret),
+    )
+    .unwrap();
+    assert_eq!(key_rows(&server, "recovery-root"), 0);
+    drop(old);
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    for _ in 0..2 {
+        drive(
+            &server,
+            &[&laptop.db],
+            laptop.client.register_recovery(&laptop.db, &secret),
+        )
+        .unwrap();
+        assert_eq!(key_rows(&server, "recovery-root"), 2);
+    }
+    laptop.status(&server, &[]);
+    let listed = laptop.recovery_list(&server);
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(listed[0]["postQuantum"], json!(true), "{listed}");
+}
+
 /// Contract: a device account's start registers its recovery root and
 /// publishes the root's keys; starting again writes nothing more.
 #[test]

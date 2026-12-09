@@ -125,6 +125,18 @@ struct View {
     device: LocalDevice,
 }
 
+/// What a registration of a recovery root found and did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Registration {
+    /// It wrote the root or its delivery.
+    Written,
+    /// It wrote nothing, and its read was not checked for the root's keys.
+    Unwritten,
+    /// It wrote nothing, and its read shows the root's keys published too:
+    /// nothing is left to write.
+    Complete,
+}
+
 impl E2eeClient {
     pub(super) fn writer(&self) -> Result<AccountWriter<'_>, ClientError> {
         Ok(AccountWriter {
@@ -764,8 +776,9 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<(), ClientError> {
-        self.register(db, secret, false).await?;
-        self.publish_root_keys(db, secret).await.map(drop)
+        self.register_with_root_keys(db, secret, false)
+            .await
+            .map(drop)
     }
 
     /// Starts a device account on this device (protocol §2.9, "Register"):
@@ -827,13 +840,31 @@ impl E2eeClient {
     /// The registration a start-up runs with a device account's own secret:
     /// as [`Self::register_recovery`], except that a retired root writes
     /// nothing and is not an error, so the device still starts.
+    /// Returns whether it wrote anything.
     pub(crate) async fn register_recovery_at_start(
         &self,
         db: &Db,
         secret: &RecoverySecret,
-    ) -> Result<(), ClientError> {
-        self.register(db, secret, true).await?;
-        self.publish_root_keys(db, secret).await.map(drop)
+    ) -> Result<bool, ClientError> {
+        self.register_with_root_keys(db, secret, true).await
+    }
+
+    /// [`Self::register`], then [`Self::publish_root_keys`] unless the
+    /// registration's own read showed the root's keys published already:
+    /// the checks that call makes on a read of its own, made on the read the
+    /// registration verified. Returns whether either wrote anything.
+    async fn register_with_root_keys(
+        &self,
+        db: &Db,
+        secret: &RecoverySecret,
+        at_start: bool,
+    ) -> Result<bool, ClientError> {
+        let registered = self.register(db, secret, at_start).await?;
+        if registered == Registration::Complete {
+            return Ok(false);
+        }
+        let published = self.publish_root_keys(db, secret).await?;
+        Ok(registered == Registration::Written || published)
     }
 
     async fn register(
@@ -841,7 +872,7 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
         at_start: bool,
-    ) -> Result<(), ClientError> {
+    ) -> Result<Registration, ClientError> {
         let domain = self.shared.domain.account(&self.shared.account_id)?;
         // Slow to derive: kept across the transaction's retries, and derived
         // only when a new root is written.
@@ -859,7 +890,7 @@ impl E2eeClient {
                 .contains_key(&keys.root_id)
             {
                 return if at_start {
-                    Ok(())
+                    Ok(Registration::Unwritten)
                 } else {
                     Err(ProtocolError::Recovery(RecoveryFailure::RootMismatch).into())
                 };
@@ -877,7 +908,15 @@ impl E2eeClient {
                 match AccountKeyEvidence::new(&replay, &view.state, &evidence)?
                     .acquire_with_recovery(&keys, &read.private.recovery_deliveries)
                 {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        return Ok(
+                            if self.root_keys_published(&read, &replay, &view.state, &keys)? {
+                                Registration::Complete
+                            } else {
+                                Registration::Unwritten
+                            },
+                        );
+                    }
                     Err(
                         ProtocolError::Recovery(
                             RecoveryFailure::DeliveryMissing | RecoveryFailure::DeliveryUnusable,
@@ -920,7 +959,7 @@ impl E2eeClient {
             let published = replay.root_keys(&keys.root_id)?;
             if published.is_frozen(&view.state.stage) {
                 return if at_start {
-                    Ok(())
+                    Ok(Registration::Unwritten)
                 } else {
                     Err(ProtocolError::Refused(RefusalCode::PostQuantumKeyRequired).into())
                 };
@@ -966,9 +1005,45 @@ impl E2eeClient {
             };
             self.stage(db, tx, &delivery).await?;
             self.publish(db, tx).await?;
-            Ok(())
+            Ok(Registration::Written)
         })
         .await
+    }
+
+    /// Whether [`Self::publish_root_keys`] would find nothing to publish on
+    /// `read`, which [`Self::view`] verified and which shows the recovery
+    /// root of `keys` registered: the same checks in the same order, with
+    /// the same report of keys that differ from this secret's. `false` when
+    /// some are missing: that call then reads again and publishes them.
+    fn root_keys_published(
+        &self,
+        read: &AccountRead,
+        replay: &AccountReplay<'_>,
+        state: &AccountState,
+        keys: &RecoveryKeys,
+    ) -> Result<bool, ClientError> {
+        if self.post_quantum_refused.get() || self.shared.device()?.post_quantum.is_none() {
+            return Ok(true);
+        }
+        let published = replay.root_keys(&keys.root_id)?;
+        let subject = (
+            SubjectKind::RecoveryRoot,
+            keys.root_id.as_str(),
+            &keys.signing,
+        );
+        let missing = unwritten_keys(
+            &read.public,
+            subject,
+            &keys.post_quantum,
+            &published,
+            &state.stage,
+        );
+        if !missing.is_empty() {
+            // Reported by the call that publishes them, on its own read.
+            return Ok(false);
+        }
+        self.report_key_mismatches(subject, &keys.post_quantum, &published);
+        Ok(true)
     }
 
     /// Restores this device's access with `secret` (protocol §2.9,
