@@ -618,8 +618,9 @@ impl Names {
                 &format!("{}__by_clock", table.stored),
             ] {
                 if crate::schema_objects::has_object(conn, name).await? {
+                    let existing = crate::schema_objects::spelling(conn, name).await?;
                     return Err(schema_error(format!(
-                        "Cannot create Jazz table {}: SQLite object {name} already exists outside Jazz's schema catalogue",
+                        "Cannot create Jazz table {}: SQLite object {existing} already exists outside Jazz's schema catalogue",
                         table.stored
                     )));
                 }
@@ -644,8 +645,9 @@ impl Names {
                     continue;
                 }
                 if crate::schema_objects::has_object(conn, &name).await? {
+                    let existing = crate::schema_objects::spelling(conn, &name).await?;
                     return Err(schema_error(format!(
-                        "Cannot create Jazz index {name}: SQLite object {name} already exists outside its catalogue-owned table",
+                        "Cannot create Jazz index {name}: SQLite object {existing} already exists outside its catalogue-owned table",
                     )));
                 }
             }
