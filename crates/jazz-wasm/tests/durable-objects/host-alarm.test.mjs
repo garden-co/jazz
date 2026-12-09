@@ -173,6 +173,38 @@ test("a throwing tick waits for the core back-off or the idle interval", async (
   assert.equal(fixture.alarmAt(), 14_000);
 });
 
+test("a tick and a back-off that both throw are logged and still leave an alarm", async (t) => {
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  const fixture = retryingHost(t);
+  fixture.core.tick = () => {
+    throw new Error("tick failed");
+  };
+  fixture.core.nextTickMs = () => {
+    throw new Error("back-off unreadable");
+  };
+  await fixture.request(10_000);
+
+  // The idle interval, not no alarm at all: nothing else would wake it.
+  assert.equal(fixture.alarmAt(), 11_000);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /tick failed/);
+  assert.match(errors[1], /back-off unreadable/);
+});
+
+test("a flush whose back-off throws after a good tick still leaves an alarm", async (t) => {
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  const fixture = retryingHost(t);
+  fixture.core.nextTickMs = () => {
+    throw new Error("back-off unreadable");
+  };
+  await fixture.request(10_000);
+
+  assert.equal(fixture.alarmAt(), 11_000);
+  assert.match(errors.join("\n"), /back-off unreadable/);
+});
+
 test("a reloaded object keeps the earlier alarm its previous load stored", async (t) => {
   const fixture = retryingHost(t, { storedAlarm: 10_500 });
   await fixture.request(10_000);

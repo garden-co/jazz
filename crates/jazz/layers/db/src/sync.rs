@@ -4443,9 +4443,10 @@ pub(crate) struct FollowMemo {
 
 /// Facts of a store's own tables that never change once committed: its
 /// namespace, each node's code in `_jazz_nodes`, and which of its lazily
-/// created tables exist. Read once and kept, so a request does not read
-/// them again: on a Durable Object each read is a statement through the
-/// host.
+/// created tables exist or do not. Read once and kept, so a request does
+/// not read them again: on a Durable Object each read is a statement
+/// through the host, and a table's existence is a scan of every row of
+/// `sqlite_master`.
 ///
 /// Learned inside an open transaction, a fact holds only while that
 /// transaction is not rolled back: all of them are forgotten as soon as
@@ -4461,6 +4462,12 @@ pub(crate) struct StoreFacts {
     namespace: Option<Option<[u8; 16]>>,
     nodes: HashMap<[u8; 16], i64>,
     tables: HashSet<String>,
+    /// Lazily created tables found missing. Only this store creates them
+    /// ([`Store::created_table`] moves one to `tables`), so an absence
+    /// holds until then: a server, which never writes watermarks, would
+    /// otherwise scan `sqlite_master` for `_jazz_watermarks` on every read
+    /// it resumes, and for `_jazz_origin_entries` on every thin write.
+    missing_tables: HashSet<String>,
 }
 
 /// Most node codes [`StoreFacts`] keeps; it starts over past this.
@@ -8494,6 +8501,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(());
         };
         self.exec(WATERMARKS_DDL, []).await.map_err(storage)?;
+        self.created_table("_jazz_watermarks");
         self.exec(
             "INSERT OR REPLACE INTO _jazz_watermarks (key, through, context) VALUES (?1, ?2, ?3)",
             crate::storage::params![
@@ -8681,11 +8689,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     async fn has_table(&self, name: &str) -> Result<bool, Error> {
-        if StoreFacts::current(&self.facts, &self.conn)
-            .tables
-            .contains(name)
         {
-            return Ok(true);
+            let facts = StoreFacts::current(&self.facts, &self.conn);
+            if facts.tables.contains(name) {
+                return Ok(true);
+            }
+            if facts.missing_tables.contains(name) {
+                return Ok(false);
+            }
         }
         let count: i64 = self
             .conn
@@ -8696,14 +8707,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
             .map_err(storage)?;
-        // These tables are created when first needed and never dropped:
-        // one that exists is kept. One that does not is asked again.
+        // These tables are created when first needed, only by this store
+        // ([`Store::created_table`]), and never dropped: either answer is
+        // kept until then, or until a rollback.
+        let mut facts = StoreFacts::current(&self.facts, &self.conn);
         if count > 0 {
-            StoreFacts::current(&self.facts, &self.conn)
-                .tables
-                .insert(name.to_owned());
+            facts.tables.insert(name.to_owned());
+        } else {
+            facts.missing_tables.insert(name.to_owned());
         }
         Ok(count > 0)
+    }
+
+    /// Note that this store just ran `name`'s `CREATE TABLE IF NOT EXISTS`,
+    /// so [`Store::has_table`] stops answering from a kept absence. Every
+    /// statement that creates a table `has_table` is asked about is
+    /// followed by this.
+    fn created_table(&self, name: &str) {
+        let mut facts = StoreFacts::current(&self.facts, &self.conn);
+        facts.missing_tables.remove(name);
+        facts.tables.insert(name.to_owned());
     }
 
     pub(super) async fn persist_meta(&self, key: &str, value: u64) -> Result<(), Error> {
@@ -9269,6 +9292,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // its entries are kept, as before.
         if prunable && is_bounded_origin_node(node) {
             self.exec(ORIGIN_ENTRIES_DDL, []).await.map_err(storage)?;
+            self.created_table("_jazz_origin_entries");
             self.exec(
                 "INSERT OR IGNORE INTO _jazz_origin_entries (at, n, tx) VALUES (?1, ?2, ?3)",
                 crate::storage::params![now, self.node_code(node).await?, tx as i64],

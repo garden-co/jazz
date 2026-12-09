@@ -239,6 +239,8 @@ mod required_relation_policies;
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
 mod schema_activation;
+#[path = "../schema_object_reads.rs"]
+mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
 #[path = "../serializable_relay.rs"]

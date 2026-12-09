@@ -447,13 +447,7 @@ pub(crate) async fn put(
 }
 
 async fn has_bundles(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
-    conn.cached_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_bundles'",
-        [],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+    crate::values::has_jazz_table(conn, "_jazz_bundles").await
 }
 
 /// Whether this store has published any permissions bundle: its app is
@@ -530,14 +524,12 @@ pub(crate) async fn bundle<Driver: SqlConnection + Send>(
 }
 
 async fn exists(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
-    conn.cached_row(
-        "SELECT count(*) = 3 FROM sqlite_master WHERE type = 'table' \
-         AND name IN ('_jazz_schemas', '_jazz_lenses', '_jazz_permissions')",
-        [],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+    for table in ["_jazz_schemas", "_jazz_lenses", "_jazz_permissions"] {
+        if !crate::values::has_jazz_table(conn, table).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The policies of every permissions revision and published bundle the
@@ -584,13 +576,7 @@ pub(crate) async fn read(conn: &Storage<impl SqlConnection>) -> Result<Catalogue
     if !exists(conn).await? {
         return Ok(rows);
     }
-    let has_versions: bool = conn
-        .cached_row(
-            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_versions'",
-            [],
-            |r| r.get(0),
-        )
-        .await.map_err(storage)?;
+    let has_versions = crate::values::has_jazz_table(conn, "_jazz_versions").await?;
     let sql = if has_versions {
         "SELECT s.hash, v.version, s.published_at, s.def, v.n FROM _jazz_schemas s \
          LEFT JOIN _jazz_versions v ON v.n = s.n ORDER BY s.hash"

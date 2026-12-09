@@ -1330,6 +1330,30 @@ pub fn take_vm_steps_for_test() -> u64 {
     VM_STEPS.with(|cell| cell.replace(0))
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static SCHEMA_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: note that `sql` is about to run, keeping it when it reads
+/// `sqlite_master`. SQLite has no index on that table, so each such
+/// statement visits every schema object; a Durable Object bills each row.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn note_statement_for_test(sql: &str) {
+    if sql.contains("sqlite_master") {
+        let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
+    }
+}
+
+/// Tests only: the statements reading `sqlite_master` that this thread
+/// prepared since the last call, then none. Each one visits every row of
+/// `sqlite_master`, so a test can bound the schema rows an operation reads
+/// by the number of statements, whatever the schema's size.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_schema_reads_for_test() -> Vec<String> {
+    SCHEMA_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
+}
+
 /// The application tables a store holds, by their stored columns.
 async fn stored_schema<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
@@ -1337,6 +1361,7 @@ async fn stored_schema<Driver: SqlConnection + Send>(
     names: &BTreeSet<String>,
 ) -> Result<Schema, Error> {
     let mut tables = BTreeMap::new();
+    let large = crate::large::stored_large_columns(conn, names).await?;
     for name in names {
         let columns: Vec<String> = (async {
             let mut statement =
@@ -1368,9 +1393,9 @@ async fn stored_schema<Driver: SqlConnection + Send>(
         // A large-capable column is one the large-value refcount triggers
         // watch (`large::triggers`): its kind comes from the schemas unioned
         // in.
-        let large = crate::large::stored_large_columns(conn, name).await?;
+        let large = large.get(name);
         for column in &mut table.columns {
-            if large.contains(&column.stored) {
+            if large.is_some_and(|large| large.contains(&column.stored)) {
                 column.ty = ValueType::Nullable(Box::new(ValueType::String));
             }
         }

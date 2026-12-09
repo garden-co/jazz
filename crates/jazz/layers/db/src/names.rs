@@ -8,7 +8,6 @@
 //! (`_jazz_names`), so a reopened store and its old-version views find the
 //! same columns again.
 
-use crate::storage::OptionalExtension;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -604,6 +603,27 @@ impl Names {
         schema: &Schema,
     ) -> Result<(), Error> {
         let owned = self.stored_tables();
+        // Every schema object, read once: `sqlite_master` has no index, so
+        // a lookup per name would visit all of it once per table and index
+        // of the schema. Keyed as `COLLATE NOCASE` compares (ASCII case
+        // folded), keeping the first in table order, as a lookup finds it.
+        let mut objects: HashMap<String, (String, String, String)> = HashMap::new();
+        {
+            let mut statement = conn
+                .prepare("SELECT name, type, tbl_name FROM sqlite_master", false)
+                .map_err(storage)?;
+            let mut rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .await
+                .map_err(storage)?;
+            while let Some(row) = rows.next().await {
+                let (name, kind, owner): (String, String, String) = row.map_err(storage)?;
+                objects
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert((name, kind, owner));
+            }
+        }
+        let existing = |name: &str| objects.get(&name.to_ascii_lowercase());
         for table in schema
             .tables
             .values()
@@ -614,16 +634,7 @@ impl Names {
                 &format!("{}__h", table.stored),
                 &format!("{}__by_clock", table.stored),
             ] {
-                let existing: Option<String> = conn
-                    .query_row(
-                        "SELECT name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [name],
-                        |row| row.get(0),
-                    )
-                    .await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some(existing) = existing {
+                if let Some((existing, _, _)) = existing(name) {
                     return Err(schema_error(format!(
                         "Cannot create Jazz table {}: SQLite object {existing} already exists outside Jazz's schema catalogue",
                         table.stored
@@ -636,15 +647,7 @@ impl Names {
         for table in schema.tables.values() {
             for index in &table.indexes {
                 let name = table.index_name(index);
-                let existing: Option<(String, String, String)> = conn
-                    .query_row(
-                        "SELECT name, type, tbl_name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [&name],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    ).await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some((existing, kind, owner)) = existing
+                if let Some((existing, kind, owner)) = existing(&name)
                     && !(owned.contains(&table.stored)
                         && kind == "index"
                         && owner.eq_ignore_ascii_case(&table.stored))
