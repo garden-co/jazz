@@ -32,10 +32,16 @@ import type {
   TypedClaims,
 } from "../permissions/types.js";
 import { readableApp, type ReadableApp } from "./readable-app.js";
-import { isDefinedTable, type DefinedTable } from "./table.js";
+import { TABLE_SHARDING, isDefinedTable, type DefinedTable } from "./table.js";
 import { assertSchemaNameAllowed } from "../schema-name.js";
 
 export const SCHEMA_BRAND: unique symbol = Symbol.for("jazz.schema") as never;
+
+export type ShardingMetadata = Record<
+  string,
+  | { readonly kind: "root" }
+  | { readonly kind: "routed"; readonly column: string; readonly root: string }
+>;
 
 /** What `s.defineSchema` returns. */
 export type Schema<S extends SchemaTables = SchemaTables, Claims = AnyClaims> = PermissionTools<
@@ -45,7 +51,7 @@ export type Schema<S extends SchemaTables = SchemaTables, Claims = AnyClaims> = 
   /** The tables, by name. `schema.tables.t.col` is a column handle (for `allowedTo` `via`). */
   readonly tables: TableHandles<S>;
   /** @internal */
-  readonly [SCHEMA_BRAND]: { readonly app: ReadableApp };
+  readonly [SCHEMA_BRAND]: { readonly app: ReadableApp; readonly sharding?: ShardingMetadata };
   /** @internal The tables' types (types only). */
   readonly __tables?: S;
 };
@@ -92,6 +98,34 @@ function checkRelations(tables: Record<string, DefinedTable>): void {
   }
 }
 
+function shardingMetadata(
+  tables: Record<string, DefinedTable>,
+  meta: SchemaMeta,
+): ShardingMetadata | undefined {
+  const entries: [string, ShardingMetadata[string]][] = [];
+  for (const [name, table] of Object.entries(tables)) {
+    const rule = table[TABLE_SHARDING];
+    if (!rule) continue;
+    if (rule.kind === "root") {
+      entries.push([name, rule]);
+      continue;
+    }
+    const { column } = rule;
+    const stored = meta.get(name)?.columns.get(column);
+    if (stored?.sqlType !== "UUID" || stored.nullable) {
+      throw new Error(`${name}.routedBy("${column}") requires a stored, non-null UUID column.`);
+    }
+    const relation = Object.values(table.relations).find(
+      (candidate) => candidate.kind === "forward" && candidate.column === column,
+    );
+    if (!relation || tables[relation.table]?.[TABLE_SHARDING]?.kind !== "root") {
+      throw new Error(`${name}.routedBy("${column}") requires a relation to a root table.`);
+    }
+    entries.push([name, { ...rule, root: relation.table }]);
+  }
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 /**
  * Define the app's schema from its tables (`s.table(...)`). The result
  * holds the tables under `.tables` and the permission tools
@@ -114,12 +148,14 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
     meta.set(name, tableMetaOf(table));
   }
   checkRelations(tables);
+  const sharding = shardingMetadata(tables, meta);
   const app = readableApp(tables);
   const handles: Record<string, unknown> = {};
   for (const [name, table] of Object.entries(tables)) {
     const view: Record<string | symbol, unknown> = Object.create(table) as Record<string, unknown>;
     for (const column of meta.get(name)!.columns.keys()) {
-      if (column in table) continue;
+      // Preserve column handles using names that became sharding builder methods.
+      if (column in table && column !== "root" && column !== "routedBy") continue;
       Object.defineProperty(view, column, {
         enumerable: false,
         value: handle({ k: "tableColumn", table: name, column }),
@@ -131,7 +167,7 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
   return Object.freeze({
     ...permissionTools(schemaMeta),
     tables: Object.freeze(handles),
-    [SCHEMA_BRAND]: { app },
+    [SCHEMA_BRAND]: { app, ...(sharding && { sharding }) },
   }) as unknown as Schema<S, unknown extends C ? AnyClaims : TypedClaims<C>>;
 }
 
@@ -139,4 +175,10 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
 export function readableSchema(value: unknown): ReadableApp | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   return (value as { [SCHEMA_BRAND]?: { app: ReadableApp } })[SCHEMA_BRAND]?.app;
+}
+
+/** Routing declarations for the gateway, separate from the engine schema. */
+export function readableSharding(value: unknown): ShardingMetadata | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  return (value as { [SCHEMA_BRAND]?: { sharding?: ShardingMetadata } })[SCHEMA_BRAND]?.sharding;
 }

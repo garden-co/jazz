@@ -13,7 +13,11 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { loadModule as loadTsModule } from "../schema-loader.js";
-import { readableSchema } from "../schema-dsl/define-schema.js";
+import {
+  readableSchema,
+  readableSharding,
+  type ShardingMetadata,
+} from "../schema-dsl/define-schema.js";
 import { readablePermissions } from "../permissions/dsl.js";
 import { APP_FILE, APP_FILES_DOCS, PERMISSIONS_FILE } from "./app-files.js";
 
@@ -76,6 +80,7 @@ export interface TsApp {
   /** The file `permissions` came from (schema.ts or permissions.ts), or null when there are none. */
   permissionsFile: string | null;
   app: ReadableAppFile;
+  sharding?: ShardingMetadata;
   permissions: { $schema: typeof PERMISSIONS_SCHEMA_URL; tables: Record<string, unknown> };
   warnings: string[];
 }
@@ -169,7 +174,16 @@ export async function loadTsApp(
   }
   if (readable.transforms && Object.keys(readable.transforms).length > 0)
     app.transforms = readable.transforms;
-  return { dir, schemaFile, permissionsFile, app, permissions, warnings };
+  const sharding = readableSharding(schemaModule.schema);
+  return {
+    dir,
+    schemaFile,
+    permissionsFile,
+    app,
+    permissions,
+    warnings,
+    ...(sharding && { sharding }),
+  };
 }
 
 /**

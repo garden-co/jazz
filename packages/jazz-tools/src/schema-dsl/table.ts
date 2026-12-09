@@ -28,11 +28,19 @@ const PROVENANCE_INDEX_COLUMNS = ["$createdAt", "$updatedAt"] as const;
 type ProvenanceIndexColumn = (typeof PROVENANCE_INDEX_COLUMNS)[number];
 type CompositeIndexColumn<C> = StoredColumnKeys<C> | ProvenanceIndexColumn;
 
+export const TABLE_SHARDING: unique symbol = Symbol.for("jazz.table.sharding") as never;
+
 interface TableOptions<TColumns> {
   readonly indexedColumns?: readonly (keyof TColumns & string)[];
   readonly branchColumns?: readonly (keyof TColumns & string)[];
   readonly compositeIndexes?: readonly (readonly string[])[];
   readonly historyRetention?: "latest";
+  readonly [TABLE_SHARDING]?:
+    | { readonly kind: "root" }
+    | {
+        readonly kind: "routed";
+        readonly column: StoredColumnKeys<TColumns>;
+      };
 }
 
 /** A table: its columns (computed fields included), its relations and its options. */
@@ -45,6 +53,7 @@ export class DefinedTable<
   public readonly branchColumns?: readonly (keyof TColumns & string)[];
   public readonly compositeIndexes?: readonly (readonly string[])[];
   public readonly historyRetention?: "latest";
+  public readonly [TABLE_SHARDING]?: TableOptions<TColumns>[typeof TABLE_SHARDING];
 
   constructor(
     public readonly columns: TColumns,
@@ -60,12 +69,34 @@ export class DefinedTable<
       branchColumns: this.branchColumns,
       compositeIndexes: this.compositeIndexes,
       historyRetention: this.historyRetention,
+      [TABLE_SHARDING]: this[TABLE_SHARDING],
     };
   }
 
   private storedColumn(method: string, column: string): void {
     if (!Object.hasOwn(this.columns, column) || isComputedColumn(this.columns[column]!))
       throw new Error(`table.${method}(...) references unknown column "${column}".`);
+  }
+
+  /** Declare each row of this table as the root of a partition, keyed by its ID. */
+  root(): DefinedTable<TColumns, TRelations> {
+    if (this[TABLE_SHARDING]) throw new Error("A table may declare sharding only once.");
+    return new DefinedTable(this.columns, this.relations, {
+      ...this.options(),
+      [TABLE_SHARDING]: { kind: "root" },
+    });
+  }
+
+  /** Place rows with the root referenced by a stored UUID column. */
+  routedBy<const TColumn extends StoredColumnKeys<TColumns>>(
+    column: TColumn,
+  ): DefinedTable<TColumns, TRelations> {
+    if (this[TABLE_SHARDING]) throw new Error("A table may declare sharding only once.");
+    this.storedColumn("routedBy", column);
+    return new DefinedTable(this.columns, this.relations, {
+      ...this.options(),
+      [TABLE_SHARDING]: { kind: "routed", column },
+    });
   }
 
   /** Index only these columns (by default every column has a single-column index). */
