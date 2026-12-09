@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, ReadTier, SubscriptionStream,
-    SyncMessage, Transport, UpdateOptions, WriteIdentity, block_on, take_statements_for_test,
-    take_vm_steps_for_test,
+    SyncMessage, Transport, UpdateOptions, WriteIdentity, block_on, take_schema_pragmas_for_test,
+    take_schema_reads_for_test, take_statements_for_test, take_vm_steps_for_test,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, in_list, lit};
@@ -101,6 +101,10 @@ struct Phase {
     core_ticks: usize,
     core_statements: u64,
     core_vm_steps: u64,
+    /// Statements reading `sqlite_master` or a schema pragma: the
+    /// former bills every schema object on a Durable Object.
+    core_schema_reads: usize,
+    core_schema_pragmas: usize,
 }
 
 struct Rig {
@@ -177,10 +181,14 @@ impl Rig {
             block_on(self.bob.tick()).unwrap();
             take_statements_for_test();
             take_vm_steps_for_test();
+            take_schema_reads_for_test();
+            take_schema_pragmas_for_test();
             block_on(self.core.tick()).unwrap();
             phase.core_ticks += 1;
             phase.core_statements += take_statements_for_test();
             phase.core_vm_steps += take_vm_steps_for_test();
+            phase.core_schema_reads += take_schema_reads_for_test().len();
+            phase.core_schema_pragmas += take_schema_pragmas_for_test();
             if self.up.borrow().total() + self.down.borrow().total() == before {
                 quiet += 1;
                 if quiet == 3 {
@@ -247,8 +255,19 @@ fn print(label: &str, phase: &Phase) {
 }
 
 /// Bob opens 100 live queries, one per row, in one go; then the same rows
-/// through one query. Prints what each costs the core to open and to fan
-/// out one write to a row both cover.
+/// through one query, and through one over the whole table. Prints what
+/// each costs the core to open and to fan out one write to a row they all
+/// cover (`--nocapture`), and holds the core to what makes them cheap on a
+/// Durable Object: serving subscriptions and fanning out a write never
+/// asks about the schema, and one query over the rows costs a fraction of
+/// a query per row.
+///
+/// ```text
+///             open                      one write
+/// 100 × 1 row  100 reads up              same cost in every case
+/// 1 × IN(100)  1 read up, ≤ 1/10 stmts
+/// 1 × table    1 read up
+/// ```
 #[test]
 fn many_small_live_queries_against_one() {
     let many = Rig::new("many");
@@ -276,4 +295,27 @@ fn many_small_live_queries_against_one() {
     eprintln!("one live query, whole table ({ROWS} rows):");
     print("open", &open_all);
     print("one write", &write_all);
+
+    for (label, phase) in [
+        ("open 100", &open_many),
+        ("write 100", &write_many),
+        ("open IN", &open_one),
+        ("write IN", &write_one),
+        ("open all", &open_all),
+        ("write all", &write_all),
+    ] {
+        assert_eq!(
+            (phase.core_schema_reads, phase.core_schema_pragmas),
+            (0, 0),
+            "{label}: the core asked about the schema"
+        );
+    }
+    assert!(
+        open_one.core_statements * 10 <= open_many.core_statements,
+        "one IN query opens for a tenth of 100 small ones: {} vs {}",
+        open_one.core_statements,
+        open_many.core_statements
+    );
+    assert_eq!(write_one.core_statements, write_many.core_statements);
+    assert_eq!(write_all.core_statements, write_many.core_statements);
 }
