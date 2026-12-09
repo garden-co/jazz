@@ -147,6 +147,138 @@ impl Value {
     }
 }
 
+/// A borrowed value of the same shapes as [`Value`], for encoding records
+/// without copying them: a byte string is one node, not one per byte. Its
+/// encoding is exactly that of the equal [`Value`].
+#[derive(Debug, Clone)]
+pub(crate) enum Ref<'a> {
+    Number(u64),
+    String(&'a str),
+    /// A byte string: encoded as an array of numbers.
+    Bytes(&'a [u8]),
+    Array(Vec<Ref<'a>>),
+    /// Fields in canonical order; built only by [`Ref::object`].
+    Object(Vec<(&'a str, Ref<'a>)>),
+}
+
+/// The decimal text of every byte, so that a byte string encodes without
+/// formatting each number.
+const BYTE_DIGITS: [(u8, [u8; 3]); 256] = {
+    let mut table = [(0, [0; 3]); 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let digits = [
+            b'0' + (byte / 100) as u8,
+            b'0' + (byte / 10 % 10) as u8,
+            b'0' + (byte % 10) as u8,
+        ];
+        let skip = if byte >= 100 {
+            0
+        } else if byte >= 10 {
+            1
+        } else {
+            2
+        };
+        table[byte] = ((3 - skip) as u8, digits);
+        byte += 1;
+    }
+    table
+};
+
+impl<'a> Ref<'a> {
+    pub(crate) fn string(value: &'a str) -> Self {
+        Self::String(value)
+    }
+
+    pub(crate) fn bytes(value: &'a [u8]) -> Self {
+        Self::Bytes(value)
+    }
+
+    /// An object of the present fields, keys sorted by UTF-16 code unit.
+    pub(crate) fn object(fields: Vec<(&'a str, Option<Ref<'a>>)>) -> Self {
+        let mut fields: Vec<(&'a str, Ref<'a>)> = fields
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+        fields.sort_by(|a, b| json::utf16_cmp(a.0, b.0));
+        Self::Object(fields)
+    }
+
+    fn push(&self, out: &mut Vec<u8>) -> ProtocolResult<()> {
+        match self {
+            Self::Number(value) if *value <= MAX_SAFE_INTEGER => {
+                out.extend_from_slice(value.to_string().as_bytes());
+            }
+            Self::Number(_) => return invalid("number beyond the safe integer range"),
+            Self::String(value) => push_string(out, value),
+            Self::Bytes(bytes) => {
+                out.reserve(bytes.len() * 4 + 2);
+                out.push(b'[');
+                for (index, byte) in bytes.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    let (len, digits) = &BYTE_DIGITS[usize::from(*byte)];
+                    out.extend_from_slice(&digits[3 - usize::from(*len)..]);
+                }
+                out.push(b']');
+            }
+            Self::Array(items) => {
+                out.push(b'[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    item.push(out)?;
+                }
+                out.push(b']');
+            }
+            Self::Object(fields) => {
+                out.push(b'{');
+                for (index, (name, value)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    push_string(out, name);
+                    out.push(b':');
+                    value.push(out)?;
+                }
+                out.push(b'}');
+            }
+        }
+        Ok(())
+    }
+
+    /// `json(canonical(self))` as UTF-8.
+    pub(crate) fn encode(&self) -> ProtocolResult<Vec<u8>> {
+        let mut out = Vec::new();
+        self.push(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// [`json::push_string`] onto bytes; a string with nothing to escape is
+/// copied as it is.
+fn push_string(out: &mut Vec<u8>, value: &str) {
+    if value
+        .bytes()
+        .all(|byte| byte >= 0x20 && byte != b'"' && byte != b'\\')
+    {
+        out.push(b'"');
+        out.extend_from_slice(value.as_bytes());
+        out.push(b'"');
+    } else {
+        let mut text = String::new();
+        json::push_string(&mut text, value);
+        out.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// `B(f, x)` of a borrowed value.
+pub(crate) fn framed_ref(format: &str, value: Ref<'_>) -> ProtocolResult<Vec<u8>> {
+    Ref::Array(vec![Ref::String(format), value]).encode()
+}
+
 /// `B(f, x) = UTF8(json(canonical([f, x])))`.
 pub(crate) fn framed(format: &str, value: Value) -> ProtocolResult<Vec<u8>> {
     Value::Array(vec![Value::string(format), value]).encode()
@@ -197,13 +329,18 @@ fn parse(bytes: &[u8], list_only: bool) -> ProtocolResult<Value> {
 }
 
 /// One field of an object parsed by [`parse_object_parts`]: its name, its
-/// value and the exact bytes the value was parsed from.
-pub(crate) type ObjectPart<'a> = (String, Value, &'a [u8]);
+/// value if it was built, and the exact bytes the value was parsed from.
+pub(crate) type ObjectPart<'a> = (String, Option<Value>, &'a [u8]);
 
 /// Parses a JSON object of the store's shapes, whitespace allowed, into its
 /// fields, each with the exact bytes its value was parsed from, so that a
-/// caller can check each part's canonical form on its own.
-pub(crate) fn parse_object_parts(bytes: &[u8]) -> ProtocolResult<Vec<ObjectPart<'_>>> {
+/// caller can check each part's canonical form on its own. The value of a
+/// field is built only where `build` says so; the others are checked to be
+/// of the same grammar, and refused alike, without building them.
+pub(crate) fn parse_object_parts(
+    bytes: &[u8],
+    build: impl Fn(&str) -> bool,
+) -> ProtocolResult<Vec<ObjectPart<'_>>> {
     let mut parser = Parser {
         bytes,
         at: 0,
@@ -217,7 +354,12 @@ pub(crate) fn parse_object_parts(bytes: &[u8]) -> ProtocolResult<Vec<ObjectPart<
         loop {
             let name = parser.string()?;
             parser.expect(b':')?;
-            let (value, raw) = parser.part(1)?;
+            let (value, raw) = if build(&name) {
+                let (value, raw) = parser.part::<Value>(1)?;
+                (Some(value), raw)
+            } else {
+                (None, parser.part::<()>(1)?.1)
+            };
             if fields.iter().any(|(field, _, _)| *field == name) {
                 return invalid("repeated JSON field");
             }
@@ -236,9 +378,9 @@ pub(crate) fn parse_object_parts(bytes: &[u8]) -> ProtocolResult<Vec<ObjectPart<
     Ok(fields)
 }
 
-/// Parses a JSON array of the store's shapes, whitespace allowed, into its
-/// items, each with the exact bytes it was parsed from.
-pub(crate) fn parse_array_parts(bytes: &[u8]) -> ProtocolResult<Vec<(Value, &[u8])>> {
+/// Parses a JSON array of the store's shapes, whitespace allowed, into the
+/// exact bytes of each item, without building the items.
+pub(crate) fn parse_array_parts(bytes: &[u8]) -> ProtocolResult<Vec<&[u8]>> {
     let mut parser = Parser {
         bytes,
         at: 0,
@@ -250,7 +392,7 @@ pub(crate) fn parse_array_parts(bytes: &[u8]) -> ProtocolResult<Vec<(Value, &[u8
     let mut items = Vec::new();
     if parser.token() != Some(b']') {
         loop {
-            items.push(parser.part(1)?);
+            items.push(parser.part::<()>(1)?.1);
             match parser.token() {
                 Some(b',') => parser.at += 1,
                 Some(b']') => break,
@@ -263,6 +405,138 @@ pub(crate) fn parse_array_parts(bytes: &[u8]) -> ProtocolResult<Vec<(Value, &[u8
         return invalid("trailing bytes after JSON");
     }
     Ok(items)
+}
+
+/// Reads a record's JSON straight into the caller's types, field by field,
+/// with no whitespace. It does not check canonical form: a decoder that
+/// uses it encodes what it read and refuses input that differs.
+pub(crate) struct Reader<'a>(Parser<'a>);
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self(Parser {
+            bytes,
+            at: 0,
+            lenient: false,
+            list_only: false,
+        })
+    }
+
+    /// An object: `field` is called with each name, and reads its value.
+    pub(crate) fn object(
+        &mut self,
+        mut field: impl FnMut(&str, &mut Self) -> ProtocolResult<()>,
+    ) -> ProtocolResult<()> {
+        self.0.expect(b'{')?;
+        if self.0.peek() == Some(b'}') {
+            self.0.at += 1;
+            return Ok(());
+        }
+        loop {
+            let name = self.0.string()?;
+            self.0.expect(b':')?;
+            field(&name, self)?;
+            match self.0.peek() {
+                Some(b',') => self.0.at += 1,
+                Some(b'}') => {
+                    self.0.at += 1;
+                    return Ok(());
+                }
+                _ => return invalid("malformed JSON object"),
+            }
+        }
+    }
+
+    /// An array: `item` reads each item.
+    pub(crate) fn array(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> ProtocolResult<()>,
+    ) -> ProtocolResult<()> {
+        self.0.expect(b'[')?;
+        if self.0.peek() == Some(b']') {
+            self.0.at += 1;
+            return Ok(());
+        }
+        loop {
+            item(self)?;
+            match self.0.peek() {
+                Some(b',') => self.0.at += 1,
+                Some(b']') => {
+                    self.0.at += 1;
+                    return Ok(());
+                }
+                _ => return invalid("malformed JSON array"),
+            }
+        }
+    }
+
+    pub(crate) fn string(&mut self) -> ProtocolResult<String> {
+        self.0.string()
+    }
+
+    pub(crate) fn number(&mut self) -> ProtocolResult<u64> {
+        match self.0.peek() {
+            Some(b'0'..=b'9') => self.0.number(),
+            _ => invalid("expected a number"),
+        }
+    }
+
+    /// A byte string: an array of numbers 0–255.
+    pub(crate) fn bytes(&mut self) -> ProtocolResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.array(|reader| {
+            let byte = u8::try_from(reader.number()?)
+                .map_err(|_| ProtocolError::InvalidRecord("byte out of range"))?;
+            bytes.push(byte);
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+
+    /// Fails unless every byte was read.
+    pub(crate) fn finish(self) -> ProtocolResult<()> {
+        if self.0.at == self.0.bytes.len() {
+            Ok(())
+        } else {
+            invalid("trailing bytes after JSON")
+        }
+    }
+}
+
+/// What [`Parser::walk`] builds from the values it reads.
+trait Sink: Sized {
+    fn bool(value: bool) -> Self;
+    fn number(value: u64) -> Self;
+    fn string(value: String) -> Self;
+    fn array(items: Vec<Self>) -> Self;
+    fn object(fields: Vec<(String, Self)>) -> Self;
+}
+
+impl Sink for Value {
+    fn bool(value: bool) -> Self {
+        Self::Bool(value)
+    }
+    fn number(value: u64) -> Self {
+        Self::Number(value)
+    }
+    fn string(value: String) -> Self {
+        Self::String(value)
+    }
+    fn array(items: Vec<Self>) -> Self {
+        Self::Array(items)
+    }
+    fn object(fields: Vec<(String, Self)>) -> Self {
+        Self::Object(fields)
+    }
+}
+
+/// Builds nothing: a `Vec<()>` never allocates.
+impl Sink for () {
+    fn bool(_: bool) -> Self {}
+    fn number(_: u64) -> Self {}
+    fn string(_: String) -> Self {}
+    fn array(_: Vec<Self>) -> Self {}
+    fn object(_: Vec<(String, Self)>) -> Self {}
 }
 
 struct Parser<'a> {
@@ -294,10 +568,10 @@ impl<'a> Parser<'a> {
     }
 
     /// A value and the exact bytes it was parsed from.
-    fn part(&mut self, depth: usize) -> ProtocolResult<(Value, &'a [u8])> {
+    fn part<S: Sink>(&mut self, depth: usize) -> ProtocolResult<(S, &'a [u8])> {
         self.skip_whitespace();
         let start = self.at;
-        let value = self.value(depth)?;
+        let value = self.walk::<S>(depth)?;
         Ok((value, &self.bytes[start..self.at]))
     }
 
@@ -320,25 +594,31 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self, depth: usize) -> ProtocolResult<Value> {
+        self.walk::<Value>(depth)
+    }
+
+    /// The grammar of a value, shared by [`Self::value`] and [`Self::scan`]:
+    /// `S` builds what was read, or nothing.
+    fn walk<S: Sink>(&mut self, depth: usize) -> ProtocolResult<S> {
         if depth > MAX_DEPTH {
             return invalid("JSON nested too deeply");
         }
         match self.token() {
-            Some(b'"') => self.string().map(Value::String),
+            Some(b'"') => self.string().map(S::string),
             Some(b'[') if !self.list_only || depth < MAX_LIST_DEPTH => {
                 self.at += 1;
                 let mut items = Vec::new();
                 if self.token() == Some(b']') {
                     self.at += 1;
-                    return Ok(Value::Array(items));
+                    return Ok(S::array(items));
                 }
                 loop {
-                    items.push(self.value(depth + 1)?);
+                    items.push(self.walk::<S>(depth + 1)?);
                     match self.token() {
                         Some(b',') => self.at += 1,
                         Some(b']') => {
                             self.at += 1;
-                            return Ok(Value::Array(items));
+                            return Ok(S::array(items));
                         }
                         _ => return invalid("malformed JSON array"),
                     }
@@ -346,15 +626,15 @@ impl<'a> Parser<'a> {
             }
             Some(b'{') if !self.list_only => {
                 self.at += 1;
-                let mut fields: Vec<(String, Value)> = Vec::new();
+                let mut fields: Vec<(String, S)> = Vec::new();
                 if self.token() == Some(b'}') {
                     self.at += 1;
-                    return Ok(Value::Object(fields));
+                    return Ok(S::object(fields));
                 }
                 loop {
                     let name = self.string()?;
                     self.expect(b':')?;
-                    let value = self.value(depth + 1)?;
+                    let value = self.walk::<S>(depth + 1)?;
                     if fields.iter().any(|(field, _)| *field == name) {
                         return invalid("repeated JSON field");
                     }
@@ -363,30 +643,34 @@ impl<'a> Parser<'a> {
                         Some(b',') => self.at += 1,
                         Some(b'}') => {
                             self.at += 1;
-                            return Ok(Value::Object(fields));
+                            return Ok(S::object(fields));
                         }
                         _ => return invalid("malformed JSON object"),
                     }
                 }
             }
-            Some(b't') if !self.list_only => self.literal(b"true").map(|()| Value::Bool(true)),
-            Some(b'f') if !self.list_only => self.literal(b"false").map(|()| Value::Bool(false)),
-            Some(b'0'..=b'9') => self.number(),
+            Some(b't') if !self.list_only => self.literal(b"true").map(|()| S::bool(true)),
+            Some(b'f') if !self.list_only => self.literal(b"false").map(|()| S::bool(false)),
+            Some(b'0'..=b'9') => self.number().map(S::number),
             _ => invalid("malformed JSON"),
         }
     }
 
-    fn number(&mut self) -> ProtocolResult<Value> {
-        let start = self.at;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
+    fn number(&mut self) -> ProtocolResult<u64> {
+        // Digits as `u64::from_str` reads them: leading zeros allowed,
+        // anything beyond `u64::MAX` refused.
+        let mut value: Option<u64> = Some(0);
+        while let Some(digit @ b'0'..=b'9') = self.peek() {
+            value = value
+                .and_then(|value| value.checked_mul(10))
+                .and_then(|value| value.checked_add(u64::from(digit - b'0')));
             self.at += 1;
         }
-        let digits = core::str::from_utf8(&self.bytes[start..self.at]).expect("ASCII digits");
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return invalid("not an integer");
         }
-        match digits.parse::<u64>() {
-            Ok(value) if value <= MAX_SAFE_INTEGER => Ok(Value::Number(value)),
+        match value {
+            Some(value) if value <= MAX_SAFE_INTEGER => Ok(value),
             _ => invalid("number beyond the safe integer range"),
         }
     }
@@ -459,5 +743,77 @@ impl<'a> Parser<'a> {
                 _ => return invalid("unterminated JSON string"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers are read as `u64::from_str` reads their digits.
+    #[test]
+    fn numbers_are_read_as_the_standard_library_reads_them() {
+        let safe = MAX_SAFE_INTEGER.to_string();
+        let unsafe_ = (MAX_SAFE_INTEGER + 1).to_string();
+        let max = u64::MAX.to_string();
+        let over = "18446744073709551616".to_owned();
+        let long = "9".repeat(40);
+        for digits in [
+            "0",
+            "7",
+            "007",
+            "255",
+            "256",
+            "00000000000000000000000001",
+            &safe,
+            &unsafe_,
+            &max,
+            &over,
+            &long,
+        ] {
+            let expected = digits
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value <= MAX_SAFE_INTEGER);
+            assert_eq!(
+                parse(digits.as_bytes(), false).ok(),
+                expected.map(Value::Number)
+            );
+            let mut reader = Reader::new(digits.as_bytes());
+            assert_eq!(reader.number().ok(), expected, "{digits}");
+        }
+        for text in ["1.0", "1e3", "-1", "", "a"] {
+            assert!(parse(text.as_bytes(), false).is_err(), "{text}");
+        }
+    }
+
+    /// The borrowed encoder writes what the value encoder writes, for every
+    /// byte and for strings that need escaping.
+    #[test]
+    fn a_borrowed_value_encodes_as_the_value() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let text = "\"\\\u{8}\u{c}\n\r\t\u{0}\u{1f}\u{7f} é \u{1F600}/";
+        let value = Value::object(vec![
+            ("b", Some(Value::bytes(&bytes))),
+            ("a", Some(Value::string(text))),
+            ("é", Some(Value::Number(MAX_SAFE_INTEGER))),
+            (
+                "e",
+                Some(Value::Array(vec![Value::bytes(&[]), Value::string("")])),
+            ),
+            ("absent", None),
+        ]);
+        let borrowed = Ref::object(vec![
+            ("b", Some(Ref::bytes(&bytes))),
+            ("a", Some(Ref::string(text))),
+            ("é", Some(Ref::Number(MAX_SAFE_INTEGER))),
+            (
+                "e",
+                Some(Ref::Array(vec![Ref::bytes(&[]), Ref::string("")])),
+            ),
+            ("absent", None),
+        ]);
+        assert_eq!(borrowed.encode().unwrap(), value.encode().unwrap());
+        assert!(Ref::Number(MAX_SAFE_INTEGER + 1).encode().is_err());
     }
 }
