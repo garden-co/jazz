@@ -4223,3 +4223,45 @@ fn deliveries_of_older_held_versions_are_not_sent() {
     });
 }
 
+/// Contract: a device that holds every version of its spaces acquires
+/// nothing when it opens again: no delivery to it is of a version it does
+/// not hold, so the background pass marks no space as newer.
+#[test]
+fn a_device_holding_every_version_acquires_nothing_at_reopen() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, bob, _spaces, _fresh) = bob_holding_older_versions(&server, dir.path());
+        let session = bob.open(&server);
+        session.work();
+        session.close();
+        let session = bob.open(&server);
+        let every = every_delivery_to(&server, &bob.id());
+        let held: BTreeSet<_> = session.client.with_held(|held| {
+            held.spaces()
+                .iter()
+                .flat_map(|root| {
+                    root.held()
+                        .map(|(depth, _)| {
+                            let address = root.address();
+                            (
+                                address.scope_id.clone(),
+                                address.identifier.clone(),
+                                root.epoch_at(depth).unwrap().to_owned(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        });
+        let unheld: Vec<_> = every
+            .iter()
+            .map(delivery_of)
+            .filter(|delivery| !held.contains(delivery))
+            .collect();
+        assert!(unheld.is_empty(), "{unheld:?}");
+        let work = session.work();
+        assert!(!work.iter().any(|(kind, _)| *kind == "acquire"), "{work:?}");
+        session.close();
+    });
+}
