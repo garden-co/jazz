@@ -1,0 +1,33 @@
+---
+title: Truncate History and Erase Rows
+description: "Remove older versions of a row or erase its content entirely."
+---
+
+By default, Jazz keeps every accepted version of each row. When you delete a row, Jazz soft-deletes it. You can still [query its history](/docs/reading/history#deleted-rows) and [restore deleted rows](/docs/writing/writing-data#restore-a-deleted-row).
+
+This enables Jazz features like history reads, snapshots and branches, but there are cases where you may want to actually delete data. Common reasons include complying with data protection regulations (that include the users' right to delete their data), redacting sensitive information that was accidentally written into Jazz, and reducing the database's size.
+
+In order to support these use cases, Jazz allows both clearing row history and completely erasing rows. Both operations run in Jazz's core DB, and can only be accessed using trusted backend code.
+
+## Clear a row's history
+
+Use `jazz.truncateHistory()` to keep a row's current values and remove its older versions. Historical versions will be immediately removed from the core DB, and clients that are subscribed to the row (or subscribe to it in the future) will clear those versions as well.
+
+Historical reads will only return versions the core still holds. Keep in mind that updates that depend on historical data (such as a text or large-value) will be refused with a `base_truncated` error by the server if the version they modify was removed.
+
+<Callout type="info">
+  If a table only needs each row's current value, define it as a [latest-only
+  table](/docs/schemas/defining-tables#latest-only-tables) instead.
+</Callout>
+
+## Erase a row
+
+Use `jazz.eraseRows()` to remove both the row's current value and its history.
+
+An erased row disappears from live and historical reads. Core keeps a tombstone without row content and refuses later writes that use the same ID with `row_erased`, including offline edits when they sync.
+
+## Limits
+
+Both operations are unsupported on [branched tables](/docs/recipes/drafts-and-branches). Truncation also excludes tables with encrypted mergeable text columns.
+
+Devices that already synced the data can retain local copies until they sync the removal. Backups made before the operation will still contain the data.
