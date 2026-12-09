@@ -2213,7 +2213,9 @@ async fn main_loop(this: Rc<Encryption>) {
                 // runs ahead of reads and the app's work for a while.
                 let now = client.shared.now();
                 let starved = background.as_ref().is_some_and(|queue| queue.starved(now));
-                let read_load = client.reads_due() || !this.uses.borrow().is_empty();
+                let read_load = client.reads_due()
+                    || client.waiting_reads_in_flight()
+                    || !this.uses.borrow().is_empty();
                 let blocked = (read_load && !starved) || !this.commands.borrow().is_empty();
                 if !blocked
                     && let Some(queue) = background.as_mut()
@@ -2246,7 +2248,10 @@ async fn main_loop(this: Rc<Encryption>) {
                             let sharing = share_ends.is_some_and(|ends| now < ends);
                             // Background work never pre-empts background
                             // work: a stalled step ends at its bound.
-                            if (!sharing && (client.reads_due() || !this.uses.borrow().is_empty()))
+                            if (!sharing
+                                && (client.reads_due()
+                                    || client.waiting_reads_in_flight()
+                                    || !this.uses.borrow().is_empty()))
                                 || !this.commands.borrow().is_empty()
                                 || this.notices.get() != notices
                                 || this.gate.waiting.get()
@@ -2344,6 +2349,15 @@ async fn main_loop(this: Rc<Encryption>) {
         let background_now = background
             .as_ref()
             .is_some_and(|queue| queue.due(client.shared.now()));
+        // A step held back only by the app's waiting reads needs no turn
+        // until they end (the last one asks for it) or the pass starves:
+        // asking for one at once would turn the loop over and over while
+        // they run, taking the thread they need.
+        let starves_at = background
+            .as_ref()
+            .filter(|_| background_now && client.waiting_reads_in_flight())
+            .map(BackgroundQueue::starves_at)
+            .filter(|at| *at > client.shared.now());
         this.stage.set(if background_now {
             "background pass"
         } else {
@@ -2353,12 +2367,17 @@ async fn main_loop(this: Rc<Encryption>) {
         // deadline covers a failed watch or authoritative challenge read,
         // and the slow re-check a watch that stalls or a read that ran early.
         // So does the retry wait of a rotation's remaining deliveries.
-        this.set_background_deadline(pending_deadline(
-            &client,
-            [retry_at, retry_challenge_at, recheck_at],
-            background.as_ref(),
-            [background_retry, watch_retry, sync_retry],
-        ));
+        this.set_background_deadline(
+            pending_deadline(
+                &client,
+                [retry_at, retry_challenge_at, recheck_at],
+                background.as_ref(),
+                [background_retry, watch_retry, sync_retry],
+            )
+            .into_iter()
+            .chain(starves_at)
+            .min(),
+        );
         drop(turn);
         // A wake from queueing work may have been consumed while this
         // iteration was suspended after its drain point. Ask for the next
@@ -2379,7 +2398,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 && client.failed_retry_due(sync_retry.is_none()));
         if this.reconnected.get()
             || this.first_online.get()
-            || background_now
+            || (background_now && starves_at.is_none())
             || pass_owed
             || !this.commands.borrow().is_empty()
             || (this.status.get() == Some(AccountStatus::Active)
@@ -2512,7 +2531,12 @@ impl BackgroundQueue {
     /// The pass made no progress for [`BACKGROUND_WAIT`]: its next step
     /// gets its share.
     fn starved(&self, now: web_time::Instant) -> bool {
-        now >= self.progress_at + BACKGROUND_WAIT
+        now >= self.starves_at()
+    }
+
+    /// When the pass starves: from then its next step gets its share.
+    fn starves_at(&self) -> web_time::Instant {
+        self.progress_at + BACKGROUND_WAIT
     }
 
     /// A step ended, or ran its share: the wait starts again.

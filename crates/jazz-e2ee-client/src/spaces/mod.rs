@@ -1302,6 +1302,12 @@ impl E2eeClient {
         self.shared.flush(Vec::new());
     }
 
+    /// Whether one of the app's reads that wait for the server is in flight
+    /// ([`crate::waiting`]).
+    pub(crate) fn waiting_reads_in_flight(&self) -> bool {
+        self.shared.waiting_reads.get() > 0
+    }
+
     /// Whether a read that left rows out is due to be settled: online, and
     /// its space not waiting out a back-off after failed settles. A read in
     /// back-off holds back nothing (see [`E2eeClient::settle_reads`]).

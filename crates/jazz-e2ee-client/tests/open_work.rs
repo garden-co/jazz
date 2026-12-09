@@ -1309,6 +1309,73 @@ fn no_background_step_runs_while_a_read_is_due() {
     });
 }
 
+/// Contract: the background pass yields to the app's reads that wait for
+/// the server: no step starts while one is in flight, and the pass goes on
+/// once it ends. (Such a read takes the rows it left out off the runtime's
+/// queue to fetch their keys itself, so the queue alone does not show it.)
+///
+/// ```text
+/// bob ──waiting read in flight: no step──► read ends ──► background step
+/// ```
+#[test]
+fn no_background_step_runs_while_a_waiting_read_is_in_flight() {
+    use futures::FutureExt;
+    use std::cell::Cell;
+    use std::task::Poll;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, _bob, _spaces, session, _deliveries) =
+            bob_with_a_stored_delivery(&server, dir.path());
+        let reader = session.runtime.waiting_reader();
+        // A read whose run waits for the server until the test lets it end.
+        let answered = Rc::new(Cell::new(false));
+        let run = {
+            let answered = answered.clone();
+            move |_again: bool| {
+                let answered = answered.clone();
+                std::future::poll_fn(move |_| {
+                    if answered.get() {
+                        Poll::Ready(Ok((
+                            jazz::db::SerializedReadResult::Rows(Vec::new()),
+                            Vec::new(),
+                        )))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .boxed_local()
+            }
+        };
+        let mut read = reader.read(None, &run);
+        // Held back, the loop asks for no turns of its own meanwhile.
+        let asked = Rc::new(Cell::new(0));
+        let count = Rc::clone(&asked);
+        session
+            .bridge
+            .set_wake(Box::new(move || count.set(count.get() + 1)));
+        let mut work = Vec::new();
+        for _ in 0..200 {
+            assert!((&mut read).now_or_never().is_none());
+            session.runtime.drive();
+            work.extend(session.work());
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            work.iter().all(|(kind, _)| *kind != "background"),
+            "a step ran while the read was in flight: {work:?}"
+        );
+        assert!(asked.get() < 20, "the loop asked for {} turns", asked.get());
+        answered.set(true);
+        read.now_or_never().unwrap().unwrap();
+        session.drive_until(&server, |work| {
+            work.iter().any(|(kind, _)| *kind == "background")
+        });
+        session.close();
+    });
+}
+
 /// Contract: a background step whose acquisition failed still runs its
 /// pass with the keys already held: Carol is served before any retry.
 ///
