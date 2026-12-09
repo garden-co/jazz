@@ -110,6 +110,51 @@ debug = false
 [profile.dev.package.sqlite-wasm-rs]
 opt-level = 1
 
+# Cryptographic primitives from crates.io, optimized in dev and test builds.
+# Unoptimized, the post-quantum ones (ML-DSA, ML-KEM/X-Wing, SLH-DSA, SHAKE)
+# are tens of times slower: the e2ee suites then spent most of their wall
+# time in key generation and signing, and pushed CI's workspace Rust job past
+# its limit. These are dependencies only, so Jazz's own code keeps its debug
+# assertions and line tables, and each crate is compiled (and cached) once.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.x-wing]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
 # Opt into full debugger metadata with `--profile debugging`.
 [profile.debugging]
 inherits = "dev"
