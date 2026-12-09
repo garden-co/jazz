@@ -108,22 +108,15 @@ jobs:
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
           # Release: JS bundled, no dev server. NitroUI's CLI builds with
-          # CODE_SIGNING_ALLOWED=NO, so the app has no Keychain entitlement on
-          # the simulator (OSStatus -34018). Sign it ad hoc with one first.
-          pnpm exec nitro-ui ios --device "$udid" --release
-          xcrun simctl terminate "$udid" com.example.todonitroui || true
+          # CODE_SIGNING_ALLOWED=NO, so on the simulator the app has no
+          # Keychain entitlement (OSStatus -34018). Build the same way, but
+          # signed to run locally, as Xcode does.
+          xcodebuild -project ios/NitroUI.xcodeproj -scheme NitroUI -configuration Release \
+            -destination "platform=iOS Simulator,id=$udid" -derivedDataPath .nitro/build \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- \
+            build -quiet
           app=.nitro/build/Build/Products/Release-iphonesimulator/NitroUI.app
-          cat > "$RUNNER_TEMP/entitlements.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>application-identifier</key><string>SIMULATOR.com.example.todonitroui</string>
-            <key>keychain-access-groups</key><array><string>SIMULATOR.com.example.todonitroui</string></array>
-          </dict></plist>
-          PLIST
-          codesign --force --sign - --entitlements "$RUNNER_TEMP/entitlements.plist" --timestamp=none "$app"
           codesign -d --entitlements - "$app" || true
-          xcrun simctl uninstall "$udid" com.example.todonitroui
           xcrun simctl install "$udid" "$app"
           xcrun simctl launch "$udid" com.example.todonitroui
           sleep 30
