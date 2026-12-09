@@ -21,7 +21,7 @@ mod native;
 mod query;
 mod sql_connection;
 pub use cell::{Cell, CellError, FromCell, ToSql};
-pub use sql_connection::SqlConnection;
+pub use sql_connection::{SchemaStamp, SqlConnection};
 #[cfg(feature = "sqlite")]
 pub type DefaultConnection = rusqlite::Connection;
 mod error;

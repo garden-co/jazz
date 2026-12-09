@@ -41,6 +41,12 @@ impl<C: SqlConnection> Storage<C> {
         self.provider.execute_schema_script(sql).await
     }
 
+    /// How a kept copy of this store's schema objects can tell it is out
+    /// of date ([`SchemaStamp`]).
+    pub(crate) fn schema_stamp(&self) -> SchemaStamp {
+        self.provider.schema_stamp()
+    }
+
     /// Whether no transaction or scope is open.
     pub fn is_autocommit(&self) -> bool {
         self.provider.is_autocommit()

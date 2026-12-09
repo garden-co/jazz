@@ -7,17 +7,21 @@
 //! of it (does this table exist, which triggers watch that one); each is
 //! answered here from one read.
 //!
-//! The copy is dropped when this store runs SQL that may change its schema
-//! (`CREATE`, `ALTER`, `DROP`; a `CREATE ... IF NOT EXISTS` of an object it
-//! already lists changes nothing), and when a rollback may have undone
-//! such a change ([`crate::values::rollbacks`]). Jazz is the only writer
-//! of a store's schema while it is open.
+//! A copy is kept only where the connection can tell when it goes stale
+//! ([`SchemaStamp`]): on a native file, by SQLite's `schema_version`, which
+//! a change on any connection moves; on a Durable Object's or an actor's
+//! own SQL, whose every handle is in this process, by the changes noted
+//! below. A store drops its copy before SQL that may change its schema
+//! (`CREATE`, `ALTER`, `DROP`; a `CREATE ... IF NOT EXISTS` of an object
+//! it already lists changes nothing), and after a rollback
+//! ([`crate::values::rollbacks`]).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::options::Error;
-use crate::storage::{SqlConnection, Storage};
+use crate::storage::{SchemaStamp, SqlConnection, Storage};
 use crate::values::storage;
 
 /// One row of `sqlite_master`.
@@ -69,11 +73,27 @@ impl Master {
     }
 }
 
-thread_local! {
-    /// By store ([`Storage::key`]): its schema objects, and its rollback
-    /// count when they were read.
-    static MASTERS: RefCell<HashMap<usize, (u64, Master)>> = RefCell::default();
+/// When a kept copy was read, to tell whether it still holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadAt {
+    rollbacks: u64,
+    stamp: SchemaStamp,
+    /// [`SCHEMA_CHANGES`] then, for a [`SchemaStamp::Process`] store.
+    changes: u64,
 }
+
+thread_local! {
+    /// By store ([`Storage::key`]): its schema objects, and when they were
+    /// read.
+    static MASTERS: RefCell<HashMap<usize, (ReadAt, Master)>> = RefCell::default();
+}
+
+/// Schema changes any store in this process noted ([`note_sql`]). A
+/// [`SchemaStamp::Process`] store shares its database with the other
+/// handles on it (a Durable Object's reader, a host's own registry), so
+/// a change through any of them makes every such copy stale; a store of
+/// another database only reads its copy again.
+static SCHEMA_CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// Answer `f` from `conn`'s schema objects, reading `sqlite_master` only
 /// when no current copy is kept.
@@ -82,67 +102,100 @@ pub(crate) async fn with_master<Driver: SqlConnection, T>(
     f: impl FnOnce(&Master) -> T,
 ) -> Result<T, Error> {
     let key = conn.key();
-    let at = crate::values::rollbacks(conn);
-    let current = MASTERS
-        .try_with(|masters| {
-            masters
-                .borrow()
-                .get(&key)
-                .is_some_and(|(since, _)| *since == at)
-        })
-        .unwrap_or(false);
-    if !current {
-        let objects: Vec<SchemaObject> = (async {
-            let mut statement =
-                conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master", false)?;
-            {
-                statement
-                    .query_map([], |row| {
-                        Ok(SchemaObject {
-                            kind: row.get(0)?,
-                            name: row.get(1)?,
-                            table: row.get(2)?,
-                            sql: row.get(3)?,
-                        })
-                    })
-                    .await?
-                    .collect::<_>()
-                    .await
-            }
-        })
-        .await
-        .map_err(storage)?;
-        let mut master = Some(Master { objects });
-        let _ = MASTERS.try_with(|masters| {
-            masters
-                .borrow_mut()
-                .insert(key, (at, master.take().expect("read once")));
-        });
-        if let Some(master) = master {
-            // The thread is exiting: answer from this read, keep nothing.
-            return Ok(f(&master));
-        }
+    let at = ReadAt {
+        rollbacks: crate::values::rollbacks(conn),
+        stamp: conn.schema_stamp(),
+        changes: SCHEMA_CHANGES.load(Ordering::Acquire),
+    };
+    let keeps = match at.stamp {
+        SchemaStamp::Version(_) | SchemaStamp::Process => true,
+        SchemaStamp::Unknown => false,
+    };
+    let current = |kept: &ReadAt| match at.stamp {
+        // The file's own counter covers every connection: changes noted
+        // by unrelated stores don't matter.
+        SchemaStamp::Version(_) => kept.rollbacks == at.rollbacks && kept.stamp == at.stamp,
+        SchemaStamp::Process => *kept == at,
+        SchemaStamp::Unknown => false,
+    };
+    let fresh = keeps
+        && MASTERS
+            .try_with(|masters| {
+                masters
+                    .borrow()
+                    .get(&key)
+                    .is_some_and(|(kept, _)| current(kept))
+            })
+            .unwrap_or(false);
+    if fresh {
+        return MASTERS
+            .try_with(|masters| f(&masters.borrow()[&key].1))
+            .map_err(|_| closing());
     }
-    MASTERS
-        .try_with(|masters| f(&masters.borrow()[&key].1))
-        .map_err(|_| Error::new(crate::options::ErrorCode::Storage, "store is closing"))
+    let objects: Vec<SchemaObject> = (async {
+        let mut statement =
+            conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master", false)?;
+        {
+            statement
+                .query_map([], |row| {
+                    Ok(SchemaObject {
+                        kind: row.get(0)?,
+                        name: row.get(1)?,
+                        table: row.get(2)?,
+                        sql: row.get(3)?,
+                    })
+                })
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
+    let master = Master { objects };
+    if !keeps {
+        return Ok(f(&master));
+    }
+    let mut master = Some(master);
+    let _ = MASTERS.try_with(|masters| {
+        masters
+            .borrow_mut()
+            .insert(key, (at, master.take().expect("read once")));
+    });
+    match master {
+        // The thread is exiting: answer from this read, keep nothing.
+        Some(master) => Ok(f(&master)),
+        None => MASTERS
+            .try_with(|masters| f(&masters.borrow()[&key].1))
+            .map_err(|_| closing()),
+    }
 }
 
-/// `sql` is about to run on the store keyed `key`: drop its copy if `sql`
-/// may change the schema.
+fn closing() -> Error {
+    Error::new(crate::options::ErrorCode::Storage, "store is closing")
+}
+
+/// `sql` is about to run on the store keyed `key`: if it may change the
+/// schema, drop that store's copy and count a change ([`SCHEMA_CHANGES`]).
 pub(crate) fn note_sql(key: usize, sql: &str) {
     if !mentions_ddl(sql) {
         return;
     }
-    let _ = MASTERS.try_with(|masters| {
-        let mut masters = masters.borrow_mut();
-        if masters
-            .get(&key)
-            .is_some_and(|(_, master)| changes_schema(sql, master))
-        {
-            masters.remove(&key);
-        }
-    });
+    let changes = MASTERS
+        .try_with(|masters| {
+            let mut masters = masters.borrow_mut();
+            let changes = masters
+                .get(&key)
+                .is_none_or(|(_, master)| changes_schema(sql, master));
+            if changes {
+                masters.remove(&key);
+            }
+            changes
+        })
+        .unwrap_or(true);
+    if changes {
+        SCHEMA_CHANGES.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// Drop the store's copy as it closes.
@@ -305,6 +358,27 @@ mod tests {
 
     fn changes(sql: &str, names: &[&str]) -> bool {
         mentions_ddl(sql) && changes_schema(sql, &master(names))
+    }
+
+    /// A copy one connection keeps sees a table another connection to the
+    /// file creates after it was read (a host's reader beside the store's
+    /// writer): SQLite's `schema_version` moves for both.
+    #[test]
+    fn a_copy_sees_a_table_another_connection_creates() {
+        let dir = std::env::temp_dir().join(format!("jazz-master-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let writer = Storage::open(&path).unwrap();
+        let reader = Storage::open(&path).unwrap();
+        let has = |conn: &Storage| {
+            crate::options::block_on(with_master(conn, |master| master.has_table("t"))).unwrap()
+        };
+        assert!(!has(&reader));
+        crate::options::block_on(writer.execute_batch("CREATE TABLE t (a)")).unwrap();
+        assert!(has(&reader), "the reader's copy went stale");
+        assert!(has(&writer));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
