@@ -1249,6 +1249,15 @@ impl Encryption {
         if op == "recoveryWithdraw" {
             // The caller stopped waiting: what the loop has not started
             // stays undone, as when a caller times out before asking.
+            //
+            // This withdraws every handed recovery, not only the caller's.
+            // That is fine: the host hands over at most one at a time (its
+            // start-up verification is one attempt shared by every caller,
+            // and it withdraws only when that attempt's deadline passes,
+            // before a new attempt can hand over another). Each recovery
+            // withdrawn answers `closed`, as its sender is dropped, so none
+            // is left waiting; none has run, so nothing is undone, and a
+            // later start asks for the secret again.
             self.handed.borrow_mut().clear();
             return Ok(Value::Null);
         }
