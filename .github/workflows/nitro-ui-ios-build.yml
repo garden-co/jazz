@@ -73,3 +73,38 @@ jobs:
         if: always() && steps.deps.outcome == 'success'
         working-directory: crates/jazz-nitro-ui
         run: pnpm typecheck
+      - name: Run the release build on an iOS 27 simulator
+        id: sim
+        working-directory: examples/todo-client-localfirst-nitro-ui
+        run: |
+          set -euo pipefail
+          runtime="$(xcrun simctl list runtimes -j | jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable and (.version | startswith("27")))][0].identifier')"
+          devtype="$(xcrun simctl list devicetypes -j | jq -r '[.devicetypes[] | select(.name | test("^iPhone [0-9]+$"))] | last | .identifier')"
+          echo "::notice::Simulator $devtype on $runtime"
+          udid="$(xcrun simctl create jazz-nitro-ui "$devtype" "$runtime")"
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          # Builds Release (JS bundled, no dev server), installs and launches.
+          pnpm exec nitro-ui ios --device "$udid" --release
+          sleep 30
+          mkdir -p "$RUNNER_TEMP/sim"
+          xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/sim/after-launch.png"
+          xcrun simctl spawn "$udid" log show --last 3m --style compact \
+            --predicate 'process == "NitroUI"' > "$RUNNER_TEMP/sim/app.log" || true
+          grep -iE "jazz|error|exception|fatal" "$RUNNER_TEMP/sim/app.log" | tail -60 || true
+          if xcrun simctl spawn "$udid" launchctl list | grep -q "UIKitApplication:"; then
+            xcrun simctl spawn "$udid" launchctl list | grep "UIKitApplication:" || true
+            echo "::notice::App still running 30s after launch"
+          else
+            echo "::error::App is not running 30s after launch"
+            ls ~/Library/Logs/DiagnosticReports/ | grep -i nitro && cp ~/Library/Logs/DiagnosticReports/*NitroUI* "$RUNNER_TEMP/sim/" || true
+            exit 1
+          fi
+      - name: Upload the simulator screenshot and logs
+        if: always() && steps.sim.outcome != 'skipped'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: nitro-ui-ios-simulator
+          path: ${{ runner.temp }}/sim
+          if-no-files-found: ignore
