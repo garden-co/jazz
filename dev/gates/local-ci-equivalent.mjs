@@ -412,6 +412,14 @@ export const ciPartitions = Object.freeze({
       "-lc",
       "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --lib --test slh_dsa",
     ]),
+    command("jazz-e2ee X-Wing vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test xwing",
+    ]),
+    command("jazz-e2ee composite signature vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test composite_signature",
+    ]),
     // Run jazz-core's integration tests without the client encryption hooks,
     // which the workspace run above unifies on through its binding crates.
     command("jazz-core integration tests without e2ee-client", "node", [
