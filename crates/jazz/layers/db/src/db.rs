@@ -1333,6 +1333,7 @@ pub fn take_vm_steps_for_test() -> u64 {
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
     static SCHEMA_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCHEMA_PRAGMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Tests: note that `sql` is about to run, keeping it when it reads
@@ -1343,6 +1344,17 @@ pub(crate) fn note_statement_for_test(sql: &str) {
     if sql.contains("sqlite_master") {
         let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
     }
+    if sql.starts_with("PRAGMA main.") {
+        let _ = SCHEMA_PRAGMAS.try_with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// Tests only: how many schema pragmas ([`crate::schema_objects`]) this
+/// thread prepared since the last call. They read no stored row, so they
+/// cost a statement each but no billed rows.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_schema_pragmas_for_test() -> usize {
+    SCHEMA_PRAGMAS.with(|n| n.replace(0))
 }
 
 /// Tests only: the statements reading `sqlite_master` that this thread

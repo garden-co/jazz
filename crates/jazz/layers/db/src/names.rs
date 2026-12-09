@@ -628,17 +628,22 @@ impl Names {
         // Index DDL is idempotent on reopen, but an index on another table
         // must never satisfy it, including indexes added by later schemas.
         for table in schema.tables.values() {
+            // A catalogue-owned table's own indexes, asked once for all of
+            // its indexes: on reopen every index is found here.
+            let own = if owned.contains(&table.stored) && !table.indexes.is_empty() {
+                crate::schema_objects::indexes_of(conn, &table.stored).await?
+            } else {
+                Vec::new()
+            };
             for index in &table.indexes {
                 let name = table.index_name(index);
-                if !crate::schema_objects::has_object(conn, &name).await? {
+                if own
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
                     continue;
                 }
-                let own_index = owned.contains(&table.stored)
-                    && crate::schema_objects::indexes_of(conn, &table.stored)
-                        .await?
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(&name));
-                if !own_index {
+                if crate::schema_objects::has_object(conn, &name).await? {
                     return Err(schema_error(format!(
                         "Cannot create Jazz index {name}: SQLite object {name} already exists outside its catalogue-owned table",
                     )));

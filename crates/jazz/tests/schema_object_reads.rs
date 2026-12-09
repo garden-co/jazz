@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, InsertOptions, OriginWrite, ReadOpts, ReadTier,
-    UpdateOptions, WriteIdentity, block_on, take_schema_reads_for_test,
+    UpdateOptions, WriteIdentity, block_on, take_schema_pragmas_for_test,
+    take_schema_reads_for_test,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
@@ -129,6 +130,8 @@ struct Costs {
     objects: i64,
     fresh_open: Vec<String>,
     reopen: Vec<String>,
+    /// Schema pragmas the reopen asked: no rows billed, recorded only.
+    reopen_pragmas: usize,
     thin_writes: Vec<String>,
     served_reads: Vec<String>,
 }
@@ -155,8 +158,10 @@ fn measure(tables: usize) -> Costs {
     costs.objects = schema_objects(&path);
 
     take_schema_reads_for_test();
+    take_schema_pragmas_for_test();
     let core = open_core(tables, &path);
     costs.reopen = take_schema_reads_for_test();
+    costs.reopen_pragmas = take_schema_pragmas_for_test();
 
     for seq in 1..=WRITES {
         thin_update(&core, seq);
@@ -246,6 +251,10 @@ fn a_core_reads_sqlite_master_a_fixed_number_of_times() {
         eprintln!("{tables} tables, {} schema objects", costs.objects);
         report("fresh open", costs.objects, &costs.fresh_open);
         report("reopen", costs.objects, &costs.reopen);
+        eprintln!(
+            "  reopen: {} schema pragmas (no rows)",
+            costs.reopen_pragmas
+        );
         report("thin writes", costs.objects, &costs.thin_writes);
         report("served reads", costs.objects, &costs.served_reads);
     }
