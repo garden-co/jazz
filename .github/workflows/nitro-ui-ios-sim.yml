@@ -126,8 +126,9 @@ jobs:
             --predicate 'process == "NitroUI"' > "$RUNNER_TEMP/sim/app.log" || true
           grep -E "JAZZPROBE" "$RUNNER_TEMP/sim/app.log" || true
           grep -iE "jazz|error|exception|fatal" "$RUNNER_TEMP/sim/app.log" | tail -60 || true
-          if xcrun simctl spawn "$udid" launchctl list | grep -q "UIKitApplication:"; then
-            xcrun simctl spawn "$udid" launchctl list | grep "UIKitApplication:" || true
+          # Not `| grep -q`: with pipefail, launchctl's SIGPIPE fails the check.
+          services="$(xcrun simctl spawn "$udid" launchctl list)"
+          if grep "com.example.todonitroui" <<<"$services"; then
             echo "::notice::App still running 30s after launch"
           else
             echo "::error::App is not running 30s after launch"
