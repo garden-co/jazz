@@ -546,6 +546,20 @@ impl NativeRelay {
         })
     }
 
+    /// Whether the relay's database knows its upstream sends the
+    /// encryption stage, and whether it holds one.
+    #[cfg(test)]
+    pub(crate) fn encryption_stage_heard(&self) -> (Option<bool>, bool) {
+        self.run(|worker| {
+            let db = &worker.persistent.db;
+            Ok((
+                db.upstream_sends_encryption_stage(),
+                db.encryption_stage().is_some(),
+            ))
+        })
+        .unwrap()
+    }
+
     /// Frames between the relay and its host-carried upstream. Connecting it
     /// is the host's choice: a relay with a socket worker never uses it.
     pub fn wire(&self) -> Result<NativeRelayWire, RelayError> {
@@ -611,7 +625,24 @@ impl NativeRelay {
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(u64, NativeRelayWire), RelayError> {
-        self.run(move |worker| Ok(worker.begin_socket_upstream(features)))
+        self.run(move |worker| Ok(worker.begin_socket_upstream(Some(features))))
+    }
+
+    /// The features the host negotiated with the server on the upstream it
+    /// carries ([`Self::wire`]). Until it reports them they are unknown, and
+    /// the relay tells its clients no encryption stage it has not heard.
+    pub fn set_upstream_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), RelayError> {
+        self.run(move |worker| {
+            worker.host_upstream();
+            if let Some(upstream) = &worker.upstream {
+                upstream.link.set_features(features);
+            }
+            worker.persistent_dirty.set(true);
+            Ok(())
+        })
     }
 
     fn retire_socket_upstream(&self, generation: u64) -> Result<(), RelayError> {
@@ -1566,9 +1597,12 @@ impl RelayWorker {
 
     /// Connect the relay's upstream through a fresh host-carried wire,
     /// replacing any earlier connection.
+    /// `features` are what the server negotiated, or `None` while the host
+    /// carrying the connection has not reported them: until then they are
+    /// unknown.
     fn begin_socket_upstream(
         &mut self,
-        features: jazz::wire::WireFeatures,
+        features: Option<jazz::wire::WireFeatures>,
     ) -> (u64, NativeRelayWire) {
         self.refusal = None;
         if let Some(mut previous) = self.upstream.take() {
@@ -1578,7 +1612,9 @@ impl RelayWorker {
         self.generation += 1;
         let link = self.persistent.connect_upstream();
         // What the server negotiated it can take (jazz#5806).
-        link.set_features(features);
+        if let Some(features) = features {
+            link.set_features(features);
+        }
         let wire = NativeRelayWire::default();
         self.upstream = Some(UpstreamConnection {
             generation: self.generation,
@@ -1609,10 +1645,11 @@ impl RelayWorker {
     fn host_upstream(&mut self) -> NativeRelayWire {
         match &self.upstream {
             Some(upstream) => upstream.wire.clone(),
-            // The host negotiates this wire's features itself and does not
-            // report them yet: none, so branch-read serializable commits are
-            // refused here rather than validated as root reads.
-            None => self.begin_socket_upstream(jazz::wire::FEATURE_NONE).1,
+            // The host negotiates this wire's features itself: unknown until
+            // it reports them ([`NativeRelay::set_upstream_features`]), so
+            // branch-read serializable commits are refused here rather than
+            // validated as root reads, and no encryption stage is told.
+            None => self.begin_socket_upstream(None).1,
         }
     }
 
