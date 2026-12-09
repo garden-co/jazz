@@ -1333,13 +1333,64 @@ pub fn take_vm_steps_for_test() -> u64 {
     VM_STEPS.with(|cell| cell.replace(0))
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: how many statements this thread prepared since the last
+/// call, then zero.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_statements_for_test() -> u64 {
+    STATEMENTS.with(|n| n.replace(0))
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static SCHEMA_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCHEMA_PRAGMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: note that `sql` is about to run, keeping it when it reads
+/// `sqlite_master`. SQLite has no index on that table, so each such
+/// statement visits every schema object; a Durable Object bills each row.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn note_statement_for_test(sql: &str) {
+    STATEMENTS.with(|n| n.set(n.get() + 1));
+    if sql.contains("sqlite_master") {
+        let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
+    }
+    if sql.contains("FROM pragma_") {
+        let _ = SCHEMA_PRAGMAS.try_with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// Tests only: how many schema pragmas ([`crate::schema_objects`]) this
+/// thread prepared since the last call. They read no stored row: a
+/// Durable Object bills only the rows each returns (0 or 1 for a name).
+#[cfg(any(test, feature = "testing"))]
+pub fn take_schema_pragmas_for_test() -> usize {
+    SCHEMA_PRAGMAS.with(|n| n.replace(0))
+}
+
+/// Tests only: the statements reading `sqlite_master` that this thread
+/// prepared since the last call, then none. Each one visits every row of
+/// `sqlite_master`, so a test can bound the schema rows an operation reads
+/// by the number of statements, whatever the schema's size.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_schema_reads_for_test() -> Vec<String> {
+    SCHEMA_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
+}
+
 /// The application tables a store holds, by their stored columns.
 async fn stored_schema<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     jazz: &JazzSchema,
     names: &BTreeSet<String>,
+    triggers: &[crate::schema_objects::Trigger],
 ) -> Result<Schema, Error> {
     let mut tables = BTreeMap::new();
+    let large = crate::large::stored_large_columns(triggers, names)?;
     for name in names {
         let columns: Vec<String> = (async {
             let mut statement =
@@ -1371,9 +1422,9 @@ async fn stored_schema<Driver: SqlConnection + Send>(
         // A large-capable column is one the large-value refcount triggers
         // watch (`large::triggers`): its kind comes from the schemas unioned
         // in.
-        let large = crate::large::stored_large_columns(conn, name).await?;
+        let large = large.get(name);
         for column in &mut table.columns {
-            if large.contains(&column.stored) {
+            if large.is_some_and(|large| large.contains(&column.stored)) {
                 column.ty = ValueType::Nullable(Box::new(ValueType::String));
             }
         }
@@ -2164,6 +2215,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
         let mut deferred = None;
+        let mut triggers = None;
         let physical = if fresh {
             let mut physical = Schema {
                 tables: BTreeMap::new(),
@@ -2191,7 +2243,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // store's union grew: the opening schema is not always the
             // newest (a server core reopens under its genesis while later
             // versions' tables and columns take writes, #4769).
-            let mut physical = stored_schema(&conn, &config.schema, &owned_tables).await?;
+            // The store's triggers, read once (`sqlite_master` has no
+            // index): their large-value column lists here, and below the
+            // commit seq's, which only `commit_seq::recover` creates.
+            let read = crate::schema_objects::triggers(&conn).await?;
+            let mut physical = stored_schema(&conn, &config.schema, &owned_tables, &read).await?;
+            triggers = Some(read);
             let mut ddl = String::new();
             for (version, earlier) in &admitted {
                 if *version == config.schema.version_id() {
@@ -2214,13 +2271,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
-        let withheld: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_jazz_withheld'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let withheld = i64::from(crate::schema_objects::has_table(&conn, "_jazz_withheld").await?);
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
@@ -2230,6 +2281,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             &conn,
             physical.tables.keys().filter(|_| deferred.is_none()),
             crate::commit_seq::Cover::Read,
+            triggers.as_deref(),
         )
         .await?;
         let seq = recovered.seq;
@@ -5462,6 +5514,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             &self.conn,
             self.physical().tables.keys(),
             crate::commit_seq::Cover::Write,
+            None,
         )
         .await?;
         #[cfg(any(test, feature = "testing"))]

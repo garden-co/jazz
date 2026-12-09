@@ -173,6 +173,38 @@ test("a throwing tick waits for the core back-off or the idle interval", async (
   assert.equal(fixture.alarmAt(), 14_000);
 });
 
+test("a tick and a back-off that both throw are logged and still leave an alarm", async (t) => {
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  const fixture = retryingHost(t);
+  fixture.core.tick = () => {
+    throw new Error("tick failed");
+  };
+  fixture.core.nextTickMs = () => {
+    throw new Error("back-off unreadable");
+  };
+  await fixture.request(10_000);
+
+  // The idle interval, not no alarm at all: nothing else would wake it.
+  assert.equal(fixture.alarmAt(), 11_000);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /tick failed/);
+  assert.match(errors[1], /back-off unreadable/);
+});
+
+test("a flush whose back-off throws after a good tick still leaves an alarm", async (t) => {
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  const fixture = retryingHost(t);
+  fixture.core.nextTickMs = () => {
+    throw new Error("back-off unreadable");
+  };
+  await fixture.request(10_000);
+
+  assert.equal(fixture.alarmAt(), 11_000);
+  assert.match(errors.join("\n"), /back-off unreadable/);
+});
+
 test("a reloaded object keeps the earlier alarm its previous load stored", async (t) => {
   const fixture = retryingHost(t, { storedAlarm: 10_500 });
   await fixture.request(10_000);
@@ -188,4 +220,86 @@ test("a reloaded object keeps the earlier alarm its previous load stored", async
   assert.deepEqual(fixture.attempts, [10_000, 11_000, 13_000]);
   assert.equal(fixture.indexed(), true);
   assert.equal(fixture.alarmAt(), undefined);
+});
+
+test("an alarm whose back-off throws still leaves an alarm", async (t) => {
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+  const fixture = retryingHost(t);
+  await fixture.request(10_000);
+  assert.equal(fixture.alarmAt(), 11_000);
+  fixture.core.nextTickMs = () => {
+    throw new Error("back-off unreadable");
+  };
+
+  await fixture.fireAlarm(10_500);
+  assert.equal(fixture.alarmAt(), 11_500, "the idle interval");
+  assert.match(errors.join("\n"), /back-off unreadable/);
+});
+
+test("a core dropped by a trap in its back-off is not called again", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const callsAfterDrop = [];
+  const cores = [];
+  const openCore = () => {
+    let dropped = false;
+    const core = {
+      authorize() {},
+      http: () => ({ status: 204, contentType: "" }),
+      tick() {},
+      output: () => ({ batches: [], ended: false }),
+      wantsTick: () => false,
+      nextTickMs() {
+        if (cores.length === 1) throw new WebAssembly.RuntimeError("unreachable");
+        return undefined;
+      },
+      nextChunkPullTickMs() {},
+      __destroy_into_raw() {
+        dropped = true;
+      },
+    };
+    const guarded = new Proxy(core, {
+      get(target, name) {
+        if (dropped && typeof target[name] === "function") {
+          return () => {
+            callsAfterDrop.push(name);
+            throw new WebAssembly.RuntimeError("the instance trapped");
+          };
+        }
+        return target[name];
+      },
+    });
+    cores.push(guarded);
+    return guarded;
+  };
+  const Host = jazzCoreClass(
+    {
+      DurableObjectCore: { open: openCore, idleTickMs: () => 1_000 },
+      reinstantiate() {},
+    },
+    "sqlite",
+  );
+  let loaded;
+  const host = new Host(
+    {
+      getWebSockets: () => [],
+      blockConcurrencyWhile(callback) {
+        loaded = callback();
+        return loaded;
+      },
+      storage: { getAlarm: async () => null, setAlarm() {} },
+    },
+    { JAZZ_CORE_SECRET: "test" },
+  );
+  await loaded;
+  const request = () => host.fetch(new Request("http://core/apps/test/admin/migrations/graph"));
+
+  assert.equal((await request()).status, 204);
+  assert.equal(host.core, null, "the trap dropped the core");
+  assert.deepEqual(callsAfterDrop, []);
+
+  assert.equal((await request()).status, 204);
+  assert.equal(cores.length, 2, "the next request opened a new core");
+  assert.equal(host.core, cores[1]);
+  assert.deepEqual(callsAfterDrop, []);
 });

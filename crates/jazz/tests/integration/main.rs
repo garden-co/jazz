@@ -241,6 +241,8 @@ mod required_relation_policies;
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
 mod schema_activation;
+#[path = "../schema_object_reads.rs"]
+mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
 #[path = "../serializable_relay.rs"]
@@ -283,6 +285,8 @@ mod streaming_upload_ownership;
 mod structured_result_tree;
 #[path = "../subscription_backlog.rs"]
 mod subscription_backlog;
+#[path = "../subscription_cost.rs"]
+mod subscription_cost;
 #[path = "../subscription_scope_sharing.rs"]
 mod subscription_scope_sharing;
 #[path = "../sync_access_loss.rs"]

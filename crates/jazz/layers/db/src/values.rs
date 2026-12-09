@@ -55,7 +55,7 @@ thread_local! {
 }
 
 /// A store's key in [`TAG_UNDO`] ([`Storage::key`]).
-fn undo_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
+fn undo_key<Driver: SqlConnection>(conn: &Storage<Driver>) -> usize {
     conn.key()
 }
 
@@ -64,6 +64,15 @@ fn undo_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
 pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
     let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
     let _ = ROLLBACKS.try_with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
+}
+
+/// Whether `conn` holds Jazz table `name`, asked through
+/// `pragma_table_list` ([`crate::schema_objects`]), which reads no stored row.
+pub(crate) async fn has_jazz_table<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    name: &'static str,
+) -> Result<bool, Error> {
+    crate::schema_objects::has_table(conn, name).await
 }
 
 thread_local! {
@@ -76,7 +85,7 @@ thread_local! {
 /// How many rollbacks `conn` has seen (see [`ROLLBACKS`]); `u64::MAX`
 /// once the thread is exiting (its count is gone), so a cache that noted
 /// a real count before then no longer matches.
-pub(crate) fn rollbacks<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> u64 {
+pub(crate) fn rollbacks<Driver: SqlConnection>(conn: &Storage<Driver>) -> u64 {
     ROLLBACKS
         .try_with(|rollbacks| {
             rollbacks

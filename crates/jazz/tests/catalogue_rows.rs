@@ -572,3 +572,38 @@ fn a_non_finite_double_is_refused_when_written() {
     }
     assert_eq!(db.catalogue().unwrap(), before);
 }
+
+/// A host's read-only reader beside the store's writer sees a bundle the
+/// writer publishes after the reader first read the catalogue, before the
+/// catalogue tables existed:
+///
+/// ```text
+/// reader ──catalogue: no bundles──► writer ──apply_catalogue──► reader: 1 bundle
+/// ```
+#[test]
+fn a_reader_sees_bundles_published_after_its_first_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let schema = notes("text");
+    let hash = SchemaHash::compute(&schema);
+    let db = open_at(compile_schema(&schema), &path);
+    let reader = jazz::host::HostReader::open(&path, None).unwrap();
+    assert!(reader.catalogue().unwrap().bundles.is_empty());
+    let perms: jazz::catalogue::Permissions = [(TableName::new("notes"), TablePolicies::new())]
+        .into_iter()
+        .collect();
+    block_on(db.apply_catalogue(CatalogueChange {
+        put: CataloguePut {
+            bundles: vec![(hash, perms, 1)],
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(db.catalogue().unwrap().bundles.len(), 1, "writer sees it");
+    assert_eq!(
+        reader.catalogue().unwrap().bundles.len(),
+        1,
+        "reader sees it"
+    );
+}

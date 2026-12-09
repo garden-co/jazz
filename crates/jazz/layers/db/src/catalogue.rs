@@ -447,13 +447,7 @@ pub(crate) async fn put(
 }
 
 async fn has_bundles(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
-    conn.cached_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_bundles'",
-        [],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+    crate::values::has_jazz_table(conn, "_jazz_bundles").await
 }
 
 /// Whether this store has published any permissions bundle: its app is
@@ -530,14 +524,12 @@ pub(crate) async fn bundle<Driver: SqlConnection + Send>(
 }
 
 async fn exists(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
-    conn.cached_row(
-        "SELECT count(*) = 3 FROM sqlite_master WHERE type = 'table' \
-         AND name IN ('_jazz_schemas', '_jazz_lenses', '_jazz_permissions')",
-        [],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+    for table in ["_jazz_schemas", "_jazz_lenses", "_jazz_permissions"] {
+        if !crate::values::has_jazz_table(conn, table).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The policies of every permissions revision and published bundle the
@@ -584,13 +576,7 @@ pub(crate) async fn read(conn: &Storage<impl SqlConnection>) -> Result<Catalogue
     if !exists(conn).await? {
         return Ok(rows);
     }
-    let has_versions: bool = conn
-        .cached_row(
-            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_versions'",
-            [],
-            |r| r.get(0),
-        )
-        .await.map_err(storage)?;
+    let has_versions = crate::values::has_jazz_table(conn, "_jazz_versions").await?;
     let sql = if has_versions {
         "SELECT s.hash, v.version, s.published_at, s.def, v.n FROM _jazz_schemas s \
          LEFT JOIN _jazz_versions v ON v.n = s.n ORDER BY s.hash"
@@ -934,4 +920,39 @@ pub(crate) async fn activated_seq<Driver: SqlConnection + Send>(
     .optional()
     .map(|seq| seq.map(|seq| seq as u64))
     .map_err(storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::block_on;
+
+    /// Alice's first bundle deploy creates `_jazz_bundles` and reads it
+    /// back, then fails and rolls back, taking the table with it. Her
+    /// store must not answer later bundle reads from the table it saw in
+    /// that deploy: it is gone, so they find no bundle rather than fail
+    /// with "no such table".
+    ///
+    /// A unit test: whether a catalogue table exists is kept per
+    /// connection, below any public call, and no public call fails a
+    /// deploy after the store has read its new bundles table, so this
+    /// drives a scope on the connection and returns an error from it.
+    ///
+    /// ```text
+    /// scope: CREATE _jazz_bundles, read bundles (table seen), roll back
+    /// read bundles -> none, no error
+    /// ```
+    #[test]
+    fn a_bundles_table_seen_in_a_rolled_back_deploy_is_not_kept() {
+        let conn = Storage::open_in_memory().unwrap();
+        let undone = block_on(conn.db_scope("deploy", async || {
+            conn.execute_batch(BUNDLES_DDL).await.map_err(storage)?;
+            assert!(!serves_bundles(&conn).await?, "no bundle yet");
+            Err::<(), _>(Error::new(ErrorCode::Storage, "the deploy fails"))
+        }));
+        assert!(undone.is_err());
+
+        assert!(!block_on(serves_bundles(&conn)).expect("no bundles table"));
+        assert!(block_on(bundle_ids(&conn)).unwrap().is_empty());
+    }
 }

@@ -54,6 +54,7 @@ pub mod link;
 pub(crate) mod merge;
 pub mod names;
 pub mod options;
+pub(crate) mod schema_objects;
 pub mod slow;
 #[cfg(feature = "sql-trace")]
 mod sql_trace;

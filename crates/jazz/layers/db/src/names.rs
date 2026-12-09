@@ -8,7 +8,6 @@
 //! (`_jazz_names`), so a reopened store and its old-version views find the
 //! same columns again.
 
-use crate::storage::OptionalExtension;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -604,6 +603,10 @@ impl Names {
         schema: &Schema,
     ) -> Result<(), Error> {
         let owned = self.stored_tables();
+        // Each name is asked through pragmas, which read no stored row
+        // (`sqlite_master` has no index: a lookup there visits every
+        // object). Names match as SQLite matches identifiers, ASCII case
+        // folded.
         for table in schema
             .tables
             .values()
@@ -614,16 +617,8 @@ impl Names {
                 &format!("{}__h", table.stored),
                 &format!("{}__by_clock", table.stored),
             ] {
-                let existing: Option<String> = conn
-                    .query_row(
-                        "SELECT name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [name],
-                        |row| row.get(0),
-                    )
-                    .await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some(existing) = existing {
+                if crate::schema_objects::has_object(conn, name).await? {
+                    let existing = crate::schema_objects::spelling(conn, name).await?;
                     return Err(schema_error(format!(
                         "Cannot create Jazz table {}: SQLite object {existing} already exists outside Jazz's schema catalogue",
                         table.stored
@@ -634,21 +629,23 @@ impl Names {
         // Index DDL is idempotent on reopen, but an index on another table
         // must never satisfy it, including indexes added by later schemas.
         for table in schema.tables.values() {
+            // A catalogue-owned table's own indexes, asked once for all of
+            // its indexes: on reopen every index is found here.
+            let own = if owned.contains(&table.stored) && !table.indexes.is_empty() {
+                crate::schema_objects::indexes_of(conn, &table.stored).await?
+            } else {
+                Vec::new()
+            };
             for index in &table.indexes {
                 let name = table.index_name(index);
-                let existing: Option<(String, String, String)> = conn
-                    .query_row(
-                        "SELECT name, type, tbl_name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [&name],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    ).await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some((existing, kind, owner)) = existing
-                    && !(owned.contains(&table.stored)
-                        && kind == "index"
-                        && owner.eq_ignore_ascii_case(&table.stored))
+                if own
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
                 {
+                    continue;
+                }
+                if crate::schema_objects::has_object(conn, &name).await? {
+                    let existing = crate::schema_objects::spelling(conn, &name).await?;
                     return Err(schema_error(format!(
                         "Cannot create Jazz index {name}: SQLite object {existing} already exists outside its catalogue-owned table",
                     )));
@@ -1496,13 +1493,7 @@ async fn table_exists<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     name: &str,
 ) -> Result<bool, Error> {
-    conn.query_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE name = ?1",
-        [name],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+    crate::schema_objects::has_object(conn, name).await
 }
 
 async fn ddl_default<Driver: SqlConnection + Send>(
