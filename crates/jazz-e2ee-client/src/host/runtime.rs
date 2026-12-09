@@ -167,6 +167,23 @@ impl RuntimeBuilder {
         id.parse().is_ok_and(|id| self.store.reply(id, ok, payload))
     }
 
+    /// [`Self::take_requests`], each request's bytes beside its text.
+    pub fn take_requests_with_bytes(&self) -> Vec<(String, Option<Zeroizing<Vec<u8>>>)> {
+        self.store.take_requests_with_bytes()
+    }
+
+    /// [`Self::reply`], with byte arrays beside the payload.
+    pub fn reply_with_bytes(
+        &self,
+        id: &str,
+        ok: bool,
+        payload: &str,
+        attached: Vec<Zeroizing<Vec<u8>>>,
+    ) -> bool {
+        id.parse()
+            .is_ok_and(|id| self.store.reply_with_bytes(id, ok, payload, attached))
+    }
+
     pub fn drive(&self, settle: impl FnOnce()) {
         let announced = self.store.announced_deadline();
         self.store.check_clock();

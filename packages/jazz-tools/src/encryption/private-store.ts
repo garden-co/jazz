@@ -120,10 +120,18 @@ export interface StoreTarget {
   takeStoreRequests(): string[];
   /** `false`: no such request is outstanding, and the answer was dropped. */
   replyStore(id: string, ok: boolean, payload: string): boolean;
+  /**
+   * Like `takeStoreRequests`, each request's bytes beside its text: the text,
+   * then the bytes or `null`. A request with bytes names their field in
+   * `attached`. Used with `replyStoreWithBytes`, when a target has both.
+   */
+  takeStoreRequestsWithBytes?(): (string | Uint8Array | null)[];
+  /** Like `replyStore`; a number in `payload` where bytes belong is an index into `bytes`. */
+  replyStoreWithBytes?(id: string, ok: boolean, payload: string, bytes: Uint8Array[]): boolean;
 }
 
 // Without Buffer: this runs in browsers too.
-const encode = (bytes: Uint8Array) => {
+const encodeText = (bytes: Uint8Array) => {
   let binary = "";
   for (let at = 0; at < bytes.length; at += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
@@ -132,16 +140,33 @@ const encode = (bytes: Uint8Array) => {
 };
 const decode = (text: string) => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 
-type StoreRequest = Record<string, string | null> & { id: string; op: string };
+type StoreRequest = Record<string, string | null> & { id: string; op: string; attached?: string };
+/** The bytes a request carried beside its text, and where an answer's bytes go. */
+type Bytes = {
+  given?: Uint8Array;
+  /** The answer's byte arrays, when the target takes them beside the text. */
+  beside?: Uint8Array[];
+};
 type QueuedRequest = {
   request: StoreRequest;
+  bytes: Bytes;
   timer: ReturnType<typeof setTimeout>;
   expired: boolean;
   expire?: () => void;
 };
 
-async function answer(store: PrivateStore, request: StoreRequest): Promise<unknown> {
+async function answer(
+  store: PrivateStore,
+  request: StoreRequest,
+  { given, beside }: Bytes,
+): Promise<unknown> {
   const text = (name: string) => request[name] as string;
+  const bytesOf = (name: string) =>
+    request.attached === name && given ? given : decode(text(name));
+  // An index into the bytes beside the answer, or base64 in its text.
+  const encode = beside
+    ? (bytes: Uint8Array) => beside.push(bytes) - 1
+    : (bytes: Uint8Array) => encodeText(bytes);
   switch (request.op) {
     case "load": {
       const found = await store.load(text("scope"), text("doc"));
@@ -168,7 +193,7 @@ async function answer(store: PrivateStore, request: StoreRequest): Promise<unkno
           text("scope"),
           BigInt(text("incarnation")),
           text("doc"),
-          decode(text("bytes")),
+          bytesOf("bytes"),
           request.expected === null ? null : BigInt(text("expected")),
         )
       ).toString();
@@ -178,9 +203,9 @@ async function answer(store: PrivateStore, request: StoreRequest): Promise<unkno
       await store.delete(text("scope"));
       return null;
     case "protect":
-      return encode(await store.protect(decode(text("secret"))));
+      return encode(await store.protect(bytesOf("secret")));
     case "unprotect":
-      return encode(await store.unprotect(decode(text("blob"))));
+      return encode(await store.unprotect(bytesOf("blob")));
     default:
       throw new Error(`unknown private store request ${request.op}`);
   }
@@ -209,6 +234,12 @@ export function servePrivateStore(
   onStateChange?: (listener: () => void) => () => void;
 } {
   const queue: QueuedRequest[] = [];
+  // Bytes beside the texts spare large documents a base64 round trip.
+  const withBytes = !!(target.takeStoreRequestsWithBytes && target.replyStoreWithBytes);
+  const reply = (id: string, ok: boolean, payload: string, bytes: Bytes) =>
+    bytes.beside
+      ? target.replyStoreWithBytes!(id, ok, payload, bytes.beside)
+      : target.replyStore(id, ok, payload);
   const stop = new AbortController();
   const { signal } = stop;
   let running: Promise<void> | undefined;
@@ -218,12 +249,14 @@ export function servePrivateStore(
   let clock: ReturnType<typeof setTimeout> | undefined;
   const drain = async () => {
     for (let entry = queue.shift(); entry; entry = queue.shift()) {
-      const { request, timer } = entry;
+      const { request, timer, bytes } = entry;
       if (entry.expired) continue;
       try {
-        const payload = JSON.stringify(await untilExpired(answer(store, request), signal, entry));
+        const payload = JSON.stringify(
+          await untilExpired(answer(store, request, bytes), signal, entry),
+        );
         if (signal.aborted) return;
-        if (!entry.expired && !target.replyStore(request.id, true, payload)) refused(request);
+        if (!entry.expired && !reply(request.id, true, payload, bytes)) refused(request);
       } catch (error) {
         if (signal.aborted) return;
         if (entry.expired) continue;
@@ -243,10 +276,13 @@ export function servePrivateStore(
   };
   const tick = () => {
     if (signal.aborted) return Promise.resolve();
-    for (const text of target.takeStoreRequests()) {
-      const request = JSON.parse(text) as StoreRequest;
+    const taken = withBytes ? target.takeStoreRequestsWithBytes!() : target.takeStoreRequests();
+    for (let at = 0; at < taken.length; at += withBytes ? 2 : 1) {
+      const request = JSON.parse(taken[at] as string) as StoreRequest;
+      const given = withBytes ? (taken[at + 1] ?? undefined) : undefined;
       const entry = {
         request,
+        bytes: withBytes ? { given: given as Uint8Array | undefined, beside: [] } : {},
         expired: false,
         timer: setTimeout(function expireStoreRequest() {
           entry.expired = true;

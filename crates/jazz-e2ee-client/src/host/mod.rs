@@ -20,6 +20,9 @@ pub mod runtime;
 /// The device account's secret as native hosts pass it: its bytes are zeroized when it is dropped.
 pub use jazz_e2ee::protocol::derive::RecoverySecret;
 
+/// Bytes zeroized when dropped: what the store bridge carries beside its texts.
+pub use jazz_e2ee::Zeroizing;
+
 /// Futures that settle JavaScript promises on the binding's owning thread.
 #[derive(Default)]
 pub struct PromiseQueue(std::cell::RefCell<Vec<futures::future::LocalBoxFuture<'static, ()>>>);

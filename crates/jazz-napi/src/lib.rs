@@ -1128,6 +1128,52 @@ impl EncryptionRuntime {
         self.hold_loop_for_store(env)?;
         Ok(accepted)
     }
+
+    /// `takeStoreRequests` with each request's bytes beside its text: the
+    /// text, then the bytes or `null`, for each request. A request that
+    /// carries bytes names their field in `attached` and leaves it out.
+    #[napi(
+        js_name = "takeStoreRequestsWithBytes",
+        ts_return_type = "Array<string | Uint8Array | null>"
+    )]
+    pub fn take_store_requests_with_bytes(
+        &self,
+        env: &Env,
+    ) -> napi::Result<Vec<Either3<String, Uint8Array, Null>>> {
+        let requests = self.builder.take_requests_with_bytes();
+        self.builder.drive(settle_promises);
+        self.hold_loop_for_store(env)?;
+        let mut taken = Vec::with_capacity(requests.len() * 2);
+        for (text, bytes) in requests {
+            taken.push(Either3::A(text));
+            taken.push(match bytes {
+                Some(bytes) => Either3::B(Uint8Array::from(bytes.to_vec())),
+                None => Either3::C(Null),
+            });
+        }
+        Ok(taken)
+    }
+
+    /// `replyStore` with byte arrays beside the payload: a number in the
+    /// payload where bytes belong is an index into `bytes`.
+    #[napi(js_name = "replyStoreWithBytes")]
+    pub fn reply_store_with_bytes(
+        &self,
+        env: &Env,
+        id: String,
+        ok: bool,
+        payload: String,
+        bytes: Vec<Uint8Array>,
+    ) -> napi::Result<bool> {
+        let attached = bytes
+            .iter()
+            .map(|bytes| jazz_e2ee_client::host::Zeroizing::new(bytes.to_vec()))
+            .collect();
+        let accepted = self.builder.reply_with_bytes(&id, ok, &payload, attached);
+        self.builder.drive(settle_promises);
+        self.hold_loop_for_store(env)?;
+        Ok(accepted)
+    }
 }
 
 impl EncryptionRuntime {
