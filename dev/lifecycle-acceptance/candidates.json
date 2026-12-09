@@ -1,4 +1,4 @@
 [
   {"name":"beta1","sha":"9cf8b28defe13416fee986f0a0540a8a2149d50e","run":"45103742571","mustFail":["close.ends-waits","offline.bearer-open","android.offline.bearer-open"]},
-  {"name":"beta8","sha":"a81b004f4d627b1d2ad53dde3f2f5ef9f978bae7","run":"47897103650"}
+  {"name":"beta9","sha":"e116676bd5553bca1e0b15694c4e073cc3457be6","run":"48269603539"}
 ]
