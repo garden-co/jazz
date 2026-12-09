@@ -407,9 +407,13 @@ impl<'a> AccountReplay<'a> {
     }
 
     /// The current state at the cut, or `None` if the account has no counting
-    /// root.
+    /// root: the state as of the position after the cut, whose view is the
+    /// whole read.
     pub fn current(&self) -> ProtocolResult<Option<AccountState>> {
-        self.replay(self.ledger)
+        match self.ledger.through.0.checked_add(1) {
+            Some(after) => self.as_of(Position(after)),
+            None => self.replay(self.ledger),
+        }
     }
 
     /// The state as of `position`: replay over the rows accepted strictly

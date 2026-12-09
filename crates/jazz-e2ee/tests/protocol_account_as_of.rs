@@ -150,7 +150,8 @@ fn alone(
 
 /// Asks one replay about every position from 0 to one past the cut, in
 /// ascending, descending and shuffled order, twice each, and compares every
-/// answer with [`alone`]. Returns how many positions had a state, how many
+/// answer with [`alone`], and the current state after each with `alone` one
+/// past the cut. Returns how many positions had a state, how many
 /// had none and how many an error, so callers can check the ledger
 /// exercised what they meant.
 fn check_every_position(
@@ -177,6 +178,8 @@ fn check_every_position(
         let replay = AccountReplay::new(ledger, &env.domain, &env.registry)
             .unwrap()
             .with_stage_history(stage, earlier);
+        // The current state is the state as of the position after the cut.
+        let after_cut = ledger.through.0 as usize + 1;
         for _ in 0..2 {
             for &index in &order {
                 assert_eq!(
@@ -185,6 +188,7 @@ fn check_every_position(
                     "as of {:?} under {stage:?}",
                     positions[index],
                 );
+                assert_eq!(replay.current(), expected[after_cut], "current");
             }
         }
     }
