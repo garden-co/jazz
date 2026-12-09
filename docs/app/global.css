@@ -1450,6 +1450,7 @@ nav.astryx-side-nav .astryx-side-nav-item {
 /* The ink band stays dark in both themes, so its text sets its own colour
    rather than following the theme's text colour. */
 .wrapped-band-ink .wrapped-lede,
+.wrapped-band-ink .home-container > p,
 .wrapped-band-ink h3,
 .wrapped-band-ink .wrapped-note p:first-of-type {
   color: #f5f5f5;
