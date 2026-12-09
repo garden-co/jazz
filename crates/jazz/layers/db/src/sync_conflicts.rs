@@ -560,7 +560,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Where each based row of an upload this relay carries was built on,
     /// in its own history, for the echo inference alone (see `Echoable`):
     /// its sessions also build on its unsettled versions, named as its
-    /// commits.
+    /// commits, and on another session's commit it has since settled
+    /// upstream, which it resolves as `relay_bases` does.
     pub(super) async fn relay_landed(
         &self,
         sender: ([u8; 16], u64),
@@ -599,7 +600,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 BuiltOn::Commit { node, tx } if node == sender.0 => {
                     self.predecessor_at(node, tx).await?
                 }
-                BuiltOn::Commit { .. } => return Err(unknown_base("another node's commit")),
+                // Another session's commit this relay carried and has since
+                // settled: where it landed, as `relay_bases` names it.
+                BuiltOn::Commit { node, tx } => match self.settled(node, tx).await? {
+                    Some(Some(at)) if at.accepted() => at,
+                    Some(None) => return Err(predecessor_rejected()),
+                    _ => return Err(unknown_base("another node's commit")),
+                },
             };
             landed.insert((table.to_owned(), row, base.key.clone()), at);
         }
