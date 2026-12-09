@@ -95,19 +95,39 @@ export function pendingEncryption(host: PendingEncryptionHost): Encryption {
         if (lifecycle) return undefined;
         if (synchronous) throw host.refuseSync(name);
         if (path.length === 1 && LISTENERS.has(path[0]!)) return listen(path[0]!, args[0]);
-        if (name === "ready") {
-          const options = args[0] as Parameters<Encryption["ready"]>[0];
-          const timeoutMs = options?.timeoutMs ?? 30_000;
-          const started = Date.now();
-          return host
-            .resolve(timeoutMs)
-            .then((next) =>
-              next.ready({ timeoutMs: Math.max(0, timeoutMs - (Date.now() - started)) }),
-            );
-        }
+        if (name === "ready") return ready(args[0] as Parameters<Encryption["ready"]>[0]);
         return host.resolve().then((next) => call(next, path, args));
       },
     });
+
+  /**
+   * `ready()` before the upgrade. The local-first client verifies the account
+   * as it opens, and `resolve` waits for that verification to end. This call
+   * was made before it, so it joins it at the handover, as concurrent calls on
+   * the real handle share theirs, rather than verifying again once it has
+   * ended. A joined verification that failed is followed by a call of its
+   * own, as before; `resolve` still decides when the wait ends and how it
+   * fails.
+   */
+  const ready = (options: Parameters<Encryption["ready"]>[0]): Promise<unknown> => {
+    const timeoutMs = options?.timeoutMs ?? 30_000;
+    const started = Date.now();
+    const left = () => Math.max(0, timeoutMs - (Date.now() - started));
+    let joined: { on: Encryption; status: Promise<unknown> } | undefined;
+    const detach = host.whenLocalFirst((real) => {
+      const status = real.ready({ timeoutMs: left() });
+      status.catch(() => undefined);
+      joined = { on: real, status };
+    });
+    return host
+      .resolve(timeoutMs)
+      .then((next) =>
+        joined?.on === next
+          ? joined.status.catch(() => next.ready({ timeoutMs: left() }))
+          : next.ready({ timeoutMs: left() }),
+      )
+      .finally(detach);
+  };
 
   const call = (real: Encryption, path: readonly string[], args: unknown[]): unknown => {
     let owner: unknown = real;
