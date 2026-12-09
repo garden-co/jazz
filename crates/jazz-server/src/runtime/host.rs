@@ -7,6 +7,7 @@
 use super::*;
 use crate::portable::accounts::{self as registry, RegistryError};
 use crate::portable::backend_signing_key as signing;
+use crate::portable::encryption_settings::ClassicalKeys;
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Principal};
 
 type JobReply<T> = oneshot::Sender<Result<T, String>>;
@@ -76,6 +77,7 @@ impl Job {
                 reply,
             ) => {
                 let _ = reply.send(Ok(owner.paced(paced).and_then(|()| {
+                    owner.admit_encryption_features(negotiated_features)?;
                     owner.open_session(session, served_as, claims, bundle, output, egress)?;
                     owner.set_session_features(session, negotiated_features);
                     Ok(())
@@ -192,6 +194,18 @@ pub(crate) enum HostJob {
         bool,
         WriteReply<()>,
     ),
+    /// Set the encryption stage at the core's accepted position and tell
+    /// the core, in one step of the store's thread (no commit lands
+    /// between). Without a running core, only a store with no schema. The
+    /// stage, and whether it may lower the stored one.
+    SetEncryptionSettings(
+        crate::portable::encryption_settings::ClassicalKeys,
+        bool,
+        WriteReply<crate::portable::encryption_settings::EncryptionSettings>,
+    ),
+    /// `(total, published)` device counts over the running core's rows;
+    /// none for a store with no schema.
+    EncryptionKeyCounts(WriteReply<(u64, u64)>),
 }
 
 impl HostJob {
@@ -244,6 +258,29 @@ impl HostJob {
                 },
                 reply,
             ),
+            Self::SetEncryptionSettings(next, allow_lowering, reply) => {
+                let _ = reply.send(state.core_db().and_then(|db| {
+                    let now = db.map_or(0, Db::accepted_through);
+                    let settings = state.written("jazz_encryption_settings", async |conn| {
+                        crate::portable::encryption_settings::store(conn, next, now, allow_lowering)
+                            .await
+                    })?;
+                    if db.is_some()
+                        && let State::Running(owner) = state
+                    {
+                        owner.set_encryption_settings(settings.clone());
+                    }
+                    Ok(settings)
+                }));
+            }
+            Self::EncryptionKeyCounts(reply) => {
+                let _ = reply.send(state.core_db().and_then(|db| {
+                    db.map_or(
+                        Ok((0, 0)),
+                        crate::portable::encryption_settings::device_key_counts,
+                    )
+                }));
+            }
             Self::BackendSigningKey(reply) => state.write(
                 "jazz_backend_signing_key",
                 async |conn| signing::store_key(conn, signing::generate(uuid::Uuid::new_v4)).await,
@@ -304,6 +341,9 @@ pub(super) struct StoreThread {
     pub(super) fault: Arc<Mutex<Option<String>>>,
     /// The app the store serves (see [`AppStore::set_app`]).
     pub(super) app: Arc<Mutex<Option<String>>>,
+    /// The encryption stage the app's backend configured (see
+    /// [`AppStore::configure_encryption`]).
+    pub(super) encryption_configured: Arc<Mutex<Option<ClassicalKeys>>>,
     /// The running runtime's held-rows gauge (see [`AppStore::held_rows`]).
     pub(super) held: HeldGauge,
     /// Tests: runtime ticks so far.
@@ -745,6 +785,8 @@ impl AppStore {
         let tick_queued = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(Mutex::new(None));
         let app = Arc::new(Mutex::new(None));
+        let encryption_configured = Arc::new(Mutex::new(None));
+        let thread_encryption_configured = Arc::clone(&encryption_configured);
         let held = HeldGauge::default();
         let (thread_provider, thread_ticks, thread_fault, thread_app, thread_held) = (
             Arc::clone(&provider),
@@ -783,6 +825,7 @@ impl AppStore {
                     tick_queued: thread_ticks,
                     fault: thread_fault,
                     app: thread_app,
+                    encryption_configured: thread_encryption_configured,
                     held: thread_held,
                     state: State::Idle(Ok(file)),
                     started: None,
@@ -815,6 +858,7 @@ impl AppStore {
                 tick_queued,
                 fault,
                 app,
+                encryption_configured,
                 held,
                 #[cfg(test)]
                 ticks,
@@ -827,6 +871,16 @@ impl AppStore {
     pub fn set_app(&self, app: impl Into<String>) {
         if let Ok(mut slot) = self.inner.app.lock() {
             *slot = Some(app.into());
+        }
+    }
+
+    /// The `encryption.classicalKeys` the app's backend configured for a
+    /// core it opens itself: stored when the runtime opens on a store that
+    /// holds no stage yet, in place of the one the core would decide.
+    /// Takes effect when the runtime next opens.
+    pub fn configure_encryption(&self, stage: ClassicalKeys) {
+        if let Ok(mut slot) = self.inner.encryption_configured.lock() {
+            *slot = Some(stage);
         }
     }
 
@@ -1092,6 +1146,7 @@ pub(super) struct StoreLoop<C: jazz::storage::SqlConnection + Send> {
     pub(super) tick_queued: Arc<AtomicBool>,
     pub(super) fault: Arc<Mutex<Option<String>>>,
     pub(super) app: Arc<Mutex<Option<String>>>,
+    pub(super) encryption_configured: Arc<Mutex<Option<ClassicalKeys>>>,
     pub(super) held: HeldGauge,
     pub(super) state: State<C>,
     /// What the running runtime was opened with, to restart it.
@@ -1117,15 +1172,34 @@ impl<C: jazz::storage::SqlConnection + Send> State<C> {
         f: impl AsyncFnOnce(&jazz::storage::Storage<C>) -> Result<T, jazz::db::Error>,
         reply: WriteReply<T>,
     ) {
-        let written = match self {
+        let _ = reply.send(self.written(name, f));
+    }
+
+    /// The running core's database; `None` for a store no core runs on that
+    /// has no schema (no rows, position 0); else why its rows are out of reach.
+    fn core_db(&self) -> Result<Option<&Db<C>>, jazz::db::Error> {
+        let unavailable = |error: String| jazz::db::Error::new(jazz::db::ErrorCode::Storage, error);
+        match self {
+            Self::Running(owner) => Ok(Some(&owner.db)),
+            Self::Idle(Ok(file)) if block_on(file.catalogue())?.schemas.is_empty() => Ok(None),
+            Self::Idle(Ok(_)) => Err(unavailable("the app's core is not running".to_owned())),
+            Self::Idle(Err(error)) => Err(unavailable(error.clone())),
+        }
+    }
+
+    fn written<T>(
+        &self,
+        name: &str,
+        f: impl AsyncFnOnce(&jazz::storage::Storage<C>) -> Result<T, jazz::db::Error>,
+    ) -> Result<T, jazz::db::Error> {
+        match self {
             Self::Idle(Ok(file)) => block_on(file.host_write(name, f)),
             Self::Running(owner) => block_on(owner.db.host_write(name, f)),
             Self::Idle(Err(error)) => Err(jazz::db::Error::new(
                 jazz::db::ErrorCode::Storage,
                 error.clone(),
             )),
-        };
-        let _ = reply.send(written);
+        }
     }
 }
 
@@ -1273,6 +1347,10 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     self.app.lock().ok().and_then(|app| app.clone()),
                     self.provider.open_reader().is_ok(),
                     initial,
+                    self.encryption_configured
+                        .lock()
+                        .ok()
+                        .and_then(|stage| *stage),
                 )
             }))
             .unwrap_or_else(|panic| {
@@ -1850,6 +1928,17 @@ impl ServerRuntimeHandle {
             .expect("owner")
     }
 
+    /// Run one owner tick now, as a host does after input.
+    #[cfg(test)]
+    pub(crate) async fn tick_for_test(&self) {
+        self.run(|owner| {
+            owner.tick();
+            Ok(())
+        })
+        .await
+        .expect("owner");
+    }
+
     /// Wait until the owner has run everything queued before this call.
     #[cfg(test)]
     pub(crate) async fn settle_for_test(&self) {
@@ -1862,7 +1951,8 @@ impl ServerRuntimeHandle {
         self.queue_tick()
     }
 
-    pub(super) fn queue_tick(&self) -> Result<(), String> {
+    /// Ask the owner for a tick; requests coalesce.
+    pub(crate) fn queue_tick(&self) -> Result<(), String> {
         if self
             .inner
             .store
@@ -2038,6 +2128,29 @@ impl ServerRuntimeHandle {
         })
         .await
         .unwrap();
+    }
+
+    /// Tests: every later stage lock fails, as a failed write, so the
+    /// stage stays provisional however many E2EE rows are accepted.
+    #[cfg(test)]
+    pub(crate) async fn fail_stage_locks_for_test(&self) {
+        self.run(|owner| {
+            owner.fail_stage_lock = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Tests: whether the runtime would open a sync session over a link
+    /// that negotiated `features` ([`Owner::admit_encryption_features`]).
+    #[cfg(test)]
+    pub(crate) async fn admits_link_for_test(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<bool, String> {
+        self.run(move |owner| Ok(owner.admit_encryption_features(features).is_ok()))
+            .await
     }
 
     /// Tests: run `f` on the runtime's database.

@@ -107,6 +107,79 @@ A `device-account-settings` write only raises the stored value (`accept` <
 `unpublished-only` < `refuse`, an unknown value counting as strictest), in
 one upsert, unless the request says `allowLowering`.
 
+The app's encryption setting `encryption.classicalKeys` (encoding
+`encryption-settings-v1`, `crates/jazz-server/src/portable/encryption_settings.rs`)
+is kept as up to four more rows of `_jazz_host_device_account_settings`,
+apart from the device-account setting's row:
+
+| name                          | value                                            |
+| ----------------------------- | ------------------------------------------------ |
+| `encryption.classical-keys`   | `"accept"` \| `"unpublished-only"` \| `"refuse"` |
+| `encryption.unpublished-from` | the unpublished-only cut, a decimal `u64`        |
+| `encryption.refuse-from`      | the refusal cut, a decimal `u64`                 |
+| `encryption.earlier`          | the stages lowered from (below)                  |
+
+The two settings are separate and independent. The device-account row
+(`classical-keys`, `deviceAccounts.classicalKeys`, route
+`device-account-settings`) says which sign-in proofs a device account may
+use. The `encryption.` rows (`encryption.classicalKeys`, route
+`encryption-settings`) say how far E2EE device keys may still be classical.
+Both requests and answers name their stage `classicalKeys`, with the same
+three values and the same raise-only rule, but neither one reads or moves
+the other.
+
+A cut is the core's accepted position when the backend moved to that stage.
+`unpublished-from` is present while the stage is `"unpublished-only"` or
+`"refuse"`, `refuse-from` while it is `"refuse"`; moving from `"refuse"` to
+`"unpublished-only"` deletes `refuse-from`. Moving to `"accept"` keeps every
+cut row: under `"accept"` a cut only says that a stricter stage was stored,
+and while one is present the core keeps refusing sync from clients that
+cannot read the stage (E2EE §2.13 "Older clients"). Moving from `"accept"`
+to a stricter stage records new cuts. Moving to a looser stage also closes
+the stage in force: it is appended to `encryption.earlier` with its cuts
+and the core's accepted position then (its `through`), so the rows accepted
+while it was in force keep its rules (E2EE §2.13). The row's value lists
+the closed stages oldest first, joined by `;`, each
+`<stage>@<through>` where `<stage>` is `unpublished-only:<from>` or
+`refuse:<unpublished_from>:<from>` (or `accept`), every position a decimal
+`u64`; for example `refuse:4:9@12;unpublished-only:4@20`. A stage lowered
+at the same position as the one before it held for no row and is not
+appended. The row is absent until the first lowering, and never shrinks.
+A value this build cannot read makes the whole setting read as `"refuse"`
+with no cuts, as an unknown stage does. No stage row means `"accept"`. An
+`encryption-settings` write only raises the stored stage (`accept` <
+`unpublished-only` < `refuse`, an unknown value counting as strictest)
+unless the request says `allowLowering`; a write it ignores changes no row.
+A core writes the rows itself, once, on a store with no stage row (E2EE
+§2.13 "Default stage"). When it opens: the stage its backend configured
+for a core it opened in its own process, or else, for an app whose E2EE
+system tables already hold a row, `"accept"` with no cuts. Otherwise an
+app with those tables is provisional (no row written, `Accept` told, no
+older client refused) until the tick that accepts its first E2EE row, as
+the device-account stage locks at the first founding: the core then
+writes `"refuse"` with both cuts at its accepted position after that
+tick, so every row accepted while provisional keeps the `accept` rules.
+A backend's setting before then wins and nothing is locked. While
+provisional, the core first writes `encryption.provisional` (value
+`"refuse"`) before any tick that could accept an E2EE row, so a lock lost
+to a stop or a failed write is made when the core reopens: a store holding
+E2EE rows, no stage and that row locks `"refuse"` at its accepted
+position then, where one without it (an app from before this default)
+stores `"accept"`. The row is never removed; a stored stage wins over it,
+and `read` ignores it. Those are the rows and
+values a set stage writes, so the encoding and its corpora are unchanged;
+an older core reads them as it reads a set stage. A stage
+value the core does not know reads as `"refuse"` (fail closed), and a
+missing or unreadable cut as `u64::MAX` (no recorded history judged). The
+core tells clients the stage, its cuts and the closed stages
+(`jazz::protocol::EncryptionStages`, encoding `encryption-stage-v1`); it
+judges no rows by them itself. The
+rows are new names in an existing table, so an older core opens a store
+holding them and ignores them (its clients are then told no stage, which
+they read as `"accept"`). The kept cuts under `"accept"` are part of
+`encryption-settings-v1` as first released: no build that drops them on
+loosening has shipped.
+
 The deploy catalogue is not a host table. Schemas, lenses and every
 permissions revision are the store's own catalogue tables (`_jazz_schemas`,
 `_jazz_lenses`, `_jazz_permissions`, beside `_jazz_versions` and
@@ -142,6 +215,23 @@ or command fail unavailable.
   reads back the key, the counts and the setting, publishes the same key
   again (same account), sets `"refuse"`, and reopens. `dev/gates/storage-compat.sh`
   runs it by exact name.
+- `crates/jazz-server/fixtures/server-encryption-settings-v1/` (README
+  there): a server's `jazz.sqlite` after the backend moved
+  `encryption.classicalKeys` to `"unpublished-only"` and then `"refuse"`,
+  with rows accepted between.
+  `server::encryption_settings_corpus::pinned_encryption_settings_read_back_and_accept_current_writes`
+  reads back the stage and both cuts, checks the reopened core tells them,
+  moves back to `"unpublished-only"` (keeping that cut), and reopens.
+  `dev/gates/storage-compat.sh` runs it by exact name.
+- `crates/jazz-server/fixtures/server-encryption-settings-v1-accept-after-refuse/`
+  (README there): the same steps, then `"accept"`, which keeps both cuts
+  and closes the refusal in `encryption.earlier`.
+  `server::encryption_settings_corpus::pinned_loosened_encryption_settings_keep_refusing_older_clients`
+  reads back `"accept"` with both cuts and the closed refusal, checks the
+  reopened core tells `"accept"` with it yet refuses a link without the
+  stage and admits a current one, and that `"unpublished-only"` then
+  records a new cut.
+  `dev/gates/storage-compat.sh` runs it by exact name.
 - `crates/jazz/tests/catalogue_rows.rs`: a deploy reads back as published,
   a reopened store admits from its own rows, a failed change leaves nothing,
   and every permissions revision is kept.

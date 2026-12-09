@@ -25,6 +25,7 @@ use jazz::tools::identity::{
 };
 
 use crate::portable::device_account_keys::{self, ClassicalKeys, PublishOutcome, PublishedKey};
+use crate::portable::encryption_settings;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -520,6 +521,10 @@ pub enum AccountRoute {
     DeviceAccountKeys,
     /// `device-account-settings`: [`DeviceAccountSettingsRequest`] → [`DeviceAccountSettings`].
     DeviceAccountSettings,
+    /// `encryption-settings`: [`EncryptionSettingsRequest`] → [`EncryptionSettingsAnswer`].
+    EncryptionSettings,
+    /// `encryption-key-counts`: `{}` → [`encryption_settings::EncryptionKeyCounts`].
+    EncryptionKeyCounts,
 }
 
 /// Who may call a route.
@@ -549,6 +554,8 @@ impl AccountRoute {
             "device-account-key" => Self::DeviceAccountKey,
             "device-account-keys" => Self::DeviceAccountKeys,
             "device-account-settings" => Self::DeviceAccountSettings,
+            "encryption-settings" => Self::EncryptionSettings,
+            "encryption-key-counts" => Self::EncryptionKeyCounts,
             _ => return None,
         })
     }
@@ -566,6 +573,8 @@ impl AccountRoute {
             Self::DeviceAccountKey => "device-account-key",
             Self::DeviceAccountKeys => "device-account-keys",
             Self::DeviceAccountSettings => "device-account-settings",
+            Self::EncryptionSettings => "encryption-settings",
+            Self::EncryptionKeyCounts => "encryption-key-counts",
         }
     }
 
@@ -577,10 +586,13 @@ impl AccountRoute {
             | Self::FoundDeviceAccount
             | Self::PublishDeviceAccountKey
             | Self::DeviceAccountKey
-            | Self::DeviceAccountKeys => RouteAuthority::VouchingBackend,
-            Self::Link | Self::Revoke | Self::RevokeSessions | Self::DeviceAccountSettings => {
-                RouteAuthority::Admin
-            }
+            | Self::DeviceAccountKeys
+            | Self::EncryptionKeyCounts => RouteAuthority::VouchingBackend,
+            Self::Link
+            | Self::Revoke
+            | Self::RevokeSessions
+            | Self::DeviceAccountSettings
+            | Self::EncryptionSettings => RouteAuthority::Admin,
         }
     }
 }
@@ -751,6 +763,13 @@ pub struct DeviceAccountKeyRequest {
 pub struct DeviceAccountKeysRequest {}
 
 /// `device-account-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `deviceAccounts.classicalKeys` (row
+/// `classical-keys`): which sign-in proofs a device account may use. It is
+/// not `encryption-settings`' `classicalKeys` ([`EncryptionSettingsRequest`],
+/// `encryption.classicalKeys`), which says how far E2EE device keys may
+/// still be classical; the two share their values and raise-only rule but
+/// neither reads or moves the other.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceAccountSettingsRequest {
@@ -768,6 +787,109 @@ pub struct DeviceAccountSettingsRequest {
 pub struct DeviceAccountSettings {
     #[serde(rename = "classicalKeys")]
     pub classical_keys: ClassicalKeys,
+}
+
+/// `encryption-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `encryption.classicalKeys` (row
+/// `encryption.classical-keys`): how far E2EE device keys may still be
+/// classical (E2EE §2.13). It is not `device-account-settings`'
+/// `classicalKeys` ([`DeviceAccountSettingsRequest`],
+/// `deviceAccounts.classicalKeys`), which says which sign-in proofs a device
+/// account may use; the two share their values and raise-only rule but
+/// neither reads or moves the other.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionSettingsRequest {
+    #[serde(default, rename = "classicalKeys")]
+    pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
+}
+
+/// What `encryption-settings` answers: the stage, not its cuts (which only
+/// clients are told).
+pub type EncryptionSettingsAnswer = DeviceAccountSettings;
+
+/// `encryption-key-counts`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionKeyCountsRequest {}
+
+/// What the encryption routes need of the core that serves the store:
+/// its accepted position, its device rows, and its clients.
+pub trait EncryptionCore {
+    /// The core's accepted position now: the cut a stricter stage records.
+    fn accepted_through(&self) -> Result<u64, RegistryError>;
+    /// `(total, published)` of [`encryption_settings::EncryptionKeyCounts`].
+    fn device_key_counts(&self) -> Result<(u64, u64), RegistryError>;
+    /// Serve the core's clients under `settings` from now on: tell them
+    /// its stage, and refuse older clients as it says
+    /// ([`encryption_settings::EncryptionSettings::refuses_older_clients`]).
+    fn tell(&self, settings: encryption_settings::EncryptionSettings);
+}
+
+/// A host whose store has no core: nothing to tell, nothing to count, and
+/// no position to record, so it cannot set a stage.
+pub struct WithoutCore;
+
+impl EncryptionCore for WithoutCore {
+    fn accepted_through(&self) -> Result<u64, RegistryError> {
+        Err(unavailable("encryption settings need the app's core"))
+    }
+    fn device_key_counts(&self) -> Result<(u64, u64), RegistryError> {
+        Err(unavailable("encryption key counts need the app's core"))
+    }
+    fn tell(&self, _: encryption_settings::EncryptionSettings) {}
+}
+
+/// `encryption-settings`: store what the request sets (with `core`'s
+/// position as a stricter stage's cut; a lower stage only with
+/// `allowLowering`) and tell `core`'s clients, then answer the setting in
+/// force.
+pub async fn encryption_settings_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: EncryptionSettingsRequest,
+    core: &dyn EncryptionCore,
+) -> Result<EncryptionSettingsAnswer, RouteFailure> {
+    let settings = match request.classical_keys {
+        Some(next) => {
+            let now = core.accepted_through().map_err(registry_failure)?;
+            let settings = storage
+                .scope("jazz_encryption_settings", async |storage| {
+                    encryption_settings::store(storage, next, now, request.allow_lowering).await
+                })
+                .await
+                .map_err(|error| registry_failure(unavailable(error)))?;
+            core.tell(settings.clone());
+            settings
+        }
+        None => encryption_settings::encryption_settings(storage)
+            .await
+            .map_err(registry_failure)?,
+    };
+    Ok(EncryptionSettingsAnswer {
+        classical_keys: settings.classical_keys,
+    })
+}
+
+/// `encryption-key-counts`: `core`'s device counts and the setting.
+pub async fn encryption_key_counts_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    core: &dyn EncryptionCore,
+) -> Result<encryption_settings::EncryptionKeyCounts, RouteFailure> {
+    let (total, published) = core.device_key_counts().map_err(registry_failure)?;
+    let settings = encryption_settings::encryption_settings(storage)
+        .await
+        .map_err(registry_failure)?;
+    let classical_keys = settings.classical_keys;
+    Ok(encryption_settings::EncryptionKeyCounts::new(
+        total,
+        published,
+        classical_keys,
+    ))
 }
 
 /// What `publish-device-account-key` answers.
@@ -1133,6 +1255,18 @@ pub async fn serve(
     body: &[u8],
     context: RouteContext<'_>,
 ) -> (RouteReply, RouteEffects) {
+    serve_with_core(storage, route, body, context, &WithoutCore).await
+}
+
+/// [`serve`] for a host whose store `core` serves: the encryption routes
+/// read and tell it.
+pub async fn serve_with_core(
+    storage: &Storage<impl SqlConnection + Send>,
+    route: AccountRoute,
+    body: &[u8],
+    context: RouteContext<'_>,
+    core: &dyn EncryptionCore,
+) -> (RouteReply, RouteEffects) {
     let mut effects = RouteEffects::default();
     let reply = async {
         Ok(match route {
@@ -1223,6 +1357,13 @@ pub async fn serve(
             }
             AccountRoute::DeviceAccountSettings => {
                 json(device_account_settings_route(storage, parse(body)?).await)
+            }
+            AccountRoute::EncryptionSettings => {
+                json(encryption_settings_route(storage, parse(body)?, core).await)
+            }
+            AccountRoute::EncryptionKeyCounts => {
+                let EncryptionKeyCountsRequest {} = parse(body)?;
+                json(encryption_key_counts_route(storage, core).await)
             }
         })
     }

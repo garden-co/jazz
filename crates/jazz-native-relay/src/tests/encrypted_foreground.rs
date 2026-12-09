@@ -899,6 +899,102 @@ fn a_fresh_leased_phone_recovers_from_its_account_secret() {
     }
 }
 
+/// A relay upstream the host carries has unknown features until the host
+/// reports them: until the authority's stage arrives the relay tells its
+/// foregrounds none, rather than `accept` at the authority's `Welcome`.
+/// Once the hosts report what they negotiated, the stage arrives.
+///
+/// ```text
+/// relay ──host-carried upstream, features unreported──► authority: no stage
+/// host ──SetRelayFeatures──► relay ──► authority's stage
+/// ```
+#[test]
+fn a_host_carried_upstream_tells_no_stage_until_the_host_reports_features() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, schema) = encrypted_schema();
+    let (author, request) = device_account_request([0x43; 32]);
+    unsafe {
+        let host = jazz_native_relay_host_new();
+        let lease = jazz_native_relay_host_retain(host, 1);
+        let foreground = open_account_foreground(
+            &*lease,
+            root.path().to_str().unwrap().as_bytes(),
+            &serde_json::to_vec(&request).unwrap(),
+            &schema,
+        );
+        let relay = foreground_relay(&*lease, foreground);
+        let (pump, _, report) = connect_authority_unreported(&relay, &app, author, true);
+        let carry = || {
+            for _ in 0..20 {
+                relay.pump().unwrap();
+                pump();
+            }
+            relay.pump().unwrap();
+        };
+        let stage = || relay.encryption_stage_heard();
+        carry();
+        // Welcomed, with the stage not here yet: the relay tells nothing,
+        // where reading the link as one that predates the stage would tell
+        // its foregrounds `accept`.
+        assert_eq!(stage(), (None, false), "unreported features tell nothing");
+
+        report();
+        carry();
+        assert_eq!(stage(), (Some(true), true), "the authority's stage arrives");
+        jazz_native_relay_host_lease_free(lease);
+        jazz_native_relay_host_free(host);
+    }
+}
+
+/// A host that reports its upstream negotiated no features has the relay
+/// tell its foregrounds `accept`, as a core that predates the stage means,
+/// with no frame from the authority needed after the report.
+///
+/// ```text
+/// relay ──host-carried upstream, features unreported──► authority: foreground holds no stage
+/// host ──SetRelayFeatures(none)──► relay ──accept──► foreground
+/// ```
+#[test]
+fn a_host_reporting_no_features_has_its_foregrounds_told_accept() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, schema) = encrypted_schema();
+    let (author, request) = device_account_request([0x44; 32]);
+    unsafe {
+        let host = jazz_native_relay_host_new();
+        let lease = jazz_native_relay_host_retain(host, 1);
+        let foreground = open_account_foreground(
+            &*lease,
+            root.path().to_str().unwrap().as_bytes(),
+            &serde_json::to_vec(&request).unwrap(),
+            &schema,
+        );
+        let execute = |command| leased_execute(&*lease, foreground, command).unwrap();
+        finish_store_open(&execute, &serve(Rc::new(MemoryStore::new())));
+        let relay = foreground_relay(&*lease, foreground);
+        let (pump, _, _report) = connect_authority_unreported(&relay, &app, author, true);
+        for _ in 0..20 {
+            relay.pump().unwrap();
+            pump();
+        }
+        relay.pump().unwrap();
+        assert_eq!(relay.foreground_stages(), vec![None], "nothing told yet");
+
+        relay
+            .set_upstream_features(jazz::wire::FEATURE_NONE)
+            .unwrap();
+        for _ in 0..3 {
+            relay.pump().unwrap();
+        }
+        assert_eq!(
+            relay.foreground_stages(),
+            vec![Some(jazz::db::EncryptionStage::Accept)],
+            "the foreground is told accept"
+        );
+        jazz_native_relay_host_lease_free(lease);
+        jazz_native_relay_host_free(host);
+    }
+}
+
 /// A device account derived from `seed`: its author, and the admission
 /// request that hands its secret to the host.
 fn device_account_request(seed: [u8; 32]) -> (AuthorSubject, serde_json::Value) {
@@ -1147,12 +1243,31 @@ fn finish_store_open(execute: &impl Fn(Request) -> Response, store: &Handler) {
     panic!("the encrypted foreground did not open");
 }
 
+/// [`connect_authority_unreported`] with the hosts at both ends reporting
+/// the features they negotiated, as hosts carrying a link do.
 fn connect_authority(
     relay: &NativeRelay,
     app: &AppDefinition,
     author: AuthorSubject,
     allow_registration: bool,
 ) -> (impl Fn() -> bool, jazz::binding_host::Binding) {
+    let (pump, server, report) =
+        connect_authority_unreported(relay, app, author, allow_registration);
+    report();
+    (pump, server)
+}
+
+/// An authority for `app` that `relay`'s host-carried upstream reaches, a
+/// pump that carries one round of frames both ways (true if the authority
+/// answered), and a call that reports the features the hosts at both ends
+/// negotiated. Until it is called neither end knows the other's: the
+/// authority tells no stage, and the relay's upstream reads as unknown.
+fn connect_authority_unreported(
+    relay: &NativeRelay,
+    app: &AppDefinition,
+    author: AuthorSubject,
+    allow_registration: bool,
+) -> (impl Fn() -> bool, jazz::binding_host::Binding, impl Fn()) {
     use jazz::binding_host::Binding;
     use jazz::db::{Db, DbConfig};
     use jazz::tools::deployment::artifact::system_tables;
@@ -1185,8 +1300,15 @@ fn connect_authority(
     .unwrap();
     jazz::db::block_on(db.set_authority()).unwrap();
     let server = block_on(Binding::new(db, root, true));
-    let link = block_on(server.accept_subscriber(author, Default::default())).unwrap();
+    let link = Rc::new(block_on(server.accept_subscriber(author, Default::default())).unwrap());
     let wire = relay.wire().unwrap();
+    let (reported, reporting) = (link.clone(), relay.clone());
+    let report = move || {
+        reported.set_features(jazz::wire::current_wire_features());
+        reporting
+            .set_upstream_features(jazz::wire::current_wire_features())
+            .unwrap();
+    };
     relay.set_remote_link_hint(RemoteLinkHint::Live).unwrap();
     let authority = server.clone();
     (
@@ -1201,6 +1323,7 @@ fn connect_authority(
             received
         },
         authority,
+        report,
     )
 }
 

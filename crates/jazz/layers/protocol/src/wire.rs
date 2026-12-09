@@ -96,6 +96,19 @@ pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
 /// `e2ee-text-merge` gate, until the feature ships.
 pub const FEATURE_ENCRYPTED_TEXT_MERGE: WireFeatures = 1 << 17;
 
+/// The peer reads the encryption stage message (tag 24,
+/// [`crate::protocol::EncryptionStages`]); a peer without it cannot decode
+/// one, so it is sent only over links that negotiated this.
+///
+/// Every build advertises it ([`current_wire_features`]), whatever its
+/// binding: the E2EE §2.13 rules that act on the stage live in the shared
+/// Rust E2EE client (`jazz-e2ee`, `jazz-e2ee-client`, which reads
+/// `Db::encryption_stages`), linked by every binding that writes encrypted
+/// records (WASM, NAPI, the FFI behind Swift, Kotlin and Go, React
+/// Native's native relay). A build without that client writes no
+/// encrypted records, so no stage rule applies to it.
+pub const FEATURE_ENCRYPTION_STAGE: WireFeatures = 1 << 18;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -996,6 +1009,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_SERIALIZABLE_BRANCH_READS
         | FEATURE_TEXT_AFFIX_PREDICATES
         | FEATURE_REPLACE_HOLDS
+        | FEATURE_ENCRYPTION_STAGE
         | encrypted_text_merge_feature()
         | runtime_transport_compression_features()
 }
@@ -1046,6 +1060,14 @@ pub trait WireTransport {
     fn features(&self) -> WireFeatures {
         FEATURE_NONE
     }
+    /// Whether [`Self::features`] reports what the link negotiated, rather
+    /// than none for want of knowing: what a link lacks is read as absent
+    /// (an upstream that predates a feature) only once this is true. False
+    /// by default, so a binding that never reports its features fails
+    /// closed.
+    fn features_known(&self) -> bool {
+        false
+    }
 }
 
 impl WireTransport for Box<dyn WireTransport + Send> {
@@ -1059,6 +1081,10 @@ impl WireTransport for Box<dyn WireTransport + Send> {
 
     fn features(&self) -> WireFeatures {
         (**self).features()
+    }
+
+    fn features_known(&self) -> bool {
+        (**self).features_known()
     }
 }
 

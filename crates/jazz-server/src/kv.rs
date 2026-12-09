@@ -15,6 +15,7 @@ use std::sync::{Arc, mpsc};
 
 use crate::portable::accounts::{self, RegistryError};
 use crate::portable::device_account_keys;
+use crate::portable::encryption_settings;
 use jazz::account_registry::{Assignment, Principal};
 use jazz::db::Error;
 use jazz::host::HostReader;
@@ -42,6 +43,9 @@ pub(crate) trait CommittedReader: Send + Sync {
     fn classical_keys(
         &self,
     ) -> Result<Result<device_account_keys::ClassicalKeys, RegistryError>, Error>;
+    fn encryption_settings(
+        &self,
+    ) -> Result<Result<encryption_settings::EncryptionSettings, RegistryError>, Error>;
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
     #[cfg(test)]
@@ -88,6 +92,15 @@ impl<C: jazz::storage::SqlConnection + Send> CommittedReader for HostReader<C> {
         &self,
     ) -> Result<Result<device_account_keys::ClassicalKeys, RegistryError>, Error> {
         self.sql(|s| Ok(jazz::db::block_on(device_account_keys::classical_keys(s))))
+    }
+    fn encryption_settings(
+        &self,
+    ) -> Result<Result<encryption_settings::EncryptionSettings, RegistryError>, Error> {
+        self.sql(|s| {
+            Ok(jazz::db::block_on(
+                encryption_settings::encryption_settings(s),
+            ))
+        })
     }
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {

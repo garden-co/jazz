@@ -501,6 +501,12 @@ describe("websocket frame carrier", () => {
     }
   });
 
+  it("offers the encryption stage feature, bit 18 as in the Rust wire", () => {
+    // Without it the core never tells a browser its encryption stage, so the
+    // browser reads "accept" and never moves its account to post-quantum keys.
+    expect(CLIENT_WIRE_FEATURES & (1 << 18)).toBe(1 << 18);
+  });
+
   it("encodes the client wire hello as a websocket-negotiation frame", () => {
     const hello = encodeWireClientHello();
     const reader = new PostcardReader(hello);

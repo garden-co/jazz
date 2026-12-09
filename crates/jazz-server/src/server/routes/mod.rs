@@ -115,6 +115,14 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
             post(accounts::device_account_settings_for_admin),
         )
         .route(
+            "/accounts/encryption-settings",
+            post(accounts::encryption_settings_for_admin),
+        )
+        .route(
+            "/accounts/encryption-key-counts",
+            post(accounts::encryption_key_counts_for_admin),
+        )
+        .route(
             "/accounts/found-local-first",
             post(accounts::found_device_account_for_admin),
         )
