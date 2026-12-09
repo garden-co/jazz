@@ -1046,6 +1046,307 @@ fn an_explicit_delivery_waiting_for_the_authority_ends_when_the_link_goes_away()
     });
 }
 
+/// Polls `step` while only `device`'s store runs (the server answers
+/// nothing), checks it waits for the authority, then tells the client it
+/// is offline and returns what the step settles with on its next poll.
+fn offline_while_waiting<T>(device: &Device, step: impl std::future::Future<Output = T>) -> T {
+    let mut step = std::pin::pin!(step);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..200 {
+        assert!(
+            step.as_mut().poll(&mut context).is_pending(),
+            "the step needs the authority"
+        );
+        block_on(device.db.tick()).unwrap();
+    }
+    device.client.set_online(false);
+    let std::task::Poll::Ready(outcome) = step.as_mut().poll(&mut context) else {
+        panic!("the step still waits offline");
+    };
+    outcome
+}
+
+/// The error of a step that went offline, with its reason.
+fn assert_offline<T: std::fmt::Debug>(outcome: Result<T, ClientError>) -> String {
+    match outcome {
+        Err(ClientError::Database(error)) if error.code == jazz::db::ErrorCode::NotObserved => {
+            error.to_string()
+        }
+        other => panic!("expected an offline failure, got {other:?}"),
+    }
+}
+
+/// Contract: acquiring a space's key waits for the authority's read of
+/// its deliveries; going offline ends that wait with an offline failure,
+/// and the step leaves no waker behind.
+///
+/// ```text
+/// bob ──acquire──► (server silent) ── offline ──► NotObserved
+/// ```
+#[test]
+fn acquiring_a_key_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+
+        let outcome = offline_while_waiting(&bob, bob.client.acquire(&bob.db, &address));
+        let reason = assert_offline(outcome);
+        assert!(reason.contains("this client is offline"), "{reason}");
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+
+        // Back online, the same acquisition succeeds.
+        bob.client.set_online(true);
+        assert_eq!(bob.acquire(&server, &address).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a step that finishes online takes its waker out of the
+/// client's offline waiters, so they do not grow with every step.
+#[test]
+fn finished_steps_leave_no_offline_waiters() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        for _ in 0..3 {
+            deliver(&server, &alice, &[&bob], space);
+        }
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a delivery committed but not seen accepted when the client
+/// goes offline fails with its own reason (same code as an offline
+/// failure), reaches the authority with the next connection, and the next
+/// pass delivers to no member twice.
+///
+/// ```text
+/// alice ──deliver: commit──► (acceptance held) ── offline ──► "committed, but …"
+/// online: the delivery lands ──► next pass delivers 0; bob holds the key
+/// ```
+#[test]
+fn a_delivery_committed_offline_is_told_apart_and_never_made_twice() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let before = count(&server, "__e2ee_space_deliveries");
+
+        alice.client.hold_confirmations_for_test(true);
+        let pass = deliver_for(&alice.client, &alice.db, &address);
+        let mut pass = std::pin::pin!(pass);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            if alice.client.confirmation_held_for_test() {
+                break;
+            }
+            assert!(pass.as_mut().poll(&mut context).is_pending());
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            alice.client.confirmation_held_for_test(),
+            "the pass committed"
+        );
+        alice.client.set_online(false);
+        let std::task::Poll::Ready(outcome) = pass.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline");
+        };
+        let reason = assert_offline(outcome);
+        assert!(
+            reason.contains("committed, but the authority's acceptance needs the link"),
+            "{reason}"
+        );
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        // The link comes back: the commit lands, once.
+        alice.client.hold_confirmations_for_test(false);
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), before + 1);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 0);
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), before + 1);
+        pump(&server, &bob.db);
+        assert_eq!(
+            bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+            SpaceKeyState::Held
+        );
+    });
+}
+
+/// Contract: a rotation waits for the authority's reads and acceptance;
+/// going offline ends the wait with an offline failure.
+#[test]
+fn a_rotation_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+
+        let outcome = offline_while_waiting(&alice, alice.client.rotate(&alice.db, &address));
+        assert_offline(outcome);
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a rotation's rest, the members past its first batch, waits
+/// for the authority batch by batch; going offline ends that wait with an
+/// offline failure, both in a recovery rotation (which delivers its rest
+/// before returning) and in the background rest of an ordinary one.
+///
+/// ```text
+/// alice ──recovery: successor + first batch──► authority; she holds it
+/// (server silent) rest batch ── offline ──► NotObserved, rest not written
+/// online: ordinary rotation, rest kept ──► (server silent) rest ── offline ──► NotObserved
+/// ```
+#[test]
+fn a_rotations_rest_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        for seed in [0xc0, 0xd0] {
+            let member = device(&server, account(seed), MemoryStore::new(), seed);
+            member.activate(&server);
+            server_member(&server, &alice, space, &member.id());
+        }
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        // One member in each rotation's first batch: the other two are its
+        // rest.
+        alice.client.limit_rotation_first_batch_for_test(1);
+        let deliveries = || count(&server, "__e2ee_space_deliveries");
+        let before = deliveries();
+
+        // The server answers until alice holds the recovery's version: only
+        // the rest is left.
+        let versions = marks(&alice, space).len();
+        let recovery = alice.client.recover_rotation(&alice.db, &address);
+        let mut recovery = std::pin::pin!(recovery);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            assert!(recovery.as_mut().poll(&mut context).is_pending());
+            if marks(&alice, space).len() > versions {
+                break;
+            }
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            marks(&alice, space).len() > versions,
+            "alice holds the new version"
+        );
+        assert_eq!(deliveries(), before + 1);
+        assert_offline(offline_while_waiting(&alice, recovery));
+        pump(&server, &alice.db);
+        assert_eq!(deliveries(), before + 1, "the rest is not written");
+
+        // An ordinary rotation leaves its rest to the background.
+        alice.client.set_online(true);
+        assert_eq!(alice.rotate(&server, &address).unwrap(), 1);
+        let before = deliveries();
+        assert_offline(offline_while_waiting(
+            &alice,
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+        ));
+        pump(&server, &alice.db);
+        assert_eq!(deliveries(), before, "the rest is not written");
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a repair batch waits for the authority; going offline ends
+/// the repair (the next natural moment repairs), and a later repair online
+/// rewrites the row.
+#[test]
+fn a_repair_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        offline_creators(&server, &alice, &bob, space);
+        drive(&server, &[&bob.db], bob.client.reconcile(&bob.db)).unwrap();
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &bob, &[&alice], space), 1);
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.acquire(&alice.db, &address),
+        )
+        .unwrap();
+        // The space's write version is evaluated first, so the wait below is
+        // the repair batch's.
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.prepare_host_write(&alice.db, &address, None),
+        )
+        .unwrap();
+
+        let outcome = offline_while_waiting(&alice, alice.client.repair_space(&alice.db, &address));
+        assert_eq!(outcome.unwrap(), 0);
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        let repaired = drive(
+            &server,
+            &[&alice.db],
+            alice.client.repair_space(&alice.db, &address),
+        )
+        .unwrap();
+        // The abandoned batch wrote nothing; this one rewrites the row.
+        assert_eq!(repaired, 1);
+    });
+}
+
+/// Contract: checking a space's write version before a write waits for
+/// the authority; going offline ends the check, which is reported failed
+/// offline, and the write goes ahead under the current version.
+#[test]
+fn checking_a_write_version_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+        drive(&server, &[&bob.db], bob.client.acquire(&bob.db, &address)).unwrap();
+
+        let reports = observe_reports(&bob.client);
+        let outcome =
+            offline_while_waiting(&bob, bob.client.prepare_host_write(&bob.db, &address, None));
+        // The write goes ahead under the current version (protocol §3.5),
+        // and the check is reported failed, offline.
+        assert!(outcome.unwrap());
+        let failed: Vec<String> = reports
+            .borrow()
+            .iter()
+            .filter_map(|report| match report {
+                Report::RotationCheckFailed { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("this client is offline"), "{failed:?}");
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+    });
+}
+
 /// Alice rotates for eight other members. Selection reads everyone's
 /// public history in one batch, and acquiring the new key reads hers.
 #[test]

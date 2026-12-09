@@ -137,10 +137,13 @@ impl E2eeClient {
             let mut progressed = false;
             for (table, rows) in found {
                 for batch in rows.chunks(REPAIR_BATCH) {
-                    match crate::account::serializable(db, ATTEMPTS, async |tx| {
-                        self.repair_step(db, tx, space, &table, batch).await
-                    })
-                    .await
+                    // Going offline ends the batch's wait for the authority
+                    // (`NotObserved`, below): the next natural moment.
+                    match self
+                        .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                            self.repair_step(db, tx, space, &table, batch).await
+                        }))
+                        .await
                     {
                         Ok(count) => {
                             written += count;
@@ -275,8 +278,11 @@ impl E2eeClient {
                 .await?;
             rewritten += 1;
         }
+        // Rewritten but not seen accepted before the client went offline:
+        // counted, as the rewrite reaches the authority with the next
+        // connection; a later repair reads the rows again.
         if rewritten > 0 {
-            self.publish(db, tx).await?;
+            self.publish_unless_offline(db, tx).await?;
         }
         Ok(rewritten)
     }

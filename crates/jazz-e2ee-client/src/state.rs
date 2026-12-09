@@ -901,6 +901,14 @@ pub(crate) struct MemberWatch {
     /// Tests: a pass is waiting there now.
     #[cfg(any(test, feature = "testing"))]
     pub pass_held: bool,
+    /// Tests: a commit this client publishes waits for the authority's
+    /// acceptance until this is unset, as when the acceptance has not
+    /// arrived yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_confirmations: bool,
+    /// Tests: a commit is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub confirmation_held: bool,
     /// Tests: the held clock moves on by this right after the next failed
     /// pass over a space whose members this client changed, or failed
     /// attempt at the rest of a rotation, as when the rest of its turn
@@ -1121,10 +1129,13 @@ pub(crate) struct Shared {
     /// merge budget, the mismatch check, and received annotations not yet
     /// kept in the private store.
     pub(crate) merges: RefCell<crate::merges::MergeState>,
-    /// The tasks waiting on the authority that end once this client is
-    /// told it is offline (`E2eeClient::while_online`): woken
-    /// then, so a wait that began online does not outlast the link.
-    pub(crate) offline_waiters: RefCell<Vec<std::task::Waker>>,
+    /// The steps waiting on the authority that end once this client is
+    /// told it is offline (`E2eeClient::while_online`), each by its id:
+    /// woken then, so a wait that began online does not outlast the link.
+    /// A step takes its entry out when it ends.
+    pub(crate) offline_waiters: RefCell<Vec<(u64, std::task::Waker)>>,
+    /// The id the next of those steps takes.
+    pub(crate) next_offline_waiter: std::cell::Cell<u64>,
 }
 
 impl Shared {
@@ -1161,6 +1172,7 @@ impl Shared {
             settling: Default::default(),
             settle_backoff: Default::default(),
             offline_waiters: Default::default(),
+            next_offline_waiter: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
             held_clock: Default::default(),

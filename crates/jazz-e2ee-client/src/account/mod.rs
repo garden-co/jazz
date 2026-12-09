@@ -259,6 +259,18 @@ struct AccountRead {
     skipped: usize,
 }
 
+/// Why a space step whose commit this client made fails: the client went
+/// offline before it saw the authority accept the commit, which reaches
+/// the authority with the next connection. Told as a step that failed
+/// offline is (`NotObserved`), with this message.
+pub(crate) const UNCONFIRMED: &str =
+    "committed, but the authority's acceptance needs the link: this client is offline";
+
+/// The error of [`UNCONFIRMED`].
+pub(crate) fn unconfirmed() -> jazz::db::Error {
+    jazz::db::Error::new(ErrorCode::NotObserved, UNCONFIRMED)
+}
+
 /// Runs `step` in a serializable transaction of `db` and abandons its
 /// handle afterwards; a conflict reads again, `attempts` times in all, and
 /// the last one is the error. Every other outcome is returned as it is.
@@ -611,9 +623,57 @@ impl E2eeClient {
     ) -> Result<(), jazz::db::Error> {
         self.check_stage(db)?;
         let receipt = db.commit_serializable_handle(tx).await?;
+        #[cfg(any(test, feature = "testing"))]
+        self.confirmation_hold().await;
         db.wait_for_transaction(receipt.0, DurabilityTier::Global)
             .await?;
         Ok(())
+    }
+
+    /// Waits while a test holds commits' confirmations (see
+    /// `E2eeClient::hold_confirmations_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    async fn confirmation_hold(&self) {
+        std::future::poll_fn(|_| {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.confirmation_held = watch.hold_confirmations;
+            if watch.confirmation_held {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
+    /// [`Self::publish`] for a space step (a delivery, rotation or repair
+    /// batch) that runs while the client may go offline: the commit goes
+    /// out as in `publish`, and the wait for the authority's acceptance ends
+    /// when the client is told it is offline. `Ok(true)`: accepted;
+    /// `Ok(false)`: committed but not seen accepted. Such a commit is
+    /// queued for upload and reaches the authority with the next
+    /// connection, unless the authority refuses it then; a later step reads
+    /// the authority again, so it is never made twice.
+    pub(crate) async fn publish_unless_offline(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+    ) -> Result<bool, ClientError> {
+        self.check_stage(db)?;
+        let receipt = db.commit_serializable_handle(tx).await?;
+        let accepted = async {
+            #[cfg(any(test, feature = "testing"))]
+            self.confirmation_hold().await;
+            db.wait_for_transaction(receipt.0, DurabilityTier::Global)
+                .await?;
+            Ok(true)
+        };
+        let accepted = std::pin::pin!(accepted);
+        let offline = std::pin::pin!(self.until_offline());
+        match futures::future::select(accepted, offline).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(((), _)) => Ok(false),
+        }
     }
 
     /// Brings this device into its account and verifies the account:

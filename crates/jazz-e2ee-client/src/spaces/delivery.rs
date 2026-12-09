@@ -333,8 +333,13 @@ impl E2eeClient {
             let publish = !self.shared.member_watch.borrow().hide_pass_writes;
             #[cfg(not(any(test, feature = "testing")))]
             let publish = true;
-            if publish {
-                self.publish(db, tx).await?;
+            // Committed but not seen accepted before the client went
+            // offline: the pass fails as an offline one does, with its own
+            // reason. The commit reaches the authority with the next
+            // connection, and the next pass reads the authority again, so it
+            // delivers to no member twice.
+            if publish && !self.publish_unless_offline(db, tx).await? {
+                return Err(crate::account::unconfirmed().into());
             }
         } else if resume {
             self.resume_rotation(
@@ -855,10 +860,13 @@ impl E2eeClient {
             .rotation_pending
             .get(space)
             .copied();
-        let rotated = crate::account::serializable(db, ATTEMPTS, async |tx| {
-            self.rotate_step(db, tx, space, kind, deadline).await
-        })
-        .await;
+        // Going offline ends the rotation's wait for the authority, as in a
+        // delivery pass.
+        let rotated = self
+            .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                self.rotate_step(db, tx, space, kind, deadline).await
+            }))
+            .await;
         let (first, rest) = match rotated {
             Ok(Some(done)) => done,
             Ok(None) => return Ok(0),
@@ -921,10 +929,11 @@ impl E2eeClient {
         }
         let mut written = first;
         for batch in rest.accounts.chunks(DELIVERY_BATCH) {
-            let Some(count) = crate::account::serializable(db, ATTEMPTS, async |tx| {
-                self.batch_step(db, tx, space, batch).await
-            })
-            .await?
+            let Some(count) = self
+                .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    self.batch_step(db, tx, space, batch).await
+                }))
+                .await?
             else {
                 break;
             };
@@ -986,9 +995,9 @@ impl E2eeClient {
                 )
             };
             let outcome = if self.shared.keys.borrow().online {
-                crate::account::serializable(db, ATTEMPTS, async |tx| {
+                self.while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
                     self.batch_step(db, tx, space, &batch).await
-                })
+                }))
                 .await
             } else {
                 Err(offline())
@@ -1490,7 +1499,10 @@ impl E2eeClient {
         if past {
             return Err(ClientError::RotationTimedOut);
         }
-        self.publish(db, tx).await?;
+        // A rotation committed but not seen accepted before the client went
+        // offline counts as made: it reaches the authority with the next
+        // connection, and its rest is kept for it.
+        self.publish_unless_offline(db, tx).await?;
         Ok(Some((
             records.deliveries.len(),
             PendingRotation {
@@ -1609,8 +1621,14 @@ impl E2eeClient {
             self.stage(db, tx, &delivery).await?;
             written += 1;
         }
+        // A batch committed but not seen accepted before the client went
+        // offline counts as sent: it reaches the authority with the next
+        // connection, and its members leave the rest, so they are not sent
+        // a second delivery. Should the authority refuse it then, the
+        // background pass, which reads who still lacks the version, serves
+        // them.
         if written > 0 {
-            self.publish(db, tx).await?;
+            self.publish_unless_offline(db, tx).await?;
         }
         Ok(Some(written))
     }

@@ -567,7 +567,10 @@ impl E2eeClient {
         if self.shared.keys.borrow().rotation_refused.contains(space) {
             return Ok(false);
         }
-        crate::account::serializable(db, ATTEMPTS, async |tx| {
+        // Going offline ends the check's wait for the authority; the write's
+        // preparation then fails closed (the space is marked), as on any
+        // failed check.
+        self.while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
             let by_space = |table: &str| space_query(table, space).expect("validated address");
             let cached = self
                 .shared
@@ -691,7 +694,7 @@ impl E2eeClient {
                 .borrow_mut()
                 .mark_rotation(space, marked, Some(removals));
             Ok(true)
-        })
+        }))
         .await
     }
 
