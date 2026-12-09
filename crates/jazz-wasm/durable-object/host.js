@@ -818,6 +818,9 @@ export function jazzCoreClass(wasm, blobs) {
       clearTimeout(this.flushTimer);
       if (this.current() === core) {
         const dueIn = this.dueIn(core);
+        // A trap in `nextTickMs` dropped the core: never call it again, and
+        // leave the bucket lanes to the core that replaces it.
+        if (this.current() !== core) return;
         let delay;
         try {
           delay = dueIn === 0 || core.wantsTick() ? 0 : core.nextChunkPullTickMs();
