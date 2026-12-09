@@ -367,6 +367,25 @@ pub enum SessionOpenError {
     /// ended a batch at a time (the reconnect pacer). Retrying later
     /// opens it.
     Busy(String),
+    /// The app's encryption stage is stricter than `accept` and the link
+    /// did not negotiate [`jazz::wire::FEATURE_ENCRYPTION_STAGE`]: the
+    /// client predates post-quantum keys and must update
+    /// ([`ENCRYPTION_UPDATE_REQUIRED`]).
+    UpdateRequired,
+}
+
+/// What a client too old for the app's encryption stage is told (E2EE
+/// §2.13): the device-account sign-in's `post_quantum_required` refusal, so
+/// that the client tells its user to update.
+pub const ENCRYPTION_UPDATE_REQUIRED: &str = "post_quantum_required: this app accepts only clients that support post-quantum encryption keys; update the app";
+
+/// Whether a sync link that negotiated `features` may be served while the
+/// app's settings refuse older clients or not (E2EE §2.13 "Older
+/// clients"): when they do, only a link that reads the stage. A client
+/// from before it would keep sealing space keys to an account key that a
+/// later-removed device holds.
+fn admits_link(refuses_older_clients: bool, features: jazz::wire::WireFeatures) -> bool {
+    !refuses_older_clients || features & jazz::wire::FEATURE_ENCRYPTION_STAGE != 0
 }
 
 impl std::fmt::Display for SessionOpenError {
@@ -374,6 +393,7 @@ impl std::fmt::Display for SessionOpenError {
         match self {
             Self::Refused(error) => write!(f, "{error}"),
             Self::Runtime(message) | Self::Busy(message) => f.write_str(message),
+            Self::UpdateRequired => f.write_str(ENCRYPTION_UPDATE_REQUIRED),
         }
     }
 }
@@ -390,24 +410,50 @@ impl SessionOpenError {
                 WireRetry::Later,
                 message.clone(),
             )),
-            Self::Refused(_) | Self::Runtime(_) => None,
+            Self::Refused(_) | Self::Runtime(_) | Self::UpdateRequired => None,
         }
     }
 
+    /// What every host tells a client too old for the app's encryption
+    /// stage ([`Self::UpdateRequired`]): its credential refused for
+    /// `post_quantum_required`, never retried. `None` for the other
+    /// refusals.
+    pub fn update_required(&self) -> Option<jazz::wire::WireError> {
+        matches!(self, Self::UpdateRequired).then(encryption_update_required)
+    }
+
     /// What a Durable Object host tells a client whose session was not
-    /// opened: retry later when paced ([`Self::retry_later`]), else not
-    /// ready and never retried (its refusals clear only with a new
-    /// deployment, which the app's reload picks up).
+    /// opened: retry later when paced ([`Self::retry_later`]), the update
+    /// refusal ([`Self::update_required`]), else not ready and never
+    /// retried (its refusals clear only with a new deployment, which the
+    /// app's reload picks up).
     pub fn durable_object_refusal(&self) -> jazz::wire::WireError {
-        self.retry_later().unwrap_or_else(|| {
-            jazz::wire::WireError::new(WireErrorCode::NotReady, WireRetry::Never, self.to_string())
-        })
+        self.retry_later()
+            .or_else(|| self.update_required())
+            .unwrap_or_else(|| {
+                jazz::wire::WireError::new(
+                    WireErrorCode::NotReady,
+                    WireRetry::Never,
+                    self.to_string(),
+                )
+            })
     }
 
     /// Whether `self` contains `needle` (as its message shows it).
     pub fn contains(&self, needle: &str) -> bool {
         self.to_string().contains(needle)
     }
+}
+
+/// The refusal of a client too old for the app's encryption stage
+/// ([`SessionOpenError::UpdateRequired`]).
+fn encryption_update_required() -> jazz::wire::WireError {
+    jazz::wire::WireError::new(
+        WireErrorCode::AuthFailed,
+        WireRetry::Never,
+        ENCRYPTION_UPDATE_REQUIRED,
+    )
+    .with_reason(jazz::wire::WireErrorReason::PostQuantumRequired)
 }
 
 /// Why a catalogue change was not applied. Either way nothing of it was.
@@ -482,9 +528,28 @@ struct Owner<
     chunk_io: Option<ChunkIoRunner>,
     /// Paces the reconnects of the sessions a schema change ended.
     reconnects: ReconnectPacer,
+    /// Whether the app's encryption settings refuse sync from clients that
+    /// cannot read the stage
+    /// ([`crate::portable::encryption_settings::EncryptionSettings::refuses_older_clients`]).
+    refuses_older_clients: std::cell::Cell<bool>,
+    /// The [`Db::encryption_stage_version`] whose settings the open
+    /// sessions were last checked against ([`admits_link`]).
+    encryption_stage_checked: u64,
+    /// The accepted position through which a provisional encryption stage
+    /// was last checked for the app's first E2EE row
+    /// ([`crate::portable::encryption_settings::lock_at_first_row`]); `None`
+    /// once a stage is stored.
+    stage_lock_checked: std::cell::Cell<Option<u64>>,
     /// Tests: the next catalogue reload after a commit fails.
     #[cfg(all(test, feature = "native"))]
     fail_next_reload: bool,
+    /// Whether the provisional stage's marker is stored (or the stage is
+    /// decided), checked before each tick while not
+    /// ([`crate::portable::encryption_settings::mark_provisional`]).
+    provisional_marked: std::cell::Cell<bool>,
+    /// Tests: every stage lock fails, as a failed write.
+    #[cfg(test)]
+    fail_stage_lock: bool,
 }
 
 /// How many sync sessions open per [`RECONNECT_WINDOW`] while the sessions
@@ -1161,6 +1226,10 @@ impl Transport for SessionTransport {
     fn features(&self) -> jazz::wire::WireFeatures {
         self.0.features.get()
     }
+
+    fn features_known(&self) -> bool {
+        true
+    }
 }
 
 /// What the store's catalogue admitted, read from its rows (see
@@ -1313,6 +1382,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         registry_available: bool,
         initial: Option<InitialCatalogue>,
+        configured_encryption: Option<crate::portable::encryption_settings::ClassicalKeys>,
     ) -> Result<Self, CatalogueApplyError> {
         const REGISTRY_REQUIRED: &str = "this app encrypts columns, which needs the account registry \
             of an app's store: open the store for an app (`set_app`) with its host tables";
@@ -1339,6 +1409,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             app,
             initial,
             false,
+            configured_encryption,
             |config| match &chunk_store {
                 Some(choice) if choice.network => config
                     .with_chunk_store(Arc::clone(&choice.store))
@@ -1375,7 +1446,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// store's configuration. With `registry_tables`, the account
     /// registry's tables are made in `initial`'s transaction, for a host
     /// whose registry lives in this store: the deployment and the registry
-    /// commit together or not at all.
+    /// commit together or not at all. `configured_encryption` is the stage
+    /// the app's backend configured for a core it opened itself
+    /// ([`crate::portable::encryption_settings::decide`]).
+    #[allow(clippy::too_many_arguments)]
     fn open_on(
         schema: JazzSchema,
         file: StoreFile<C>,
@@ -1383,6 +1457,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         initial: Option<InitialCatalogue>,
         registry_tables: bool,
+        configured_encryption: Option<crate::portable::encryption_settings::ClassicalKeys>,
         configure: impl FnOnce(jazz::db::DbConfig) -> jazz::db::DbConfig,
     ) -> Result<Self, CatalogueApplyError> {
         let rows =
@@ -1429,6 +1504,30 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         }
         .map_err(CatalogueApplyError::from)?;
         block_on(db.set_authority())?;
+        // A core opened for an app on a registry that already holds device
+        // accounts (an existing app, upgraded) stores "accept" if no stage
+        // is stored, before it serves anyone, in its own store's
+        // transaction. A new app's stage is stored by its first
+        // device-account founding instead (see `store_new_app_stage`).
+        if app.is_some() {
+            block_on(
+                db.host_write("jazz_device_account_settings_decide", async |conn| {
+                    crate::portable::device_account_keys::decide(conn, None).await
+                }),
+            )?;
+        }
+        // The encryption stage the app's backend last set, or with none the
+        // one it configured for an in-process core, or `accept` for an app
+        // that already holds E2EE rows, which every session that negotiated
+        // it is told after its `Welcome`. With none of those it stays
+        // provisional (`accept`, no cuts) until the app's first E2EE row
+        // locks it in (see `lock_encryption_stage`).
+        let stored = crate::portable::encryption_settings::decide(&db, configured_encryption)?;
+        let stage_lock_checked =
+            std::cell::Cell::new(stored.is_none().then(|| db.accepted_through()));
+        let encryption = stored.unwrap_or_default();
+        db.set_encryption_stages(encryption.stages());
+        let refuses_older_clients = std::cell::Cell::new(encryption.refuses_older_clients());
         db.require_session_pins();
         db.track_closed_subscribers();
         db.set_slow_query_threshold(slow_query_threshold());
@@ -1447,8 +1546,14 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             #[cfg(feature = "native")]
             chunk_io: None,
             reconnects: ReconnectPacer::default(),
+            refuses_older_clients,
+            encryption_stage_checked: 0,
+            stage_lock_checked,
             #[cfg(all(test, feature = "native"))]
             fail_next_reload: false,
+            provisional_marked: std::cell::Cell::new(false),
+            #[cfg(test)]
+            fail_stage_lock: false,
         })
     }
 
@@ -1687,6 +1792,104 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         Ok(())
     }
 
+    /// Serve the clients under the app's encryption `settings`: tell them
+    /// its stage (see [`Db::set_encryption_stage`]) and refuse older
+    /// clients as it says. Sessions already open are checked on the next
+    /// tick.
+    pub(super) fn set_encryption_settings(
+        &self,
+        settings: crate::portable::encryption_settings::EncryptionSettings,
+    ) {
+        self.refuses_older_clients
+            .set(settings.refuses_older_clients());
+        self.stage_lock_checked.set(None);
+        self.db.set_encryption_stages(settings.stages());
+    }
+
+    /// While the encryption stage is provisional (none stored), store its
+    /// marker before the tick that could accept the app's first E2EE row,
+    /// so a lock that the core stops before writing is made when it reopens.
+    fn mark_provisional_stage(&self) {
+        if self.provisional_marked.get() || self.stage_lock_checked.get().is_none() {
+            return;
+        }
+        match crate::portable::encryption_settings::mark_provisional(&self.db) {
+            Ok(marked) => self.provisional_marked.set(marked),
+            Err(error) => {
+                tracing::warn!(%error, "marking the encryption stage provisional failed");
+            }
+        }
+    }
+
+    /// While the encryption stage is provisional (none stored), lock it in
+    /// once the app holds its first E2EE row, after a tick that accepted
+    /// rows ([`crate::portable::encryption_settings::lock_at_first_row`]):
+    /// clients are told it, and older ones refused, from the next tick.
+    fn lock_encryption_stage(&self) {
+        let Some(checked) = self.stage_lock_checked.get() else {
+            return;
+        };
+        let through = self.db.accepted_through();
+        if through == checked {
+            return;
+        }
+        self.stage_lock_checked.set(Some(through));
+        #[cfg(test)]
+        let locked = if self.fail_stage_lock {
+            Err(jazz::db::Error::new(
+                jazz::db::ErrorCode::Storage,
+                "the stage lock failed (test)",
+            ))
+        } else {
+            crate::portable::encryption_settings::lock_at_first_row(&self.db)
+        };
+        #[cfg(not(test))]
+        let locked = crate::portable::encryption_settings::lock_at_first_row(&self.db);
+        match locked {
+            Ok(Some(settings)) => self.set_encryption_settings(settings),
+            Ok(None) => {}
+            Err(error) => {
+                // Checked again at the next tick.
+                tracing::warn!(%error, "locking in the encryption stage failed");
+                self.stage_lock_checked.set(Some(checked));
+            }
+        }
+    }
+
+    /// Refuses to open a sync session over a link that negotiated
+    /// `features` when the app's encryption settings need a newer client
+    /// ([`admits_link`]).
+    pub(super) fn admit_encryption_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), SessionOpenError> {
+        if admits_link(self.refuses_older_clients.get(), features) {
+            Ok(())
+        } else {
+            Err(SessionOpenError::UpdateRequired)
+        }
+    }
+
+    /// Ends every sync session the app's encryption settings no longer
+    /// admit ([`admits_link`]), telling each peer to update: a stage that
+    /// became stricter applies to open sessions too. How many ended.
+    pub(super) fn end_sessions_too_old_for_encryption_stage(&mut self) -> usize {
+        let refuses = self.refuses_older_clients.get();
+        let ending: Vec<ServerSession> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| !admits_link(refuses, session.queues.features.get()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ending {
+            let _ = self.sessions[id]
+                .output
+                .send((Err(encryption_update_required()), 0));
+            self.close_session(*id);
+        }
+        ending.len()
+    }
+
     /// The wire features `session`'s link negotiated: the engine serves it
     /// by them (an encrypted text write from a link without
     /// `FEATURE_ENCRYPTED_TEXT_MERGE` is refused, say). Set before the
@@ -1827,6 +2030,12 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     }
 
     fn tick(&mut self) {
+        let stage_version = self.db.encryption_stage_version();
+        if stage_version != self.encryption_stage_checked {
+            self.encryption_stage_checked = stage_version;
+            self.end_sessions_too_old_for_encryption_stage();
+        }
+        self.mark_provisional_stage();
         start_tick(self.sessions.values().map(|session| &*session.queues));
         let started = Instant::now();
         let ticked = block_on(self.db.tick());
@@ -1834,6 +2043,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         if let Err(error) = ticked {
             tracing::error!(%error, "server runtime tick failed");
         }
+        self.lock_encryption_stage();
         self.retry_parked_thin();
         #[cfg(feature = "native")]
         if let Some(runner) = &self.chunk_io {
@@ -3994,6 +4204,7 @@ mod tests {
             None,
             false,
             Some((change, Vec::new())),
+            None,
         );
         assert!(matches!(
             result,

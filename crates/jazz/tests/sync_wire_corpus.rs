@@ -402,8 +402,10 @@ impl Transport for Recording {
 /// over a live base, over a frozen base, and of a head alone, and a hidden
 /// `AccessLost` (a branch view's row whose head version the reader may not
 /// read), and serializable `Commit`s with a snapshot the authority served
-/// and one a worker with no server numbered.
-const SHAPES: [&str; 18] = [
+/// and one a worker with no server numbered; then the encrypted text merge
+/// messages, and an `EncryptionStage` carrying a stage lowered from
+/// stricter ones (tag 24, `encryption-stage-v1`).
+const SHAPES: [&str; 19] = [
     "Read/once",
     "Rows/tx_ids",
     "Catalogue/versions",
@@ -422,6 +424,7 @@ const SHAPES: [&str; 18] = [
     "FetchMergeInputs",
     "MergeRows/fate",
     "Rows/v1/history-floor",
+    "EncryptionStage/lowered",
 ];
 
 fn shape(message: &SyncMessage) -> Option<&'static str> {
@@ -497,6 +500,7 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
         },
         SyncMessage::AccessLost { hidden: true, .. } => Some(SHAPES[8]),
         SyncMessage::FetchMergeInputs { .. } => Some(SHAPES[15]),
+        SyncMessage::EncryptionStage(stages) if !stages.earlier.is_empty() => Some(SHAPES[18]),
         SyncMessage::Commit {
             kind: WireKind::Serializable { .. },
             ..
@@ -1083,7 +1087,30 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
         };
         recorded.insert(name.to_owned(), (reader.to_owned(), frame));
     }
+    // The encryption stage (tag 24) travels only over a link that
+    // negotiated it, after the `Welcome`: pinned as the production encoder
+    // writes it.
+    let stage = encryption_stage_message();
+    let name = shape(&stage).expect("a pinned shape");
+    let [frame] = <[Vec<u8>; 1]>::try_from(encode_frames(stage).unwrap()).unwrap();
+    recorded.insert(name.to_owned(), ("client".to_owned(), frame));
     recorded
+}
+
+/// An `EncryptionStage`: `unpublished-only` from 40, after `refuse` (from
+/// 7 and 9) was lowered at 12 (E2EE §2.13).
+fn encryption_stage_message() -> SyncMessage {
+    use jazz::protocol::{EarlierEncryptionStage, EncryptionStage, EncryptionStages};
+    SyncMessage::EncryptionStage(EncryptionStages {
+        current: EncryptionStage::UnpublishedOnly { from: 40 },
+        earlier: vec![EarlierEncryptionStage {
+            stage: EncryptionStage::Refuse {
+                unpublished_from: 7,
+                from: 9,
+            },
+            through: 12,
+        }],
+    })
 }
 
 /// A `FetchMergeInputs`, and a `MergeRows` carrying a mark row, the

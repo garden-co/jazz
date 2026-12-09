@@ -20,6 +20,12 @@ use jazz::account_registry::{
     LinkIntent, Principal,
 };
 use jazz::storage::{OptionalExtension, SqlConnection, SqlError, Storage, ToSql};
+use jazz::tools::identity::{
+    DeviceAccountKeyPublish, SignInMechanism, VerifiedDeviceAccountKeyPublish,
+};
+
+use crate::portable::device_account_keys::{self, ClassicalKeys, PublishOutcome, PublishedKey};
+use crate::portable::encryption_settings;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -97,7 +103,11 @@ pub async fn open(storage: &Storage<impl SqlConnection + Send>) -> Result<(), Re
 pub(crate) async fn create_tables(
     storage: &Storage<impl SqlConnection + Send>,
 ) -> Result<(), jazz::db::Error> {
-    storage.execute_batch(CREATE).await.map_err(storage_error)
+    storage.execute_batch(CREATE).await.map_err(storage_error)?;
+    storage
+        .execute_batch(super::device_account_keys::CREATE)
+        .await
+        .map_err(storage_error)
 }
 
 /// Resolve current admission from committed state.
@@ -407,7 +417,15 @@ impl<C: SqlConnection> AccountState for Sql<'_, C> {
         }
         .await
         .map(|_| ())
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+        // A device-account founding decides a new app's stage, in this same
+        // transaction (a no-op once one is stored).
+        if principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+            super::device_account_keys::store_new_app_stage(self.0)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
     }
 
     async fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), RegistryError> {
@@ -495,6 +513,18 @@ pub enum AccountRoute {
     Revoke,
     /// `revoke-sessions`: [`RevokeSessionsRequest`] → [`RevokeSessionsResponse`].
     RevokeSessions,
+    /// `publish-device-account-key`: [`DeviceAccountKeyPublish`] → [`PublishDeviceAccountKeyResponse`].
+    PublishDeviceAccountKey,
+    /// `device-account-key`: [`DeviceAccountKeyRequest`] → [`PublishedKey`], or 404.
+    DeviceAccountKey,
+    /// `device-account-keys`: `{}` → [`device_account_keys::KeyCounts`].
+    DeviceAccountKeys,
+    /// `device-account-settings`: [`DeviceAccountSettingsRequest`] → [`DeviceAccountSettings`].
+    DeviceAccountSettings,
+    /// `encryption-settings`: [`EncryptionSettingsRequest`] → [`EncryptionSettingsAnswer`].
+    EncryptionSettings,
+    /// `encryption-key-counts`: `{}` → [`encryption_settings::EncryptionKeyCounts`].
+    EncryptionKeyCounts,
 }
 
 /// Who may call a route.
@@ -520,6 +550,12 @@ impl AccountRoute {
             "found-local-first" => Self::FoundDeviceAccount,
             "revoke" => Self::Revoke,
             "revoke-sessions" => Self::RevokeSessions,
+            "publish-device-account-key" => Self::PublishDeviceAccountKey,
+            "device-account-key" => Self::DeviceAccountKey,
+            "device-account-keys" => Self::DeviceAccountKeys,
+            "device-account-settings" => Self::DeviceAccountSettings,
+            "encryption-settings" => Self::EncryptionSettings,
+            "encryption-key-counts" => Self::EncryptionKeyCounts,
             _ => return None,
         })
     }
@@ -533,29 +569,76 @@ impl AccountRoute {
             Self::FoundDeviceAccount => "found-local-first",
             Self::Revoke => "revoke",
             Self::RevokeSessions => "revoke-sessions",
+            Self::PublishDeviceAccountKey => "publish-device-account-key",
+            Self::DeviceAccountKey => "device-account-key",
+            Self::DeviceAccountKeys => "device-account-keys",
+            Self::DeviceAccountSettings => "device-account-settings",
+            Self::EncryptionSettings => "encryption-settings",
+            Self::EncryptionKeyCounts => "encryption-key-counts",
         }
     }
 
     /// The secret a host checks before calling the route.
     pub fn authority(self) -> RouteAuthority {
         match self {
-            Self::Resolve | Self::LoginOrRegister | Self::FoundDeviceAccount => {
-                RouteAuthority::VouchingBackend
-            }
-            Self::Link | Self::Revoke | Self::RevokeSessions => RouteAuthority::Admin,
+            Self::Resolve
+            | Self::LoginOrRegister
+            | Self::FoundDeviceAccount
+            | Self::PublishDeviceAccountKey
+            | Self::DeviceAccountKey
+            | Self::DeviceAccountKeys
+            | Self::EncryptionKeyCounts => RouteAuthority::VouchingBackend,
+            Self::Link
+            | Self::Revoke
+            | Self::RevokeSessions
+            | Self::DeviceAccountSettings
+            | Self::EncryptionSettings => RouteAuthority::Admin,
         }
     }
 }
 
-/// A refused account request: its status and its `text/plain` body.
+/// A refused account request: its status and its body, a `text/plain`
+/// code, or `{"error": code}` when `json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteFailure {
     pub status: u16,
     pub body: &'static str,
+    pub json: bool,
 }
 
 const fn refuse(status: u16, body: &'static str) -> RouteFailure {
-    RouteFailure { status, body }
+    RouteFailure {
+        status,
+        body,
+        json: false,
+    }
+}
+
+/// A refusal answered as `{"error": body}`: those of device-account keys and
+/// the stage.
+pub const fn refuse_json(status: u16, body: &'static str) -> RouteFailure {
+    RouteFailure {
+        status,
+        body,
+        json: true,
+    }
+}
+
+/// The stage refused an Ed25519-only proof: 426.
+pub const POST_QUANTUM_REFUSAL: RouteFailure = refuse_json(
+    426,
+    crate::portable::device_account_keys::POST_QUANTUM_REQUIRED,
+);
+
+impl RouteFailure {
+    /// The body as the host answers it.
+    pub fn body_text(&self) -> String {
+        if self.json {
+            serde_json::json!({ "error": self.body }).to_string()
+        } else {
+            self.body.to_owned()
+        }
+    }
 }
 
 /// How a registry outcome answers an account request.
@@ -578,6 +661,11 @@ pub fn registry_failure(error: RegistryError) -> RouteFailure {
 #[serde(deny_unknown_fields)]
 pub struct IdentityRequest {
     pub identity: Principal,
+    /// What signed the proof the backend checked for a device-account
+    /// identity: `"ed25519"` or `"jazz.sign.mldsa65-ed25519/1"`. Absent (an
+    /// older backend) means Ed25519, so the stage still applies.
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// The account an identity uses.
@@ -612,6 +700,9 @@ pub struct FoundDeviceAccountRequest {
     /// this app: the endpoint an app-less client's proofs are for.
     #[serde(default)]
     pub audience: Option<String>,
+    /// As [`IdentityRequest::proof_mechanism`].
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// `link`.
@@ -625,6 +716,9 @@ pub struct LinkRequest {
     /// is refused, whoever it names.
     #[serde(default)]
     pub nonce: Option<Uuid>,
+    /// As [`IdentityRequest::proof_mechanism`], for `from`'s proof.
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// `revoke`.
@@ -654,6 +748,244 @@ pub struct RevokeSessionsResponse {
     /// The mark now in force: never earlier than one recorded before.
     #[serde(rename = "revokedBefore")]
     pub revoked_before: u64,
+}
+
+/// `device-account-key`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountKeyRequest {
+    pub subject: String,
+}
+
+/// `device-account-keys`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountKeysRequest {}
+
+/// `device-account-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `deviceAccounts.classicalKeys` (row
+/// `classical-keys`): which sign-in proofs a device account may use. It is
+/// not `encryption-settings`' `classicalKeys` ([`EncryptionSettingsRequest`],
+/// `encryption.classicalKeys`), which says how far E2EE device keys may
+/// still be classical; the two share their values and raise-only rule but
+/// neither reads or moves the other.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountSettingsRequest {
+    #[serde(default, rename = "classicalKeys")]
+    pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
+}
+
+/// The core's device-account settings, as `device-account-settings` answers them.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountSettings {
+    #[serde(rename = "classicalKeys")]
+    pub classical_keys: ClassicalKeys,
+}
+
+/// `encryption-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `encryption.classicalKeys` (row
+/// `encryption.classical-keys`): how far E2EE device keys may still be
+/// classical (E2EE §2.13). It is not `device-account-settings`'
+/// `classicalKeys` ([`DeviceAccountSettingsRequest`],
+/// `deviceAccounts.classicalKeys`), which says which sign-in proofs a device
+/// account may use; the two share their values and raise-only rule but
+/// neither reads or moves the other.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionSettingsRequest {
+    #[serde(default, rename = "classicalKeys")]
+    pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
+}
+
+/// What `encryption-settings` answers: the stage, not its cuts (which only
+/// clients are told).
+pub type EncryptionSettingsAnswer = DeviceAccountSettings;
+
+/// `encryption-key-counts`: the environment label the app's clients open it
+/// in, which their key rows' signatures bind (`""` for none).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EncryptionKeyCountsRequest {
+    pub environment: String,
+}
+
+/// What the encryption routes need of the core that serves the store:
+/// its accepted position, its device rows, and its clients.
+pub trait EncryptionCore {
+    /// The core's accepted position now: the cut a stricter stage records.
+    fn accepted_through(&self) -> Result<u64, RegistryError>;
+    /// The device counts of [`encryption_settings::EncryptionKeyCounts`],
+    /// verified under `environment` and `settings`
+    /// ([`super::encryption_key_counts::device_key_counts`]).
+    fn device_key_counts(
+        &self,
+        environment: &str,
+        settings: &encryption_settings::EncryptionSettings,
+    ) -> Result<super::encryption_key_counts::DeviceKeyCounts, RegistryError>;
+    /// Serve the core's clients under `settings` from now on: tell them
+    /// its stage, and refuse older clients as it says
+    /// ([`encryption_settings::EncryptionSettings::refuses_older_clients`]).
+    fn tell(&self, settings: encryption_settings::EncryptionSettings);
+}
+
+/// A host whose store has no core: nothing to tell, nothing to count, and
+/// no position to record, so it cannot set a stage.
+pub struct WithoutCore;
+
+impl EncryptionCore for WithoutCore {
+    fn accepted_through(&self) -> Result<u64, RegistryError> {
+        Err(unavailable("encryption settings need the app's core"))
+    }
+    fn device_key_counts(
+        &self,
+        _: &str,
+        _: &encryption_settings::EncryptionSettings,
+    ) -> Result<super::encryption_key_counts::DeviceKeyCounts, RegistryError> {
+        Err(unavailable("encryption key counts need the app's core"))
+    }
+    fn tell(&self, _: encryption_settings::EncryptionSettings) {}
+}
+
+/// `encryption-settings`: store what the request sets (with `core`'s
+/// position as a stricter stage's cut; a lower stage only with
+/// `allowLowering`) and tell `core`'s clients, then answer the setting in
+/// force.
+pub async fn encryption_settings_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: EncryptionSettingsRequest,
+    core: &dyn EncryptionCore,
+) -> Result<EncryptionSettingsAnswer, RouteFailure> {
+    let settings = match request.classical_keys {
+        Some(next) => {
+            let now = core.accepted_through().map_err(registry_failure)?;
+            let settings = storage
+                .scope("jazz_encryption_settings", async |storage| {
+                    encryption_settings::store(storage, next, now, request.allow_lowering).await
+                })
+                .await
+                .map_err(|error| registry_failure(unavailable(error)))?;
+            core.tell(settings.clone());
+            settings
+        }
+        None => encryption_settings::encryption_settings(storage)
+            .await
+            .map_err(registry_failure)?,
+    };
+    Ok(EncryptionSettingsAnswer {
+        classical_keys: settings.classical_keys,
+    })
+}
+
+/// `encryption-key-counts`: `core`'s device counts, verified under the
+/// request's environment, and the setting.
+pub async fn encryption_key_counts_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: EncryptionKeyCountsRequest,
+    core: &dyn EncryptionCore,
+) -> Result<encryption_settings::EncryptionKeyCounts, RouteFailure> {
+    let settings = encryption_settings::encryption_settings(storage)
+        .await
+        .map_err(registry_failure)?;
+    let counts = core
+        .device_key_counts(&request.environment, &settings)
+        .map_err(registry_failure)?;
+    Ok(encryption_settings::EncryptionKeyCounts::new(
+        counts,
+        settings.classical_keys,
+    ))
+}
+
+/// What `publish-device-account-key` answers.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishDeviceAccountKeyResponse {
+    /// The identity's account, or `null` until a sign-in founds one.
+    pub account: Option<Uuid>,
+    pub published: bool,
+}
+
+/// The mechanism a forwarded proof names: absent is Ed25519.
+pub fn proof_mechanism(named: Option<&str>) -> Result<SignInMechanism, RouteFailure> {
+    match named {
+        None => Ok(SignInMechanism::Ed25519),
+        Some(named) => {
+            SignInMechanism::parse(named).ok_or(refuse_json(400, "unsupported_proof_mechanism"))
+        }
+    }
+}
+
+pub fn publish_answer(
+    outcome: Result<PublishOutcome, RegistryError>,
+) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
+    match outcome.map_err(registry_failure)? {
+        PublishOutcome::Published(account) => Ok(PublishDeviceAccountKeyResponse {
+            account: account.map(|account| account.0),
+            published: true,
+        }),
+        PublishOutcome::Conflict => Err(refuse_json(409, "device_account_key_conflict")),
+        PublishOutcome::Refused => Err(POST_QUANTUM_REFUSAL),
+    }
+}
+
+/// 400 on a bad proof.
+pub fn verify_publish(
+    publish: &DeviceAccountKeyPublish,
+    app_id: Uuid,
+    now_seconds: u64,
+) -> Result<VerifiedDeviceAccountKeyPublish, RouteFailure> {
+    jazz::tools::identity::verify_device_account_key_publish_at(publish, app_id, now_seconds)
+        .map_err(|_| refuse_json(400, "invalid_device_account_key_publish"))
+}
+
+/// `publish-device-account-key`: the core verifies the publish itself.
+pub async fn publish_device_account_key_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    publish: DeviceAccountKeyPublish,
+    app_id: Uuid,
+    now_seconds: u64,
+) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
+    let verified = verify_publish(&publish, app_id, now_seconds)?;
+    publish_answer(device_account_keys::publish(storage, &verified).await)
+}
+
+/// `device-account-settings`: store what the request sets, then answer the
+/// settings in force.
+pub async fn device_account_settings_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: DeviceAccountSettingsRequest,
+) -> Result<DeviceAccountSettings, RouteFailure> {
+    if let Some(stage) = request.classical_keys {
+        device_account_keys::set_classical_keys(storage, stage, request.allow_lowering)
+            .await
+            .map_err(registry_failure)?;
+    }
+    Ok(DeviceAccountSettings {
+        classical_keys: device_account_keys::classical_keys(storage)
+            .await
+            .map_err(registry_failure)?,
+    })
+}
+
+pub async fn device_account_key_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: DeviceAccountKeyRequest,
+) -> Result<PublishedKey, RouteFailure> {
+    device_account_keys::published_key(storage, &request.subject)
+        .await
+        .map_err(registry_failure)?
+        .ok_or(refuse_json(404, "device_account_key_not_found"))
 }
 
 /// How long a backend-vouched link stays open between its request and its
@@ -938,15 +1270,32 @@ pub async fn serve(
     body: &[u8],
     context: RouteContext<'_>,
 ) -> (RouteReply, RouteEffects) {
+    serve_with_core(storage, route, body, context, &WithoutCore).await
+}
+
+/// [`serve`] for a host whose store `core` serves: the encryption routes
+/// read and tell it.
+pub async fn serve_with_core(
+    storage: &Storage<impl SqlConnection + Send>,
+    route: AccountRoute,
+    body: &[u8],
+    context: RouteContext<'_>,
+    core: &dyn EncryptionCore,
+) -> (RouteReply, RouteEffects) {
     let mut effects = RouteEffects::default();
     let reply = async {
         Ok(match route {
-            AccountRoute::Resolve => json(resolve(storage, parse(body)?).await),
+            AccountRoute::Resolve => {
+                let request: IdentityRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
+                json(resolve(storage, request).await)
+            }
             AccountRoute::LoginOrRegister => {
-                let result = login_or_register_route(storage, parse(body)?, || {
-                    AccountId((context.fresh_id)())
-                })
-                .await;
+                let request: IdentityRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
+                let result =
+                    login_or_register_route(storage, request, || AccountId((context.fresh_id)()))
+                        .await;
                 effects.assignments_changed = match &result {
                     Ok((_, created)) => *created,
                     Err(failure) => failure.status == 503,
@@ -954,7 +1303,9 @@ pub async fn serve(
                 json(result.map(|(response, _)| response))
             }
             AccountRoute::Link => {
-                let result = link(storage, parse(body)?, context.now_ms / 1000, || {
+                let request: LinkRequest = parse(body)?;
+                staged(storage, &request.from, &request.proof_mechanism).await?;
+                let result = link(storage, request, context.now_ms / 1000, || {
                     (context.fresh_id)()
                 })
                 .await;
@@ -963,6 +1314,7 @@ pub async fn serve(
             }
             AccountRoute::FoundDeviceAccount => {
                 let request: FoundDeviceAccountRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
                 let result = match founding_app(request.audience.as_deref(), context.app_id)
                     .and_then(|app| {
                         refuse_foreign_founding(context.app_id, app, context.encrypts)
@@ -996,6 +1348,36 @@ pub async fn serve(
                     Err(_) => (identity, before),
                 });
                 json(result)
+            }
+            AccountRoute::PublishDeviceAccountKey => {
+                let result = publish_device_account_key_route(
+                    storage,
+                    parse(body)?,
+                    context.app_id,
+                    context.now_ms / 1000,
+                )
+                .await;
+                json(result)
+            }
+            AccountRoute::DeviceAccountKey => {
+                json(device_account_key_route(storage, parse(body)?).await)
+            }
+            AccountRoute::DeviceAccountKeys => {
+                let DeviceAccountKeysRequest {} = parse(body)?;
+                json(
+                    device_account_keys::counts(storage)
+                        .await
+                        .map_err(registry_failure),
+                )
+            }
+            AccountRoute::DeviceAccountSettings => {
+                json(device_account_settings_route(storage, parse(body)?).await)
+            }
+            AccountRoute::EncryptionSettings => {
+                json(encryption_settings_route(storage, parse(body)?, core).await)
+            }
+            AccountRoute::EncryptionKeyCounts => {
+                json(encryption_key_counts_route(storage, parse(body)?, core).await)
             }
         })
     }
@@ -1046,7 +1428,26 @@ fn json<T: Serialize>(result: Result<T, RouteFailure>) -> RouteReply {
 fn failed(failure: RouteFailure) -> RouteReply {
     RouteReply {
         status: failure.status,
-        body: RouteBody::Text(failure.body.to_owned()),
+        body: if failure.json {
+            RouteBody::Json(failure.body_text())
+        } else {
+            RouteBody::Text(failure.body.to_owned())
+        },
+    }
+}
+
+/// The stage, applied to a forwarded proof of `principal`
+/// ([`device_account_keys::admits`]).
+async fn staged(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    named: &Option<String>,
+) -> Result<(), RouteReply> {
+    let mechanism = proof_mechanism(named.as_deref()).map_err(failed)?;
+    match device_account_keys::stage_admits(storage, principal, mechanism).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(failed(POST_QUANTUM_REFUSAL)),
+        Err(error) => Err(failed(registry_failure(error))),
     }
 }
 
@@ -1188,6 +1589,15 @@ mod tests {
         jazz::db::block_on(open(&storage)).unwrap();
         // Opening again finds the tables and keeps them.
         jazz::db::block_on(open(&storage)).unwrap();
+        // These tests sign device accounts in with Ed25519 alone, which a new
+        // app's first founding would answer with "refuse": keep "accept", as
+        // an app keeping older clients sets it.
+        jazz::db::block_on(crate::portable::device_account_keys::set_classical_keys(
+            &storage,
+            crate::portable::device_account_keys::ClassicalKeys::Accept,
+            true,
+        ))
+        .unwrap();
         storage
     }
 
@@ -1654,8 +2064,7 @@ mod tests {
     /// namespace of an app that does not encrypt, are founded.
     #[test]
     fn found_device_account_in_another_namespace_is_refused_by_an_encrypting_app() {
-        let storage = Storage::open_in_memory().unwrap();
-        jazz::db::block_on(open(&storage)).unwrap();
+        let storage = open_registry(Storage::open_in_memory().unwrap());
         let identity = |byte: u8| serde_json::json!({ "issuer": jazz::identity::DEVICE_ACCOUNT_ISSUER, "subject": Uuid::from_bytes([byte; 16]).to_string() });
         let found = |body: serde_json::Value, encrypts: bool| {
             let mut ids = Uuid::new_v4;

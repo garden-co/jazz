@@ -1,0 +1,77 @@
+---
+title: NitroUI
+description: "Use Jazz in NitroUI apps."
+---
+
+<Callout type="warn" title="Experimental">
+  `jazz-nitro-ui` isn't published to npm yet: build it from the Jazz repository, as in the [example
+  app](https://github.com/garden-co/jazz/tree/main/examples/todo-client-localfirst-nitro-ui).
+</Callout>
+
+[NitroUI](https://nitro-ui.com/) renders React to native views on Hermes, without React Native.
+Jazz runs in a NitroUI app the way it runs in a [React Native](/docs/setup/react-native) one: in
+Jazz's native engine, which the `jazz-nitro-ui` native module installs into the app's JavaScript
+runtime. `jazz-tools/nitro-ui` has the same API as `jazz-tools/expo`.
+
+## Setup
+
+Add `jazz-tools` and `jazz-nitro-ui` to your app. In `app.json`, list `jazz-nitro-ui` as a native
+module and add its bundler plugin. These are the keys to add to your existing `app.json`:
+
+```json title="app.json"
+{
+  "modules": ["node_modules/jazz-nitro-ui"],
+  "bundler": { "plugins": ["jazz-nitro-ui/bundler"] }
+}
+```
+
+The plugin leaves Jazz's browser runtime out of your bundle, since NitroUI apps never load it. It
+also makes sure only one copy of React and of NitroUI's packages is bundled, even when your package
+manager gives Jazz its own. And it installs `structuredClone`, `AbortController` and `AbortSignal`
+before your app's code runs, since NitroUI's runtime doesn't provide them and Jazz uses them. If
+you bundle without the plugin, make `import "jazz-tools/nitro-ui/globals";` the first line of your
+entry file. Run `nitro-ui prepare` after installing, as for any native module.
+
+Then wrap your app in `JazzProvider`. `initial: "device"` starts people as guests on a
+[device account](/docs/setup/auth/device-accounts), which works offline. The account's key is kept
+in the iOS Keychain, or on Android in storage sealed with an Android Keystore key.
+
+```tsx title="src/App.tsx"
+import { JazzProvider, useAll } from "jazz-tools/nitro-ui";
+import { Text, View } from "nitro-ui-renderer";
+import { app } from "../jazz.generated";
+import { serverUrl } from "./server-url"; // your backend's Jazz endpoint, or null
+
+function Todos() {
+  const { data: todos = [] } = useAll(app.todos.where({ done: false }));
+  return (
+    <View>
+      {todos.map((todo) => (
+        <Text key={todo.id}>{todo.title}</Text>
+      ))}
+    </View>
+  );
+}
+
+export function App() {
+  return (
+    <JazzProvider config={{ serverUrl, initial: "device" }}>
+      <Todos />
+    </JazzProvider>
+  );
+}
+```
+
+`JazzProvider`'s `loading`, `signedOut` and `error` views, `useJazzSession()`, `useDb`, `useAll`,
+`useOne` and `useSyncStatus` work as in [React Native](/docs/setup/react-native#loading-and-errors),
+as does [signing in through your backend](/docs/setup/react-native#sign-in-through-your-backend)
+with `bearer`. For Jazz on the device only, pass `serverUrl: null`.
+
+Your schema and migrations ship in the JavaScript bundle. Upgrading `jazz-tools` needs a new native
+build, because its JavaScript and `jazz-nitro-ui`'s native engine must come from the same release.
+
+## Limits
+
+- NitroUI has no app lifecycle events yet, so Jazz treats the app as always in the foreground.
+- Reaching a backend on your machine follows the same rules as in
+  [React Native](/docs/setup/react-native#developing-on-a-physical-device).

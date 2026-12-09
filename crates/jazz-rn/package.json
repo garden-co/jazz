@@ -57,6 +57,11 @@
       "source": "./src/relay.ts",
       "default": "./lib/module/relay.js"
     },
+    "./foreground-host": {
+      "types": "./lib/typescript/src/foreground-host.d.ts",
+      "source": "./src/foreground-host.ts",
+      "default": "./lib/module/foreground-host.js"
+    },
     "./native-relay-abi": {
       "types": "./lib/typescript/src/native-relay-abi.d.ts",
       "source": "./src/native-relay-abi.ts",

@@ -246,6 +246,11 @@
       "name": "Rows/v1/history-floor",
       "reader": "client",
       "batch_hex": "012b08ffffffff0f0101056e6f7465730101010101010101010101010101010100070100000000000001000701"
+    },
+    {
+      "name": "EncryptionStage/lowered",
+      "reader": "client",
+      "batch_hex": "0108180128010207090c"
     }
   ],
   "rejections": [

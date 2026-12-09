@@ -31,6 +31,8 @@ pub struct JazzServerBuilder {
     backend_secret: Option<String>,
     auth_clock: Option<crate::middleware::auth::AuthClock>,
     trusted_workload: Option<crate::middleware::workload::TrustedWorkload>,
+    classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
+    encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
 
 impl std::fmt::Debug for JazzServerBuilder {
@@ -110,6 +112,29 @@ impl JazzServerBuilder {
         self
     }
 
+    /// What an Ed25519-only device-account sign-in still gets, set once the
+    /// server starts as an app's backend sets it (`device-account-settings`).
+    /// Unset, a test server's new store starts at `accept` (not the stage a
+    /// new app's core decides), so tests of Ed25519 sign-in run as before.
+    pub fn with_classical_keys(
+        mut self,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
+    ) -> Self {
+        self.classical_keys = Some(stage);
+        self
+    }
+
+    /// The `encryption.classicalKeys` a backend configured for a core it
+    /// opens itself ([`ServerBuilder::with_encryption_classical_keys`]):
+    /// a new store starts at it instead of the stage the core decides.
+    pub fn with_encryption_classical_keys(
+        mut self,
+        stage: crate::portable::encryption_settings::ClassicalKeys,
+    ) -> Self {
+        self.encryption_classical_keys = Some(stage);
+        self
+    }
+
     pub async fn start(self) -> Result<JazzServer, String> {
         JazzServer::from_builder(self).await
     }
@@ -158,6 +183,8 @@ impl JazzServer {
             backend_secret,
             auth_clock,
             trusted_workload,
+            classical_keys,
+            encryption_classical_keys,
         } = builder;
 
         let data_dir = if persistent_storage {
@@ -187,7 +214,16 @@ impl JazzServer {
             clock: auth_clock.clone(),
         };
 
-        let server_builder = ServerBuilder::new(app_id).with_auth_config(auth_config);
+        let server_builder = ServerBuilder::new(app_id)
+            .with_auth_config(auth_config)
+            .with_classical_keys(
+                classical_keys
+                    .unwrap_or(crate::portable::device_account_keys::ClassicalKeys::Accept),
+            );
+        let server_builder = match encryption_classical_keys {
+            Some(stage) => server_builder.with_encryption_classical_keys(stage),
+            None => server_builder,
+        };
         let mut server_builder =
             apply_storage_mode(server_builder, storage_data_dir, persistent_storage);
 
@@ -210,6 +246,17 @@ impl JazzServer {
         )
         .await?;
         server.auth_clock = auth_clock;
+        if let Some(stage) = classical_keys {
+            let registry = server
+                .state
+                .accounts
+                .as_ref()
+                .ok_or("no account registry")?;
+            registry
+                .set_classical_keys(stage, true)
+                .await
+                .map_err(|error| format!("set classicalKeys: {error:?}"))?;
+        }
         // As createJazz does on boot: the schema's permissions go out as a
         // bundle, which the clients this server makes pin their sessions to;
         // with the app's encryption declarations, as its deployment sends

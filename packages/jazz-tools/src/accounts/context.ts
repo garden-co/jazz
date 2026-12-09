@@ -31,6 +31,7 @@ import {
 import { setTrustedReservedSession } from "../runtime/db-internal-session.js";
 import { AuthRenewalBackoff, authRetryDelay } from "../runtime/auth-renewal-backoff.js";
 import { isRenewableAuthFailure } from "../runtime/auth-state.js";
+import { renewsAfterRefusal } from "../runtime/local-first-sign-in.js";
 
 /** Public clients always select an enrolled account, never an unverified principal. */
 export type AccountDbConfig = Omit<
@@ -203,8 +204,12 @@ export async function createAccountDbWithRuntimeSource(
     const opened = db;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let refreshing = false;
+    /** A refusal came while a refresh ran: renew once it ends. */
+    let renewAfterRefresh = false;
     let stopped = false;
     let failedRefreshes = 0;
+    /** The token this account last signed in with. */
+    let currentToken = jwtToken;
     const renewals = new AuthRenewalBackoff();
     const scheduleIn = (delay: number, beforeRefresh?: () => void) => {
       if (timer) clearTimeout(timer);
@@ -231,13 +236,20 @@ export async function createAccountDbWithRuntimeSource(
     };
     // Always through the timer, never inline: `schedule()` runs inside a
     // refresh, which an inline refresh would find still running and skip.
-    const renew = () => scheduleIn(renewals.next());
+    // A refusal of the token a running refresh just handed over (it still
+    // renews the founding proof) waits for that refresh, whose own
+    // scheduling would otherwise replace it.
+    const renew = () => {
+      if (refreshing) renewAfterRefresh = true;
+      else scheduleIn(renewals.next());
+    };
     const refresh = async () => {
       if (refreshing || stopped) return;
       refreshing = true;
       try {
         // Its own runtime's credential, even after an upgrade forwards the Db.
         const token = await opened.refreshOwnAccountAuth(account);
+        currentToken = token;
         failedRefreshes = 0;
         if (!stopped) schedule(token);
       } catch (error) {
@@ -248,6 +260,10 @@ export async function createAccountDbWithRuntimeSource(
         scheduleIn(authRetryDelay(failedRefreshes++));
       } finally {
         refreshing = false;
+        if (renewAfterRefresh && !stopped) {
+          renewAfterRefresh = false;
+          renew();
+        }
       }
     };
     // The refresh cycle below renews every refusal a new token can fix. A
@@ -263,7 +279,13 @@ export async function createAccountDbWithRuntimeSource(
       // revoked account identity. A user the backend signed in has no token
       // to renew: a new cookie is the backend's to set, and under
       // createJazzClient its backend watch asks the backend again.
-      if (jwtToken && state.error && isRenewableAuthFailure(state.error)) renew();
+      if (!jwtToken || !state.error) return;
+      // A device account's refused post-quantum sign-in can also heal: a
+      // composite token refused as invalid drops its stale published mark
+      // and publishes again; an Ed25519 one refused for want of the
+      // composite key (a publish that failed) publishes once more.
+      const recovers = renewsAfterRefusal(currentToken, state.error);
+      if (isRenewableAuthFailure(state.error) || recovers) renew();
     });
     opened.onShutdown(() => {
       stopped = true;

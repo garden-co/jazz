@@ -11,6 +11,7 @@ use std::fmt;
 
 const ROWS_TAG: u32 = 8;
 const LEGACY_MERGE_ROWS_TAG: u32 = 23;
+const ENCRYPTION_STAGE_TAG: u32 = 24;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -39,6 +40,18 @@ impl Serialize for SyncMessage {
 
 impl Serialize for ForPeer<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Serde derives positional tags, and MergeRows now exists only on
+        // the wire. Keep the encryption stage at its established tag.
+        if !serializer.is_human_readable()
+            && let SyncMessage::EncryptionStage(stages) = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                ENCRYPTION_STAGE_TAG,
+                "EncryptionStage",
+                stages,
+            );
+        }
         let SyncMessage::Rows {
             images,
             tx_ids,
@@ -120,6 +133,7 @@ impl<'de> Visitor<'de> for MessageVisitor {
             // exactly the fields named by the row count or version marker.
             ROWS_TAG => body.tuple_variant(usize::MAX, RowsVisitor),
             LEGACY_MERGE_ROWS_TAG => body.tuple_variant(4, LegacyMergeRowsVisitor),
+            ENCRYPTION_STAGE_TAG => body.newtype_variant().map(SyncMessage::EncryptionStage),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }
     }

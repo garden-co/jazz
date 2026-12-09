@@ -162,6 +162,7 @@ Messages, with their postcard variant tags:
 | 21  | `ReplaceHolds`       | server → client | A reopened live read's whole held set on its surviving socket, only with `FEATURE_REPLACE_HOLDS`                                 |
 | 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by a row batch |
 | 23  | `MergeRows`          | server → client | Legacy row batch with merge annotations and fates (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                       |
+| 24  | `EncryptionStage`    | server → client | The encryption stage the authority holds, after `Welcome` and on each change (§8.1.1), only with `FEATURE_ENCRYPTION_STAGE`      |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
@@ -204,7 +205,7 @@ silence timeout of its own.
 
 ##### Rows v1
 
-Peers that negotiate `FEATURE_ROWS_V1` (`1 << 18`) can exchange a
+Peers that negotiate `FEATURE_ROWS_V1` (`1 << 19`) can exchange a
 versioned encoding of `Rows` (postcard tag 8). Legacy `Rows` starts with
 the image count. Rows v1 starts with the reserved count `2^32 - 1`, which
 no message can reach within the wire size limit. Then come version byte
@@ -273,6 +274,57 @@ it reads the reason from the message.
 In-process links (a worker and its tab, tests) carry `SyncMessage` values
 directly (`sync::duplex`); a byte link frames them with postcard
 (`WireTransportAdapter`).
+
+##### Encryption stage
+
+What an encrypting app's core accepts of classical (non-post-quantum)
+device keys travels as `EncryptionStage` (tag 24), with payload
+`jazz::protocol::EncryptionStages`, encoding `encryption-stage-v1`: the
+stage in force (`EncryptionStage`: `Accept`, `UnpublishedOnly { from }`,
+`Refuse { unpublished_from, from }`, each position an authority seq), then
+the stricter stages it was lowered from, oldest first, each with the
+newest position the authority had accepted when it lowered it
+(`through`). A row accepted at position `p` is judged under the first
+lowered stage whose `through` is at least `p`, and otherwise under the
+stage in force, so rows accepted under a stricter stage keep its rules
+after it is lowered (E2EE §2.13). It is sent behind a negotiated feature,
+`FEATURE_ENCRYPTION_STAGE` (`1 << 18`), which every build advertises: the
+rules that act on the stage live in the shared Rust E2EE client
+(`jazz-e2ee`, `jazz-e2ee-client`), which every binding that writes
+encrypted records links, and a build without it writes none. The
+authority sends it to a session whose link negotiated the feature right
+after that session's `Welcome`, and again on the first tick after its host
+changes it (the app's backend sets it through the core's
+`encryption-settings` command, which only raises it unless told to lower
+it); a relay keeps its upstream's and passes it on to its own sessions the
+same way. A host with no stored stage stores the one its backend configured
+for a core it opened in its own process, or else, for an app that has
+Jazz's E2EE system tables, stores `Accept` when it opens holding E2EE
+rows, or locks in `Refuse` on the tick that accepts its first E2EE row,
+with both cuts after that row (E2EE §2.13 "Default stage"). An authority whose host set none tells
+`Accept` (what a stage never set means), so a negotiated link always
+receives one after its `Welcome`. A relay sends what its upstream sent;
+holding none, it tells `Accept` once its upstream link was welcomed
+without the feature (an upstream that will send none, which its clients
+would read as `Accept`), and nothing before that `Welcome`. A link without the feature is never sent one and sees no new tag;
+a client never told one reads its core as `Accept`. Under `UnpublishedOnly` and `Refuse`, and under `Accept` once a
+stricter stage was stored (its host keeps the cuts), a core does not open a sync
+session over a link without the feature, and ends one already open on the
+first tick after the stage tightens, with `AuthFailed`, never retried,
+reason `PostQuantumRequired` (tag 6) and a message starting
+`post_quantum_required` (E2EE §2.13 "Older clients"). Relays serve only
+runtimes of their own build, and thin links are not sync sessions, so
+neither is affected. A replica keeps the latest it received
+(`Db::encryption_stage` for the stage in force, `Db::encryption_stages`
+with the lowered ones, and `Db::encryption_stage_version` counting changes)
+and stores it in `_jazz_meta` under `encryption_stages.v1` (the postcard
+bytes of `encryption-stage-v1`), so a replica reopened without a
+connection still writes under the stage its core last sent; a stored value
+it cannot decode reads as `Refuse` with its cuts at `u64::MAX`. A
+replica with no stage held tells one on its way from a core that predates
+it with `Db::upstream_sends_encryption_stage`: `None` before its
+connection's `Welcome`, then whether the link negotiated the feature. A client never sends one: a server refuses it as
+it does any server-sent message.
 
 ##### Encrypted text merges
 

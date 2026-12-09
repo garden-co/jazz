@@ -9,7 +9,8 @@
 mod account_crypto;
 mod account_session;
 pub use account_crypto::{
-    jazz_native_relay_account_secret, jazz_native_relay_mint_local_first_token,
+    jazz_native_relay_account_secret, jazz_native_relay_mint_local_first_composite_token,
+    jazz_native_relay_mint_local_first_token,
 };
 pub use account_session::{
     jazz_native_relay_host_lease_attach_account_schema_json,
@@ -124,6 +125,17 @@ pub enum RelayCommandRequest {
     /// queue depths, never database rows, query state, or auth material.
     Diagnostics {
         relay: u64,
+    },
+    /// Report the wire features the host negotiated with the server on the
+    /// upstream it carries. Until then they are unknown: the relay tells its
+    /// clients no encryption stage it has not heard from the server. Report
+    /// once frames have crossed the upstream ([`Self::SendRelayFrame`],
+    /// [`Self::ReceiveRelayFrames`]): it is refused while the relay has no
+    /// upstream its host carries. Last, so the earlier commands keep their
+    /// postcard tags.
+    SetRelayFeatures {
+        relay: u64,
+        features: u64,
     },
 }
 
@@ -1655,6 +1667,15 @@ impl NativeRelayHost {
                     .relay
                     .wire()
                     .and_then(|wire| wire.push_inbound_encoded(&frame))
+                    .map_err(relay_status)?;
+                Ok(RelayCommandResponse::Pumped)
+            }
+            RelayCommandRequest::SetRelayFeatures { relay, features } => {
+                self.relays
+                    .get(&relay)
+                    .ok_or(JazzNativeRelayStatus::InvalidHandle)?
+                    .relay
+                    .set_upstream_features(features)
                     .map_err(relay_status)?;
                 Ok(RelayCommandResponse::Pumped)
             }

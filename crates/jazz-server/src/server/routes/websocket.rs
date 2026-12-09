@@ -681,10 +681,19 @@ async fn ws_admission(
         });
     }
 
-    let session =
-        crate::middleware::auth::extract_session(&headers, state.app_id, &state.auth_config)
-            .await
-            .map_err(super::accounts::AdmissionError::from)?;
+    // A composite proof is checked against the key its subject published.
+    let published_key = match crate::middleware::auth::bearer_composite_subject(&headers) {
+        Some(subject) => super::accounts::published_device_account_key(state, subject).await?,
+        None => None,
+    };
+    let session = crate::middleware::auth::extract_session_with_key(
+        &headers,
+        state.app_id,
+        &state.auth_config,
+        published_key.as_deref(),
+    )
+    .await
+    .map_err(super::accounts::AdmissionError::from)?;
 
     let Some(mut session) = session else {
         return Err(super::accounts::AdmissionError::refused(
@@ -708,6 +717,9 @@ async fn ws_admission(
             })?;
         let principal = crate::portable::guest::principal_of(&session);
         if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+            // Before anything is founded: an Ed25519-only proof the stage
+            // no longer accepts founds nothing.
+            super::accounts::admit_stage(state, &principal, published_key.is_some()).await?;
             super::accounts::admit_local_founder(state, &principal, &headers).await?;
         }
         let assignment = super::accounts::resolve_assignment(state, principal).await?;
@@ -716,6 +728,11 @@ async fn ws_admission(
         crate::portable::guest::bind_account(&mut session, account, assignment).map_err(
             |message| super::accounts::AdmissionError::refused(message, WireErrorReason::Revoked),
         )?;
+    } else if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+        // A backend can state a device account's session, but not what
+        // proved it on a socket: the stage takes it as Ed25519.
+        let principal = crate::portable::guest::principal_of(&session);
+        super::accounts::admit_stage(state, &principal, false).await?;
     }
     ws_validate_session_identity(&session, peer_identity).map_err(|message| {
         super::accounts::AdmissionError::refused(message, WireErrorReason::Invalid)
@@ -1709,6 +1726,10 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         SessionOpenError::Runtime(message) => {
             WireError::new(WireErrorCode::Internal, WireRetry::Later, message.clone())
         }
+        // The app's encryption stage needs a newer client: update.
+        SessionOpenError::UpdateRequired => error
+            .update_required()
+            .expect("an update refusal names its reason"),
         // Reconnects after a schema change are paced, alike on every host.
         SessionOpenError::Busy(_) => error.retry_later().expect("a busy refusal retries later"),
     }
@@ -2385,6 +2406,7 @@ mod tests {
             })
             .with_storage(StorageBackend::InMemory)
             .with_schema(Schema::new())
+            .with_classical_keys(crate::portable::device_account_keys::ClassicalKeys::Accept)
             .build()
             .await
             .expect("build websocket test state")
@@ -4933,6 +4955,162 @@ mod tests {
         client_copy["auth"]["local_first_founding"] = app_id.clone().into();
         let client_copy = guest_first_frames(&core, client_copy).await;
         assert!(!admitted(&client_copy), "{client_copy:?}");
+        core.shutdown().await;
+    }
+
+    /// The native socket applies the stage to a relayed device-account
+    /// guest's own proof. Under `accept` its Ed25519-only proof is admitted;
+    /// after the stage is raised to `refuse` on the running core, the same
+    /// guest is refused as `PostQuantumRequired` (tag 6), and its composite
+    /// proof, checked against its published key, is admitted.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn a_native_socket_stages_a_device_account_guest() {
+        use crate::server::testing::JazzServer;
+        use jazz::tools::identity::{
+            DEVICE_ACCOUNT_ISSUER, derive_user_id, mint_jazz_composite_token_at,
+            mint_jazz_self_signed_token, sign_device_account_key_publish,
+        };
+        let schema = SchemaBuilder::new()
+            .table(
+                PublicTableSchema::builder("todos")
+                    .column("title", ColumnType::Text)
+                    .policies(public_table_policies()),
+            )
+            .build();
+        let core = JazzServer::start_with_schema(schema)
+            .await
+            .expect("start test server");
+        let seed = [0x6b; 32];
+        let app = core.app_id().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let subject = derive_user_id(&seed).to_string();
+        let identity = AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+            .unwrap()
+            .with_account(jazz::account_registry::device_account_id(
+                *core.app_id().uuid(),
+                &subject,
+            ));
+        let client = crate::http_client();
+        let admin = |operation: &str, body: serde_json::Value| {
+            client
+                .post(format!(
+                    "{}/apps/{}/admin/accounts/{operation}",
+                    core.base_url(),
+                    core.app_id()
+                ))
+                .header("x-jazz-admin-secret", JazzServer::ADMIN_SECRET)
+                .json(&body)
+                .send()
+        };
+        let published = admin(
+            "publish-device-account-key",
+            serde_json::to_value(sign_device_account_key_publish(&seed, &app, now).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(published.status(), reqwest::StatusCode::OK);
+
+        let first_frames = |auth: serde_json::Value| {
+            let prelude = serde_json::json!({
+                "peer_identity": identity.canonical(),
+                "bundle": core.latest_bundle(),
+                "auth": auth,
+            });
+            let url = format!("ws://127.0.0.1:{}/apps/{}/ws", core.port(), core.app_id());
+            async move {
+                let (mut ws, _) = connect_async(url).await.expect("connect");
+                ws.send(WsMessage::Binary(prelude.to_string().into_bytes().into()))
+                    .await
+                    .expect("send prelude");
+                ws.send(WsMessage::Binary(
+                    ws_client_hello_batch_with_features(
+                        current_wire_features() | jazz::wire::FEATURE_TYPED_ERROR_REASON,
+                    )
+                    .into(),
+                ))
+                .await
+                .expect("send hello");
+                match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                    // As a client that offered typed reasons reads them.
+                    Ok(Some(Ok(WsMessage::Binary(bytes)))) => {
+                        postcard::from_bytes::<Vec<Vec<u8>>>(&bytes)
+                            .expect("frame batch")
+                            .iter()
+                            .map(|frame| {
+                                jazz::wire::decode_frame_with_error_reason(frame).expect("frame")
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+        };
+        let admitted = |frames: &[WireFrame]| matches!(frames, [WireFrame::Hello(_), ..]);
+        let relayed = |token: String| serde_json::json!({ "jwt_token": token, "backend_secret": JazzServer::BACKEND_SECRET });
+        let ed25519 = || {
+            relayed(mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, &app, 3600).unwrap())
+        };
+        // A session the backend states for the device account: no proof of
+        // its own, so the stage takes it as Ed25519.
+        let stated = || {
+            serde_json::json!({
+                "backend_secret": JazzServer::BACKEND_SECRET,
+                "backend_session": {
+                    "account_id": identity.account_id(),
+                    "issuer": DEVICE_ACCOUNT_ISSUER,
+                    "user_id": subject,
+                    "claims": {},
+                    "authMode": "device-account",
+                },
+            })
+        };
+        let reason_of = |frames: &[WireFrame]| {
+            frames.iter().find_map(|frame| match frame {
+                WireFrame::Error(error) => Some(error.reason),
+                _ => None,
+            })
+        };
+
+        let before = first_frames(ed25519()).await;
+        assert!(admitted(&before), "accept admits Ed25519: {before:?}");
+        let stated_before = first_frames(stated()).await;
+        assert!(
+            admitted(&stated_before),
+            "accept admits a stated session: {stated_before:?}"
+        );
+
+        let raised = admin(
+            "device-account-settings",
+            serde_json::json!({ "classicalKeys": "refuse" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(raised.status(), reqwest::StatusCode::OK);
+
+        for (name, auth) in [
+            ("relayed Ed25519 proof", ed25519()),
+            ("stated session", stated()),
+        ] {
+            let refused = first_frames(auth).await;
+            assert_eq!(
+                reason_of(&refused),
+                Some(Some(jazz::wire::WireErrorReason::PostQuantumRequired)),
+                "{name}: {refused:?}"
+            );
+        }
+        let composite = first_frames(relayed(
+            mint_jazz_composite_token_at(&seed, &app, 3600, now).unwrap(),
+        ))
+        .await;
+        assert!(
+            admitted(&composite),
+            "refuse admits the composite: {composite:?}"
+        );
         core.shutdown().await;
     }
 
@@ -9044,5 +9222,301 @@ mod tests {
         );
         tokio::time::sleep(WS_IDLE_TIMEOUT + WS_KEEPALIVE_PING_INTERVAL * 2).await;
         assert_eq!(server_close_reason(&mut ws).await, "websocket idle timeout");
+    }
+
+    /// Set `encryption.classicalKeys` through the admin route to exactly
+    /// `stage`, lowering it if need be (as `jazz.encryption.setClassicalKeys`
+    /// does).
+    async fn set_classical_keys(addr: std::net::SocketAddr, state: &Arc<ServerState>, stage: &str) {
+        let answer = crate::http_client()
+            .post(format!(
+                "http://{addr}/apps/{}/admin/accounts/encryption-settings",
+                state.app_id
+            ))
+            .header("x-jazz-admin-secret", "admin-secret")
+            .json(&serde_json::json!({ "classicalKeys": stage, "allowLowering": true }))
+            .send()
+            .await
+            .expect("encryption-settings");
+        assert_eq!(answer.status(), axum::http::StatusCode::OK);
+    }
+
+    /// Accept a todo on the core itself; its accepted position after.
+    async fn accept_a_todo(state: &Arc<ServerState>) -> u64 {
+        state
+            .runtime()
+            .expect("runtime")
+            .with_db_for_test(|db| {
+                jazz::db::block_on(db.insert(
+                    "todos",
+                    BTreeMap::from([
+                        ("title".to_owned(), CoreValue::String("cut".to_owned())),
+                        ("done".to_owned(), CoreValue::Bool(false)),
+                    ]),
+                    Default::default(),
+                ))
+                .map_err(|error| error.to_string())?;
+                Ok(db.accepted_through())
+            })
+            .await
+            .expect("accept a todo")
+    }
+
+    /// Pump `client` until its encryption stage is `expected`.
+    async fn pump_until_stage(
+        client: &TestClient,
+        ws: &mut tokio_tungstenite::WebSocketStream<impl TestWsIo>,
+        expected: jazz::protocol::EncryptionStage,
+    ) {
+        let start = tokio::time::Instant::now();
+        while client.db.encryption_stage() != Some(expected) {
+            assert!(
+                start.elapsed() < WS_PUMP_DEADLINE,
+                "the client never got {expected:?}; it holds {:?}",
+                client.db.encryption_stage()
+            );
+            let _ = pump_core_websocket_transport_once(client, ws).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Alice's link negotiated the encryption stage. She is told the
+    /// core's stage once admitted, and each stage the app's backend sets
+    /// after: a stricter stage carries the core's accepted position when it
+    /// was set as its cut, setting the stage in force again keeps its cuts,
+    /// and a looser one drops the stricter cuts.
+    ///
+    /// ```text
+    /// backend ──encryption-settings──► core ──Welcome, EncryptionStage──► alice
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_the_encryption_stage_reaches_a_negotiated_client_and_records_its_cuts() {
+        use jazz::protocol::EncryptionStage;
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let schema = ws_public_schema_convert();
+        let alice = TestClient::new(schema, 0xa1, 0xa100).await;
+        let mut ws_alice = open_negotiated_ws_with_prelude_and_features(
+            addr,
+            &state,
+            ws_prelude(AuthorSubject::for_test_bytes([0xa1; 16])),
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        )
+        .await;
+
+        pump_until_stage(&alice, &mut ws_alice, EncryptionStage::Accept).await;
+
+        let unpublished_from = accept_a_todo(&state).await;
+        assert!(unpublished_from > 0);
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        let unpublished = EncryptionStage::UnpublishedOnly {
+            from: unpublished_from,
+        };
+        pump_until_stage(&alice, &mut ws_alice, unpublished).await;
+
+        let refuse_from = accept_a_todo(&state).await;
+        assert!(refuse_from > unpublished_from);
+        set_classical_keys(addr, &state, "refuse").await;
+        let refused = EncryptionStage::Refuse {
+            unpublished_from,
+            from: refuse_from,
+        };
+        pump_until_stage(&alice, &mut ws_alice, refused).await;
+
+        accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "refuse").await;
+        let held = state
+            .runtime()
+            .expect("runtime")
+            .with_db_for_test(|db| Ok(db.encryption_stage()))
+            .await
+            .unwrap();
+        assert_eq!(held, Some(refused), "the same stage again keeps its cuts");
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        pump_until_stage(&alice, &mut ws_alice, unpublished).await;
+        set_classical_keys(addr, &state, "accept").await;
+        pump_until_stage(&alice, &mut ws_alice, EncryptionStage::Accept).await;
+
+        let again = accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "refuse").await;
+        pump_until_stage(
+            &alice,
+            &mut ws_alice,
+            EncryptionStage::Refuse {
+                unpublished_from: again,
+                from: again,
+            },
+        )
+        .await;
+    }
+
+    /// The first frame a client offering `features` gets after its prelude
+    /// and Hello, read with its reason.
+    async fn ws_first_frame(
+        addr: std::net::SocketAddr,
+        state: &Arc<ServerState>,
+        identity: AuthorSubject,
+        features: u64,
+    ) -> WireFrame {
+        let (mut ws, _) = connect_async(ws_url(addr, state.app_id))
+            .await
+            .expect("connect");
+        ws.send(WsMessage::Binary(ws_prelude(identity).into()))
+            .await
+            .expect("send prelude");
+        ws.send(WsMessage::Binary(
+            ws_client_hello_batch_with_features(features).into(),
+        ))
+        .await
+        .expect("send hello");
+        let response = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("an answer")
+            .expect("a frame")
+            .expect("a websocket result");
+        let WsMessage::Binary(bytes) = response else {
+            panic!("expected a frame batch, got {response:?}")
+        };
+        let frames: Vec<Vec<u8>> = postcard::from_bytes(&bytes).expect("frame batch");
+        jazz::wire::decode_frame_with_error_reason(&frames[0]).expect("a frame")
+    }
+
+    /// Asserts `frame` is the refusal of a client too old for the app's
+    /// encryption stage: `post_quantum_required`, never retried.
+    fn assert_update_required(frame: &WireFrame) {
+        let WireFrame::Error(error) = frame else {
+            panic!("expected the update refusal, got {frame:?}")
+        };
+        assert_eq!(error.code, WireErrorCode::AuthFailed);
+        assert_eq!(error.retry, WireRetry::Never);
+        assert_eq!(
+            error.reason,
+            Some(jazz::wire::WireErrorReason::PostQuantumRequired)
+        );
+        assert!(
+            error.message.starts_with("post_quantum_required"),
+            "{error:?}"
+        );
+    }
+
+    /// A client whose link does not read the encryption stage (one from
+    /// before post-quantum keys) syncs under `accept`, and is refused under
+    /// `unpublished-only` and `refuse` with the update refusal; a current
+    /// client is admitted under every stage.
+    ///
+    /// ```text
+    /// accept:           older ──Hello──► core ──Hello──► older
+    /// unpublished-only: older ──Hello──► core ──Error(post_quantum_required)──► older
+    /// refuse:           older ──Hello──► core ──Error(post_quantum_required)──► older
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_a_client_without_the_encryption_stage_is_refused_under_the_stricter_stages() {
+        use jazz::wire::{FEATURE_ENCRYPTION_STAGE, FEATURE_TYPED_ERROR_REASON};
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let identity = AuthorSubject::for_test_bytes([0xc3; 16]);
+        let older =
+            (current_wire_features() & !FEATURE_ENCRYPTION_STAGE) | FEATURE_TYPED_ERROR_REASON;
+        let current = current_wire_features() | FEATURE_TYPED_ERROR_REASON;
+
+        set_classical_keys(addr, &state, "accept").await;
+        for features in [older, current] {
+            let frame = ws_first_frame(addr, &state, identity, features).await;
+            assert!(matches!(frame, WireFrame::Hello(_)), "{frame:?}");
+        }
+        for stage in ["unpublished-only", "refuse"] {
+            accept_a_todo(&state).await;
+            set_classical_keys(addr, &state, stage).await;
+            assert_update_required(&ws_first_frame(addr, &state, identity, older).await);
+            let frame = ws_first_frame(addr, &state, identity, current).await;
+            assert!(matches!(frame, WireFrame::Hello(_)), "{stage}: {frame:?}");
+        }
+    }
+
+    /// Once a stricter stage was stored, loosening to `accept` keeps older
+    /// clients refused: accounts may hold records they cannot follow. A
+    /// current client is admitted.
+    ///
+    /// ```text
+    /// backend ──unpublished-only, then accept──► core
+    /// older ──Hello──► core ──Error(post_quantum_required)──► older
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_loosening_to_accept_keeps_older_clients_refused() {
+        use jazz::wire::{FEATURE_ENCRYPTION_STAGE, FEATURE_TYPED_ERROR_REASON};
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let identity = AuthorSubject::for_test_bytes([0xc4; 16]);
+        let older =
+            (current_wire_features() & !FEATURE_ENCRYPTION_STAGE) | FEATURE_TYPED_ERROR_REASON;
+        accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        set_classical_keys(addr, &state, "accept").await;
+        assert_update_required(&ws_first_frame(addr, &state, identity, older).await);
+        let frame = ws_first_frame(
+            addr,
+            &state,
+            identity,
+            current_wire_features() | FEATURE_TYPED_ERROR_REASON,
+        )
+        .await;
+        assert!(matches!(frame, WireFrame::Hello(_)), "{frame:?}");
+    }
+
+    /// A client without the encryption stage that synced under `accept` is
+    /// ended with the update refusal once the stage becomes stricter.
+    ///
+    /// ```text
+    /// accept: older ◄──Welcome── core
+    /// backend ──unpublished-only──► core ──Error(post_quantum_required)──► older
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_a_stricter_stage_ends_a_synced_client_without_the_encryption_stage() {
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let older = TestClient::new(ws_public_schema_convert(), 0xb2, 0xb200).await;
+        let mut ws = open_negotiated_ws_with_prelude_and_features(
+            addr,
+            &state,
+            ws_prelude(AuthorSubject::for_test_bytes([0xb2; 16])),
+            jazz::wire::FEATURE_TYPED_ERROR_REASON,
+        )
+        .await;
+        let start = tokio::time::Instant::now();
+        while !older
+            .received
+            .borrow()
+            .iter()
+            .any(|message| matches!(message, SyncMessage::Welcome { .. }))
+        {
+            assert!(start.elapsed() < WS_PUMP_DEADLINE, "never welcomed");
+            let _ = pump_core_websocket_transport_once(&older, &mut ws).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = ws
+                    .next()
+                    .await
+                    .expect("websocket ended before an error frame")
+                    .expect("websocket result");
+                let WsMessage::Binary(bytes) = message else {
+                    continue;
+                };
+                let frames: Vec<Vec<u8>> = postcard::from_bytes(&bytes).expect("frame batch");
+                for frame in frames {
+                    let frame = jazz::wire::decode_frame_with_error_reason(&frame).expect("frame");
+                    if matches!(frame, WireFrame::Error(_)) {
+                        return frame;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the update refusal");
+        assert_update_required(&error);
     }
 }
