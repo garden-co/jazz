@@ -527,7 +527,10 @@ impl LineageRecord {
         let mut reader = Reader::new(bytes);
         let record = Self::read(&mut reader).ok()?;
         let length = reader.position();
-        (record.encode().ok()? == bytes[..length]).then_some((record, length))
+        record
+            .borrowed(true)
+            .encodes_as(&bytes[..length])
+            .then_some((record, length))
     }
 
     /// The fields of a record, from the start of `reader`'s bytes.

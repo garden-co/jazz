@@ -267,6 +267,14 @@ impl<'a> Ref<'a> {
         self.push(&mut out)?;
         Ok(out)
     }
+
+    /// Whether [`Self::encode`] succeeds and gives exactly `expected`,
+    /// encoded into a buffer of about that size from the start.
+    pub(crate) fn encodes_as(&self, expected: &[u8]) -> bool {
+        // Room for the most a byte array reserves past its own encoding.
+        let mut out = Vec::with_capacity(expected.len() + 64 * 1024);
+        self.push(&mut out).is_ok() && out == expected
+    }
 }
 
 /// [`json::push_string`] onto bytes; a string with nothing to escape is
