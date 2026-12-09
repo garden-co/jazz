@@ -125,6 +125,7 @@ fn schema(using: PolicyExpr, with_check: Option<PolicyExpr>) -> JazzSchema {
             .with_insert(PolicyExpr::True)
             .with_update(Some(using), with_check.unwrap_or_else(writers))
             .with_delete(PolicyExpr::True),
+        sharding: None,
         branch_by: Vec::new(),
         history: Default::default(),
     };

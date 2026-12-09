@@ -875,6 +875,9 @@ fn unchanged_rows_changes(from: &TableSchema, to: &TableSchema) -> Vec<&'static 
     if from.history != to.history {
         changes.push("history retention");
     }
+    if from.sharding != to.sharding {
+        changes.push("sharding");
+    }
     if from.branch_by != to.branch_by {
         changes.push("branchBy");
     }

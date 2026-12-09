@@ -78,6 +78,7 @@ pub const TABLE_KEYS: &[&str] = &[
     "relations",
     "indexes",
     "branchBy",
+    "sharding",
     "history",
     "computed",
     "tsOnly",
@@ -227,6 +228,10 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         .map(|value| read_settings(value, "encryption"))
         .transpose()?;
     refuse_current_enum_cases(&current)?;
+    codegen.sharding = current
+        .iter()
+        .filter_map(|(name, table)| Some((name.as_str().to_owned(), table.sharding.clone()?)))
+        .collect();
     if let Some(transforms) = root.get("transforms") {
         for (name, spec) in object(transforms, "transforms")? {
             let path = format!("transforms.{name}");
@@ -738,6 +743,13 @@ fn read_tables(
                     .map(|index| index.iter().map(|c| c.as_str().into()).collect())
                     .collect(),
                 policies: TablePolicies::default(),
+                sharding: table
+                    .get("sharding")
+                    .map(|value| {
+                        serde_json::from_str(&super::json::print(value))
+                            .map_err(|error| refuse(format!("{path}.sharding"), error.to_string()))
+                    })
+                    .transpose()?,
                 branch_by: branch_by.iter().map(|c| c.as_str().into()).collect(),
                 history,
             },
@@ -765,6 +777,8 @@ fn read_tables(
             descriptor.references = Some(TableName::from(target.as_str()));
         }
     }
+    crate::tools::public_schema_convert::validate_sharding(&schema, path)
+        .map_err(|error| refuse(path, error.to_string()))?;
     super::encryption::copy_text_merges(&schema, &mut entries);
     for (table, entry) in &entries {
         super::encryption::check_version_entry(table, entry, &schema, codegen.is_some())
@@ -1595,6 +1609,13 @@ pub(super) fn write_tables(
         }
         if !indexes.is_empty() {
             fields.push(("indexes".into(), Json::Array(indexes)));
+        }
+        if let Some(rule) = &table.sharding {
+            let bytes = serde_json::to_vec(rule).map_err(|error| error.to_string())?;
+            fields.push((
+                "sharding".into(),
+                super::json::parse(&bytes).map_err(|error| error.to_string())?,
+            ));
         }
         if !table.branch_by.is_empty() {
             fields.push((

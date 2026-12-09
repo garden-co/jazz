@@ -81,6 +81,56 @@ it("validateBindings refuses a migration that changes an encrypted column's defa
   );
 });
 
+it("creates a migration when only the routing column changes", async () => {
+  const migrationsDir = await tempDir();
+  const tables = (key: "owner" | "viewer") =>
+    readableSchema(
+      s.defineSchema({
+        workspaces: s.table({ name: s.string() }).root(),
+        pages: s
+          .table(
+            { owner: s.uuid(), viewer: s.uuid() },
+            {
+              owning: s.rel("workspaces", "owner"),
+              viewing: s.rel("workspaces", "viewer"),
+            },
+          )
+          .routedBy(key),
+      }),
+    )!.tables;
+  const currentTables = tables("viewer");
+  const initial = await createMigration({
+    migrationsDir,
+    currentTables: tables("owner"),
+    loadModule,
+  });
+  const next = await createMigration({ migrationsDir, currentTables, loadModule });
+  expect(next.toHash).not.toBe(initial.toHash);
+  expect(next.migrationRequired).toBe(true);
+  const stub = await readFile(join(migrationsDir, next.file!), "utf8");
+  expect(stub).toContain('.routedBy("owner")');
+  expect(stub).toContain('.routedBy("viewer")');
+  expect(stub).toContain(".root()");
+  // Reconstruct the previous routing declaration from the migration alone.
+  const witnessDir = await tempDir();
+  await copyFile(join(migrationsDir, next.file!), join(witnessDir, next.file!));
+  const { history, migrations } = await loadMigrationHistory({
+    migrationsDir: witnessDir,
+    currentTables,
+    loadModule,
+  });
+  const loaded = await loadAppFiles(
+    JSON.stringify({ format: 1, tables: currentTables, history, migrations }),
+    '{"format":1,"tables":{}}',
+  );
+  expect(loaded).toMatchObject({ current: next.toHash });
+  const snapshot = await snapshotFromVersion(currentTables);
+  expect((await snapshotToVersion(snapshot.schema)).tables.pages!.sharding).toEqual(
+    currentTables.pages!.sharding,
+  );
+  expect((await createMigration({ migrationsDir, currentTables, loadModule })).changed).toBe(false);
+});
+
 describe("snapshots", () => {
   it("round-trips a .64 snapshot through the readable form with the same hash", async () => {
     const snapshot = JSON.parse(
