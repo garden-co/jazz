@@ -1579,7 +1579,14 @@ async fn main_loop(this: Rc<Encryption>) {
                     *result = Verification::Pending;
                 }
             }
-            let mut verified = Box::pin(client.ensure_account(&db)).await.map(Some);
+            // Going offline ends the check's wait for the authority: the
+            // loop goes on to the app's calls, and the check is tried again
+            // after `retry_at` or on the next connection. A publication the
+            // check committed before then reaches the authority with that
+            // connection, and the next check reads the account again.
+            let mut verified = Box::pin(client.while_still_online(client.ensure_account(&db)))
+                .await
+                .map(Some);
             if let (Ok(Some(status)), Some(native)) = (&verified, recovering) {
                 this.set_status(*status);
                 this.set_stage("preparing account-secret recovery");
@@ -1634,8 +1641,29 @@ async fn main_loop(this: Rc<Encryption>) {
                         // failure ended it are handled as any others.
                         let mut refused = Vec::new();
                         let mut retried = Vec::new();
-                        let (outcomes, ended) =
-                            Box::pin(client.complete_removal_requests_except(&db, &skipped)).await;
+                        // Going offline ends the completion's wait for the
+                        // authority, as the check's (see
+                        // `E2eeClient::while_still_online`): it is tried
+                        // again after a wait. A completion committed before then
+                        // reaches the authority with the next connection,
+                        // and the next attempt reads the account again.
+                        this.set_stage("completing removal requests");
+                        let (outcomes, ended) = {
+                            let completion = std::pin::pin!(
+                                client.complete_removal_requests_except(&db, &skipped)
+                            );
+                            if client.shared.keys.borrow().online {
+                                let offline = std::pin::pin!(client.until_offline());
+                                match futures::future::select(completion, offline).await {
+                                    futures::future::Either::Left((done, _)) => done,
+                                    futures::future::Either::Right(((), _)) => {
+                                        (Vec::new(), Err(crate::spaces::offline()))
+                                    }
+                                }
+                            } else {
+                                completion.await
+                            }
+                        };
                         for (device, outcome) in outcomes {
                             match outcome {
                                 Err(error) if completion_refused(&error) => {
@@ -1788,7 +1816,11 @@ async fn main_loop(this: Rc<Encryption>) {
                         recheck_backoff = (recheck_backoff * 2).min(APPROVAL_RECHECK_LAST);
                         recheck_at = Some(now + recheck_backoff);
                     }
-                    let challenged = Box::pin(client.challenged(&db)).await;
+                    // Going offline ends the read's wait for the authority:
+                    // it is tried again after `APPROVAL_RETRY`.
+                    this.set_stage("checking for a challenge");
+                    let challenged =
+                        Box::pin(client.while_still_online(client.challenged(&db))).await;
                     #[cfg(any(test, feature = "testing"))]
                     let challenged = if matches!(challenged, Ok(true))
                         && this.approval_watch_fault.get() == Some(ApprovalWatchFault::EarlyFalse)

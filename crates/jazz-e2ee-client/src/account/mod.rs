@@ -279,20 +279,15 @@ pub(crate) async fn serializable<T>(
     attempts: usize,
     mut step: impl AsyncFnMut(OpenTransactionId) -> Result<T, ClientError>,
 ) -> Result<T, ClientError> {
-    /// Abandons the transaction when the step ends or is dropped: a caller
-    /// may stop waiting for it (the runtime puts a background step back
-    /// when a read is due), and no transaction is left open.
-    struct Abandon<'a>(&'a Db, OpenTransactionId);
-    impl Drop for Abandon<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.abandon_transaction_handle(self.1);
-        }
-    }
     let mut last = None;
     for _ in 0..attempts {
         let tx = OpenTransactionId::new();
         db.begin_serializable(tx).await?;
-        let abandon = Abandon(db, tx);
+        // Abandons the transaction when the step ends or is dropped: a
+        // caller may stop waiting for it (the runtime puts a background step
+        // back when a read is due, or stops waiting offline), and no
+        // transaction is left open.
+        let abandon = AbandonOnDrop(db, tx);
         // Boxed: the step's state stays off the stack of the loop that
         // polls it.
         let outcome = Box::pin(step(tx)).await;
@@ -311,6 +306,15 @@ pub(crate) async fn serializable<T>(
         }
     }
     Err(last.expect("an attempt was made"))
+}
+
+/// Abandons a serializable transaction's handle when dropped.
+pub(crate) struct AbandonOnDrop<'a>(pub(crate) &'a Db, pub(crate) OpenTransactionId);
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.abandon_transaction_handle(self.1);
+    }
 }
 
 fn by_account(table: &str, account: &Value) -> Query {
@@ -705,8 +709,11 @@ impl E2eeClient {
             self.observe_stage(db);
             let tx = OpenTransactionId::new();
             db.begin_serializable(tx).await?;
+            // Abandoned however the step ends, also when the runtime stops
+            // waiting for it (see `E2eeClient::while_online`).
+            let abandon = AbandonOnDrop(db, tx);
             let outcome = Box::pin(self.step(db, tx)).await;
-            let _ = db.abandon_transaction_handle(tx);
+            drop(abandon);
             match outcome {
                 Ok(Step::Again) => continue,
                 Ok(Step::Done(status))

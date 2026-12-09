@@ -652,6 +652,22 @@ impl E2eeClient {
         }
     }
 
+    /// [`Self::while_online`] for a step that runs whatever this client was
+    /// told about the link (the runtime loop's account steps): raced only
+    /// when the client counts as online as it starts, so going offline
+    /// during its wait ends it. One that starts while the client counts as
+    /// offline (a host that never says) runs as before.
+    pub(crate) async fn while_still_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        if self.shared.keys.borrow().online {
+            self.while_online(work).await
+        } else {
+            work.await
+        }
+    }
+
     /// Settles once this client is told it is offline, at once if it is.
     pub(crate) fn until_offline(&self) -> impl std::future::Future<Output = ()> + '_ {
         UntilOffline {

@@ -168,11 +168,18 @@ impl E2eeClient {
         let query = by_id(rows::SPACE_ROOTS, root_id)?;
         let skipped = std::cell::Cell::new(0);
         let tx = OpenTransactionId::new();
-        db.begin_serializable(tx).await?;
+        // Going offline ends the read's wait for the authority: undecided,
+        // as when it starts offline.
         let read = self
-            .read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(db, tx, &skipped, query)
+            .while_online(async {
+                db.begin_serializable(tx).await?;
+                let _abandon = crate::account::AbandonOnDrop(db, tx);
+                self.read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(
+                    db, tx, &skipped, query,
+                )
+                .await
+            })
             .await;
-        let _ = db.abandon_transaction_handle(tx);
         match read {
             Ok((roots, _))
                 if roots.iter().any(|root| {

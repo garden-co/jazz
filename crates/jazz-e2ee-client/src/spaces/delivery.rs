@@ -911,6 +911,10 @@ impl E2eeClient {
         // removed member holds. Only the mark this rotation began with is
         // cleared: one a pass set meanwhile (after a removal it read) may
         // be about this rotation's version, so the next write rotates again.
+        // Offline before the new version is held, the mark stays (fail
+        // closed). Coming back online invalidates every space's evaluation,
+        // so the next write reads the space again before rotating: finding
+        // this rotation landed, it clears the mark instead.
         self.acquire_full(db, space).await?;
         {
             let mut keys = self.shared.keys.borrow_mut();

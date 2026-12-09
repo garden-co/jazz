@@ -1046,6 +1046,89 @@ fn an_explicit_delivery_waiting_for_the_authority_ends_when_the_link_goes_away()
     });
 }
 
+/// Contract: after a reconnect the runtime checks the account again; when
+/// the server goes silent before it answers and the client goes offline,
+/// an explicit delivery called meanwhile still settles at once with offline
+/// failures, instead of waiting behind the check for the next connection.
+///
+/// ```text
+/// online, idle ── offline ── online: account check (server silent)
+/// app: keysDeliver ── offline ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn an_explicit_delivery_after_a_reconnect_whose_account_check_waits_ends_offline() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(runtime.state()["stage"], "verifying the account");
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
 /// Polls `step` while only `device`'s store runs (the server answers
 /// nothing), checks it waits for the authority, then tells the client it
 /// is offline and returns what the step settles with on its next poll.
@@ -1263,6 +1346,170 @@ fn a_rotations_rest_ends_when_the_link_goes_away() {
         pump(&server, &alice.db);
         assert_eq!(deliveries(), before, "the rest is not written");
         assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: settling a creation whose root this device's store no longer
+/// has asks the authority; going offline ends that wait, the creation
+/// stays undecided (its key `unpublished`, never refused offline), and a
+/// later reconcile online settles it.
+///
+/// ```text
+/// alice ──note + root──► accepted   (her database is lost; restart)
+/// alice ──reconcile: root not in her store (server silent) ── offline ──► still unpublished
+/// online ──reconcile──► published
+/// ```
+#[test]
+fn settling_a_creation_at_the_authority_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drop(alice);
+
+        let alice = device(&server, account(0xa1), store, 2);
+        alice.activate(&server);
+        assert!(matches!(
+            marks(&alice, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        offline_while_waiting(&alice, alice.client.reconcile(&alice.db)).unwrap();
+        assert!(matches!(
+            marks(&alice, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        alice.client.set_online(true);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(marks(&alice, space), [KeyMark::Published]);
+    });
+}
+
+/// Contract: a write-version check that failed offline leaves the space
+/// marked (fail closed) and unevaluated, so the next online write checks
+/// it again: a read that shows no rotation is needed clears the mark, and
+/// no rotation is made.
+///
+/// ```text
+/// bob ──check before a write (server silent) ── offline ──► marked, undecided
+/// online: write ──read: no removal──► mark cleared, no successor
+/// ```
+#[test]
+fn a_check_that_failed_offline_is_read_again_instead_of_rotating() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+        drive(&server, &[&bob.db], bob.client.acquire(&bob.db, &address)).unwrap();
+        offline_while_waiting(&bob, bob.client.prepare_host_write(&bob.db, &address, None))
+            .unwrap();
+        assert!(bob.client.needs_rotation(&address).unwrap(), "fail closed");
+
+        bob.client.set_online(true);
+        assert!(
+            drive(
+                &server,
+                &[&bob.db],
+                bob.client.prepare_host_write(&bob.db, &address, None)
+            )
+            .unwrap()
+        );
+        pump(&server, &bob.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(!bob.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: a rotation that committed, but whose new version this device
+/// did not hold before going offline, keeps the space marked (fail closed);
+/// the next online write reads the space again and, finding the rotation
+/// made, clears the mark instead of rotating a second time.
+///
+/// ```text
+/// alice removes bob ──write: rotate, commit (acceptance held) ── offline ──► marked
+/// online: the successor lands ──write──► read: rotated already ──► no second successor
+/// ```
+#[test]
+fn a_rotation_committed_offline_is_not_made_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        assert_eq!(deliver(&server, &alice, &[&bob, &carol], space), 2);
+        // A watched space: a pass's evaluation of its mark is kept.
+        let address = space_address(&alice, space);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        watch.use_space(&address);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let member = all(&server, Query::from(MEMBERS))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.cell("accountId")
+                    == Some(Value::Uuid(uuid::Uuid::parse_str(&bob.id()).unwrap()))
+            })
+            .unwrap()
+            .row_uuid();
+        block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert!(alice.client.needs_rotation(&address).unwrap());
+
+        // The write rotates; the rotation commits and its acceptance is
+        // held, then the client goes offline.
+        alice.client.hold_confirmations_for_test(true);
+        let write = alice.client.prepare_host_write(&alice.db, &address, None);
+        let mut write = std::pin::pin!(write);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            if alice.client.confirmation_held_for_test() {
+                break;
+            }
+            assert!(write.as_mut().poll(&mut context).is_pending());
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            alice.client.confirmation_held_for_test(),
+            "the rotation committed"
+        );
+        alice.client.set_online(false);
+        let std::task::Poll::Ready(outcome) = write.as_mut().poll(&mut context) else {
+            panic!("the write still waits offline");
+        };
+        outcome.unwrap();
+        assert!(
+            alice.client.needs_rotation(&address).unwrap(),
+            "fail closed"
+        );
+
+        // The link comes back: the successor lands, once.
+        alice.client.hold_confirmations_for_test(false);
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.prepare_host_write(&alice.db, &address, None)
+            )
+            .unwrap()
+        );
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(!alice.client.needs_rotation(&address).unwrap());
     });
 }
 

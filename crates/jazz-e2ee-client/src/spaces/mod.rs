@@ -1491,6 +1491,10 @@ impl E2eeClient {
                 Ok::<_, ClientError>(())
             }
             .await;
+            // A failed check leaves the space unevaluated, and coming back
+            // online invalidates every evaluation: the next online write
+            // checks it again, and a read that shows no rotation is needed
+            // clears this mark instead of rotating.
             if let Err(error) = checked {
                 self.shared.flush(vec![Report::RotationCheckFailed {
                     space: db_address(space),
