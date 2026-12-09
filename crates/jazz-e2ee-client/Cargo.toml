@@ -46,3 +46,10 @@ postcard = { version = "1.1", features = ["alloc"] }
 jazz-server = { workspace = true, default-features = false }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3.27.0"
+# Wall-clock benches (`benches/`).
+divan = { workspace = true }
+
+# Measured by CodSpeed (dev/benchmarks/codspeed-artifact.mjs).
+[[bench]]
+name = "reopen"
+harness = false
