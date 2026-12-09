@@ -73,6 +73,25 @@ jobs:
         if: always() && steps.deps.outcome == 'success'
         working-directory: crates/jazz-nitro-ui
         run: pnpm typecheck
+      - name: Probe NitroUI's Hermes globals at app start
+        working-directory: examples/todo-client-localfirst-nitro-ui
+        run: |
+          cat > src/probe-globals.ts <<'TS'
+          const g = globalThis as Record<string, unknown>;
+          const names = ["structuredClone", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "atob", "btoa", "crypto", "Buffer", "reportError", "MessageChannel", "setImmediate", "fetch", "Headers", "Request", "Blob", "WebSocket", "ReadableStream", "EventTarget", "Event", "navigator", "WeakRef", "FinalizationRegistry", "Intl", "process"];
+          const report: Record<string, string> = {};
+          for (const name of names) report[name] = typeof g[name];
+          const tryIt = (label: string, fn: () => unknown) => { try { report[label] = String(fn()); } catch (e) { report[label] = "throws: " + String(e); } };
+          tryIt("TextDecoder fatal", () => new (g.TextDecoder as any)("utf-8", { fatal: true }).decode(new Uint8Array([104, 105])));
+          tryIt("TextEncoder encode", () => new (g.TextEncoder as any)().encode("hé").length);
+          tryIt("crypto.getRandomValues", () => typeof (g.crypto as any)?.getRandomValues);
+          tryIt("AbortSignal.timeout", () => typeof (g.AbortSignal as any)?.timeout);
+          tryIt("throwIfAborted", () => typeof new (g.AbortController as any)().signal.throwIfAborted);
+          tryIt("btoa", () => (g.btoa as any)("hi"));
+          console.log("JAZZPROBE " + JSON.stringify(report));
+          TS
+          printf 'import "./probe-globals";\n%s\n' "$(cat src/index.tsx)" > src/index.tsx
+          head -3 src/index.tsx
       - name: Run the release build on an iOS 27 simulator
         id: sim
         working-directory: examples/todo-client-localfirst-nitro-ui
@@ -92,6 +111,7 @@ jobs:
           xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/sim/after-launch.png"
           xcrun simctl spawn "$udid" log show --last 3m --style compact \
             --predicate 'process == "NitroUI"' > "$RUNNER_TEMP/sim/app.log" || true
+          grep -E "JAZZPROBE" "$RUNNER_TEMP/sim/app.log" || true
           grep -iE "jazz|error|exception|fatal" "$RUNNER_TEMP/sim/app.log" | tail -60 || true
           if xcrun simctl spawn "$udid" launchctl list | grep -q "UIKitApplication:"; then
             xcrun simctl spawn "$udid" launchctl list | grep "UIKitApplication:" || true
