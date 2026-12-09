@@ -515,12 +515,38 @@ impl<'a> Reader<'a> {
     pub(crate) fn bytes(&mut self) -> ProtocolResult<Vec<u8>> {
         let mut bytes = Vec::new();
         self.array(|reader| {
-            let byte = u8::try_from(reader.number()?)
+            let byte = match reader.short_number() {
+                Some(value) => value,
+                None => reader.number()?,
+            };
+            let byte = u8::try_from(byte)
                 .map_err(|_| ProtocolError::InvalidRecord("byte out of range"))?;
             bytes.push(byte);
             Ok(())
         })?;
         Ok(bytes)
+    }
+
+    /// A number of one to three digits, read as [`Self::number`] reads
+    /// it; `None`, having read nothing, for anything else, which
+    /// [`Self::number`] then reads or refuses.
+    fn short_number(&mut self) -> Option<u64> {
+        let parser = &mut self.0;
+        let rest = parser.bytes.get(parser.at..)?;
+        let digits = rest
+            .iter()
+            .take(4)
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 || digits > 3 || matches!(rest.get(digits), Some(b'.' | b'e' | b'E')) {
+            return None;
+        }
+        parser.at += digits;
+        Some(
+            rest[..digits]
+                .iter()
+                .fold(0, |value, digit| value * 10 + u64::from(digit - b'0')),
+        )
     }
 
     /// How many bytes were read.
@@ -811,6 +837,40 @@ mod tests {
         for text in ["1.0", "1e3", "-1", "", "a"] {
             assert!(parse(text.as_bytes(), false).is_err(), "{text}");
         }
+    }
+
+    /// A byte array's items are read as [`Reader::number`] reads them, and
+    /// refused past 255: the short digits read on their own give the same.
+    #[test]
+    fn byte_items_are_read_as_numbers() {
+        let long = "9".repeat(40);
+        for item in [
+            "0", "7", "07", "007", "0007", "99", "255", "256", "999", "1000", "0255", "00000255",
+            &long, "1.0", "1e3", "12E1", "-1", "a", " 1",
+        ] {
+            let mut reader = Reader::new(item.as_bytes());
+            let expected = reader
+                .number()
+                .ok()
+                .filter(|_| reader.position() == item.len())
+                .and_then(|value| u8::try_from(value).ok());
+            for text in [format!("[{item}]"), format!("[1,{item},2]")] {
+                let read = Reader::new(text.as_bytes()).bytes().ok();
+                let wanted = expected.map(|byte| {
+                    if text.starts_with("[1,") {
+                        vec![1, byte, 2]
+                    } else {
+                        vec![byte]
+                    }
+                });
+                assert_eq!(read, wanted, "{text}");
+            }
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        let text = Value::bytes(&all).encode().unwrap();
+        let mut reader = Reader::new(&text);
+        assert_eq!(reader.bytes().unwrap(), all);
+        assert_eq!(reader.position(), text.len());
     }
 
     /// The borrowed encoder writes what the value encoder writes, for every
