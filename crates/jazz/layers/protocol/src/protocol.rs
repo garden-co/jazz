@@ -201,6 +201,96 @@ pub enum SyncMessage {
     },
 }
 
+/// What the app's core accepts of classical (non-post-quantum) device keys
+/// in encrypted apps, with the positions from which each stricter stage
+/// holds (`8_sync_protocol.md`, Encryption stage). A client never told one
+/// reads its core as [`EncryptionStage::Accept`].
+///
+/// Each position is the authority's accepted position (the seq ledger reads
+/// give rows) when the stage took effect: the newest position accepted
+/// before the switch. A row accepted at or before it is history the stage
+/// does not judge; a row accepted after it is. [`u64::MAX`] judges no
+/// history (a core that cannot tell when the stage began).
+///
+/// Encoding `encryption-stage-v1`: postcard enum tags in declaration order
+/// (`Accept` 0, `UnpublishedOnly` 1, `Refuse` 2), each position a postcard
+/// varint, carried in the sync message's payload ([`EncryptionStages`]).
+/// Append-only: never reorder or change a variant.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize,
+)]
+pub enum EncryptionStage {
+    /// Classical device keys are accepted (the default).
+    #[default]
+    Accept,
+    /// Classical keys only for devices that never published post-quantum
+    /// keys, for rows accepted after `from`.
+    UnpublishedOnly {
+        /// Where the unpublished-only rule began.
+        from: u64,
+    },
+    /// No classical keys for rows accepted after `from`; between
+    /// `unpublished_from` and `from` the unpublished-only rule held.
+    Refuse {
+        /// Where the unpublished-only rule began (at most `from`).
+        unpublished_from: u64,
+        /// Where refusal began.
+        from: u64,
+    },
+}
+
+/// The encryption stage in force and the stricter stages it was lowered
+/// from: the payload of the sync message `EncryptionStage` (tag 24,
+/// encoding `encryption-stage-v1`).
+///
+/// A row accepted at position `p` is judged under the first entry of
+/// `earlier` whose `through` is at least `p`, and otherwise under
+/// `current` ([`Self::at`]). Rows accepted while a stricter stage was in
+/// force keep its rules after the stage is lowered (E2EE §2.13: records
+/// accepted at or before a cut keep the rules they were written under).
+///
+/// Encoding: `current` as [`EncryptionStage`], then `earlier` as a postcard
+/// sequence (a varint length, then each entry's stage and `through`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+pub struct EncryptionStages {
+    /// The stage in force, for rows accepted after the last entry of
+    /// `earlier`.
+    pub current: EncryptionStage,
+    /// The stages lowered from, oldest first, `through` strictly
+    /// increasing; empty when the stage was never lowered.
+    pub earlier: Vec<EarlierEncryptionStage>,
+}
+
+/// A stricter stage the app's backend lowered: it held for rows accepted
+/// after the previous entry's `through` and at or before its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+pub struct EarlierEncryptionStage {
+    /// The stage and its cuts as they were when it was lowered.
+    pub stage: EncryptionStage,
+    /// The newest position the authority had accepted when it lowered the
+    /// stage.
+    pub through: u64,
+}
+
+impl From<EncryptionStage> for EncryptionStages {
+    fn from(current: EncryptionStage) -> Self {
+        Self {
+            current,
+            earlier: Vec::new(),
+        }
+    }
+}
+
+impl EncryptionStages {
+    /// The stage a row accepted at `position` is judged under.
+    pub fn at(&self, position: u64) -> EncryptionStage {
+        self.earlier
+            .iter()
+            .find(|earlier| position <= earlier.through)
+            .map_or(self.current, |earlier| earlier.stage)
+    }
+}
+
 /// Maximum known rows in one current-availability request.
 pub const MAX_CURRENT_ROWS: usize = 64;
 

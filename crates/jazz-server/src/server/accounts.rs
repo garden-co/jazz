@@ -4,6 +4,7 @@ use crate::kv::HostSql;
 use crate::portable::device_account_keys::{
     ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey,
 };
+use crate::portable::encryption_settings::{EncryptionKeyCounts, EncryptionSettings};
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Assignment, Principal};
 use jazz::tools::identity::VerifiedDeviceAccountKeyPublish;
 use std::sync::mpsc;
@@ -51,6 +52,12 @@ enum Request {
         bool,
         oneshot::Sender<Result<(), RegistryError>>,
     ),
+    EncryptionSettings(
+        Option<ClassicalKeys>,
+        bool,
+        oneshot::Sender<Result<EncryptionSettings, RegistryError>>,
+    ),
+    EncryptionKeyCounts(oneshot::Sender<Result<EncryptionKeyCounts, RegistryError>>),
     Close(mpsc::Sender<Result<(), String>>),
 }
 
@@ -182,6 +189,13 @@ impl AccountRegistryOwner {
                         Request::SetClassicalKeys(stage, allow_lowering, response) => {
                             let _ =
                                 response.send(registry.set_classical_keys(stage, allow_lowering));
+                        }
+                        Request::EncryptionSettings(next, allow_lowering, response) => {
+                            let _ =
+                                response.send(registry.encryption_settings(next, allow_lowering));
+                        }
+                        Request::EncryptionKeyCounts(response) => {
+                            let _ = response.send(registry.encryption_key_counts());
                         }
                         Request::Close(response) => {
                             drop(registry);
@@ -352,6 +366,21 @@ impl AccountRegistryOwner {
     ) -> Result<(), RegistryError> {
         self.ask(|reply| Request::SetClassicalKeys(stage, allow_lowering, reply))
             .await
+    }
+
+    /// Set the encryption stage to `next` if given (lowering it only if
+    /// `allow_lowering`); the settings in force.
+    pub(crate) async fn encryption_settings(
+        &self,
+        next: Option<ClassicalKeys>,
+        allow_lowering: bool,
+    ) -> Result<EncryptionSettings, RegistryError> {
+        self.ask(|reply| Request::EncryptionSettings(next, allow_lowering, reply))
+            .await
+    }
+
+    pub(crate) async fn encryption_key_counts(&self) -> Result<EncryptionKeyCounts, RegistryError> {
+        self.ask(Request::EncryptionKeyCounts).await
     }
 
     pub(crate) async fn login(&self, principal: Principal) -> Result<Assignment, RegistryError> {
