@@ -521,40 +521,48 @@ impl<'a> Reader<'a> {
 
     /// A byte string: an array of numbers 0–255.
     pub(crate) fn bytes(&mut self) -> ProtocolResult<Vec<u8>> {
+        self.0.expect(b'[')?;
         let mut bytes = Vec::new();
-        self.array(|reader| {
-            let byte = match reader.short_number() {
-                Some(value) => value,
-                None => reader.number()?,
-            };
-            let byte = u8::try_from(byte)
+        if self.0.peek() == Some(b']') {
+            self.0.at += 1;
+            return Ok(bytes);
+        }
+        let input = self.0.bytes;
+        loop {
+            // An item of one to three digits up to 255, then `,` or `]`:
+            // read in one step, as the general path below reads it.
+            let start = self.0.at;
+            let mut end = start;
+            let mut value = 0u32;
+            while end < start + 3
+                && let Some(digit @ b'0'..=b'9') = input.get(end).copied()
+            {
+                value = value * 10 + u32::from(digit - b'0');
+                end += 1;
+            }
+            if end > start
+                && let Ok(byte) = u8::try_from(value)
+                && let Some(separator @ (b',' | b']')) = input.get(end).copied()
+            {
+                bytes.push(byte);
+                self.0.at = end + 1;
+                if separator == b']' {
+                    return Ok(bytes);
+                }
+                continue;
+            }
+            let byte = u8::try_from(self.number()?)
                 .map_err(|_| ProtocolError::InvalidRecord("byte out of range"))?;
             bytes.push(byte);
-            Ok(())
-        })?;
-        Ok(bytes)
-    }
-
-    /// A number of one to three digits, read as [`Self::number`] reads
-    /// it; `None`, having read nothing, for anything else, which
-    /// [`Self::number`] then reads or refuses.
-    fn short_number(&mut self) -> Option<u64> {
-        let parser = &mut self.0;
-        let rest = parser.bytes.get(parser.at..)?;
-        let digits = rest
-            .iter()
-            .take(4)
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if digits == 0 || digits > 3 || matches!(rest.get(digits), Some(b'.' | b'e' | b'E')) {
-            return None;
+            match self.0.peek() {
+                Some(b',') => self.0.at += 1,
+                Some(b']') => {
+                    self.0.at += 1;
+                    return Ok(bytes);
+                }
+                _ => return invalid("malformed JSON array"),
+            }
         }
-        parser.at += digits;
-        Some(
-            rest[..digits]
-                .iter()
-                .fold(0, |value, digit| value * 10 + u64::from(digit - b'0')),
-        )
     }
 
     /// How many bytes were read.
@@ -879,6 +887,64 @@ mod tests {
         let mut reader = Reader::new(&text);
         assert_eq!(reader.bytes().unwrap(), all);
         assert_eq!(reader.position(), text.len());
+    }
+
+    /// A byte array reads as an array of [`Reader::number`] items, each
+    /// refused past 255: the same arrays, the same outcome, the same end.
+    #[test]
+    fn byte_arrays_are_read_as_arrays_of_numbers() {
+        fn reference(text: &[u8]) -> Option<(Vec<u8>, usize)> {
+            let mut reader = Reader::new(text);
+            let mut bytes = Vec::new();
+            reader
+                .array(|reader| {
+                    let byte = u8::try_from(reader.number()?)
+                        .map_err(|_| ProtocolError::InvalidRecord("byte out of range"))?;
+                    bytes.push(byte);
+                    Ok(())
+                })
+                .ok()?;
+            Some((bytes, reader.position()))
+        }
+        let long = format!("[1,{},2]", "0".repeat(30));
+        for text in [
+            "[]",
+            "[0]",
+            "[255]",
+            "[256]",
+            "[1,2,3]",
+            "[1,]",
+            "[,1]",
+            "[1 ,2]",
+            "[ 1]",
+            "[1, 2]",
+            "[1,2",
+            "[1",
+            "[",
+            "1,2]",
+            "[1,2]x",
+            "[1,2],[3]",
+            "[256,1]",
+            "[1,2,300]",
+            "[0001,2]",
+            "[007]",
+            "[1000]",
+            "[1.5]",
+            "[01e1]",
+            "[12E1,1]",
+            "[-1]",
+            "[1,-1]",
+            "[a]",
+            "[1;2]",
+            "[1]]",
+            "[99,999]",
+            "[\"1\"]",
+            &long,
+        ] {
+            let mut reader = Reader::new(text.as_bytes());
+            let read = reader.bytes().ok().map(|bytes| (bytes, reader.position()));
+            assert_eq!(read, reference(text.as_bytes()), "{text}");
+        }
     }
 
     /// The borrowed encoder writes what the value encoder writes, for every
