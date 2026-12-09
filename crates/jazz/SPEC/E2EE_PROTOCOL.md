@@ -3925,11 +3925,17 @@ the final right brace. Depth is a JSON number and the 32-byte tag is a JSON
 byte array. A device whose signer holds no seed writes no verification
 field.
 
-If the tag verifies, the device still checks the lineage, opens the
-envelopes, and checks for a supported marker mechanism. At covered depths
-it can reuse the prior check of each key record signature, prefix and
-epoch marker. A missing or failed tag uses all the per-record checks
-above, so damage to one record does not discard the others. Each save of
+If the tag verifies, the device does not check the lineage signature
+again: the tag covers the exact bytes it was written over, and the device
+writes it only after that signature verified. It still checks the
+lineage's binding, that its root decodes and is a root of its address, and
+that its successors chain from the root's epoch with no epoch repeated; a
+lineage whose signing mechanism the registry no longer routes is still
+unsupported. It also still opens the envelopes and checks for a supported
+marker mechanism. At covered depths it can reuse the prior check of each
+key record signature, prefix and epoch marker. A missing or failed tag
+uses all the per-record checks above, so damage to one record does not
+discard the others. Each save of
 an advanced depth names the store revision of the bytes checked. A save
 that fails or loses a race may be tried on the next reopen. A new or
 changed key must pass the per-record checks on its first reopen: keeping
