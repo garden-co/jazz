@@ -98,6 +98,13 @@ type Query[R any] struct {
 // NewQuery is a query of every row of table, read as R.
 func NewQuery[R any](table string) *Query[R] { return &Query[R]{table: table} }
 
+// derivedQuery carries execution settings into a query derived from one source.
+// The caller supplies the existing query shape and whether its typed parts
+// address hopped-to rows. The read tier belongs to the whole derived query.
+func derivedQuery[To, From any](source *Query[From], raw *queryJSON, afterHop bool) *Query[To] {
+	return &Query[To]{table: source.table, raw: raw, afterHop: afterHop, tier: source.tier}
+}
+
 func (q *Query[R]) clone() *Query[R] {
 	c := *q
 	c.where = append([]Cond[R](nil), q.where...)
