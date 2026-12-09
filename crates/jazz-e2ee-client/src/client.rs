@@ -1253,6 +1253,18 @@ impl E2eeClient {
             .insert(root_id.to_owned(), error);
     }
 
+    /// How many account sealing key pairs the verified account's epoch
+    /// keys keep (`None`: no verified account, and nothing kept). Only for
+    /// tests of when they are let go.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn kept_account_key_pairs(&self) -> Option<usize> {
+        self.account
+            .borrow()
+            .as_ref()
+            .map(|account| account.epoch_keys.derived_sealing_key_pairs())
+    }
+
     /// Test observation for a host retaining its client through shutdown.
     #[cfg(any(test, feature = "testing"))]
     pub fn has_device_account_identity(&self) -> bool {
