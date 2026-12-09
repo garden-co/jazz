@@ -307,6 +307,58 @@ fn registering_a_registered_root_without_keys_publishes_its_keys() {
     assert_eq!(listed[0]["postQuantum"], json!(true), "{listed}");
 }
 
+/// Contract: a device account's start that finds its recovery root
+/// registered, with a delivery that opens, still publishes the root's keys
+/// when it has none: here the root was registered by the same device before
+/// it had post-quantum keys.
+///
+/// ```text
+/// lena's device (classical) ──start──► root + delivery, no root key rows
+/// lena's device (upgraded)  ──start──► root key rows
+///                           ──start──► nothing more
+/// ```
+#[test]
+fn a_device_account_start_publishes_the_keys_of_a_root_registered_without_them() {
+    let server = current_core();
+    let (lena, secret) = device_account(0x5d);
+    let store = MemoryStore::new();
+    {
+        let client = open_account(
+            Rc::new(store.clone()),
+            lena,
+            classical_only(),
+            Some(device_account(0x5d).1),
+        );
+        let (db, _link) = session(&client, &server, lena, &classical_only(), 1, None);
+        assert_eq!(
+            drive(&server, &[&db], client.start_device_account(&db, &secret)).unwrap(),
+            AccountStatus::Active
+        );
+        assert_eq!(key_rows(&server, "recovery-root"), 0);
+    }
+    let client = open_account(
+        Rc::new(store),
+        lena,
+        EncryptionSettings::default(),
+        Some(device_account(0x5d).1),
+    );
+    let (db, _link) = session(
+        &client,
+        &server,
+        lena,
+        &EncryptionSettings::default(),
+        1,
+        None,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            drive(&server, &[&db], client.start_device_account(&db, &secret)).unwrap(),
+            AccountStatus::Active
+        );
+        assert_eq!(key_rows(&server, "recovery-root"), 2);
+    }
+}
+
 /// Contract: a device account's start registers its recovery root and
 /// publishes the root's keys; starting again writes nothing more.
 #[test]

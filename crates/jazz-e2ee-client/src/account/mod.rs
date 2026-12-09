@@ -14,6 +14,7 @@ pub(crate) mod rows;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use jazz::db::{Db, ErrorCode, InsertOptions, SubscriptionStream};
 use jazz::ids::RowUuid;
@@ -251,7 +252,7 @@ pub(crate) fn has_removed_devices(state: &AccountState) -> bool {
 }
 
 /// The account's rows of one read.
-struct AccountRead {
+pub(crate) struct AccountRead {
     public: PublicAccountLedger,
     private: PrivateAccountLedger,
     /// Rows of the account that are not records of their tables: evidence
@@ -778,6 +779,7 @@ impl E2eeClient {
             epoch_keys,
             public: read.public.clone(),
         });
+        *self.verified_read.borrow_mut() = Some(Rc::new(read));
         for conflict in &conflicts {
             self.shared.conflicting_account_key(conflict);
         }
@@ -1181,6 +1183,7 @@ impl E2eeClient {
             )
         ) {
             *self.account.borrow_mut() = None;
+            *self.verified_read.borrow_mut() = None;
         }
         error
     }

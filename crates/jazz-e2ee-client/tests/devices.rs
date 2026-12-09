@@ -3828,6 +3828,62 @@ fn a_provider_failure_opening_the_recovery_delivery_fails_the_registration() {
     });
 }
 
+/// Contract: a device account's start checks that its registered recovery
+/// root's delivery opens, as a registration does: when the provider fails
+/// while opening it, the start fails with the provider's error and writes
+/// nothing; once the provider works again, the start succeeds.
+///
+/// ```text
+/// lena's device ──start──► root + delivery
+/// provider fails opening recovery deliveries
+/// lena's device ──start──✗ provider failure, still one delivery
+/// provider works ──start──► active
+/// ```
+#[test]
+fn a_provider_failure_opening_the_recovery_delivery_fails_a_device_account_start() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = hooked_registry(|builtin| {
+            std::sync::Arc::new(RecoveryOpenFails(fails.clone(), builtin))
+        });
+        let (lena, secret) = device_account(0x4e);
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: memory(),
+            declarations: declarations_with(EncryptionSettings::default()),
+            account_id: account_id(lena),
+            registry,
+            random: Box::new(jazz_e2ee::OsRandom),
+            device_account: Some(&secret),
+        }))
+        .unwrap();
+        let first = attach(&server, client, lena, 1);
+        let start = || {
+            drive(
+                &server,
+                &[&first.db],
+                first.client.start_device_account(&first.db, &secret),
+            )
+        };
+        assert_eq!(start().unwrap(), AccountStatus::Active);
+        pump(&server, &first.db);
+        assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
+        fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = start();
+        assert!(
+            matches!(
+                failed,
+                Err(ClientError::Protocol(ProtocolError::ProviderFailure))
+            ),
+            "{failed:?}"
+        );
+        pump(&server, &first.db);
+        assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
+        fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(start().unwrap(), AccountStatus::Active);
+    });
+}
+
 /// Contract: a root that is already registered gets no new commitment, even
 /// when its registration has to write the root's delivery again (here the
 /// server lost it).

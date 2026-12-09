@@ -840,10 +840,10 @@ impl E2eeClient {
     }
 
     /// Registers at start for an active device, then verifies the account
-    /// again if that wrote anything. A registration that wrote nothing read
-    /// and verified the account and found this device active
-    /// ([`Self::view`]), and its read showed nothing left to write: a read
-    /// right after it would show the same.
+    /// again if that wrote anything. A registration that wrote nothing found
+    /// nothing left to write on a read verified with this device active: the
+    /// read the account was last verified from, or its own ([`Self::view`]).
+    /// A read right after it would show the same.
     async fn register_at_start(
         &self,
         db: &Db,
@@ -881,7 +881,69 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<bool, ClientError> {
+        if self.recovery_complete_as_verified(secret) {
+            return Ok(false);
+        }
         self.register_with_root_keys(db, secret, true).await
+    }
+
+    /// Runs `check` on the read the account was last verified from
+    /// ([`Self::ensure_account`]), with the state verified from it, while that
+    /// is still the account this client holds. `false` when there is none, or
+    /// when `check` fails: a caller then reads for itself, as before.
+    fn as_verified(
+        &self,
+        check: impl FnOnce(&AccountRead, &AccountState) -> Result<bool, ClientError>,
+    ) -> bool {
+        let Some(read) = self.verified_read.borrow().clone() else {
+            return false;
+        };
+        let state = match self.account.borrow().as_ref() {
+            Some(account) if account.public == read.public => account.state.clone(),
+            _ => return false,
+        };
+        check(&read, &state).unwrap_or(false)
+    }
+
+    /// Whether the read the account was last verified from shows nothing
+    /// for [`Self::register_recovery_at_start`] to write: the root `secret`
+    /// derives registered and not retired, its delivery for the current epoch
+    /// opening with it, and its keys published. The checks the registration
+    /// makes on a read of its own (after [`Self::view`], which the
+    /// verification made on this read), with the same report of keys that
+    /// differ. On a read made right after it, the registration would write
+    /// nothing either.
+    fn recovery_complete_as_verified(&self, secret: &RecoverySecret) -> bool {
+        self.as_verified(|read, state| {
+            let domain = self.shared.domain.account(&self.shared.account_id)?;
+            let keys = RecoveryKeys::derive(secret, &domain, state.generation)?;
+            if state.retired_recovery_roots.contains_key(&keys.root_id)
+                || state.recovery_root(&keys.root_id).is_none()
+            {
+                return Ok(false);
+            }
+            let replay = self.account_replay(&read.public)?;
+            let evidence = verify_private(&replay, state, &read.private)?;
+            AccountKeyEvidence::new(&replay, state, &evidence)?
+                .acquire_with_recovery(&keys, &read.private.recovery_deliveries)?;
+            self.root_keys_published(read, &replay, state, &keys)
+        })
+    }
+
+    /// Whether the read the account was last verified from shows nothing
+    /// for [`Self::publish_root_keys`] to publish: `secret`'s root is not a
+    /// root of the account, or its keys are all published. That call's
+    /// checks, with the same report of keys that differ.
+    fn root_keys_complete_as_verified(&self, secret: &RecoverySecret) -> bool {
+        self.as_verified(|read, state| {
+            let domain = self.shared.domain.account(&self.shared.account_id)?;
+            let keys = RecoveryKeys::derive(secret, &domain, state.generation)?;
+            if state.recovery_root(&keys.root_id).is_none() {
+                return Ok(true);
+            }
+            let replay = self.account_replay(&read.public)?;
+            self.root_keys_published(read, &replay, state, &keys)
+        })
     }
 
     /// [`Self::register`], then [`Self::publish_root_keys`] unless the
@@ -1210,7 +1272,10 @@ impl E2eeClient {
             }
         }
         let status = self.ensure_account(db).await?;
-        if status == AccountStatus::Active && self.publish_root_keys(db, secret).await? {
+        if status == AccountStatus::Active
+            && !self.root_keys_complete_as_verified(secret)
+            && self.publish_root_keys(db, secret).await?
+        {
             return self.ensure_account(db).await.map(Some);
         }
         Ok(Some(status))
