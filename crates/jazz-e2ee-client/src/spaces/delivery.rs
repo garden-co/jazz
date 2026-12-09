@@ -661,13 +661,9 @@ impl E2eeClient {
                 return Err(crate::StoreError::Failed("listing failed for the test".into()).into());
             }
         }
-        let account = crate::account::rows::account_id_cell(&self.shared.account_id)?;
-        let query = jazz::query::Query::from(crate::account::rows::SPACE_DELIVERIES).filter(
-            jazz::query::eq(
-                jazz::query::col("recipientAccountId"),
-                jazz::query::lit(account),
-            ),
-        );
+        // Deliveries of settled versions are of held versions, which mark
+        // no space as newer: they are not read.
+        let query = self.own_deliveries()?;
         let stored = db
             .all(
                 &db.prepare_query(&query)?,

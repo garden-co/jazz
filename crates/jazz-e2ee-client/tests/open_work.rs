@@ -4011,3 +4011,215 @@ fn a_rotation_storing_its_rest_keeps_a_batch_in_flight() {
         session.close();
     });
 }
+
+/// Bob holds two versions of S1 (alice rotated it once while he was
+/// away and he acquired it), and S2's first. Alice then rotates S1 again
+/// and makes S3 for him while he is away.
+fn bob_holding_older_versions(
+    server: &Db,
+    dir: &Path,
+) -> (Returning, Returning, Vec<uuid::Uuid>, uuid::Uuid) {
+    let (alice, bob, spaces) = bob_holding(server, dir, 2);
+    let rotate = |space: uuid::Uuid| {
+        let session = alice.open(server);
+        let address = session.address(space);
+        drive(
+            server,
+            &[&session.db],
+            session.client.rotate(&session.db, &address),
+        )
+        .unwrap();
+        session.write_note(server, space);
+        session.settle(server);
+        session.close();
+    };
+    rotate(spaces[0]);
+    let session = bob.open(server);
+    assert_eq!(session.notes(server, spaces[0]), 2);
+    session.close();
+    rotate(spaces[0]);
+    let holder = alice.open_quiet(server);
+    let fresh = holder.space_of(server, &[alice.id(), bob.id()]);
+    drive(
+        server,
+        &[&holder.db],
+        holder.client.deliver_keys(&holder.db),
+    )
+    .unwrap();
+    pump(server, &holder.db);
+    holder.close();
+    (alice, bob, spaces, fresh)
+}
+
+/// Every delivery to `account` on the authority, unfiltered.
+fn every_delivery_to(server: &Db, account: &str) -> Vec<jazz::db::CurrentRow> {
+    all(
+        server,
+        Query::from(DELIVERIES).filter(eq(
+            col("recipientAccountId"),
+            lit(Value::Uuid(account.parse().unwrap())),
+        )),
+    )
+    .unwrap()
+}
+
+/// A delivery's space and version.
+fn delivery_of(row: &jazz::db::CurrentRow) -> (String, String, String) {
+    let cell = |name: &str| match row.cell(name) {
+        Some(Value::Uuid(id)) => id.to_string(),
+        other => panic!("{name}: {other:?}"),
+    };
+    (cell("scopeId"), cell("identifier"), cell("keyEpochId"))
+}
+
+/// The deliveries the runtime uses, by the rules it acts on, written out
+/// here on their own: its listing counts a delivery of a version this
+/// device does not hold, and a held root's deepest version is the one
+/// whose deliveries can still change what it holds.
+fn used_by_the_runtime(
+    client: &E2eeClient,
+    every: &[jazz::db::CurrentRow],
+) -> BTreeSet<(String, String, String)> {
+    client.with_held(|held| {
+        let mut holds: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut deepest: BTreeSet<(String, String, String)> = BTreeSet::new();
+        for root in held.spaces() {
+            let address = root.address();
+            let key = |epoch: &str| {
+                (
+                    address.scope_id.clone(),
+                    address.identifier.clone(),
+                    epoch.to_owned(),
+                )
+            };
+            for (depth, _) in root.held() {
+                holds.insert(key(root.epoch_at(depth).unwrap()));
+            }
+            if let Some((depth, _)) = root.held().last() {
+                deepest.insert(key(root.epoch_at(depth).unwrap()));
+            }
+        }
+        every
+            .iter()
+            .map(delivery_of)
+            .filter(|delivery| !holds.contains(delivery) || deepest.contains(delivery))
+            .collect()
+    })
+}
+
+/// Contract: the deliveries the runtime asks for never leave out one it
+/// uses: every delivery of a version it does not hold, and of each held
+/// root's deepest version, is in what it asks for; only deliveries of the
+/// older versions it holds are left out.
+#[test]
+fn the_deliveries_asked_for_include_every_one_the_runtime_uses() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, bob, _spaces, _fresh) = bob_holding_older_versions(&server, dir.path());
+        let every = every_delivery_to(&server, &bob.id());
+        // Before this session acquires anything, then once it holds every
+        // version.
+        let session = bob.open_quiet(&server);
+        for _ in 0..2 {
+            let asked: BTreeSet<_> = all(&server, session.client.own_deliveries().unwrap())
+                .unwrap()
+                .iter()
+                .map(delivery_of)
+                .collect();
+            let every_one: BTreeSet<_> = every.iter().map(delivery_of).collect();
+            assert!(asked.is_subset(&every_one));
+            let used = used_by_the_runtime(&session.client, &every);
+            let missing: Vec<_> = used.difference(&asked).collect();
+            assert!(missing.is_empty(), "left out: {missing:?}");
+            assert!(
+                asked.len() < every_one.len(),
+                "the older held versions are left out: {} of {}",
+                asked.len(),
+                every_one.len()
+            );
+            session.settle(&server);
+        }
+        session.close();
+    });
+}
+
+/// Contract: beside the older versions it holds, a delivery made while
+/// the app was closed (a new version of a held space, a new space) is
+/// still acquired with no read asking.
+///
+/// ```text
+/// bob   holds S1 v0, v1 (v0's delivery is no longer asked for)
+/// alice ──rotates S1 to v2, makes S3 for bob──► bob is away
+/// bob   ──opens: acquires S1 v2 and S3
+/// ```
+#[test]
+fn a_delivery_made_while_closed_is_acquired_beside_settled_versions() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, bob, spaces, fresh) = bob_holding_older_versions(&server, dir.path());
+        let session = bob.open_quiet(&server);
+        let rotated = session.address(spaces[0]);
+        let made = session.address(fresh);
+        session.drive_until(&server, |work| {
+            [&rotated, &made]
+                .iter()
+                .all(|space| work.contains(&("acquire", (*space).clone())))
+        });
+        session.settle(&server);
+        assert_eq!(session.notes(&server, spaces[0]), 3);
+        assert_eq!(session.notes(&server, fresh), 1);
+        session.close();
+    });
+}
+
+/// Contract: a device that holds older versions is not sent their
+/// deliveries: a new database file for the same device (its held keys
+/// kept) stores, after a session, no delivery of an older version it
+/// holds, while it still stores the deepest's.
+#[test]
+fn deliveries_of_older_held_versions_are_not_sent() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, bob, spaces, _fresh) = bob_holding_older_versions(&server, dir.path());
+        bob.open(&server).close();
+        let anew = Returning {
+            path: dir.path().join("bob-anew.db"),
+            store: bob.store.clone(),
+            ..bob
+        };
+        let session = anew.open(&server);
+        let every = every_delivery_to(&server, &anew.id());
+        let used = used_by_the_runtime(&session.client, &every);
+        let stored: BTreeSet<_> = all(
+            &session.db,
+            Query::from(DELIVERIES).filter(eq(
+                col("recipientAccountId"),
+                lit(Value::Uuid(anew.id().parse().unwrap())),
+            )),
+        )
+        .unwrap()
+        .iter()
+        .map(delivery_of)
+        .collect();
+        let settled: Vec<_> = every
+            .iter()
+            .map(delivery_of)
+            .filter(|delivery| !used.contains(delivery))
+            .collect();
+        assert_eq!(settled.len(), 2, "S1's v0 and v1: {settled:?}");
+        let sent: Vec<_> = settled.iter().filter(|d| stored.contains(*d)).collect();
+        assert!(sent.is_empty(), "sent: {sent:?}");
+        let rotated = session.address(spaces[0]);
+        assert!(
+            stored
+                .iter()
+                .any(|(_, identifier, _)| *identifier == rotated.identifier),
+            "the deepest version's delivery is stored: {stored:?}"
+        );
+        session.close();
+    });
+}
+

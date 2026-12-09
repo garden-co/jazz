@@ -170,6 +170,44 @@ fn account_query(table: &str, accounts: &[String]) -> Query {
     Query::from(table).filter(Predicate::In(Operand::Column("accountId".to_owned()), ids))
 }
 
+/// The deliveries addressed to `account` that the runtime may still use:
+/// every one but those of a version a held root holds below the deepest
+/// version it holds (`settled`). The newest key of a root opens the
+/// versions before it, so such a delivery brings no key and no listing
+/// counts it; every delivery of a version not held, or of a root's
+/// deepest held version, is still asked for.
+fn own_deliveries_query(
+    account: jazz::records::Value,
+    settled: &BTreeMap<SpaceAddress, BTreeSet<String>>,
+) -> Query {
+    let query =
+        Query::from(rows::SPACE_DELIVERIES).filter(eq(col("recipientAccountId"), lit(account)));
+    let parts: Vec<Predicate> = settled
+        .iter()
+        .filter_map(|(space, epochs)| {
+            let scope = uuid_cell(&space.scope_id)?;
+            let identifier = uuid_cell(&space.identifier)?;
+            let epochs: Vec<Operand> = epochs
+                .iter()
+                .filter_map(|id| uuid_cell(id))
+                .map(Operand::Literal)
+                .collect();
+            (!epochs.is_empty()).then(|| {
+                Predicate::All(vec![
+                    eq(col("scopeId"), lit(scope)),
+                    eq(col("identifier"), lit(identifier)),
+                    Predicate::In(Operand::Column("keyEpochId".to_owned()), epochs),
+                ])
+            })
+        })
+        .collect();
+    if parts.is_empty() {
+        query
+    } else {
+        query.filter(Predicate::Not(Box::new(Predicate::Any(parts))))
+    }
+}
+
 async fn local_members(
     db: &Db,
     space: &SpaceAddress,
@@ -184,6 +222,54 @@ async fn local_members(
 }
 
 impl E2eeClient {
+    /// Per space, the versions its held roots hold below the deepest each
+    /// holds, less any root's deepest: the deliveries of these bring no key
+    /// this device lacks (see [`own_deliveries_query`]). Held keys only
+    /// grow while the client is open, so a set taken earlier is always
+    /// within the one a later listing holds.
+    pub(crate) fn settled_versions(&self) -> BTreeMap<SpaceAddress, BTreeSet<String>> {
+        let keys = self.shared.keys.borrow();
+        let mut older: BTreeMap<SpaceAddress, BTreeSet<String>> = BTreeMap::new();
+        let mut deepest: BTreeMap<SpaceAddress, BTreeSet<String>> = BTreeMap::new();
+        for root in keys.held.spaces() {
+            let depths: Vec<usize> = root.held().map(|(depth, _)| depth).collect();
+            let Some((&last, before)) = depths.split_last() else {
+                continue;
+            };
+            let address = root.address().clone();
+            if let Some(epoch) = root.epoch_at(last) {
+                deepest
+                    .entry(address.clone())
+                    .or_default()
+                    .insert(epoch.to_owned());
+            }
+            older.entry(address).or_default().extend(
+                before
+                    .iter()
+                    .filter_map(|depth| root.epoch_at(*depth))
+                    .map(str::to_owned),
+            );
+        }
+        for (space, epochs) in &mut older {
+            if let Some(kept) = deepest.get(space) {
+                epochs.retain(|epoch| !kept.contains(epoch));
+            }
+        }
+        older.retain(|_, epochs| !epochs.is_empty());
+        older
+    }
+
+    /// The query of the deliveries to this account the runtime watches and
+    /// lists: all but those of settled versions ([`Self::settled_versions`]).
+    /// Public only so that a test can compare it with every delivery.
+    #[doc(hidden)]
+    pub fn own_deliveries(&self) -> Result<Query, ClientError> {
+        Ok(own_deliveries_query(
+            account_id_cell(&self.shared.account_id)?,
+            &self.settled_versions(),
+        ))
+    }
+
     /// The current version of each of `spaces` as this device last read its
     /// chain: the deliveries of earlier versions are not watched, the newest
     /// key opens them (protocol §3.8).
@@ -379,11 +465,14 @@ impl E2eeClient {
         }
         let account = account_id_cell(&self.shared.account_id)?;
         let mut own = Vec::new();
-        for (table, column) in [
-            (rows::SPACE_MEMBERS, "accountId"),
-            (rows::SPACE_DELIVERIES, "recipientAccountId"),
-        ] {
-            let query = Query::from(table).filter(eq(col(column), lit(account.clone())));
+        for table in [rows::SPACE_MEMBERS, rows::SPACE_DELIVERIES] {
+            // Deliveries of settled versions bring nothing: not asked for,
+            // so a page load does not take in every delivery ever made.
+            let query = if table == rows::SPACE_DELIVERIES {
+                self.own_deliveries()?
+            } else {
+                Query::from(table).filter(eq(col("accountId"), lit(account.clone())))
+            };
             // The rows already stored when the app opens are not changes:
             // only what arrives or changes after the opening triggers work.
             // The deliveries' opening is kept for the session's background
