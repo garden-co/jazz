@@ -21,6 +21,7 @@
     "./bin/**",
     "./dist/cli.js",
     "./dist/expo/polyfills.js",
+    "./dist/nitro-ui/globals.js",
     "./dist/react-native/abort-signal.js",
     "./dist/solid/**",
     "./dist/svelte/**",
@@ -160,6 +161,10 @@
     "./nitro-ui": {
       "types": "./dist/nitro-ui/index.d.ts",
       "default": "./dist/nitro-ui/index.js"
+    },
+    "./nitro-ui/globals": {
+      "types": "./dist/nitro-ui/globals.d.ts",
+      "default": "./dist/nitro-ui/globals.js"
     },
     "./expo/polyfills": {
       "types": "./dist/expo/polyfills.d.ts",
