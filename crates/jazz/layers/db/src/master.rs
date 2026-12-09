@@ -198,6 +198,14 @@ pub(crate) fn note_sql(key: usize, sql: &str) {
     }
 }
 
+/// A store rolled back. A [`SchemaStamp::Process`] handle sharing its
+/// database (a Durable Object's chunk reader) sees the store's open scope,
+/// so it may have kept a copy with a change the rollback undid: count a
+/// change ([`SCHEMA_CHANGES`]) so every such copy is read again.
+pub(crate) fn note_rollback() {
+    SCHEMA_CHANGES.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Drop the store's copy as it closes.
 pub(crate) fn forget(key: usize) {
     let _ = MASTERS.try_with(|masters| masters.borrow_mut().remove(&key));
@@ -379,6 +387,52 @@ mod tests {
         assert!(has(&reader), "the reader's copy went stale");
         assert!(has(&writer));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A storage-level test is needed: only a second handle on one host
+    /// database (a Durable Object's chunk reader beside its store) shares
+    /// the writer's open scope, and the copy lives below every public API.
+    /// The reader looks before the writer creates a table, and must see it
+    /// after.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_shared_reader_sees_a_table_its_writer_creates() {
+        let writer = Storage::managed_emulation_in_memory().unwrap();
+        let reader = writer.shared_reader().expect("a host shares its SQL");
+        let has = |conn: &Storage<_>| {
+            crate::options::block_on(with_master(conn, |master| master.has_table("t"))).unwrap()
+        };
+        assert!(!has(&reader));
+        crate::options::block_on(writer.execute_batch("CREATE TABLE t (a)")).unwrap();
+        assert!(has(&reader), "the reader's copy went stale");
+    }
+
+    /// A storage-level test is needed, as above. The writer creates a table
+    /// in a scope, the shared reader sees it there, and the scope rolls
+    /// back:
+    ///
+    /// ```text
+    /// writer ──scope{ CREATE t ──► reader: t ✓ ──► rollback }──► reader: t ✗
+    /// ```
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_shared_reader_drops_a_table_its_writer_rolled_back() {
+        let writer = Storage::managed_emulation_in_memory().unwrap();
+        let reader = writer.shared_reader().expect("a host shares its SQL");
+        let has = |conn: &Storage<_>| {
+            crate::options::block_on(with_master(conn, |master| master.has_table("t"))).unwrap()
+        };
+        assert!(!has(&reader));
+        let rolled_back = crate::options::block_on(writer.scope("deploy", async |tx| {
+            tx.execute_batch("CREATE TABLE t (a)")
+                .await
+                .map_err(storage)?;
+            assert!(has(&reader), "the reader sees the open scope");
+            Err::<(), _>(Error::new(crate::options::ErrorCode::Storage, "undo"))
+        }));
+        assert!(rolled_back.is_err());
+        assert!(!has(&writer));
+        assert!(!has(&reader), "the reader kept a rolled-back table");
     }
 
     #[test]

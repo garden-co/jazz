@@ -102,6 +102,7 @@ pub(crate) fn rollbacks<Driver: SqlConnection>(conn: &Storage<Driver>) -> u64 {
 /// Count a rollback on the connection whose [`rollback_key`] is `key`.
 pub(crate) fn note_rollback(key: usize) {
     let _ = ROLLBACKS.try_with(|rollbacks| *rollbacks.borrow_mut().entry(key).or_default() += 1);
+    crate::master::note_rollback();
 }
 
 /// `conn`'s key for [`note_rollback`], for a hook that cannot borrow it.
