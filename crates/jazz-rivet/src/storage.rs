@@ -220,20 +220,9 @@ impl ActorSql {
             .to_ascii_uppercase();
         match upper.as_str() {
             "SELECT" | "WITH" => {}
-            // Read-only schema pragmas: a table's columns, and whether a
-            // table or index exists (`jazz_db::schema_objects`).
             "PRAGMA"
-                if {
-                    let lower = sql.to_ascii_lowercase();
-                    [
-                        "pragma table_info(",
-                        "pragma main.table_list(",
-                        "pragma main.index_info(",
-                        "pragma main.index_list(",
-                    ]
-                    .iter()
-                    .any(|prefix| lower.starts_with(prefix))
-                } || sql.eq_ignore_ascii_case("PRAGMA schema_version") => {}
+                if sql.to_ascii_lowercase().starts_with("pragma table_info(")
+                    || sql.eq_ignore_ascii_case("PRAGMA schema_version") => {}
             _ => {
                 return Err(error(format!(
                     "Reading {upper} statements is not supported in Rivet storage yet"

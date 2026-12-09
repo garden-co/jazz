@@ -66,8 +66,8 @@ pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Drive
     let _ = ROLLBACKS.try_with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
 }
 
-/// Whether `conn` holds Jazz table `name`, asked through `PRAGMA
-/// table_list` ([`crate::schema_objects`]), which reads no stored row.
+/// Whether `conn` holds Jazz table `name`, asked through
+/// `pragma_table_list` ([`crate::schema_objects`]), which reads no stored row.
 pub(crate) async fn has_jazz_table<Driver: SqlConnection>(
     conn: &Storage<Driver>,
     name: &'static str,

@@ -3,9 +3,18 @@
 //!
 //! SQLite keeps no index on `sqlite_master`, so every statement reading it
 //! visits every table, index and trigger the store holds, and a Durable
-//! Object bills each of those rows. `PRAGMA table_list(name)` and
-//! `PRAGMA index_info(name)` look a name up in SQLite's in-memory schema
-//! instead, and visit no stored row. Durable Objects allow both.
+//! Object bills each of those rows. The pragmas `table_list`, `index_info`
+//! and `index_list` look a name up in SQLite's in-memory schema instead,
+//! and visit no stored row.
+//!
+//! They are asked as table-valued functions (`SELECT … FROM
+//! pragma_table_list(?1)`), never as `PRAGMA` statements: the name is a
+//! bound parameter, and every host reads them as an ordinary `SELECT`. A
+//! Durable Object wraps each read in a subquery, which a `PRAGMA` cannot
+//! be, and Rivet reads only `SELECT`s and a few named pragmas. The `main`
+//! schema is named in each statement (the hidden `schema` argument, or
+//! `table_list`'s `schema` column): a function's `main.` prefix would not
+//! keep out `temp`.
 //!
 //! Each answer is asked again, never kept: the pragmas see DDL from
 //! earlier in the same transaction and forget it on rollback, and they see
@@ -19,24 +28,34 @@ use crate::options::Error;
 use crate::storage::{SqlConnection, Storage};
 use crate::values::storage;
 
-/// `name` as an SQL string literal. The plain `PRAGMA name(arg)` form binds
-/// no parameters, so the argument is written into the statement.
-fn literal(name: &str) -> String {
-    format!("'{}'", name.replace('\'', "''"))
+/// The type of table or view `?1` in the main schema: no row if none.
+const TABLE_KIND: &str = "SELECT type FROM pragma_table_list(?1) WHERE schema = 'main'";
+/// The columns of index `?1` in the main schema: no row if none.
+const INDEX_COLUMNS: &str = "SELECT seqno FROM pragma_index_info(?1, 'main')";
+/// The indexes of table `?1` in the main schema, by name.
+const INDEXES_OF: &str = "SELECT name FROM pragma_index_list(?1, 'main')";
+
+/// Whether `name` can name a schema object at all. A pragma reads its
+/// argument only up to a NUL, so `"t\0x"` would answer for `t`; and no
+/// object has such a name (SQL text ends at a NUL).
+fn nameable(name: &str) -> bool {
+    !name.contains('\0')
 }
 
-/// The type `PRAGMA table_list` gives table or view `name` of the main
+/// The type `pragma_table_list` gives table or view `name` of the main
 /// schema (`table`, `view`, `virtual` or `shadow`), if there is one.
 pub(crate) async fn table_kind<Driver: SqlConnection>(
     conn: &Storage<Driver>,
     name: &str,
 ) -> Result<Option<String>, Error> {
+    if !nameable(name) {
+        return Ok(None);
+    }
     let kinds: Vec<String> = (async {
-        let mut statement =
-            conn.prepare(&format!("PRAGMA main.table_list({})", literal(name)), false)?;
+        let mut statement = conn.prepare(TABLE_KIND, false)?;
         {
             statement
-                .query_map([], |row| row.get(2))
+                .query_map([name], |row| row.get(0))
                 .await?
                 .collect::<_>()
                 .await
@@ -55,22 +74,21 @@ pub(crate) async fn has_table<Driver: SqlConnection>(
     Ok(table_kind(conn, name).await?.as_deref() == Some("table"))
 }
 
-/// Whether index `name` is in the main schema. Asks `PRAGMA index_info`,
+/// Whether index `name` is in the main schema. Asks `pragma_index_info`,
 /// which also answers for a `WITHOUT ROWID` table's primary key: a table
 /// of that name is not an index.
 pub(crate) async fn has_index<Driver: SqlConnection>(
     conn: &Storage<Driver>,
     name: &str,
 ) -> Result<bool, Error> {
-    if table_kind(conn, name).await?.is_some() {
+    if !nameable(name) || table_kind(conn, name).await?.is_some() {
         return Ok(false);
     }
     let columns: Vec<i64> = (async {
-        let mut statement =
-            conn.prepare(&format!("PRAGMA main.index_info({})", literal(name)), false)?;
+        let mut statement = conn.prepare(INDEX_COLUMNS, false)?;
         {
             statement
-                .query_map([], |row| {
+                .query_map([name], |row| {
                     let seqno: i64 = row.get(0)?;
                     Ok(seqno)
                 })
@@ -89,14 +107,14 @@ pub(crate) async fn indexes_of<Driver: SqlConnection>(
     conn: &Storage<Driver>,
     table: &str,
 ) -> Result<Vec<String>, Error> {
+    if !nameable(table) {
+        return Ok(Vec::new());
+    }
     (async {
-        let mut statement = conn.prepare(
-            &format!("PRAGMA main.index_list({})", literal(table)),
-            false,
-        )?;
+        let mut statement = conn.prepare(INDEXES_OF, false)?;
         {
             statement
-                .query_map([], |row| row.get(1))
+                .query_map([table], |row| row.get(0))
                 .await?
                 .collect::<_>()
                 .await
@@ -268,5 +286,93 @@ mod tests {
         block_on(writer.execute_batch("CREATE TABLE t (a)")).unwrap();
         assert!(block_on(has_table(&reader, "t")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Objects of the `temp` schema are not the store's: a temp table or
+    /// index answers as missing, and a main table shadowed by a temp one
+    /// of the same name answers as the main one.
+    #[test]
+    fn temp_objects_are_not_the_stores() {
+        let conn = store();
+        block_on(conn.execute_batch(
+            "CREATE TEMP TABLE scratch (a); CREATE INDEX scratch_a ON scratch (a); \
+             CREATE VIEW both_v AS SELECT 1; CREATE TEMP TABLE both_v (a); \
+             CREATE TABLE t (a); CREATE INDEX t_a ON t (a); CREATE TEMP TABLE t2 (a); \
+             CREATE INDEX t2_a ON t2 (a);",
+        ))
+        .unwrap();
+        assert_eq!(block_on(table_kind(&conn, "scratch")).unwrap(), None);
+        assert!(!block_on(has_index(&conn, "scratch_a")).unwrap());
+        assert!(!block_on(has_object(&conn, "scratch_a")).unwrap());
+        assert!(block_on(indexes_of(&conn, "scratch")).unwrap().is_empty());
+        assert_eq!(
+            block_on(table_kind(&conn, "both_v")).unwrap().as_deref(),
+            Some("view")
+        );
+        assert_eq!(
+            block_on(indexes_of(&conn, "t")).unwrap(),
+            vec!["t_a".to_owned()]
+        );
+        assert!(!block_on(has_index(&conn, "t2_a")).unwrap());
+    }
+
+    /// Names travel as bound parameters: quotes, brackets, comments,
+    /// newlines, parameter tokens and non-ASCII letters each find only
+    /// their own table and index, and no other statement runs.
+    #[test]
+    fn hostile_names_find_only_themselves() {
+        let conn = store();
+        block_on(conn.execute_batch("CREATE TABLE victim (a)")).unwrap();
+        let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+        for name in [
+            "it's",
+            "'",
+            "x') ; DROP TABLE victim; --",
+            "x' OR '1'='1",
+            "q\"uote",
+            "br]ack[et",
+            "new\nline",
+            "dash -- comment",
+            "/* c */",
+            "?1",
+            ":name",
+            "main.victim",
+            "Ünïcödé",
+        ] {
+            let index = format!("{name}_i");
+            assert!(!block_on(has_object(&conn, name)).unwrap(), "{name:?}");
+            block_on(conn.execute_batch(&format!(
+                "CREATE TABLE {} (a); CREATE INDEX {} ON {} (a)",
+                quoted(name),
+                quoted(&index),
+                quoted(name)
+            )))
+            .unwrap();
+            assert!(block_on(has_table(&conn, name)).unwrap(), "{name:?}");
+            assert!(block_on(has_index(&conn, &index)).unwrap(), "{index:?}");
+            assert_eq!(block_on(indexes_of(&conn, name)).unwrap(), vec![index]);
+            assert!(block_on(has_table(&conn, "victim")).unwrap(), "{name:?}");
+        }
+        // A pragma would read only up to the NUL, and find `victim`.
+        assert!(!block_on(has_table(&conn, "victim\0")).unwrap());
+        assert!(!block_on(has_object(&conn, "victim\0")).unwrap());
+        assert!(block_on(indexes_of(&conn, "victim\0")).unwrap().is_empty());
+    }
+
+    /// Every schema question reads as a plain `SELECT` with a bound name:
+    /// a Durable Object runs each read inside `SELECT * FROM (…)`, where a
+    /// `PRAGMA` statement is a syntax error, and Rivet reads only
+    /// `SELECT`s and a few named pragmas. A unit test: the wrapping is the
+    /// hosts' (`jazz-wasm`'s `exactQuery`), which no native test runs.
+    #[test]
+    fn schema_questions_read_inside_a_subquery() {
+        let conn = store();
+        block_on(conn.execute_batch("CREATE TABLE t (a); CREATE INDEX t_a ON t (a)")).unwrap();
+        for (sql, name) in [(TABLE_KIND, "t"), (INDEX_COLUMNS, "t_a"), (INDEXES_OF, "t")] {
+            assert!(sql.starts_with("SELECT "), "{sql}");
+            let wrapped = format!("WITH r AS ({sql}\n) SELECT count(*) FROM (SELECT * FROM r)");
+            let rows: i64 = block_on(conn.query_row(&wrapped, [name], |row| row.get(0)))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(rows, 1, "{sql}");
+        }
     }
 }

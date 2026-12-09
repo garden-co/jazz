@@ -1357,7 +1357,7 @@ pub(crate) fn note_statement_for_test(sql: &str) {
     if sql.contains("sqlite_master") {
         let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
     }
-    if sql.starts_with("PRAGMA main.") {
+    if sql.contains("FROM pragma_table_list(") || sql.contains("FROM pragma_index_") {
         let _ = SCHEMA_PRAGMAS.try_with(|n| n.set(n.get() + 1));
     }
 }
