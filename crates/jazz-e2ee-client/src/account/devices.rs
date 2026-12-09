@@ -789,8 +789,8 @@ impl E2eeClient {
     /// asking for it. A root of that secret that was retired stays retired:
     /// nothing is written and the device still starts. A device awaiting
     /// approval registers nothing; it registers at the first start that finds
-    /// it active. Verifies the account again after a registration, so
-    /// [`Self::with_account`] lists the root.
+    /// it active. Verifies the account again after a registration that wrote
+    /// anything, so [`Self::with_account`] lists the root.
     ///
     /// `secret` is the device account's account secret, as the runtime was
     /// opened with its identity (`ClientConfig::device_account`): a secret
@@ -804,6 +804,30 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<AccountStatus, ClientError> {
+        self.check_device_account_secret(secret)?;
+        let status = self.ensure_account(db).await?;
+        if status != AccountStatus::Active {
+            return Ok(status);
+        }
+        self.register_at_start(db, secret).await
+    }
+
+    /// [`Self::start_device_account`] for a caller that has just verified
+    /// the account ([`Self::ensure_account`]) and found this device active:
+    /// it registers without verifying the account a second time first. The
+    /// registration reads and verifies the account itself, and is refused
+    /// if this device is no longer active.
+    pub(crate) async fn start_verified_device_account(
+        &self,
+        db: &Db,
+        secret: &RecoverySecret,
+    ) -> Result<AccountStatus, ClientError> {
+        self.check_device_account_secret(secret)?;
+        self.register_at_start(db, secret).await
+    }
+
+    /// The checks [`Self::start_device_account`] makes before it reads.
+    fn check_device_account_secret(&self, secret: &RecoverySecret) -> Result<(), ClientError> {
         self.ensure_open()?;
         if self.device_account.borrow().is_none() {
             return Err(ClientError::Unsupported(
@@ -812,13 +836,24 @@ impl E2eeClient {
                     .to_owned(),
             ));
         }
-        self.refuse_foreign_device_secret(secret)?;
-        let status = self.ensure_account(db).await?;
-        if status != AccountStatus::Active {
-            return Ok(status);
+        self.refuse_foreign_device_secret(secret)
+    }
+
+    /// Registers at start for an active device, then verifies the account
+    /// again if that wrote anything. A registration that wrote nothing read
+    /// and verified the account and found this device active
+    /// ([`Self::view`]), and its read showed nothing left to write: a read
+    /// right after it would show the same.
+    async fn register_at_start(
+        &self,
+        db: &Db,
+        secret: &RecoverySecret,
+    ) -> Result<AccountStatus, ClientError> {
+        if self.register_recovery_at_start(db, secret).await? {
+            self.ensure_account(db).await
+        } else {
+            Ok(AccountStatus::Active)
         }
-        self.register_recovery_at_start(db, secret).await?;
-        self.ensure_account(db).await
     }
 
     /// Refuses `secret` with `recovery-root-mismatch` when this runtime was

@@ -1012,11 +1012,12 @@ impl Encryption {
     ) -> Result<Option<AccountStatus>, ClientError> {
         match status {
             AccountStatus::Active => {
-                // Native startup verifies again around registration. JS returns the
-                // status it already verified once the registration succeeds.
+                // Native startup verifies again after a registration that
+                // wrote anything. JS returns the status it already verified
+                // once the registration succeeds.
                 if verify_registration {
                     self.client
-                        .start_device_account(&self.db, secret)
+                        .start_verified_device_account(&self.db, secret)
                         .await
                         .map(Some)
                 } else {
