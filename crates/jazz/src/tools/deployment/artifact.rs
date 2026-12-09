@@ -146,10 +146,20 @@ pub struct Codegen {
     /// The file's `transforms`, by name: what every language implements.
     #[serde(default)]
     pub transforms: BTreeMap<String, TransformDecl>,
+    /// Partition declarations for the current schema, consumed by the gateway.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sharding: BTreeMap<String, ShardingRule>,
     /// Slices a .63 `schema.ts` exported. Slicing is gone in alpha.66:
     /// accepted from the .63 writer's input and ignored, never written.
     #[serde(default, skip_serializing)]
     pub slices: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShardingRule {
+    Root,
+    Routed { column: String, root: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

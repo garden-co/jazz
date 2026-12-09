@@ -97,7 +97,6 @@ export async function generate(options: BuildOptions): Promise<void> {
     .join(" and ");
   const files = [
     ...(result.wroteFiles ? ["jazz.app.json", "jazz.permissions.json"] : []),
-    ...(result.shardingFileChange === "written" ? ["jazz.sharding.json"] : []),
     ...(result.wrote ? [shown] : []),
   ];
   console.log(
@@ -107,7 +106,6 @@ export async function generate(options: BuildOptions): Promise<void> {
         ? `Wrote ${files.join(", ")} from the app's TS. Commit them.`
         : `jazz.app.json, jazz.permissions.json and ${shown} are up to date.`,
   );
-  if (result.shardingFileChange === "removed") console.log("Removed jazz.sharding.json.");
   console.log(DEPLOY_NOTE);
 }
 

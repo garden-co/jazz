@@ -71,6 +71,7 @@ export interface ReadableAppFile {
   history?: Record<string, unknown>;
   migrations?: unknown[];
   transforms?: Record<string, unknown>;
+  sharding?: ShardingMetadata;
 }
 
 /** What `loadTsApp` read: the readable inputs of both files and where they came from. */
@@ -80,7 +81,6 @@ export interface TsApp {
   /** The file `permissions` came from (schema.ts or permissions.ts), or null when there are none. */
   permissionsFile: string | null;
   app: ReadableAppFile;
-  sharding?: ShardingMetadata;
   permissions: { $schema: typeof PERMISSIONS_SCHEMA_URL; tables: Record<string, unknown> };
   warnings: string[];
 }
@@ -175,15 +175,8 @@ export async function loadTsApp(
   if (readable.transforms && Object.keys(readable.transforms).length > 0)
     app.transforms = readable.transforms;
   const sharding = readableSharding(schemaModule.schema);
-  return {
-    dir,
-    schemaFile,
-    permissionsFile,
-    app,
-    permissions,
-    warnings,
-    ...(sharding && { sharding }),
-  };
+  if (sharding) app.sharding = sharding;
+  return { dir, schemaFile, permissionsFile, app, permissions, warnings };
 }
 
 /**

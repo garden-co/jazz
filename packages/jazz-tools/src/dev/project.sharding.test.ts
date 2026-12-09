@@ -14,7 +14,7 @@ vi.mock("./codegen-napi.js", () => ({
 vi.mock("./catalogue.js", () => ({ permissionCoverageWarnings: () => [] }));
 vi.mock("./migrations.js", () => ({ listSnapshots: () => [], createMigration: () => undefined }));
 
-it("generates and checks routing metadata separately from the engine schema", async () => {
+it("generates and checks the sharding declarations in jazz.app.json", async () => {
   const dir = await mkdtemp(join(tmpdir(), "jazz-sharding-"));
   try {
     await writeFile(join(dir, "schema.ts"), "");
@@ -34,22 +34,21 @@ it("generates and checks routing metadata separately from the engine schema", as
 
     let schema = sharded;
     const options = { cwd: dir, loadModule: async () => ({ schema }) };
-    expect((await generateApp(options)).shardingFileChange).toBe("written");
-    const path = join(dir, "jazz.sharding.json");
-    expect(JSON.parse(await readFile(path, "utf8"))).toEqual({
-      version: 1,
-      schemaHash: "schema-hash",
-      tables: {
-        workspaces: { kind: "root" },
-        pages: { kind: "routed", column: "workspaceId", root: "workspaces" },
-      },
+    expect((await generateApp(options)).wroteFiles).toBe(true);
+    const path = join(dir, "jazz.app.json");
+    expect(JSON.parse(await readFile(path, "utf8")).sharding).toEqual({
+      workspaces: { kind: "root" },
+      pages: { kind: "routed", column: "workspaceId", root: "workspaces" },
     });
     await generateApp({ ...options, check: true });
 
     schema = unsharded;
-    await expect(generateApp({ ...options, check: true })).rejects.toThrow("jazz.sharding.json");
-    expect((await generateApp(options)).shardingFileChange).toBe("removed");
-    await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(generateApp({ ...options, check: true })).rejects.toThrow("jazz.app.json");
+    expect((await generateApp({ ...options, force: true })).wroteFiles).toBe(true);
+    expect(JSON.parse(await readFile(path, "utf8"))).not.toHaveProperty("sharding");
+    await expect(readFile(join(dir, "jazz.sharding.json"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

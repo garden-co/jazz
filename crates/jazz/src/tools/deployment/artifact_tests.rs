@@ -2357,6 +2357,43 @@ fn keys(list: &[&str]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The artifact writer preserves routing metadata in the app file and the structural schema hash.
+#[test]
+fn app_sharding_survives_rewrite() {
+    let written = write(todo_server()).unwrap();
+    let mut app: serde_json::Value = serde_json::from_str(&written.app).unwrap();
+    app["tables"]["todos"]["columns"]["project"] = serde_json::json!("uuid");
+    let without = load(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+    )
+    .unwrap();
+    let sharding = serde_json::json!({
+        "projects": { "kind": "root" },
+        "todos": { "kind": "routed", "column": "project", "root": "projects" }
+    });
+    app["sharding"] = sharding.clone();
+    let rewritten = rewrite(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+        Some("test"),
+    )
+    .unwrap();
+    let after: serde_json::Value = serde_json::from_str(&rewritten.app).unwrap();
+    assert_eq!(after["sharding"], sharding);
+    let loaded = load(rewritten.app.as_bytes(), rewritten.permissions.as_bytes()).unwrap();
+    assert_eq!(loaded.current_hash(), without.current_hash());
+    assert_eq!(
+        rewritten,
+        rewrite(
+            rewritten.app.as_bytes(),
+            rewritten.permissions.as_bytes(),
+            Some("test")
+        )
+        .unwrap()
+    );
+}
+
 #[test]
 fn the_json_schemas_take_the_keys_the_readers_take() {
     let app = json_schema("jazz.app.v1.json");

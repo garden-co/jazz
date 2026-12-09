@@ -46,6 +46,30 @@
         "$ref": "#/$defs/migration"
       }
     },
+    "sharding": {
+      "type": "object",
+      "description": "Optional partition declarations for tables in the current schema. A root is keyed by its row ID. A routed table names its required UUID reference to a root.",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": { "kind": { "const": "root" } }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "column", "root"],
+            "properties": {
+              "kind": { "const": "routed" },
+              "column": { "type": "string" },
+              "root": { "type": "string" }
+            }
+          }
+        ]
+      }
+    },
     "transforms": {
       "type": "object",
       "description": "Transforms columns name with \"transform\": a type the engine stores and the type code reads and writes. Every language implements each one.",

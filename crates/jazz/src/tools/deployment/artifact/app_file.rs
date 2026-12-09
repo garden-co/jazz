@@ -14,7 +14,8 @@ use crate::tools::public_schema::{
 use super::super::published::{PublishLensOp, PublishMigrationRequest, PublishTableLens};
 use super::json::Json;
 use super::{
-    Codegen, CodegenRelation, CodegenTable, ComputedField, FieldType, TransformDecl, TsOnlyColumn,
+    Codegen, CodegenRelation, CodegenTable, ComputedField, FieldType, ShardingRule, TransformDecl,
+    TsOnlyColumn,
 };
 
 /// A refusal at a JSON path of the app file.
@@ -57,6 +58,7 @@ pub const TOP_KEYS: &[&str] = &[
     "history",
     "migrations",
     "transforms",
+    "sharding",
     "slices",
 ];
 pub const TABLE_KEYS: &[&str] = &[
@@ -173,6 +175,37 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
     let mut codegen = Codegen::default();
     let current = read_tables(tables_json, "tables", Some((&mut codegen, &mut warnings)))?;
     refuse_current_enum_cases(&current)?;
+    if let Some(sharding) = root.get("sharding") {
+        codegen.sharding = serde_json::from_str(&super::json::print(sharding))
+            .map_err(|error| refuse("sharding", error.to_string()))?;
+        for (name, rule) in &codegen.sharding {
+            let path = format!("sharding.{name}");
+            let table = current
+                .get(&TableName::from(name.as_str()))
+                .ok_or_else(|| refuse(&path, "must name a table in the current schema"))?;
+            if let ShardingRule::Routed { column, root } = rule {
+                if !matches!(codegen.sharding.get(root), Some(ShardingRule::Root)) {
+                    return Err(refuse(
+                        &path,
+                        format!("`{root}` must be declared as a root"),
+                    ));
+                }
+                if !table.columns.column(column).is_some_and(|stored| {
+                    stored.column_type == ColumnType::Uuid
+                        && !stored.nullable
+                        && stored
+                            .references
+                            .as_ref()
+                            .is_some_and(|target| target.as_str() == root)
+                }) {
+                    return Err(refuse(
+                        &path,
+                        format!("`{column}` must be a non-null UUID reference to `{root}`"),
+                    ));
+                }
+            }
+        }
+    }
     if let Some(transforms) = root.get("transforms") {
         for (name, spec) in object(transforms, "transforms")? {
             let path = format!("transforms.{name}");
@@ -1020,6 +1053,11 @@ pub fn write(
                     .map_err(|e| format!("transforms: {e}"))?,
             ),
         ));
+    }
+    if !codegen.sharding.is_empty() {
+        let bytes = serde_json::to_vec(&codegen.sharding).map_err(|error| error.to_string())?;
+        let sharding = super::json::parse(&bytes).map_err(|error| error.to_string())?;
+        top.push(("sharding".into(), sharding));
     }
     Ok(Json::Object(top))
 }

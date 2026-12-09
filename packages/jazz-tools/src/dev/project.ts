@@ -47,7 +47,6 @@ export interface GenerateResult {
   dir: string;
   /** Whether jazz.app.json or jazz.permissions.json was (re)written. */
   wroteFiles: boolean;
-  shardingFileChange?: "written" | "removed";
   /** Whether any bindings file was (re)written. */
   wrote: boolean;
   /** The bindings files, relative to `dir`: one per language the app is written in. */
@@ -57,7 +56,6 @@ export interface GenerateResult {
 
 /** Who `$generated` names as the files' writer. */
 const GENERATED_BY = "jazz-tools generate from schema.ts — edit the TypeScript, not this file";
-const SHARDING_FILE = "jazz.sharding.json";
 
 function shown(dir: string, file: string): string {
   return relative(process.cwd(), join(dir, file)) || file;
@@ -76,6 +74,12 @@ export async function writtenFiles(app: TsApp): Promise<{ app: string; permissio
   }
 }
 
+/** Tables users can't reach at all, from what a backend would publish. */
+async function coverageWarnings(app: string, permissions: string): Promise<string[]> {
+  const files = (await loadAppFiles(app, permissions)) as { deployment: DeploymentBody };
+  return permissionCoverageWarnings(files.deployment);
+}
+
 /**
  * `jazz-tools generate`: load the app's TS, write `jazz.app.json` and
  * `jazz.permissions.json` (refusing to overwrite a file edited by hand
@@ -87,27 +91,19 @@ export async function writtenFiles(app: TsApp): Promise<{ app: string; permissio
 export async function generateApp(options: GenerateOptions): Promise<GenerateResult> {
   const app = await loadTsApp(options.cwd, { loadModule: options.loadModule });
   const files = await writtenFiles(app);
-  const { deployment } = (await loadAppFiles(files.app, files.permissions)) as {
-    deployment: DeploymentBody;
-  };
-  const warnings = [...app.warnings, ...permissionCoverageWarnings(deployment)];
-  const sharding = app.sharding
-    ? `${JSON.stringify({ version: 1, schemaHash: deployment.targetSchemaHash, tables: app.sharding }, null, 2)}\n`
-    : null;
-  const targets: [string, string | null][] = [
+  const warnings = [...app.warnings, ...(await coverageWarnings(files.app, files.permissions))];
+  const targets: [string, string][] = [
     [APP_FILE, files.app],
     [PERMISSIONS_FILE, files.permissions],
-    [SHARDING_FILE, sharding],
   ];
   // Every check runs before anything is written.
-  const stale: { file: string; text: string | null; previous: string | null }[] = [];
+  const stale: { file: string; text: string; previous: string | null }[] = [];
   for (const [file, text] of targets) {
     const path = join(app.dir, file);
     const existing = existsSync(path) ? await readFile(path, "utf8") : null;
-    if (existing === text || (existing !== null && text !== null && sameJson(existing, text)))
-      continue;
+    if (existing !== null && sameJson(existing, text)) continue;
     stale.push({ file, text, previous: existing });
-    if (options.check || existing === null || options.force || file === SHARDING_FILE) continue;
+    if (options.check || existing === null || options.force) continue;
     const marker = await verifyGenerated(existing);
     if (marker === "mismatch")
       throw new Error(
@@ -149,11 +145,7 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
   // if the bindings refuse, both files go back to what they were.
   let outcome: Awaited<ReturnType<typeof generateForDir>>;
   try {
-    for (const { file, text } of stale) {
-      const path = join(app.dir, file);
-      if (text === null) await rm(path, { force: true });
-      else await writeFile(path, text);
-    }
+    for (const { file, text } of stale) await writeFile(join(app.dir, file), text);
     outcome = await generateForDir(app.dir, { ...bindingsOptions, check: false });
     await ensureFirstSnapshot(app, options.loadModule);
   } catch (error) {
@@ -164,13 +156,9 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
     }
     throw error;
   }
-  const wroteSharding = stale.some(({ file }) => file === SHARDING_FILE);
   return {
     dir: app.dir,
-    wroteFiles: stale.some(({ file }) => file !== SHARDING_FILE),
-    ...(wroteSharding && {
-      shardingFileChange: sharding === null ? ("removed" as const) : ("written" as const),
-    }),
+    wroteFiles: stale.length > 0,
     wrote: outcome.written.length > 0,
     bindings: [...outcome.current, ...outcome.written],
     warnings: [...outcome.warnings, ...warnings],
