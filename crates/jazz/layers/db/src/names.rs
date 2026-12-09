@@ -12,6 +12,7 @@ use crate::storage::OptionalExtension;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use crate::ids::SchemaVersionId;
 use crate::options::{Error, ErrorCode};
@@ -252,7 +253,10 @@ pub(crate) fn names_digest(names: &StoredNames) -> [u8; 16] {
 /// The admitted versions' stored names, by version.
 #[derive(Clone, Default)]
 pub(crate) struct Names {
-    versions: HashMap<SchemaVersionId, (i64, StoredNames)>,
+    /// Each version's names behind an `Rc`: admitting a version clones
+    /// `Names` (to restore on failure), and an app with a long lineage
+    /// otherwise copied every earlier version's names at each admission.
+    versions: HashMap<SchemaVersionId, (i64, Rc<StoredNames>)>,
     lens_cells: Vec<LensCell>,
     /// By stored table: its stored branch columns and their defaults.
     branches: BTreeMap<String, BTreeMap<String, Option<Sql>>>,
@@ -323,7 +327,7 @@ impl Names {
                 names.confirmed.insert(version, digest);
             }
             by_n.insert(n, version);
-            names.versions.insert(version, (n, StoredNames::default()));
+            names.versions.insert(version, (n, Rc::default()));
         }
         drop(rows);
         drop(statement);
@@ -351,7 +355,7 @@ impl Names {
                 .get(&n)
                 .ok_or_else(|| bad("version number in _jazz_names"))?;
             let (_, names) = names.versions.get_mut(version).expect("loaded above");
-            let (stored, columns) = names
+            let (stored, columns) = Rc::make_mut(names)
                 .tables
                 .entry(table)
                 .or_insert_with(|| (String::new(), BTreeMap::new()));
@@ -588,6 +592,18 @@ impl Names {
         (copies, dropped)
     }
 
+    /// Whether `stored` is one of [`Self::stored_tables`], without listing
+    /// them: a version's tables are checked at each admission, and listing
+    /// every admitted version's tables each time grew with the square of
+    /// the app's migrations.
+    fn owns_table(&self, stored: &str) -> bool {
+        self.branches.contains_key(stored)
+            || self
+                .versions
+                .values()
+                .any(|(_, names)| names.tables.values().any(|(table, _)| table == stored))
+    }
+
     /// Physical tables owned by all admitted schemas, including branch tables.
     pub(crate) fn stored_tables(&self) -> BTreeSet<String> {
         self.versions
@@ -603,11 +619,10 @@ impl Names {
         conn: &crate::storage::Storage<Driver>,
         schema: &Schema,
     ) -> Result<(), Error> {
-        let owned = self.stored_tables();
         for table in schema
             .tables
             .values()
-            .filter(|table| !owned.contains(&table.stored))
+            .filter(|table| !self.owns_table(&table.stored))
         {
             for name in [
                 &table.stored,
@@ -645,7 +660,7 @@ impl Names {
                     .optional()
                     .map_err(storage)?;
                 if let Some((existing, kind, owner)) = existing
-                    && !(owned.contains(&table.stored)
+                    && !(self.owns_table(&table.stored)
                         && kind == "index"
                         && owner.eq_ignore_ascii_case(&table.stored))
                 {
@@ -663,7 +678,7 @@ impl Names {
         self.versions
             .values()
             .max_by_key(|(n, _)| *n)
-            .map(|(_, names)| names)
+            .map(|(_, names)| &**names)
     }
 
     /// The most recently admitted version.
@@ -701,7 +716,7 @@ impl Names {
     }
 
     pub(crate) fn get(&self, version: &SchemaVersionId) -> Option<&StoredNames> {
-        self.versions.get(version).map(|(_, names)| names)
+        self.versions.get(version).map(|(_, names)| &**names)
     }
 
     /// Every admitted version with its names, in admission order.
@@ -709,7 +724,7 @@ impl Names {
         let mut versions: Vec<(i64, SchemaVersionId, &StoredNames)> = self
             .versions
             .iter()
-            .map(|(version, (n, names))| (*n, *version, names))
+            .map(|(version, (n, names))| (*n, *version, &**names))
             .collect();
         versions.sort_by_key(|(n, ..)| *n);
         versions
@@ -753,7 +768,7 @@ impl Names {
             crate::catalogue::record_admitted(conn, n, &schema.jazz).await
         })
         .await?;
-        self.versions.insert(version, (n, names));
+        self.versions.insert(version, (n, Rc::new(names)));
         for column in columns {
             let branches = self.branches.entry(column.table.clone()).or_default();
             let Some(ty) = column.ty else {

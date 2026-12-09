@@ -4894,6 +4894,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .any(|(admitted, _)| *admitted == version)
             {
                 Rc::make_mut(&mut *inner.admitted.borrow_mut()).push((version, schema));
+                inner.note_admitted_types(version, &target);
             }
             // Admitting writes the file: the ticks build an index the
             // version's policies call for.
@@ -5292,6 +5293,54 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Some(image)
     }
 
+    /// Extend [`Self::admitted_types`]'s cache with `version`, just
+    /// admitted (the last of `admitted`) and named as `named`, so the next
+    /// admission need not name it again. Nothing when the cache is not
+    /// up to the version before it: the next call catches up as usual.
+    fn note_admitted_types(&self, version: crate::ids::SchemaVersionId, named: &Schema) {
+        let admitted = self.admitted();
+        let mut cache = self.admitted_types.borrow_mut();
+        let AdmittedTypes { versions, types } = &mut *cache;
+        if self.names().get(&version).is_none()
+            || versions.len() + 1 != admitted.len()
+            || admitted.last().map(|(last, _)| *last) != Some(version)
+            || versions
+                .iter()
+                .zip(admitted.iter())
+                .any(|(kept, (admitted, _))| kept != admitted)
+        {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let columns = |schema: &Schema| -> BTreeMap<(String, String), ValueType> {
+                schema
+                    .tables
+                    .values()
+                    .flat_map(|table| {
+                        table.columns.iter().map(|column| {
+                            (
+                                (table.stored.clone(), column.stored.clone()),
+                                column.ty.clone(),
+                            )
+                        })
+                    })
+                    .collect()
+            };
+            let (_, schema) = admitted.last().expect("checked above");
+            debug_assert_eq!(columns(named), columns(&self.named(schema)));
+        }
+        let types = Rc::make_mut(types);
+        for table in named.tables.values() {
+            for column in &table.columns {
+                types
+                    .entry((table.stored.clone(), column.stored.clone()))
+                    .or_insert_with(|| column.ty.clone());
+            }
+        }
+        versions.push(version);
+    }
+
     /// Write an admitted version's stored tables and columns, its lens
     /// copies, names, lens cells and enum tags: whole or not at all, in the
     /// file and in memory. A `current` target (the schema made current)
@@ -5365,6 +5414,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         cells: Vec<crate::names::LensCell>,
         current: bool,
     ) -> Result<(), Error> {
+        // A store whose table DDL is deferred is being installed by its
+        // open, which fails as a whole if an admission does: nothing is
+        // kept to restore. Keeping it cost a copy of the store's physical
+        // schema and deferred DDL at every version of the app's lineage.
+        if self.deferred_ddl.borrow().is_some() {
+            let conn = self.conn.clone();
+            return conn
+                .db_scope("jazz_admit", async || {
+                    self.write_admission_steps(target, cells, current).await
+                })
+                .await;
+        }
         let (physical, names) = (self.physical(), self.names());
         let deferred = self.deferred_ddl.borrow().clone();
         let tags = self.names().tags().snapshot();
@@ -5909,26 +5970,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(Some(resolved))
     }
 
-    fn governed_versions(&self) -> HashMap<crate::ids::SchemaVersionId, Rc<Schema>> {
-        let mut versions: HashMap<_, _> = self
-            .admitted()
-            .iter()
-            .filter(|(id, _)| *id != self.owner_version.get())
-            .map(|(id, schema)| {
-                (
-                    *id,
-                    Rc::new(self.named(schema).with_policies_of(self.owner())),
-                )
-            })
-            .collect();
-        versions.insert(
-            self.owner_version.get(),
-            Rc::new(
-                self.named(&self.owner().jazz)
-                    .with_policies_of(self.owner()),
-            ),
-        );
-        versions
+    /// What [`Db::governed_view`] serves each admitted version by, as of
+    /// now: each is named on first use, not here, since a store with a long
+    /// lineage published every version's names at each open and schema
+    /// change while most are never served.
+    fn governed_versions(&self) -> PublishedVersions {
+        PublishedVersions {
+            names: self.names(),
+            admitted: self.admitted(),
+            owner: self.owner(),
+            owner_version: self.owner_version.get(),
+            built: HashMap::new(),
+        }
     }
 
     fn named(&self, schema: &JazzSchema) -> Schema {
@@ -6084,6 +6137,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let version = target.jazz.version_id();
         let mut cells = Vec::new();
         for lens in lenses.iter().filter(|lens| lens.target == version) {
+            // Only copies and drops make cells: a lens without either needs
+            // no source schema, and naming one costs a pass over every
+            // table, at each version of a long lineage.
+            if !lens.table_lenses.iter().any(|table_lens| {
+                table_lens
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, LensOp::CopyColumn { .. } | LensOp::DropColumn { .. }))
+            }) {
+                continue;
+            }
             let source = if lens.source == self.owner_version.get() {
                 (*self.owner()).clone()
             } else {
@@ -11588,9 +11652,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let view = self
             .inner
             .published_versions
-            .borrow()
-            .get(&version)?
-            .clone();
+            .borrow_mut()
+            .as_mut()?
+            .get(version)?;
         Some(Db {
             inner: self.inner.clone(),
             view: Some(view),
@@ -12216,7 +12280,7 @@ struct Store<
     /// Resolved tables for the most recently used write schema. Staged operations
     /// retain their own layout when a different view or policy bundle is used.
     write_layouts: RefCell<Option<WriteLayouts>>,
-    published_versions: RefCell<HashMap<crate::ids::SchemaVersionId, Rc<Schema>>>,
+    published_versions: RefCell<Option<PublishedVersions>>,
     /// Query shapes (with their binding) `prepare` has already validated
     /// against this schema version: it validates each once. Cleared when
     /// it reaches [`VALIDATED_SHAPES_MAX`].
@@ -12323,7 +12387,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     fn publish_schema(&self) {
-        self.published_versions.replace(self.governed_versions());
+        self.published_versions
+            .replace(Some(self.governed_versions()));
         self.published_schema.replace(self.owner());
     }
 
@@ -14808,6 +14873,37 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .filter_map(|(name, value)| Some((name.clone(), value.clone()?)))
                 .collect()
         }))
+    }
+}
+
+/// The admitted versions [`Db::governed_view`] serves, as the store had
+/// them when it last published its schema, each named on first use under
+/// the then current schema's policies.
+struct PublishedVersions {
+    names: Rc<crate::names::Names>,
+    admitted: Rc<Vec<(crate::ids::SchemaVersionId, JazzSchema)>>,
+    owner: Rc<Schema>,
+    owner_version: crate::ids::SchemaVersionId,
+    built: HashMap<crate::ids::SchemaVersionId, Rc<Schema>>,
+}
+
+impl PublishedVersions {
+    fn get(&mut self, version: crate::ids::SchemaVersionId) -> Option<Rc<Schema>> {
+        if let Some(built) = self.built.get(&version) {
+            return Some(built.clone());
+        }
+        let jazz = if version == self.owner_version {
+            &self.owner.jazz
+        } else {
+            &self.admitted.iter().find(|(id, _)| *id == version)?.1
+        };
+        let named = match self.names.get(&version) {
+            Some(names) => Schema::stored_as(jazz, names, self.names.tags()),
+            None => Schema::new(jazz, self.names.tags()),
+        };
+        let built = Rc::new(named.with_policies_of(self.owner.clone()));
+        self.built.insert(version, built.clone());
+        Some(built)
     }
 }
 

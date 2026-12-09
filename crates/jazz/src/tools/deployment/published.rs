@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::MigrationLens;
 use crate::schema::JazzSchema;
 use crate::tools::public_schema::{ColumnType, Schema, SchemaHash, TableName, Value};
-use crate::tools::schema_lens::{Lens, LensOp, LensTransform, runtime::compile_lens};
+use crate::tools::schema_lens::{Lens, LensOp, LensTransform, runtime::compile_lens_between};
 
 /// A schema hash as 64 hex characters.
 pub fn parse_schema_hash(hash_text: &str) -> Result<SchemaHash, String> {
@@ -200,8 +200,10 @@ pub fn client_migrations(json: &[u8]) -> Result<(Vec<JazzSchema>, Vec<MigrationL
 pub(super) fn lower_client_migrations(
     bundle: ClientMigrations,
 ) -> Result<(Vec<JazzSchema>, Vec<MigrationLens>), String> {
+    // Each version is compiled once: its lenses take it from here.
+    let mut schemas = Vec::with_capacity(bundle.schemas.len());
     let mut by_hash = std::collections::HashMap::new();
-    for entry in &bundle.schemas {
+    for (index, entry) in bundle.schemas.iter().enumerate() {
         let claimed = parse_schema_hash(&entry.hash)?;
         let actual = SchemaHash::compute(&entry.schema);
         if claimed != actual {
@@ -210,7 +212,9 @@ pub(super) fn lower_client_migrations(
                 entry.hash
             ));
         }
-        by_hash.insert(actual, &entry.schema);
+        schemas
+            .push(JazzSchema::new(&entry.schema).map_err(|error| format!("migrations: {error}"))?);
+        by_hash.insert(actual, (&entry.schema, index));
     }
     let mut lenses = Vec::new();
     for migration in bundle.migrations {
@@ -218,20 +222,22 @@ pub(super) fn lower_client_migrations(
             parse_schema_hash(&migration.from_hash)?,
             parse_schema_hash(&migration.to_hash)?,
         );
-        let (Some(source), Some(target)) = (by_hash.get(&from), by_hash.get(&to)) else {
+        let (Some(&(source, from)), Some(&(target, to))) = (by_hash.get(&from), by_hash.get(&to))
+        else {
             return Err(format!(
                 "migrations: {} -> {} names a schema the bundle lacks",
                 migration.from_hash, migration.to_hash
             ));
         };
         let lens = lower_migration(migration, source, target)?;
-        lenses.push(compile_lens(&lens, source, target)?);
+        lenses.push(compile_lens_between(
+            &lens,
+            source,
+            target,
+            &schemas[from],
+            &schemas[to],
+        )?);
     }
-    let schemas = bundle
-        .schemas
-        .iter()
-        .map(|entry| JazzSchema::new(&entry.schema).map_err(|error| format!("migrations: {error}")))
-        .collect::<Result<_, _>>()?;
     Ok((schemas, lenses))
 }
 
