@@ -1332,6 +1332,18 @@ pub fn take_vm_steps_for_test() -> u64 {
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
+    static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: how many statements this thread prepared since the last
+/// call, then zero.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_statements_for_test() -> u64 {
+    STATEMENTS.with(|n| n.replace(0))
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
     static SCHEMA_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static SCHEMA_PRAGMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1341,6 +1353,7 @@ thread_local! {
 /// statement visits every schema object; a Durable Object bills each row.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn note_statement_for_test(sql: &str) {
+    STATEMENTS.with(|n| n.set(n.get() + 1));
     if sql.contains("sqlite_master") {
         let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
     }
