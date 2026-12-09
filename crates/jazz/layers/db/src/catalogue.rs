@@ -921,3 +921,38 @@ pub(crate) async fn activated_seq<Driver: SqlConnection + Send>(
     .map(|seq| seq.map(|seq| seq as u64))
     .map_err(storage)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::block_on;
+
+    /// Alice's first bundle deploy creates `_jazz_bundles` and reads it
+    /// back, then fails and rolls back, taking the table with it. Her
+    /// store must not answer later bundle reads from the table it saw in
+    /// that deploy: it is gone, so they find no bundle rather than fail
+    /// with "no such table".
+    ///
+    /// A unit test: whether a catalogue table exists is kept per
+    /// connection, below any public call, and no public call fails a
+    /// deploy after the store has read its new bundles table, so this
+    /// drives a scope on the connection and returns an error from it.
+    ///
+    /// ```text
+    /// scope: CREATE _jazz_bundles, read bundles (table seen), roll back
+    /// read bundles -> none, no error
+    /// ```
+    #[test]
+    fn a_bundles_table_seen_in_a_rolled_back_deploy_is_not_kept() {
+        let conn = Storage::open_in_memory().unwrap();
+        let undone = block_on(conn.db_scope("deploy", async || {
+            conn.execute_batch(BUNDLES_DDL).await.map_err(storage)?;
+            assert!(!serves_bundles(&conn).await?, "no bundle yet");
+            Err::<(), _>(Error::new(ErrorCode::Storage, "the deploy fails"))
+        }));
+        assert!(undone.is_err());
+
+        assert!(!block_on(serves_bundles(&conn)).expect("no bundles table"));
+        assert!(block_on(bundle_ids(&conn)).unwrap().is_empty());
+    }
+}
