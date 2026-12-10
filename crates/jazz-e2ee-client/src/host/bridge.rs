@@ -121,6 +121,18 @@ impl Answer {
         }
         bytes_of(value)
     }
+
+    /// Fails when a byte array given beside the answer was never taken: the
+    /// host passed bytes its text does not refer to, so the answer is not
+    /// the one the store meant.
+    fn all_taken(&self) -> Result<(), StoreError> {
+        if self.attached.iter().any(Option::is_some) {
+            return Err(StoreError::Failed(
+                "the store answered with bytes its answer does not refer to".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Answer {
@@ -352,6 +364,7 @@ impl JsStore {
     /// sent may have taken effect; its late answer is refused.
     async fn call(&self, op: &str, args: Value) -> Result<Value, StoreError> {
         let mut answer = self.call_with(op, args, None).await?;
+        answer.all_taken()?;
         Ok(std::mem::take(&mut answer.value))
     }
 
@@ -704,12 +717,15 @@ impl PrivateStore for JsStore {
                 .call_with("load", json!({ "scope": scope, "doc": doc }), None)
                 .await?;
             if answer.value.is_null() {
+                answer.all_taken()?;
                 return Ok(None);
             }
-            Ok(Some(Stored {
+            let stored = Stored {
                 bytes: answer.bytes(|value| &value["bytes"])?,
                 revision: number_of(&answer.value["revision"])?,
-            }))
+            };
+            answer.all_taken()?;
+            Ok(Some(stored))
         })
     }
 
@@ -734,7 +750,7 @@ impl PrivateStore for JsStore {
                 .as_array()
                 .ok_or_else(|| StoreError::Failed("the store answered without a list".to_owned()))?
                 .len();
-            (0..count)
+            let documents = (0..count)
                 .map(|at| {
                     let entry = &answer.value[at];
                     let name = entry["doc"].as_str().ok_or_else(|| {
@@ -745,7 +761,9 @@ impl PrivateStore for JsStore {
                     let bytes = answer.bytes(|value| &value[at]["bytes"])?;
                     Ok((name, Stored { bytes, revision }))
                 })
-                .collect()
+                .collect::<Result<ScopeDocuments, StoreError>>()?;
+            answer.all_taken()?;
+            Ok(documents)
         }))
     }
 
@@ -781,6 +799,7 @@ impl PrivateStore for JsStore {
                 "expected": expected.map(|revision| revision.to_string()),
             });
             let answer = self.call_with("save", args, Some(("bytes", bytes))).await?;
+            answer.all_taken()?;
             number_of(&answer.value)
         })
     }
@@ -813,7 +832,9 @@ impl PrivateStore for JsStore {
             let mut answer = self
                 .call_with("protect", json!({}), Some(("secret", secret)))
                 .await?;
-            answer.bytes(|value| value)
+            let protected = answer.bytes(|value| value)?;
+            answer.all_taken()?;
+            Ok(protected)
         })
     }
 
@@ -825,7 +846,9 @@ impl PrivateStore for JsStore {
             let mut answer = self
                 .call_with("unprotect", json!({}), Some(("blob", blob)))
                 .await?;
-            answer.bytes(|value| value).map(Zeroizing::new)
+            let secret = Zeroizing::new(answer.bytes(|value| value)?);
+            answer.all_taken()?;
+            Ok(secret)
         })
     }
 }
@@ -1116,6 +1139,82 @@ mod tests {
             poll(&mut loading),
             Poll::Ready(Err(StoreError::Failed(_)))
         ));
+    }
+
+    /// Contract: an answer that passes a byte array beside its text that the
+    /// text never refers to fails the call, as a missing, out-of-range or
+    /// reused index does, whatever the operation.
+    #[test]
+    fn an_answer_with_bytes_it_does_not_refer_to_fails_the_call() {
+        let beside = |arrays: &[&[u8]]| {
+            arrays
+                .iter()
+                .map(|bytes| Zeroizing::new(bytes.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let failed = |result: Poll<Result<(), StoreError>>| matches!(result, Poll::Ready(Err(StoreError::Failed(message))) if message.contains("does not refer to"));
+        let store = JsStore::default();
+        let mut opening = store.open_scope("s");
+        assert!(poll(&mut opening).is_pending());
+        store.take_requests_with_bytes();
+        assert!(store.reply(1, true, r#"{"incarnation":"3","loadAll":"v1"}"#));
+        assert_eq!(poll(&mut opening), Poll::Ready(Ok(3)));
+
+        let mut id = 1;
+        let mut answer = |payload: &str, arrays: &[&[u8]]| {
+            id += 1;
+            store.take_requests_with_bytes();
+            assert!(store.reply_with_bytes(id, true, payload, beside(arrays)));
+        };
+
+        let mut loading = store.load("s", "device");
+        assert!(poll(&mut loading).is_pending());
+        answer(r#"{"bytes":0,"revision":"1"}"#, &[b"a", b"extra"]);
+        assert!(failed(poll(&mut loading).map(|result| result.map(drop))));
+
+        let mut loading = store.load("s", "device");
+        assert!(poll(&mut loading).is_pending());
+        answer("null", &[b"extra"]);
+        assert!(failed(poll(&mut loading).map(|result| result.map(drop))));
+
+        let mut loading = store.load_all("s", 3).unwrap();
+        assert!(poll(&mut loading).is_pending());
+        answer(
+            r#"[{"doc":"a","bytes":"AA==","revision":"1"}]"#,
+            &[b"extra"],
+        );
+        assert!(failed(poll(&mut loading).map(|result| result.map(drop))));
+
+        let mut saving = store.save("s", 3, "device", b"doc", None);
+        assert!(poll(&mut saving).is_pending());
+        answer(r#""2""#, &[b"extra"]);
+        assert!(failed(poll(&mut saving).map(|result| result.map(drop))));
+
+        let mut listing = store.list("s");
+        assert!(poll(&mut listing).is_pending());
+        answer(r#"["a"]"#, &[b"extra"]);
+        assert!(failed(poll(&mut listing).map(|result| result.map(drop))));
+
+        let mut protecting = store.protect(b"secret");
+        assert!(poll(&mut protecting).is_pending());
+        answer("0", &[b"blob", b"extra"]);
+        assert!(failed(poll(&mut protecting).map(|result| result.map(drop))));
+
+        let mut unprotecting = store.unprotect(b"blob");
+        assert!(poll(&mut unprotecting).is_pending());
+        answer(r#""c2VjcmV0""#, &[b"extra"]);
+        assert!(failed(
+            poll(&mut unprotecting).map(|result| result.map(drop))
+        ));
+
+        // Every byte array referred to, in any order, is accepted.
+        let mut loading = store.load_all("s", 3).unwrap();
+        assert!(poll(&mut loading).is_pending());
+        answer(
+            r#"[{"doc":"a","bytes":1,"revision":"1"},{"doc":"b","bytes":0,"revision":"2"}]"#,
+            &[b"b", b"a"],
+        );
+        assert!(matches!(poll(&mut loading), Poll::Ready(Ok(documents)) if documents.len() == 2));
     }
 
     /// Contract: a deadline that has already passed when it is registered,
