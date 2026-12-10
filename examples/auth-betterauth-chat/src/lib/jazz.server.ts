@@ -1,6 +1,6 @@
 import { app } from "../../jazz.generated";
 import permissions from "../../jazz.permissions.json" with { type: "json" };
-import type { Jazz } from "jazz-tools/backend";
+import type { BackendClientSession, Jazz } from "jazz-tools/backend";
 
 // This is a workaround to resolve correctly NAPI modules in the monorepo
 // Real-world apps should just `import { createJazz } from "jazz-tools/backend"`
@@ -8,12 +8,13 @@ import { createRequire as createRequireFromModule } from "node:module";
 const createRequire =
   process.getBuiltinModule?.("module")?.createRequire ?? createRequireFromModule;
 const nodeRequire = createRequire(import.meta.url);
-const { acceptDeviceAccounts, createJazz, memory, files, sqlite } = nodeRequire(
+const { acceptDeviceAccounts, createJazz, createJazzClient, memory, files, sqlite } = nodeRequire(
   "jazz-tools/backend",
 ) as typeof import("jazz-tools/backend");
 
 declare global {
   var __authBetterAuthChatJazz: Promise<Jazz> | undefined;
+  var __authBetterAuthChatJazzClient: Promise<BackendClientSession> | undefined;
 }
 
 // #region default-stack-create-jazz
@@ -42,6 +43,22 @@ export function jazz(): Promise<Jazz> {
   pending.catch(() => {
     if (globalThis.__authBetterAuthChatJazz === pending)
       globalThis.__authBetterAuthChatJazz = undefined;
+  });
+  return pending;
+}
+
+/**
+ * The server's client of that Jazz, in this process: its `db` holds backend
+ * authority, and Better Auth persists its rows through it. One per process,
+ * shared like `jazz()`.
+ */
+export function jazzClient(): Promise<BackendClientSession> {
+  const pending = (globalThis.__authBetterAuthChatJazzClient ??= jazz().then((jazz) =>
+    createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
+  ));
+  pending.catch(() => {
+    if (globalThis.__authBetterAuthChatJazzClient === pending)
+      globalThis.__authBetterAuthChatJazzClient = undefined;
   });
   return pending;
 }

@@ -12,7 +12,13 @@ import { promisify } from "node:util";
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { testApp } from "../testing/index.js";
-import { createJazz, memory, trustWorkload } from "./index.js";
+import {
+  createJazz,
+  createJazzClient,
+  memory,
+  trustWorkload,
+  type BackendClientSession,
+} from "./index.js";
 
 const CLIENT = process.env.RUST_CLIENT;
 const AUDIENCE = "https://app.example.test";
@@ -58,14 +64,15 @@ afterAll(
 /** A createJazz main backend that can't upgrade sockets, counting requests. */
 async function startBackend(options: { deleteDelayMs?: number } = {}) {
   const app = testApp(readFileSync(process.env.RUST_APP_JSON!, "utf8"));
+  const permissions = JSON.parse(
+    readFileSync(
+      process.env.RUST_APP_JSON!.replace(/jazz\.app\.json$/, "jazz.permissions.json"),
+      "utf8",
+    ),
+  );
   const jazz = await createJazz({
     app,
-    permissions: JSON.parse(
-      readFileSync(
-        process.env.RUST_APP_JSON!.replace(/jazz\.app\.json$/, "jazz.permissions.json"),
-        "utf8",
-      ),
-    ),
+    permissions,
     store: memory(),
     authenticate: () => null,
     backendClients: [
@@ -102,13 +109,21 @@ async function startBackend(options: { deleteDelayMs?: number } = {}) {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const clients: BackendClientSession[] = [];
   return {
     app,
     jazz,
     requests,
     counts,
     serverUrl: `${origin}/jazz`,
+    /** The backend's own database: a client of `jazz`, closed with it. */
+    async db() {
+      const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+      clients.push(client);
+      return client.db;
+    },
     async close() {
+      for (const client of clients.splice(0)) await client.close();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
       await jazz.close();
@@ -155,7 +170,7 @@ it.skipIf(!CLIENT)(
       // rather than when the response breaks off as the process exits.
       expect(requests.deletes).toBe(1);
       expect(counts.upgraded).toBeGreaterThan(0);
-      const rows = await jazz.db.all(app.todos.select("title"));
+      const rows = await (await backend.db()).all(app.todos.select("title"));
       expect(rows.map((row) => row.title as string).sort()).toEqual(["after idle", "before idle"]);
     } finally {
       await backend.close();
@@ -209,7 +224,7 @@ it.skipIf(!CLIENT)(
       expect(requests.stream).toBeGreaterThanOrEqual(2);
       // No send ever went with an expired token.
       expect(requests.refusedSends).toBe(0);
-      const rows = await jazz.db.all(app.todos.select("title"));
+      const rows = await (await backend.db()).all(app.todos.select("title"));
       expect(rows.map((row) => row.title as string).sort()).toEqual(["after idle", "before idle"]);
     } finally {
       clearInterval(timer);

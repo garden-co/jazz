@@ -1,9 +1,18 @@
-import { createJazz, memory, remote, sqlite, type Jazz } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  memory,
+  remote,
+  sqlite,
+  type BackendClientSession,
+  type Jazz,
+} from "jazz-tools/backend";
 import { app } from "../jazz.generated";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 import { assertConfiguration } from "../src/lib/config.mjs";
 
 let instance: Promise<Jazz> | undefined;
+let client: Promise<BackendClientSession> | undefined;
 
 /**
  * BandChat's Jazz, inside this Hono server. Browsers sync with it under
@@ -41,6 +50,22 @@ export function jazz(): Promise<Jazz> {
   return pending;
 }
 // #endregion bandchat-server-jazz
+
+/**
+ * This server's client of BandChat's Jazz, one per process: its `db` holds
+ * backend authority (Better Auth persists its rows through it). Like the
+ * server, it holds no keys and reads only the plain columns.
+ */
+export function jazzClient(): Promise<BackendClientSession> {
+  const pending = (client ??= jazz().then((jazz) =>
+    createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
+  ));
+  // A failed open must not poison every later request.
+  pending.catch(() => {
+    if (client === pending) client = undefined;
+  });
+  return pending;
+}
 
 /**
  * Ends every sign-in of `userId` except the session `keepToken`: deletes the

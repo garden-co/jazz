@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AccountStore } from "../../src/accounts/persistence.js";
+import { createJazzClient as createBackendClient } from "../../src/backend/index.js";
 import { EncryptionError, memoryPrivateStore } from "../../src/encryption/index.js";
 import { createJazzClient } from "../../src/react-native/create-jazz-session.js";
 import { startTestJazz } from "../../src/testing/index.js";
@@ -106,8 +107,15 @@ it("opens an encrypted device from the public React Native session over the app'
     .toEqual(write.value);
   await expect(reopened.db.one(app.tasks.where({ id: local.value.id }))).resolves.toBeNull();
 
+  const backendClient = await createBackendClient({
+    app,
+    permissions,
+    jazz: backend.jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => backendClient.close());
   await expect(async () => {
-    const write = backend.jazz.db.insert(app.tasks, {
+    const write = backendClient.db.insert(app.tasks, {
       projectId: randomUUID(),
       title: "only a device can write this",
     });

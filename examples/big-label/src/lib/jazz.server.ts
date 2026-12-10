@@ -1,6 +1,6 @@
 import { app } from "../../jazz.generated";
 import permissions from "../../jazz.permissions.json" with { type: "json" };
-import type { Jazz } from "jazz-tools/backend";
+import type { BackendClientSession, Jazz } from "jazz-tools/backend";
 import { createRequire as createRequireFromModule } from "node:module";
 import { jazzConfig } from "./jazz-config";
 
@@ -9,19 +9,19 @@ import { jazzConfig } from "./jazz-config";
 // asset into a route chunk.
 const createRequire =
   process.getBuiltinModule?.("module")?.createRequire ?? createRequireFromModule;
-const { createJazz, memory, remote, files, sqlite } = createRequire(import.meta.url)(
-  "jazz-tools/backend",
-) as typeof import("jazz-tools/backend");
+const { createJazz, createJazzClient, memory, remote, files, sqlite } = createRequire(
+  import.meta.url,
+)("jazz-tools/backend") as typeof import("jazz-tools/backend");
 
 declare global {
   var __bigLabelJazz: Promise<Jazz> | undefined;
+  var __bigLabelJazzClient: Promise<BackendClientSession> | undefined;
 }
 
 /**
  * BigLabel's Jazz, inside this Next app, mounted under `/jazz` (see
- * app/jazz/[...path]/route.ts). Its `db` holds backend authority: Better Auth
- * persists its rows through it, and the API routes bootstrap labels with it.
- * `forReqUser` reads as the signed-in user, under their permissions. Shared
+ * app/jazz/[...path]/route.ts). It serves sync and decides who a request is
+ * (`sessionFor`); reads and writes go through {@link jazzClient}. Shared
  * across concurrent requests and Next hot reloads.
  */
 export function jazz(): Promise<Jazz> {
@@ -49,6 +49,23 @@ export function jazz(): Promise<Jazz> {
   // A failed start must not poison every later request.
   pending.catch(() => {
     if (globalThis.__bigLabelJazz === pending) globalThis.__bigLabelJazz = undefined;
+  });
+  return pending;
+}
+
+/**
+ * The server's client of that Jazz, in this process. Its `db` holds backend
+ * authority: Better Auth persists its rows through it, and the API routes
+ * bootstrap labels with it. `forUser(await (await jazz()).sessionFor(request))`
+ * reads as the signed-in user, under their permissions. One per process, shared
+ * like `jazz()`.
+ */
+export function jazzClient(): Promise<BackendClientSession> {
+  const pending = (globalThis.__bigLabelJazzClient ??= jazz().then((jazz) =>
+    createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
+  ));
+  pending.catch(() => {
+    if (globalThis.__bigLabelJazzClient === pending) globalThis.__bigLabelJazzClient = undefined;
   });
   return pending;
 }

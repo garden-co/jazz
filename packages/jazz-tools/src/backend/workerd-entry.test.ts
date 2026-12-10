@@ -96,8 +96,8 @@ describe("jazz-tools/backend under the workerd condition", () => {
 
     // A Worker holds no keys, so nothing to keep in a private store.
     const nodeOnly = ["memoryPrivateStore"];
-    // The Durable Object surface only exists in a Worker.
-    const workerdOnly = ["jazzBackend", "routeToJazzBackend", "serveJazz"];
+    // The Worker's own surface only exists in a Worker.
+    const workerdOnly = ["jazzBackend", "jazzWorkerFetch"];
 
     expect([...node].filter((name) => !workerd.has(name)).sort()).toEqual(nodeOnly);
     expect([...workerd].filter((name) => !node.has(name)).sort()).toEqual(workerdOnly);

@@ -2,7 +2,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
-import { createJazz, createJazzClient, rivet, s3, type BackendClientSession } from "./index.js";
+import {
+  createJazz,
+  createJazzClient,
+  rivet,
+  s3,
+  type BackendClientSession,
+  type Jazz,
+} from "./index.js";
 import { schema as s } from "../index.js";
 import { readablePermissions } from "../permissions/dsl.js";
 import { readableSchema } from "../schema-dsl/define-schema.js";
@@ -13,6 +20,9 @@ const schema = s.defineSchema({ notes: s.table({ title: s.string() }, {}) });
 const rules = schema.definePermissions({ notes: { read: true, insert: { title: "shared" } } });
 const app = testApp({ ...readableSchema(schema)! });
 const permissions = { ...readablePermissions(rules)! };
+/** The backend's own database on `jazz`: a client of it in this process. */
+const clientOf = (jazz: Jazz) =>
+  createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
 
 describe("SQLite blob storage", () => {
   const runner = rivetTestRunner();
@@ -20,18 +30,20 @@ describe("SQLite blob storage", () => {
     const store = { ...runner, key: randomUUID(), blobs: "sqlite" as const };
     const alice = createJazz({ app, permissions, store: rivet(store) });
     const bob = createJazz({ app, permissions, store: rivet(store) });
+    const clients: BackendClientSession[] = [];
     try {
-      await alice.ready();
-      await bob.ready();
-      const read = () => bob.db.all(app.notes.orderBy("title"), { tier: "remote" });
-      const first = await alice.db.insert(app.notes, { title: "draft" }).wait({ tier: "global" });
+      const [aliceClient, bobClient] = await Promise.all([clientOf(alice), clientOf(bob)]);
+      clients.push(aliceClient, bobClient);
+      const aliceDb = aliceClient.db;
+      const read = () => bobClient.db.all(app.notes.orderBy("title"), { tier: "remote" });
+      const first = await aliceDb.insert(app.notes, { title: "draft" }).wait({ tier: "global" });
       expect(await read()).toEqual([{ id: first.id, title: "draft" }]);
-      await alice.db.update(app.notes, first.id, { title: "published" }).wait({ tier: "global" });
+      await aliceDb.update(app.notes, first.id, { title: "published" }).wait({ tier: "global" });
       expect(await read()).toEqual([{ id: first.id, title: "published" }]);
-      await alice.db.delete(app.notes, first.id).wait({ tier: "global" });
+      await aliceDb.delete(app.notes, first.id).wait({ tier: "global" });
       expect(await read()).toEqual([]);
 
-      const commit = await alice.db.transaction((tx) => [
+      const commit = await aliceDb.transaction((tx) => [
         tx.insert(app.notes, { title: "one" }).id,
         tx.insert(app.notes, { title: "two" }).id,
       ]);
@@ -44,7 +56,7 @@ describe("SQLite blob storage", () => {
       expect(await read()).toEqual(committed);
 
       await expect(
-        alice.db.serializableTransaction(async (tx) => {
+        aliceDb.serializableTransaction(async (tx) => {
           expect(await tx.one(app.notes.where({ id: one }))).toMatchObject({ title: "one" });
           tx.update(app.notes, one, { title: "discarded" });
           tx.delete(app.notes, two);
@@ -53,6 +65,7 @@ describe("SQLite blob storage", () => {
       ).rejects.toThrow("cancel both changes");
       expect(await read()).toEqual(committed);
     } finally {
+      await Promise.all(clients.map((client) => client.close()));
       await Promise.all([alice.close(), bob.close()]);
     }
   }, 90_000);
@@ -188,8 +201,12 @@ describe("S3 blob storage", () => {
       createJazz({ app, permissions, store: rivet({ ...local, key, blobs: destination }) });
     const value = randomBytes(256 * 1024).toString("base64");
     let jazz = open("sqlite");
+    let client: BackendClientSession | undefined;
     try {
-      const row = await jazz.db.insert(app.notes, { title: value }).wait({ tier: "global" });
+      client = await clientOf(jazz);
+      const row = await client.db.insert(app.notes, { title: value }).wait({ tier: "global" });
+      await client.close();
+      client = undefined;
       await jazz.close();
       jazz = open(blobs);
       await jazz.ready();
@@ -204,12 +221,14 @@ describe("S3 blob storage", () => {
       await jazz.close();
       reads.length = 0;
       jazz = open(blobs);
-      expect(await jazz.db.one(app.notes.where({ id: row.id }), { tier: "remote" })).toEqual({
+      client = await clientOf(jazz);
+      expect(await client.db.one(app.notes.where({ id: row.id }), { tier: "remote" })).toEqual({
         id: row.id,
         title: value,
       });
       expect(reads.some((path) => !path.endsWith(".jazz-owner"))).toBe(true);
     } finally {
+      await client?.close();
       await jazz.close();
       bucket.closeAllConnections();
       await new Promise<void>((resolve) => bucket.close(() => resolve()));

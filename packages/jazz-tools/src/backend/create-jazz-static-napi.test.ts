@@ -10,6 +10,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { enginePermissions, replaceCodegenFallbackForTests } from "../dev/codegen-napi.js";
 import { testApp, type TestAppFile } from "../testing/test-app.js";
 import { createJazz } from "./create-jazz.js";
+import { createJazzClient } from "./create-jazz-session.js";
 import { memory } from "./native-provider.js";
 
 const notes: TestAppFile = { format: 1, tables: { notes: { columns: { body: "string" } } } };
@@ -38,8 +39,13 @@ describe("createJazz where the bare jazz-napi specifier doesn't resolve", () => 
     const jazz = createJazz({ app, permissions, store: memory() });
     try {
       await jazz.ready();
-      const { value } = jazz.db.insert(app.notes, { body: "hi" });
-      expect(value.body).toBe("hi");
+      const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+      try {
+        const { value } = client.db.insert(app.notes, { body: "hi" });
+        expect(value.body).toBe("hi");
+      } finally {
+        await client.close();
+      }
     } finally {
       await jazz.close();
     }

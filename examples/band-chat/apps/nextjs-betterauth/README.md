@@ -17,8 +17,8 @@ product slice, not another generic Todo tutorial.
   session; `authenticate` reads it, and the client asks the backend who is
   signed in (on start, after signing out, on focus and across tabs). There are
   no JWTs, JWKS or token routes. Sign-up and sign-in only call Better Auth.
-- Better Auth's generated tables are persisted through the backend's own Jazz
-  database (`jazz.db`) and carry explicit deny-all client policies. Read hooks do not create
+- Better Auth's generated tables are persisted through the backend's own client
+  of its Jazz (`createJazzClient({ jazz })`, its `db`) and carry explicit deny-all client policies. Read hooks do not create
   accounts, profiles, rooms, or memberships: a profile is created on an explicit
   first-run step.
 - **Creator-managed admission.** A room creator bootstraps their own membership

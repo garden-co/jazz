@@ -1,6 +1,6 @@
 import { app } from "@/jazz.generated";
 import permissions from "@/jazz.permissions.json" with { type: "json" };
-import type { Jazz } from "jazz-tools/backend";
+import type { BackendClientSession, Jazz } from "jazz-tools/backend";
 import { createRequire as createRequireFromModule } from "node:module";
 import { assertBuildConfiguration } from "./build-config.mjs";
 
@@ -8,19 +8,20 @@ import { assertBuildConfiguration } from "./build-config.mjs";
 // workaround: real apps just `import { createJazz } from "jazz-tools/backend"`).
 const createRequire =
   process.getBuiltinModule?.("module")?.createRequire ?? createRequireFromModule;
-const { createJazz, remote, files, sqlite } = createRequire(import.meta.url)(
+const { createJazz, createJazzClient, remote, files, sqlite } = createRequire(import.meta.url)(
   "jazz-tools/backend",
 ) as typeof import("jazz-tools/backend");
 
 declare global {
   var __posterShopJazz: Promise<Jazz> | undefined;
+  var __posterShopJazzClient: Promise<BackendClientSession> | undefined;
 }
 
 /**
  * PosterShop's Jazz, inside this Next app, mounted under `/jazz` (see
- * app/jazz/[...path]/route.ts). Its `db` holds backend authority: Better Auth
- * persists its rows through it, and the API routes seed posters and redeem
- * invites with it. Shared across concurrent requests and Next hot reloads.
+ * app/jazz/[...path]/route.ts): it serves sync and decides who a request is.
+ * Reads and writes go through {@link jazzClient}. Shared across concurrent
+ * requests and Next hot reloads.
  */
 export function jazz(): Promise<Jazz> {
   // Throws (fails closed) on an incomplete configuration.
@@ -50,6 +51,23 @@ export function jazz(): Promise<Jazz> {
   // A failed start must not poison every later request.
   pending.catch(() => {
     if (globalThis.__posterShopJazz === pending) globalThis.__posterShopJazz = undefined;
+  });
+  return pending;
+}
+
+/**
+ * The server's client of that Jazz, in this process. Its `db` holds backend
+ * authority: Better Auth persists its rows through it, and the API routes seed
+ * posters and redeem invites with it, stamped as the caller
+ * (`withAttribution`). One per process, shared like `jazz()`.
+ */
+export function jazzClient(): Promise<BackendClientSession> {
+  const pending = (globalThis.__posterShopJazzClient ??= jazz().then((jazz) =>
+    createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
+  ));
+  pending.catch(() => {
+    if (globalThis.__posterShopJazzClient === pending)
+      globalThis.__posterShopJazzClient = undefined;
   });
   return pending;
 }

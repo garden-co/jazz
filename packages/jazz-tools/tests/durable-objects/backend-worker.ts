@@ -1,15 +1,19 @@
-// An app's whole Cloudflare deployment in one Worker, as an app writes it:
-// the core (`JazzCore`), the app's backend object running createJazz
-// (`JazzBackend`) with a tiny todos API on `jazz.db`, and a `fetch` that
-// forwards everything to the backend object.
+// An app's whole Cloudflare deployment in one Worker, wired by hand: the core
+// (`JazzCore`), the Worker serving createJazz's routes itself, the
+// `JazzBackend` object for HTTP stream sessions, and a tiny todos API on a
+// client opened per request.
 import {
   CoreRedirectError,
   acceptDeviceAccounts,
   createJazz,
+  createJazzClient,
   durableObjects,
   jazzBackend,
+  jazzWorkerFetch,
   remote,
-  routeToJazzBackend,
+  type BackendNamespace,
+  type Jazz,
+  type JazzBackendApp,
 } from "jazz-tools/backend";
 import { app } from "./backend-app.generated.js";
 
@@ -18,6 +22,7 @@ export const JazzCore = createJazzCore({ blobs: "sqlite" });
 
 interface Env {
   JAZZ: Parameters<typeof durableObjects>[0] extends { binding: infer B } ? B : never;
+  JAZZ_BACKEND: BackendNamespace;
   JAZZ_CORE_SECRET: string;
   /** Test switch: the backend presents this secret instead of the core's. */
   TEST_BACKEND_SECRET?: string;
@@ -25,11 +30,26 @@ interface Env {
   TEST_REMOTE_APP_ID?: string;
   /** Test switch: `authenticate` lets no one in. */
   TEST_REFUSE_ALL?: string;
+  /** Test switch: the Worker refuses socket upgrades, as some networks do. */
+  TEST_REFUSE_UPGRADES?: string;
 }
 
 const permissions = { format: 1, tables: { todos: { read: "true", insert: "true" } } };
 
-export const JazzBackend = jazzBackend((env: Env) => {
+/** Run `work` on a client of `jazz` opened for this request alone. */
+async function withClient<T>(
+  jazz: Jazz,
+  work: (client: Awaited<ReturnType<typeof createJazzClient>>) => Promise<T>,
+): Promise<T> {
+  const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+  try {
+    return await work(client);
+  } finally {
+    await client.close();
+  }
+}
+
+function make(env: Env): JazzBackendApp {
   const secret = env.TEST_BACKEND_SECRET ?? env.JAZZ_CORE_SECRET;
   const jazz = createJazz({
     app,
@@ -50,14 +70,16 @@ export const JazzBackend = jazzBackend((env: Env) => {
       const url = new URL(request.url);
       try {
         if (url.pathname === "/todos" && request.method === "POST") {
-          await jazz.db
-            .insert(app.todos, { title: await request.text(), done: false })
-            .wait({ tier: "global" });
+          const title = await request.text();
+          await withClient(jazz, (client) =>
+            client.db.insert(app.todos, { title, done: false }).wait({ tier: "global" }),
+          );
           return new Response("ok");
         }
         if (url.pathname === "/app-id") return new Response((await jazz.ready()).appId);
         if (url.pathname === "/todos") {
-          return Response.json((await jazz.db.all(app.todos)).map((todo) => todo.title).sort());
+          const todos = await withClient(jazz, (client) => client.db.all(app.todos));
+          return Response.json(todos.map((todo) => todo.title).sort());
         }
       } catch (error) {
         if (error instanceof CoreRedirectError) {
@@ -69,6 +91,28 @@ export const JazzBackend = jazzBackend((env: Env) => {
       return new Response("Not found", { status: 404 });
     },
   };
+}
+
+/** The header the `JazzBackend` object marks its answers with, for the tests to see who served. */
+const SERVED_BY_OBJECT = "x-test-served-by-backend-object";
+
+export const JazzBackend = jazzBackend((env: Env): JazzBackendApp => {
+  const { jazz } = make(env);
+  const handle = async (request: Request) => {
+    const response = await jazz.handle(request);
+    const marked = new Response(response.body, response);
+    marked.headers.set(SERVED_BY_OBJECT, "1");
+    return marked;
+  };
+  return { jazz: Object.assign(Object.create(jazz) as Jazz, { handle }) };
 });
 
-export default { fetch: routeToJazzBackend };
+const workerFetch = jazzWorkerFetch(make);
+export default {
+  fetch(request: Request, env: Env) {
+    if (env.TEST_REFUSE_UPGRADES && request.headers.get("upgrade")) {
+      return new Response("upgrades refused", { status: 400 });
+    }
+    return workerFetch(request, env);
+  },
+};

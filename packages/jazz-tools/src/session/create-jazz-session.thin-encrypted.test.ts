@@ -27,6 +27,7 @@ import { SerializableWriteResult } from "../runtime/client.js";
 import { app } from "../../tests/fixtures/encrypted/jazz.generated.js";
 import fixturePermissions from "../../tests/fixtures/encrypted/jazz.permissions.json";
 import { openBrowserSessionCore, type BrowserJazzSession } from "./create-jazz-session.js";
+import { createJazzClient as createBackendClient } from "../backend/index.js";
 import { gatedLoader, serveThinTestApp } from "../../tests/fixtures/thin-session.js";
 
 // A browser session of an app with end-to-end encrypted columns starts on the
@@ -64,6 +65,18 @@ afterEach(async () => {
 
 const serve = () => serveThinTestApp(app, permissions, cleanups);
 type Host = Awaited<ReturnType<typeof serve>>;
+
+/** The keyless backend's own database: a client of `host`'s Jazz, closed before it. */
+async function backendDb(host: Host) {
+  const client = await createBackendClient({
+    app,
+    permissions,
+    jazz: host.jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client.db;
+}
 
 /**
  * Hold the sync connections `host` is asked for from now on until `release()`:
@@ -306,7 +319,9 @@ describe("a thin session of an app with encrypted columns", () => {
       .wait({ tier: "global" });
     expect(disabledGate.calls).toBe(0);
     expect(isThinDb(other)).toBe(true);
-    expect(await host.jazz.db.encryption.members.list(app.projects, otherProject.id)).toEqual([]);
+    expect(
+      await (await backendDb(host)).encryption.members.list(app.projects, otherProject.id),
+    ).toEqual([]);
   }, 90_000);
 
   it("keeps an opted-out streamed space insert thin, without a creator member", async () => {
@@ -327,7 +342,9 @@ describe("a thin session of an app with encrypted columns", () => {
     );
     await streamed.wait({ tier: "global" });
     expect(isThinDb(thin)).toBe(true);
-    expect(await host.jazz.db.encryption.members.list(app.projects, streamed.value.id)).toEqual([]);
+    expect(
+      await (await backendDb(host)).encryption.members.list(app.projects, streamed.value.id),
+    ).toEqual([]);
 
     // Without the opt-out, creating the space needs the local-first client.
     const refused = await settled(

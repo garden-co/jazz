@@ -74,10 +74,11 @@ the live poster is a follow-up.
 
 ## First open
 
-`/api/bootstrap` finds the caller's account with `jazz.accountFor(request)`
-and writes through `jazz.withAttribution(request)`, so it keeps backend
-authority while stamping the signed-in user as author. Both read the Better
-Auth session cookie through `authenticate` in `src/lib/jazz.server.ts`. One serializable
+`/api/bootstrap` finds the caller with `jazz.sessionFor(request)` and writes
+through the server's client of its Jazz, `client.withAttribution(session)`, so
+it keeps backend authority while stamping the signed-in user as author.
+`sessionFor` reads the Better Auth session cookie through `authenticate` in
+`src/lib/jazz.server.ts`. One serializable
 transaction checks for an existing membership and otherwise creates the
 canvas, the admin membership and a deterministic demo poster (see
 `src/lib/demo-poster.ts`) with a "First draft" checkpoint. Conflicting

@@ -19,6 +19,14 @@ A backend client is one of two kinds:
 - **Scoped.** It acts as one user, with that user's permissions, exactly as if `authenticate` had
   named the user. Use it for an agent or service that should only touch one account's data.
 
+Your main backend's own code uses the same client, opened on the Jazz in its process:
+`createJazzClient({ app, permissions, jazz, driver: { type: "memory" } })` needs no `serverUrl` or
+credential and acts with backend authority, like a trusted client. It also acts for a request's
+user: `client.forUser(await jazz.sessionFor(request))` (see
+[User-scoped use](/docs/setup/deployment/own-server#user-scoped-use)). Open one per process on a
+long-lived server. On Cloudflare Workers and other serverless hosts where nothing may outlive a
+request, open one in the request that needs it and `close()` it before the request ends.
+
 ## Trust the machine in your main backend
 
 Most platforms give their workloads an OIDC token: GitHub Actions, Vercel, Google Cloud, Azure and
@@ -200,18 +208,18 @@ in TypeScript, `jazz.all_with(query, ReadTier::LocalFirst)` in Rust.
 
 The session opens as whatever your main backend trusts the token as: with backend authority for a
 trusted machine, or signed in as its user for a scoped one. Your main backend's API routes see the
-same identity, so `jazz.forReqUser(request)` and `jazz.accountFor(request)` work for requests that
+same identity, so `jazz.sessionFor(request)` and `jazz.accountFor(request)` work for requests that
 carry the token as `Authorization: Bearer …`.
 
 A scoped client's user gets an account when the client first signs in, like any client sign-in.
-Before that, `accountFor` and `forReqUser` in your API routes find no account for that user; call
+Before that, `accountFor` and `sessionFor` in your API routes find no account for that user; call
 `jazz.createAccountFor(userId)` in your main backend if a route needs it earlier. A trusted client
 uses the system identity and needs no user account.
 
 ## Act for a user
 
 A trusted client can work as one of your users with `client.forUser(userId)`. It returns the
-database as that user, just like `jazz.forReqUser(request)` in your main backend: writes carry the
+database as that user, just like `client.forUser(await jazz.sessionFor(request))` in your main backend: writes carry the
 user's identity and are checked against that user's permissions. `userId` is the id your main
 backend's `authenticate` names the user by.
 
@@ -272,7 +280,7 @@ backend's `authenticate` names the user by.
   the client with the current `jazz.generated.ts` and `jazz.permissions.json`. The client's own
   system reads and writes are unaffected.
 - Only a trusted client has `forUser`. On a scoped client it throws, because that client already
-  acts as its user. In your main backend itself, use `jazz.forReqUser`.
+  acts as its user. In your main backend itself, pass `forUser` the session `jazz.sessionFor(request)` names.
 
 ## Machines without an OIDC token
 

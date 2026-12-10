@@ -15,7 +15,7 @@ export function storedBytes(): Promise<Buffer> {
   return readStoredBytes(serverDataPath());
 }
 
-type Backend = Awaited<ReturnType<typeof openSnapshot>>;
+type Backend = Omit<Awaited<ReturnType<typeof openSnapshot>>, "jazz" | "client">;
 
 /**
  * The server's own read of its data, as BandChat's keyless backend reads it:
@@ -34,11 +34,12 @@ export async function serverRead<R>(read: (backend: Backend) => Promise<R>): Pro
         await cp(`${source}${suffix}`, `${copy}${suffix}`).catch((error: NodeJS.ErrnoException) => {
           if (suffix === "" || error.code !== "ENOENT") throw error;
         });
-    const backend = await openSnapshot(copy);
+    const { jazz, client, ...backend } = await openSnapshot(copy);
     try {
       return await read(backend);
     } finally {
-      await backend.jazz.close();
+      // The client before the Jazz it is a client of.
+      await client.close().finally(() => jazz.close());
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -46,7 +47,7 @@ export async function serverRead<R>(read: (backend: Backend) => Promise<R>): Pro
 }
 
 async function openSnapshot(path: string) {
-  const { createJazz, keyless, sqlite } = await import("jazz-tools/backend");
+  const { createJazz, createJazzClient, keyless, sqlite } = await import("jazz-tools/backend");
   const { app: clientApp } = await import("../jazz.generated");
   // The app typed as the backend reads it: its encrypted columns are absent.
   const app = keyless(clientApp);
@@ -58,23 +59,33 @@ async function openSnapshot(path: string) {
     store: sqlite({ path, blobs: "sqlite" }),
     authenticate: async () => null,
   }).ready();
+  const client = await createJazzClient({
+    app,
+    permissions,
+    jazz,
+    driver: { type: "memory" },
+  }).catch(async (error: unknown) => {
+    await jazz.close();
+    throw error;
+  });
+  const db = client.db;
   // Jazz's key-version table is not part of the app's typed bindings.
-  const tables = app as unknown as Record<string, Parameters<typeof jazz.db.all>[0]>;
-  return { jazz, app, tables };
+  const tables = app as unknown as Record<string, Parameters<typeof db.all>[0]>;
+  return { jazz, client, db, app, tables };
 }
 
 /** The server's count of `reader`'s read markers in a room. */
 export function serverMarkerCount(roomId: string, reader: string): Promise<number> {
   return serverRead(
-    async ({ jazz, app }) =>
-      (await jazz.db.all(app.readMarkers.where({ roomId, reader }).select("id"))).length,
+    async ({ db, app }) =>
+      (await db.all(app.readMarkers.where({ roomId, reader }).select("id"))).length,
   );
 }
 
 /** The server's rows of the key-version table for a room. */
 export function serverSuccessors(roomId: string): Promise<Array<Record<string, unknown>>> {
-  return serverRead(async ({ jazz, tables }) =>
-    ((await jazz.db.all(tables.__e2ee_space_successors!)) as Array<Record<string, unknown>>).filter(
+  return serverRead(async ({ db, tables }) =>
+    ((await db.all(tables.__e2ee_space_successors!)) as Array<Record<string, unknown>>).filter(
       (row) => row.identifier === roomId,
     ),
   );
@@ -82,8 +93,8 @@ export function serverSuccessors(roomId: string): Promise<Array<Record<string, u
 
 /** The first key version of a room that has never been rotated. */
 export function serverSpaceRoot(roomId: string): Promise<unknown[]> {
-  return serverRead(async ({ jazz, tables }) =>
-    ((await jazz.db.all(tables.__e2ee_spaces!)) as Array<Record<string, unknown>>)
+  return serverRead(async ({ db, tables }) =>
+    ((await db.all(tables.__e2ee_spaces!)) as Array<Record<string, unknown>>)
       .filter((row) => row.identifier === roomId)
       .map((row) => row.epochId),
   );

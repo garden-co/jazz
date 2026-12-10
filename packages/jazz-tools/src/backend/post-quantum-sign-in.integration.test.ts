@@ -82,6 +82,18 @@ const route = (origin: string, token: string) =>
     headers: { authorization: `Bearer ${token}` },
   });
 
+/** A client of `jazz` (backend authority), closed after the test, before `jazz`. */
+async function clientOf(jazz: Jazz) {
+  const client = await createJazzClient({
+    app,
+    permissions,
+    jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => client.close());
+  return client;
+}
+
 async function device(origin: string, key?: string) {
   const session = await createJazzClient({
     app,
@@ -172,7 +184,8 @@ describe("post-quantum sign-in", () => {
     const row = await alice.client.db
       .insert(app.todos, { title: "from alice", owner: alice.account })
       .wait({ tier: "global" });
-    const db = await jazz.forReqUser(route(origin, proof));
+    const backend = await clientOf(jazz);
+    const db = await backend.forUser((await jazz.sessionFor(route(origin, proof), opt))!);
     expect((await db.all(app.todos)).map((todo) => todo.id)).toEqual([row.id]);
     await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       published: 1,
@@ -220,7 +233,8 @@ describe("post-quantum sign-in", () => {
       .wait({ tier: "global" });
     const proof = alice.client.db.getDeviceAccountProof()!;
     expect(tokenMechanism(proof)).toBe(COMPOSITE_PROOF_MECHANISM);
-    const db = await jazz.forReqUser(route(origin, proof));
+    const backend = await clientOf(jazz);
+    const db = await backend.forUser((await jazz.sessionFor(route(origin, proof), opt))!);
     expect((await db.all(app.todos)).map((todo) => todo.id)).toEqual([row.id]);
     await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       published: 1,

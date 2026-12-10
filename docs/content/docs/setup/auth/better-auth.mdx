@@ -9,7 +9,7 @@ backend as Jazz, so `authenticate` asks it directly who the request's session co
 <Callout type="info" title="Jazz can be Better Auth's database">
   You don't need a separate PostgreSQL or other database for Better Auth. With the Jazz adapter,
   Better Auth keeps its users, sessions and accounts in Jazz, next to your app's data:
-  `database: jazzAdapter({ db: async () => jazz.db, schema: app })`. See
+  `database: jazzAdapter({ db: async () => (await jazzClient()).db, schema: app })`. See
   [Store Better Auth's tables in Jazz](#store-better-auths-tables-in-jazz), the
   [Next.js, Better Auth and Vercel](/docs/reference/nextjs-better-auth) guide, and the
   [Better Auth chat example](https://github.com/garden-co/jazz/tree/main/examples/auth-betterauth-chat).
@@ -62,14 +62,18 @@ Pass anything your policies need, such as the `admin` plugin's role, as `claims`
 
 ### Act as the signed-in user
 
-In a route handler, act as the signed-in user with `jazz.forReqUser(request)`, which runs the same `authenticate`:
+In a route handler, `jazz.sessionFor(request)` runs the same `authenticate` and names the signed-in
+user. Act as them through your backend's client of Jazz (`jazzClient()`, see
+[Read and write from your backend](/docs/setup/deployment/own-server#read-and-write-from-your-backend)):
 
 ```ts title="messages.ts"
-import { jazz } from "./jazz.server";
+import { jazz, jazzClient } from "./jazz.server";
 import { app } from "./jazz.generated";
 
 export async function messages(request: Request) {
-  const db = await jazz.forReqUser(request);
+  const session = await jazz.sessionFor(request);
+  if (!session) return new Response(null, { status: 401 });
+  const db = await (await jazzClient()).forUser(session);
   return Response.json(await db.all(app.messages, { tier: "remote" }));
 }
 ```
@@ -231,8 +235,8 @@ export const permissions = definePermissions({
 ```
 
 The generated `permissions` deny every operation on the Better Auth tables, so regular client
-sessions can't read or write Better Auth rows; the adapter itself uses `jazz.db`, which has backend
-authority. `definePermissions` needs every table listed, so spread `authPermissions` in next to
+sessions can't read or write Better Auth rows; the adapter itself uses your backend's client of Jazz,
+which has backend authority. `definePermissions` needs every table listed, so spread `authPermissions` in next to
 your own policies rather than leaving the tables out. Never add allow rules for these tables:
 client sessions have no business reading them.
 
@@ -248,11 +252,17 @@ run `npx jazz-tools generate` again. See [Migrations](/docs/schemas/migrations).
 
 ### Use Jazz as the database
 
-Create Jazz in your backend ([Main Backend](/docs/setup/deployment/own-server)), then pass `jazz.db` to `jazzAdapter(...)` as the `database` in your Better Auth config. Pass the `app` from `jazz.generated.ts` as `schema`, so Better Auth and your own tables share a single Jazz app. `authenticate` asks the same Better Auth instance who a request's session cookie belongs to.
+Create Jazz in your backend ([Main Backend](/docs/setup/deployment/own-server)), then open a client of it (`createJazzClient`) and pass its `db` to `jazzAdapter(...)` as the `database` in your Better Auth config. Pass the `app` from `jazz.generated.ts` as `schema`, so Better Auth and your own tables share a single Jazz app. `authenticate` asks the same Better Auth instance who a request's session cookie belongs to.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth";
-import { createJazz, files, sqlite } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  files,
+  sqlite,
+  type BackendClientSession,
+} from "jazz-tools/backend";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
@@ -272,22 +282,34 @@ export const jazz = createJazz({
   },
 });
 
+// Your backend's client of the Jazz, opened on first use, once per process.
+let client: Promise<BackendClientSession> | undefined;
+export function jazzClient(): Promise<BackendClientSession> {
+  client ??= createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }).catch(
+    (error: unknown) => {
+      client = undefined;
+      throw error;
+    },
+  );
+  return client;
+}
+
 export const auth = betterAuth({
   ...authOptions,
   database: jazzAdapter({
-    db: async () => jazz.db,
+    db: async () => (await jazzClient()).db,
     schema: app,
   }),
 });
 ```
 
-| Option      | Description                                                    |
-| ----------- | -------------------------------------------------------------- |
-| `db`        | A function returning `Db` or `Promise<Db>`, such as `jazz.db`. |
-| `schema`    | `app`, from `jazz.generated.ts`.                               |
-| `debugLogs` | Better Auth adapter debug logging controls.                    |
-| `usePlural` | Whether Better Auth model names should use plural table names. |
-| `prefix`    | Table name prefix (defaults to `"better_auth_"`).              |
+| Option      | Description                                                          |
+| ----------- | -------------------------------------------------------------------- |
+| `db`        | A function returning `Db` or `Promise<Db>`, such as a client's `db`. |
+| `schema`    | `app`, from `jazz.generated.ts`.                                     |
+| `debugLogs` | Better Auth adapter debug logging controls.                          |
+| `usePlural` | Whether Better Auth model names should use plural table names.       |
+| `prefix`    | Table name prefix (defaults to `"better_auth_"`).                    |
 
 <Callout title="Leave Better Auth joins disabled">
   The Jazz adapter does not support Better Auth experimental joins yet, so do not enable

@@ -138,8 +138,9 @@ production hostname.
 
 ## Calling your own API routes
 
-A device account calls your API routes like any signed-in user: `jazz.forReqUser(request)` gives
-the route a database scoped to that account, under your permissions, and its writes are attributed
+A device account calls your API routes like any signed-in user:
+`jazz.sessionFor(request, { deviceAccounts: true })` names that account, and your backend's client
+of Jazz (`client.forUser(session)`) gives the route a database scoped to it, under your permissions, and its writes are attributed
 to it. The browser proves which account it is by sending a short-lived proof from
 `db.getDeviceAccountProof()` as an `Authorization` header:
 
@@ -154,25 +155,28 @@ await fetch("/api/notes", {
 
 ```ts
 // Your backend, with `authenticate` returning `acceptDeviceAccounts(request)` for this request.
-const db = await jazz.forReqUser(request);
+const session = await jazz.sessionFor(request, { deviceAccounts: true });
+if (!session) return new Response(null, { status: 401 });
+const db = await client.forUser(session);
 ```
 
 The proof is short-lived (at most an hour), so ask for it for each request, and use the database
-`forReqUser` returns for that request only: it stops acting when the proof expires. Your backend
+`forUser` returns for that request only: it stops acting when the proof expires. Your backend
 checks the proof as it checks a sync connection: its signature and expiry, that it was made for this
 app (your `publicUrl`, when browsers reach Jazz through a proxy), that `authenticate` returns
 `acceptDeviceAccounts(request)`, and that the key wasn't revoked when the account was linked to a
 user. A request that fails a check throws a `RequestAuthenticationError` with
-`code: "invalid_device_proof"` or `"device_account_revoked"`; one with no proof is `"signed_out"`,
-as before. When `authenticate` names a user for the request (a session cookie), that user wins over
+`code: "invalid_device_proof"` or `"device_account_revoked"`; for one with no proof, `sessionFor`
+returns `null`, as before. When `authenticate` names a user for the request (a session cookie), that user wins over
 the proof.
 
-Anyone can make a device account, so a device account's `forReqUser` database is only as
-restricted as your permissions make it, exactly as its own sync is. `withAttribution` (which skips
-your permissions) and `accountFor` don't take device accounts unless you ask:
-`jazz.withAttribution(request, { deviceAccounts: true })` and
+Anyone can make a device account, so a device account's `forUser` database is only as
+restricted as your permissions make it, exactly as its own sync is. That's why `sessionFor` and
+`accountFor` don't take device accounts unless you ask, as above, and
 `jazz.accountFor(request, { deviceAccounts: true })`. Without it, they answer as if no one were
-signed in. With it, `accountFor` creates the device account on the backend if the device never
+signed in. Check before handing a device account's session to `client.withAttribution(session)`,
+which skips your permissions: `session.deviceAccount` is `true` for one. With the option,
+`sessionFor` and `accountFor` create the device account on the backend if the device never
 synced, as its first sync would; don't read its answer as "a signed-in user".
 
 <Callout type="warn">
@@ -284,7 +288,7 @@ await jazz.deviceAccounts.setClassicalKeys("unpublished-only"); // resolves with
 ```
 
 Once an account has published, `db.getDeviceAccountProof()` returns a post-quantum proof too, and only
-`createJazz` from this version on checks it (`forReqUser`, `accountFor`, `withAttribution`). If more
+`createJazz` from this version on checks it (`sessionFor`, `accountFor`). If more
 than one backend checks these proofs, update all of them before your clients. A device keeps a mark
 that its key is published on your server. If the server no longer has the key (a reset or restored
 core, an app re-imported under the same id), the device's next refused sign-in drops the mark and

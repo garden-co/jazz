@@ -473,7 +473,14 @@ it("syncs a local-first guest over the HTTP stream through two instances, and ke
   expect(coreSockets.some(({ access }) => access === "session")).toBe(true);
   // Each instance reads the guest's row from the shared core.
   for (const jazz of instances) {
-    const seen = await jazz.db.all(app.todos.where({ id: row.id }));
+    const backend = await createJazzClient({
+      app,
+      permissions: permissionsFile,
+      jazz,
+      driver: { type: "memory" },
+    });
+    cleanups.push(() => backend.close());
+    const seen = await backend.db.all(app.todos.where({ id: row.id }));
     expect(seen.map((todo) => todo.title)).toEqual(["made as a guest"]);
   }
 

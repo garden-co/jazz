@@ -62,8 +62,8 @@ See [Defining Tables](/docs/schemas/defining-tables).
 ## 3. Permissions
 
 Policies decide who may read and write each row, and live in `schema.ts` too. Deny everything on
-Better Auth's tables, so browsers can't reach them (the adapter writes through `jazz.db`, with
-backend authority): the generated `authPermissions` do that. Then add your own:
+Better Auth's tables, so browsers can't reach them (the adapter writes through your backend's
+client of Jazz, with backend authority): the generated `authPermissions` do that. Then add your own:
 
 ```ts title="schema.ts"
 const { definePermissions, session, anyOf, allOf, eq } = schema;
@@ -112,14 +112,20 @@ first; see [Migrations](/docs/schemas/migrations).
 ## 4. Jazz and Better Auth in your backend
 
 `createJazz` runs Jazz inside your Next.js app, and Better Auth keeps its users and sessions in it
-through the Jazz adapter. `authenticate` asks Better Auth who a request's session cookie belongs
+through the Jazz adapter, with your backend's client of it (`createJazzClient`). `authenticate` asks Better Auth who a request's session cookie belongs
 to:
 
 ```ts title="jazz.server.ts"
 import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
 import { admin } from "better-auth/plugins";
-import { createJazz, perBranch, vercel } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  perBranch,
+  vercel,
+  type BackendClientSession,
+} from "jazz-tools/backend";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
@@ -146,8 +152,21 @@ export const jazz = createJazz({
   },
 });
 
+// Your backend's client of the Jazz: Better Auth and your own server code read and write
+// through it. Opened on first use, once per process.
+let client: Promise<BackendClientSession> | undefined;
+export function jazzClient(): Promise<BackendClientSession> {
+  client ??= createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }).catch(
+    (error: unknown) => {
+      client = undefined;
+      throw error;
+    },
+  );
+  return client;
+}
+
 export const auth = betterAuth({
-  database: jazzAdapter({ db: async () => jazz.db, schema: app }),
+  database: jazzAdapter({ db: async () => (await jazzClient()).db, schema: app }),
   emailAndPassword: { enabled: true },
   plugins: [admin({ adminRoles: ["admin"], defaultRole: "member" }), nextCookies()],
 });

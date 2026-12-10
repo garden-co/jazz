@@ -155,7 +155,7 @@ The returned `PolicyTestApp` provides:
 - `testApp.shutdown()`&hairsp;—&hairsp;stop the local client and server
 
 `as()` acts for any user, whether or not they have a Jazz account yet. Your real backend is
-stricter: `jazz.forReqUser` throws `NoJazzAccountError` for a user who has no account until they
+stricter: `jazz.sessionFor` throws `NoJazzAccountError` for a user who has no account until they
 sign in from a Jazz client or you call `jazz.createAccountFor(userId)` (see
 [Users without an account](/docs/setup/deployment/own-server#users-without-an-account)). Test
 that path through `startTestJazz` below.
@@ -222,8 +222,10 @@ const testJazz: TestJazz = await startTestJazz({ app, permissions });
 - **React Native logic** runs in plain Node the same way (see
   [React Native](/docs/setup/react-native#testing-without-a-device)), not under the React Native
   Jest preset, where `bearer` on `createJazzClient` from `jazz-tools/client` is refused.
-- `testJazz.jazz` is the app's `Jazz` handle, for `forReqUser`, `db` and the rest of your backend
-  code.
+- `testJazz.jazz` is the app's `Jazz` handle, for `sessionFor` and the rest of your backend code.
+  Open your backend's client of it with
+  `createJazzClient({ app, permissions, jazz: testJazz.jazz, driver: { type: "memory" } })`, and
+  close it before `testJazz.stop()`.
 - `await testJazz.stop()` stops everything it started.
 
 ```typescript
@@ -264,7 +266,7 @@ store and sign in through it the way the browser does:
 
 ```typescript custom="noscroll"
 import { afterEach, expect, it } from "vitest";
-import { createJazz, memory, type Jazz } from "jazz-tools/backend";
+import { createJazz, createJazzClient, memory, type Jazz } from "jazz-tools/backend";
 import { app } from "../jazz.generated";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 
@@ -296,10 +298,16 @@ it("signs in the user authenticate names", async () => {
     claims: { role: "admin" },
   });
 
-  const asAlice = await jazz.forReqUser(
+  const session = await jazz.sessionFor(
     new Request("http://app/", { headers: { "x-test-user": "alice" } }),
   );
-  await asAlice.insert(app.todos, { title: "Buy milk", done: false }).wait({ tier: "local" });
+  const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+  try {
+    const asAlice = await client.forUser(session!);
+    await asAlice.insert(app.todos, { title: "Buy milk", done: false }).wait({ tier: "local" });
+  } finally {
+    await client.close(); // before jazz.close()
+  }
 });
 ```
 

@@ -4,7 +4,7 @@ import { getRequestEvent } from "$app/server";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "../../../jazz.generated";
 import { serverConfig } from "./config";
-import { jazz } from "./jazz";
+import { jazzClient } from "./jazz";
 
 function createAuth() {
   const config = serverConfig();
@@ -17,8 +17,9 @@ function createAuth() {
       process.env.JAZZ_E2E_DISABLE_AUTH_RATE_LIMIT === "1" ? { enabled: false } : undefined,
     trustedOrigins: [config.origin],
     secret: config.betterAuthSecret,
-    // Better Auth's rows live in the backend's own Jazz database.
-    database: jazzAdapter({ db: async () => (await jazz()).db, schema: app.wasmSchema }),
+    // Better Auth's rows live in StagePlan's Jazz, through this server's
+    // client of it (backend authority).
+    database: jazzAdapter({ db: async () => (await jazzClient()).db, schema: app.wasmSchema }),
     emailAndPassword: {
       enabled: true,
       autoSignIn: true,

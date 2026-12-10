@@ -1,6 +1,5 @@
-// The all-Cloudflare deployment: an app's createJazz backend in a Durable
-// Object of the same Worker as its core, on jazz-wasm (no jazz-napi), in
-// local workerd. Writes and reads through the app's own routes, and its
+// The all-Cloudflare deployment: an app's createJazz backend in the same
+// Worker as its core, on jazz-wasm (no jazz-napi), in local workerd. Writes and reads through the app's own routes, and its
 // data across a restart.
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -37,7 +36,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("createJazz in a Cloudflare Worke
     return started;
   }
 
-  it("writes and reads through the app's routes on jazz.db", async () => {
+  it("writes and reads through the app's routes on a client per request", async () => {
     const { url } = await worker();
     const posted = await fetch(`${url}/todos`, { method: "POST", body: "first" });
     expect(posted.status, await posted.clone().text()).toBe(200);

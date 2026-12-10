@@ -2,7 +2,14 @@
 // backend: the page's API calls go to `jazz.handle`, as they would over HTTP.
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { createJazz, memory, type InspectGrant, type Jazz } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  memory,
+  type InspectGrant,
+  type Jazz,
+  type JazzClientConfig,
+} from "jazz-tools/backend";
 import { inspectorLink } from "jazz-tools/inspect";
 import { testApp } from "jazz-tools/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -44,6 +51,18 @@ function staff(request: Request): InspectGrant | null {
   return by ? { by, write: request.headers.get("x-staff-write") === "1" } : null;
 }
 
+/** The backend's own database: a client of `jazz`, closed before it. */
+async function backendDb(jazz: Jazz, rules: JazzClientConfig["permissions"] = permissions) {
+  const client = await createJazzClient({
+    app,
+    permissions: rules,
+    jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => client.close());
+  return client.db;
+}
+
 async function backend() {
   const jazz = await createJazz({
     app,
@@ -57,10 +76,11 @@ async function backend() {
     inspector: { audit: () => {} },
   });
   cleanups.push(() => jazz.close());
-  await jazz.db
+  const db = await backendDb(jazz);
+  await db
     .insert(app.todos, { title: "alice's milk", done: false, owner: "alice", rank: 7n })
     .wait({ tier: "global" });
-  await jazz.db
+  await db
     .insert(app.todos, { title: "bob's bread", done: true, owner: "bob" })
     .wait({ tier: "global" });
   return jazz;
@@ -182,9 +202,13 @@ describe("the Inspector a backend serves", () => {
   it("views as a user with the claims given for them, and flags when none are", async () => {
     // Only managers (a claim) see todos. (This schema's owner is a plain
     // string, so the policy reads the claim alone.)
+    const managerPermissions = {
+      format: 1,
+      tables: { todos: { read: "session.claims.role = 'manager'" } },
+    };
     const jazz = await createJazz({
       app,
-      permissions: { format: 1, tables: { todos: { read: "session.claims.role = 'manager'" } } },
+      permissions: managerPermissions,
       store: memory(),
       authenticate: () => null,
       inspect: staff,
@@ -192,7 +216,9 @@ describe("the Inspector a backend serves", () => {
     });
     cleanups.push(() => jazz.close());
     await jazz.createAccountFor("manager");
-    await jazz.db
+    await (
+      await backendDb(jazz, managerPermissions)
+    )
       .insert(app.todos, { title: "bob's bread", done: true, owner: "bob" })
       .wait({ tier: "global" });
     const { call, calls } = callAs(jazz, { "x-staff": "ops@example.com" });
@@ -274,7 +300,8 @@ describe("the Inspector a backend serves", () => {
     });
     const { renderHook } = await import("@testing-library/react");
     const { result } = renderHook(() => source.useWrite());
-    const [bob] = await jazz.db.all(app.todos.where({ owner: "bob" }));
+    const db = await backendDb(jazz);
+    const [bob] = await db.all(app.todos.where({ owner: "bob" }), { tier: "remote" });
     const write = await result.current({ _table: "todos" } as never, {
       updates: [{ rowId: bob!.id, updates: { title: "bob's rye" } }],
       deletes: [],
@@ -282,7 +309,9 @@ describe("the Inspector a backend serves", () => {
     });
     await write.wait({ tier: "global" });
     expect(calls).toContainEqual(expect.objectContaining({ op: "write" }));
-    expect((await jazz.db.all(app.todos.where({ owner: "bob" })))[0]?.title).toBe("bob's rye");
+    expect((await db.all(app.todos.where({ owner: "bob" }), { tier: "remote" }))[0]?.title).toBe(
+      "bob's rye",
+    );
     expect(await screen.findByText("bob's rye", {}, { timeout: 5_000 })).toBeTruthy();
   });
 

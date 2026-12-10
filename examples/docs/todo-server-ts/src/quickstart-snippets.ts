@@ -1,7 +1,7 @@
 // #region quickstart-server-setup-ts
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
-import { createJazz, files, sqlite } from "jazz-tools/backend";
+import { createJazz, createJazzClient, files, sqlite } from "jazz-tools/backend";
 import { app as schemaApp } from "../jazz.generated.js";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 
@@ -20,20 +20,28 @@ const jazz = createJazz({
     return user ? { userId: user.id, expiresAt: user.sessionExpiresAt } : null;
   },
 });
+// Your backend's client of that Jazz: it reads and writes, as a request's
+// user or with backend authority. One for the server's lifetime.
+const client = await createJazzClient({
+  app: schemaApp,
+  permissions,
+  jazz,
+  driver: { type: "memory" },
+});
 const api = new Hono();
 // #endregion quickstart-server-setup-ts
 
 // #region quickstart-server-write-ts
 api.post("/api/todos", async (c) => {
-  const account = await jazz.accountFor(c.req.raw);
-  if (!account) return c.json({ error: "Account required" }, 401);
-  const db = await jazz.forReqUser(c.req.raw);
+  const session = await jazz.sessionFor(c.req.raw);
+  if (!session) return c.json({ error: "Account required" }, 401);
+  const db = await client.forUser(session);
   const { title } = await c.req.json();
 
   const { value: todo } = db.insert(schemaApp.todos, {
     title,
     done: false,
-    owner_id: account,
+    owner_id: session.account,
   });
 
   return c.json(todo, 201);
@@ -42,7 +50,9 @@ api.post("/api/todos", async (c) => {
 
 // #region quickstart-server-read-ts
 api.get("/api/todos", async (c) => {
-  const db = await jazz.forReqUser(c.req.raw);
+  const session = await jazz.sessionFor(c.req.raw);
+  if (!session) return c.json({ error: "Account required" }, 401);
+  const db = await client.forUser(session);
   const todos = await db.all(
     schemaApp.todos.where({ done: false }).orderBy("title", "asc").limit(100),
   );
@@ -52,7 +62,9 @@ api.get("/api/todos", async (c) => {
 
 // #region quickstart-server-update-ts
 api.patch("/api/todos/:id", async (c) => {
-  const db = await jazz.forReqUser(c.req.raw);
+  const session = await jazz.sessionFor(c.req.raw);
+  if (!session) return c.json({ error: "Account required" }, 401);
+  const db = await client.forUser(session);
   const { id } = c.req.param();
   const { done } = await c.req.json();
   db.update(schemaApp.todos, id, { done });
@@ -60,7 +72,9 @@ api.patch("/api/todos/:id", async (c) => {
 });
 
 api.delete("/api/todos/:id", async (c) => {
-  const db = await jazz.forReqUser(c.req.raw);
+  const session = await jazz.sessionFor(c.req.raw);
+  if (!session) return c.json({ error: "Account required" }, 401);
+  const db = await client.forUser(session);
   const { id } = c.req.param();
   db.delete(schemaApp.todos, id);
   return c.json({ ok: true });

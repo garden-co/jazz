@@ -6,9 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { testApp } from "../testing/index.js";
-import { Db } from "../runtime/db.js";
-import { earlyDb, earlyDbMethodKind, MAX_EARLY_WRITES } from "./early-db.js";
-import { createJazz, memory, files, sqlite, type Jazz } from "./index.js";
+import { createJazz, createJazzClient, memory, files, sqlite, type Jazz } from "./index.js";
 import type { AppPermissionsFile } from "./create-jazz.js";
 
 // `createJazz` at a module's top level: it opens nothing until first use,
@@ -40,100 +38,24 @@ async function tempDir(): Promise<string> {
   return join(dir, "store");
 }
 
+/** A client of `jazz`, closed after the test (before `jazz`, if it was made after it). */
+async function clientOf(jazz: Jazz, rules: AppPermissionsFile = permissions) {
+  const client = await createJazzClient({
+    app,
+    permissions: rules,
+    jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => client.close());
+  return client;
+}
+
 const as = (userId: string) => (_request: Request) => ({
   userId,
   expiresAt: Math.floor(Date.now() / 1000) + 3600,
 });
 
 describe("createJazz, opened on first use", () => {
-  it("opens nothing when called, and its db takes writes before the store opens", async () => {
-    const path = await tempDir();
-    const jazz = createJazz({ app, permissions, store: sqlite({ path, blobs: files() }) });
-    cleanups.push(() => jazz.close());
-    // Nothing on disk, and no app id yet.
-    await expect(readdir(path)).rejects.toThrow(/ENOENT/);
-    expect(() => jazz.appId).toThrow(/await jazz.ready\(\)/);
-    expect(jazz.basePath).toBe("/jazz");
-
-    // A write returns its row at once and applies as the store opens.
-    const owner = randomUUID();
-    const first = jazz.db.insert(app.todos, { title: "early", owner });
-    expect(first.value).toMatchObject({ title: "early", owner });
-    expect(first.value.id).toMatch(/^[0-9a-f-]{36}$/);
-    const second = jazz.db.insert(app.todos, { title: "next", owner }, { id: randomUUID() });
-    // Reads wait for the open, and see the writes made before it.
-    const rows = await jazz.db.all(app.todos.where({ owner }));
-    expect(rows.map((todo) => todo.title).sort()).toEqual(["early", "next"]);
-    expect(rows.find((todo) => todo.title === "next")?.id).toBe(second.value.id);
-    await expect(first.wait({ tier: "global" })).resolves.toEqual(first.value);
-    expect(jazz.appId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(await readdir(path)).toContain("app-id");
-
-    // Once open, the db is the backend's own.
-    const after = jazz.db.insert(app.todos, { title: "after", owner });
-    await after.wait({ tier: "global" });
-    expect(await jazz.db.one(app.todos.where({ id: after.value.id }))).toMatchObject({
-      title: "after",
-    });
-  }, 60_000);
-
-  it("queues updates, deletes and subscriptions made before the store opens", async () => {
-    const jazz = createJazz({ app, permissions, store: memory() });
-    cleanups.push(() => jazz.close());
-    const owner = randomUUID();
-    const seen: string[][] = [];
-    const stop = jazz.db.subscribe(app.todos.where({ owner }), (rows) =>
-      seen.push(rows.map((todo) => todo.title)),
-    );
-    const { value } = jazz.db.insert(app.todos, { title: "draft", owner });
-    const updated = jazz.db.update(app.todos, value.id, { title: "final" });
-    // Calls that answer at once can't before the store opens.
-    expect(() => jazz.db.getSyncStatus()).toThrow(/not available until the store has opened/);
-    await updated.wait({ tier: "global" });
-    expect(await jazz.db.one(app.todos.where({ id: value.id }))).toMatchObject({ title: "final" });
-    await expect.poll(() => seen.at(-1)).toEqual(["final"]);
-    stop();
-
-    const removed = jazz.db.delete(app.todos, value.id);
-    await removed.wait({ tier: "global" });
-    expect(await jazz.db.all(app.todos.where({ owner }))).toEqual([]);
-  }, 60_000);
-
-  it("knows how to treat every Db method before the store opens", () => {
-    // Methods only: reading a getter such as `encryption` off the bare
-    // prototype would run it without an instance.
-    const names = Object.getOwnPropertyNames(Db.prototype).filter(
-      (name) =>
-        name !== "constructor" &&
-        typeof Object.getOwnPropertyDescriptor(Db.prototype, name)?.value === "function",
-    );
-    const kinds = Object.fromEntries(names.map((name) => [name, earlyDbMethodKind(name)]));
-    // A new async Db method belongs in WAITS (early-db.ts), a new write in WRITES.
-    for (const name of ["insert", "restore", "update", "upsert", "delete"]) {
-      expect(kinds[name]).toBe("write");
-    }
-    for (const name of ["all", "one", "transaction", "waitForSync", "canInsert"]) {
-      expect(kinds[name]).toBe("waits");
-    }
-    // Internal to Db and its own callers, never reached through the early db.
-    const internal = new Set([
-      "inspectorAttachmentOptions",
-      "allFromInspectorAttachment",
-      "prefetchRuntimeQueries",
-      "ensureReady",
-      "allInternal",
-      "runTeardown",
-      "waitForOwnSync",
-    ]);
-    const asyncOnes = names.filter(
-      (name) =>
-        Reflect.get(Db.prototype, name)?.constructor?.name === "AsyncFunction" &&
-        kinds[name] !== "waits" &&
-        !internal.has(name),
-    );
-    expect(asyncOnes).toEqual([]);
-  });
-
   it("opens one core per store and process, and a later call swaps in its options", async () => {
     const path = await tempDir();
     const request = new Request("http://app.test/api");
@@ -162,26 +84,34 @@ describe("createJazz, opened on first use", () => {
     await expect(reloaded.accountFor(request)).resolves.toBe(bob);
     expect(bob).not.toBe(alice);
     expect(reloaded.appId).toBe(appId);
-    // The backend's own db moved to the new session and still works.
+    // A client opened on it reaches the same core.
+    const client = await clientOf(reloaded);
     const owner = randomUUID();
-    await reloaded.db.insert(app.todos, { title: "after reload", owner }).wait({ tier: "global" });
-    expect(await reloaded.db.all(app.todos.where({ owner }))).toHaveLength(1);
+    await client.db.insert(app.todos, { title: "after reload", owner }).wait({ tier: "global" });
+    expect(await client.db.all(app.todos.where({ owner }))).toHaveLength(1);
+    await client.close();
 
     // New permissions apply to the next use: the user may no longer insert.
     const noInserts = { format: 1, tables: { todos: { read: "owner = session.user" } } };
     const asBob = (store: ReturnType<typeof sqlite>, rules: AppPermissionsFile) =>
       createJazz({ app, permissions: rules, store, authenticate: as("bob") });
-    const insertAsBob = async (jazz: Jazz) =>
-      (await jazz.forReqUser(request))
-        .insert(app.todos, { title: "bob's", owner: bob! })
-        .wait({ tier: "global" });
-    await expect(
-      insertAsBob(asBob(sqlite({ path, blobs: files() }), permissions)),
-    ).resolves.toBeTruthy();
-    await expect(insertAsBob(asBob(sqlite({ path, blobs: files() }), noInserts))).rejects.toThrow();
-    await expect(
-      insertAsBob(asBob(sqlite({ path, blobs: files() }), permissions)),
-    ).resolves.toBeTruthy();
+    const insertAsBob = async (rules: AppPermissionsFile) => {
+      const jazz = asBob(sqlite({ path, blobs: files() }), rules);
+      const client = await createJazzClient({ app, permissions: rules, jazz });
+      try {
+        const session = await jazz.sessionFor(request);
+        return await (
+          await client.forUser(session!)
+        )
+          .insert(app.todos, { title: "bob's", owner: bob! })
+          .wait({ tier: "global" });
+      } finally {
+        await client.close();
+      }
+    };
+    await expect(insertAsBob(permissions)).resolves.toBeTruthy();
+    await expect(insertAsBob(noInserts)).rejects.toThrow();
+    await expect(insertAsBob(permissions)).resolves.toBeTruthy();
 
     // Settings that would need another core are refused while it is open.
     expect(() =>
@@ -197,28 +127,6 @@ describe("createJazz, opened on first use", () => {
     expect((await again.ready()).appId).toBe(appId);
   }, 60_000);
 
-  it("applies the writes made before a close, even one made while the store opens", async () => {
-    const path = await tempDir();
-    const jazz = createJazz({ app, permissions, store: sqlite({ path, blobs: files() }) });
-    const owner = randomUUID();
-    // Never waited for, and the close comes while the store is still opening.
-    const write = jazz.db.insert(app.todos, { title: "kept", owner });
-    const closing = jazz.close();
-    // From the close on, the db refuses at once.
-    expect(() => jazz.db.insert(app.todos, { title: "late", owner })).toThrow(/was closed/);
-    await closing;
-    await expect(jazz.ready()).rejects.toThrow(/was closed/);
-    // The close applied it to the backend's db before closing the store,
-    // rather than dropping it, and waited for it to reach the core.
-    await expect(write.txId).resolves.toBeTruthy();
-    // Reopened, the store has it.
-    const again = createJazz({ app, permissions, store: sqlite({ path, blobs: files() }) });
-    cleanups.push(() => again.close());
-    expect((await again.db.all(app.todos.where({ owner }))).map((todo) => todo.title)).toEqual([
-      "kept",
-    ]);
-  }, 60_000);
-
   it("opens the store once for concurrent first uses, and once more after a close", async () => {
     const path = await tempDir();
     const request = new Request("http://app.test/api");
@@ -228,11 +136,10 @@ describe("createJazz, opened on first use", () => {
       store: sqlite({ path, blobs: files() }),
       authenticate: as("a"),
     });
-    const owner = randomUUID();
     // Two cores on one directory would fail on its lock: these share one.
-    const [ready, rows, account, other] = await Promise.all([
+    const [ready, client, account, other] = await Promise.all([
       jazz.ready(),
-      jazz.db.all(app.todos.where({ owner })),
+      createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
       jazz.createAccountFor("a"),
       createJazz({
         app,
@@ -242,8 +149,10 @@ describe("createJazz, opened on first use", () => {
       }).ready(),
     ]);
     expect(other).toBe(ready);
-    expect(rows).toEqual([]);
+    expect(await client.db.all(app.todos.where({ owner: randomUUID() }))).toEqual([]);
     expect(account).toBeTruthy();
+    await expect(jazz.accountFor(request)).resolves.toBe(account);
+    await client.close();
     // A createJazz while the close runs waits for it, not for a held lock.
     const closing = jazz.close();
     const next = createJazz({ app, permissions, store: sqlite({ path, blobs: files() }) });
@@ -253,7 +162,7 @@ describe("createJazz, opened on first use", () => {
     expect(opened.appId).toBe(ready.appId);
   }, 60_000);
 
-  it("keeps the backend's session across a reload, and lets writes in flight finish", async () => {
+  it("keeps its clients working across a reload, and lets their writes in flight finish", async () => {
     const path = await tempDir();
     const request = new Request("http://app.test/api");
     const rules = () => ({
@@ -269,8 +178,9 @@ describe("createJazz, opened on first use", () => {
     cleanups.push(() => jazz.close());
     const owner = randomUUID();
     const user = await jazz.createAccountFor("a");
-    const userDb = await jazz.forReqUser(request);
-    const inFlight = jazz.db.insert(app.todos, { title: "in flight", owner });
+    const client = await clientOf(jazz, rules());
+    const userDb = await client.forUser((await jazz.sessionFor(request))!);
+    const inFlight = client.db.insert(app.todos, { title: "in flight", owner });
 
     // A hot reload rebuilds equal permissions: the same bundle, the same session.
     createJazz({
@@ -283,9 +193,9 @@ describe("createJazz, opened on first use", () => {
     await inFlight.wait({ tier: "global" });
     await userDb.insert(app.todos, { title: "same bundle", owner: user }).wait({ tier: "global" });
 
-    // Changed permissions publish another bundle: what the old session had
-    // in flight, and a db a request still holds, still finish.
-    const pending = jazz.db.insert(app.todos, { title: "across bundles", owner });
+    // Changed permissions publish another bundle: what the client had in
+    // flight, and a db a request still holds, still finish.
+    const pending = client.db.insert(app.todos, { title: "across bundles", owner });
     const changed = {
       format: 1,
       tables: {
@@ -306,23 +216,18 @@ describe("createJazz, opened on first use", () => {
     await pending.wait({ tier: "global" });
     await userDb.insert(app.todos, { title: "old bundle", owner: user }).wait({ tier: "global" });
     expect(
-      (await jazz.db.all(app.todos.where({ owner }))).map((todo) => todo.title).sort(),
+      (await client.db.all(app.todos.where({ owner }))).map((todo) => todo.title).sort(),
     ).toEqual(["across bundles", "in flight"]);
+    // A new user's db on the old bundle is refused: the client must open
+    // with the permissions the Jazz publishes now.
+    await expect(client.forUser("a")).rejects.toThrow(/bundle_mismatch|not the ones/);
+    const current = await clientOf(jazz, changed);
+    await (
+      await current.forUser("a")
+    )
+      .insert(app.todos, { title: "new bundle", owner: user })
+      .wait({ tier: "global" });
   }, 60_000);
-
-  it("holds a bounded number of writes before the store opens", () => {
-    const early = earlyDb(
-      () => new Promise<never>(() => {}),
-      () => undefined,
-    );
-    for (let i = 0; i < MAX_EARLY_WRITES; i++) {
-      early.db.insert(app.todos, { title: `${i}`, owner: randomUUID() });
-    }
-    expect(() => early.db.insert(app.todos, { title: "one more", owner: randomUUID() })).toThrow(
-      /writes are already waiting for the store to open/,
-    );
-    early.abandon(new Error("test over"));
-  });
 
   it("keeps memory stores apart, and retries an open that failed after a backoff", async () => {
     const one = createJazz({ app, permissions, store: memory() });
@@ -340,8 +245,7 @@ describe("createJazz, opened on first use", () => {
     const jazz = createJazz({ app, permissions, store });
     cleanups.push(() => jazz.close());
     await expect(jazz.ready()).rejects.toThrow(failure.message);
-    const write = jazz.db.insert(app.todos, { title: "lost", owner: randomUUID() });
-    await expect(write.wait({ tier: "local" })).rejects.toThrow(failure.message);
+    await expect(createJazzClient({ app, permissions, jazz })).rejects.toThrow(failure.message);
     await expect(jazz.ready()).rejects.toThrow(failure.message);
     expect(open).toHaveBeenCalledTimes(1);
     later(2_000);

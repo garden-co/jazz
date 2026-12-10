@@ -14,7 +14,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startLocalJazzServer } from "../dev/dev-server.js";
 import { fetchFor } from "../runtime/in-process-transport.js";
-import { createJazz, files, memory, remote, s3, vercel, vercelBlob } from "./index.js";
+import {
+  createJazz,
+  createJazzClient,
+  files,
+  memory,
+  remote,
+  s3,
+  vercel,
+  vercelBlob,
+  type Jazz,
+} from "./index.js";
 import { HANDSHAKE_TIMEOUT_MS } from "../runtime/native-runtime/websocket.js";
 import {
   newerVersion,
@@ -44,6 +54,13 @@ import {
 } from "./fixtures/vercel-store.js";
 
 runCleanupsAfterEach();
+
+/** The backend's own database: a client of `jazz`, closed before it (or by the test). */
+async function backendClient(jazz: Jazz) {
+  const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client;
+}
 
 describe("vercel() store", () => {
   it.each([
@@ -172,7 +189,8 @@ describe("vercel() store", () => {
     };
     const text = "on the Drive ".repeat(30000);
     const first = await start();
-    const row = await first.jazz.db.insert(app.notes, { text }).wait({ tier: "global" });
+    const firstClient = await backendClient(first.jazz);
+    const row = await firstClient.db.insert(app.notes, { text }).wait({ tier: "global" });
     await expect
       .poll(
         async () =>
@@ -182,10 +200,13 @@ describe("vercel() store", () => {
         { timeout: 20000 },
       )
       .toBe(true);
+    await firstClient.close();
     await first.jazz.close();
     await first.stop();
     const next = await start();
-    expect((await next.jazz.db.all(app.notes.where({ id: row.id })))[0]?.text).toBe(text);
+    expect(
+      (await (await backendClient(next.jazz)).db.all(app.notes.where({ id: row.id })))[0]?.text,
+    ).toBe(text);
   }, 60000);
 
   it("creates the app's Sandbox and Drive on first use and serves through it", async () => {
@@ -228,9 +249,11 @@ describe("vercel() store", () => {
     );
 
     // The backend's own database reaches the core in the Sandbox.
-    const row = await jazz.db.insert(app.notes, { text: "on vercel" }).wait({ tier: "global" });
+    const client = await backendClient(jazz);
+    const row = await client.db.insert(app.notes, { text: "on vercel" }).wait({ tier: "global" });
     // Another function instance (here: after this one's Jazz closed, or the
     // same Jazz would answer) reaches the same core and its data.
+    await client.close();
     await jazz.close();
     const again = await createJazz({
       app,
@@ -244,7 +267,7 @@ describe("vercel() store", () => {
       }),
     }).ready();
     cleanups.push(() => again.close());
-    const seen = await again.db.all(app.notes.where({ id: row.id }));
+    const seen = await (await backendClient(again)).db.all(app.notes.where({ id: row.id }));
     expect(seen.map((note) => note.text)).toEqual(["on vercel"]);
   }, 60_000);
 
@@ -746,7 +769,8 @@ describe("vercel() store", () => {
       }),
     }).ready();
     cleanups.push(() => jazz.close());
-    const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
+    const client = await backendClient(jazz);
+    const row = await client.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
 
     // Each restart: the core stops under the backend's live session. While
     // it is down, connections to its address hang for a moment and then
@@ -778,7 +802,7 @@ describe("vercel() store", () => {
         restarting ??= router.up();
       };
       await sleep(300);
-      const seen = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+      const seen = await client.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
       expect(seen.map((note) => note.text)).toEqual(["kept"]);
       await restarting;
     }
@@ -828,7 +852,8 @@ describe("vercel() store", () => {
       }),
     }).ready();
     cleanups.push(() => jazz.close());
-    const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
+    const client = await backendClient(jazz);
+    const row = await client.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
 
     // The Sandbox stops under the backend's live session, and resuming it
     // takes longer than the handshake timeout and its confirmation (11 s),
@@ -844,7 +869,7 @@ describe("vercel() store", () => {
     for (const socket of passing) socket.destroy();
     fake.calls.length = 0;
 
-    const seen = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+    const seen = await client.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
     expect(seen.map((note) => note.text)).toEqual(["kept"]);
     expect(fake.calls.filter((call) => !call.startsWith("extend"))).toEqual([
       "resume jazz-prj-test-production",
@@ -1017,7 +1042,11 @@ describe("vercel() store", () => {
       }),
     }).ready();
     cleanups.push(() => jazz.close());
-    await jazz.db.insert(app.notes, { text: "local" }).wait({ tier: "global" });
+    await (
+      await backendClient(jazz)
+    ).db
+      .insert(app.notes, { text: "local" })
+      .wait({ tier: "global" });
     expect(fake.calls).toEqual([]);
   }, 60_000);
 

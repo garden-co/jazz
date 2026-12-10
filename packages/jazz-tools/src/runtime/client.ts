@@ -1310,33 +1310,24 @@ export class JazzClient {
     this.serverDemanded();
   }
 
-  /**
-   * @internal Whether the app still holds work on this client: a live
-   * subscription, a transaction not yet committed or rolled back, or a
-   * committed write the server hasn't accepted or rejected yet. A backend
-   * that closes when idle (`jazzBackend`) stays open while it does.
-   */
-  holdsLiveWork(): boolean {
-    return (
-      this.activeSubscriptionReleases.size > 0 ||
-      this.transactionPreparations.size > 0 ||
-      (this.runtime.uploadStatus?.().pending ?? 0) > 0
-    );
-  }
-
   /** Reads at the remote tier under way on this client (see {@link readingFromServer}). */
   private serverReads = 0;
   private readonly serverDemandListeners = new Set<() => void>();
 
   /**
-   * @internal Whether work on this client needs its server now: what
-   * {@link holdsLiveWork} counts (subscriptions, open transactions, writes
-   * the server hasn't decided yet), or a read at the remote tier under way.
-   * A backend's link to a core that wakes on demand (`vercel()`) reconnects
-   * only while this holds; a backend that closes when idle stays open.
+   * @internal Whether work on this client needs its server now: a live
+   * subscription, a transaction not yet committed or rolled back, a
+   * committed write the server hasn't accepted or rejected yet, or a read at
+   * the remote tier under way. A backend's link to a core that wakes on
+   * demand (`vercel()`) reconnects only while this holds.
    */
   needsServer(): boolean {
-    return this.serverReads > 0 || this.holdsLiveWork();
+    return (
+      this.serverReads > 0 ||
+      this.activeSubscriptionReleases.size > 0 ||
+      this.transactionPreparations.size > 0 ||
+      (this.runtime.uploadStatus?.().pending ?? 0) > 0
+    );
   }
 
   /**

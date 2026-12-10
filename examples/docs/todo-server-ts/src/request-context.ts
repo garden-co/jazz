@@ -1,7 +1,13 @@
-import type { Jazz } from "jazz-tools/backend";
+import type { BackendClientSession, Jazz } from "jazz-tools/backend";
 import { app as schemaApp } from "../jazz.generated.js";
 
 declare const jazz: Jazz;
+// createJazzClient({ app, permissions, jazz, driver: { type: "memory" } })
+declare const client: BackendClientSession;
+
+function signedOut(): Response {
+  return Response.json({ error: "Sign in first" }, { status: 401 });
+}
 
 function queryError(): Response {
   return Response.json({ error: "Failed to query todos" }, { status: 500 });
@@ -10,7 +16,9 @@ function queryError(): Response {
 // #region backend-request-handler-ts
 export async function listTodosForRequester(request: Request): Promise<Response> {
   try {
-    const requester = await jazz.forReqUser(request);
+    const session = await jazz.sessionFor(request);
+    if (!session) return signedOut();
+    const requester = await client.forUser(session);
     const rows = await requester.all(schemaApp.todos.where({ done: true }));
     return Response.json(rows);
   } catch {
@@ -22,7 +30,9 @@ export async function listTodosForRequester(request: Request): Promise<Response>
 // #region permissions-simple-ts
 export async function listTodosWithSimplePolicy(request: Request): Promise<Response> {
   try {
-    const requester = await jazz.forReqUser(request);
+    const session = await jazz.sessionFor(request);
+    if (!session) return signedOut();
+    const requester = await client.forUser(session);
     const rows = await requester.all(schemaApp.todos.where({ done: false }));
     return Response.json(rows);
   } catch {
@@ -37,7 +47,9 @@ export async function listTodosWithInheritedPolicy(
   projectId: string,
 ): Promise<Response> {
   try {
-    const requester = await jazz.forReqUser(request);
+    const session = await jazz.sessionFor(request);
+    if (!session) return signedOut();
+    const requester = await client.forUser(session);
     const rows = await requester.all(schemaApp.todos.where({ projectId }));
     return Response.json(rows);
   } catch {
@@ -48,10 +60,12 @@ export async function listTodosWithInheritedPolicy(
 
 // #region backend-attribution-ts
 export async function createAttributedHandles(request: Request) {
+  const session = await jazz.sessionFor(request);
+  if (!session) throw new Error("Sign in first");
   return {
-    backendDb: jazz.db,
-    requesterDb: await jazz.forReqUser(request),
-    attributedRequestDb: await jazz.withAttribution(request),
+    backendDb: client.db,
+    requesterDb: await client.forUser(session),
+    attributedRequestDb: client.withAttribution(session),
   };
 }
 // #endregion backend-attribution-ts

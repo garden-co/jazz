@@ -56,11 +56,11 @@ authenticate: async (request) => {
 },
 ```
 
-`auth.ts` stores Better Auth's own tables in Jazz with the adapter, through the backend's `jazz.db`:
+`auth.ts` stores Better Auth's own tables in Jazz with the adapter, through the backend's own client of its Jazz (`jazzClient()` in `jazz.server.ts`, `createJazzClient({ app, permissions, jazz })`):
 
 ```ts
 betterAuth({
-  database: jazzAdapter({ db: async () => (await jazz()).db, schema: app.wasmSchema }),
+  database: jazzAdapter({ db: async () => (await jazzClient()).db, schema: app.wasmSchema }),
   emailAndPassword: { enabled: true, autoSignIn: true, minPasswordLength: 1 },
   plugins: [admin({ adminRoles: ["admin"], defaultRole: "member" }), nextCookies()],
 });
@@ -68,7 +68,7 @@ betterAuth({
 
 Better Auth's tables (`better_auth_*`) are declared in `jazz.app.json` beside the chat's own, and
 `jazz.permissions.json` denies every operation on them, so ordinary clients cannot read or mutate
-authentication rows; `jazz.db` acts with backend authority.
+authentication rows; the client's `db` acts with backend authority.
 
 ### Client: `app/page.tsx`
 

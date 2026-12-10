@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { testApp } from "../testing/index.js";
 import {
   createJazz,
+  createJazzClient,
   memory,
   files,
   sqlite,
@@ -149,6 +150,25 @@ async function refused(
   return { status: answered.status, ...(await answered.json()) };
 }
 
+/**
+ * The database of a client of `jazz` in this process (backend authority),
+ * closed after the test, before `jazz`.
+ */
+async function backendDb(
+  jazz: Jazz,
+  appInput: Parameters<typeof createJazz>[0]["app"] = app,
+  rules: Parameters<typeof createJazz>[0]["permissions"] = permissions,
+) {
+  const client = await createJazzClient({
+    app: appInput,
+    permissions: rules,
+    jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => client.close());
+  return client.db;
+}
+
 async function accountOf(jazz: Jazz, userId: string): Promise<string> {
   return jazz.createAccountFor(userId);
 }
@@ -157,17 +177,18 @@ async function accountOf(jazz: Jazz, userId: string): Promise<string> {
 async function seed(jazz: Jazz) {
   const alice = await accountOf(jazz, "alice");
   const bob = await accountOf(jazz, "bob");
-  const a = await jazz.db
+  const db = await backendDb(jazz);
+  const a = await db
     .insert(app.todos, {
       title: "alice's",
       owner: alice,
       secretNote: "a-secret",
     })
     .wait({ tier: "global" });
-  const b = await jazz.db
+  const b = await db
     .insert(app.todos, { title: "bob's", owner: bob, secretNote: "b-secret" })
     .wait({ tier: "global" });
-  await jazz.db.insert(app.notes, { body: "hidden from everyone" }).wait({ tier: "global" });
+  await db.insert(app.notes, { body: "hidden from everyone" }).wait({ tier: "global" });
   return { alice, bob, aliceTodo: a.id, bobTodo: b.id };
 }
 
@@ -631,7 +652,7 @@ describe("Inspector writes", () => {
       ),
     );
     expect(done.ids).toHaveLength(2);
-    const titles = (await jazz.db.all(app.todos)).map((todo) => todo.title).sort();
+    const titles = (await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title).sort();
     expect(titles).toEqual(["added", "alice's", "fixed"]);
     await ok(
       api(
@@ -640,10 +661,9 @@ describe("Inspector writes", () => {
         STAFF_WRITER,
       ),
     );
-    expect((await jazz.db.all(app.todos)).map((todo) => todo.title).sort()).toEqual([
-      "added",
-      "alice's",
-    ]);
+    expect((await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title).sort()).toEqual(
+      ["added", "alice's"],
+    );
     expect(events.filter((event) => event.op === "write" && !event.error)).toEqual([
       expect.objectContaining({
         by: "ops@example.com",
@@ -1253,7 +1273,9 @@ describe("Viewing as a user whose permissions read claims", () => {
     cleanups.push(() => jazz.close());
     const worker = await accountOf(jazz, "worker");
     await accountOf(jazz, "manager");
-    await jazz.db
+    await (
+      await backendDb(jazz, claimsApp, claimsPermissions)
+    )
       .insert(claimsApp.expenses, { title: "the worker's", owner: worker })
       .wait({ tier: "global" });
     return { jazz, worker };
@@ -1352,7 +1374,8 @@ describe("Large values through the Inspector (#5202)", () => {
     });
     cleanups.push(() => jazz.close());
     const data = new Uint8Array(600 * 1024).map((_, index) => index % 251);
-    const { id } = await jazz.db
+    const db = await backendDb(jazz, filesApp, filesPermissions);
+    const { id } = await db
       .insert(filesApp.files, { name: "photo.jpg", data })
       .wait({ tier: "global" });
 
@@ -1423,16 +1446,13 @@ describe("explain through an inherited clause", () => {
     cleanups.push(() => jazz.close());
     const alice = await accountOf(jazz, "alice");
     const bob = await accountOf(jazz, "bob");
-    const mine = await jazz.db
-      .insert(nestedApp.projects, { owner: alice })
-      .wait({ tier: "global" });
-    const theirs = await jazz.db
-      .insert(nestedApp.projects, { owner: bob })
-      .wait({ tier: "global" });
-    await jazz.db
+    const db = await backendDb(jazz, nestedApp, nestedPermissions);
+    const mine = await db.insert(nestedApp.projects, { owner: alice }).wait({ tier: "global" });
+    const theirs = await db.insert(nestedApp.projects, { owner: bob }).wait({ tier: "global" });
+    await db
       .insert(nestedApp.tasks, { title: "mine", projectId: mine.id })
       .wait({ tier: "global" });
-    await jazz.db
+    await db
       .insert(nestedApp.tasks, { title: "theirs", projectId: theirs.id })
       .wait({ tier: "global" });
 

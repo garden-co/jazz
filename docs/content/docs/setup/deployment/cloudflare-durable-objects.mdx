@@ -4,9 +4,9 @@ description: "Learn how to run your backend and your app's Jazz core in one Clou
 languageTabs: main-backend
 ---
 
-Your whole app runs in one Worker. Your backend serves your routes and signs users in; your app's
-core (the part of Jazz that stores and syncs its data) runs in a Durable Object of the same Worker.
-Browsers talk only to your Worker. There are no secrets to set.
+Your whole app runs in one Worker. The Worker serves your routes, signs users in and relays
+browsers' sync; your app's core (the part of Jazz that stores and syncs its data) runs in a Durable
+Object of the same Worker. Browsers talk only to your Worker. There are no secrets to set.
 
 This page sets up your **main backend**: the backend that runs `createJazz`, serves sync to your
 browsers and apps, and decides who each user is. Other trusted machines reach Jazz through it as
@@ -28,7 +28,7 @@ no encryption keys. See [Encryption limits](/docs/e2ee/limits).
 
 ```ts title="src/worker.ts"
 import { Hono } from "hono";
-import { createJazz, durableObjects } from "jazz-tools/backend";
+import { createJazz, createJazzClient, durableObjects } from "jazz-tools/backend";
 import { r2 } from "jazz-tools/durable-object";
 import { jazzWorker } from "jazz-tools/cloudflare";
 import { app } from "./jazz.generated";
@@ -45,7 +45,18 @@ const worker = jazzWorker(
       authenticate: async (request) => null,
     });
     // Your own routes. Requests under /jazz (sync and sign-in) are Jazz's.
-    const routes = new Hono().get("/api/todos", async (c) => c.json(await jazz.db.all(app.todos)));
+    const routes = new Hono().get("/api/todos", async (c) => {
+      const session = await jazz.sessionFor(c.req.raw);
+      if (!session) return c.json({ error: "signed out" }, 401);
+      // A client per request: in a Worker, nothing a request opens may outlive it.
+      const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+      try {
+        const db = await client.forUser(session);
+        return c.json(await db.all(app.todos));
+      } finally {
+        await client.close();
+      }
+    });
     return { jazz, fetch: routes.fetch };
   },
   { blobs: (env) => r2(env.JAZZ_BLOBS) },
@@ -54,6 +65,10 @@ const worker = jazzWorker(
 export const { JazzCore, JazzBackend } = worker;
 export default worker;
 ```
+
+The function you pass to `jazzWorker` runs once per Worker isolate, and its Jazz serves every
+request that isolate takes. Open a client inside each route that needs one, as above, and close it
+before the route answers: Cloudflare doesn't let one request use what another opened.
 
 <include>../../../partials/main-backend-config.mdx</include>
 
@@ -114,25 +129,24 @@ explicit `prefix` if you override it. Vercel Blob does not document atomic
 first creation when two cores claim the same custom prefix simultaneously. As with R2, the core claims the prefix,
 keeps chunks in SQLite until their uploads succeed, and checks their hashes on read.
 
-## WebSocket hibernation
+## What you're billed for
 
-Every browser's sync socket passes through the backend object, which stays awake (and billed for
-duration) while any browser tab is open. Awake around the clock, one object bills about 10,800 GB-s
-a day (128 MB for 86,400 seconds), against the Free plan's 13,000 GB-s a day.
+Each browser's sync socket is relayed by the Worker, inside the request that opened it. Workers bill
+the CPU time that relaying takes, not the time a socket stays open, so an open, quiet tab costs
+almost nothing.
 
-Once no browser is connected, no request is running, and your code holds no subscription or open
-transaction on `jazz.db`, the backend object closes its Jazz after 30 seconds, including its own
-socket to the core, so Cloudflare can evict it and stops billing it. The next request opens a new
-Jazz with the function you pass to `jazzWorker`: create the Jazz, and anything that uses it, inside
-that function.
-
-The core can hibernate even while your backend's socket to it is open: give the store `lifecycle: "hibernate"`. On wake, the core restores
-live query watches, and each subscription sends its full current result on its first matching
-change.
+Give the core `lifecycle: "hibernate"` so that it sleeps between messages, too, even with browsers
+connected; Durable Objects bill for the time they're awake. On wake, the core restores live query
+watches, and each subscription sends its full current result on its first matching change.
 
 ```ts
 store: durableObjects({ binding: env.JAZZ, lifecycle: "hibernate" }),
 ```
+
+The `JazzBackend` object serves only the HTTP stream, which Jazz falls back to for browsers whose
+network blocks WebSockets: a stream's requests all have to reach the instance that opened it, which
+a Worker's requests don't. The object is awake, and billed, while a stream is open, and isn't
+otherwise.
 
 ## What a Durable Object core doesn't do yet
 

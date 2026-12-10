@@ -198,7 +198,8 @@ pub(crate) async fn connect(
 }
 
 /// The session `user_id` is acted for with (`backend/user-session`): the
-/// account the main backend's `forReqUser` would act as. Never creates one.
+/// account `client.forUser(await jazz.sessionFor(request))` would act as on the
+/// main backend. Never creates one.
 async fn user_session(link: &BackendClientLink, user_id: &str, claims: Value) -> Result<Session> {
     let bearer = token(&link.credential, TokenReason::Renew).await?;
     let response = http()?

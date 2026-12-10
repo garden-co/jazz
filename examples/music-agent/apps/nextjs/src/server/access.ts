@@ -2,7 +2,7 @@ import "server-only";
 import type { AccountAuthError, Db } from "jazz-tools";
 import { app } from "@/jazz.generated";
 import { auth } from "@/src/lib/auth";
-import { backendJazzClient } from "@/src/lib/backend-jazz-client";
+import { backendJazz, backendJazzClient } from "@/src/lib/backend-jazz-client";
 
 export class AccessError extends Error {
   constructor(
@@ -22,10 +22,12 @@ export class AccessError extends Error {
 export async function userDb(request: Request): Promise<Db> {
   const session = await auth.api.getSession({ headers: request.headers }).catch(() => null);
   if (!session?.user) throw new AccessError("sign in required", 401);
-  const jazz = await backendJazzClient();
   try {
-    return await jazz.forReqUser(request);
+    const user = await (await backendJazz()).sessionFor(request);
+    if (!user) throw new AccessError("sign in required", 401);
+    return await (await backendJazzClient()).forUser(user);
   } catch (error) {
+    if (error instanceof AccessError) throw error;
     const code = accountAuthErrorCode(error);
     // Only the account registry's answer about this user is an auth failure.
     // A registry that can't be reached is a server problem; anything else

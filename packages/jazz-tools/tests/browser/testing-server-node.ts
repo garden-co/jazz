@@ -12,6 +12,8 @@ import { bindApp, type BoundApp } from "../../src/typed-app.js";
 import { resolveSchemaSource } from "../../src/schema-source.js";
 import type { TestPermissionsFile } from "../../src/testing/test-app.js";
 import { loadBackendApp } from "../../src/dev/codegen-napi.js";
+import { createJazzClient } from "../../src/backend/index.js";
+import type { AppPermissionsFile } from "../../src/backend/create-jazz.js";
 import type { LoadedDeployment } from "../../src/dev/catalogue.js";
 import {
   createTransportControl,
@@ -24,6 +26,8 @@ interface StartedJazzServer {
   front?: TestJazz;
   /** The schema the app backend runs (from its latest `jazzAppFront`). */
   frontSchema?: WasmSchema;
+  /** The `jazz.permissions.json` the app backend runs (from its latest `jazzAppFront`). */
+  frontPermissions?: AppPermissionsFile;
   appId: string;
   serverUrl: string;
   adminSecret: string;
@@ -186,15 +190,17 @@ export async function jazzAppFront(
   const started = found[1];
   const port = started.front ? Number(new URL(started.front.url).port) : undefined;
   await started.front?.stop();
+  const permissions = { format: 1, ...app.permissions };
   started.front = await startTestJazz({
     app: schema,
-    permissions: { format: 1, ...app.permissions },
+    permissions,
     core: started.server,
     port,
     // The test page is served from the browser runner's own origin.
     jazz: { allowedOrigins: [app.pageOrigin] },
   });
   started.frontSchema = schema;
+  started.frontPermissions = permissions;
   return started.front.url;
 }
 
@@ -209,7 +215,12 @@ export async function jazzAppBackendInsert(
   row: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const started = (await startedFor(frontUrl))?.[1];
-  if (!started?.front || started.front.url !== frontUrl || !started.frontSchema)
+  if (
+    !started?.front ||
+    started.front.url !== frontUrl ||
+    !started.frontSchema ||
+    !started.frontPermissions
+  )
     throw new Error(`No Jazz app backend is running at ${frontUrl}`);
   const proxy = {
     _table: table,
@@ -217,7 +228,18 @@ export async function jazzAppBackendInsert(
     _rowType: {} as Record<string, unknown>,
     _initType: {} as Record<string, unknown>,
   };
-  return started.front.jazz.db.insert(proxy, row).wait({ tier: "global" });
+  // A client of the app's Jazz for this one write, as a server route opens one.
+  const client = await createJazzClient({
+    app: started.frontSchema,
+    permissions: started.frontPermissions,
+    jazz: started.front.jazz,
+    driver: { type: "memory" },
+  });
+  try {
+    return await client.db.insert(proxy, row).wait({ tier: "global" });
+  } finally {
+    await client.close();
+  }
 }
 
 /** Sign `userId` in to the app backend at `frontUrl`: their own origin's `/jazz` URL. */

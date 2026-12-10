@@ -103,7 +103,7 @@ the `error` view again, so you can hand it straight to a button.
 
     In SvelteKit, render the provider only in the browser (`{#if browser}` from `$app/environment`)
     and load server-rendered data in `+page.server.ts` with
-    [`jazz.forReqUser`](/docs/setup/deployment/own-server#user-scoped-use). For production builds,
+    [`client.forUser(await jazz.sessionFor(request))`](/docs/setup/deployment/own-server#user-scoped-use). For production builds,
     add `ssr: { external: ["jazz-napi"] }` to `vite.config.ts` so Vite doesn't bundle Jazz's native
     module. Behind a proxy that terminates TLS, set `adapter-node`'s `PROTOCOL_HEADER` (for example
     `x-forwarded-proto`), or Jazz sees `http://` and refuses sign-in as an origin it doesn't allow.

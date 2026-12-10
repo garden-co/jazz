@@ -678,14 +678,15 @@ it reconnects.
 `onMutationError` returns an unsubscribe function. Without a listener, Jazz logs the rejection and
 keeps it so that a listener registered later can receive it.
 
-On a server, `jazz.db`, `jazz.forReqUser()` and `jazz.withAttribution()` from one `createJazz`
-share one runtime, but each rejection goes only to the `Db` that made the write. `jazz.db` and other
+On a server, `client.db`, `client.forUser()` and `client.withAttribution()` from one client of your
+Jazz (`createJazzClient({ jazz })`) share one runtime, but each rejection goes only to the `Db` that
+made the write. `client.db` and other
 backend-wide `Db`s, which all write as the backend, share theirs. A per-request handler never sees
 another user's rejection, even one from another request by the same user, so it can forward what it
 gets to its requester. Rejections Jazz can't trace to the `Db`
-that made them go only to `jazz.db`: writes made while no listener was registered anywhere, and writes
+that made them go only to `client.db`: writes made while no listener was registered anywhere, and writes
 that were still in flight when the process stopped and are settled on restart. Those that arrive before
-`jazz.db` has a listener wait for its first one. Jazz keeps up to 256 of them and reports how many it
+`client.db` has a listener wait for its first one. Jazz keeps up to 256 of them and reports how many it
 dropped beyond that. A dropped or
-shut-down `Db` releases its listeners, so register long-lived listeners on `jazz.db`: a listener on a
+shut-down `Db` releases its listeners, so register long-lived listeners on `client.db`: a listener on a
 per-request `Db` stops firing once that `Db` is garbage-collected.

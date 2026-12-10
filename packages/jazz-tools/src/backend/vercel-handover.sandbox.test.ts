@@ -29,7 +29,7 @@ import {
   generationName,
   movedFile,
 } from "./vercel-handover.js";
-import { createJazz, vercel } from "./index.js";
+import { createJazz, createJazzClient, vercel } from "./index.js";
 import { app, permissions } from "./fixtures/vercel-store.js";
 import {
   FORWARDER_VERSION_PREFIX,
@@ -74,7 +74,7 @@ db.close();
 
 /** Another function instance of the same app: writes through its own vercel() store. */
 const FOLLOWER = String.raw`
-import { createJazz, vercel } from "jazz-tools/backend";
+import { createJazz, createJazzClient, vercel } from "jazz-tools/backend";
 import { testApp } from "jazz-tools/testing";
 const app = testApp({ tables: { notes: { columns: { text: "string" } } } });
 const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
@@ -96,13 +96,14 @@ const jazz = await createJazz({
     sdk,
   }),
 }).ready();
+const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
 let stop = false;
 process.on("SIGTERM", () => { stop = true; });
 const loop = async (by) => {
   let n = 0;
   while (!stop) {
     try {
-      const row = await jazz.db.insert(app.notes, { text: by + "-" + n++ }).wait({ tier: "global" });
+      const row = await client.db.insert(app.notes, { text: by + "-" + n++ }).wait({ tier: "global" });
       console.log(JSON.stringify({ at: Date.now(), id: row.id, by }));
     } catch (error) {
       console.log(JSON.stringify({ at: Date.now(), by, failure: String(error) }));
@@ -111,6 +112,7 @@ const loop = async (by) => {
   }
 };
 await Promise.all([loop("b1"), loop("b2")]);
+await client.close();
 await jazz.close();
 process.exit(0);
 `;
@@ -400,6 +402,12 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         permissions,
         store: store(1),
       }).ready();
+      const rotatingClient = await createJazzClient({
+        app,
+        permissions,
+        jazz: rotating,
+        driver: { type: "memory" },
+      });
       const follower = spawn(process.execPath, ["--input-type=module", "-e", FOLLOWER], {
         cwd: process.cwd(),
         env: {
@@ -421,11 +429,11 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         const acked: Array<{ at: number; id: string; by: string }> = [];
         const failures: string[] = [];
         let stop = false;
-        const writer = async (jazz: typeof rotating, by: string) => {
+        const writer = async (client: typeof rotatingClient, by: string) => {
           let n = 0;
           while (!stop) {
             try {
-              const row = await jazz.db
+              const row = await client.db
                 .insert(app.notes, { text: `${by}-${n++}` })
                 .wait({ tier: "global" });
               acked.push({ at: Date.now(), id: row.id, by });
@@ -435,7 +443,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
             }
           }
         };
-        const writers = [writer(rotating, "a1"), writer(rotating, "a2")];
+        const writers = [writer(rotatingClient, "a1"), writer(rotatingClient, "a2")];
         const deadline = Date.now() + 6 * 60_000;
         let committedAt: number | undefined;
         for (;;) {
@@ -464,7 +472,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           else acked.push({ at: entry.at, id: entry.id!, by: entry.by });
         }
         // Every acknowledged write reads back, from either instance.
-        const rows = await rotating.db.all(app.notes, { tier: "remote" });
+        const rows = await rotatingClient.db.all(app.notes, { tier: "remote" });
         const ids = new Set(rows.map((row: { id: string }) => row.id));
         const missing = acked.filter((a) => !ids.has(a.id));
         // Writes resumed after the commit on both instances.
@@ -489,6 +497,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
       } finally {
         console.info = info;
         console.warn = warn;
+        await rotatingClient.close({ timeoutMs: 0 }).catch(() => {});
         await rotating.close().catch(() => {});
         follower.kill("SIGKILL");
       }

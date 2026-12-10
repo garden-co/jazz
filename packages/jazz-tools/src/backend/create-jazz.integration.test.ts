@@ -37,8 +37,9 @@ import {
   createJazz,
   createJazzClient,
   files,
+  isNoJazzAccountError,
+  NoJazzAccountError,
   fromJWT,
-  isRequestAuthenticationError,
   memory,
   remote,
   s3,
@@ -47,7 +48,6 @@ import {
   vercelBlob,
   type Jazz,
   type JazzProvider,
-  type RequestAuthenticationError,
   type WsLikeSocket,
 } from "./index.js";
 import { localFirstAccountId } from "../accounts/local-first.js";
@@ -81,6 +81,31 @@ import {
 import { closedLoopbackPort } from "./fixtures/ports.js";
 
 runCleanupsAfterEach();
+
+type HostedClientInput = Parameters<typeof createJazzClient>[0];
+
+/** A client of `jazz` with backend authority, closed after the test (before `jazz`, if made after it). */
+async function clientOf(
+  jazz: Jazz,
+  schema: HostedClientInput["app"] = app,
+  rules: HostedClientInput["permissions"] = permissions,
+) {
+  const client = await createJazzClient({
+    app: schema,
+    permissions: rules,
+    jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => client.close());
+  return client;
+}
+
+/** `request`'s session, for a test that knows someone signed in. */
+async function sessionOf(jazz: Jazz, request: Request) {
+  const session = await jazz.sessionFor(request);
+  if (!session) throw new Error("expected a signed-in request");
+  return session;
+}
 
 describe("createJazz", () => {
   it("serves sync and sign-in from the app's backend with permissions from code", async () => {
@@ -154,24 +179,28 @@ describe("createJazz", () => {
       .insert(app.todos, { title: "from alice", owner: alice.session!.user! })
       .wait({ tier: "global" });
 
-    // The backend's own db sees the row; a request scope sees only its user's rows.
-    const seen = await jazz.db.all(app.todos.where({ id: row.id }));
+    // A client of the Jazz sees the row with backend authority; a user's
+    // scope sees only that user's rows.
+    const client = await clientOf(jazz);
+    const seen = await client.db.all(app.todos.where({ id: row.id }));
     expect(seen.map((todo) => todo.title)).toEqual(["from alice"]);
-    // Bob never signed in: looking him up or acting as him makes no account.
+    // Bob never signed in: looking him up or asking who he is makes no account.
     const bobRequest = () => new Request("http://app/x", { headers: { "x-test-user": "bob" } });
     await expect(jazz.accountFor(bobRequest())).resolves.toBeNull();
-    await expect(jazz.forReqUser(bobRequest())).rejects.toMatchObject({
+    await expect(jazz.sessionFor(bobRequest())).rejects.toMatchObject({
       name: "NoJazzAccountError",
       code: "no_account",
       userId: "bob",
     });
-    await expect(jazz.withAttribution(bobRequest())).rejects.toMatchObject({ code: "no_account" });
+    await expect(client.forUser("bob")).rejects.toMatchObject({ code: "no_account" });
     await expect(jazz.accountFor(bobRequest())).resolves.toBeNull();
     // The backend creates his account on purpose, and then acts as him.
     const bobAccount = await jazz.createAccountFor("bob");
     await expect(jazz.createAccountFor("bob")).resolves.toBe(bobAccount);
     await expect(jazz.accountFor(bobRequest())).resolves.toBe(bobAccount);
-    const asBob = await jazz.forReqUser(bobRequest());
+    const bob = await sessionOf(jazz, bobRequest());
+    expect(bob).toMatchObject({ userId: "bob", account: bobAccount, deviceAccount: false });
+    const asBob = await client.forUser(bob);
     expect(await asBob.all(app.todos)).toEqual([]);
     // API routes can name the request's account without a client credential.
     await expect(
@@ -179,13 +208,13 @@ describe("createJazz", () => {
     ).resolves.toBe(alice.session!.user!);
     await expect(jazz.accountFor(new Request("http://app/x"))).resolves.toBeNull();
     // Server actions: backend authority, writes stamped as the request's user.
-    const onBehalf = await jazz.withAttribution(
-      new Request("http://app/x", { headers: { "x-test-user": "alice" } }),
+    const onBehalf = client.withAttribution(
+      await sessionOf(jazz, new Request("http://app/x", { headers: { "x-test-user": "alice" } })),
     );
     const stamped = await onBehalf
       .insert(app.todos, { title: "on alice's behalf", owner: randomUUID() })
       .wait({ tier: "global" });
-    const [withProvenance] = await jazz.db.all(
+    const [withProvenance] = await client.db.all(
       app.todos.where({ id: stamped.id }).select("title", "$createdBy"),
     );
     expect(withProvenance?.$createdBy).toMatchObject({ account: alice.session!.user! });
@@ -391,16 +420,17 @@ describe("createJazz", () => {
     // The first write opens the backend's link to its core; the loop then
     // holds the event loop past a network peer's 2 s handshake deadline
     // before the client could send its Hello.
-    jazz.db.insert(app.todos, { title: "first", owner });
+    const client = await clientOf(jazz);
+    client.db.insert(app.todos, { title: "first", owner });
     const until = performance.now() + 3_000;
     while (performance.now() < until) {
       // A burst of synchronous work, as a bulk insert is.
     }
-    const rows = await jazz.db.all(app.todos.where({ owner }));
+    const rows = await client.db.all(app.todos.where({ owner }));
     expect(rows.map((row) => row.title)).toEqual(["first"]);
   });
 
-  it("answers a signed-out request with an authentication error, not a plain one", async () => {
+  it("answers null for a signed-out request, and leaves authenticate's own error alone", async () => {
     const failure = new Error("auth service down");
     const jazz = await createJazz({
       app,
@@ -414,17 +444,15 @@ describe("createJazz", () => {
       },
     }).ready();
     cleanups.push(() => jazz.close());
-    const signedOut = new Request("http://app/x");
-    for (const scope of [jazz.forReqUser, jazz.withAttribution]) {
-      const error = await scope(signedOut).catch((caught: unknown) => caught);
-      // What an app maps to 401.
-      expect(isRequestAuthenticationError(error)).toBe(true);
-      expect((error as RequestAuthenticationError).code).toBe("signed_out");
-      expect((error as Error).message).toMatch(/has no signed-in user/);
-    }
+    // Signed out is an answer (the app maps it to 401), not an error.
+    await expect(jazz.sessionFor(new Request("http://app/x"))).resolves.toBeNull();
+    // A client has no one to act as for it.
+    const client = await clientOf(jazz);
+    await expect(client.forUser(null!)).rejects.toThrow(/pass a session jazz.sessionFor/);
+    expect(() => client.withAttribution(null!)).toThrow(/pass a session jazz.sessionFor/);
     // authenticate failing is the server's problem, and stays its own error.
     await expect(
-      jazz.forReqUser(new Request("http://app/x", { headers: { "x-fail": "1" } })),
+      jazz.sessionFor(new Request("http://app/x", { headers: { "x-fail": "1" } })),
     ).rejects.toBe(failure);
   });
 
@@ -1079,7 +1107,8 @@ describe("createJazz", () => {
       .poll(() => guest.db.getSyncStatus().link, { timeout: 10_000, interval: 50 })
       .toMatchObject({ state: "offline", reason: "auth" });
     expect(upgrades).toBeGreaterThan(0);
-    expect(await jazz.db.all(app.todos)).toEqual([]);
+    const client = await clientOf(jazz);
+    expect(await client.db.all(app.todos)).toEqual([]);
   }, 30_000);
 
   // A guest whose browser just signed up (the app set the user's cookie)
@@ -1119,7 +1148,8 @@ describe("createJazz", () => {
     const row = await guest.db
       .insert(app.todos, { title: "the guest's", owner: guest.session!.user! })
       .wait({ tier: "global" });
-    expect((await jazz.db.all(app.todos.where({ id: row.id }))).map((t) => t.title)).toEqual([
+    const client = await clientOf(jazz);
+    expect((await client.db.all(app.todos.where({ id: row.id }))).map((t) => t.title)).toEqual([
       "the guest's",
     ]);
   }, 30_000);
@@ -1214,7 +1244,8 @@ describe("createJazz", () => {
     await guest.db
       .insert(app.todos, { title: "synced", owner: guest.session!.user! })
       .wait({ tier: "global" });
-    expect((await jazz.db.all(app.todos)).map((todo) => todo.title)).toEqual(["synced"]);
+    const client = await clientOf(jazz);
+    expect((await client.db.all(app.todos)).map((todo) => todo.title)).toEqual(["synced"]);
   }, 60_000);
 
   it("names an authenticate answer without a userId as the app's bug, before asking the core", async () => {
@@ -1503,7 +1534,8 @@ describe("createJazz", () => {
       const after = await alice.db
         .insert(app.todos, { title: "made after signing up", owner: account })
         .wait({ tier: "global" });
-      const stored = await jazz.db.all(app.todos.where({ id: after.id }));
+      const client = await clientOf(jazz);
+      const stored = await client.db.all(app.todos.where({ id: after.id }));
       expect(stored.map((todo) => todo.title)).toEqual(["made after signing up"]);
     },
     60_000,
@@ -1724,8 +1756,9 @@ describe("createJazz", () => {
     // guest links leaves the link open.
     const asAlice = () => new Request("http://app/x", { headers: { "x-test-user": "alice" } });
     await expect(jazz.accountFor(asAlice())).resolves.toBeNull();
-    await expect(jazz.forReqUser(asAlice())).rejects.toMatchObject({ code: "no_account" });
-    await expect(jazz.withAttribution(asAlice())).rejects.toMatchObject({ code: "no_account" });
+    const client = await clientOf(jazz);
+    await expect(jazz.sessionFor(asAlice())).rejects.toMatchObject({ code: "no_account" });
+    await expect(client.forUser("alice")).rejects.toMatchObject({ code: "no_account" });
     // createAccountFor needs the user's id, and rejects without one.
     await expect(jazz.createAccountFor("")).rejects.toThrow(/pass the user's id/);
     await expect(jazz.createAccountFor(undefined as unknown as string)).rejects.toThrow(
@@ -1746,7 +1779,9 @@ describe("createJazz", () => {
     const after = (await (await post("backend-user", "alice")).json()) as { account: string };
     expect(after.account).toBe(account);
     await expect(jazz.accountFor(asAlice())).resolves.toBe(account);
-    await expect(jazz.forReqUser(asAlice())).resolves.toBeDefined();
+    const alice = await sessionOf(jazz, asAlice());
+    expect(alice.account).toBe(account);
+    await expect(client.forUser(alice)).resolves.toBeDefined();
     // A user who signed in has an account; a GET is refused.
     await post("backend-sign-in", "bob");
     expect(
@@ -2254,7 +2289,8 @@ describe("createJazz", () => {
     const row = await alice.db
       .insert(app.todos, { title: "over the stream", owner: alice.session!.user! })
       .wait({ tier: "global" });
-    const seen = await jazz.db.all(app.todos.where({ id: row.id }));
+    const client = await clientOf(jazz);
+    const seen = await client.db.all(app.todos.where({ id: row.id }));
     expect(seen.map((todo) => todo.title)).toEqual(["over the stream"]);
     expect(requestPaths.some((path) => path.endsWith(`/apps/${appId}/stream`))).toBe(true);
 
@@ -2284,7 +2320,7 @@ describe("createJazz", () => {
     const later = await alice.db
       .insert(app.todos, { title: "still over the stream", owner: alice.session!.user! })
       .wait({ tier: "global" });
-    expect((await jazz.db.all(app.todos.where({ id: later.id }))).length).toBe(1);
+    expect((await client.db.all(app.todos.where({ id: later.id }))).length).toBe(1);
   }, 60_000);
 
   /**
@@ -2593,7 +2629,8 @@ describe("createJazz", () => {
       const row = await alice.db
         .insert(blobs.files, { name: "big", owner: alice.session!.user!, data })
         .wait({ tier: "global" });
-      const [seen] = await jazz.db.all(blobs.files.where({ id: row.id }));
+      const client = await clientOf(jazz, blobs, blobPermissions);
+      const [seen] = await client.db.all(blobs.files.where({ id: row.id }));
       expect(seen?.data.byteLength).toBe(data.byteLength);
       expect(Buffer.from(seen!.data).equals(Buffer.from(data))).toBe(true);
       // One session carried it all: none was dropped and opened again.
@@ -2775,10 +2812,12 @@ describe("createJazz", () => {
     await Promise.all([jazz.ready(), jazz.ready()]);
     expect(open).toHaveBeenCalledTimes(1);
     expect(jazz.appId).toBe((await open.mock.results[0]!.value).appId);
-    const row = await jazz.db
+    const client = await clientOf(jazz);
+    const row = await client.db
       .insert(app.todos, { title: "external", owner: randomUUID() })
       .wait({ tier: "global" });
-    expect((await jazz.db.one(app.todos.where({ id: row.id })))?.title).toBe("external");
+    expect((await client.db.one(app.todos.where({ id: row.id })))?.title).toBe("external");
+    await client.close();
     await jazz.close();
     expect(close).toHaveBeenCalledTimes(1);
   });
@@ -2839,9 +2878,11 @@ describe("createJazz", () => {
     }).ready();
     const appId = first.appId;
     expect(appId).toMatch(/^[0-9a-f-]{36}$/);
-    const inserted = await first.db
+    const writer = await clientOf(first);
+    const inserted = await writer.db
       .insert(app.todos, { title: "kept", owner: randomUUID() })
       .wait({ tier: "global" });
+    await writer.close();
     await first.close();
 
     const second = await createJazz({
@@ -2862,7 +2903,8 @@ describe("createJazz", () => {
     expect(() => vercel({ appId: randomUUID() } as never)).toThrow(
       /vercel\(\): appId is not an option/,
     );
-    const rows = await second.db.all(app.todos.where({ id: inserted.id }));
+    const reader = await clientOf(second);
+    const rows = await reader.db.all(app.todos.where({ id: inserted.id }));
     expect(rows.map((todo) => todo.title)).toEqual(["kept"]);
   }, 60_000);
 
@@ -2890,30 +2932,35 @@ describe("createJazz", () => {
 
     const first = await open();
     const owner = await first.createAccountFor("alice");
+    const writer = await clientOf(first, app, editable);
     const row = await (
-      await first.forReqUser(alice())
+      await writer.forUser(await sessionOf(first, alice()))
     )
       .insert(app.todos, { title: "draft", owner })
       .wait({ tier: "global" });
+    await writer.close();
     await first.close();
 
     // A REST PATCH in a fresh process: nothing has read the row here yet.
     const second = await open();
     cleanups.push(() => second.close());
-    const asAlice = await second.forReqUser(alice());
+    const editor = await clientOf(second, app, editable);
+    const asAlice = await editor.forUser(await sessionOf(second, alice()));
     await asAlice.update(app.todos, row.id, { title: "edited" }).wait({ tier: "global" });
     expect((await asAlice.one(app.todos.where({ id: row.id })))?.title).toBe("edited");
+    await editor.close();
     await second.close();
 
     // The backend's own db too, and a write right behind it keeps its order.
     const third = await open();
     cleanups.push(() => third.close());
-    third.db.update(app.todos, row.id, { title: "first" });
-    await third.db.update(app.todos, row.id, { title: "second" }).wait({ tier: "global" });
-    expect((await third.db.one(app.todos.where({ id: row.id })))?.title).toBe("second");
+    const { db } = await clientOf(third, app, editable);
+    db.update(app.todos, row.id, { title: "first" });
+    await db.update(app.todos, row.id, { title: "second" }).wait({ tier: "global" });
+    expect((await db.one(app.todos.where({ id: row.id })))?.title).toBe("second");
     // A row the read cannot find is refused as missing.
     await expect(
-      third.db.update(app.todos, randomUUID(), { title: "nope" }).wait({ tier: "global" }),
+      db.update(app.todos, randomUUID(), { title: "nope" }).wait({ tier: "global" }),
     ).rejects.toThrow(/the row does not exist or the session may not read it/);
   }, 60_000);
 
@@ -2933,9 +2980,12 @@ describe("createJazz", () => {
     cleanups.push(() => jazz.close());
     await jazz.createAccountFor("alice");
     await jazz.createAccountFor("bob");
-    const as = (user: string) =>
-      jazz.forReqUser(new Request("http://app/x", { headers: { "x-test-user": user } }));
-    const note = await jazz.db.insert(notes.notes, { body: "initial" }).wait({ tier: "global" });
+    const client = await clientOf(jazz, notes, frozen);
+    const as = async (user: string) =>
+      client.forUser(
+        await sessionOf(jazz, new Request("http://app/x", { headers: { "x-test-user": user } })),
+      );
+    const note = await client.db.insert(notes.notes, { body: "initial" }).wait({ tier: "global" });
 
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     cleanups.push(async () => consoleError.mockRestore());
@@ -2994,17 +3044,21 @@ describe("createJazz", () => {
         store: remote({ url: core.url, appId, secret: core.adminSecret }),
         authenticate,
       }).ready();
-    const as = (jazz: Jazz, user: string) =>
-      jazz.forReqUser(new Request("http://app/x", { headers: { "x-test-user": user } }));
+    const as = async (jazz: Jazz, user: string) =>
+      (await clientOf(jazz, shared, relational)).forUser(
+        await sessionOf(jazz, new Request("http://app/x", { headers: { "x-test-user": user } })),
+      );
 
     const first = await open();
     const alice = await first.createAccountFor("alice");
     const bob = await first.createAccountFor("bob");
     await first.createAccountFor("carol");
-    await first.db.insert(shared.readers, { user: alice }).wait({ tier: "global" });
-    await first.db.insert(shared.readers, { user: bob }).wait({ tier: "global" });
-    await first.db.insert(shared.editors, { user: alice }).wait({ tier: "global" });
-    const note = await first.db.insert(shared.notes, { body: "initial" }).wait({ tier: "global" });
+    const seeder = await clientOf(first, shared, relational);
+    await seeder.db.insert(shared.readers, { user: alice }).wait({ tier: "global" });
+    await seeder.db.insert(shared.readers, { user: bob }).wait({ tier: "global" });
+    await seeder.db.insert(shared.editors, { user: alice }).wait({ tier: "global" });
+    const note = await seeder.db.insert(shared.notes, { body: "initial" }).wait({ tier: "global" });
+    await seeder.close();
     await first.close();
 
     // Each session writes from a backend of its own that has loaded nothing,
@@ -3032,9 +3086,10 @@ describe("createJazz", () => {
     // The backend's own read, which no session policy filters.
     const check = await open();
     cleanups.push(() => check.close());
-    expect(
-      (await check.db.one(shared.notes.where({ id: note.id }), { tier: "remote" }))?.body,
-    ).toBe("alice");
+    const { db } = await clientOf(check, shared, relational);
+    expect((await db.one(shared.notes.where({ id: note.id }), { tier: "remote" }))?.body).toBe(
+      "alice",
+    );
   }, 60_000);
 
   it("refuses a row the backend holds but the session may not read with a missing one's code", async () => {
@@ -3059,16 +3114,17 @@ describe("createJazz", () => {
     }).ready();
     cleanups.push(() => jazz.close());
     await jazz.createAccountFor("bob");
-    // The backend's own writes: it holds both rows, live and deleted.
-    const hidden = await jazz.db
+    // The backend's own writes: its client holds both rows, live and deleted.
+    const client = await clientOf(jazz, app, owned);
+    const hidden = await client.db
       .insert(app.todos, { title: "alice's", owner: randomUUID() })
       .wait({ tier: "global" });
-    const gone = await jazz.db
+    const gone = await client.db
       .insert(app.todos, { title: "alice's, deleted", owner: randomUUID() })
       .wait({ tier: "global" });
-    await jazz.db.delete(app.todos, gone.id).wait({ tier: "global" });
-    const bob = await jazz.forReqUser(
-      new Request("http://app/x", { headers: { "x-test-user": "bob" } }),
+    await client.db.delete(app.todos, gone.id).wait({ tier: "global" });
+    const bob = await client.forUser(
+      await sessionOf(jazz, new Request("http://app/x", { headers: { "x-test-user": "bob" } })),
     );
     const refusal = async (id: string) => {
       try {
@@ -3102,29 +3158,35 @@ describe("createJazz", () => {
     }).ready();
     cleanups.push(() => jazz.close());
     expect(jazz.appId).toBe(alpha59);
-    await jazz.db.insert(app.todos, { title: "after import", owner: randomUUID() }).wait({
+    const client = await clientOf(jazz);
+    await client.db.insert(app.todos, { title: "after import", owner: randomUUID() }).wait({
       tier: "global",
     });
   }, 60_000);
 
-  it("hands writes to the sqlite core before close, even ones it hasn't confirmed", async () => {
+  it("hands a client's writes to the sqlite core as it closes, even ones it hasn't confirmed", async () => {
     const dir = await mkdtemp(join(tmpdir(), "jazz-embedded-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
 
     const first = createJazz({ app, permissions, store: sqlite({ path: dir, blobs: files() }) });
-    // Resolved at "local": the backend's own client has it, the core may not yet.
+    cleanups.push(() => first.close());
+    const writer = await clientOf(first);
+    // Resolved at "local": the client has it, the core may not yet.
     const written = await Promise.all(
       Array.from({ length: 5 }, (_, i) =>
-        first.db.insert(app.todos, { title: `pending ${i}`, owner: randomUUID() }).wait({
+        writer.db.insert(app.todos, { title: `pending ${i}`, owner: randomUUID() }).wait({
           tier: "local",
         }),
       ),
     );
+    // A memory client's close waits for its writes to reach the core.
+    await writer.close();
     await first.close();
 
     const second = createJazz({ app, permissions, store: sqlite({ path: dir, blobs: files() }) });
     cleanups.push(() => second.close());
-    const rows = await second.db.all(app.todos, { tier: "remote" });
+    const { db } = await clientOf(second);
+    const rows = await db.all(app.todos, { tier: "remote" });
     expect(rows.map((todo) => todo.id).sort()).toEqual(written.map((todo) => todo.id).sort());
   }, 60_000);
 
@@ -3234,7 +3296,8 @@ describe("createJazz", () => {
       permissions,
       store: sqlite({ path: dir, blobs: files() }),
     }).ready();
-    const inserted = await first.db
+    const writer = await clientOf(first);
+    const inserted = await writer.db
       .insert(app.todos, { title, owner: randomUUID() })
       .wait({ tier: "global" });
     // Settled leaves move out of the database on later ticks.
@@ -3243,6 +3306,7 @@ describe("createJazz", () => {
         /^[0-9a-f]{2}[\\/][0-9a-f]{64}$/.test(name),
       );
     await expect.poll(blobFiles, { timeout: 20_000 }).not.toHaveLength(0);
+    await writer.close();
     await first.close();
 
     const second = await createJazz({
@@ -3250,8 +3314,10 @@ describe("createJazz", () => {
       permissions,
       store: sqlite({ path: dir, blobs: files() }),
     }).ready();
-    const rows = await second.db.all(app.todos.where({ id: inserted.id }));
+    const reader = await clientOf(second);
+    const rows = await reader.db.all(app.todos.where({ id: inserted.id }));
     expect(rows.map((todo) => todo.title)).toEqual([title]);
+    await reader.close();
     await second.close();
 
     // Back into the database file is not supported yet.
@@ -3270,9 +3336,11 @@ describe("createJazz", () => {
       permissions,
       store: sqlite({ path: dir, blobs: "sqlite" }),
     }).ready();
-    const inserted = await inFile.db
+    const writer = await clientOf(inFile);
+    const inserted = await writer.db
       .insert(app.todos, { title, owner: randomUUID() })
       .wait({ tier: "global" });
+    await writer.close();
     await inFile.close();
     await expect(readdir(join(dir, "blobs"))).rejects.toThrow();
 
@@ -3286,7 +3354,8 @@ describe("createJazz", () => {
     await expect
       .poll(async () => (await readdir(custom, { recursive: true })).length, { timeout: 20_000 })
       .toBeGreaterThan(0);
-    const rows = await moved.db.all(app.todos.where({ id: inserted.id }));
+    const { db } = await clientOf(moved);
+    const rows = await db.all(app.todos.where({ id: inserted.id }));
     expect(rows.map((todo) => todo.title)).toEqual([title]);
   }, 60_000);
 
@@ -3309,10 +3378,11 @@ describe("createJazz", () => {
     // sees the same data and the same accounts.
     const other = await createJazz({ app, permissions, store, authenticate }).ready();
     cleanups.push(() => other.close());
-    const seen = await other.db.all(app.todos.where({ id: row.id }));
+    const otherClient = await clientOf(other);
+    const seen = await otherClient.db.all(app.todos.where({ id: row.id }));
     expect(seen.map((todo) => todo.title)).toEqual(["through the backend"]);
-    const asAlice = await other.forReqUser(
-      new Request("http://app/x", { headers: { "x-test-user": "alice" } }),
+    const asAlice = await otherClient.forUser(
+      await sessionOf(other, new Request("http://app/x", { headers: { "x-test-user": "alice" } })),
     );
     expect((await asAlice.all(app.todos)).map((todo) => todo.title)).toEqual([
       "through the backend",
@@ -3321,7 +3391,7 @@ describe("createJazz", () => {
     const bobAccount = await jazz.createAccountFor("bob");
     const bobRequest = new Request("http://app/x", { headers: { "x-test-user": "bob" } });
     await expect(other.accountFor(bobRequest)).resolves.toBe(bobAccount);
-    const asBob = await other.forReqUser(bobRequest);
+    const asBob = await otherClient.forUser(await sessionOf(other, bobRequest));
     expect(await asBob.all(app.todos)).toEqual([]);
 
     // A guest whose client names no app: the backend vouches for the
@@ -3341,9 +3411,10 @@ describe("createJazz", () => {
     const made = await guest.db
       .insert(app.todos, { title: "as a guest", owner: guest.session!.user! })
       .wait({ tier: "global" });
-    expect((await jazz.db.all(app.todos.where({ id: made.id }))).map((todo) => todo.title)).toEqual(
-      ["as a guest"],
-    );
+    const client = await clientOf(jazz);
+    expect(
+      (await client.db.all(app.todos.where({ id: made.id }))).map((todo) => todo.title),
+    ).toEqual(["as a guest"]);
   }, 60_000);
 
   it("reconnects to a remote core that restarts, and still closes", async () => {
@@ -3365,8 +3436,11 @@ describe("createJazz", () => {
     }).ready();
     let closed = false;
     cleanups.push(() => (closed ? Promise.resolve() : jazz.close()));
-    const asAlice = () =>
-      jazz.forReqUser(new Request("http://app/x", { headers: { "x-test-user": "alice" } }));
+    const client = await clientOf(jazz);
+    const asAlice = async () =>
+      client.forUser(
+        await sessionOf(jazz, new Request("http://app/x", { headers: { "x-test-user": "alice" } })),
+      );
     const alice = await jazz.createAccountFor("alice");
     await (
       await asAlice()
@@ -3385,7 +3459,7 @@ describe("createJazz", () => {
           setTimeout(() => reject(new Error(`${what} hung after the core restarted`)), 20_000),
         ),
       ]);
-    const db = await within(asAlice(), "forReqUser");
+    const db = await within(asAlice(), "sessionFor and forUser");
     await within(
       db.insert(app.todos, { title: "after", owner: alice }).wait({ tier: "global" }),
       "a global write",
@@ -3401,11 +3475,13 @@ describe("createJazz", () => {
       authenticate,
     }).ready();
     cleanups.push(() => other.close());
-    expect((await other.db.all(app.todos)).map((todo) => todo.title).sort()).toEqual([
+    const check = await clientOf(other);
+    expect((await check.db.all(app.todos)).map((todo) => todo.title).sort()).toEqual([
       "after",
       "before",
     ]);
 
+    await within(client.close(), "the client's close()");
     await within(jazz.close(), "close()");
     closed = true;
   }, 90_000);
@@ -3757,8 +3833,10 @@ describe("createJazz", () => {
         return undefined;
       });
     }
-    const db = await jazz.forReqUser(
-      new Request("http://app/x", { headers: { "x-test-user": "alice" } }),
+    // Its store is open now, so a client of it opens.
+    const client = await clientOf(jazz);
+    const db = await client.forUser(
+      await sessionOf(jazz, new Request("http://app/x", { headers: { "x-test-user": "alice" } })),
     );
     await db.insert(app.todos, { title: "after", owner: alice }).wait({ tier: "global" });
     // Sockets upgrade now: attach() took effect once the store opened.
@@ -3782,17 +3860,23 @@ describe("createJazz", () => {
     cleanups.push(() => (closed ? Promise.resolve() : jazz.close()));
     const request = new Request("http://app/x", { headers: { "x-test-user": "alice" } });
     const alice = await jazz.createAccountFor("alice");
-    const db = await jazz.forReqUser(request);
+    const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+    const db = await client.forUser(await sessionOf(jazz, request));
     await db.insert(app.todos, { title: "reached", owner: alice }).wait({ tier: "global" });
 
     await core.stop();
     db.insert(app.todos, { title: "stranded", owner: alice });
 
-    // A SIGTERM handler's close(): it gives pending writes their time, then
-    // ends instead of waiting for a core that is not coming back.
+    // A SIGTERM handler's close(), the client's and then the Jazz's: they
+    // give pending writes their time, then end instead of waiting for a
+    // core that is not coming back. (Whether the client reports the write
+    // as lost depends on whether it had left the client yet.)
     const started = Date.now();
     await Promise.race([
-      jazz.close(),
+      (async () => {
+        await client.close().catch(() => undefined);
+        await jazz.close();
+      })(),
       new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error("close() hung with the core down")), 25_000),
       ),
@@ -3862,22 +3946,27 @@ describe("createJazz", () => {
         .insert(app.todos, { title: "by the newer deployment", owner: bob.session!.user! })
         .wait({ tier: "global" }),
     ).rejects.toThrow();
-    // The backend's own scoped writes too.
-    const asBob = await newer.forReqUser(
-      new Request("http://app/x", { headers: { "x-test-user": "bob" } }),
+    // A client of the newer deployment, by its permissions, acts by them too.
+    const onNewerBackend = await clientOf(newer, app, noInserts);
+    const asBob = await onNewerBackend.forUser(
+      await sessionOf(newer, new Request("http://app/x", { headers: { "x-test-user": "bob" } })),
     );
     expect(await asBob.all(app.todos)).toEqual([]);
 
     // Rolling back: the current deployment boots again, and serves as before.
     const rolledBack = await createJazz({ app, permissions, store, authenticate }).ready();
     cleanups.push(() => rolledBack.close());
-    const asAlice = await rolledBack.forReqUser(
-      new Request("http://app/x", { headers: { "x-test-user": "alice" } }),
+    const onRolledBack = await clientOf(rolledBack);
+    const asAlice = await onRolledBack.forUser(
+      await sessionOf(
+        rolledBack,
+        new Request("http://app/x", { headers: { "x-test-user": "alice" } }),
+      ),
     );
     const again = await asAlice
       .insert(app.todos, { title: "after the rollback", owner: alice.session!.user! })
       .wait({ tier: "global" });
-    expect((await rolledBack.db.all(app.todos)).map((todo) => todo.id).sort()).toEqual(
+    expect((await onRolledBack.db.all(app.todos)).map((todo) => todo.id).sort()).toEqual(
       [guestRow.id, row.id, again.id].sort(),
     );
   }, 60_000);
@@ -3930,15 +4019,16 @@ describe("createJazz", () => {
     const store = remote({ url: core.url, appId, secret: core.adminSecret });
     const jazz = await createJazz({ app, permissions, store, authenticate }).ready();
     cleanups.push(() => jazz.close());
+    const { db } = await clientOf(jazz);
     const owner = randomUUID();
-    const todo = await jazz.db
+    const todo = await db
       .insert(app.todos, { title: "call +1 555 0100", owner })
       .wait({ tier: "global" });
-    const other = await jazz.db
+    const other = await db
       .insert(app.todos, { title: "keep my history", owner })
       .wait({ tier: "global" });
     for (const id of [todo.id, other.id]) {
-      await jazz.db.update(app.todos, id, { title: "redacted" }).wait({ tier: "global" });
+      await db.update(app.todos, id, { title: "redacted" }).wait({ tier: "global" });
     }
 
     const truncation = await jazz.truncateHistory(app.todos, [todo.id, randomUUID()]);
@@ -3946,10 +4036,7 @@ describe("createJazz", () => {
     expect(truncation.rows).toEqual([todo.id]);
     expect(truncation.versionsDeleted).toBe(1);
     expect(typeof truncation.at).toBe("number");
-    expect((await jazz.db.all(app.todos)).map((row) => row.title)).toEqual([
-      "redacted",
-      "redacted",
-    ]);
+    expect((await db.all(app.todos)).map((row) => row.title)).toEqual(["redacted", "redacted"]);
     // Truncating again finds nothing left to delete.
     expect((await jazz.truncateHistory(app.todos, [todo.id])).versionsDeleted).toBe(0);
     await expect(jazz.truncateHistory("no_such_table", [todo.id])).rejects.toMatchObject({
@@ -3964,25 +4051,24 @@ describe("createJazz", () => {
     const store = remote({ url: core.url, appId, secret: core.adminSecret });
     const jazz = await createJazz({ app, permissions, store, authenticate }).ready();
     cleanups.push(() => jazz.close());
+    const { db } = await clientOf(jazz);
     const owner = randomUUID();
-    const todo = await jazz.db
+    const todo = await db
       .insert(app.todos, { title: "call +1 555 0100", owner })
       .wait({ tier: "global" });
-    await jazz.db.update(app.todos, todo.id, { title: "call later" }).wait({ tier: "global" });
-    const other = await jazz.db
-      .insert(app.todos, { title: "keep me", owner })
-      .wait({ tier: "global" });
+    await db.update(app.todos, todo.id, { title: "call later" }).wait({ tier: "global" });
+    const other = await db.insert(app.todos, { title: "keep me", owner }).wait({ tier: "global" });
 
     const erasure = await jazz.eraseRows(app.todos, [todo.id, randomUUID()]);
 
     expect(erasure.rows).toEqual([todo.id]);
     expect(erasure.versionsDeleted).toBe(1);
     expect(typeof erasure.at).toBe("number");
-    expect((await jazz.db.all(app.todos)).map((row) => row.id)).toEqual([other.id]);
+    expect((await db.all(app.todos)).map((row) => row.id)).toEqual([other.id]);
     // Refused locally once the tombstone arrived, or by the core with
     // `row_erased` if it had not yet.
     await expect(
-      jazz.db.update(app.todos, todo.id, { title: "back" }).wait({ tier: "global" }),
+      db.update(app.todos, todo.id, { title: "back" }).wait({ tier: "global" }),
     ).rejects.toThrow();
     // Erasing again finds nothing left.
     expect((await jazz.eraseRows(app.todos, [todo.id])).rows).toEqual([]);
@@ -4123,4 +4209,136 @@ describe("createJazz", () => {
     expect(outcome).toBe("close 1008 not signed in");
     socket.close();
   }, 60_000);
+});
+
+describe("clients of a createJazz", () => {
+  const as = (user: string) => new Request("http://app/x", { headers: { "x-test-user": user } });
+
+  it("names a request's user with the claims authenticate gave, null when signed out", async () => {
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate: (request) => {
+        const userId = request.headers.get("x-test-user");
+        return userId ? { userId, claims: { role: "editor" }, expiresAt: inAnHour() } : null;
+      },
+    }).ready();
+    cleanups.push(() => jazz.close());
+    await expect(jazz.sessionFor(new Request("http://app/x"))).resolves.toBeNull();
+    // No account yet: an error of its own, which apps match across copies of jazz-tools.
+    const error = await jazz.sessionFor(as("alice")).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(NoJazzAccountError);
+    expect(isNoJazzAccountError(error)).toBe(true);
+    expect(error).toMatchObject({ code: "no_account", userId: "alice" });
+
+    const account = await jazz.createAccountFor("alice");
+    const session = await jazz.sessionFor(as("alice"));
+    expect(session).toEqual({
+      userId: "alice",
+      account,
+      claims: { role: "editor" },
+      deviceAccount: false,
+    });
+    // Handed to a client as it is: it can't be edited into someone else's.
+    expect(Object.isFrozen(session)).toBe(true);
+    expect(Object.isFrozen(session!.claims)).toBe(true);
+  });
+
+  it("opens only for the Jazz createJazz returned, and takes no credential of its own", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    for (const notJazz of [{}, { ...jazz }, Object.create(jazz), null]) {
+      await expect(
+        createJazzClient({
+          app,
+          permissions,
+          jazz: notJazz as unknown as Jazz,
+          driver: { type: "memory" },
+        }),
+      ).rejects.toThrow(/jazz must be the Jazz that createJazz returned/);
+    }
+    // The client reaches that Jazz's core in this process, as its backend.
+    await expect(
+      createJazzClient({
+        app,
+        permissions,
+        jazz,
+        serverUrl: "http://elsewhere/jazz",
+        driver: { type: "memory" },
+      }),
+    ).rejects.toThrow(/serverUrl is not an option with jazz/);
+  });
+
+  it("acts only for a session sessionFor returned, with that session's claims", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    await jazz.createAccountFor("alice");
+    const client = await clientOf(jazz);
+    const session = await sessionOf(jazz, as("alice"));
+    // A copy, or one made up, names a user nobody authenticated.
+    for (const forged of [{ ...session }, { ...session, userId: "bob" }]) {
+      await expect(client.forUser(forged)).rejects.toThrow(/pass a session jazz.sessionFor/);
+      expect(() => client.withAttribution(forged)).toThrow(/pass a session jazz.sessionFor/);
+    }
+    // The session carries the claims authenticate gave; none are added to it.
+    await expect(client.forUser(session, { claims: { role: "admin" } })).rejects.toThrow(
+      /carries its own claims/,
+    );
+    await expect(client.forUser(session)).resolves.toBeDefined();
+    // By id, a backend names the claims itself.
+    await expect(client.forUser("alice", { claims: { role: "admin" } })).resolves.toBeDefined();
+  });
+
+  it("refuses to act for users with the permissions a reload replaced", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jazz-client-reload-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const open = (rules: typeof permissions) =>
+      createJazz({
+        app,
+        permissions: rules,
+        store: sqlite({ path: dir, blobs: files() }),
+        authenticate,
+      }).ready();
+    const jazz = await open(permissions);
+    cleanups.push(() => jazz.close());
+    await jazz.createAccountFor("alice");
+    const stale = await clientOf(jazz);
+    const alice = await sessionOf(jazz, as("alice"));
+    await expect(stale.forUser(alice)).resolves.toBeDefined();
+
+    // A dev server's hot reload: the same store, with new permissions.
+    const readOnly = { format: 1, tables: { todos: { read: "owner = session.user" } } };
+    const reloaded = await open(readOnly);
+    // The old client would judge users by permissions the Jazz no longer publishes.
+    await expect(stale.forUser(alice)).rejects.toMatchObject({ code: "bundle_mismatch" });
+    await expect(stale.forUser("alice")).rejects.toMatchObject({ code: "bundle_mismatch" });
+    expect(() => stale.withAttribution(alice)).toThrow(
+      expect.objectContaining({ code: "bundle_mismatch" }),
+    );
+    // Its own db has backend authority, which no permissions change.
+    await expect(stale.db.all(app.todos)).resolves.toEqual([]);
+    // Nor does a client open with them now.
+    await expect(
+      createJazzClient({ app, permissions, jazz: reloaded, driver: { type: "memory" } }),
+    ).rejects.toMatchObject({ code: "bundle_mismatch" });
+    // A client opened with the new permissions acts by them.
+    const current = await clientOf(reloaded, app, readOnly);
+    const asAlice = await current.forUser(await sessionOf(reloaded, as("alice")));
+    await expect(
+      asAlice.insert(app.todos, { title: "nope", owner: alice.account }).wait({ tier: "global" }),
+    ).rejects.toThrow();
+  }, 60_000);
+
+  it("refuses its scopes once closed", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    await jazz.createAccountFor("alice");
+    const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+    const alice = await sessionOf(jazz, as("alice"));
+    await client.close();
+    // Closed is closed whichever way the client is asked.
+    await expect(Promise.resolve().then(() => client.forUser(alice))).rejects.toThrow(/closed/);
+    expect(() => client.withAttribution(alice)).toThrow(/closed/);
+  });
 });

@@ -43,8 +43,8 @@ function installBrowserCookies() {
 
 // The app's Next route, served the way `app/jazz/[...path]/route.ts` mounts it.
 async function serveApp(): Promise<string> {
-  const { backendJazzClient } = await import("../src/lib/backend-jazz-client");
-  const jazz = await backendJazzClient();
+  const { backendJazz } = await import("../src/lib/backend-jazz-client");
+  const jazz = await backendJazz();
   const http = createServer((req, res) =>
     jazz.nodeHandler(req, res, () => {
       res.statusCode = 404;
@@ -73,8 +73,8 @@ async function signIn(email: string, name: string) {
   const origin = await serveApp();
   cookies.set(new URL(origin).host, cookie);
 
-  const { backendJazzClient } = await import("../src/lib/backend-jazz-client");
-  const jazz = await backendJazzClient();
+  const { backendJazz } = await import("../src/lib/backend-jazz-client");
+  const jazz = await backendJazz();
   const session = await auth.api.getSession({ headers: new Headers({ cookie }) });
   // The browser's sign-in gives the user their Jazz account; the app's Jazz
   // then resolves the same account for their session.
@@ -126,7 +126,10 @@ afterAll(async () => {
   }
   globalThis.fetch = realFetch;
   globalThis.WebSocket = RealWebSocket;
-  await (await (await import("../src/lib/backend-jazz-client")).backendJazzClient()).close();
+  const { backendJazz, backendJazzClient } = await import("../src/lib/backend-jazz-client");
+  // The app's client of its Jazz first, then the Jazz.
+  await (await backendJazzClient()).close();
+  await (await backendJazz()).close();
   await server?.stop();
 });
 

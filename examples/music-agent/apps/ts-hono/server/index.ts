@@ -6,7 +6,7 @@ import { agentProvider } from "@/src/agent/config";
 import { startSweeper } from "@/src/agent/runner";
 import { appOrigin } from "@/src/lib/app-origin";
 import { auth } from "@/src/lib/auth";
-import { backendJazzClient } from "@/src/lib/backend-jazz-client";
+import { backendJazz } from "@/src/lib/backend-jazz-client";
 import * as routes from "@/src/server/routes";
 
 const production = process.env.NODE_ENV === "production";
@@ -28,8 +28,8 @@ app.post("/api/turns/:id/regenerate", (c) => routes.regenerate(c.req.raw, c.req.
 app.post("/api/turns/:id/resume", (c) => routes.resume(c.req.raw, c.req.param("id")));
 app.get("/api/attachments/:id", (c) => routes.attachment(c.req.raw, c.req.param("id")));
 // Sync and sign-in for the browser, on this app's own origin.
-app.all("/jazz", async (c) => (await backendJazzClient()).handle(c.req.raw));
-app.all("/jazz/*", async (c) => (await backendJazzClient()).handle(c.req.raw));
+app.all("/jazz", async (c) => (await backendJazz()).handle(c.req.raw));
+app.all("/jazz/*", async (c) => (await backendJazz()).handle(c.req.raw));
 if (production) {
   app.use("/*", serveStatic({ root: "./dist" }));
   // A single-page app: every other path renders index.html.
@@ -40,7 +40,7 @@ const server = serve({ fetch: app.fetch, port }, (info) => {
   console.log(`MusicAgent listening on http://localhost:${info.port}`);
 });
 // Sync sockets upgrade on the same server.
-await (await backendJazzClient()).attach(server as Server);
+await (await backendJazz()).attach(server as Server);
 // Replies left streaming by a previous server process are marked interrupted,
 // so the conversation offers to resume or retry them.
 startSweeper();

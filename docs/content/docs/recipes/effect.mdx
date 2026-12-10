@@ -130,7 +130,9 @@ const accountId = yield * JazzBackend.use((backend) => backend.createAccountFor(
 `createAccountFor` creates the account, or returns the existing one's id; see
 [Users without an account](/docs/setup/deployment/own-server#users-without-an-account).
 
-Provide `JazzBackend.layer(createJazzOptions)` once for the whole server (or
-`JazzBackend.layerJazz(jazz)` for a Jazz you already created). Because handlers only depend on
+Provide `JazzBackend.layer(createJazzOptions)` once for the whole server: it runs the Jazz and a
+client of it for the layer's lifetime. For a Jazz you already created, pass it with your backend's
+client of it, `JazzBackend.layerJazz(jazz, client)` (from
+`createJazzClient({ app, permissions, jazz })`); you keep both and close them yourself. Because handlers only depend on
 `Jazz`, the same code runs in the browser against `Jazz.layer(config)`, and in tests against an in-memory
 database.

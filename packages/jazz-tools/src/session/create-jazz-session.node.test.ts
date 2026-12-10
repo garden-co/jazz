@@ -2,7 +2,12 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { testApp } from "../testing/index.js";
-import { acceptDeviceAccounts, createJazz, memory } from "../backend/index.js";
+import {
+  acceptDeviceAccounts,
+  createJazz,
+  createJazzClient as createBackendClient,
+  memory,
+} from "../backend/index.js";
 import type { AccountStore } from "../accounts/persistence.js";
 import { DeviceAccountNeedsStoreError } from "../accounts/process-store.js";
 import { createDb as createLocalFirstDb } from "../runtime/default-create-db.js";
@@ -87,7 +92,15 @@ describe("createJazzClient on Node without a store", () => {
     const row = await session.db.insert(app.todos, { title: "from the CLI", owner }).wait({
       tier: "global",
     });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+    // The backend's own database: a client of its Jazz, closed before it.
+    const backend = await createBackendClient({
+      app,
+      permissions,
+      jazz,
+      driver: { type: "memory" },
+    });
+    cleanups.push(() => backend.close({ timeoutMs: 0 }));
+    const [written] = await backend.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
     expect(written?.$createdBy).toMatchObject({ account: owner });
 
     // Asking the backend again keeps the same user.

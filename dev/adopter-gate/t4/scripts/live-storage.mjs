@@ -8,7 +8,14 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { del, list } from "@vercel/blob";
 import { Drive, Sandbox } from "@vercel/sandbox";
-import { createJazz, files, remote, sqlite, vercelBlob } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  files,
+  remote,
+  sqlite,
+  vercelBlob,
+} from "jazz-tools/backend";
 import { app } from "../jazz.generated.ts";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 
@@ -29,7 +36,12 @@ async function until(check, description) {
 async function withJazz(store, action) {
   const jazz = createJazz({ app, permissions, store });
   try {
-    return await action((await jazz.ready()).db);
+    const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+    try {
+      return await action(client.db);
+    } finally {
+      await client.close();
+    }
   } finally {
     await jazz.close();
   }
