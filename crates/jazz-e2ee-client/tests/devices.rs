@@ -5023,13 +5023,13 @@ fn first_load(
 }
 
 /// Alice's approved second device fetches all account and space evidence
-/// in eight authority round trips before opening the first note.
+/// in seven authority round trips before opening the first note.
 #[test]
-fn approved_device_first_load_takes_eight_authority_waves() {
+fn approved_device_first_load_takes_seven_authority_waves() {
     approved_reader_test(|server, second, space, wire, _| {
         let waves = first_load(server, second, space, wire);
         let widths: Vec<_> = waves.iter().map(Vec::len).collect();
-        assert_eq!(widths, [1, 14, 1, 1, 2, 7, 1, 1]);
+        assert_eq!(widths, [1, 14, 1, 1, 9, 1, 1]);
     });
 }
 
