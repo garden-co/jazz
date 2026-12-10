@@ -13753,9 +13753,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // The link closed under this send, before its host saw it
                 // end: it is lost like any dropped link, and the store goes
                 // on. The next link asks its reads again and resends unsettled
-                // commits, as after any drop.
+                // commits, as after any drop. The transport does not say
+                // whether the link is really gone, so this is logged at warn.
                 Err(TransportError::Failed(error)) => {
-                    tracing::debug!(%error, "upstream send failed; dropping the link");
+                    tracing::warn!(%error, "upstream send failed: dropping the link");
                     client.lose_link();
                     return Ok(());
                 }
@@ -13769,7 +13770,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         match transport.borrow_mut().flush() {
             Ok(()) | Err(TransportError::Backpressure) => {}
             Err(TransportError::Failed(error)) => {
-                tracing::debug!(%error, "upstream flush failed; dropping the link");
+                tracing::warn!(%error, "upstream flush failed: dropping the link");
                 client.lose_link();
                 return Ok(());
             }
