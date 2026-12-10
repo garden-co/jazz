@@ -9077,6 +9077,29 @@ mod tests {
         }
     }
 
+    /// Rounds in a row that may send and receive nothing before a slow
+    /// upload counts as stuck.
+    const SLOW_UPLOAD_IDLE_ROUNDS: usize = 10;
+
+    /// Every batch the server has queued for the client, read on the paused
+    /// clock: the wait for the next one ends once nothing in this runtime
+    /// is left to run, not after real time. Server pings are answered as
+    /// they are read, so the link stays live.
+    async fn drain_ws_encoded_frames(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) -> Vec<Vec<u8>> {
+        tokio::time::pause();
+        let mut frames = Vec::new();
+        while let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(1), ws.next()).await
+        {
+            if let Ok(WsMessage::Binary(bytes)) = message {
+                frames.extend(postcard::from_bytes::<Vec<Vec<u8>>>(&bytes).unwrap_or_default());
+            }
+        }
+        tokio::time::resume();
+        frames
+    }
+
     /// The reason of the server's Close, read off the raw socket once the
     /// server has ended it. (Read through tungstenite, the client would
     /// answer the queued pings into a socket already gone.)
@@ -9133,19 +9156,27 @@ mod tests {
             .map(|index| client.write_todo(&format!("{index} {title}")))
             .collect::<Vec<_>>();
 
+        let runtime = state.runtime().expect("runtime");
         let mut largest = 0;
         let mut trickled = 0;
         let mut outbound = client.tick_take();
-        // Real time: the paused clock jumps minutes while trickling.
-        let deadline = std::time::Instant::now() + WS_SETTLE_DEADLINE;
+        // No real-time deadline: each round trickles what the client has to
+        // send on the paused clock, runs a server tick to completion (an
+        // explicit barrier, so what arrived has been taken), then reads
+        // every answer the server queued. An upload that does not land
+        // leaves rounds that send and receive nothing.
+        let mut idle_rounds = 0;
         while writes
             .iter()
             .any(|write| client.write_fate(write).is_none())
         {
-            assert!(std::time::Instant::now() < deadline, "the upload must land");
-            // Only the upload runs on the paused clock: the server's answers
-            // are awaited in real time, as its runtime works on its own.
+            assert!(
+                idle_rounds < SLOW_UPLOAD_IDLE_ROUNDS,
+                "the upload must land"
+            );
+            let mut sent = false;
             for message in encode_ws_frame_batches(&outbound).expect("encode client frames") {
+                sent = true;
                 largest = largest.max(message.len());
                 trickled += message.len();
                 tokio::time::pause();
@@ -9157,7 +9188,13 @@ mod tests {
                     "a link whose message is still arriving must stay open"
                 );
             }
-            let inbound = try_receive_ws_encoded_frames(&mut ws).await;
+            runtime.tick_for_test().await;
+            let inbound = drain_ws_encoded_frames(&mut ws).await;
+            idle_rounds = if sent || !inbound.is_empty() {
+                0
+            } else {
+                idle_rounds + 1
+            };
             outbound = if inbound.is_empty() {
                 client.tick_take()
             } else {
