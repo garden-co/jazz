@@ -295,7 +295,7 @@ const READS_OUT_OF_TURN_PER_TICK: usize = 8;
 /// ticks cost no throughput: each message commits on its own either way.
 /// A session with nothing but reads queued does not wait for its turn: its
 /// reads are taken out of turn, up to [`READS_OUT_OF_TURN_PER_TICK`] a tick.
-const TICK_SLICE: Duration = Duration::from_millis(4);
+pub(crate) const TICK_SLICE: Duration = Duration::from_millis(4);
 
 /// Room for one thin request, in its session's and the server's ingress
 /// budgets, held from before its bytes are buffered until the owner has
@@ -708,6 +708,13 @@ struct TickSlice {
     /// Where the next tick's out-of-turn grants start among the sessions
     /// that may have them, so the first sessions do not always get them.
     cursor: std::cell::Cell<usize>,
+    /// Tests: sessions served by ticks so far.
+    #[cfg(test)]
+    served: std::cell::Cell<u64>,
+    /// Tests: a fixed cost of serving one session, used instead of the
+    /// measured one, so tick sizes do not depend on the machine's speed.
+    #[cfg(test)]
+    fixed_cost: std::cell::Cell<Option<Duration>>,
 }
 
 impl Default for TickSlice {
@@ -718,6 +725,10 @@ impl Default for TickSlice {
             per_session: std::cell::Cell::new(None),
             early: std::cell::Cell::new(0),
             cursor: std::cell::Cell::new(0),
+            #[cfg(test)]
+            served: std::cell::Cell::new(0),
+            #[cfg(test)]
+            fixed_cost: std::cell::Cell::new(None),
         }
     }
 }
@@ -737,6 +748,13 @@ impl TickSlice {
         if taken == 0 {
             return;
         }
+        #[cfg(test)]
+        let elapsed = {
+            self.served.set(self.served.get() + taken as u64);
+            self.fixed_cost
+                .get()
+                .map_or(elapsed, |cost| cost * taken as u32)
+        };
         let sample = elapsed / taken as u32;
         let average = match self.per_session.get() {
             Some(average) => (average * 3 + sample) / 4,
@@ -1316,6 +1334,19 @@ fn with_permissions(
 }
 
 impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
+    /// Tests: sessions served by ticks so far.
+    #[cfg(all(test, feature = "native"))]
+    pub(super) fn sessions_served_for_test(&self) -> u64 {
+        self.slice.served.get()
+    }
+
+    /// Tests: size ticks as if serving one session cost `cost`, instead of
+    /// what it measured.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn fix_tick_cost_for_test(&self, cost: Duration) {
+        self.slice.fixed_cost.set(Some(cost));
+    }
+
     /// Tests: the core holds nothing open between the pieces of work it
     /// serves, so that it also runs where storage cannot keep a
     /// transaction open across calls (Durable Objects' `transactionSync`).
@@ -2293,6 +2324,7 @@ mod tests {
         HostSender {
             host: store.inner.host.clone(),
             wake: store.sender().unwrap(),
+            waits: store.inner.host_waits.clone(),
         }
     }
 
