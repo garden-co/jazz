@@ -31,13 +31,18 @@ export const posterShopBenchmarks: BenchmarkMetadata[] = [
     title: "PosterShop · draw a shape on a live canvas",
     description:
       "Insert one shape on top of a canvas whose ordered shape and cursor subscriptions are live, and wait until the canvas subscription delivers it. The cost currently grows with the number of shapes on the canvas, not with the one added row (#2086).",
-    fixture: `${canvas(4096)} Each iteration adds one more shape.`,
+    fixture: `${canvas(4096)} A freshly seeded canvas per sample, with its live subscriptions open and 10 shapes drawn, untimed, before the timed one.`,
     storage,
     includes: [
       "Shape insert until local durability",
       "Incremental update of the live ordered canvas until its delta arrives",
     ],
-    excludes: ["Opening the live subscriptions", "Sync to other editors", "Rendering"],
+    excludes: [
+      "Seeding each sample's canvas and opening its live subscriptions",
+      "The 10 untimed draws before the timed one",
+      "Sync to other editors",
+      "Rendering",
+    ],
     work: { count: 1, unit: "shapes drawn/s", explanation: "One inserted shape per iteration." },
     source,
   },
