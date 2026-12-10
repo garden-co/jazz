@@ -1175,3 +1175,79 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         "the resolution waits for the part holding its target row"
     );
 }
+
+/// Alice's and Bob's concurrent edits leave a mark, and Alice resolves it.
+/// Erasing the doc takes its merge rows with it: the mark and the
+/// resolution hold the erased body's ciphertext, so none of them stays
+/// (SPEC 4 §4.11).
+#[test]
+fn an_erasure_takes_the_rows_marks_and_resolutions_with_it() {
+    let net = Net::new();
+    let mark = net.concurrent_edits("alpha owner omega", "alpha omega coeditor");
+    net.resolve_as(
+        session(ALICE),
+        resolution(&mark, "alpha owner omega coeditor"),
+    )
+    .unwrap();
+    assert_eq!(net.rows("mark").len(), 1);
+    assert_eq!(net.rows("resolution").len(), 1);
+    block_on(net.core.tick()).unwrap();
+
+    let erasure = block_on(net.core.erase_rows("docs", &[row()])).unwrap();
+
+    assert_eq!(erasure.rows, [row()]);
+    assert!(net.rows("mark").is_empty());
+    assert!(net.rows("resolution").is_empty());
+    let docs = net.core.prepare_query(&Query::from("docs")).unwrap();
+    assert!(
+        block_on(net.core.all(&docs, ReadOpts::default()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Carol's trusted replica holds ciphertext in both the doc and its merge
+/// rows. The purged doc tombstone removes the merge rows from her replica.
+#[test]
+fn a_purged_doc_tombstone_scrubs_a_replicas_merge_rows() {
+    let net = Net::new();
+    let mark = net.concurrent_edits("alpha owner omega", "alpha omega coeditor");
+    net.resolve_as(
+        session(ALICE),
+        resolution(&mark, "alpha owner omega coeditor"),
+    )
+    .unwrap();
+    let trusted = block_on(Db::open(DbConfig::new(
+        schema(writers(), None),
+        DbIdentity {
+            node: NodeUuid::from_bytes([0xce; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    let _received = link(&net.core, &trusted, AuthorSubject::SYSTEM);
+    let docs = trusted.prepare_query(&Query::from("docs")).unwrap();
+    let _watch = block_on(trusted.subscribe(&docs, ReadOpts::default())).unwrap();
+    let sync = || {
+        for _ in 0..8 {
+            block_on(trusted.tick()).unwrap();
+            block_on(net.core.tick()).unwrap();
+        }
+        block_on(trusted.tick()).unwrap();
+    };
+    let merges = trusted
+        .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+        .unwrap();
+    let held_merges = || {
+        block_on(trusted.all(&merges, ReadOpts::default()))
+            .unwrap()
+            .len()
+    };
+
+    sync();
+    assert_eq!(held_merges(), 2);
+    block_on(net.core.erase_rows("docs", &[row()])).unwrap();
+    sync();
+
+    assert_eq!(held_merges(), 0);
+}

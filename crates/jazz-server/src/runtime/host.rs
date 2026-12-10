@@ -49,6 +49,11 @@ pub(super) enum Job {
         Vec<jazz::ids::RowUuid>,
         JobReply<Result<jazz::db::HistoryTruncation, jazz::db::Error>>,
     ),
+    EraseRows(
+        String,
+        Vec<jazz::ids::RowUuid>,
+        JobReply<Result<jazz::db::RowErasure, jazz::db::Error>>,
+    ),
     Encrypts(JobReply<bool>),
     Registry(JobReply<bool>),
     Sheds(JobReply<EgressSheds>),
@@ -126,6 +131,9 @@ impl Job {
             }
             Self::TruncateHistory(table, ids, reply) => {
                 let _ = reply.send(Ok(block_on(owner.db.truncate_history(&table, &ids))));
+            }
+            Self::EraseRows(table, ids, reply) => {
+                let _ = reply.send(Ok(block_on(owner.db.erase_rows(&table, &ids))));
             }
             Self::Encrypts(reply) => {
                 let _ = reply.send(Ok(owner.encrypts()));
@@ -2182,6 +2190,17 @@ impl ServerRuntimeHandle {
         ids: Vec<jazz::ids::RowUuid>,
     ) -> Result<Result<jazz::db::HistoryTruncation, jazz::db::Error>, String> {
         self.request(|reply| Job::TruncateHistory(table, ids, reply))
+            .await
+    }
+
+    /// Erase rows `ids` of table `table` ([`jazz::db::Db::erase_rows`]):
+    /// the outer error is the runtime's, the inner one the store's refusal.
+    pub async fn erase_rows(
+        &self,
+        table: String,
+        ids: Vec<jazz::ids::RowUuid>,
+    ) -> Result<Result<jazz::db::RowErasure, jazz::db::Error>, String> {
+        self.request(|reply| Job::EraseRows(table, ids, reply))
             .await
     }
 
