@@ -9153,17 +9153,13 @@ mod tests {
         let mut largest = 0;
         let mut trickled = 0;
         let mut outbound = client.tick_take();
-        // Real time spent waiting for the server's answers: the paused clock
-        // jumps minutes while trickling. Trickling itself is this thread's
-        // own work (masking and parsing megabytes in a debug build), so its
-        // real time measures the machine and its load, not the server, and
-        // does not count.
-        let mut waited = Duration::ZERO;
+        // Real time: the paused clock jumps minutes while trickling.
+        let deadline = std::time::Instant::now() + WS_SETTLE_DEADLINE;
         while writes
             .iter()
             .any(|write| client.write_fate(write).is_none())
         {
-            assert!(waited < WS_SETTLE_DEADLINE, "the upload must land");
+            assert!(std::time::Instant::now() < deadline, "the upload must land");
             // Only the upload runs on the paused clock: the server's answers
             // are awaited in real time, as its runtime works on its own.
             for message in encode_ws_frame_batches(&outbound).expect("encode client frames") {
@@ -9178,9 +9174,7 @@ mod tests {
                     "a link whose message is still arriving must stay open"
                 );
             }
-            let at = std::time::Instant::now();
             let inbound = try_receive_ws_encoded_frames(&mut ws).await;
-            waited += at.elapsed();
             outbound = if inbound.is_empty() {
                 client.tick_take()
             } else {
