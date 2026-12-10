@@ -131,26 +131,6 @@ pub(crate) async fn has_object<Driver: SqlConnection>(
     Ok(table_kind(conn, name).await?.is_some() || has_index(conn, name).await?)
 }
 
-/// How the main schema spells object `name`, as SQLite matches names
-/// (ASCII case folded), to name it in an error. Reads `sqlite_master`:
-/// only for a refusal, never on a path that succeeds.
-pub(crate) async fn spelling<Driver: SqlConnection>(
-    conn: &Storage<Driver>,
-    name: &str,
-) -> Result<String, Error> {
-    use crate::storage::OptionalExtension;
-    Ok(conn
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-            [name],
-            |row| row.get(0),
-        )
-        .await
-        .optional()
-        .map_err(storage)?
-        .unwrap_or_else(|| name.to_owned()))
-}
-
 /// One trigger, as `sqlite_master` stores it.
 #[derive(Debug, Clone)]
 pub(crate) struct Trigger {
