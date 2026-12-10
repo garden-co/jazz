@@ -5543,12 +5543,14 @@ mod tests {
 
         // Measure while the runtime is serving the writers: after a round
         // of ticks, and each probe queued while a tick is in progress, with
-        // a session served between probes.
+        // a session served and 0 to 2 more ticks between probes.
+        // Each wait fails after a bounded number of store rounds without
+        // progress, or once the store thread stops.
         let served_more = |sessions: u64| {
             let served = waits.sessions_served();
-            while waits.sessions_served() < served + sessions {
-                std::thread::yield_now();
-            }
+            waits.wait_until("sessions served under load", || {
+                waits.sessions_served() >= served + sessions
+            });
         };
         served_more(u64::from(WRITERS));
         waits.take();
@@ -5556,6 +5558,10 @@ mod tests {
         let mut writes = Vec::new();
         for n in 0..PROBES {
             served_more(1);
+            // Queued at every phase of the store's ticks, so host work
+            // skipped on some ticks and not others is seen.
+            let ticks = waits.ticks() + (n % 3) as u64;
+            waits.wait_until("ticks under load", || waits.ticks() >= ticks);
             server.block_on(accounts.login(principal.clone())).unwrap();
             login_jobs.push(waits.take().len());
             waits.wait_for_tick();
@@ -5570,7 +5576,7 @@ mod tests {
         }
         let rows = written.load(Ordering::Relaxed);
         eprintln!("rows uploaded under load: {rows}");
-        eprintln!("sessions served ahead of each catalogue write: {writes:?}");
+        eprintln!("ticks and sessions ahead of each catalogue write: {writes:?}");
         assert!(rows > 0, "the writers must load the server");
         server.block_on(async {
             state.shutdown.request_shutdown();
@@ -5585,9 +5591,17 @@ mod tests {
             "a login queued behind the runtime: host jobs per login {login_jobs:?}"
         );
         assert_eq!(writes.len(), PROBES, "one host job per catalogue write");
+        // A tick that served no session still counts: host work runs before
+        // every tick, so it waits for at most the one in progress.
+        let ticks: Vec<_> = writes.iter().map(|ahead| ahead.ticks).collect();
         assert!(
-            writes.iter().all(|&ahead| ahead <= 1),
-            "a catalogue write waited behind more than one tick: sessions served ahead of each {writes:?}"
+            ticks.iter().all(|&ahead| ahead <= 1),
+            "a catalogue write waited for more than one tick: ticks finished ahead of each {ticks:?}"
+        );
+        let sessions: Vec<_> = writes.iter().map(|ahead| ahead.sessions).collect();
+        assert!(
+            sessions.iter().all(|&ahead| ahead <= 1),
+            "a catalogue write waited behind more than one tick: sessions served ahead of each {sessions:?}"
         );
     }
 
@@ -9210,6 +9224,68 @@ mod tests {
             assert!(
                 matches!(client.write_fate(write), Some(Ok(()))),
                 "every trickled row must land"
+            );
+        }
+    }
+
+    // Internal route-boundary test: whether the store ticks because input
+    // arrived, or only on its idle tick, is not observable through the
+    // public client. Idle ticks are held off, so only input can tick it, and
+    // each round waits until the store has taken what arrived and has
+    // nothing left to do: no real-time deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_slow_input_is_answered_without_an_explicit_tick() {
+        let state = make_ws_convergence_test_state().await;
+        let client = TestClient::new(ws_public_schema_convert(), 0xa4, 0xa400).await;
+        let mut ws =
+            open_negotiated_duplex_ws(&state, AuthorSubject::for_test_bytes([0xa4; 16])).await;
+        let (_, setup_attachment) = settle_ws_todos_query(&client, &mut ws).await;
+        client.detach_query(setup_attachment);
+        let waits = state.store.as_ref().expect("store").host_waits();
+        waits.hold_idle_ticks();
+
+        let writes = (0..3)
+            .map(|index| client.write_todo(&format!("slow {index}")))
+            .collect::<Vec<_>>();
+        let mut outbound = client.tick_take();
+        let mut idle_rounds = 0;
+        while writes
+            .iter()
+            .any(|write| client.write_fate(write).is_none())
+        {
+            assert!(
+                idle_rounds < SLOW_UPLOAD_IDLE_ROUNDS,
+                "the server must answer slow input on its own"
+            );
+            let mut receives = waits.receives();
+            let mut sent = false;
+            for message in encode_ws_frame_batches(&outbound).expect("encode client frames") {
+                sent = true;
+                receives += 1;
+                // Each message takes longer to arrive than the idle timeout.
+                tokio::time::pause();
+                trickle(&mut ws, &client_binary_frame(&message)).await;
+                tokio::time::resume();
+            }
+            waits
+                .idle_after_receives("the store taking the slow input", receives)
+                .await;
+            let inbound = drain_ws_encoded_frames(&mut ws).await;
+            idle_rounds = if sent || !inbound.is_empty() {
+                0
+            } else {
+                idle_rounds + 1
+            };
+            outbound = if inbound.is_empty() {
+                client.tick_take()
+            } else {
+                client.receive_tick_take(inbound)
+            };
+        }
+        for write in &writes {
+            assert!(
+                matches!(client.write_fate(write), Some(Ok(()))),
+                "every slow row must land"
             );
         }
     }
