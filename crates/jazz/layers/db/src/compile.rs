@@ -314,7 +314,7 @@ pub struct Cut {
     /// A write check's unit's fresh inserts, by stored table: the rows
     /// [`PolicyExpr::InsertedByThisTransaction`] holds for. Empty outside a
     /// write check.
-    pub inserted: UnitInserts,
+    pub inserted: std::sync::Arc<UnitInserts>,
 }
 
 /// A write check's unit's fresh inserts: those its batch staged before it,
@@ -323,7 +323,7 @@ pub struct Cut {
 #[derive(Clone, Debug, Default)]
 pub struct UnitInserts {
     pub staged: std::sync::Arc<InsertedRows>,
-    pub own: std::sync::Arc<InsertedRows>,
+    pub own: InsertedRows,
 }
 
 impl UnitInserts {

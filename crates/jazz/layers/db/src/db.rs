@@ -7843,7 +7843,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             own,
             extra: Vec::new(),
             overlay: Some(overlay),
-            inserted: UnitInserts::default(),
+            inserted: Arc::default(),
         };
         let session = self.session(author);
         let (sql, params, _) = self
@@ -8218,10 +8218,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         // The unit's own fresh inserts go beside the batch's, not into
         // them: merging would copy the set the batch shares on every stage.
-        let inserted = UnitInserts {
+        let inserted = Arc::new(UnitInserts {
             staged: inserted,
-            own: Arc::new(self.unit_inserts.borrow().clone()),
-        };
+            own: self.unit_inserts.borrow().clone(),
+        });
         let mut grounded = grounded;
         #[cfg(any(test, feature = "testing"))]
         if !trusted.is_empty() && Arc::strong_count(&grounded) > 1 {
@@ -8248,7 +8248,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     async fn ground(&self, pending: Vec<DeferredCheck>, seq: u64) -> Result<(), Error> {
-        self.ground_after(pending, seq, Arc::default(), UnitInserts::default())
+        self.ground_after(pending, seq, Arc::default(), Arc::default())
             .await
     }
 
@@ -8257,7 +8257,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         mut pending: Vec<DeferredCheck>,
         seq: u64,
         mut grounded: Arc<GroundedRows>,
-        inserted: UnitInserts,
+        inserted: Arc<UnitInserts>,
     ) -> Result<(), Error> {
         // Each check runs under the schema its write was staged with.
         let mut live = Vec::with_capacity(pending.len());
@@ -8541,7 +8541,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         rounds: Vec<(DeferredCheck, usize, BTreeSet<String>)>,
         seq: u64,
-        inserted: &UnitInserts,
+        inserted: &Arc<UnitInserts>,
         evidence: &mut EvidenceBudget,
     ) -> Result<(), Error> {
         // Per stored table and round: how many writes passed in it, and
@@ -8687,7 +8687,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             own: self.own_rank(before),
             extra: Vec::new(),
             overlay: None,
-            inserted: UnitInserts::default(),
+            inserted: Arc::default(),
         };
         Ok(self
             .existing_at(&table.stored, row, key, Some(&cut))
@@ -8741,7 +8741,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             own: self.own_rank(seq),
             extra: Vec::new(),
             overlay: Some(CutOverlay::Grounded(Arc::default())),
-            inserted: UnitInserts::default(),
+            inserted: Arc::default(),
         };
         self.holds_as_of(active_schema, table, row, key, cut, policy)
             .await
