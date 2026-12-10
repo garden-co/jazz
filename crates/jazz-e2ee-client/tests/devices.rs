@@ -4927,6 +4927,10 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
     });
 }
 
+/// The most steps a removal test turns the runtime, moving its held clock
+/// on 2 ms each: 10 s on that clock, for a retry due after 250 ms.
+const REMOVAL_STEPS: u32 = 5000;
+
 /// Contract: when the runtime's completion of another device's removal
 /// request fails (here the random source refuses once, so its rotation
 /// fails), the runtime reports it and tries again after a wait, with no
@@ -5001,9 +5005,12 @@ fn a_failed_removal_completion_is_retried_by_the_runtime() {
         let removed = || {
             client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
         };
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut reported = false;
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !removed() {
             runtime.drive();
             reported |= runtime.state()["error"]
@@ -5011,12 +5018,9 @@ fn a_failed_removal_completion_is_retried_by_the_runtime() {
                 .is_some_and(|error| error.contains("random"));
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "not removed: {}",
-                runtime.state()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(steps < REMOVAL_STEPS, "not removed: {}", runtime.state());
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         assert!(!fail_next.get(), "the first completion failed");
         assert!(reported, "the failed completion was reported");
@@ -5080,17 +5084,18 @@ fn a_refused_removal_completion_is_reported_and_not_retried() {
         let removed = || {
             client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
         };
-        // A retry would wait on the real clock: turn the runtime meanwhile.
+        // A retry would wait on the runtime clock, held here: turn the
+        // runtime meanwhile, moving the clock on 2 ms a step, for 1.5 s.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut reported = false;
-        let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_millis(1500) {
+        for _ in 0..1500 / 2 {
             runtime.drive();
             reported |= runtime.state()["error"]
                 .as_str()
                 .is_some_and(|error| error.contains("device-not-active"));
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
         }
         assert!(reported, "the refusal was reported: {}", runtime.state());
         assert_eq!(client.removal_completions_for_test(), 1, "tried again");
@@ -5178,9 +5183,12 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
             client.with_account(|account| account.state.removed.contains(device)) == Some(true)
         };
         let (second_id, third_id) = (second.id(), third.id());
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut errors: Vec<String> = Vec::new();
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !(removed(&second_id) && removed(&third_id)) {
             runtime.drive();
             if let Some(error) = runtime.state()["error"].as_str()
@@ -5191,12 +5199,13 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                steps < REMOVAL_STEPS,
                 "not removed: {} {:?}",
                 runtime.state(),
                 client.removal_completion_devices_for_test()
             );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         let attempts = client.removal_completion_devices_for_test();
         let (refused, failed) = (attempts[0].clone(), attempts[1].clone());
@@ -5291,9 +5300,12 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
             client.with_account(|account| account.state.removed.contains(device)) == Some(true)
         };
         let (second_id, third_id) = (second.id(), third.id());
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut errors: Vec<String> = Vec::new();
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !(removed(&second_id) && removed(&third_id)) {
             runtime.drive();
             if let Some(error) = runtime.state()["error"].as_str()
@@ -5304,12 +5316,13 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                steps < REMOVAL_STEPS,
                 "not removed: {} {:?}",
                 runtime.state(),
                 client.removal_completion_devices_for_test()
             );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         let attempts = client.removal_completion_devices_for_test();
         let (refused, other) = (attempts[0].clone(), attempts[1].clone());
