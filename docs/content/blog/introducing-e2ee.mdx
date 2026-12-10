@@ -5,13 +5,13 @@ author: Joe Innes
 date: "2026-12-09"
 ---
 
-This blog post introduces post-quantum end-to-end encryption for Jazz 2.0. We're happy to answer questions on our [Discord](https://discord.gg/RN9UKh52be)!
+This blog post introduces post-quantum device accounts and end-to-end encryption for Jazz 2.0. We're happy to answer questions on our [Discord](https://discord.gg/RN9UKh52be)!
 
 We shipped end-to-end encryption in Jazz 2.0 on 30 November as part of 2.0.0-beta.6. Two days later, a group of the largest technology companies published a [joint statement on the transition to post-quantum cryptography](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography), backing government guidance to move to NIST's post-quantum standards, and to move faster.
 
 We've been hard at work since then to make Jazz post-quantum by default. As of Jazz 2.0.0-beta.9, it is: a new app is post-quantum from its very first user. Existing apps have smooth upgrade paths; read on for more.
 
-This update is important even if you never enabled E2EE in beta.6 or later, as it impacts both end-to-end encryption *and* device accounts of any age. We have introduced some changes to how device accounts work in order for us to be able to release a version of Jazz which is ready for the post-quantum world.
+This update is important even if you never enabled E2EE in beta.6 or later, as it impacts both end-to-end encryption _and_ device accounts of any age. We have introduced some changes to how device accounts work in order for us to be able to release a version of Jazz which is ready for the post-quantum world.
 
 # Device accounts, now post-quantum
 
@@ -23,7 +23,7 @@ In order to create a device account, each device generates a 256-bit secret. We 
 
 ## What we changed
 
-We worked hard to make sure that for most apps, *you don't have to do anything except update*. When you update, as your users sign in, their clients will automatically publish a post-quantum key, and your server will also use that to validate that your users are who they say they are.
+We worked hard to make sure that for most apps, _you don't have to do anything except update_. When you update, as your users sign in, their clients will automatically publish a post-quantum key, and your server will also use that to validate that your users are who they say they are.
 
 For a little more detail: until now, the proof your user was who they said they were was an Ed25519 signature. There is growing speculation that [OpenAI and Anthropic's brief statement about weaknesses](https://openai.com/index/joint-statement-recent-advances-cryptography/) they found in some of the cryptography that protects the internet refers to elliptic curve cryptography. Regardless of whether this speculation is accurate, the official guidance, from the NSA and CISA among others, is to move to post-quantum cryptography and to do it as soon as possible.
 
@@ -92,11 +92,19 @@ Plain columns keep everything Jazz 2.0 can do with them: indexes, ordering, rang
 
 The key lesson from classic Jazz was that the cryptography itself was always fast. What hurt was work that kept growing as history piled up. So, in Jazz 2.0, reads never replay signed history. The server checks permissions with its ordinary indexes. A device checks a space's key history once, when it first opens the space, and from then on decrypts each value with a key it already holds.
 
-The figures below come from our own runs of a native client and of Chromium, comparing an encrypted app with the same app in plaintext, for a space with 10 members, with post-quantum keys throughout.
+We measured these costs carefully as we built, both in a native client and in the browser.
 
-The most expensive thing a reader does is setting up keys: the first time an account opens the app on a new device, getting its keys ready adds about 80 ms in a native client and about 700 ms in the browser. Opening a space for the first time means unsealing the newest key the device was given, opening older keys from it, and checking the signed history of the space's key changes. That work grows with the number of key changes, not with how much data the space holds. For a space whose key has changed 10 times, it adds about 35 ms in a native client and 160 ms in the browser (each further key change adds about 1 ms native, 2 ms in the browser).
+Most of the cost of encryption is paid once: when an account first opens the app on a new device, and when that device first opens a space. For day-to-day use, encrypted data is nearly as fast as plaintext.
 
-After that, the cost is small. A device that opens the app again can show what it already holds about 20 ms later than plaintext in a native client (confirming its keys with the server takes about 80 ms more, in the background). Reading encrypted data costs microseconds per row: under 0.1 ms for a query that returns one row, about 1 ms native and 3 ms in the browser for one that returns 200. A write costs about 0.03 ms more to commit locally and about 2 ms more until the server acknowledges it.
+Setting up new keys on a fresh device is the most expensive operation. It adds about 70 ms in a native client and about 0.5 s in the browser.
+
+After that, each new space the device loads has a small cost, paid once when the device first opens the space. This cost grows with the number of key changes, not with the amount of data. If a space's key has changed 10 times, this adds about 25 ms natively and about 105 ms in the browser. Each further key change adds about 0.4 ms natively and 0.8 ms in the browser.
+
+Everyday costs are small:
+
+- Reopening the app adds about 12 ms natively, and makes no noticeable difference in the browser (because loading keys runs in parallel with set up that a plaintext app would be doing anyway).
+- Under 0.5 ms for a query returning a single row. Additional rows add a tiny amount: a query that returns 200 rows costs about 1 ms more natively and 2 ms more in the browser.
+- Writes cost fractions of a millisecond more, between 0.02 and 0.3 ms.
 
 ## Recovery and new devices
 
@@ -139,7 +147,7 @@ export const schema = s.defineSchema({
 });
 ```
 
-We also need to make sure that the user has the appropriate permissions:
+We also need to make sure that the user has the appropriate permissions using the `isMember` helper:
 
 ```ts
 const { definePermissions, isMember, session } = schema;
@@ -169,10 +177,9 @@ The full guide is in our docs: [Getting started with encryption](/docs/e2ee/gett
 
 # Upgrading to beta.9
 
-For most apps, upgrading is all you need to do:
+For most apps, upgrading is all you need to do is update your backends and clients (in that order: updated clients send post-quantum proofs, which only an updated backend can check).
 
-1. **Update your backends first, then your clients.** Updated clients send post-quantum proofs, which only an updated backend can check.
-2. **That's it.** Your existing users keep working, including those still on older clients, and updated clients publish their post-quantum keys on their own. Future versions of Jazz will tighten the defaults for both device-account sign-ins and encryption keys, in phases like those described above, so you don't need to change any settings yourself.
+Your existing users keep working, including those still on older clients, and updated clients publish their post-quantum keys on their own. Future versions of Jazz will tighten the defaults for both device-account sign-ins and encryption keys, in phases like those described above, so you don't need to change any settings yourself.
 
 A few apps need one more step:
 
