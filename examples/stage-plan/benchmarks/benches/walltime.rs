@@ -76,10 +76,18 @@ fn stage_plan_open_task_detail(bencher: divan::Bencher<'_, '_>) {
 
 /// A 50-row activity page (two indexed equalities) from a 30,000-row log:
 /// page cost should not depend on the table size (#2026).
-#[divan::bench(args = [30_000], sample_count = 1)]
+///
+/// Each sample times the first page read after a board is seeded and checked
+/// once, as a single sample always did: the board is a fresh, untimed input
+/// per sample and is read once. Later reads of the same board are several
+/// times faster, so a sample must never reuse one. One such read varies from
+/// run to run, so it takes 50 samples, each on its own board, for the result
+/// to hold still.
+#[divan::bench(args = [30_000], sample_count = 50, sample_size = 1)]
 fn stage_plan_activity_page(bencher: divan::Bencher<'_, '_>, activity_events: usize) {
-    let (_dir, fixture) = BoardFixture::file(3_000, 12_000, activity_events);
-    bencher.bench_local(|| fixture.bounded_activity_page_count());
+    bencher
+        .with_inputs(|| BoardFixture::file(3_000, 12_000, activity_events))
+        .bench_local_refs(|(_dir, fixture)| fixture.bounded_activity_page_count());
 }
 
 /// Move a card in or out of a live filtered view: one indexed-field flip
