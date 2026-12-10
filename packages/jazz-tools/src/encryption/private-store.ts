@@ -277,7 +277,17 @@ export function servePrivateStore(
   const tick = () => {
     if (signal.aborted) return Promise.resolve();
     const taken = withBytes ? target.takeStoreRequestsWithBytes!() : target.takeStoreRequests();
-    if (withBytes) checkTakenWithBytes(taken);
+    if (withBytes) {
+      try {
+        checkTakenWithBytes(taken);
+      } catch (error) {
+        // Called from a wake or a timer, a throw here would be uncaught and
+        // the requests taken would wait out their deadline: fail them now,
+        // with the reason, as any failed answer is.
+        failTaken(target, taken, error instanceof Error ? error.message : String(error));
+        return running ?? Promise.resolve();
+      }
+    }
     for (let at = 0; at < taken.length; at += withBytes ? 2 : 1) {
       const request = JSON.parse(taken[at] as string) as StoreRequest;
       const given = withBytes ? (taken[at + 1] ?? undefined) : undefined;
@@ -376,8 +386,7 @@ export function servePrivateStore(
 /**
  * `takeStoreRequestsWithBytes` returns pairs: a request's text, then its
  * bytes or null. Anything else would pair a request with another's bytes, so
- * the batch is refused whole, before any of it is queued; the runtime gives
- * up on those requests at its own deadline.
+ * the batch is refused whole, before any of it is queued (see `failTaken`).
  */
 function checkTakenWithBytes(taken: readonly unknown[]): void {
   if (taken.length % 2 !== 0)
@@ -392,6 +401,24 @@ function checkTakenWithBytes(taken: readonly unknown[]): void {
       throw new TypeError(
         `takeStoreRequestsWithBytes returned ${typeof bytes} where bytes or null belong, at ${at + 1}`,
       );
+  }
+}
+
+/**
+ * Fails at once every request in a batch refused whole: each text that reads
+ * as a request, wherever it sits, is answered with `reason`.
+ */
+function failTaken(target: StoreTarget, taken: readonly unknown[], reason: string): void {
+  for (const item of taken) {
+    if (typeof item !== "string") continue;
+    let request: StoreRequest;
+    try {
+      request = JSON.parse(item) as StoreRequest;
+    } catch {
+      continue;
+    }
+    if (typeof request?.id !== "string") continue;
+    if (!target.replyStore(request.id, false, reason)) refused(request);
   }
 }
 
