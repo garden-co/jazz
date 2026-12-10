@@ -277,6 +277,7 @@ export function servePrivateStore(
   const tick = () => {
     if (signal.aborted) return Promise.resolve();
     const taken = withBytes ? target.takeStoreRequestsWithBytes!() : target.takeStoreRequests();
+    if (withBytes) checkTakenWithBytes(taken);
     for (let at = 0; at < taken.length; at += withBytes ? 2 : 1) {
       const request = JSON.parse(taken[at] as string) as StoreRequest;
       const given = withBytes ? (taken[at + 1] ?? undefined) : undefined;
@@ -370,6 +371,28 @@ export function servePrivateStore(
     },
     drain: tick,
   };
+}
+
+/**
+ * `takeStoreRequestsWithBytes` returns pairs: a request's text, then its
+ * bytes or null. Anything else would pair a request with another's bytes, so
+ * the batch is refused whole, before any of it is queued; the runtime gives
+ * up on those requests at its own deadline.
+ */
+function checkTakenWithBytes(taken: readonly unknown[]): void {
+  if (taken.length % 2 !== 0)
+    throw new TypeError(
+      `takeStoreRequestsWithBytes returned ${taken.length} items; expected a request text and its bytes (or null) per request`,
+    );
+  for (let at = 0; at < taken.length; at += 2) {
+    if (typeof taken[at] !== "string")
+      throw new TypeError(`takeStoreRequestsWithBytes returned a non-text request at ${at}`);
+    const bytes = taken[at + 1];
+    if (bytes !== null && !(bytes instanceof Uint8Array))
+      throw new TypeError(
+        `takeStoreRequestsWithBytes returned ${typeof bytes} where bytes or null belong, at ${at + 1}`,
+      );
+  }
 }
 
 /** How long the app's store may take to answer a request (the runtime gives up at the same time). */

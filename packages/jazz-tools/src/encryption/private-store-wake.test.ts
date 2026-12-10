@@ -104,3 +104,35 @@ it("clears the host's store wake when serving stops", () => {
   serving.stop();
   expect(setWake.mock.calls).toEqual([[expect.any(Function)], [null]]);
 });
+
+it("refuses a taken batch whose texts and bytes are not paired, before queueing any of it", async () => {
+  const request = JSON.stringify({ id: "1", op: "openScope", scope: "alice" });
+  let taken: unknown[] = [];
+  const runtime = {
+    ...target(),
+    takeStoreRequestsWithBytes: vi.fn(() => taken.splice(0) as (string | Uint8Array | null)[]),
+    replyStoreWithBytes: vi.fn(() => true),
+  };
+  const openScope = vi.fn(memoryPrivateStore().openScope);
+  const serving = servePrivateStore(runtime, { ...memoryPrivateStore(), openScope });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    taken = [request];
+    expect(() => serving.drain()).toThrow(/returned 1 items; expected a request text/);
+    taken = [request, "not bytes"];
+    expect(() => serving.drain()).toThrow(/returned string where bytes or null belong, at 1/);
+    taken = [new Uint8Array(1), null];
+    expect(() => serving.drain()).toThrow(/returned a non-text request at 0/);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(openScope).not.toHaveBeenCalled();
+    expect(runtime.replyStore).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+
+    taken = [request, null];
+    await serving.drain();
+    expect(openScope).toHaveBeenCalledOnce();
+    expect(runtime.replyStoreWithBytes).toHaveBeenCalledExactlyOnceWith("1", true, '"1"', []);
+  } finally {
+    serving.stop();
+  }
+});
