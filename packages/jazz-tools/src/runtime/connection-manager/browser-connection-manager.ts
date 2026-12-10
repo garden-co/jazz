@@ -252,6 +252,20 @@ export class BrowserConnectionManager extends ConnectionManager {
     };
     // The first connection may already be under way (see `earlyConnection`);
     // any later one, or one for another schema, connects here.
+    //
+    // An early connection that isn't adopted is cancelled on its own port
+    // (synchronously, in `shutdown`), and the replacement connects on a new
+    // one; the worker isn't promised to read the two ports in that order.
+    // Waiting for the cancel's acknowledgement would make this switch
+    // asynchronous, so it doesn't. The worst case is short: the cancel is
+    // still in flight when the new connect is admitted. Under the same
+    // sign-in and build the two share the store, and the cancel then
+    // releases only the early claim. Under another sign-in or build the
+    // worker refuses the new connect as held by another tab; that is
+    // `admissionRefused`, so this tab tries again on its own after
+    // `workerRecoveryDelayMs` (250 ms at first), by when the cancel has
+    // landed. Waits stay pending meanwhile, well within
+    // `HELD_BY_ANOTHER_TAB_PATIENCE_MS`, so the app sees nothing.
     const early = this.earlyConnection;
     this.earlyConnection = undefined;
     const adopted =
