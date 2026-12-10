@@ -8219,7 +8219,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // The unit's own fresh inserts go beside the batch's, not into
         // them: merging would copy the set the batch shares on every stage.
         let inserted = Arc::new(UnitInserts {
-            staged: inserted,
+            staged: Some(inserted),
             own: self.unit_inserts.borrow().clone(),
         });
         let mut grounded = grounded;

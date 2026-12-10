@@ -320,9 +320,10 @@ pub struct Cut {
 /// A write check's unit's fresh inserts: those its batch staged before it,
 /// shared with the batch rather than copied, and the checked write's own.
 /// Kept apart so a stage costs the same however many inserts came before it.
+/// Outside a write check both are empty, and `staged` allocates nothing.
 #[derive(Clone, Debug, Default)]
 pub struct UnitInserts {
-    pub staged: std::sync::Arc<InsertedRows>,
+    pub staged: Option<std::sync::Arc<InsertedRows>>,
     pub own: InsertedRows,
 }
 
@@ -330,7 +331,8 @@ impl UnitInserts {
     /// The unit's fresh inserts into stored table `stored`.
     pub fn rows(&self, stored: &str) -> BTreeSet<&([u8; 16], Vec<u8>)> {
         self.staged
-            .get(stored)
+            .as_ref()
+            .and_then(|staged| staged.get(stored))
             .into_iter()
             .chain(self.own.get(stored))
             .flatten()
