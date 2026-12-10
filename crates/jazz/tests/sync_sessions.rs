@@ -201,6 +201,52 @@ fn disconnect_releases_the_session_and_reconnect_resumes() {
     assert_eq!(local(&alice), 4, "the resumed subscription catches up");
 }
 
+/// A client whose upstream closed under a send, before its host saw the
+/// link end, loses that link like any other drop: its sync goes on, local
+/// reads and writes keep working, and the write reaches the server over the
+/// next link.
+#[test]
+fn a_link_closed_under_a_client_send_is_lost_and_the_client_goes_on() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let closed = Rc::new(RefCell::new(false));
+    let client_side = Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        broken: closed.clone(),
+    });
+    let server_side = Box::new(Pipe {
+        out: down,
+        inbound: up,
+        broken: Rc::new(RefCell::new(false)),
+    });
+    let upstream = block_on(alice.connect_upstream(client_side));
+    let session = server.accept_subscriber(server_side, user(1)).unwrap();
+    let prepared = alice.prepare_query(&Query::from("messages")).unwrap();
+    let _stream = block_on(alice.subscribe(&prepared, ReadOpts::default())).unwrap();
+    post(&server, 0);
+    pump(&server, &[&alice]);
+    assert_eq!(local(&alice), 1);
+
+    *closed.borrow_mut() = true;
+    let cells: BTreeMap<String, Value> = [("body".to_owned(), Value::String("a1".into()))].into();
+    block_on(alice.insert("messages", cells, jazz::db::InsertOptions::default())).unwrap();
+    block_on(alice.tick()).expect("a closed link is lost, not a failure of the store");
+    block_on(alice.tick()).expect("the store goes on without a link");
+    assert_eq!(local(&alice), 2);
+
+    // The host sees the link end and connects again.
+    alice.detach_connection(&upstream);
+    server.disconnect_subscriber(session);
+    let (client_side, server_side, _) = pipe();
+    let _upstream = block_on(alice.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    pump(&server, &[&alice]);
+    assert_eq!(local(&server), 2, "the write goes up over the next link");
+}
+
 /// Churn: 300 clients connect, subscribe, sync and leave while one long
 /// lived client stays. The server ends with one session and one slot.
 #[test]

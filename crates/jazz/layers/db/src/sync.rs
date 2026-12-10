@@ -10226,6 +10226,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 }
 
 impl Client {
+    /// Drop the upstream link as lost: reads stop waiting, writes queue,
+    /// and the next link starts over.
+    fn lose_link(&mut self) {
+        self.port.transport.take();
+        self.clear_once_requests();
+        // What the authority deployed is known again once the next
+        // upstream sends its catalogue.
+        self.catalogued = false;
+        self.context = None;
+        let mut link = self.hint.get();
+        link.detached = true;
+        self.hint.set(link);
+        // Nothing is answered on a link that is gone: a first load (one
+        // opened meanwhile included) waits for the next upstream's answer,
+        // and whose answer that is (global or not), the next upstream says.
+        // What each read holds stands until it says, and what subscribers
+        // were last confirmed stands meanwhile (the last known).
+        self.reset_reads(None);
+    }
+
     /// Forget closed reads' holds once every read they wait for was told
     /// what it holds, or closed (see `closed_holds`).
     fn prune_closed_holds(&mut self) {
@@ -13725,7 +13745,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     client.port.queues.outbox.replace(held);
                     break;
                 }
-                Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
+                // A message no link can carry fails the same way on every
+                // link: the driver stops on it.
+                Err(error) if encode_frames(message).is_err() => {
+                    return Err(Error::new(ErrorCode::Storage, format!("{error:?}")));
+                }
+                // The link closed under this send, before its host saw it
+                // end: it is lost like any dropped link, and the store goes
+                // on. The next link asks its reads again and resends unsettled
+                // commits, as after any drop.
+                Err(TransportError::Failed(error)) => {
+                    tracing::debug!(%error, "upstream send failed; dropping the link");
+                    client.lose_link();
+                    return Ok(());
+                }
             }
         }
         // With nothing new to send, the rest of a split message still goes
@@ -13735,7 +13768,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         match transport.borrow_mut().flush() {
             Ok(()) | Err(TransportError::Backpressure) => {}
-            Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
+            Err(TransportError::Failed(error)) => {
+                tracing::debug!(%error, "upstream flush failed; dropping the link");
+                client.lose_link();
+                return Ok(());
+            }
         }
         if had_batch && !client.port.queues.owes() {
             let batch = &client.port.queues.send_batch;
@@ -14034,24 +14071,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Drop the upstream link: reads stop waiting, writes queue.
     fn detach_upstream(&self) {
-        let Some(mut client) = self.client_mut() else {
-            return;
-        };
-        client.port.transport.take();
-        client.clear_once_requests();
-        // What the authority deployed is known again once the next
-        // upstream sends its catalogue.
-        client.catalogued = false;
-        client.context = None;
-        let mut link = client.hint.get();
-        link.detached = true;
-        client.hint.set(link);
-        // Nothing is answered on a link that is gone: a first load (one
-        // opened meanwhile included) waits for the next upstream's answer,
-        // and whose answer that is (global or not), the next upstream says.
-        // What each read holds stands until it says, and what subscribers
-        // were last confirmed stands meanwhile (the last known).
-        client.reset_reads(None);
+        if let Some(mut client) = self.client_mut() {
+            client.lose_link();
+        }
     }
 
     /// Sends sessions the Global fates this relay held (see [`HeldFate`])
