@@ -2827,35 +2827,51 @@ fn a_withdrawn_or_empty_recovery_at_start_leaves_the_verification_as_it_is() {
     });
 }
 
-/// The account and device tables a recovery could write to.
-const ACCOUNT_TABLES: [&str; 16] = [
-    "__e2ee_account_roots",
-    "__e2ee_account_identities",
-    "__e2ee_account_keys",
-    "__e2ee_account_successors",
-    "__e2ee_public_account_successors",
-    "__e2ee_recovery_roots",
-    "__e2ee_recovery_deliveries",
-    "__e2ee_commitments",
-    "__e2ee_device_keys",
-    "__e2ee_device_proofs",
-    "__e2ee_device_requests",
-    "__e2ee_device_challenges",
-    "__e2ee_device_approvals",
-    "__e2ee_public_device_approvals",
-    "__e2ee_device_removal_requests",
-    "__e2ee_device_deliveries",
-];
+/// Every row of every `__e2ee_*` table of the schema that `db` holds, as
+/// its table, id and cells, in order: what two runs compare.
+fn e2ee_rows(db: &Db) -> Vec<String> {
+    let schema = secure_schema_with(&EncryptionSettings::default());
+    let tables: Vec<_> = schema
+        .tables()
+        .iter()
+        .filter(|table| table.name.starts_with("__e2ee_"))
+        .collect();
+    assert!(
+        tables
+            .iter()
+            .any(|table| table.name == "__e2ee_recovery_roots"),
+        "the schema's E2EE tables"
+    );
+    let mut rows = Vec::new();
+    for table in tables {
+        for row in all(db, Query::from(table.name.as_str())).unwrap() {
+            rows.push(format!(
+                "{} {:?} {:?}",
+                table.name,
+                row.row_uuid(),
+                row.cells().collect::<Vec<_>>()
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
 
-/// How many rows each table in [`ACCOUNT_TABLES`] holds.
-type TableRows = Vec<(&'static str, usize)>;
+/// A random source that draws the same bytes from the same seed (an
+/// xorshift64* stream), so two runs of one scenario write the same rows.
+/// Only for comparing such runs: it is not secure.
+struct SeededRandom(u64);
 
-/// The rows of every table in [`ACCOUNT_TABLES`] that `db` holds.
-fn account_rows(db: &Db) -> TableRows {
-    ACCOUNT_TABLES
-        .into_iter()
-        .map(|table| (table, count(db, table)))
-        .collect()
+impl jazz_e2ee::RandomSource for SeededRandom {
+    fn fill(&mut self, dest: &mut [u8]) -> jazz_e2ee::Result<()> {
+        for byte in dest {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            *byte = (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8;
+        }
+        Ok(())
+    }
 }
 
 /// Contract: a recovery handed to the runtime before its loop has verified
@@ -2863,16 +2879,17 @@ fn account_rows(db: &Db) -> TableRows {
 /// When verification fails, here because the server holds a root for
 /// lena's account that her identity did not sign (`root-not-mine`), the
 /// secret stays unused: the runtime's status stays unset, the handed call
-/// never answers with a recovery (once withdrawn, it answers `closed`), and
-/// the rows written are exactly those of the same failed verification with
-/// no secret handed over: no recovery root, delivery or account row.
+/// does not answer until withdrawn, and then answers `closed`, and every
+/// row of every E2EE table, ids and values, on the server and on the
+/// device, is exactly that of the same failed verification with no secret
+/// handed over: no recovery root, delivery or account key among them.
 ///
 /// ```text
 /// server ──root "app" for lena's account──► (stored)
 /// lena's device ──recoveryAtStart (secret)──► (loop not run yet)
 /// loop ──verify──✗ root-not-mine   (secret unused)
 /// lena's device ──recoveryWithdraw──► handed call answers closed
-/// rows written == rows of the same verification without the secret
+/// every E2EE row == that of the same verification without the secret
 /// ```
 #[test]
 fn a_recovery_handed_over_before_a_failed_verification_stays_unused() {
@@ -2880,16 +2897,13 @@ fn a_recovery_handed_over_before_a_failed_verification_stays_unused() {
     within(|| {
         let with_secret = failed_verification(Some(RecoverySecret::from_bytes([0x3c; 32])));
         let without = failed_verification(None);
-        assert_eq!(with_secret, without, "the secret wrote nothing");
-        let (server_rows, device_rows) = with_secret;
-        for rows in [&server_rows, &device_rows] {
-            for (table, count) in rows {
-                if table.contains("recovery")
-                    || table.starts_with("__e2ee_account_") && *table != "__e2ee_account_roots"
-                {
-                    assert_eq!(*count, 0, "{table}: {rows:?}");
-                }
-            }
+        assert_eq!(with_secret.0, without.0, "the server's rows");
+        assert_eq!(with_secret.1, without.1, "the device's rows");
+        for row in with_secret.0.iter().chain(&with_secret.1) {
+            assert!(
+                !row.starts_with("__e2ee_recovery_") && !row.starts_with("__e2ee_account_keys"),
+                "{row}"
+            );
         }
     });
 }
@@ -2898,14 +2912,16 @@ fn a_recovery_handed_over_before_a_failed_verification_stays_unused() {
 /// her identity did not sign, handing `secret` over with `recoveryAtStart`
 /// before the loop verifies, until verification has failed with
 /// `root-not-mine`. Checks that the status stays unset and that the handed
-/// call does not answer with a recovery, then returns the rows of
-/// [`ACCOUNT_TABLES`] on the server and on the device.
+/// call answers `closed` once withdrawn, then returns the [`e2ee_rows`] of
+/// the server and of the device. The device draws from a seeded random
+/// source and the server's rows have fixed ids, so two runs that write the
+/// same rows return the same.
 fn failed_verification(
     secret: Option<jazz_e2ee_client::host::RecoverySecret>,
-) -> (TableRows, TableRows) {
+) -> (Vec<String>, Vec<String>) {
     let server = secure_authority_with(&EncryptionSettings::default(), None);
-    let (lena, _) = device_account(0x3c);
-    let device = uuid::Uuid::new_v4();
+    let (lena, identity) = device_account(0x3c);
+    let device = uuid::Uuid::parse_str("3887b2ad-b21b-4821-bdd9-06f6eab17799").unwrap();
     let mut key_row =
         std::collections::BTreeMap::from([("deviceId".to_owned(), Value::Uuid(device))]);
     key_row.insert("publicKey".to_owned(), Value::Bytes(vec![7; 32]));
@@ -2914,7 +2930,19 @@ fn failed_verification(
     key_row.insert("signingPublicKey".to_owned(), Value::Bytes(vec![8; 32]));
     key_row.insert("signingMechanism".to_owned(), text("jazz.sodium.sign"));
     key_row.insert("signingVersion".to_owned(), Value::I64(1));
-    block_on(server.insert("__e2ee_device_keys", key_row, Default::default())).unwrap();
+    // Fixed row ids (UUIDv7, as generated ones are), so both runs match.
+    let fixed = |id: &str| jazz::db::InsertOptions {
+        row_id: Some(jazz::ids::RowUuid::from_bytes(
+            *uuid::Uuid::parse_str(id).unwrap().as_bytes(),
+        )),
+        ..Default::default()
+    };
+    block_on(server.insert(
+        "__e2ee_device_keys",
+        key_row,
+        fixed("01a25d89-bd21-7a91-893a-39c2bfb3f0a8"),
+    ))
+    .unwrap();
     block_on(server.insert(
         "__e2ee_account_roots",
         std::collections::BTreeMap::from([
@@ -2925,14 +2953,26 @@ fn failed_verification(
                 Value::Uuid(lena.account_id().unwrap().0),
             ),
             ("deviceId".to_owned(), Value::Uuid(device)),
-            ("epochId".to_owned(), Value::Uuid(uuid::Uuid::new_v4())),
+            (
+                "epochId".to_owned(),
+                Value::Uuid(uuid::Uuid::parse_str("5d1c2a4e-8f3b-4c6d-9e7a-1b2c3d4e5f60").unwrap()),
+            ),
             ("kind".to_owned(), text("app")),
         ]),
-        Default::default(),
+        fixed("01a25d89-bd3a-7581-ba97-3b6217f1c029"),
     ))
     .unwrap();
 
-    let (lena_device, _) = lena_device(&server, 0x3c, 1);
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: memory(),
+        declarations: declarations_with(EncryptionSettings::default()),
+        account_id: account_id(lena),
+        registry: jazz_e2ee::registry::Registry::builtin(),
+        random: Box::new(SeededRandom(0x3c)),
+        device_account: Some(&identity),
+    }))
+    .unwrap();
+    let lena_device = attach(&server, client, lena, 1);
     let (runtime, _client, db, _link) = unstarted_runtime(lena_device);
     let mut handed = secret.map(|secret| {
         runtime.call(
@@ -2964,27 +3004,22 @@ fn failed_verification(
     assert!(error.starts_with("root-not-mine"), "{state}");
     assert!(state["status"].is_null(), "{state}");
     if let Some(handed) = handed {
-        let answer = match answer {
-            Some(answer) => answer,
-            None => {
-                drive(
-                    &server,
-                    &[&db],
-                    runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
-                )
-                .unwrap();
-                futures::FutureExt::now_or_never(handed).expect("answered once withdrawn")
-            }
-        };
-        let refused = answer.expect_err("the secret was not used");
+        assert!(answer.is_none(), "answered before withdrawn: {answer:?}");
+        drive(
+            &server,
+            &[&db],
+            runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
+        )
+        .unwrap();
+        let answer = futures::FutureExt::now_or_never(handed).expect("answered once withdrawn");
         assert!(
-            refused.starts_with("closed") || refused.starts_with("root-not-mine"),
-            "{refused}"
+            matches!(&answer, Err(refused) if refused.starts_with("closed")),
+            "{answer:?}"
         );
     }
     let state = runtime.state();
     assert!(state["status"].is_null(), "{state}");
-    (account_rows(&server), account_rows(&db))
+    (e2ee_rows(&server), e2ee_rows(&db))
 }
 
 /// Contract: a device account registers the recovery root its account
