@@ -13,9 +13,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const LEGACY_HASH_SUFFIX = /::h[0-9a-f]{16}$/;
-// A v0 crate disambiguator: 64-bit hex without leading zeros, after a crate
-// name and before its path. A short `[1]` (a repeated symbol) is kept.
-const CRATE_DISAMBIGUATOR = /(?<=[A-Za-z0-9_])\[[0-9a-f]{9,16}\](?=::)/g;
+// A v0 crate disambiguator: a non-zero 64-bit value printed as lowercase hex
+// without leading zeros (1 to 16 digits), after a crate name and before its
+// path (rustc-demangle's `print_path`, crate root). A repeat marker such as
+// `[1]` at the end of a name is not followed by `::` and is kept.
+const CRATE_DISAMBIGUATOR = /(?<=[A-Za-z0-9_])\[[1-9a-f][0-9a-f]{0,15}\](?=::)/g;
 const CUSTOM_SECTION = 0;
 const FUNCTION_NAMES = 1;
 

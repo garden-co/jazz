@@ -72,12 +72,16 @@ test("drops v0 crate disambiguators and keeps repeat markers", () => {
     "<rusqlite[b6695afde5fe1697]::Connection as jazz_db[5d24ad9e1d68100]::Conn>::run[1]",
     "core::ptr::drop_in_place::<[u8; 32usize]>",
     "not_a_crate[abc]::f",
+    "one_digit[7]::g",
+    "leading_zero[0]::h",
   ]);
   const after = moduleWithNames([
     "<jazz_db::db::Db>::insert::{closure#0}",
     "<rusqlite::Connection as jazz_db::Conn>::run[1]",
     "core::ptr::drop_in_place::<[u8; 32usize]>",
-    "not_a_crate[abc]::f",
+    "not_a_crate::f",
+    "one_digit::g",
+    "leading_zero[0]::h",
   ]);
   assert.deepEqual(stripSymbolHashes(before), after);
   assert.ok(WebAssembly.validate(stripSymbolHashes(before)));
