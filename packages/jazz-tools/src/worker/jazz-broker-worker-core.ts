@@ -473,16 +473,37 @@ function attachBootstrapPort(
   let runtimeAdmission = false;
   const parentLifetime = new AbortController();
   // A tab that connected before its runtime existed asks to attach here.
+  // Until the worker watches that page's liveness lock, nothing tells it the
+  // page went away (the page posts the lock's name once it is granted), so a
+  // held admission expires as an idle bootstrap port does.
   let askToAttach!: () => void;
-  const attachAsked = new Promise<void>((resolve) => (askToAttach = resolve));
+  let expireAttachHold!: (error: Error) => void;
+  const attachAsked = new Promise<void>((resolve, reject) => {
+    askToAttach = resolve;
+    expireAttachHold = reject;
+  });
+  attachAsked.catch(() => undefined);
+  let attachHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  let livenessWatched = false;
+  const attachHold: AttachHold = {
+    asked: attachAsked,
+    prepared() {
+      if (livenessWatched || bootstrapFinished) return;
+      attachHoldTimer = setTimeout(
+        () => expireAttachHold(new Error(BROWSER_ATTACH_HOLD_EXPIRED)),
+        BOOTSTRAP_IDLE_MS,
+      );
+    },
+  };
   // A vanished page or iframe may never deliver a close message. Probe-only
   // ports remain unclaimed; starting runtime admission or lease allocation
   // clears this timer and uses that operation's own cancellation protocol.
-  const idleTimer = setTimeout(() => closeBootstrapPort(), 30_000);
+  const idleTimer = setTimeout(() => closeBootstrapPort(), BOOTSTRAP_IDLE_MS);
   const finishBootstrap = () => {
     if (bootstrapFinished) return;
     bootstrapFinished = true;
     clearTimeout(idleTimer);
+    clearTimeout(attachHoldTimer);
     pendingBootstrapOperations -= 1;
     maybeCloseWorker();
     retireUnclaimedRuntimeOwners();
@@ -522,13 +543,16 @@ function attachBootstrapPort(
       return;
     }
     if (message?.type === "attach-runtime" && runtimeAdmission) {
+      clearTimeout(attachHoldTimer);
       askToAttach();
       return;
     }
     if (message?.type === "bootstrap-liveness-lock" && runtimeAdmission) {
       // The page went away before it attached: fence the admission as a
       // cancel does. Attaching (which detaches these listeners) or a cancel
-      // stops the watch.
+      // stops the watch, which from now on replaces the hold's expiry.
+      livenessWatched = true;
+      clearTimeout(attachHoldTimer);
       const locks = (globalThis.navigator as Navigator | undefined)?.locks;
       locks
         ?.request(message.name, { signal: parentLifetime.signal }, () => {
@@ -640,7 +664,7 @@ function attachBootstrapPort(
           detachBootstrapListeners();
           finishBootstrap();
         },
-        message.attachWhenAsked ? attachAsked : null,
+        message.attachWhenAsked ? attachHold : null,
       );
     } else {
       detachBootstrapListeners();
@@ -1086,13 +1110,26 @@ function retireUnclaimedRuntimeOwners(): void {
   }
 }
 
+/** How long a bootstrap port may sit without an operation, or a held admission without its page's liveness lock. */
+const BOOTSTRAP_IDLE_MS = 30_000;
+const BROWSER_ATTACH_HOLD_EXPIRED =
+  "The tab did not attach to its prepared runtime in time, and its page's liveness is not watched";
+
+/** A tab connecting before its runtime exists: the worker holds its admission until it asks to attach. */
+interface AttachHold {
+  /** Resolves when the tab asks to attach; rejects when the hold expires. */
+  asked: Promise<void>;
+  /** The worker answered `runtime-prepared`: the hold's expiry starts, unless the page's liveness is watched. */
+  prepared(): void;
+}
+
 async function connectTab(
   port: MessagePort,
   message: BrowserSharedWorkerConnectRequest,
   signal: AbortSignal,
   finishBootstrap: () => void,
-  /** Set when the tab connected before its runtime existed: resolves when it asks to attach. */
-  attachAsked: Promise<void> | null = null,
+  /** Set when the tab connected before its runtime existed. */
+  attachHold: AttachHold | null = null,
 ): Promise<void> {
   const claim = Symbol("runtime-admission");
   let claimedContext: RuntimeContext | undefined;
@@ -1186,7 +1223,7 @@ async function connectTab(
       return configureServer(context, message.options);
     });
     assertAdmission();
-    if (attachAsked) {
+    if (attachHold) {
       const admitted = context;
       // The store is open and this tab admitted: dial the server now, as
       // the tab's first message would, so the link is up when the tab's
@@ -1199,14 +1236,21 @@ async function connectTab(
       });
       assertAdmission();
       post(port, { type: "runtime-prepared" });
+      attachHold.prepared();
       await new Promise<void>((resolve, reject) => {
         const aborted = () => reject(signal.reason);
         if (signal.aborted) return aborted();
         signal.addEventListener("abort", aborted, { once: true });
-        void attachAsked.then(() => {
-          signal.removeEventListener("abort", aborted);
-          resolve();
-        });
+        attachHold.asked.then(
+          () => {
+            signal.removeEventListener("abort", aborted);
+            resolve();
+          },
+          (error: unknown) => {
+            signal.removeEventListener("abort", aborted);
+            reject(error);
+          },
+        );
       });
       assertAdmission();
     }

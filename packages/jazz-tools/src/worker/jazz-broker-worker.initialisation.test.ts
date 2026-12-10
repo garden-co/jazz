@@ -2547,6 +2547,81 @@ describe("broker worker context initialization", () => {
     }
   });
 
+  it("lets go of a held admission whose page never sends its liveness lock, and admits another sign-in", async () => {
+    const initOptions = options("hold-expires");
+    const fingerprint = (authClass: string) =>
+      JSON.stringify({ authClass, schemaHash: "same", dbName: "hold-expires" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: fingerprint("alice"),
+      attachWhenAsked: true,
+    });
+    let admitted: ReturnType<typeof connectRuntimeChannel> | undefined;
+    try {
+      await early.waitFor("runtime-prepared");
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await early.waitFor("runtime-error")).toMatchObject({
+        error: { message: expect.stringContaining("did not attach to its prepared runtime") },
+      });
+      await vi.waitFor(() => expect(mocks.runtimes[0]?.discard).toHaveBeenCalledOnce());
+      vi.useRealTimers();
+      admitted = connectRuntimeChannel(initOptions, "other-tab", {
+        fingerprint: fingerprint("bob"),
+      });
+      await admitted.waitFor("runtime-ready");
+    } finally {
+      vi.useRealTimers();
+      early.dispose();
+      admitted?.dispose();
+    }
+  });
+
+  it("keeps holding an admission once its page's liveness lock is watched", async () => {
+    const initOptions = options("hold-watched");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: "shared-fingerprint",
+      attachWhenAsked: true,
+    });
+    // The page holds its liveness lock for as long as it lives.
+    let leavePage = () => {};
+    const pageLock = new Promise<void>((held) => {
+      void globalThis.navigator?.locks?.request(
+        "early-tab-page",
+        () =>
+          new Promise<void>((leave) => {
+            leavePage = leave;
+            held();
+          }),
+      );
+      if (!globalThis.navigator?.locks) held();
+    });
+    try {
+      await pageLock;
+      await early.waitFor("runtime-prepared");
+      early.port.postMessage({ type: "bootstrap-liveness-lock", name: "early-tab-page" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+      vi.useRealTimers();
+      early.port.postMessage({ type: "attach-runtime" });
+      await early.waitFor("runtime-ready");
+    } finally {
+      vi.useRealTimers();
+      leavePage();
+      early.dispose();
+    }
+  });
+
   it("shares one successful initialization between concurrent connections for the same key", async () => {
     const browserDb = deferred<ReturnType<typeof mocks.createBrowserDb>>();
     mocks.openBrowser.mockReturnValueOnce(browserDb.promise);
