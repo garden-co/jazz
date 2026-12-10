@@ -7493,8 +7493,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         key: &[u8],
     ) -> Result<Option<(Pos, bool)>, Error> {
+        Ok(self
+            .existing_state(table, row, key)
+            .await?
+            .map(|(seq, deleted, _)| (seq, deleted)))
+    }
+
+    /// [`Store::existing`] with whether the row is erased: its current
+    /// version is an erasure's tombstone. One read of the row answers both.
+    async fn existing_state(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<Option<(Pos, bool, bool)>, Error> {
         let sql = format!(
-            "SELECT _clock, (_state & {STATE_DELETED}) <> 0 FROM {} WHERE id = ?1 AND _branch = ?2",
+            "SELECT _clock, _state FROM {} WHERE id = ?1 AND _branch = ?2",
             quote(table)
         );
         match self
@@ -7502,11 +7516,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .cached_row(
                 &sql,
                 crate::storage::params![row.0.as_bytes().to_vec(), key],
-                |r| Ok((Pos::from_t(r.get(0)?), r.get::<_, i64>(1)? != 0)),
+                |r| Ok((Pos::from_t(r.get(0)?), r.get::<_, i64>(1)?)),
             )
             .await
         {
-            Ok(found) => Ok(Some(found)),
+            Ok((seq, state)) => Ok(Some((
+                seq,
+                state & STATE_DELETED != 0,
+                state & STATE_PURGED != 0,
+            ))),
             Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(None),
             Err(error) => Err(storage(error)),
         }
@@ -7613,8 +7631,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Resolve which stored row a patch-style write addresses.
     async fn locate(&self, table: &Table, row: RowUuid, target: &Target) -> Result<Located, Error> {
         let at = async |key: Vec<u8>, cells: BTreeMap<String, Value>| -> Result<Located, Error> {
-            Ok(match self.existing(&table.stored, row, &key).await? {
-                Some((seq, deleted)) => Located::Row { key, seq, deleted },
+            Ok(match self.existing_state(&table.stored, row, &key).await? {
+                Some((seq, deleted, purged)) => Located::Row {
+                    key,
+                    seq,
+                    deleted,
+                    purged,
+                },
                 None => {
                     self.refuse_withheld(table, row, &key).await?;
                     Located::Absent { cells }
@@ -7658,11 +7681,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 } else {
                     table.selector_cells(head)?
                 };
-                if let Some((seq, deleted)) = self.existing(&table.stored, row, &head_key).await? {
+                if let Some((seq, deleted, purged)) =
+                    self.existing_state(&table.stored, row, &head_key).await?
+                {
                     return Ok(Located::Row {
                         key: head_key,
                         seq,
                         deleted,
+                        purged,
                     });
                 }
                 self.refuse_withheld(table, row, &head_key).await?;
@@ -10241,12 +10267,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let row = row_id.unwrap_or_else(|| self.ids.borrow_mut().next_row_id());
         let cells = self.merged_cells(table, row, None, None, cells).await?;
         self.refuse_withheld(table, row, &key).await?;
-        match self.existing(&table.stored, row, &key).await? {
-            Some((_, true)) if self.purged(&table.stored, row, &key).await? => {
-                return Err(row_erased(&table_name.to_string(), row));
-            }
-            Some((_, true)) => return Err(row_already_deleted(row)),
-            Some((_, false)) => return Err(row_already_exists(row)),
+        match self.existing_state(&table.stored, row, &key).await? {
+            Some((_, true, true)) => return Err(row_erased(&table_name.to_string(), row)),
+            Some((_, true, false)) => return Err(row_already_deleted(row)),
+            Some((_, false, _)) => return Err(row_already_exists(row)),
             None => {}
         }
         // Most stores have no lens cells; the owner's version is cached
@@ -10422,10 +10446,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         active_schema: &Rc<Schema>,
         table: &Table,
         row: RowUuid,
-        key: &[u8],
+        tombstone: Tombstone<'_>,
         who: &Who,
         verb: &str,
     ) -> Result<Error, Error> {
+        let Tombstone { key, erased } = tombstone;
         if let Who::Session(author) = *who
             && (self.client().is_some()
                 || !self
@@ -10438,7 +10463,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 unreadable_target(verb, &table.name)
             });
         }
-        if self.purged(&table.stored, row, key).await? {
+        if erased {
             return Ok(row_erased(&table.name.to_string(), row));
         }
         Ok(row_already_deleted(row))
@@ -10533,12 +10558,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // An erased row is never written again, merged edits and upserts
         // included (SPEC 4 §4.11).
         if let Located::Row {
-            deleted: true, key, ..
+            deleted: true,
+            purged: true,
+            key,
+            ..
         } = &located
-            && self.purged(&table.stored, row, key).await?
         {
             return Err(self
-                .refuse_deleted(&write.policies, &write.source, row, key, &who, verb)
+                .refuse_deleted(
+                    &write.policies,
+                    &write.source,
+                    row,
+                    Tombstone { key, erased: true },
+                    &who,
+                    verb,
+                )
                 .await?);
         }
         // A system table's rows are never updated, by any writer: the
@@ -10608,15 +10642,27 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 deleted: true,
                 seq: current,
                 key,
+                purged,
             } if !self.merging.get() && (!upsert || current != self.own_pos(seq)) => {
                 return Err(self
-                    .refuse_deleted(&write.policies, &write.source, row, &key, &who, verb)
+                    .refuse_deleted(
+                        &write.policies,
+                        &write.source,
+                        row,
+                        Tombstone {
+                            key: &key,
+                            erased: purged,
+                        },
+                        &who,
+                        verb,
+                    )
                     .await?);
             }
             Located::Row {
                 key,
                 seq: current,
                 deleted,
+                ..
             } => {
                 let mut cells = cells;
                 let staged_tombstone = deleted && upsert && current == self.own_pos(seq);
@@ -10847,12 +10893,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // A merged delete of an erased row is refused too: it is never
         // written again (SPEC 4 §4.11).
         if let Located::Row {
-            deleted: true, key, ..
+            deleted: true,
+            purged: true,
+            key,
+            ..
         } = &located
-            && self.purged(&table.stored, row, key).await?
         {
             return Err(self
-                .refuse_deleted(&write.policies, &write.source, row, key, &who, "DELETE")
+                .refuse_deleted(
+                    &write.policies,
+                    &write.source,
+                    row,
+                    Tombstone { key, erased: true },
+                    &who,
+                    "DELETE",
+                )
                 .await?);
         }
         match located {
@@ -10913,10 +10968,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // deletes of one row all apply.
             Located::Row { deleted: true, .. } if self.merging.get() => {}
             Located::Row {
-                deleted: true, key, ..
+                deleted: true,
+                key,
+                purged,
+                ..
             } => {
                 return Err(self
-                    .refuse_deleted(&write.policies, &write.source, row, &key, &who, "DELETE")
+                    .refuse_deleted(
+                        &write.policies,
+                        &write.source,
+                        row,
+                        Tombstone {
+                            key: &key,
+                            erased: purged,
+                        },
+                        &who,
+                        "DELETE",
+                    )
                     .await?);
             }
             // As for an update: a session can't tell a missing row from one
@@ -10956,10 +11024,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if jazz_model::schema::is_system_table(table_name) {
             return Err(system_row_immutable(table_name, "restored"));
         }
-        let key = match self.locate(table, row, target).await? {
+        let (key, purged) = match self.locate(table, row, target).await? {
             Located::Row {
-                key, deleted: true, ..
-            } => key,
+                key,
+                deleted: true,
+                purged,
+                ..
+            } => (key, purged),
             // As for an update: a replica must hold the row to restore it,
             // and saying so discloses nothing.
             Located::Absent { .. } if self.client().is_some() => {
@@ -10974,9 +11045,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Located::Row { .. } | Located::Inherited { .. } => return Err(row_not_deleted(row)),
         };
         // An erased row is never revived (SPEC 4 §4.11).
-        if self.purged(&table.stored, row, &key).await? {
+        if purged {
             return Err(self
-                .refuse_deleted(&write.policies, &write.source, row, &key, &who, "RESTORE")
+                .refuse_deleted(
+                    &write.policies,
+                    &write.source,
+                    row,
+                    Tombstone {
+                        key: &key,
+                        erased: true,
+                    },
+                    &who,
+                    "RESTORE",
+                )
                 .await?);
         }
         self.snapshot(prune, table, row, &key, seq).await?;
@@ -11282,6 +11363,8 @@ enum Located {
         key: Vec<u8>,
         seq: Pos,
         deleted: bool,
+        /// Its current version is an erasure's tombstone (SPEC 4 §4.11).
+        purged: bool,
     },
     Inherited {
         from: Vec<u8>,
@@ -11293,6 +11376,14 @@ enum Located {
     Absent {
         cells: BTreeMap<String, Value>,
     },
+}
+
+/// A deleted row a write found: its branch key and whether it is erased
+/// (its current version is an erasure's tombstone, SPEC 4 §4.11).
+#[derive(Clone, Copy)]
+struct Tombstone<'a> {
+    key: &'a [u8],
+    erased: bool,
 }
 
 /// A write's resolved layout, source diagnostics and authorization. It is
