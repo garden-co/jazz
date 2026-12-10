@@ -4927,6 +4927,463 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
     });
 }
 
+/// Polls the app's delivery call while only `db` runs (the server answers
+/// nothing), then tells the runtime it is offline: the call must answer at
+/// once. Returns the answer.
+fn deliver_offline_behind(runtime: &Rc<Encryption>, db: &Db) -> Result<serde_json::Value, String> {
+    let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..200 {
+        runtime.drive();
+        assert!(
+            call.as_mut().poll(&mut context).is_pending(),
+            "the call waits behind the loop's step: {}",
+            runtime.state()
+        );
+        block_on(db.tick()).unwrap();
+    }
+    runtime.set_online(false);
+    runtime.drive();
+    let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+        panic!("the call still waits offline: {}", runtime.state());
+    };
+    answer
+}
+
+/// The app's delivery call, made while the runtime is offline (only `db`
+/// runs): it must answer within a few turns of the loop.
+fn deliver_while_offline(runtime: &Rc<Encryption>, db: &Db) -> Result<serde_json::Value, String> {
+    let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..200 {
+        if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+            return answer;
+        }
+        runtime.drive();
+        block_on(db.tick()).unwrap();
+    }
+    panic!("a deliver() made offline waits: {}", runtime.state());
+}
+
+/// Contract: the runtime's completion of another device's removal request
+/// waits for the authority; when the server goes silent and the client
+/// goes offline, the app's delivery call answers at once instead of
+/// waiting behind it for the next connection.
+///
+/// ```text
+/// second ──request removal──► authority
+/// first's runtime: account checked ── completing removals (server silent)
+/// app: keysDeliver ── offline ──► answered
+/// ```
+#[test]
+fn a_removal_completion_waiting_for_the_authority_ends_offline() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        runtime.set_online(true);
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        // The server answers the account check, and goes silent once the
+        // runtime turns to the removal.
+        let mut completing = false;
+        for _ in 0..2_000 {
+            runtime.drive();
+            if runtime.state()["stage"] == "completing removal requests" {
+                completing = true;
+                break;
+            }
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            completing,
+            "the runtime completes the removal: {}",
+            runtime.state()
+        );
+
+        let answer = deliver_offline_behind(&runtime, &db).unwrap();
+        assert_eq!(answer["failed"], 0, "{answer}");
+        assert!(
+            runtime.state()["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("this client is offline")),
+            "{}",
+            runtime.state()
+        );
+        runtime.stop();
+    });
+}
+
+/// Contract: a device awaiting approval reads its account when a challenge
+/// may have arrived; when the server goes silent and the client goes
+/// offline, the app's delivery call answers at once (the device is not
+/// active) instead of waiting behind that read for the next connection.
+///
+/// ```text
+/// first ──challenge second──► authority ──watch──► second
+/// second's runtime: checking for a challenge (server silent)
+/// app: keysDeliver ── offline ──► "no-account: …"
+/// ```
+#[test]
+fn a_challenge_check_waiting_for_the_authority_ends_offline() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        assert_eq!(first.status(&server, &[]), AccountStatus::Active);
+        let second = device(&server, alice, memory(), 2, &settings);
+        let requester = second.id();
+        let db = Rc::new(second.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: Rc::new(second.client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        runtime.set_online(true);
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "awaiting-approval" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+        let both = [&first.db, db.as_ref()];
+        drive(
+            &server,
+            &both,
+            first.client.challenge_device(&first.db, &requester),
+        )
+        .unwrap();
+        // The server answers the account check the challenge prompts, and
+        // goes silent once the runtime turns to the challenge.
+        let mut checking = false;
+        for _ in 0..2_000 {
+            runtime.drive();
+            if runtime.state()["stage"] == "checking for a challenge" {
+                checking = true;
+                break;
+            }
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            checking,
+            "the runtime checks the challenge: {}",
+            runtime.state()
+        );
+
+        let answer = deliver_offline_behind(&runtime, &db).unwrap_err();
+        assert!(answer.starts_with("no-account"), "{answer}");
+        runtime.stop();
+    });
+}
+
+/// Contract: a removal completion that went offline is retried after its
+/// wait only once the connection is back: still offline when the retry
+/// comes due, the loop starts neither it nor the account check before it,
+/// and the app's delivery, called meanwhile, answers at once.
+///
+/// ```text
+/// first's runtime: completing removals (server silent) ── offline ──► retry in 250 ms
+/// 600 ms later, still offline: app: keysDeliver ──► answered
+/// ```
+#[test]
+fn a_removal_completion_due_while_offline_waits_for_the_connection() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        runtime.set_online(true);
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        // The server answers the account check, and goes silent once the
+        // runtime turns to the removal.
+        let mut completing = false;
+        for _ in 0..2_000 {
+            runtime.drive();
+            if runtime.state()["stage"] == "completing removal requests" {
+                completing = true;
+                break;
+            }
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            completing,
+            "the runtime completes the removal: {}",
+            runtime.state()
+        );
+
+        deliver_offline_behind(&runtime, &db).unwrap();
+        // Still offline, the completion's retry (after a 250 ms wait) comes
+        // due: it waits for the connection instead of starting.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let answer = deliver_while_offline(&runtime, &db).unwrap();
+        assert_eq!(answer["failed"], 0, "{answer}");
+        runtime.stop();
+    });
+}
+
+/// Contract: a challenge check that went offline is retried after its
+/// wait only once the connection is back: still offline when the retry
+/// comes due, the loop does not start it, and the app's delivery, called
+/// meanwhile, answers at once (the device is not active).
+///
+/// ```text
+/// second's runtime: checking for a challenge (server silent) ── offline ──► retry in 2 s
+/// 2.5 s later, still offline: app: keysDeliver ──► "no-account: …"
+/// ```
+#[test]
+fn a_challenge_check_due_while_offline_waits_for_the_connection() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        assert_eq!(first.status(&server, &[]), AccountStatus::Active);
+        let second = device(&server, alice, memory(), 2, &settings);
+        let requester = second.id();
+        let db = Rc::new(second.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: Rc::new(second.client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        runtime.set_online(true);
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "awaiting-approval" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+        let both = [&first.db, db.as_ref()];
+        drive(
+            &server,
+            &both,
+            first.client.challenge_device(&first.db, &requester),
+        )
+        .unwrap();
+        // The server answers the account check the challenge prompts, and
+        // goes silent once the runtime turns to the challenge.
+        let mut checking = false;
+        for _ in 0..2_000 {
+            runtime.drive();
+            if runtime.state()["stage"] == "checking for a challenge" {
+                checking = true;
+                break;
+            }
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            checking,
+            "the runtime checks the challenge: {}",
+            runtime.state()
+        );
+
+        deliver_offline_behind(&runtime, &db).unwrap_err();
+        // Still offline, the check's retry (after 2 s) comes due: it waits
+        // for the connection instead of starting.
+        std::thread::sleep(std::time::Duration::from_millis(2_500));
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let answer = deliver_while_offline(&runtime, &db).unwrap_err();
+        assert!(answer.starts_with("no-account"), "{answer}");
+        runtime.stop();
+    });
+}
+
+/// Alice's first device, active, with a runtime that is online and idle,
+/// and her second device's removal request at the authority, not yet seen
+/// by the runtime.
+fn removal_requested(server: &Db) -> (Device, Rc<Encryption>, Rc<Db>, Rc<E2eeClient>) {
+    let settings = EncryptionSettings::default();
+    let alice = account(0xa1);
+    let first = device(server, alice, memory(), 1, &settings);
+    first.status(server, &[]);
+    let second = device(server, alice, memory(), 2, &settings);
+    second.status(server, &[&first]);
+    approve(server, &first, &second);
+    assert_eq!(second.status(server, &[&first]), AccountStatus::Active);
+    let client = Rc::new(first.client);
+    let db = Rc::new(first.db);
+    let runtime = Encryption::new(
+        Built {
+            spaces: serde_json::json!({}),
+            client: client.clone(),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        db.clone(),
+    );
+    runtime.set_online(true);
+    drive(server, &[&db], async {
+        loop {
+            runtime.drive();
+            let state = runtime.state();
+            if state["status"] == "active" && state["stage"] == "idle" {
+                break;
+            }
+            futures::pending!();
+        }
+    });
+    drive(
+        server,
+        &[&second.db, &db],
+        second.client.request_removal(&second.db),
+    )
+    .unwrap();
+    (second, runtime, db, client)
+}
+
+/// Contract: when the account check's answer and the notice that the
+/// client is offline land in the same turn of the loop, the check ends
+/// with the answer, and the removal completion after it is not started
+/// (offline, its read would wait for the connection inside the loop): the
+/// app's delivery, called meanwhile, answers at once, and the completion
+/// is due again with the next connection.
+///
+/// ```text
+/// second ──request removal──► authority
+/// first's runtime: account check … its answer arrives; offline; the loop turns
+///   └─► check done, completion not started ──► app: keysDeliver answered
+/// ```
+#[test]
+fn a_removal_completion_is_not_started_when_offline_lands_with_the_check() {
+    within(|| {
+        // The turns the loop takes to finish the check, online.
+        let turns = {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (_second, runtime, db, _client) = removal_requested(&server);
+            let mut turns = None;
+            for turn in 1..=2_000 {
+                runtime.drive();
+                if runtime.state()["stage"] == "completing removal requests" {
+                    turns = Some(turn);
+                    break;
+                }
+                block_on(db.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+            runtime.stop();
+            turns.expect("the runtime completes the removal")
+        };
+
+        // The same again, told offline just before the turn that finishes
+        // the check.
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (_second, runtime, db, client) = removal_requested(&server);
+        for _ in 1..turns {
+            runtime.drive();
+            assert_eq!(runtime.state()["stage"], "verifying the account");
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        runtime.set_online(false);
+        runtime.drive();
+        let state = runtime.state();
+        assert_eq!(state["status"], "active", "{state}");
+        assert_ne!(
+            state["stage"], "verifying the account",
+            "the check ended: {state}"
+        );
+        assert!(state["error"].is_null(), "the check passed: {state}");
+
+        let answer = deliver_while_offline(&runtime, &db).unwrap();
+        assert_eq!(answer["failed"], 0, "{answer}");
+        assert!(
+            client.removal_completion_devices_for_test().is_empty(),
+            "no completion started"
+        );
+        runtime.stop();
+    });
+}
+
 /// Contract: when the runtime's completion of another device's removal
 /// request fails (here the random source refuses once, so its rotation
 /// fails), the runtime reports it and tries again after a wait, with no

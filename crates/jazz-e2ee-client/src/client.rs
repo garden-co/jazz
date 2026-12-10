@@ -626,6 +626,54 @@ impl E2eeClient {
                 .invalidate_rotation_checks(&mut keys);
         }
         keys.online = online;
+        drop(keys);
+        if !online {
+            for (_, waiter) in self.shared.offline_waiters.take() {
+                waiter.wake();
+            }
+        }
+    }
+
+    /// Runs `work`, a step that waits for the authority, unless this client
+    /// is told it is offline first ([`Self::set_online`]): then `work` is
+    /// dropped (a serializable transaction it holds is abandoned) and the
+    /// outcome is the error of a step that started offline. The core keeps
+    /// such a wait for the next upstream, however long that takes, and the
+    /// runtime's loop, which answers the app's calls, must not wait with it.
+    pub(crate) async fn while_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        let work = std::pin::pin!(work);
+        let offline = std::pin::pin!(self.until_offline());
+        match futures::future::select(work, offline).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(((), _)) => Err(crate::spaces::offline()),
+        }
+    }
+
+    /// [`Self::while_online`] for a step that runs whatever this client was
+    /// told about the link (the runtime loop's account steps): raced only
+    /// when the client counts as online as it starts, so going offline
+    /// during its wait ends it. One that starts while the client counts as
+    /// offline (a host that never says) runs as before.
+    pub(crate) async fn while_still_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        if self.shared.keys.borrow().online {
+            self.while_online(work).await
+        } else {
+            work.await
+        }
+    }
+
+    /// Settles once this client is told it is offline, at once if it is.
+    pub(crate) fn until_offline(&self) -> impl std::future::Future<Output = ()> + '_ {
+        UntilOffline {
+            client: self,
+            id: None,
+        }
     }
 
     /// How many staged member rows are still waited for.
@@ -1054,6 +1102,30 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn pass_held_for_test(&self) -> bool {
         self.shared.member_watch.borrow().pass_held
+    }
+
+    /// Makes every commit this client publishes wait for the authority's
+    /// acceptance until called again with `false`, as when the acceptance
+    /// has not arrived yet.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_confirmations_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_confirmations = hold;
+    }
+
+    /// Whether a commit is waiting there now (see
+    /// [`E2eeClient::hold_confirmations_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn confirmation_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().confirmation_held
+    }
+
+    /// How many steps wait to be told this client went offline.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn offline_waiters_for_test(&self) -> usize {
+        self.shared.offline_waiters.borrow().len()
     }
 
     /// The pass over `space` this client still owes after changing its
@@ -1718,5 +1790,54 @@ impl E2eeClient {
         *documents = Documents::default();
         self.store.delete(&self.scope).await?;
         Ok(())
+    }
+}
+
+/// Settles once `client` is told it is offline, at once if it is (see
+/// [`E2eeClient::while_online`]). It keeps its waker among the client's
+/// offline waiters while it waits, and takes it out when it ends.
+struct UntilOffline<'a> {
+    client: &'a E2eeClient,
+    id: Option<u64>,
+}
+
+impl std::future::Future for UntilOffline<'_> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let shared = &self.client.shared;
+        if !shared.keys.borrow().online {
+            return std::task::Poll::Ready(());
+        }
+        let id = match self.id {
+            Some(id) => id,
+            None => {
+                let id = shared.next_offline_waiter.get();
+                shared.next_offline_waiter.set(id.wrapping_add(1));
+                self.id = Some(id);
+                id
+            }
+        };
+        let mut waiters = shared.offline_waiters.borrow_mut();
+        match waiters.iter_mut().find(|(entry, _)| *entry == id) {
+            Some((_, waker)) => waker.clone_from(context.waker()),
+            None => waiters.push((id, context.waker().clone())),
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for UntilOffline<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.client
+                .shared
+                .offline_waiters
+                .borrow_mut()
+                .retain(|(entry, _)| *entry != id);
+        }
     }
 }

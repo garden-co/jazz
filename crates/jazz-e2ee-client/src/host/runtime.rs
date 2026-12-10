@@ -324,6 +324,9 @@ pub struct Encryption {
     last_error: RefCell<Option<String>>,
     /// What the loop is doing or waiting on, for a call that waits on it.
     stage: Cell<&'static str>,
+    /// Every stage the loop has set, in order (see [`Encryption::set_stage`]).
+    #[cfg(test)]
+    stages: RefCell<Vec<&'static str>>,
     /// The send batch for which a wake was last requested.
     woken_batch: Cell<Option<u64>>,
     preparations: super::PromiseQueue,
@@ -584,6 +587,8 @@ impl Encryption {
             native,
             last_error: RefCell::default(),
             stage: Cell::new("starting"),
+            #[cfg(test)]
+            stages: RefCell::default(),
             woken_batch: Cell::new(None),
             preparations: Default::default(),
             main: RefCell::default(),
@@ -753,6 +758,13 @@ impl Encryption {
         if let Some(store) = &self.bridge_store {
             store.notify_store(StoreWake::EncryptionState);
         }
+    }
+
+    /// Names the step the loop is on now, for [`Encryption::state`].
+    fn set_stage(&self, stage: &'static str) {
+        self.stage.set(stage);
+        #[cfg(test)]
+        self.stages.borrow_mut().push(stage);
     }
 
     fn set_status(&self, status: AccountStatus) {
@@ -1508,9 +1520,9 @@ async fn main_loop(this: Rc<Encryption>) {
     let mut recheck_at: Option<web_time::Instant> = None;
     let mut recheck_backoff = APPROVAL_RECHECK_FIRST;
     loop {
-        this.stage.set("waiting for its turn");
+        this.set_stage("waiting for its turn");
         let turn = this.gate.enter().await;
-        this.stage.set("watching the account");
+        this.set_stage("watching the account");
         if account.is_none() {
             match Box::pin(client.watch_account(&db)).await {
                 Ok(watch) => account = Some(watch),
@@ -1544,13 +1556,22 @@ async fn main_loop(this: Rc<Encryption>) {
         if let Some(native) = &this.native {
             verify |= native.requested.get() > native.started.get();
         }
+        // Told offline after the session had been online (an outage), the
+        // loop's account steps (the check, the removal completions after
+        // it, the challenge check) wait for the next connection instead of
+        // starting: started offline, their reads would wait for it inside
+        // the loop, which must go on answering the app's calls. The check
+        // stays due, and `set_online(true)` verifies again. A session told
+        // offline before it was ever online runs its check as before.
+        let told_offline =
+            || this.told.get() && this.been_online.get() && !client.shared.keys.borrow().online;
         let account_changed = verify;
-        if verify {
+        if verify && !told_offline() {
             verify = false;
             if let Some(native) = &this.native {
                 native.started.set(native.started.get() + 1);
             }
-            this.stage.set("verifying the account");
+            this.set_stage("verifying the account");
             let recovering = this.native.as_ref().filter(|native| {
                 !matches!(
                     *native.result.borrow(),
@@ -1567,10 +1588,17 @@ async fn main_loop(this: Rc<Encryption>) {
                     *result = Verification::Pending;
                 }
             }
-            let mut verified = Box::pin(client.ensure_account(&db)).await.map(Some);
+            // Going offline ends the check's wait for the authority: the
+            // loop goes on to the app's calls, and the check is tried again
+            // after `retry_at` or on the next connection. A publication the
+            // check committed before then reaches the authority with that
+            // connection, and the next check reads the account again.
+            let mut verified = Box::pin(client.while_still_online(client.ensure_account(&db)))
+                .await
+                .map(Some);
             if let (Ok(Some(status)), Some(native)) = (&verified, recovering) {
                 this.set_status(*status);
-                this.stage.set("preparing account-secret recovery");
+                this.set_stage("preparing account-secret recovery");
                 let secret = native.recovery.borrow().clone();
                 if let Some(secret) = secret {
                     verified =
@@ -1622,8 +1650,36 @@ async fn main_loop(this: Rc<Encryption>) {
                         // failure ended it are handled as any others.
                         let mut refused = Vec::new();
                         let mut retried = Vec::new();
-                        let (outcomes, ended) =
-                            Box::pin(client.complete_removal_requests_except(&db, &skipped)).await;
+                        // Going offline ends the completion's wait for the
+                        // authority, as the check's (see
+                        // `E2eeClient::while_still_online`): it is tried
+                        // again after a wait. A completion committed before then
+                        // reaches the authority with the next connection,
+                        // and the next attempt reads the account again.
+                        this.set_stage("completing removal requests");
+                        let (outcomes, ended) = {
+                            let completion = std::pin::pin!(
+                                client.complete_removal_requests_except(&db, &skipped)
+                            );
+                            if client.shared.keys.borrow().online {
+                                let offline = std::pin::pin!(client.until_offline());
+                                match futures::future::select(completion, offline).await {
+                                    futures::future::Either::Left((done, _)) => done,
+                                    futures::future::Either::Right(((), _)) => {
+                                        (Vec::new(), Err(crate::spaces::offline()))
+                                    }
+                                }
+                            } else if told_offline() {
+                                // Told offline as the check ended (its answer
+                                // and the notice in one turn): not started,
+                                // and due again with the next connection's
+                                // verification.
+                                verify = true;
+                                (Vec::new(), Ok(()))
+                            } else {
+                                completion.await
+                            }
+                        };
                         for (device, outcome) in outcomes {
                             match outcome {
                                 Err(error) if completion_refused(&error) => {
@@ -1716,6 +1772,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 && retry_challenge_at.is_none_or(|at| web_time::Instant::now() >= at)
             {
                 retry_challenge_at = None;
+                this.set_stage("watching for approval");
                 let opened = Box::pin(client.watch_approval(&db)).await;
                 #[cfg(any(test, feature = "testing"))]
                 let opened = if this.approval_watch_fault.get() == Some(ApprovalWatchFault::Install)
@@ -1767,6 +1824,11 @@ async fn main_loop(this: Rc<Encryption>) {
                         noticed = false;
                     }
                     retry_challenge_at = None;
+                } else if told_offline() {
+                    // Looked at again once the connection is back: its
+                    // verification wakes this watch.
+                    retry_challenge_at = None;
+                    recheck_at = None;
                 } else if woke || recheck || retry_challenge_at.is_some_and(|at| now >= at) {
                     // A watch only tells us when looking could help. A
                     // challenge still needs the account's authoritative cut.
@@ -1775,7 +1837,11 @@ async fn main_loop(this: Rc<Encryption>) {
                         recheck_backoff = (recheck_backoff * 2).min(APPROVAL_RECHECK_LAST);
                         recheck_at = Some(now + recheck_backoff);
                     }
-                    let challenged = Box::pin(client.challenged(&db)).await;
+                    // Going offline ends the read's wait for the authority:
+                    // it is tried again after `APPROVAL_RETRY`.
+                    this.set_stage("checking for a challenge");
+                    let challenged =
+                        Box::pin(client.while_still_online(client.challenged(&db))).await;
                     #[cfg(any(test, feature = "testing"))]
                     let challenged = if matches!(challenged, Ok(true))
                         && this.approval_watch_fault.get() == Some(ApprovalWatchFault::EarlyFalse)
@@ -1824,23 +1890,25 @@ async fn main_loop(this: Rc<Encryption>) {
         }
         // Reads that left rows out for want of a key: acquire the keys and
         // settle what they reported.
-        if this.status.get() == Some(AccountStatus::Active)
-            && let Err(error) = Box::pin(client.settle_reads(&db)).await
-        {
-            *this.last_error.borrow_mut() = Some(describe(error));
+        if this.status.get() == Some(AccountStatus::Active) {
+            this.set_stage("settling reads that lacked a key");
+            if let Err(error) = Box::pin(client.settle_reads(&db)).await {
+                *this.last_error.borrow_mut() = Some(describe(error));
+            }
         }
         // Merge annotations received since the last pass, kept for a restart.
+        this.set_stage("keeping merge annotations");
         if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
         // Encrypted text merges this client saves (protocol §5.7,
         // "Resolving"): fates of resolutions sent, rows it wrote, marks
         // due. Each resolution is a commit of its own, never an app's.
-        if this.status.get() == Some(AccountStatus::Active)
-            && client.resolving()
-            && let Err(error) = Box::pin(client.resolve_merges(&db)).await
-        {
-            *this.last_error.borrow_mut() = Some(describe(error));
+        if this.status.get() == Some(AccountStatus::Active) && client.resolving() {
+            this.set_stage("resolving text merges");
+            if let Err(error) = Box::pin(client.resolve_merges(&db)).await {
+                *this.last_error.borrow_mut() = Some(describe(error));
+            }
         }
         if this.status.get() == Some(AccountStatus::Active) {
             if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
@@ -1882,6 +1950,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         watch.release_space(&space);
                     }
                 }
+                this.set_stage("syncing the watched spaces");
                 let synced = Box::pin(client.sync_spaces(&db, watch)).await;
                 let covered = synced.is_ok();
                 if let Err(error) = synced {
@@ -1899,6 +1968,8 @@ async fn main_loop(this: Rc<Encryption>) {
                     let Some(reply) = next else {
                         break;
                     };
+                    this.stage
+                        .set("running the delivery pass the app asked for");
                     let outcome = match Box::pin(client.deliver_keys(&db)).await {
                         Ok(results) => {
                             // Each failure is answered with its space and
@@ -2047,7 +2118,7 @@ async fn main_loop(this: Rc<Encryption>) {
                     && let Some(queue) = background.as_mut()
                     && let Some(mut step) = queue.next_due(now)
                 {
-                    this.stage.set("background pass");
+                    this.set_stage("background pass");
                     // A step never holds the loop: when a read is due, the
                     // app queued work, a call waits for its turn, or the
                     // connection changed (its requests went to the old
@@ -2172,7 +2243,7 @@ async fn main_loop(this: Rc<Encryption>) {
         let background_now = background
             .as_ref()
             .is_some_and(|queue| queue.due(client.shared.now()));
-        this.stage.set(if background_now {
+        this.set_stage(if background_now {
             "background pass"
         } else {
             "idle"
@@ -3378,6 +3449,27 @@ mod tests {
         assert_eq!(notices.get(), 1);
         runtime.set_status(AccountStatus::Active);
         assert_eq!(notices.get(), 2);
+        runtime.stop();
+    }
+
+    /// A device that is not active has no keys to settle reads with: the
+    /// loop never names that step while it waits for its account.
+    #[test]
+    fn an_inactive_device_never_reports_settling_reads() {
+        let runtime = native_runtime(true, true, None);
+        for _ in 0..5 {
+            runtime.drive();
+        }
+        assert_ne!(runtime.status.get(), Some(AccountStatus::Active));
+        let stages = runtime.stages.borrow().clone();
+        assert!(
+            stages.contains(&"keeping merge annotations"),
+            "the loop ran: {stages:?}"
+        );
+        assert!(
+            !stages.contains(&"settling reads that lacked a key"),
+            "{stages:?}"
+        );
         runtime.stop();
     }
 

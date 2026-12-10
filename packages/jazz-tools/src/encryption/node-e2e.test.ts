@@ -1805,3 +1805,94 @@ it("writes the first row of a new space while offline", async () => {
   await alice.db.insert(app.tasks, { projectId: id, title: "first" }).wait({ tier: "local" });
   expect(Date.now() - started).toBeLessThan(2_000);
 }, 30_000);
+
+/**
+ * A loopback proxy in front of `target` that can drop its link: `cut()`
+ * destroys every proxied socket and refuses (drops on accept) every new
+ * connection until `restore()`. `refused` counts the connections it dropped
+ * meanwhile, which are the client's reconnect attempts.
+ */
+async function cuttableLink(target: number) {
+  const sockets = new Set<Socket>();
+  let cut = false;
+  let refused = 0;
+  const track = (socket: Socket) => {
+    sockets.add(socket);
+    socket.on("error", () => undefined);
+    socket.once("close", () => sockets.delete(socket));
+  };
+  const proxy = createNetServer((client) => {
+    track(client);
+    if (cut) {
+      refused += 1;
+      return void client.destroy();
+    }
+    const upstream = connect(target, "127.0.0.1");
+    track(upstream);
+    client.once("close", () => upstream.destroy());
+    upstream.once("close", () => client.destroy());
+    client.pipe(upstream).pipe(client);
+  });
+  await new Promise<void>((resolve, reject) => {
+    proxy.once("error", reject);
+    proxy.listen(0, "127.0.0.1", () => {
+      proxy.off("error", reject);
+      resolve();
+    });
+  });
+  cleanups.push(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => proxy.close(resolve));
+  });
+  const { port } = proxy.address() as AddressInfo;
+  return {
+    serverUrl: `http://127.0.0.1:${port}/jazz`,
+    cut() {
+      cut = true;
+      for (const socket of sockets) socket.destroy();
+    },
+    restore() {
+      cut = false;
+    },
+    get refused() {
+      return refused;
+    },
+  };
+}
+
+// Alice's link to the server drops for the first time (the socket closes,
+// and the server can't be reached again for a while) right after she adds
+// Bob to a new space. An explicit delivery pass she asks for then must not
+// wait for the link: it settles at once, naming each space it couldn't
+// serve because she is offline, as it does in the browser.
+it("an explicit delivery settles with offline failures when the link drops", async () => {
+  const step = stepsWithin(60_000);
+  const host = await step("serve", serve(undefined, permissions, "memory"));
+  const link = await cuttableLink(host.port);
+  const alice = await step("open alice", device({ ...host, serverUrl: link.serverUrl }));
+  const bob = await step("open bob", device(host));
+  const id = crypto.randomUUID();
+  const written = await alice.db.transaction(async (tx) => {
+    tx.insert(app.projects, { name: "plans", ownerId: alice.account }, { id });
+    await tx.encryption.members.add(app.projects, id, bob.account);
+  });
+  await step("create the space", written.wait({ tier: "global" }));
+  await step(
+    "write a task",
+    alice.db.insert(app.tasks, { projectId: id, title: "first" }).wait({ tier: "global" }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  link.cut();
+  const started = Date.now();
+  const outcome = await step("deliver while offline", alice.db.encryption.keys.deliver());
+  const took = Date.now() - started;
+  expect(outcome.failed, JSON.stringify(outcome)).toBeGreaterThan(0);
+  expect(outcome.failures).toHaveLength(outcome.failed);
+  for (const failure of outcome.failures) expect(failure.reason).toMatch(/offline/);
+  // Far inside the 60 s the call may wait for the delivery pass to run.
+  expect(took).toBeLessThan(10_000);
+  // The closed socket was noticed: the client is trying to reconnect.
+  await expect.poll(() => link.refused, { timeout: 10_000 }).toBeGreaterThan(0);
+  link.restore();
+}, 90_000);
