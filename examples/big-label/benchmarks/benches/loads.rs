@@ -49,8 +49,10 @@ fn big_label_releases_live_view_100k(bencher: divan::Bencher<'_, '_>) {
 /// deputy grant on every one of `desks` desks (`2^desks` policy branches): a
 /// fresh authority compiles the update policy and checks the edit against it.
 /// Schema compilation and opening the database are untimed per-sample
-/// inputs, so no compiled statement is reused between samples.
-#[divan::bench(args = [4, 6], sample_count = 5)]
+/// inputs, so no compiled statement is reused between samples. Each sample
+/// is one run of about a millisecond with an occasional slow outlier, so
+/// it takes 50 samples for the result not to move with one or two of them.
+#[divan::bench(args = [4, 6], sample_count = 50)]
 fn big_label_sign_off_first_edit(bencher: divan::Bencher<'_, '_>, desks: usize) {
     let fixture = PolicyGraphFixture::new(desks);
     bencher
