@@ -112,6 +112,39 @@ struct DerivedPair {
     pair: KeyPair,
 }
 
+#[cfg(any(test, feature = "testing"))]
+std::thread_local! {
+    /// The [`DerivedPair`]s of this thread not yet dropped.
+    static LIVE_DERIVED_PAIRS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+impl DerivedPair {
+    fn new(mechanism: Mechanism<'static>, epoch_key: usize, pair: KeyPair) -> Self {
+        #[cfg(any(test, feature = "testing"))]
+        LIVE_DERIVED_PAIRS.set(LIVE_DERIVED_PAIRS.get() + 1);
+        Self {
+            mechanism,
+            epoch_key,
+            pair,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for DerivedPair {
+    fn drop(&mut self) {
+        LIVE_DERIVED_PAIRS.set(LIVE_DERIVED_PAIRS.get() - 1);
+    }
+}
+
+/// How many account sealing key pairs kept by [`AccountEpochKeys`] on this
+/// thread have not been dropped yet. Only for tests of when they are let go.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn live_derived_sealing_key_pairs() -> usize {
+    LIVE_DERIVED_PAIRS.get()
+}
+
 impl AccountEpochKeys {
     pub fn account_id(&self) -> &str {
         &self.account_id
@@ -179,11 +212,9 @@ impl AccountEpochKeys {
             return Ok(derived.pair.clone());
         }
         let pair = derive::account_sealing_key_pair(sealer, epoch_key)?;
-        self.derived.borrow_mut().push(DerivedPair {
-            mechanism,
-            epoch_key: held,
-            pair: pair.clone(),
-        });
+        self.derived
+            .borrow_mut()
+            .push(DerivedPair::new(mechanism, held, pair.clone()));
         Ok(pair)
     }
 

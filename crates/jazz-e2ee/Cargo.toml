@@ -16,6 +16,9 @@ default = ["os-random"]
 os-random = ["dep:getrandom"]
 # `jazz_e2ee::conformance`, the test kit every mechanism implementation runs.
 conformance = []
+# Test-only hooks: counts of kept key material, for tests of when it is
+# let go.
+testing = []
 
 [dependencies]
 jazz-types.workspace = true
