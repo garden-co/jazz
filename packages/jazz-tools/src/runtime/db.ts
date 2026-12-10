@@ -5790,8 +5790,10 @@ export function startBrowserWorkerLease(
  * connection manager adopts it only if that client would connect with the
  * same request. Its config is the one the Db resolves for a token: no
  * secret to mint from, no cookie, no admin secret.
+ *
+ * @internal Exported for tests.
  */
-function startBrowserWorkerConnection<RuntimeConfig extends DbConfig>(
+export function startBrowserWorkerConnection<RuntimeConfig extends DbConfig>(
   config: RuntimeConfig,
   runtimeSource: RuntimeSource<RuntimeConfig>,
 ): EarlyBrowserWorkerConnection<RuntimeConfig> | undefined {
