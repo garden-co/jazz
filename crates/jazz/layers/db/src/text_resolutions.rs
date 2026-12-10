@@ -372,7 +372,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             own: self.own_rank(seq),
             extra: Vec::new(),
             overlay: Some(CutOverlay::Grounded(Arc::default())),
-            inserted: Arc::default(),
+            inserted: Default::default(),
         };
         let binding = BTreeMap::new();
         let claims = Session::default();
