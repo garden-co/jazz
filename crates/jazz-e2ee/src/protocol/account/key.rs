@@ -103,10 +103,12 @@ pub struct AccountEpochKeys {
     derived: RefCell<Vec<DerivedPair>>,
 }
 
-/// An account sealing key pair derived from one of the epoch keys.
+/// An account sealing key pair derived from one of the epoch keys. It
+/// names that key by its place in [`AccountEpochKeys::keys`], which never
+/// changes, so no copy of the key is kept with it.
 struct DerivedPair {
     mechanism: Mechanism<'static>,
-    epoch_key: Zeroizing<[u8; 32]>,
+    epoch_key: usize,
     pair: KeyPair,
 }
 
@@ -161,22 +163,25 @@ impl AccountEpochKeys {
         epoch_key: &[u8; 32],
     ) -> ProtocolResult<KeyPair> {
         let mechanism = sealer.mechanism();
-        if !self
+        let Some(held) = self
             .keys
             .iter()
-            .any(|(_, key)| bool::from(key.ct_eq(epoch_key)))
-        {
+            .position(|(_, key)| bool::from(key.ct_eq(epoch_key)))
+        else {
             return derive::account_sealing_key_pair(sealer, epoch_key);
-        }
-        if let Some(derived) = self.derived.borrow().iter().find(|derived| {
-            derived.mechanism == mechanism && bool::from(derived.epoch_key.ct_eq(epoch_key))
-        }) {
+        };
+        if let Some(derived) = self
+            .derived
+            .borrow()
+            .iter()
+            .find(|derived| derived.mechanism == mechanism && derived.epoch_key == held)
+        {
             return Ok(derived.pair.clone());
         }
         let pair = derive::account_sealing_key_pair(sealer, epoch_key)?;
         self.derived.borrow_mut().push(DerivedPair {
             mechanism,
-            epoch_key: Zeroizing::new(*epoch_key),
+            epoch_key: held,
             pair: pair.clone(),
         });
         Ok(pair)
