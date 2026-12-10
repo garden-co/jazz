@@ -2545,9 +2545,13 @@ applications and users never handle deliveries.
   step acquires the space when one of those deliveries is of a version the
   device does not hold, then runs the pass over it (with the rest of this
   device's last rotation of it), even when that acquisition failed. Reads
-  come first: a read that is due, app work, an app call waiting for its turn
-  or a connection notice stops a running step and puts it back behind the
-  others, and no step starts while a read is due; background work never
+  come first: a read that is due, an app read waiting for the server (one
+  fetching the keys of rows it left out, or a subscription opening while it
+  fetches them), app work, an app call waiting for its turn or a connection
+  notice stops a running step and puts it back behind the others, and no
+  step starts while a read is due or such an app read is in flight; while
+  only such reads hold a step back, the last of them to end asks for the
+  turn that resumes it; background work never
   stops background work. Reads never starve the pass, though: once no step
   has ended for 2 s, the next step gets its share and runs ahead of reads
   and app work for up to 2 s (calls and connection notices still stop it),
@@ -2864,8 +2868,12 @@ version, and skipped versions it holds, §3.4), and the public account roots
 of its member accounts (one per generation), since who lacks a version
 depends on each member's current generation (§2.11). Deliveries of earlier
 versions are not watched: the newest key opens them. Its own account's
-member rows and the deliveries addressed to its account (of every version)
-are watched across spaces. A member's `__e2ee_account_keys` rows are watched
+member rows and the deliveries addressed to its account are watched across
+spaces, except, per space, those of versions a held root holds below the
+deepest version it holds: the newest key opens them, so they bring no key.
+A held root's deepest version, every version it does not hold and every
+space it does not hold are still watched, so a new version or space arrives
+live; the background pass lists stored deliveries with the same filter. A member's `__e2ee_account_keys` rows are watched
 only while a delivery to it waits for a valid sealing key (§3.4), and the
 members' public account successors only by a device that may act on the
 needs-rotation mark (§3.5); the delivery transaction reads the rest of a
