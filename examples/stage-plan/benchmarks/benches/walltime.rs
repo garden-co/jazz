@@ -120,7 +120,11 @@ fn stage_plan_crew_dashboard(bencher: divan::Bencher<'_, '_>, (rows, lists): (us
 }
 
 /// Update one activity row under a row-dependent SELECT/UPDATE policy.
-#[divan::bench(args = [9_000], sample_count = 3)]
+///
+/// Every sample updates the same open board, so after the first update this
+/// is a steady-state write. The first update is several times slower than
+/// the rest, so it takes 50 samples for that one not to weigh in the result.
+#[divan::bench(args = [9_000], sample_count = 50)]
 fn stage_plan_update_under_policy(bencher: divan::Bencher<'_, '_>, activity_events: usize) {
     let mut fixture = BoardFixture::memory_policy_update(3_000, 12_000, activity_events);
     bencher.bench_local(|| fixture.toggle_activity_indexed_predicate());
@@ -146,7 +150,13 @@ fn stage_plan_archive_task(bencher: divan::Bencher<'_, '_>, activity_events: usi
 }
 
 /// Restore one archived task and wait for local settlement.
-#[divan::bench(args = [9_000], sample_count = 1)]
+///
+/// Each sample restores the task on its own freshly built board (an untimed
+/// input), so every sample is a first restore. A single sample was also the
+/// first timed call in the process and ran slower than the rest, so it takes
+/// 6 samples, each on its own board, for the result to hold still. Building
+/// a board takes about a second, which bounds the sample count.
+#[divan::bench(args = [9_000], sample_count = 6, sample_size = 1)]
 fn stage_plan_restore_task(bencher: divan::Bencher<'_, '_>, activity_events: usize) {
     bencher
         .with_inputs(|| {
@@ -161,7 +171,12 @@ fn stage_plan_restore_task(bencher: divan::Bencher<'_, '_>, activity_events: usi
 }
 
 /// Reconnect over the byte wire after one task changed while offline.
-#[divan::bench(args = [(500, 2_000, 1_500)], sample_count = 1)]
+///
+/// Each sample reconnects its own freshly built server and client (an
+/// untimed input), so every sample is a first resume. One sample varied from
+/// run to run, so it takes 10 samples, each on its own pair, for the result
+/// to hold still.
+#[divan::bench(args = [(500, 2_000, 1_500)], sample_count = 10, sample_size = 1)]
 fn stage_plan_resume_after_offline(
     bencher: divan::Bencher<'_, '_>,
     (tasks, comments, activity): (usize, usize, usize),
