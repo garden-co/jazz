@@ -386,18 +386,21 @@ impl Fixture {
     }
 }
 
-/// A file-backed board, seeded and checked once like [`Fixture::file`] and
-/// then closed, so that each sample can open its own copy of its files.
+/// A file-backed board, seeded like [`Fixture::file`] and then closed, so
+/// that each sample can open its own copy of its files.
 pub struct SeededBoardFiles {
     dir: TempDir,
     expected_page: usize,
 }
 
-/// A fresh copy of a [`SeededBoardFiles`] board, opened, with its activity
-/// page prepared and read once to check it.
+/// A fresh copy of a [`SeededBoardFiles`] board: opened, with its activity
+/// page prepared and read once to check it. Dropping it checks that the
+/// page was then read once more, with the board's page count.
 pub struct ActivityPageCopy {
     db: Db,
     page: PreparedQuery,
+    expected_page: usize,
+    read: Option<usize>,
     _dir: TempDir,
 }
 
@@ -412,7 +415,8 @@ impl SeededBoardFiles {
         }
     }
 
-    /// Copies the board's files into a new directory and opens the copy.
+    /// Copies the board's files into a new directory, opens the copy,
+    /// prepares its activity page and reads it once to check it.
     pub fn open_copy(&self) -> ActivityPageCopy {
         let dir = tempfile::tempdir().expect("create W1 board copy directory");
         for entry in std::fs::read_dir(self.dir.path()).expect("list W1 board files") {
@@ -431,21 +435,45 @@ impl SeededBoardFiles {
         let page = db
             .prepare_query(&bounded_activity_page(row_id(2, 0)))
             .expect("prepare W1 two-equality activity page");
-        let copy = ActivityPageCopy {
+        let mut copy = ActivityPageCopy {
             db,
             page,
+            expected_page: self.expected_page,
+            read: None,
             _dir: dir,
         };
-        assert_eq!(copy.page_count(), self.expected_page);
+        assert_eq!(copy.page_rows(), self.expected_page);
         copy
     }
 }
 
 impl ActivityPageCopy {
-    pub fn page_count(&self) -> usize {
+    /// Reads the activity page after the check read, and keeps its row
+    /// count for the check on drop.
+    pub fn read_page(&mut self) {
+        assert!(
+            self.read.is_none(),
+            "a W1 board copy is read once after its check"
+        );
+        self.read = Some(self.page_rows());
+    }
+
+    fn page_rows(&mut self) -> usize {
         block_on(self.db.read(&self.page))
             .expect("W1 benchmark read succeeds")
             .len()
+    }
+}
+
+impl Drop for ActivityPageCopy {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(
+                self.read,
+                Some(self.expected_page),
+                "a W1 board copy is read once after its check, with the board's page"
+            );
+        }
     }
 }
 

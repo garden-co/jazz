@@ -79,10 +79,13 @@ fn stage_plan_open_task_detail(bencher: divan::Bencher<'_, '_>) {
 /// A 50-row activity page (two indexed equalities) from a 30,000-row log:
 /// page cost should not depend on the table size (#2026).
 ///
-/// Each sample times the first page read after reopening a seeded board:
-/// the board is seeded once, and each sample gets its own copy of its files,
-/// opened and checked with one read outside the timing. Later reads of one
-/// open board are several times faster, so a sample must never reuse a copy.
+/// Each sample times the second read of the page, right after one untimed
+/// check read on a freshly reopened copy of a seeded board; main's single
+/// sample timed the read after one check read too. The board is seeded once.
+/// Each sample gets its own copy of the board's files, and copying, opening,
+/// preparing and the check read all happen outside the timing; so does the
+/// check of the timed read's row count when the copy is dropped. Later reads
+/// of one open copy are faster still, so a sample must never reuse a copy.
 /// One such read varies from run to run, so it takes 50 samples, each on its
 /// own copy, for the result to hold still.
 #[divan::bench(args = [30_000], sample_count = 50, sample_size = 1)]
@@ -90,7 +93,7 @@ fn stage_plan_activity_page(bencher: divan::Bencher<'_, '_>, activity_events: us
     let board = SeededBoardFiles::file(3_000, 12_000, activity_events);
     bencher
         .with_inputs(|| board.open_copy())
-        .bench_local_refs(|copy| copy.page_count());
+        .bench_local_refs(|copy| copy.read_page());
 }
 
 /// Move a card in or out of a live filtered view: one indexed-field flip
