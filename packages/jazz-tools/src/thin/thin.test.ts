@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createDb as createLocalFirstDb } from "../runtime/default-create-db.js";
 import type { Db } from "../runtime/db.js";
 import { formatAuthSecret } from "../runtime/auth-secret-codec.js";
@@ -1653,7 +1653,7 @@ describe("thin client when its server is killed", () => {
   const killedServerHost = fileURLToPath(
     new URL("./fixtures/killed-server-host.ts", import.meta.url),
   );
-  // Where tsx, a dev dependency, resolves from.
+  // Where tsx (a dev dependency of the workspace root) resolves from.
   const packageRoot = fileURLToPath(new URL("../..", import.meta.url));
 
   it("ends each operation waiting on it, and a write waits to go out again", async () => {
@@ -1662,6 +1662,8 @@ describe("thin client when its server is killed", () => {
       cwd: packageRoot,
       stdio: ["ignore", "pipe", "inherit"],
     });
+    // Also when the test times out, which skips its `finally`.
+    onTestFinished(() => void host.kill("SIGKILL"));
     const exited = new Promise<NodeJS.Signals | null>((resolve) =>
       host.on("exit", (_code, signal) => resolve(signal)),
     );
@@ -1691,6 +1693,13 @@ describe("thin client when its server is killed", () => {
           () => "resolved",
           (error: unknown) => error,
         );
+      // Bounded, so an operation that never ends fails here, by name, rather
+      // than as the test's timeout.
+      const within = (outcome: Promise<unknown>, what: string) =>
+        Promise.race([
+          outcome,
+          new Promise((resolve) => setTimeout(() => resolve(`${what} never ended`), 10_000)),
+        ]);
       const read = settled(db.all(notes));
       const committing = db.beginTransaction();
       committing.insert(notes, { text: "committing" });
@@ -1703,9 +1712,10 @@ describe("thin client when its server is killed", () => {
       expect(await exited).toBe("SIGKILL");
 
       // What was sent and waits for an answer ends with the connection.
-      expect(await read).toBeInstanceOf(ThinConnectionLostError);
-      expect(await commit).toBeInstanceOf(ThinConnectionLostError);
-      // A transaction begun on the lost connection can't commit.
+      expect(await within(read, "the read")).toBeInstanceOf(ThinConnectionLostError);
+      expect(await within(commit, "the commit")).toBeInstanceOf(ThinConnectionLostError);
+      // A transaction committed after the loss can't commit: the server
+      // abandoned it with the connection it was begun on.
       await expect(
         Promise.resolve().then(() => lostTransaction.commit().wait({ tier: "global" })),
       ).rejects.toBeInstanceOf(ThinTransactionLostError);
@@ -1714,7 +1724,7 @@ describe("thin client when its server is killed", () => {
       await new Promise((resolve) => setTimeout(resolve, 1_000));
       expect(writeSettled).toBe(false);
       await db.disconnect();
-      expect(await write).toBeInstanceOf(ThinConnectionLostError);
+      expect(await within(write, "the write")).toBeInstanceOf(ThinConnectionLostError);
       unsubscribe();
     } finally {
       host.kill("SIGKILL");
