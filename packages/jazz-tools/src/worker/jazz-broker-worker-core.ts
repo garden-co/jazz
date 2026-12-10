@@ -1365,6 +1365,21 @@ async function initialize(context: RuntimeContext): Promise<void> {
     runtime.onRemoteLinkStateChange(publish, new AbortController().signal);
     runtime.onUpstreamLinkStatusChange(publish, new AbortController().signal);
     runtime.onServerTransportError(publish);
+    // The worker's own link is what its tabs' first loads wait on: tell its
+    // read gate, as a tab's connection manager tells the tab's. Untold, the
+    // gate sees no server until the upstream attaches, and serves a first
+    // load that reaches the worker while it dials from the worker's store
+    // (an empty or stale answer, just before the link connects).
+    let reportedLink: ReturnType<typeof runtime.remoteLinkState> | null = null;
+    const reportLink = () => {
+      if (context.runtime !== runtime) return;
+      const state = runtime.remoteLinkState();
+      if (state === reportedLink) return;
+      reportedLink = state;
+      runtime.setRemoteLinkHint(state);
+    };
+    runtime.onRemoteLinkStateChange(reportLink, new AbortController().signal);
+    reportLink();
     if (options.logLevel === "trace") {
       context.disposeAuxiliaryTrace = context.runtime.onAuxiliaryTrace((entries) => {
         broadcast(context, {
