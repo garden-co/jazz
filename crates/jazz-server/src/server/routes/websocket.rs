@@ -5449,15 +5449,21 @@ mod tests {
         }
     }
 
-    /// Wait times of host-table work (account logins, catalogue writes) on
-    /// a durable store while sessions upload as fast as the server ingests.
-    /// Host work shares the store's thread with the runtime, so it must not
-    /// queue behind more than one tick of it.
+    /// How long host-table work (account logins, catalogue writes) on a
+    /// durable store waits while sessions upload as fast as the server
+    /// ingests. Host work shares the store's thread with the runtime, so it
+    /// must not queue behind more than one tick of it.
+    ///
+    /// Counted, not timed: each host job records how many sessions the
+    /// runtime's ticks served between its enqueue and its run. The store's
+    /// slice clock is held and serving a session is taken to cost a whole
+    /// slice, so a sized tick serves one session whatever the machine's
+    /// speed or load; unsized ticks serve every session with input.
     #[test]
     fn host_work_waits_at_most_one_tick_under_write_load() {
         const WRITERS: u8 = 6;
         const ROWS_PER_ROUND: usize = 64;
-        const LOAD: Duration = Duration::from_secs(4);
+        const PROBES: usize = 40;
         let server = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -5483,12 +5489,8 @@ mod tests {
         });
         let addr = server.block_on(start_ws_test_server(state.clone()));
         let accounts = state.accounts.as_ref().unwrap();
-        let probe = state
-            .store
-            .as_ref()
-            .unwrap()
-            .kv(jazz::host::HostTable::new("load_probe"))
-            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let probe = store.kv(jazz::host::HostTable::new("load_probe")).unwrap();
         let principal = jazz::account_registry::Principal {
             issuer: "https://issuer.example".into(),
             subject: "load-probe".into(),
@@ -5496,19 +5498,14 @@ mod tests {
         server
             .block_on(accounts.login_or_register(principal.clone()))
             .unwrap();
-        // This machine's cost of one durable host write (one fsync), before
-        // the writers connect: the bounds below are in units of it.
-        let mut idle = (0..20)
-            .map(|n: u32| {
-                let at = std::time::Instant::now();
-                probe
-                    .write_many(&[(b"idle-probe".to_vec(), n.to_le_bytes().to_vec())])
-                    .unwrap();
-                at.elapsed()
-            })
-            .collect::<Vec<_>>();
-        idle.sort();
-        let idle_write = idle[idle.len() / 2];
+        let waits = store.host_waits();
+        waits.hold_slices();
+        server.block_on(
+            state
+                .runtime()
+                .expect("runtime")
+                .fix_tick_cost_for_test(crate::runtime::TICK_SLICE),
+        );
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let written = Arc::new(AtomicU64::new(0));
         let writers: Vec<_> = (0..WRITERS)
@@ -5544,68 +5541,54 @@ mod tests {
             })
             .collect();
 
-        // Let the writers reach steady state before measuring.
-        std::thread::sleep(Duration::from_millis(500));
-        let mut logins = Vec::new();
+        // Measure while the runtime is serving the writers: after a round
+        // of ticks, and each probe queued while a tick is in progress, with
+        // a session served between probes.
+        let served_more = |sessions: u64| {
+            let served = waits.sessions_served();
+            while waits.sessions_served() < served + sessions {
+                std::thread::yield_now();
+            }
+        };
+        served_more(u64::from(WRITERS));
+        waits.take();
+        let mut login_jobs = Vec::new();
         let mut writes = Vec::new();
-        let started = std::time::Instant::now();
-        while started.elapsed() < LOAD {
-            let at = std::time::Instant::now();
+        for n in 0..PROBES {
+            served_more(1);
             server.block_on(accounts.login(principal.clone())).unwrap();
-            logins.push(at.elapsed());
-            let at = std::time::Instant::now();
+            login_jobs.push(waits.take().len());
+            waits.wait_for_tick();
             probe
-                .write_many(&[(
-                    b"probe".to_vec(),
-                    at.elapsed().as_nanos().to_le_bytes().to_vec(),
-                )])
+                .write_many(&[(b"probe".to_vec(), n.to_le_bytes().to_vec())])
                 .unwrap();
-            writes.push(at.elapsed());
-            std::thread::sleep(Duration::from_millis(5));
+            writes.extend(waits.take());
         }
         stop.store(true, Ordering::Release);
         for writer in writers {
             writer.join().unwrap();
         }
         let rows = written.load(Ordering::Relaxed);
-        let summary = |name: &str, samples: &mut Vec<Duration>| {
-            samples.sort();
-            let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize];
-            eprintln!(
-                "{name}: n={} p50={:?} p99={:?} max={:?}",
-                samples.len(),
-                at(0.5),
-                at(0.99),
-                samples[samples.len() - 1]
-            );
-            at(0.5)
-        };
-        eprintln!(
-            "rows uploaded under load: {rows} ({:.0}/s)",
-            rows as f64 / (LOAD.as_secs_f64() + 0.5)
-        );
-        let login = summary("login", &mut logins);
-        let write = summary("catalogue write", &mut writes);
+        eprintln!("rows uploaded under load: {rows}");
+        eprintln!("sessions served ahead of each catalogue write: {writes:?}");
         assert!(rows > 0, "the writers must load the server");
         server.block_on(async {
             state.shutdown.request_shutdown();
             state.run_shutdown_finalization().await;
         });
-        // Measured (6 writers, durable store, one fsync per commit, release
-        // build): login p50 ~0.25ms (reads never queue behind the runtime),
-        // catalogue write p50 ~8ms: at most one tick slice (one session's
-        // commits, up to 16 fsyncs) ahead of it. Unsized ticks put every
-        // session's commits (6 x 16 fsyncs) ahead of it. The bound is in
-        // units of this machine's own fsync, with room for a slow CI disk
-        // and a busy scheduler, and still catches unsized ticks.
-        let bound = idle_write * 40 + Duration::from_millis(50);
-        eprintln!("idle catalogue write: {idle_write:?}; bound {bound:?}");
-        for (name, median) in [("login", login), ("catalogue write", write)] {
-            assert!(
-                median < bound,
-                "{name} waited {median:?} (median) behind the runtime; bound {bound:?}"
-            );
-        }
+        // Measured as time before (6 writers, durable store, one fsync per
+        // commit, release build): login p50 ~0.25ms, catalogue write p50
+        // ~8ms, at most one tick slice (one session's commits) ahead of it;
+        // unsized ticks put every session's commits ahead of it.
+        assert!(
+            login_jobs.iter().all(|&jobs| jobs == 0),
+            "a login queued behind the runtime: host jobs per login {login_jobs:?}"
+        );
+        assert_eq!(writes.len(), PROBES, "one host job per catalogue write");
+        assert!(
+            writes.iter().all(|&ahead| ahead <= 1),
+            "a catalogue write waited behind more than one tick: sessions served ahead of each {writes:?}"
+        );
     }
 
     // Internal route-boundary guard: WebSocket message boundaries are not
@@ -9094,6 +9077,29 @@ mod tests {
         }
     }
 
+    /// Rounds in a row that may send and receive nothing before a slow
+    /// upload counts as stuck.
+    const SLOW_UPLOAD_IDLE_ROUNDS: usize = 10;
+
+    /// Every batch the server has queued for the client, read on the paused
+    /// clock: the wait for the next one ends once nothing in this runtime
+    /// is left to run, not after real time. Server pings are answered as
+    /// they are read, so the link stays live.
+    async fn drain_ws_encoded_frames(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) -> Vec<Vec<u8>> {
+        tokio::time::pause();
+        let mut frames = Vec::new();
+        while let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(1), ws.next()).await
+        {
+            if let Ok(WsMessage::Binary(bytes)) = message {
+                frames.extend(postcard::from_bytes::<Vec<Vec<u8>>>(&bytes).unwrap_or_default());
+            }
+        }
+        tokio::time::resume();
+        frames
+    }
+
     /// The reason of the server's Close, read off the raw socket once the
     /// server has ended it. (Read through tungstenite, the client would
     /// answer the queued pings into a socket already gone.)
@@ -9150,23 +9156,27 @@ mod tests {
             .map(|index| client.write_todo(&format!("{index} {title}")))
             .collect::<Vec<_>>();
 
+        let runtime = state.runtime().expect("runtime");
         let mut largest = 0;
         let mut trickled = 0;
         let mut outbound = client.tick_take();
-        // Real time spent waiting for the server's answers: the paused clock
-        // jumps minutes while trickling. Trickling itself is this thread's
-        // own work (masking and parsing megabytes in a debug build), so its
-        // real time measures the machine and its load, not the server, and
-        // does not count.
-        let mut waited = Duration::ZERO;
+        // No real-time deadline: each round trickles what the client has to
+        // send on the paused clock, runs a server tick to completion (an
+        // explicit barrier, so what arrived has been taken), then reads
+        // every answer the server queued. An upload that does not land
+        // leaves rounds that send and receive nothing.
+        let mut idle_rounds = 0;
         while writes
             .iter()
             .any(|write| client.write_fate(write).is_none())
         {
-            assert!(waited < WS_SETTLE_DEADLINE, "the upload must land");
-            // Only the upload runs on the paused clock: the server's answers
-            // are awaited in real time, as its runtime works on its own.
+            assert!(
+                idle_rounds < SLOW_UPLOAD_IDLE_ROUNDS,
+                "the upload must land"
+            );
+            let mut sent = false;
             for message in encode_ws_frame_batches(&outbound).expect("encode client frames") {
+                sent = true;
                 largest = largest.max(message.len());
                 trickled += message.len();
                 tokio::time::pause();
@@ -9178,9 +9188,13 @@ mod tests {
                     "a link whose message is still arriving must stay open"
                 );
             }
-            let at = std::time::Instant::now();
-            let inbound = try_receive_ws_encoded_frames(&mut ws).await;
-            waited += at.elapsed();
+            runtime.tick_for_test().await;
+            let inbound = drain_ws_encoded_frames(&mut ws).await;
+            idle_rounds = if sent || !inbound.is_empty() {
+                0
+            } else {
+                idle_rounds + 1
+            };
             outbound = if inbound.is_empty() {
                 client.tick_take()
             } else {

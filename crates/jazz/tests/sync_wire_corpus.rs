@@ -30,7 +30,7 @@ use jazz::db::{
     Acting, CorpusReader, Db, DbConfig, DbIdentity, FrameJoiner, InsertOptions, Outcome, ReadOpts,
     ReadSpan, ReadTier, Reason, RemoteLinkHint, SyncMessage, Transport, UpdateOptions,
     WireError as SyncWireError, WireKind, WriteIdentity, block_on, encode_frames,
-    validate_frame_batch_for_corpus,
+    encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::model::transaction::OpenTransactionId;
@@ -51,6 +51,14 @@ use common::{compile_schema, read_and_allow_all_writes, session_eq};
 
 const CORPUS: &str = "sqlite_sync_wire_v1.json";
 const FORMAT: &str = "jazz-sqlite-sync-wire-corpus-v1";
+
+fn encode_shape(message: SyncMessage, shape: &str) -> Vec<Vec<u8>> {
+    let mut features = current_wire_features();
+    if shape == "MergeRows/fate" {
+        features &= !jazz::wire::FEATURE_ROWS_V1;
+    }
+    encode_frames_for_peer(message, features).unwrap()
+}
 
 /// Pin the negotiated v1 extension that replaces all of Alice's holds for read 7.
 #[test]
@@ -184,7 +192,7 @@ fn every_pinned_sync_frame_decodes_to_its_variant_and_reencodes_exactly() {
         });
         assert_eq!(variant(&decoded), message.variant);
         assert_eq!(
-            postcard::to_allocvec(&decoded).unwrap(),
+            encode_frames(decoded).unwrap().remove(0),
             bytes,
             "{}: re-encoding changed the bytes; the sync wire layout changed",
             message.variant
@@ -252,7 +260,7 @@ fn every_pinned_rejected_fate_decodes_with_its_reason_and_reencodes_exactly() {
         assert_eq!(reason, &fate.reason, "{}", fate.name);
         assert!(!message.is_empty(), "{}", fate.name);
         assert_eq!(
-            postcard::to_allocvec(&decoded).unwrap(),
+            encode_frames(decoded).unwrap().remove(0),
             bytes,
             "{}: re-encoding changed the bytes; the fate layout changed",
             fate.name
@@ -275,12 +283,12 @@ fn every_pinned_message_shape_decodes_and_reencodes_exactly() {
         let [bytes] = frames.as_slice() else {
             panic!("{name}: one frame");
         };
-        let decoded: SyncMessage = postcard::from_bytes(bytes).unwrap_or_else(|error| {
+        let decoded = jazz::db::decode_message(bytes).unwrap_or_else(|error| {
             panic!("{name}: the pinned frame no longer decodes ({error}); the layout changed")
         });
         assert_eq!(shape(&decoded), Some(name));
         assert_eq!(
-            &postcard::to_allocvec(&decoded).unwrap(),
+            &encode_shape(decoded, name).remove(0),
             bytes,
             "{name}: re-encoding changed the bytes; the layout changed"
         );
@@ -397,7 +405,7 @@ impl Transport for Recording {
 /// and one a worker with no server numbered; then the encrypted text merge
 /// messages, and an `EncryptionStage` carrying a stage lowered from
 /// stricter ones (tag 24, `encryption-stage-v1`).
-const SHAPES: [&str; 18] = [
+const SHAPES: [&str; 19] = [
     "Read/once",
     "Rows/tx_ids",
     "Catalogue/versions",
@@ -415,6 +423,7 @@ const SHAPES: [&str; 18] = [
     "Welcome/pinned",
     "FetchMergeInputs",
     "MergeRows/fate",
+    "Rows/v1/history-floor",
     "EncryptionStage/lowered",
 ];
 
@@ -442,6 +451,10 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
             span: ReadSpan::Once { at },
             ..
         } if since.is_none() && at.is_none() => Some(SHAPES[0]),
+        SyncMessage::Rows { images, .. } if images.iter().any(|image| image.floor.is_some()) => {
+            Some(SHAPES[17])
+        }
+        SyncMessage::Rows { fates, .. } if !fates.is_empty() => Some(SHAPES[16]),
         SyncMessage::Rows { tx_ids, .. } if !tx_ids.is_empty() => Some(SHAPES[1]),
         SyncMessage::Rows { images, .. } if images.iter().any(|image| !image.at.accepted()) => {
             Some(SHAPES[10])
@@ -487,8 +500,7 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
         },
         SyncMessage::AccessLost { hidden: true, .. } => Some(SHAPES[8]),
         SyncMessage::FetchMergeInputs { .. } => Some(SHAPES[15]),
-        SyncMessage::MergeRows { fates, .. } if !fates.is_empty() => Some(SHAPES[16]),
-        SyncMessage::EncryptionStage(stages) if !stages.earlier.is_empty() => Some(SHAPES[17]),
+        SyncMessage::EncryptionStage(stages) if !stages.earlier.is_empty() => Some(SHAPES[18]),
         SyncMessage::Commit {
             kind: WireKind::Serializable { .. },
             ..
@@ -1060,12 +1072,14 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
         .unwrap();
     }
     let mut recorded = recorded.borrow().clone();
-    // Encrypted text merges (tags 22 and 23) travel only over a link that
-    // negotiated them, which a build without the gate never does: pinned
-    // as the production encoder writes them.
-    for message in merge_messages() {
+    // Pin optional protocol extensions using the production encoder,
+    // independently of the features the recording session negotiated.
+    for message in merge_messages()
+        .into_iter()
+        .chain([history_floors_message()])
+    {
         let name = shape(&message).expect("a pinned shape");
-        let [frame] = <[Vec<u8>; 1]>::try_from(encode_frames(message).unwrap()).unwrap();
+        let [frame] = <[Vec<u8>; 1]>::try_from(encode_shape(message, name)).unwrap();
         let reader = if name == SHAPES[15] {
             "server"
         } else {
@@ -1112,7 +1126,7 @@ fn merge_messages() -> [SyncMessage; 2] {
             column: "body".to_owned(),
             at: 7,
         },
-        SyncMessage::MergeRows {
+        SyncMessage::Rows {
             images: vec![Image {
                 table: "__e2ee_merge_resolutions".to_owned(),
                 id: [0xe0; 16],
@@ -1125,7 +1139,10 @@ fn merge_messages() -> [SyncMessage; 2] {
                     ("at".to_owned(), SyncCell::Int(7)),
                 ],
                 written: None,
+                floor: None,
+                purged: false,
             }],
+            tx_ids: Vec::new(),
             // Every origin a replica is told, one cell each.
             merges: [
                 ("body", CellOrigin::Pending(Vec::new(), 7)),
@@ -1143,7 +1160,6 @@ fn merge_messages() -> [SyncMessage; 2] {
                 origin,
             })
             .collect(),
-            tx_ids: Vec::new(),
             fates: vec![(
                 jazz::tx::TxId::new(jazz::time::TxTime(3), NodeUuid::from_bytes([0x51; 16])),
                 Outcome::Accepted {
@@ -1157,6 +1173,72 @@ fn merge_messages() -> [SyncMessage; 2] {
     ]
 }
 
+fn history_floors_message() -> SyncMessage {
+    use jazz::db::{Image, Pos};
+    SyncMessage::Rows {
+        images: vec![Image {
+            table: "notes".into(),
+            id: [1; 16],
+            key: Vec::new(),
+            at: Pos::at(7),
+            deleted: true,
+            content: false,
+            cells: Vec::new(),
+            written: None,
+            floor: Some(Pos::at(7)),
+            purged: true,
+        }],
+        tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
+    }
+}
+
+/// Pin Rows v1, the negotiated extension that tells Bob to erase
+/// the history of an erased note as he applies its tombstone.
+#[test]
+fn history_floors_v1_bytes() {
+    let bytes = [
+        b"\x08\xff\xff\xff\xff\x0f\x01\x01\x05notes".as_slice(),
+        &[1; 16],
+        b"\x00\x07\x01\x00\x00\x00\x00\x00\x00\x01\x00\x07\x01",
+    ]
+    .concat();
+    assert_eq!(
+        encode_frames(history_floors_message()).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
+    assert!(matches!(
+        jazz::db::decode_message(&bytes),
+        Ok(SyncMessage::Rows { images, .. })
+            if images[0].purged && images[0].floor == Some(jazz::db::Pos::at(7))
+    ));
+}
+
+/// Alice's upgraded peer receives merge annotations, a fate, and a
+/// truncation cutoff in one Rows message.
+#[test]
+fn versioned_rows_carry_merge_metadata_and_a_history_floor_together() {
+    let [_, mut rows] = merge_messages();
+    let SyncMessage::Rows { images, .. } = &mut rows else {
+        unreachable!("the fixture is a row batch");
+    };
+    images[0].floor = Some(jazz::db::Pos::at(6));
+    let bytes = postcard::to_allocvec(&rows).unwrap();
+    assert_eq!(bytes[0], 8);
+    let following = postcard::to_allocvec(&SyncMessage::Unsubscribe { id: 7 }).unwrap();
+    let pair = [bytes.as_slice(), &following].concat();
+    let (decoded, remaining) = postcard::take_from_bytes::<SyncMessage>(&pair).unwrap();
+    assert_eq!(remaining, following);
+    assert!(matches!(
+        &decoded,
+        SyncMessage::Rows { images, merges, fates, .. }
+            if images[0].floor == Some(jazz::db::Pos::at(6))
+                && merges.len() == 4 && fates.len() == 1
+    ));
+    assert_eq!(encode_frames(decoded).unwrap(), [bytes]);
+}
+
 /// Pin the encrypted-text-merge messages' tags: `FetchMergeInputs` is
 /// postcard variant 22, `MergeRows` 23 (SPEC 8 §8.1.1), after
 /// `ReplaceHolds` (21).
@@ -1168,7 +1250,7 @@ fn merge_message_tags_follow_replace_holds() {
         fetch,
         [b"\x16\x04docs\x00".as_slice(), &[0xd0; 16], b"\x04body\x07"].concat()
     );
-    assert_eq!(encode_frames(rows).unwrap().remove(0)[0], 0x17);
+    assert_eq!(encode_shape(rows, "MergeRows/fate").remove(0)[0], 0x17);
     // The origins' tags (`CellOrigin`, append-only).
     use jazz::db::CellOrigin;
     for (origin, bytes) in [

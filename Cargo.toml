@@ -71,27 +71,27 @@ sqlite-wasm-rs = { path = "vendor/sqlite-wasm-rs" }
 # dev/scripts/sync-crate-versions.mjs, and CI checks it
 # (dev/scripts/check-lockstep-versions.mjs).
 [workspace.package]
-version = "2.0.0-beta.8"
+version = "2.0.0-beta.9"
 license = "MIT"
 repository = "https://github.com/garden-co/jazz"
 homepage = "https://jazz.tools"
 rust-version = "1.100"
 
 [workspace.dependencies]
-jazz = { package = "jazz-core", version = "=2.0.0-beta.8", path = "crates/jazz", default-features = false }
-jazz-db = { version = "=2.0.0-beta.8", path = "crates/jazz/layers/db", default-features = false }
-jazz-model = { version = "=2.0.0-beta.8", path = "crates/jazz/layers/model", default-features = false }
-jazz-protocol = { version = "=2.0.0-beta.8", path = "crates/jazz/layers/protocol", default-features = false }
-jazz-types = { version = "=2.0.0-beta.8", path = "crates/jazz/layers/types", default-features = false }
-jazz-compression = { version = "=2.0.0-beta.8", path = "crates/jazz-compression", default-features = false }
-jazz-text = { version = "=2.0.0-beta.8", path = "crates/jazz-text" }
-jazz-e2ee = { version = "=2.0.0-beta.8", path = "crates/jazz-e2ee" }
-jazz-e2ee-client = { version = "=2.0.0-beta.8", path = "crates/jazz-e2ee-client" }
-jazz-codegen = { version = "=2.0.0-beta.8", path = "crates/jazz-codegen" }
-jazz-otel = { version = "=2.0.0-beta.8", path = "crates/jazz-otel" }
-jazz-native-transport = { version = "=2.0.0-beta.8", path = "crates/jazz-native-transport" }
-jazz-server = { version = "=2.0.0-beta.8", path = "crates/jazz-server" }
-jazz-app-support = { version = "=2.0.0-beta.8", path = "crates/jazz-app" }
+jazz = { package = "jazz-core", version = "=2.0.0-beta.9", path = "crates/jazz", default-features = false }
+jazz-db = { version = "=2.0.0-beta.9", path = "crates/jazz/layers/db", default-features = false }
+jazz-model = { version = "=2.0.0-beta.9", path = "crates/jazz/layers/model", default-features = false }
+jazz-protocol = { version = "=2.0.0-beta.9", path = "crates/jazz/layers/protocol", default-features = false }
+jazz-types = { version = "=2.0.0-beta.9", path = "crates/jazz/layers/types", default-features = false }
+jazz-compression = { version = "=2.0.0-beta.9", path = "crates/jazz-compression", default-features = false }
+jazz-text = { version = "=2.0.0-beta.9", path = "crates/jazz-text" }
+jazz-e2ee = { version = "=2.0.0-beta.9", path = "crates/jazz-e2ee" }
+jazz-e2ee-client = { version = "=2.0.0-beta.9", path = "crates/jazz-e2ee-client" }
+jazz-codegen = { version = "=2.0.0-beta.9", path = "crates/jazz-codegen" }
+jazz-otel = { version = "=2.0.0-beta.9", path = "crates/jazz-otel" }
+jazz-native-transport = { version = "=2.0.0-beta.9", path = "crates/jazz-native-transport" }
+jazz-server = { version = "=2.0.0-beta.9", path = "crates/jazz-server" }
+jazz-app-support = { version = "=2.0.0-beta.9", path = "crates/jazz-app" }
 rustc-hash = "2.1.1"
 divan = { package = "codspeed-divan-compat", version = "5.0.1" }
 
@@ -109,6 +109,51 @@ debug = false
 # follows this opt-level.
 [profile.dev.package.sqlite-wasm-rs]
 opt-level = 1
+
+# Cryptographic primitives from crates.io, optimized in dev and test builds.
+# Unoptimized, the post-quantum ones (ML-DSA, ML-KEM/X-Wing, SLH-DSA, SHAKE)
+# are tens of times slower: the e2ee suites then spent most of their wall
+# time in key generation and signing, and pushed CI's workspace Rust job past
+# its limit. These are dependencies only, so Jazz's own code keeps its debug
+# assertions and line tables, and each crate is compiled (and cached) once.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.x-wing]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 # Opt into full debugger metadata with `--profile debugging`.
 [profile.debugging]
