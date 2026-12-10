@@ -18,7 +18,7 @@
 //!   ([`Store::refuse_truncated_bases`]);
 //! - [`STATE_PURGED`] on an erasure's tombstone: every later write,
 //!   restore or re-insert of the row is refused with [`Reason::RowErased`]
-//!   ([`Store::purged`]).
+//!   (`Store::existing_state` reads it with the row's other state).
 //!
 //! Reads at a past cut omit what was removed: the versions are gone.
 
@@ -322,20 +322,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await
             .optional()
             .map_err(storage)
-    }
-
-    /// Whether row `row` of stored table `stored` is erased on `key`: its
-    /// current version is an erasure's tombstone.
-    pub(crate) async fn purged(
-        &self,
-        stored: &str,
-        row: RowUuid,
-        key: &[u8],
-    ) -> Result<bool, Error> {
-        Ok(self
-            .current_state(stored, row, key)
-            .await?
-            .is_some_and(|(_, state)| state & STATE_PURGED != 0))
     }
 
     /// Give row `row` on `key` a truncation's version at `seq` and delete
