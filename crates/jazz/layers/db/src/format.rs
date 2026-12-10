@@ -60,12 +60,9 @@ pub(crate) async fn check(conn: &Storage<impl SqlConnection>) -> Result<bool, Er
     // Only Jazz owns this namespace; other tables may share the file.
     // Asked through pragmas, which read no stored row: a Durable Object
     // core checks this on every open.
-    let stamp: Option<String> = match crate::schema_objects::table_kind(conn, STAMP_TABLE).await? {
-        Some(kind) => Some(kind),
-        None => crate::schema_objects::has_index(conn, STAMP_TABLE)
-            .await?
-            .then(|| "index".to_owned()),
-    };
+    // An index or trigger with the stamp's name is not seen here; the
+    // unstamped check below finds it among the `_jazz_*` objects.
+    let stamp = crate::schema_objects::table_kind(conn, STAMP_TABLE).await?;
     if stamp.is_none() {
         // Durable Object hosts can create their own tables before the core opens.
         // Their indexes also belong to the host, not to the core storage format.
