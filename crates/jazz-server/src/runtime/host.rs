@@ -1164,6 +1164,13 @@ pub(crate) struct HostWaitsInner {
     /// `receives` when the store thread last waited for work with nothing
     /// left to do.
     idle_after: AtomicU64,
+    /// The store thread is waiting for work now, with nothing left to do.
+    waiting: std::sync::atomic::AtomicBool,
+    /// Runtime jobs sent to the store thread through the runtime handle so
+    /// far (large-value I/O results are not).
+    jobs_sent: AtomicU64,
+    /// Runtime jobs the store thread took so far.
+    jobs_taken: AtomicU64,
 }
 
 #[cfg(test)]
@@ -1258,6 +1265,26 @@ impl HostWaits {
     fn idle(&self) {
         let receives = self.0.receives.load(Ordering::Acquire);
         self.0.idle_after.store(receives, Ordering::Release);
+        self.0.waiting.store(true, Ordering::Release);
+    }
+
+    fn woke(&self) {
+        self.0.waiting.store(false, Ordering::Release);
+    }
+
+    fn job_sent(&self) {
+        self.0.jobs_sent.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn job_taken(&self) {
+        self.0.jobs_taken.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Runtime jobs or host work sent to the store thread that it has not
+    /// taken yet.
+    fn in_flight(&self) -> bool {
+        self.0.jobs_sent.load(Ordering::Acquire) != self.0.jobs_taken.load(Ordering::Acquire)
+            || !self.0.queued.lock().expect("host waits").is_empty()
     }
 
     /// Received frame batches the store thread has taken so far.
@@ -1269,10 +1296,32 @@ impl HostWaits {
     /// batches in all and then had nothing left to do, failing as
     /// [`Self::wait_until`] does. Yields to the calling task's runtime,
     /// which may be what still has to hand the batches over.
+    ///
+    /// Also fails when the batches can no longer come: the store waits for
+    /// work short of them, and stays waiting, with nothing sent to it and
+    /// not taken, while every task of the calling runtime (a current-thread
+    /// one, which hands the batches over) runs until it waits too. That is
+    /// seen on tokio's paused clock, which moves on only once no task can
+    /// run.
     pub(crate) async fn idle_after_receives(&self, what: &str, receives: u64) {
         let mut since = self.0.rounds.load(Ordering::Acquire);
         let mut seen = self.0.receives.load(Ordering::Acquire);
         while self.0.idle_after.load(Ordering::Acquire) < receives {
+            if self.0.waiting.load(Ordering::Acquire) {
+                let rounds = self.0.rounds.load(Ordering::Acquire);
+                let taken = self.0.receives.load(Ordering::Acquire);
+                tokio::time::pause();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::time::resume();
+                let still = self.0.waiting.load(Ordering::Acquire)
+                    && !self.in_flight()
+                    && self.0.rounds.load(Ordering::Acquire) == rounds
+                    && self.0.receives.load(Ordering::Acquire) == taken;
+                assert!(
+                    !still,
+                    "{what}: the store has nothing left to do after taking {taken} of {receives} received batches, and no more are on their way"
+                );
+            }
             assert!(
                 !self.0.stopped.load(Ordering::Acquire),
                 "{what}: the store thread stopped"
@@ -1478,7 +1527,10 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             } else {
                 #[cfg(test)]
                 self.host_waits.idle();
-                match self.work.recv() {
+                let next = self.work.recv();
+                #[cfg(test)]
+                self.host_waits.woke();
+                match next {
                     Ok(next) => Some(next),
                     Err(_) => break,
                 }
@@ -1492,8 +1544,14 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                 self.host_work(deadline);
                 tick |= !matches!(item, Work::Host);
                 #[cfg(test)]
-                if matches!(item, Work::Owner(Job::Receive(..))) {
-                    self.host_waits.received();
+                if let Work::Owner(job) = &item {
+                    // Large-value I/O lanes send their results directly.
+                    if !matches!(job, Job::ChunkIo(..) | Job::ChunkFetch(..)) {
+                        self.host_waits.job_taken();
+                    }
+                    if matches!(job, Job::Receive(..)) {
+                        self.host_waits.received();
+                    }
                 }
                 if !self.handle(item) {
                     self.stop();
@@ -2482,6 +2540,8 @@ impl ServerRuntimeHandle {
     }
 
     fn dispatch(&self, job: Job) -> Result<(), String> {
+        #[cfg(test)]
+        self.inner.store.inner.host_waits.job_sent();
         self.inner.store.send(Work::Owner(job))
     }
 
