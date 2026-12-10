@@ -332,6 +332,11 @@ class TestPort {
     if (message.type === "foreground-node-lease-test-allocated") {
       throw new Error(`Unexpected lease bootstrap response: ${message.type}`);
     }
+    // Test ports never connect with `attachWhenAsked`; those tests use
+    // `connectRuntimeChannel` instead.
+    if (message.type === "runtime-prepared") {
+      throw new Error(`Unexpected runtime bootstrap response: ${message.type}`);
+    }
     const waiterIndex = this.eventWaiters.findIndex(({ predicate }) => predicate(message));
     if (waiterIndex >= 0) {
       this.eventWaiters.splice(waiterIndex, 1)[0]!.resolve(message);
