@@ -386,6 +386,97 @@ impl Fixture {
     }
 }
 
+/// A file-backed board, seeded like [`Fixture::file`] and then closed, so
+/// that each sample can open its own copy of its files.
+pub struct SeededBoardFiles {
+    dir: TempDir,
+    expected_page: usize,
+}
+
+/// A fresh copy of a [`SeededBoardFiles`] board: opened, with its activity
+/// page prepared and read once to check it. Dropping it checks that the
+/// page was then read once more, with the board's page count.
+pub struct ActivityPageCopy {
+    db: Db,
+    page: PreparedQuery,
+    expected_page: usize,
+    read: Option<usize>,
+    _dir: TempDir,
+}
+
+impl SeededBoardFiles {
+    pub fn file(tasks: usize, comments: usize, activity_events: usize) -> Self {
+        let (dir, fixture) = Fixture::file(tasks, comments, activity_events);
+        block_on(fixture.db.close()).expect("settle W1 benchmark database");
+        drop(fixture);
+        Self {
+            dir,
+            expected_page: expected_bounded_activity_count(activity_events),
+        }
+    }
+
+    /// Copies the board's files into a new directory, opens the copy,
+    /// prepares its activity page and reads it once to check it.
+    pub fn open_copy(&self) -> ActivityPageCopy {
+        let dir = tempfile::tempdir().expect("create W1 board copy directory");
+        for entry in std::fs::read_dir(self.dir.path()).expect("list W1 board files") {
+            let entry = entry.expect("read W1 board file entry");
+            if entry.file_type().expect("W1 board file type").is_file() {
+                std::fs::copy(entry.path(), dir.path().join(entry.file_name()))
+                    .expect("copy W1 board file");
+            }
+        }
+        let db = block_on(Db::open_at(
+            DbConfig::new(schema(false), board_identity(0x71)),
+            &dir.path().join("board.sqlite"),
+            FileOptions::default(),
+        ))
+        .expect("open W1 board copy");
+        let page = db
+            .prepare_query(&bounded_activity_page(row_id(2, 0)))
+            .expect("prepare W1 two-equality activity page");
+        let mut copy = ActivityPageCopy {
+            db,
+            page,
+            expected_page: self.expected_page,
+            read: None,
+            _dir: dir,
+        };
+        assert_eq!(copy.page_rows(), self.expected_page);
+        copy
+    }
+}
+
+impl ActivityPageCopy {
+    /// Reads the activity page after the check read, and keeps its row
+    /// count for the check on drop.
+    pub fn read_page(&mut self) {
+        assert!(
+            self.read.is_none(),
+            "a W1 board copy is read once after its check"
+        );
+        self.read = Some(self.page_rows());
+    }
+
+    fn page_rows(&mut self) -> usize {
+        block_on(self.db.read(&self.page))
+            .expect("W1 benchmark read succeeds")
+            .len()
+    }
+}
+
+impl Drop for ActivityPageCopy {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(
+                self.read,
+                Some(self.expected_page),
+                "a W1 board copy is read once after its check, with the board's page"
+            );
+        }
+    }
+}
+
 impl Fixture {
     fn new(
         tasks: usize,
@@ -509,12 +600,7 @@ impl Fixture {
         let comments_query = prepare_page(&db, "comments", "task", task_ids[0], "created_at");
         let activity_query = prepare_page(&db, "activity", "task", task_ids[0], "created_at");
         let bounded_activity_page = db
-            .prepare_query(
-                &Query::from("activity")
-                    .filter(eq(col("project"), lit(projects[0].0)))
-                    .filter(eq(col("kind"), lit("updated")))
-                    .limit(50),
-            )
+            .prepare_query(&bounded_activity_page(projects[0]))
             .expect("prepare W1 two-equality activity page");
         let maintained_activity = db
             .prepare_query(
@@ -773,6 +859,14 @@ fn row_id(kind: u8, index: usize) -> RowUuid {
     bytes[0] = kind;
     bytes[8..].copy_from_slice(&(index as u64).to_be_bytes());
     RowUuid::from_bytes(bytes)
+}
+
+/// A 50-row activity page: two indexed equalities on one project's activity.
+fn bounded_activity_page(project: RowUuid) -> Query {
+    Query::from("activity")
+        .filter(eq(col("project"), lit(project.0)))
+        .filter(eq(col("kind"), lit("updated")))
+        .limit(50)
 }
 
 fn expected_bounded_activity_count(activity_events: usize) -> usize {
