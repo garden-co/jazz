@@ -64,7 +64,7 @@ describe("React Todo App E2E", () => {
       /** The device account's store: mounts sharing one are the same user. */
       store?: AccountStore;
       appId?: string;
-      serverUrl?: string;
+      serverUrl?: string | null;
       driver?: DbConfig["driver"];
     } = {},
   ): Promise<HTMLDivElement> {
@@ -73,6 +73,9 @@ describe("React Todo App E2E", () => {
     const r = createRoot(el);
     const resolvedConfig = {
       appId: config.appId ?? "test-app",
+      // On this device only, unless a test gives a server: no server link to
+      // wait for on first loads.
+      serverUrl: null,
       driver: { type: "persistent" as const, dbName: crypto.randomUUID() },
       ...config,
       store: config.store ?? memoryAccountStore(),

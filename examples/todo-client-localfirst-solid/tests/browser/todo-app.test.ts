@@ -36,6 +36,9 @@ describe("Solid Todo App E2E", () => {
     document.body.appendChild(el);
     const resolvedConfig: AppConfig = {
       appId: config.appId ?? "test-app",
+      // On this device only, unless a test gives a server: no server link to
+      // wait for on first loads.
+      serverUrl: null,
       driver: { type: "persistent", dbName: crypto.randomUUID() },
       store: memoryAccountStore(),
       client: loadLocalFirst,
