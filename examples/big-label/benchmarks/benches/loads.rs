@@ -34,8 +34,11 @@ fn big_label_ingest_batch_amortization(bencher: divan::Bencher<'_, '_>, batch_si
 /// Open one label's live release view over a persisted 100,000-release,
 /// multi-tenant table: the initial hydration must follow the label index.
 /// Seeding, reopening, preparation and one fully asserted validation pass are
-/// outside the timed closure; so is retiring each dropped view.
-#[divan::bench(sample_count = 3)]
+/// outside the timed closure; so is retiring each dropped view. A sample's
+/// hydration takes tens of microseconds, and the first is several times
+/// slower than the rest, so it takes 50 samples for that one not to weigh in
+/// the result.
+#[divan::bench(sample_count = 50)]
 fn big_label_releases_live_view_100k(bencher: divan::Bencher<'_, '_>) {
     let fixture = LiveViewFixture::new(100_000);
     let baseline = fixture.active_subscriptions();
