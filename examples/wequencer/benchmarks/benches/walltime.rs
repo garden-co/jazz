@@ -34,7 +34,12 @@ const PATTERN_VIEWS: usize = 100;
 /// 100 bandmates each open their own pattern view: one prepared query shape,
 /// 100 parameter bindings, each hydrated and consumed. Fixture setup is outside
 /// the timing (`skip_ext_time`).
-#[divan::bench(args = [PATTERN_VIEWS], sample_count = 3, skip_ext_time)]
+///
+/// Each sample opens the views on its own freshly seeded fixture
+/// (`with_inputs`, one run per sample), so every open is a first one.
+/// Seeding is cheap, so it takes 50 samples rather than 3, where one slow
+/// sample decided the result.
+#[divan::bench(args = [PATTERN_VIEWS], sample_count = 50, sample_size = 1, skip_ext_time)]
 fn wequencer_open_pattern_views(bencher: divan::Bencher<'_, '_>, patterns: usize) {
     bencher
         .with_inputs(|| PatternViewsFixture::seeded(patterns))
