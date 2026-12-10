@@ -895,9 +895,11 @@ impl E2eeClient {
 
     /// Whether this device ever verified its account on this store (it
     /// stores a floor when it does): one that never did writes its request
-    /// in its first verification.
+    /// in its first verification. A floor record that was skipped (damaged,
+    /// failing its checks, or of a format this runtime does not read) still
+    /// shows a verification ran, so it counts.
     pub(crate) async fn verified_before(&self) -> bool {
-        self.floor(&self.shared.account_id).await.is_some()
+        self.has_floor_record(&self.shared.account_id).await
     }
 
     /// The stricter stages the core lowered [`Self::classical_keys`] from.

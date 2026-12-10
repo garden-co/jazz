@@ -1592,6 +1592,14 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Whether the store holds a floor record of `account_id`, whether or
+    /// not it was read: one that was damaged, failed its checks or is of a
+    /// format this runtime does not read was still written by a
+    /// verification, which [`Self::floor`] leaves out.
+    pub async fn has_floor_record(&self, account_id: &str) -> bool {
+        self.documents.lock().await.floors.contains_key(account_id)
+    }
+
     /// The newest state of `account_id` this device verified, if any
     /// (§2.4, "Floors").
     pub async fn floor(&self, account_id: &str) -> Option<AccountFloor> {

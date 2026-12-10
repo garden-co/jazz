@@ -1599,8 +1599,9 @@ async fn main_loop(this: Rc<Encryption>) {
     // during that verification's read, the stage makes the write a conflict
     // and the account is read again in full; so while it may still come, it
     // is waited for first, for a little while. Only when the first attempt
-    // starts changes: every read, check and write is the same.
-    if !client.verified_before().await && client.stage_awaited(&db) {
+    // starts changes: every read, check and write is the same. The stage is
+    // checked first: when it is already there, the store is not consulted.
+    if client.stage_awaited(&db) && !client.verified_before().await {
         this.stage.set("waiting for the core's encryption stage");
         // Polled again until the deadline, which wakes it, so it needs no
         // waker of its own.
