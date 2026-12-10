@@ -2873,8 +2873,9 @@ spaces, except, per space, those of versions a held root holds below the
 deepest version it holds: the newest key opens them, so they bring no key.
 A held root's deepest version, every version it does not hold and every
 space it does not hold are still watched, so a new version or space arrives
-live; the background pass lists stored deliveries with the same filter. A member's `__e2ee_account_keys` rows are watched
-only while a delivery to it waits for a valid sealing key (§3.4), and the
+live; the background pass lists stored deliveries with the same filter. A
+member's `__e2ee_account_keys` rows are watched only while a delivery to it
+waits for a valid sealing key (§3.4), and the
 members' public account successors only by a device that may act on the
 needs-rotation mark (§3.5); the delivery transaction reads the rest of a
 member's account history when it needs it (§3.4). The space watches are shared across
