@@ -42,7 +42,7 @@ export const permissionedBenchmarks: BenchmarkMetadata[] = [
       "Wire encoding, zstd roundtrip and decoding per frame",
     ],
     excludes: [
-      "Core seeding",
+      "Core seeding, and copying and reopening the seeded Core's files for each sample",
       "Exact per-table row-ID verification",
       "Runtime teardown and real-network latency",
     ],
@@ -69,7 +69,7 @@ export const permissionedBenchmarks: BenchmarkMetadata[] = [
       "Wire encoding, zstd roundtrip and decoding per frame; the relay's owner-thread handoffs",
     ],
     excludes: [
-      "Core seeding",
+      "Core seeding, and copying and reopening the seeded Core's files for each sample",
       "Exact per-table row-ID verification",
       "Relay shutdown and real-network latency",
     ],
