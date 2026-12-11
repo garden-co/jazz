@@ -1141,3 +1141,136 @@ fn past_conditions_on_a_branch_judge_each_version_by_its_own_state() {
     );
     assert_eq!(seen, ["a", "c"]);
 }
+
+/// Branched notes, and branched members readable by all: a note is
+/// readable while shared, and `history` is its history rule.
+fn branched_members_schema(history: HistoryPolicy) -> JazzSchema {
+    let writable = || {
+        TablePolicies::new()
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("visibility", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(
+                        writable()
+                            .with_select(PolicyExpr::eq_literal(
+                                "visibility",
+                                jazz::tools::Value::Text("shared".into()),
+                            ))
+                            .with_history(history),
+                    ),
+            )
+            .table(
+                TableSchemaBuilder::new("members")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("account", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(writable().with_select(PolicyExpr::True)),
+            )
+            .build(),
+    )
+}
+
+/// A draft (branch 2) read over `main` (branch 1), live or frozen at a
+/// snapshot, is refused for history. Inside `past` every row is read as of
+/// the version's position, which would override a frozen base's snapshot
+/// (`Ctx::at_version`): when history over a base is supported, `past` has
+/// to read the base as of the earlier of the two. Bob joins `main` after
+/// the snapshot, so through the frozen view he should list nothing, and
+/// over `main` as it stands, `v2` (its span ended after he joined) and
+/// `v3`.
+///
+/// ```text
+/// main:  snapshot ─────────────── bob joins ──────────
+/// draft:   "v1" ── "v2" ──────────────────── "v3"
+/// ```
+#[test]
+fn past_through_a_branch_base_is_refused_until_it_reads_the_base_as_of_the_snapshot() {
+    let db = open(branched_members_schema(HistoryPolicy::Rule(
+        HistoryPolicy::now_past(
+            Some(PolicyExpr::SelfRead),
+            Some(PolicyExpr::Exists {
+                table: "members".to_owned(),
+                condition: Box::new(is_me("account")),
+            }),
+        ),
+    )));
+    let note_cells = |title: &str| {
+        BTreeMap::from([
+            ("visibility".to_owned(), Value::String("shared".to_owned())),
+            ("title".to_owned(), Value::String(title.to_owned())),
+        ])
+    };
+    let insert = |table: &str, cells: BTreeMap<String, Value>, row: RowUuid, n: u8| {
+        block_on(db.insert(
+            table,
+            cells,
+            jazz::db::InsertOptions {
+                row_id: Some(row),
+                target: jazz::db::ExactWriteTarget::Branch(branch(n)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    };
+    let update_draft = |title: &str| {
+        block_on(db.update(
+            "notes",
+            note(),
+            note_cells(title),
+            jazz::db::UpdateOptions {
+                target: jazz::db::WriteTarget::BranchView {
+                    head: branch(2),
+                    base: None,
+                },
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    };
+    let carol_member = RowUuid::from_bytes([0xc0; 16]);
+    insert(
+        "members",
+        BTreeMap::from([("account".to_owned(), Value::String(subject(carol())))]),
+        carol_member,
+        1,
+    );
+    let snapshot = block_on(db.capture_snapshot()).unwrap();
+    insert("notes", note_cells("v1"), note(), 2);
+    update_draft("v2");
+    insert(
+        "members",
+        BTreeMap::from([("account".to_owned(), Value::String(subject(bob())))]),
+        RowUuid::from_bytes([0xb1; 16]),
+        1,
+    );
+    update_draft("v3");
+
+    let prepared = db.prepare_query(&history_of(note())).unwrap();
+    let history = |base: jazz::protocol::BranchViewBase| {
+        block_on(db.all_for_identity(
+            &prepared,
+            ReadOpts::default().branch_view(branch(2), Some(base)),
+            bob(),
+        ))
+        .map(|rows| titles(&rows))
+        .map_err(|error| error.to_string())
+    };
+    for base in [
+        jazz::protocol::BranchViewBase::Current(branch(1)),
+        jazz::protocol::BranchViewBase::Snapshot {
+            branch: branch(1),
+            snapshot,
+        },
+    ] {
+        let error = history(base).expect_err("history over a branch base is refused");
+        assert!(error.contains("history with a branch base"), "{error}");
+    }
+}

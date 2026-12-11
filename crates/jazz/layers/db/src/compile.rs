@@ -2506,7 +2506,10 @@ impl<'a> Ctx<'a> {
     /// own position; the last position before the next accepted version
     /// of its row in its branch; or, while it has none, now. At each end
     /// the row is the version itself and every other row is read as of
-    /// that position.
+    /// that position. That position replaces any cut's, a frozen branch
+    /// base's included: history over a branch base is refused for now
+    /// (`history_source`), and supporting it means reading the base as of
+    /// the earlier of the two.
     fn at_version(
         &mut self,
         expr: &PolicyExpr,
