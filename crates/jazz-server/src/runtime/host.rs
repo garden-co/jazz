@@ -2558,6 +2558,22 @@ impl ServerRuntimeHandle {
         self.dispatch(Job::Test(job))
     }
 
+    /// Tests: hold the store's owner thread in one runtime job, as a cold
+    /// query stuck on storage IO holds it, until the returned sender sends
+    /// (or drops). Returns once the job runs.
+    #[cfg(test)]
+    pub(crate) fn hold_owner_for_test(&self) -> std_mpsc::Sender<()> {
+        let (entered, running) = std_mpsc::channel();
+        let (release, released) = std_mpsc::channel::<()>();
+        self.send(Box::new(move |_| {
+            let _ = entered.send(());
+            let _ = released.recv();
+        }))
+        .expect("store thread takes the hold");
+        running.recv().expect("store thread runs the hold");
+        release
+    }
+
     #[cfg(test)]
     pub(super) async fn run<T: Send + 'static>(
         &self,
