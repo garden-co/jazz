@@ -1,9 +1,19 @@
-import { createJazz, memory, remote, files, sqlite, type Jazz } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  memory,
+  remote,
+  files,
+  sqlite,
+  type BackendClientSession,
+  type Jazz,
+} from "jazz-tools/backend";
 import { app } from "../jazz.generated";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 import { assertConfiguration } from "../src/lib/config.mjs";
 
 let instance: Promise<Jazz> | undefined;
+let client: Promise<BackendClientSession> | undefined;
 
 /** BandChat's Jazz, inside this Hono server. Browsers sync with it under `/jazz`. */
 export function jazz(): Promise<Jazz> {
@@ -32,6 +42,21 @@ export function jazz(): Promise<Jazz> {
   // A failed start must not poison every later request.
   pending.catch(() => {
     if (instance === pending) instance = undefined;
+  });
+  return pending;
+}
+
+/**
+ * This server's client of BandChat's Jazz, one per process: its `db` holds
+ * backend authority (Better Auth persists its rows through it).
+ */
+export function jazzClient(): Promise<BackendClientSession> {
+  const pending = (client ??= jazz().then((jazz) =>
+    createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
+  ));
+  // A failed open must not poison every later request.
+  pending.catch(() => {
+    if (client === pending) client = undefined;
   });
   return pending;
 }

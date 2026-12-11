@@ -1,5 +1,5 @@
 import { auth } from "@/src/lib/auth";
-import { jazz } from "@/src/lib/jazz.server";
+import { jazz, jazzClient } from "@/src/lib/jazz.server";
 import { ensureOperator, ensureSeed } from "@/src/seed";
 
 export const runtime = "nodejs";
@@ -14,12 +14,11 @@ export async function POST(request: Request) {
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session?.user) return Response.json({ error: "sign in required" }, { status: 401 });
   // The same session cookie names the operator's Jazz account.
-  const backend = await jazz();
-  const accountId = await backend.accountFor(request);
+  const accountId = await (await jazz()).accountFor(request);
   if (!accountId) return Response.json({ error: "account required" }, { status: 401 });
 
   const body = (await request.json().catch(() => ({}))) as { warehouseId?: unknown };
-  const db = backend.db;
+  const { db } = await jazzClient();
   await ensureSeed(db);
   if (typeof body.warehouseId !== "string") return Response.json({ ok: true });
   const membership = await ensureOperator(db, {

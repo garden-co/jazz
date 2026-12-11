@@ -77,9 +77,9 @@ link or retrying after a transient error won't create duplicate rows.
 
 The route reads and writes as the backend: the invitee has no read access to the chat until they're
 a member, and the `chatMembers` insert policy only admits the chat's creator, so they can't
-insert their own membership directly. `await jazz.withAttribution(request)` asks your
-`authenticate` who the caller is, then keeps backend permissions while stamping the membership's
-edit metadata to that user.
+insert their own membership directly. `await jazz.sessionFor(request)` asks your
+`authenticate` who the caller is, and `client.withAttribution(session)` keeps backend permissions
+while stamping the membership's edit metadata to that user.
 
 The transaction is what makes redemption correct under concurrency. A multi-use invite stays in
 the table, so it is deliberately replayable by anyone holding the link. A single-use invite is
@@ -88,7 +88,8 @@ cannot both succeed. If the authority rejects the transaction because another re
 race, report that failure to the client and let it retry only if that remains appropriate for your
 UI.
 
-The `jazz` referenced below is your app's Jazz, from `createJazz`&hairsp;—&hairsp;see [Backend](/docs/setup/backend) for how to create one.
+The `jazz` referenced below is your app's Jazz, from `createJazz`, and `client` is your backend's
+client of it, from `createJazzClient({ app, permissions, jazz })`&hairsp;—&hairsp;see [Backend](/docs/setup/backend) for how to create them.
 
 <include cwd lang="ts" meta='title="api/invite/redeem.ts"'>
   ../examples/docs/todo-server-ts/src/invite-snippets.ts#invite-redeem-route

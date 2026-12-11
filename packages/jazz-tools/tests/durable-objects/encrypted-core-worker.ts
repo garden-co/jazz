@@ -1,8 +1,7 @@
 // An encrypted app on Cloudflare as the docs show it: `jazzWorker`, its core
 // in a Durable Object (`durableObjects({ binding })`), and a keyless backend.
-import { acceptDeviceAccounts, createJazz, durableObjects } from "jazz-tools/backend";
-import { jazzWorker, type JazzWorkerEnv } from "jazz-tools/cloudflare";
-import { r2 } from "jazz-tools/durable-object";
+import { acceptDeviceAccounts, createJazz, createJazzClient } from "jazz-tools/backend";
+import { durableObjects, jazzWorker, type JazzWorkerEnv, r2 } from "jazz-tools/cloudflare";
 import { app } from "../fixtures/encrypted/jazz.generated.js";
 import permissions from "../fixtures/encrypted/jazz.permissions.json";
 
@@ -16,19 +15,21 @@ async function refusal(call: () => unknown): Promise<string | null> {
   }
 }
 
+const workerPermissions = {
+  ...permissions,
+  tables: {
+    ...permissions.tables,
+    // Anyone may read tasks, so a removed member is still sent the
+    // ciphertext of later writes: only the rotated key keeps them out.
+    tasks: { ...permissions.tables.tasks, read: "true" },
+  },
+};
+
 const worker = jazzWorker(
   (env: JazzWorkerEnv) => {
     const jazz = createJazz({
       app,
-      permissions: {
-        ...permissions,
-        tables: {
-          ...permissions.tables,
-          // Anyone may read tasks, so a removed member is still sent the
-          // ciphertext of later writes: only the rotated key keeps them out.
-          tasks: { ...permissions.tables.tasks, read: "true" },
-        },
-      },
+      permissions: workerPermissions,
       store: durableObjects({ binding: env.JAZZ }),
       authenticate: (request) => acceptDeviceAccounts(request),
     });
@@ -38,24 +39,37 @@ const worker = jazzWorker(
         const url = new URL(request.url);
         try {
           if (url.pathname === "/app-id") return new Response((await jazz.ready()).appId);
-          if (url.pathname === "/tasks" && request.method === "POST") {
-            await jazz.db
-              .insert(app.tasks, { projectId: await request.text(), title: "backend write" })
-              .wait({ tier: "global" });
-            return new Response("written");
+          if (url.pathname !== "/tasks" && url.pathname !== "/keyless") {
+            return new Response("Not found", { status: 404 });
           }
-          if (url.pathname === "/tasks") return Response.json(await jazz.db.all(app.tasks));
-          if (url.pathname === "/keyless") {
-            const space = { table: "projects", id: url.searchParams.get("project")! };
-            return Response.json({
-              devices: await refusal(() => jazz.db.encryption.devices.list()),
-              rotate: await refusal(() => jazz.db.encryption.keys.rotate(space)),
-            });
+          const body = request.method === "POST" ? await request.text() : null;
+          const client = await createJazzClient({
+            app,
+            permissions: workerPermissions,
+            jazz,
+            driver: { type: "memory" },
+          });
+          try {
+            if (url.pathname === "/keyless") {
+              const space = { table: "projects", id: url.searchParams.get("project")! };
+              return Response.json({
+                devices: await refusal(() => client.db.encryption.devices.list()),
+                rotate: await refusal(() => client.db.encryption.keys.rotate(space)),
+              });
+            }
+            if (body !== null) {
+              await client.db
+                .insert(app.tasks, { projectId: body, title: "backend write" })
+                .wait({ tier: "global" });
+              return new Response("written");
+            }
+            return Response.json(await client.db.all(app.tasks));
+          } finally {
+            await client.close();
           }
         } catch (error) {
           return new Response((error as Error).message, { status: 500 });
         }
-        return new Response("Not found", { status: 404 });
       },
     };
   },

@@ -92,6 +92,36 @@ once the new deployment has woken it, promoting the old deployment again doesn't
 To try an upgrade first, deploy it to a preview branch: with the per-branch setup, that preview gets
 a core of its own, separate from production's (a dry run with its own data, not a copy).
 
+## Upgrading from beta.9
+
+`createJazz` no longer opens a database of its own: it serves Jazz's routes and decides who each
+request is. `jazz.db`, `jazz.forReqUser(request)` and `jazz.withAttribution(request)` are gone. Your
+backend reads and writes through a client of its Jazz instead, opened in the same process with no
+URL or credential (see
+[Read and write from your backend](/docs/setup/deployment/own-server#read-and-write-from-your-backend)):
+
+```ts
+import { createJazzClient } from "jazz-tools/backend";
+
+const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+```
+
+| Before                                     | After                                                    |
+| :----------------------------------------- | :------------------------------------------------------- |
+| `jazz.db`                                  | `client.db`                                              |
+| `await jazz.forReqUser(request)`           | `await client.forUser(await jazz.sessionFor(request))`   |
+| `await jazz.withAttribution(request)`      | `client.withAttribution(await jazz.sessionFor(request))` |
+| a device account's request to `forReqUser` | `jazz.sessionFor(request, { deviceAccounts: true })`     |
+| `forReqUser` throwing `"signed_out"`       | `sessionFor` returning `null`                            |
+| `JazzBackend.layerJazz(jazz)` (Effect)     | `JazzBackend.layerJazz(jazz, client)`                    |
+
+Open one client per process on a long-lived server, and close it before `jazz.close()`. Its
+`app` and `permissions` must be the ones the Jazz publishes: after a reload with new permissions,
+open a new client. On Cloudflare (experimental), `jazzWorker` serves Jazz's routes in the Worker
+itself and only HTTP stream sessions in the `JazzBackend` object; open a client inside each route
+that needs one and close it before the route returns. See
+[Cloudflare](/docs/setup/deployment/cloudflare-durable-objects).
+
 ## Upgrading from beta.2 to beta.3
 
 No code changes. A backend never follows a redirect from a remote core: if the URL you give
@@ -187,7 +217,7 @@ here, and where feasible the old API keeps working for a deprecation period firs
 These stay **experimental** and may change in any release: the Rust, Swift, Kotlin and Go clients
 ([Language Support](/docs/reference/language-support)),
 [transformed columns](/docs/schemas/column-types#transformed-columns), and running your backend in a
-Cloudflare Worker with `jazzBackend`.
+Cloudflare Worker with `jazzWorker`.
 
 [Jazz Cloud](/docs/setup/deployment/jazz-cloud) stays deprecated for new apps; existing apps keep
 running.

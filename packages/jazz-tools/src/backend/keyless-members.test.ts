@@ -3,12 +3,13 @@ import { app } from "../../tests/fixtures/encrypted/jazz.generated.js";
 import permissions from "../../tests/fixtures/encrypted/jazz.permissions.json";
 import { EncryptionError } from "../encryption/index.js";
 import { SerializableWriteResult } from "../runtime/client.js";
-import { createJazz, keyless, memory } from "./index.js";
+import { createJazz, createJazzClient, keyless, memory } from "./index.js";
 
 it("adds, lists and removes members on a backend without keys", async () => {
   const jazz = await createJazz({ app, permissions, store: memory() }).ready();
+  const client = await createJazzClient({ app, permissions, jazz });
   try {
-    const { db } = jazz;
+    const { db } = client;
     const accountId = crypto.randomUUID();
     const otherAccountId = crypto.randomUUID();
     const project = await db
@@ -38,6 +39,7 @@ it("adds, lists and removes members on a backend without keys", async () => {
     expect(() => db.encryption.recovery.create()).toThrow(EncryptionError);
     expect(() => db.encryption.onReport(() => {})).toThrow(EncryptionError);
   } finally {
+    await client.close();
     await jazz.close();
   }
 });

@@ -6,7 +6,9 @@ import {
   type CreateJazzOptions,
   type Jazz as AppJazz,
 } from "../backend/create-jazz.js";
+import { createJazzClient, type BackendClientSession } from "../backend/create-jazz-session.js";
 import { isNoJazzAccountError } from "../backend/no-account-error.js";
+import { RequestAuthenticationError } from "../backend/request-auth.js";
 import type { Db } from "../runtime/db.js";
 import { JazzError, JazzNoAccount, toJazzError } from "./errors.js";
 import { Jazz, type JazzDb } from "./jazz.js";
@@ -14,20 +16,23 @@ import { Jazz, type JazzDb } from "./jazz.js";
 export interface JazzBackendService {
   /** The app's Jazz (`createJazz`), for what this binding does not wrap: serving `/jazz`, `linkIdentity`. */
   readonly jazz: AppJazz;
+  /** The client of that Jazz this binding acts through (`createJazzClient({ jazz })`). */
+  readonly client: BackendClientSession;
   /**
    * The backend's own database, acting with the backend's authority rather
    * than a user's. Prefer {@link forReqUser} in request handlers.
    */
   readonly authority: Effect.Effect<JazzDb>;
   /**
-   * Act as the user your `authenticate` names for `request`, with their
-   * permissions. Fails with {@link JazzNoAccount} when that user has no Jazz
-   * account yet.
+   * Act as the user your `authenticate` names for `request` (or the device
+   * account it carries, when `authenticate` lets device accounts in), with
+   * their permissions (see `createJazz`'s `sessionFor`). Fails with
+   * {@link JazzNoAccount} when that user has no Jazz account yet.
    */
   forReqUser(request: Request): Effect.Effect<JazzDb, JazzError | JazzNoAccount>;
   /**
    * Keep backend permissions while recording the request's signed-in user as
-   * author. Your permissions are not checked (see `createJazz`'s `withAttribution`).
+   * author. Your permissions are not checked (see `createJazzClient`'s `withAttribution`).
    * Fails with {@link JazzNoAccount} when that user has no Jazz account yet.
    */
   withAttribution(request: Request): Effect.Effect<JazzDb, JazzError | JazzNoAccount>;
@@ -54,16 +59,22 @@ export interface JazzBackendService {
 export class JazzBackend extends Context.Service<JazzBackend, JazzBackendService>()(
   "jazz-tools/effect/JazzBackend",
 ) {
-  /** Wrap an app's Jazz (`createJazz`). The caller keeps ownership of it. */
-  static readonly fromJazz = (jazz: AppJazz): JazzBackendService => makeJazzBackend(jazz);
+  /**
+   * Wrap an app's Jazz (`createJazz`) and a client of it
+   * (`createJazzClient({ jazz })`). The caller keeps ownership of both.
+   */
+  static readonly fromJazz = (jazz: AppJazz, client: BackendClientSession): JazzBackendService =>
+    makeJazzBackend(jazz, client);
 
-  /** Provide {@link JazzBackend} from an app's Jazz the caller owns. */
-  static readonly layerJazz = (jazz: AppJazz): Layer.Layer<JazzBackend> =>
-    Layer.succeed(JazzBackend, makeJazzBackend(jazz));
+  /** Provide {@link JazzBackend} from an app's Jazz and a client of it, both the caller's. */
+  static readonly layerJazz = (
+    jazz: AppJazz,
+    client: BackendClientSession,
+  ): Layer.Layer<JazzBackend> => Layer.succeed(JazzBackend, makeJazzBackend(jazz, client));
 
   /**
-   * Run the app's Jazz (`createJazz`) for the layer's lifetime and close it
-   * when the layer's scope closes.
+   * Run the app's Jazz (`createJazz`), and a client of it, for the layer's
+   * lifetime and close both when the layer's scope closes.
    */
   static readonly layer = (options: CreateJazzOptions): Layer.Layer<JazzBackend, JazzError> =>
     Layer.effect(
@@ -89,7 +100,20 @@ export class JazzBackend extends Context.Service<JazzBackend, JazzBackendService
           }),
           (jazz) => Effect.ignore(Effect.tryPromise(() => jazz.close())),
         );
-        return makeJazzBackend(jazz);
+        const client = yield* Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () =>
+              createJazzClient({
+                app: options.app,
+                permissions: options.permissions,
+                jazz,
+                driver: { type: "memory" },
+              }),
+            catch: toJazzError("open"),
+          }),
+          (client) => Effect.ignore(Effect.tryPromise(() => client.close())),
+        );
+        return makeJazzBackend(jazz, client);
       }),
     );
 
@@ -153,7 +177,7 @@ function credentialsOf(request: HttpServerRequest.HttpServerRequest): Request {
   return new Request(url.value, { method: request.method, headers: request.headers });
 }
 
-function makeJazzBackend(jazz: AppJazz): JazzBackendService {
+function makeJazzBackend(jazz: AppJazz, client: BackendClientSession): JazzBackendService {
   const scoped = (operation: string, open: () => Promise<Db>) =>
     Effect.tryPromise({
       try: open,
@@ -162,11 +186,27 @@ function makeJazzBackend(jazz: AppJazz): JazzBackendService {
           ? new JazzNoAccount({ userId: cause.userId, operation })
           : toJazzError(operation)(cause),
     }).pipe(Effect.map(Jazz.fromDb));
+  /** The request's session, or the `signed_out` refusal for a request that names no one. */
+  const sessionOf = async (operation: string, request: Request, deviceAccounts: boolean) => {
+    const session = await jazz.sessionFor(request, { deviceAccounts });
+    if (!session)
+      throw new RequestAuthenticationError(`${operation}: the request has no signed-in user`, {
+        code: "signed_out",
+      });
+    return session;
+  };
   return {
     jazz,
-    authority: Effect.sync(() => Jazz.fromDb(jazz.db)),
-    forReqUser: (request) => scoped("forReqUser", () => jazz.forReqUser(request)),
-    withAttribution: (request) => scoped("withAttribution", () => jazz.withAttribution(request)),
+    client,
+    authority: Effect.sync(() => Jazz.fromDb(client.db)),
+    forReqUser: (request) =>
+      scoped("forReqUser", async () =>
+        client.forUser(await sessionOf("forReqUser", request, true)),
+      ),
+    withAttribution: (request) =>
+      scoped("withAttribution", async () =>
+        client.withAttribution(await sessionOf("withAttribution", request, false)),
+      ),
     createAccountFor: (userId) =>
       Effect.tryPromise({
         try: () => jazz.createAccountFor(userId),

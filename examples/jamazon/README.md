@@ -43,7 +43,7 @@ the Jazz design system.
   itself, mounted under `/jazz`. Its `authenticate` reads the Better Auth session cookie, so there
   are no JWTs or token routes; store API routes find the shopper's account with
   `jazz.accountFor(request)`.
-- **Backend authority.** The backend's own database seeds the catalogue, places orders, records
+- **Backend authority.** The backend's own client of its Jazz (`createJazzClient`) seeds the catalogue, places orders, records
   payments and runs a fulfilment worker that subscribes to paid orders and ships them after a
   short packing delay. Shoppers watch the order timeline (placed, paid, shipped) advance through
   the same live query.

@@ -1,8 +1,9 @@
 import { Data, Effect, Option } from "effect";
+import { isNoJazzAccountError } from "jazz-tools/backend";
 import { Jazz } from "jazz-tools/effect";
 import { app } from "../jazz.generated";
 import { addChecklist } from "../src/model";
-import { jazz } from "./jazz";
+import { jazz, jazzClient } from "./jazz";
 
 class RouteError extends Data.TaggedError("RouteError")<{
   status: 401 | 404 | 409;
@@ -11,15 +12,22 @@ class RouteError extends Data.TaggedError("RouteError")<{
 
 /**
  * POST /api/shows/:id/checklist: add the standard pre-show checklist. The
- * route acts as the requesting user (`forReqUser`), so permissions.ts decides
+ * route acts as the requesting user (`client.forUser`), so permissions.ts decides
  * whether they may add tasks to this show, exactly as for the browser.
  */
 export function checklistRoute(request: Request, showId: string): Promise<Response> {
   const program = Effect.gen(function* () {
-    const backend = yield* Effect.promise(() => jazz());
-    const account = yield* Effect.promise(() => backend.accountFor(request));
-    if (!account) return yield* new RouteError({ status: 401, message: "sign in required" });
-    const db = Jazz.fromDb(yield* Effect.promise(() => backend.forReqUser(request)));
+    // Null when signed out, or signed in without a Jazz account yet.
+    const session = yield* Effect.promise(async () =>
+      (await jazz()).sessionFor(request).catch((error: unknown) => {
+        if (isNoJazzAccountError(error)) return null;
+        throw error;
+      }),
+    );
+    if (!session) return yield* new RouteError({ status: 401, message: "sign in required" });
+    const { account } = session;
+    const client = yield* Effect.promise(() => jazzClient());
+    const db = Jazz.fromDb(yield* Effect.promise(() => client.forUser(session)));
 
     const profile = yield* db.one(app.crew.where({ account }), { tier: "remote" });
     if (Option.isNone(profile))

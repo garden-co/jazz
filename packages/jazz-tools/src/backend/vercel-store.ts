@@ -10,13 +10,13 @@ import type { BackendLinkDemand, JazzCore } from "./core-provider.js";
 import { posix } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { JazzCoreSocketEvent } from "jazz-napi";
+import type { BlobStore } from "./blobs.js";
 import {
-  type BlobStore,
   resolveVercelBlob,
   resolveVercelS3,
   type VercelBlob,
   type VercelS3,
-} from "./blobs.js";
+} from "../vercel/blobs.js";
 import { routeJazzCoreClient } from "./core-provider.js";
 import type {
   DeferredConnectWebSocket,
@@ -962,7 +962,7 @@ async function functionOidcToken(): Promise<string> {
   let failure: unknown;
   try {
     // A literal inside `try`, like `importSandboxSdk`'s.
-    const { getVercelOidcToken } = (await backendNative().importPeer("@vercel/functions/oidc")) as {
+    const { getVercelOidcToken } = (await import("@vercel/functions/oidc")) as {
       getVercelOidcToken(): Promise<string>;
     };
     fetched = await getVercelOidcToken();
@@ -1040,7 +1040,7 @@ function missingNamespaceError(): Error {
   return new Error(
     "vercel(): pass `namespace`, which names this deployment's core (its Sandbox is jazz-<project>-<namespace>). The usual choices:\n" +
       '  vercel({ blobs: "sqlite", namespace: ({ environment }) => environment, region: "iad1" }) // one core per Vercel environment\n' +
-      `  vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) // production's core and one per preview branch, the cores earlier versions created (perBranch is exported by jazz-tools/backend)`,
+      `  vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) // production's core and one per preview branch, the cores earlier versions created (perBranch is exported by jazz-tools/vercel)`,
   );
 }
 
@@ -1188,7 +1188,7 @@ export function refuseVercelName(options: {
   if (!("name" in options)) return;
   const defaults =
     "To keep the cores earlier versions created by default (production's and one per preview branch), pass " +
-    `vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) with perBranch from jazz-tools/backend.`;
+    `vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) with perBranch from jazz-tools/vercel.`;
   const project = options.credentials?.projectId ?? process.env.VERCEL_PROJECT_ID;
   const name = options.name;
   // The Sandbox a namespace names: "jazz-", the project id lowercased with
@@ -1392,7 +1392,7 @@ async function bundledHandoverDriver(): Promise<{
  */
 async function importSandboxSdk(): Promise<SandboxSdk> {
   try {
-    return (await backendNative().importPeer("@vercel/sandbox")) as unknown as SandboxSdk;
+    return (await import("@vercel/sandbox")) as unknown as SandboxSdk;
   } catch (error) {
     throw optionalPeerImportError("vercel()", "@vercel/sandbox", error, {
       requireEsm: SANDBOX_REQUIRE_ESM_HINT,

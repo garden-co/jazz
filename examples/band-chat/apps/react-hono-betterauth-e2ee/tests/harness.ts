@@ -2,6 +2,7 @@
 // device clients that each keep their own keys: what the browser does,
 // on Node. Device accounts stand in for Better Auth users here, so the
 // app's permissions are tested apart from its sign-in.
+import { createJazzClient } from "jazz-tools/backend";
 import { cleanUpTestApp, openEncryptedTestDevice, serveEncryptedTestApp } from "jazz-tools/testing";
 import { app } from "../jazz.generated";
 import permissions from "../jazz.permissions.json" with { type: "json" };
@@ -15,8 +16,20 @@ export function cleanUp(): Promise<void> {
   return cleanUpTestApp(cleanups);
 }
 
-export function serve() {
-  return serveEncryptedTestApp({ app, permissions }, cleanups);
+/**
+ * The backend, and its `db`: a client of it with backend authority, which
+ * reads what BandChat's keyless server reads. Cleaned up before the backend.
+ */
+export async function serve() {
+  const host = await serveEncryptedTestApp({ app, permissions }, cleanups);
+  const client = await createJazzClient({
+    app,
+    permissions,
+    jazz: host.jazz,
+    driver: { type: "memory" },
+  });
+  cleanups.push(() => client.close());
+  return { ...host, db: client.db };
 }
 
 type Host = Awaited<ReturnType<typeof serve>>;

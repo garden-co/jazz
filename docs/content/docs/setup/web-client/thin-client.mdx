@@ -49,7 +49,7 @@ from `jazz-tools/client`, without a `client` loader.
     ```
 
     Server components and route handlers read through
-    [`jazz.forReqUser`](/docs/setup/deployment/own-server#user-scoped-use) instead.
+    [`client.forUser(await jazz.sessionFor(request))`](/docs/setup/deployment/own-server#user-scoped-use) instead.
 
   </Tab>
   <Tab value="Vue">

@@ -1,11 +1,6 @@
 // A Worker backend bound to a separately hosted core that supports encrypted apps.
-import {
-  acceptDeviceAccounts,
-  createJazz,
-  jazzBackend,
-  remote,
-  routeToJazzBackend,
-} from "jazz-tools/backend";
+import { acceptDeviceAccounts, createJazz, createJazzClient, remote } from "jazz-tools/backend";
+import { jazzBackend, jazzWorkerFetch, type JazzBackendApp } from "jazz-tools/cloudflare";
 import { JazzClient } from "../../src/runtime/client.js";
 import { translateQuery } from "../../src/runtime/query-adapter.js";
 import { transformRow } from "../../src/runtime/row-transformer.js";
@@ -44,16 +39,18 @@ JazzClient.prototype.serveThinTransaction = async function (request) {
   return serve.call(this, request);
 };
 
-export const JazzBackend = jazzBackend((env: Env) => {
+const backendPermissions = {
+  ...permissions,
+  tables: {
+    ...permissions.tables,
+    tasks: { ...permissions.tables.tasks, update: "allowedTo.read(project)" },
+  },
+};
+
+function make(env: Env): JazzBackendApp {
   const jazz = createJazz({
     app,
-    permissions: {
-      ...permissions,
-      tables: {
-        ...permissions.tables,
-        tasks: { ...permissions.tables.tasks, update: "allowedTo.read(project)" },
-      },
-    },
+    permissions: backendPermissions,
     authenticate: acceptDeviceAccounts,
     store: remote({ url: env.CORE_URL, appId: env.APP_ID, secret: env.CORE_SECRET }),
   });
@@ -65,15 +62,23 @@ export const JazzBackend = jazzBackend((env: Env) => {
         const path = new URL(request.url).pathname;
         if (path === "/thin-check") return Response.json(thinCheck ?? null);
         if (path === "/tasks") {
-          if (request.method === "POST") {
-            await jazz.db
-              .insert(app.tasks, {
-                projectId: await request.text(),
-                title: "backend write",
-              })
-              .wait({ tier: "global" });
+          const projectId = request.method === "POST" ? await request.text() : null;
+          const client = await createJazzClient({
+            app,
+            permissions: backendPermissions,
+            jazz,
+            driver: { type: "memory" },
+          });
+          try {
+            if (projectId !== null) {
+              await client.db
+                .insert(app.tasks, { projectId, title: "backend write" })
+                .wait({ tier: "global" });
+            }
+            return Response.json(await client.db.all(app.tasks));
+          } finally {
+            await client.close();
           }
-          return Response.json(await jazz.db.all(app.tasks));
         }
         return new Response("ready");
       } catch (error) {
@@ -81,6 +86,7 @@ export const JazzBackend = jazzBackend((env: Env) => {
       }
     },
   };
-});
+}
 
-export default { fetch: routeToJazzBackend };
+export const JazzBackend = jazzBackend(make);
+export default { fetch: jazzWorkerFetch(make) };

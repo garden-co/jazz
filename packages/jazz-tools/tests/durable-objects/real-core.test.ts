@@ -7,7 +7,13 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createJazz, remote, type Jazz } from "../../src/backend/index.js";
+import {
+  createJazz,
+  createJazzClient,
+  remote,
+  type BackendClientSession,
+  type Jazz,
+} from "../../src/backend/index.js";
 import { testApp } from "../../src/testing/index.js";
 import { bundleWorker } from "./bundle.js";
 import { hostBuilt } from "./host.js";
@@ -19,25 +25,34 @@ const permissions = { format: 1, tables: { notes: { read: "true", insert: "true"
 describe.skipIf(!hostBuilt && !process.env.CI)("createJazz on a Durable Object core", () => {
   let script: string;
   let persist: string;
-  const open: Array<{ core: DurableObjectCore; jazz?: Jazz }> = [];
+  type Started = { core: DurableObjectCore; jazz: Jazz; backend: BackendClientSession };
+  const open: Array<Partial<Started> & { core: DurableObjectCore }> = [];
 
-  /** The Worker, and createJazz on it unless `jazz` is false. */
-  async function start(jazz = true) {
+  /** The Worker, and createJazz on it with its backend's own client unless `jazz` is false. */
+  async function start(jazz = true): Promise<Started> {
     const core = await startDurableObjectCore({ script, persist });
-    const entry: { core: DurableObjectCore; jazz?: Jazz } = { core };
+    const entry: Partial<Started> & { core: DurableObjectCore } = { core };
     open.push(entry);
-    if (!jazz) return entry as { core: DurableObjectCore; jazz: Jazz };
+    if (!jazz) return entry as Started;
     entry.jazz = createJazz({
       app,
       permissions,
       store: remote({ url: core.url, appId: await core.appId(), secret: core.secret }),
     });
     await entry.jazz.ready();
-    return entry as { core: DurableObjectCore; jazz: Jazz };
+    entry.backend = await createJazzClient({
+      app,
+      permissions,
+      jazz: entry.jazz,
+      driver: { type: "memory" },
+    });
+    return entry as Started;
   }
 
   async function stop() {
-    for (const { core, jazz } of open.splice(0)) {
+    for (const { core, jazz, backend } of open.splice(0)) {
+      // A client closes before the Jazz it runs on.
+      await backend?.close().catch(() => undefined);
       await jazz?.close().catch(() => undefined);
       await core.dispose();
     }
@@ -90,20 +105,20 @@ describe.skipIf(!hostBuilt && !process.env.CI)("createJazz on a Durable Object c
   );
 
   it("publishes, writes and reads through the backend", async () => {
-    const { jazz } = await start();
-    await jazz.db.insert(app.notes, { title: "first" }).wait({ tier: "global" });
-    const rows = await jazz.db.all(app.notes);
+    const { backend } = await start();
+    await backend.db.insert(app.notes, { title: "first" }).wait({ tier: "global" });
+    const rows = await backend.db.all(app.notes);
     expect(rows.map((row) => row.title)).toEqual(["first"]);
     await stop();
   });
 
   it("keeps the object's data across a restart", async () => {
-    const { jazz } = await start();
-    expect((await jazz.db.all(app.notes)).map((row) => row.title)).toEqual(["first"]);
-    await jazz.db.insert(app.notes, { title: "second" }).wait({ tier: "global" });
+    const { backend } = await start();
+    expect((await backend.db.all(app.notes)).map((row) => row.title)).toEqual(["first"]);
+    await backend.db.insert(app.notes, { title: "second" }).wait({ tier: "global" });
     await stop();
     const again = await start();
-    expect((await again.jazz.db.all(app.notes)).map((row) => row.title).sort()).toEqual([
+    expect((await again.backend.db.all(app.notes)).map((row) => row.title).sort()).toEqual([
       "first",
       "second",
     ]);
@@ -116,8 +131,8 @@ describe.skipIf(!hostBuilt && !process.env.CI)("createJazz on a Durable Object c
   // accepts them), and the `commit_seq.v1` row is the newest accepted seq
   // the data holds, so a restart reads it instead of scanning history.
   it("keeps the commit seq row and its triggers in the object's SQLite", async () => {
-    const { jazz } = await start();
-    await jazz.db.insert(app.notes, { title: "third" }).wait({ tier: "global" });
+    const { backend } = await start();
+    await backend.db.insert(app.notes, { title: "third" }).wait({ tier: "global" });
     await stop();
     const files = (await readdir(persist, { recursive: true }))
       .map(String)

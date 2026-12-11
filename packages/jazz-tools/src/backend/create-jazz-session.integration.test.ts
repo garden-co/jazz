@@ -5,14 +5,9 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { deploy, startLocalJazzServer, testApp, testPermissions } from "../testing/index.js";
 import type { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
-import { createJazzClient } from "./index.js";
-import {
-  backendDbAttributedTo,
-  backendDbForSession,
-  openJazzSession,
-} from "./create-jazz-session.js";
-import { accountRegistryUrl } from "../accounts/context.js";
-import { readAccountAssignment, requestVouchedAccount } from "../accounts/registry-client.js";
+import { createJazz, createJazzClient, memory } from "./index.js";
+import { openJazzSession } from "./create-jazz-session.js";
+import type { JazzRequestSession } from "./jazz-client-host.js";
 
 const app = testApp({
   tables: {
@@ -30,32 +25,42 @@ const permissionsFile = {
 };
 const permissions = testPermissions(app, permissionsFile);
 
-/** A user the app's backend signed in, and the session it acts as them with. */
-async function appUser(
-  server: { url: string },
-  appId: string,
-  backendSecret: string,
-  name: string,
-) {
-  const identity = { issuer: "https://app.session.test", subject: `${name}-${randomUUID()}` };
-  const response = await requestVouchedAccount(
-    accountRegistryUrl(server.url, appId),
-    "login-or-register",
-    identity,
-    backendSecret,
-  );
-  const account = readAccountAssignment(response, identity);
-  return {
-    author: { account, identity },
-    session: {
-      account_id: account,
-      issuer: identity.issuer,
-      user_id: identity.subject,
-      claims: {},
-      authMode: "external" as const,
+/** A Jazz that names the user in the `x-user` header, and a client of it. */
+async function hostedJazz() {
+  const jazz = await createJazz({
+    app,
+    permissions: permissionsFile,
+    store: memory(),
+    authenticate: (request) => {
+      const userId = request.headers.get("x-user");
+      return userId ? { userId, expiresAt: Math.floor(Date.now() / 1000) + 3600 } : null;
     },
-  };
+  }).ready();
+  const client = await createJazzClient({
+    app,
+    permissions: permissionsFile,
+    jazz,
+    driver: { type: "memory" },
+  });
+  return { jazz, client };
 }
+
+/** A user with a Jazz account, and the session `jazz.sessionFor` decides for their request. */
+async function appUser(jazz: Awaited<ReturnType<typeof hostedJazz>>["jazz"], name: string) {
+  const userId = `${name}-${randomUUID()}`;
+  await jazz.createAccountFor(userId);
+  const session = await jazz.sessionFor(
+    new Request("http://app/action", { headers: { "x-user": userId } }),
+  );
+  if (!session) throw new Error(`no session for ${userId}`);
+  return session;
+}
+
+/** What `$createdBy` records for a write stamped as `session`'s user. */
+const authorOf = (session: JazzRequestSession) => ({
+  account: session.account,
+  identity: { subject: session.userId },
+});
 
 describe("Node shared backend session", () => {
   it("never opens a public client as the backend", async () => {
@@ -99,7 +104,7 @@ describe("Node shared backend session", () => {
     }
   });
 
-  it("the main backend's own client acts for a user through jazz.forReqUser, not forUser", async () => {
+  it("a backend session with no main backend acts for no user", async () => {
     const appId = randomUUID();
     const backendSecret = "for-user-service-secret";
     const server = await startLocalJazzServer({ appId, backendSecret });
@@ -113,8 +118,12 @@ describe("Node shared backend session", () => {
         initial: { backendSecret },
       });
       try {
-        await expect(owner.getSnapshot().client!.forUser("alice")).rejects.toThrow(
-          /only on a trusted backend client.*jazz\.forReqUser/,
+        const client = owner.getSnapshot().client!;
+        await expect(client.forUser("alice")).rejects.toThrow(
+          /only on a client of a Jazz in this process .* or a trusted backend client/,
+        );
+        expect(() => client.withAttribution({} as JazzRequestSession)).toThrow(
+          /only on a client of a Jazz in this process/,
         );
       } finally {
         await owner.close();
@@ -202,66 +211,56 @@ describe("Node shared backend session", () => {
       // Its core admits no guests: becoming one is refused, and the backend stays.
       await expect(session.createLocalFirst()).rejects.toThrow("not supported");
       expect(session.getSnapshot().client).toBe(backend);
-      const user = await appUser(server, appId, backendSecret, "user");
-
-      const current = backend;
-      const scoped = backendDbForSession(current, user.session);
+      expect(session.getSnapshot().account?.identity.issuer).toBe("urn:jazz:system");
+    } finally {
+      await session.close();
+      await server.stop();
+    }
+  }, 30_000);
+  it("a client of a Jazz isolates the scopes it acts for users in", async () => {
+    const { jazz, client } = await hostedJazz();
+    try {
+      const user = await appUser(jazz, "user");
+      const scoped = await client.forUser(user);
+      // The user's own permissions: notes are read-only for them.
       await expect(async () => {
         await scoped.insert(app.notes, { text: "denied scoped user" }).wait({ tier: "global" });
       }).rejects.toThrow(/permission|denied|policy/i);
-      const other = await appUser(server, appId, backendSecret, "other");
-      const otherScope = backendDbForSession(current, other.session);
+      const other = await appUser(jazz, "other");
+      const otherScope = await client.forUser(other);
       const rows = await Promise.all([
         scoped.insert(app.posts, { text: "first scope" }).wait({ tier: "global" }),
         otherScope.insert(app.posts, { text: "second scope" }).wait({ tier: "global" }),
       ]);
       for (const [index, expected] of [user, other].entries()) {
         expect(
-          await current.db.one(app.posts.select("$createdBy").where({ id: rows[index]!.id })),
-        ).toMatchObject({ $createdBy: expected.author });
+          await client.db.one(app.posts.select("$createdBy").where({ id: rows[index]!.id })),
+        ).toMatchObject({ $createdBy: authorOf(expected) });
       }
-      const attributed = backendDbAttributedTo(current, user.session);
+      // Attributed: the backend's authority, the user's name on the write.
+      const attributed = client.withAttribution(user);
       const row = await attributed
         .insert(app.notes, { text: "attributed service" })
         .wait({ tier: "global" });
       expect(
-        await current.db.one(app.notes.select("$createdBy").where({ id: row.id })),
-      ).toMatchObject({ $createdBy: user.author });
-      expect(session.getSnapshot().account?.identity.issuer).toBe("urn:jazz:system");
-      await session.close();
+        await client.db.one(app.notes.select("$createdBy").where({ id: row.id })),
+      ).toMatchObject({ $createdBy: authorOf(user) });
+      await client.close();
       expect(() => scoped.insert(app.notes, { text: "closed scope" })).toThrow(/closed|shut down/);
-      expect(() => backendDbForSession(current, user.session)).toThrow(/closed|shut down/);
+      // A closed client throws at the call, before any promise.
+      expect(() => client.forUser(user)).toThrow(/closed|shut down/);
+      expect(() => client.withAttribution(user)).toThrow(/closed|shut down/);
     } finally {
-      await session.close();
-      await server.stop();
+      await client.close();
+      await jazz.close();
     }
   }, 30_000);
   it("reads inside attributed transactions with the attributed Db's backend authority", async () => {
-    const appId = randomUUID();
-    const backendSecret = "attributed-tx-service-secret";
-    const adminSecret = "attributed-tx-publication-secret";
-    const server = await startLocalJazzServer({ appId, backendSecret, adminSecret });
-    let session: Awaited<ReturnType<typeof openJazzSession>> | undefined;
+    const { jazz, client } = await hostedJazz();
     try {
-      await deploy({
-        serverUrl: server.url,
-        appId,
-        adminSecret,
-        app,
-        permissions: permissionsFile,
-      });
-      session = await openJazzSession({
-        appId,
-        serverUrl: server.url,
-        app,
-        permissions,
-        driver: { type: "memory" },
-        initial: { backendSecret },
-      });
-      const backend = session.getSnapshot().client!;
-      const user = await appUser(server, appId, backendSecret, "user");
-      const note = await backend.db.insert(app.notes, { text: "invite" }).wait({ tier: "global" });
-      const attributed = backendDbAttributedTo(backend, user.session);
+      const user = await appUser(jazz, "user");
+      const note = await client.db.insert(app.notes, { text: "invite" }).wait({ tier: "global" });
+      const attributed = client.withAttribution(user);
 
       const serializable = await attributed.serializableTransaction(async (tx) => {
         const read = await tx.one(app.notes.where({ id: note.id }));
@@ -285,8 +284,8 @@ describe("Node shared backend session", () => {
       });
       await admitted.wait();
       expect(
-        await backend.db.one(app.notes.select("$createdBy").where({ id: admitted.value })),
-      ).toMatchObject({ $createdBy: user.author });
+        await client.db.one(app.notes.select("$createdBy").where({ id: admitted.value })),
+      ).toMatchObject({ $createdBy: authorOf(user) });
 
       await expect(
         attributed.serializableTransaction(async (tx) => {
@@ -295,16 +294,16 @@ describe("Node shared backend session", () => {
           throw new Error("abort redeem");
         }),
       ).rejects.toThrow("abort redeem");
-      expect(await backend.db.all(app.posts.where({ text: "rolled back" }))).toEqual([]);
+      expect(await client.db.all(app.posts.where({ text: "rolled back" }))).toEqual([]);
 
       for (const id of [serializable.value.id, mergeable.value.id]) {
-        expect(await backend.db.one(app.posts.select("$createdBy").where({ id }))).toMatchObject({
-          $createdBy: user.author,
+        expect(await client.db.one(app.posts.select("$createdBy").where({ id }))).toMatchObject({
+          $createdBy: authorOf(user),
         });
       }
     } finally {
-      await session?.close();
-      await server.stop();
+      await client.close();
+      await jazz.close();
     }
   }, 30_000);
   it("reconnects and syncs queued writes after a sync-server outage longer than ten seconds", async () => {

@@ -209,8 +209,8 @@ explains each one.
 
 ## On the backend
 
-Your backend holds no keys. `createJazz` starts for an encrypted app and reads its plain columns
-as usual. Rows come back without their encrypted columns. A write, filter or ordering that names
+Your backend holds no keys. `createJazz` starts for an encrypted app, and your backend's client of
+it (`createJazzClient({ app, permissions, jazz })`) reads its plain columns as usual. Rows come back without their encrypted columns. A write, filter or ordering that names
 an encrypted column is refused. Query through `keyless(app)` so the types match:
 
 <include cwd lang="ts">

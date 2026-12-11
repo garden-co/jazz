@@ -52,11 +52,13 @@ export async function serveEncryptedTestApp(
   let stopping: Promise<void> | undefined;
   const stop = () =>
     (stopping ??= (async () => {
+      // The server's close waits for its sockets, which the Jazz's close ends.
+      server.closeAllConnections();
+      const closed = new Promise((resolve) => server.close(resolve));
       try {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
-      } finally {
         await jazz.close();
+      } finally {
+        await closed;
       }
     })());
   cleanups.push(stop);

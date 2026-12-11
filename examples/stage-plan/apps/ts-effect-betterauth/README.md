@@ -17,8 +17,9 @@ permissions; this app shows the Effect bindings.
   `server/jazz.ts`) under `/jazz` and Better Auth under `/api/auth`.
   `POST /api/shows/:id/checklist` (`server/checklist.ts`) runs the same
   `addChecklist` Effect as the requesting user (`Jazz.fromDb(await
-  jazz.forReqUser(request))`), so jazz.permissions.json decides, exactly as for the
-  browser.
+  client.forUser(session))`, with the session from `jazz.sessionFor(request)`
+  and the server's client of its Jazz from `createJazzClient`), so
+  jazz.permissions.json decides, exactly as for the browser.
 
 ## Run it
 

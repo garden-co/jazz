@@ -58,7 +58,12 @@ export const metadata: Metadata = {
   title: "Jazz - The data layer that you own.",
 };
 
-const serverCode = `import { createJazz, vercel } from "jazz-tools/backend";
+const serverCode = `import {
+  createJazz,
+  createJazzClient,
+  type BackendClientSession,
+} from "jazz-tools/backend";
+import { vercel } from "jazz-tools/vercel";
 // Generated from schema.ts by \`jazz-tools generate\`
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
@@ -91,15 +96,23 @@ export const jazz = createJazz({
       claims: { role: user.role },
     };
   },
-});`;
+});
 
-const routeCode = `import { jazz } from "@/jazz.server";
+// Your backend's client of it, for the reads and writes
+// your routes make. Opened on first use, once per process.
+let client: Promise<BackendClientSession> | undefined;
+export const jazzClient = () =>
+  (client ??= createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }));`;
+
+const routeCode = `import { jazz, jazzClient } from "@/jazz.server";
 import { app } from "@/jazz.generated";
 
 export async function GET(request: Request) {
+  const session = await jazz.sessionFor(request);
+  if (!session) return new Response(null, { status: 401 });
   // Runs as the signed-in user: only their todos
   // according to the permissions in schema.ts
-  const db = await jazz.forReqUser(request);
+  const db = await (await jazzClient()).forUser(session);
   const todos = await db.all(app.todos.where({ done: false }));
   return Response.json(todos);
 }`;

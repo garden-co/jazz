@@ -47,7 +47,8 @@ stay in SQLite. Choose a destination with the required `blobs` option. For exist
 that used the previous default, pass `files()` to keep using `<path>/blobs`.
 
 ```ts
-import { files, s3, sqlite, vercelBlob } from "jazz-tools/backend";
+import { files, s3, sqlite } from "jazz-tools/backend";
+import { vercelBlob } from "jazz-tools/vercel";
 
 sqlite({ path: "./data/jazz", blobs: files() }); // chunks in ./data/jazz/blobs
 sqlite({ path: "./data/jazz", blobs: files({ dir: "/mnt/blobs" }) }); // a directory of your choice
@@ -175,7 +176,8 @@ VOLUME /data
 CMD ["node", "dist/server.js"]
 ```
 
-On shutdown, close Jazz so writes still in flight reach the store and open sockets end cleanly:
+On shutdown, close Jazz so writes still in flight reach the store and open sockets end cleanly
+(close your backend's client of it first, see [Read and write from your backend](#read-and-write-from-your-backend)):
 
 ```ts title="server.ts"
 process.on("SIGTERM", () => {

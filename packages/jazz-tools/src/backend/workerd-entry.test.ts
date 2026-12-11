@@ -96,13 +96,44 @@ describe("jazz-tools/backend under the workerd condition", () => {
 
     // A Worker holds no keys, so nothing to keep in a private store.
     const nodeOnly = ["memoryPrivateStore"];
-    // The Durable Object surface only exists in a Worker.
-    const workerdOnly = ["jazzBackend", "routeToJazzBackend", "serveJazz"];
 
     expect([...node].filter((name) => !workerd.has(name)).sort()).toEqual(nodeOnly);
-    expect([...workerd].filter((name) => !node.has(name)).sort()).toEqual(workerdOnly);
+    expect([...workerd].filter((name) => !node.has(name)).sort()).toEqual([]);
     for (const name of ["keyless", "EncryptionError", "unreadableRows"]) {
       expect(workerd, name).toContain(name);
     }
+  });
+});
+
+describe("provider entry points", () => {
+  it("keeps each store implementation out of the other entry points", async () => {
+    const providers = {
+      vercel: "vercel-store.ts",
+      cloudflare: "durable-objects-provider.ts",
+      rivet: "rivet-provider.ts",
+    };
+    for (const entry of ["backend", ...Object.keys(providers)]) {
+      const target = pkg.exports[`./${entry}`];
+      const path =
+        entry === "backend" ? target.default.default : (target.workerd ?? target.default);
+      const source = path.replace("./dist/", "../").replace(/\.js$/, ".ts");
+      const { metafile } = await build({
+        entryPoints: [new URL(source, import.meta.url).pathname],
+        bundle: true,
+        packages: "external",
+        platform: "neutral",
+        format: "esm",
+        metafile: true,
+        write: false,
+      });
+      const inputs = Object.keys(metafile.inputs);
+      for (const [provider, file] of Object.entries(providers)) {
+        expect(
+          inputs.some((input) => input.endsWith(`/${file}`)),
+          `${entry}: ${file}`,
+        ).toBe(entry === provider);
+      }
+    }
+    expect(pkg.exports["./durable-object"]).toBeUndefined();
   });
 });

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { testApp, type TestAppFile } from "../testing/test-app.js";
 import { createJazz } from "./create-jazz.js";
+import { createJazzClient } from "./create-jazz-session.js";
 import { memory, sqlite } from "./native-provider.js";
 import { remote } from "./remote-provider.js";
 import { keyless } from "../encryption/keyless-types.js";
@@ -159,11 +160,18 @@ describe("createJazz validates and opens encrypted apps with keyless hooks", () 
     const jazz = await startEncrypted(
       sqlite({ path: join(process.cwd(), "store"), blobs: "sqlite" }),
     );
+    const client = await createJazzClient({
+      app: testApp(encrypted),
+      permissions,
+      jazz,
+      driver: { type: "memory" },
+    });
+    cleanups.push(() => client.close());
     // The backend's types have no encrypted column: its reads never carry
     // one, and writing one is refused at runtime too.
     const app = keyless(testApp(encrypted));
     expect(() =>
-      jazz.db.insert(app.tasks, {
+      client.db.insert(app.tasks, {
         projectId: crypto.randomUUID(),
         // @ts-expect-error a keyless backend's insert has no encrypted column
         title: "typed by the backend",
@@ -172,7 +180,7 @@ describe("createJazz validates and opens encrypted apps with keyless hooks", () 
     ).toThrow(
       "the backend holds no encryption keys; encrypted columns are written by clients (`tasks.notes`)",
     );
-    expect(await jazz.db.all(app.tasks)).toEqual([]);
+    expect(await client.db.all(app.tasks)).toEqual([]);
   });
 
   it("leaves the SQLite store untouched when the app has invalid permissions", async () => {

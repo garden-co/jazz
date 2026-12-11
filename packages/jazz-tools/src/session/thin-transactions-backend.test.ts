@@ -3,6 +3,7 @@
 import { afterEach, expect, it } from "vitest";
 import type { AccountStore } from "../accounts/persistence.js";
 import { startTestJazz, testApp, type TestJazz } from "../testing/index.js";
+import { createJazzClient as createBackendClient } from "../backend/index.js";
 import { isThinDb } from "../runtime/local-first-upgrade.js";
 import { createOpenTransactionId } from "../runtime/client.js";
 import type { ThinRuntime } from "../thin/thin-runtime.js";
@@ -264,7 +265,17 @@ it("refuses a thin transaction's write of an encrypted column in the backend, wh
     /holds no encryption keys.*tasks\.title/,
   );
   // The refusal is the server's: it holds no row of the write.
-  expect(await server.jazz.db.all(encryptedApp.tasks)).toEqual([]);
+  const backend = await createBackendClient({
+    app: encryptedApp,
+    permissions: encryptedPermissions,
+    jazz: server.jazz,
+    driver: { type: "memory" },
+  });
+  try {
+    expect(await backend.db.all(encryptedApp.tasks)).toEqual([]);
+  } finally {
+    await backend.close();
+  }
 }, 60_000);
 
 it("runs the transaction of a client built against an app that ships migrations", async () => {

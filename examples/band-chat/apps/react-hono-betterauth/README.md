@@ -9,7 +9,8 @@ wired.
   `/jazz` (plain requests through `jazz.handle`, sync sockets through
   `jazz.attach(server)`), next to Better Auth at `/api/auth/*`. The browser
   talks only to this app's own origin.
-- Better Auth's tables live in BandChat's own Jazz (`jazz.db`), and
+- Better Auth's tables live in BandChat's own Jazz, written through the
+  server's client of it (`createJazzClient({ app, permissions, jazz })`), and
   `authenticate` reads the Better Auth session cookie. No JWTs.
 - In production the Hono server also serves the built SPA from `dist/`. In
   development Vite serves the app on http://127.0.0.1:3000 and proxies `/api`
@@ -35,11 +36,16 @@ The same app runs entirely on Cloudflare, in one Worker (`server/worker.ts`,
 - `JazzCore`, a SQLite-backed Durable Object, is the app's Jazz core and holds
   its data. Attachments and other large values go to an R2 bucket, bound as
   `JAZZ_BLOBS`; only their index stays in the object's SQLite.
-- `JazzBackend`, a second Durable Object, runs `createJazz` (on jazz-wasm),
-  Better Auth and the Hono routes. A Jazz keeps its socket to the core open
-  across requests, which only a Durable Object can.
-- Static assets serve the built SPA; `/api`, `/jazz` and `/health` go to
-  `JazzBackend`.
+- The Worker runs `createJazz` (on jazz-wasm), Better Auth and the Hono
+  routes. A browser's sync socket is relayed to the core inside the request
+  that holds it, and nothing a request opens outlives it: Better Auth opens
+  a client of the Jazz (`createJazzClient`) for each use and closes it before
+  the request returns.
+- `JazzBackend`, a second Durable Object, serves only Jazz's HTTP stream
+  sessions, the fallback for networks that block WebSockets: a stream's
+  later requests must reach the instance that opened it.
+- Static assets serve the built SPA; `/api`, `/jazz` and `/health` go to the
+  Worker.
 
 ```sh
 pnpm cf:dev                                 # local, with secrets from .dev.vars

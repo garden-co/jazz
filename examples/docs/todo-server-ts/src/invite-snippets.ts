@@ -1,17 +1,19 @@
-import type { Jazz } from "jazz-tools/backend";
+import type { BackendClientSession, Jazz } from "jazz-tools/backend";
 import { app } from "./recipes/invite/jazz.generated.js";
 
 declare const jazz: Jazz;
+declare const client: BackendClientSession;
 
 // #region invite-redeem-route
 export async function POST(req: Request): Promise<Response> {
-  const user = await jazz.accountFor(req);
-  if (!user) return new Response("Account required", { status: 401 });
+  const session = await jazz.sessionFor(req);
+  if (!session) return new Response("Account required", { status: 401 });
+  const user = session.account;
 
   const { chatId, code } = (await req.json()) as { chatId: string; code: string };
 
   // Preserve the verified caller as author while using backend permissions.
-  const backendDb = await jazz.withAttribution(req);
+  const backendDb = client.withAttribution(session);
   const result = await backendDb.serializableTransaction(async (tx) => {
     // Checking membership first keeps re-opening a successfully redeemed link idempotent,
     // even after a single-use invite has been consumed.

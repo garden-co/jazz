@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { createJazzClient, type BackendClientSession } from "./index.js";
 import {
   deploy,
   startLocalJazzServer,
@@ -25,6 +26,7 @@ describe("JSON parent includes through the native backend", () => {
       });
       const server = await startLocalJazzServer({ appId: randomUUID(), inMemory });
       let owner: TestJazz | undefined;
+      let client: BackendClientSession | undefined;
       try {
         await deploy({
           serverUrl: server.url,
@@ -33,8 +35,15 @@ describe("JSON parent includes through the native backend", () => {
           app,
           permissions: { format: 1, tables: {} },
         });
-        owner = await startTestJazz({ app, permissions: { format: 1, tables: {} }, core: server });
-        const db = owner.jazz.db;
+        const permissions = { format: 1, tables: {} };
+        owner = await startTestJazz({ app, permissions, core: server });
+        client = await createJazzClient({
+          app,
+          permissions,
+          jazz: owner.jazz,
+          driver: { type: "memory" },
+        });
+        const db = client.db;
         const parent = await db
           .insert(app.parents, { name: "Alice", metadata: {} })
           .wait({ tier: "global" });
@@ -60,6 +69,7 @@ describe("JSON parent includes through the native backend", () => {
           await db.all(app.parents.include({ childrenViaParent: true }), { tier: "remote" }),
         ).toMatchObject([{ id: parent.id, metadata, childrenViaParent: [{ id: child.id }] }]);
       } finally {
+        await client?.close();
         await owner?.stop();
         await server.stop();
       }

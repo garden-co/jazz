@@ -14,6 +14,7 @@ export {
 } from "./create-jazz-context.js";
 export { isRequestAuthenticationError, RequestAuthenticationError } from "./request-auth.js";
 export { isNoJazzAccountError, NoJazzAccountError } from "./no-account-error.js";
+export type { JazzRequestSession } from "./jazz-client-host.js";
 export { CoreRedirectError } from "./core-transport.js";
 export type { WasmSchema } from "../drivers/types.js";
 export type { PublicSession } from "../runtime/context.js";
@@ -46,25 +47,9 @@ export {
   type DeviceAccountKeyCounts,
   type EncryptionKeyCounts,
 } from "./create-jazz.js";
-export { rivet } from "./rivet-provider.js";
-export { durableObjects } from "./durable-objects-provider.js";
 export { memory, sqlite } from "./native-provider.js";
 export { remote, type BackendCredential } from "./remote-provider.js";
-export { vercel } from "./vercel-provider.js";
-export {
-  perBranch,
-  type VercelNamespace,
-  type VercelNamespaceContext,
-  type VercelStoreOptions,
-} from "./vercel-store.js";
-export {
-  files,
-  s3,
-  vercelBlob,
-  type BlobStore,
-  type S3BlobStore,
-  type VercelBlobStore,
-} from "./blobs.js";
+export { files, s3, type BlobStore, type S3BlobStore } from "./blobs.js";
 export type {
   JazzProvider,
   JazzWebSocketUpgrade,

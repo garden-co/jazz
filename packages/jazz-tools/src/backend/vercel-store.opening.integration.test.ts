@@ -7,7 +7,8 @@ import {
   type Server,
 } from "node:net";
 import { startLocalJazzServer } from "../dev/dev-server.js";
-import { createJazz, vercel } from "./index.js";
+import { createJazz, createJazzClient, type Jazz } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import {
   app,
   AUDIENCE,
@@ -73,6 +74,17 @@ const instance = (fake: ReturnType<typeof fakeVercel>, credential: () => string)
     }),
   }).ready();
 
+/** Each instance's own database: a client of its Jazz, closed before it. */
+async function clientsOf(instances: readonly Jazz[]) {
+  const clients = await Promise.all(
+    instances.map((jazz) =>
+      createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
+    ),
+  );
+  for (const client of clients) cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return clients;
+}
+
 describe("vercel() store: a core that takes a while to open", () => {
   it("waits for a core whose open outlasts the recycle timeout, from several instances at once, without stopping it", async () => {
     // A core with a large store: once started, it opens for 20 s (longer
@@ -121,12 +133,13 @@ describe("vercel() store: a core that takes a while to open", () => {
     const credential = () => oidcToken(issuer);
     const instances = await Promise.all([1, 2, 3].map(() => instance(fake, credential)));
     for (const jazz of instances) cleanups.push(() => jazz.close());
+    const clients = await clientsOf(instances);
     const rows = await Promise.all(
-      instances.map((jazz, i) =>
-        jazz.db.insert(app.notes, { text: `from ${i}` }).wait({ tier: "global" }),
+      clients.map((client, i) =>
+        client.db.insert(app.notes, { text: `from ${i}` }).wait({ tier: "global" }),
       ),
     );
-    const seen = await instances[0]!.db.all(app.notes, { tier: "remote" });
+    const seen = await clients[0]!.db.all(app.notes, { tier: "remote" });
     expect(seen.map((note) => note.id).sort()).toEqual(rows.map((row) => row.id).sort());
 
     // One session, never stopped: the core opened once.
@@ -190,10 +203,11 @@ describe("vercel() store: a core that takes a while to open", () => {
 
     const instances = await Promise.all([1, 2, 3].map(() => instance(routed, core.credential)));
     for (const jazz of instances) cleanups.push(() => jazz.close());
-    const row = await instances[1]!.db.insert(app.notes, { text: "routed" }).wait({
+    const clients = await clientsOf(instances);
+    const row = await clients[1]!.db.insert(app.notes, { text: "routed" }).wait({
       tier: "global",
     });
-    const seen = await instances[2]!.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+    const seen = await clients[2]!.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
     expect(seen.map((note) => note.text)).toEqual(["routed"]);
     expect(routed.state.startedAt).not.toBe(glitched);
     const warned = (pattern: RegExp) =>

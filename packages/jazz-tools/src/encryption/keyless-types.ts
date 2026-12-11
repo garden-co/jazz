@@ -8,7 +8,7 @@
  * ```ts
  * import { app } from "./jazz.generated.js";
  * const backendApp = keyless(app);
- * const tasks = await jazz.db.all(backendApp.tasks); // task.title: undefined
+ * const tasks = await client.db.all(backendApp.tasks); // task.title: undefined
  * ```
  */
 import type { App, SchemaLike, Simplify } from "../typed-app.js";

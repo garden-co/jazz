@@ -12,8 +12,10 @@ function json(body: unknown, status = 200): Response {
 }
 
 // This smoke example deliberately has one disposable device account per
-// request. Production request handlers use createJazz and
-// jazz.forReqUser(request).
+// request. An app with users runs createJazz in the Worker (jazzWorker from
+// jazz-tools/cloudflare), and its routes act for a request's user with
+// `client.forUser(await jazz.sessionFor(request))`, on a client of that Jazz
+// opened and closed within the request.
 function openRequestSession() {
   let stored: string | null = null;
   const store: AccountStore = {
