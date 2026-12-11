@@ -25,7 +25,9 @@ use sha2::{Digest, Sha256};
 use crate::agility::{MechanismId, PublicKey};
 use crate::primitives::hash::sha256;
 
-use super::super::canonical::{self, MAX_SAFE_INTEGER, Value, invalid, parse_canonical};
+use super::super::canonical::{
+    self, MAX_SAFE_INTEGER, Part, Reader, Ref, Value, invalid, parse_canonical,
+};
 use super::super::error::{ProtocolError, ProtocolResult};
 use super::super::records::space::{SpaceRoot, SpaceSuccessor};
 
@@ -73,6 +75,16 @@ pub fn device_hash(sealing: &PublicKey, signing: &PublicKey) -> ProtocolResult<S
     Ok(hex(&sha256(&bytes)))
 }
 
+/// A stored row, encoded borrowed and read field by field: the fast path
+/// of [`LineageRecord::decode`] and of hashing the lineage.
+pub(super) trait Row: Sized {
+    /// The row's canonical value, as the `Value` encoder writes it.
+    fn borrowed(&self) -> Ref<'_>;
+    /// The row's fields, in any order, each once and none other. Canonical
+    /// form is the caller's check.
+    fn read(reader: &mut Reader<'_>) -> ProtocolResult<Self>;
+}
+
 /// Declares the stored field names and codecs once for both directions.
 macro_rules! stored_row {
     (
@@ -96,12 +108,50 @@ macro_rules! stored_row {
             $($check(value, &$encode(&row))?;)?
             Ok(row)
         }
+
+        impl $crate::protocol::content::stored::Row for $row {
+            fn borrowed(&self) -> $crate::protocol::canonical::Ref<'_> {
+                $crate::protocol::canonical::Ref::object(vec![
+                    $(($name, Some(stored_row!(@borrow $codec, self.$field))),)+
+                ])
+            }
+
+            fn read(
+                reader: &mut $crate::protocol::canonical::Reader<'_>,
+            ) -> ProtocolResult<Self> {
+                $(let mut $field = None;)+
+                reader.object(|name, reader| {
+                    match name {
+                        $($name if $field.is_none() => {
+                            $field = Some(stored_row!(@read reader, $codec $(($error))?));
+                        })+
+                        _ => return Err(ProtocolError::InvalidRecord("unexpected field")),
+                    }
+                    Ok(())
+                })?;
+                Ok($row {
+                    $($field: $field.ok_or(ProtocolError::InvalidRecord("missing field"))?,)+
+                })
+            }
+        }
     };
     (@encode version, $value:expr) => {
         Value::Number($value.into())
     };
     (@encode $codec:ident, $value:expr) => {
         Value::$codec(&$value)
+    };
+    (@borrow version, $value:expr) => {
+        $crate::protocol::canonical::Ref::Number($value.into())
+    };
+    (@borrow $codec:ident, $value:expr) => {
+        $crate::protocol::canonical::Ref::$codec(&$value)
+    };
+    (@read $reader:ident, version ($error:literal)) => {
+        u32::try_from($reader.number()?).map_err(|_| ProtocolError::InvalidRecord($error))?
+    };
+    (@read $reader:ident, $codec:ident) => {
+        $reader.$codec()?
     };
 }
 
@@ -197,11 +247,11 @@ pub(super) fn ensure_canonical(value: &Value, rebuilt: &Value) -> ProtocolResult
 /// [root, [s₁, …, s_depth]]))`, `successors` being exactly the first
 /// `depth` successors in chain order.
 pub fn prefix_hash(root: &SpaceRoot, successors: &[SpaceSuccessor]) -> ProtocolResult<String> {
-    let bytes = canonical::framed(
+    let bytes = canonical::framed_ref(
         PREFIX_FORMAT,
-        Value::Array(vec![
-            root_value(root),
-            Value::Array(successors.iter().map(successor_value).collect()),
+        Ref::Array(vec![
+            root.borrowed(),
+            Ref::Array(successors.iter().map(Row::borrowed).collect()),
         ]),
     )?;
     #[cfg(test)]
@@ -215,35 +265,141 @@ pub(super) fn prefix_hashes(
     successors: &[SpaceSuccessor],
     depths: impl ExactSizeIterator<Item = usize>,
 ) -> ProtocolResult<Vec<String>> {
-    let mut prefixes = Vec::with_capacity(depths.len());
     if depths.len() == 0 {
-        return Ok(prefixes);
+        return Ok(Vec::new());
     }
+    let (prefixes, _hashed_depth) =
+        hash_prefixes(&root.borrowed().encode()?, depths, |depth, hash| {
+            hash.update(successors[depth].borrowed().encode()?);
+            Ok(())
+        })?;
+    #[cfg(test)]
+    PREFIX_ROWS_ENCODED.set(PREFIX_ROWS_ENCODED.get() + _hashed_depth + 1);
+    Ok(prefixes)
+}
 
+/// `<lineage prefix hash>` at each of `depths`, ascending, from the root's
+/// encoding and `row`, which hashes the encoding of the successor at a
+/// depth (0 for the first). Returns how many successors were hashed.
+fn hash_prefixes(
+    root: &[u8],
+    depths: impl ExactSizeIterator<Item = usize>,
+    mut row: impl FnMut(usize, &mut Sha256) -> ProtocolResult<()>,
+) -> ProtocolResult<(Vec<String>, usize)> {
+    let mut prefixes = Vec::with_capacity(depths.len());
     // B(format, [root, [successors]]), with the closing brackets added
     // only to the copy we finalize at each held depth.
     let mut hash = Sha256::new();
     hash.update(b"[");
     hash.update(Value::string(PREFIX_FORMAT).encode()?);
     hash.update(b",[");
-    hash.update(root_value(root).encode()?);
+    hash.update(root);
     hash.update(b",[");
     let mut hashed_depth = 0;
     for depth in depths {
-        for successor in &successors[hashed_depth..depth] {
+        while hashed_depth < depth {
             if hashed_depth > 0 {
                 hash.update(b",");
             }
-            hash.update(successor_value(successor).encode()?);
+            row(hashed_depth, &mut hash)?;
             hashed_depth += 1;
         }
         let mut prefix = hash.clone();
         prefix.update(b"]]]");
         prefixes.push(hex(&prefix.finalize()));
     }
-    #[cfg(test)]
-    PREFIX_ROWS_ENCODED.set(PREFIX_ROWS_ENCODED.get() + hashed_depth + 1);
-    Ok(prefixes)
+    Ok((prefixes, hashed_depth))
+}
+
+/// A lineage's root and successor rows, each encoded once, from which a
+/// seal writes the signed bytes, the prefix hashes and the document.
+pub(super) struct EncodedLineage {
+    root: Vec<u8>,
+    successors: Vec<Vec<u8>>,
+}
+
+impl EncodedLineage {
+    pub(super) fn new(root: &SpaceRoot, successors: &[SpaceSuccessor]) -> ProtocolResult<Self> {
+        Ok(Self {
+            root: root.borrowed().encode()?,
+            successors: successors
+                .iter()
+                .map(|row| row.borrowed().encode())
+                .collect::<ProtocolResult<_>>()?,
+        })
+    }
+
+    /// The lineage record of these rows, with `signature` if given.
+    pub(super) fn record<'a>(
+        &'a self,
+        binding: &'a Binding,
+        signature: Option<&'a [u8]>,
+    ) -> Ref<'a> {
+        lineage_value(
+            binding,
+            Ref::Encoded(&self.root),
+            self.successors
+                .iter()
+                .map(|row| Ref::Encoded(row))
+                .collect(),
+            signature,
+        )
+    }
+
+    /// [`LineageRecord::signed_bytes`] of these rows.
+    pub(super) fn signed_bytes(&self, binding: &Binding) -> ProtocolResult<Vec<u8>> {
+        canonical::framed_ref(LINEAGE_FORMAT, self.record(binding, None))
+    }
+
+    /// [`prefix_hashes`] of these rows.
+    pub(super) fn prefix_hashes(
+        &self,
+        depths: impl ExactSizeIterator<Item = usize>,
+    ) -> ProtocolResult<Vec<String>> {
+        hash_prefixes(&self.root, depths, |depth, hash| {
+            hash.update(&self.successors[depth]);
+            Ok(())
+        })
+        .map(|(prefixes, _)| prefixes)
+    }
+}
+
+/// The lineage record's value: what [`LineageRecord`] encodes and signs.
+fn lineage_value<'a>(
+    binding: &'a Binding,
+    root: Ref<'a>,
+    successors: Vec<Ref<'a>>,
+    signature: Option<&'a [u8]>,
+) -> Ref<'a> {
+    Ref::object(vec![
+        ("format", Some(Ref::string(LINEAGE_FORMAT))),
+        ("binding", Some(binding.borrowed())),
+        ("root", Some(root)),
+        ("successors", Some(Ref::Array(successors))),
+        ("signature", signature.map(Ref::bytes)),
+    ])
+}
+
+/// A held-key document's value: what [`HeldDocument::encode`] writes.
+pub(super) fn document_value<'a>(
+    revision: u64,
+    lineage: Ref<'a>,
+    keys: &'a [HeldKeyRecord],
+) -> ProtocolResult<Ref<'a>> {
+    if revision > MAX_SAFE_INTEGER {
+        return invalid("revision beyond the safe integer range");
+    }
+    Ok(Ref::object(vec![
+        ("format", Some(Ref::string(DOCUMENT_FORMAT))),
+        ("revision", Some(Ref::Number(revision))),
+        ("lineage", Some(lineage)),
+        (
+            "keys",
+            Some(Ref::Array(
+                keys.iter().map(|key| key.borrowed(true, true)).collect(),
+            )),
+        ),
+    ]))
 }
 
 /// What a record is bound to: `{ application: Dₐ(self), device: deviceId,
@@ -262,6 +418,36 @@ impl Binding {
             ("device", Some(Value::string(&self.device))),
             ("keys", Some(Value::string(&self.keys))),
         ])
+    }
+
+    fn borrowed(&self) -> Ref<'_> {
+        Ref::object(vec![
+            ("application", Some(Ref::string(&self.application))),
+            ("device", Some(Ref::string(&self.device))),
+            ("keys", Some(Ref::string(&self.keys))),
+        ])
+    }
+
+    fn read(reader: &mut Reader<'_>) -> ProtocolResult<Self> {
+        let (mut application, mut device, mut keys) = (None, None, None);
+        reader.object(|name, reader| {
+            let field = match name {
+                "application" => &mut application,
+                "device" => &mut device,
+                "keys" => &mut keys,
+                _ => return invalid("unexpected field"),
+            };
+            if field.replace(reader.string()?).is_some() {
+                return invalid("repeated field");
+            }
+            Ok(())
+        })?;
+        let missing = || ProtocolError::InvalidRecord("missing field");
+        Ok(Self {
+            application: application.ok_or_else(missing)?,
+            device: device.ok_or_else(missing)?,
+            keys: keys.ok_or_else(missing)?,
+        })
     }
 
     pub(super) fn from_value(value: &Value) -> ProtocolResult<Self> {
@@ -303,18 +489,84 @@ impl LineageRecord {
         ])
     }
 
+    /// [`Self::value`], borrowed: the same encoding without a node per byte.
+    fn borrowed(&self, signature: bool) -> Ref<'_> {
+        lineage_value(
+            &self.binding,
+            self.root.borrowed(),
+            self.successors.iter().map(Row::borrowed).collect(),
+            signature.then_some(self.signature.as_slice()),
+        )
+    }
+
     /// `B(format, record without signature)`: the bytes the device signs.
     pub fn signed_bytes(&self) -> ProtocolResult<Vec<u8>> {
-        canonical::framed(LINEAGE_FORMAT, self.value(false))
+        canonical::framed_ref(LINEAGE_FORMAT, self.borrowed(false))
     }
 
     /// The stored record.
     pub fn encode(&self) -> ProtocolResult<Vec<u8>> {
-        self.value(true).encode()
+        self.borrowed(true).encode()
     }
 
+    /// Decodes a stored record, refusing input whose canonical encoding
+    /// differs. Reads the fields straight into the record and accepts it
+    /// only if it encodes to exactly `bytes`, which holds exactly when the
+    /// generic decoder accepts `bytes` as this record; anything else is
+    /// left to the generic decoder, so its errors are unchanged.
     pub fn decode(bytes: &[u8]) -> ProtocolResult<Self> {
-        Self::from_value(&parse_canonical(bytes)?)
+        match Self::read_canonical(bytes) {
+            Some((record, length)) if length == bytes.len() => Ok(record),
+            _ => Self::from_value(&parse_canonical(bytes)?),
+        }
+    }
+
+    /// The record whose canonical encoding `bytes` starts with, and that
+    /// encoding's length; `None` if `bytes` does not start with one.
+    fn read_canonical(bytes: &[u8]) -> Option<(Self, usize)> {
+        let mut reader = Reader::new(bytes);
+        let record = Self::read(&mut reader).ok()?;
+        let length = reader.position();
+        (record.encode().ok()? == bytes[..length]).then_some((record, length))
+    }
+
+    /// The fields of a record, from the start of `reader`'s bytes.
+    fn read(reader: &mut Reader<'_>) -> ProtocolResult<Self> {
+        let (mut binding, mut format, mut root, mut successors, mut signature) =
+            (None, false, None, None, None);
+        reader.object(|name, reader| {
+            match name {
+                "binding" if binding.is_none() => binding = Some(Binding::read(reader)?),
+                "format" if !format => {
+                    if reader.string()? != LINEAGE_FORMAT {
+                        return invalid("another record format");
+                    }
+                    format = true;
+                }
+                "root" if root.is_none() => root = Some(SpaceRoot::read(reader)?),
+                "signature" if signature.is_none() => signature = Some(reader.bytes()?),
+                "successors" if successors.is_none() => {
+                    let mut rows = Vec::new();
+                    reader.array(|reader| {
+                        rows.push(SpaceSuccessor::read(reader)?);
+                        Ok(())
+                    })?;
+                    successors = Some(rows);
+                }
+                _ => return invalid("unexpected field"),
+            }
+            Ok(())
+        })?;
+        let missing = || ProtocolError::InvalidRecord("missing field");
+        if !format {
+            return Err(missing());
+        }
+        Ok(Self {
+            binding: binding.ok_or_else(missing)?,
+            root: root.ok_or_else(missing)?,
+            successors: successors.ok_or_else(missing)?,
+            signature: signature.ok_or_else(missing)?,
+        })
     }
 
     fn from_value(value: &Value) -> ProtocolResult<Self> {
@@ -374,6 +626,27 @@ impl HeldKeyRecord {
                 "signature",
                 signature.then(|| Value::bytes(&self.signature)),
             ),
+        ])
+    }
+
+    /// [`Self::value`], borrowed: the same encoding without a node per byte.
+    fn borrowed(&self, envelope: bool, signature: bool) -> Ref<'_> {
+        Ref::object(vec![
+            ("format", Some(Ref::string(KEY_FORMAT))),
+            ("binding", Some(self.binding.borrowed())),
+            ("rootId", Some(Ref::string(&self.root_id))),
+            ("epochId", Some(Ref::string(&self.epoch_id))),
+            ("depth", Some(Ref::Decimal(self.depth))),
+            ("prefix", Some(Ref::string(&self.prefix))),
+            (
+                "unpublished",
+                self.unpublished.as_ref().map(|transaction| {
+                    Ref::object(vec![("transaction", Some(Ref::string(transaction)))])
+                }),
+            ),
+            ("refused", self.refused.then_some(Ref::Bool(true))),
+            ("envelope", envelope.then(|| Ref::bytes(&self.envelope))),
+            ("signature", signature.then(|| Ref::bytes(&self.signature))),
         ])
     }
 
@@ -440,21 +713,7 @@ pub struct HeldDocument {
 
 impl HeldDocument {
     pub fn encode(&self) -> ProtocolResult<Vec<u8>> {
-        if self.revision > MAX_SAFE_INTEGER {
-            return invalid("revision beyond the safe integer range");
-        }
-        Value::object(vec![
-            ("format", Some(Value::string(DOCUMENT_FORMAT))),
-            ("revision", Some(Value::Number(self.revision))),
-            ("lineage", Some(self.lineage.value(true))),
-            (
-                "keys",
-                Some(Value::Array(
-                    self.keys.iter().map(|key| key.value(true, true)).collect(),
-                )),
-            ),
-        ])
-        .encode()
+        document_value(self.revision, self.lineage.borrowed(true), &self.keys)?.encode()
     }
 }
 
@@ -517,7 +776,30 @@ pub(super) type DocumentVerification = (u64, [u8; 32]);
 pub(super) fn decode_stored_document(
     bytes: &[u8],
 ) -> Result<(DecodedDocument, &[u8], Option<DocumentVerification>), UnrecognisedDocument> {
-    let fields = canonical::parse_object_parts(bytes).map_err(|_| UnrecognisedDocument)?;
+    decode_stored_document_with(bytes, true)
+}
+
+/// [`decode_stored_document`]; with `fast` false, as it was before the
+/// lineage had a fast path, for tests to compare.
+fn decode_stored_document_with(
+    bytes: &[u8],
+    fast: bool,
+) -> Result<(DecodedDocument, &[u8], Option<DocumentVerification>), UnrecognisedDocument> {
+    // The records are checked one by one below: here only their extent. A
+    // lineage that is a canonical record is read once, here.
+    let mut read_lineage = None;
+    let fields = canonical::parse_object_parts(bytes, |name, rest| match name {
+        "lineage" if fast => match LineageRecord::read_canonical(rest) {
+            Some((record, length)) => {
+                read_lineage = Some(record);
+                Part::Read(length)
+            }
+            None => Part::Scan,
+        },
+        "keys" | "lineage" => Part::Scan,
+        _ => Part::Build,
+    })
+    .map_err(|_| UnrecognisedDocument)?;
     let [
         (format_name, format, _),
         (keys_name, _, keys),
@@ -529,6 +811,9 @@ pub(super) fn decode_stored_document(
         return Err(UnrecognisedDocument);
     };
     let names = [format_name, keys_name, lineage_name, revision_name];
+    let (Some(format), Some(revision)) = (format, revision) else {
+        return Err(UnrecognisedDocument);
+    };
     if names != ["format", "keys", "lineage", "revision"]
         || format.as_str().ok() != Some(DOCUMENT_FORMAT)
     {
@@ -545,7 +830,7 @@ pub(super) fn decode_stored_document(
             .map_err(|_| UnrecognisedDocument)?,
     );
     envelope.extend_from_slice(b",\"keys\":[");
-    for (index, (_, key)) in keys.iter().enumerate() {
+    for (index, key) in keys.iter().enumerate() {
         if index > 0 {
             envelope.push(b',');
         }
@@ -562,7 +847,7 @@ pub(super) fn decode_stored_document(
     let body_len = envelope.len();
     let verification = match rest {
         [] => None,
-        [(name, value, raw)] if name == "verification" => {
+        [(name, Some(value), raw)] if name == "verification" => {
             envelope.extend_from_slice(b",\"verification\":");
             envelope.extend_from_slice(raw);
             (value.encode().ok().as_deref() == Some(*raw))
@@ -586,13 +871,332 @@ pub(super) fn decode_stored_document(
     Ok((
         DecodedDocument {
             revision,
-            lineage: LineageRecord::decode(lineage).ok(),
+            lineage: match read_lineage {
+                Some(record) => Some(record),
+                None if fast => LineageRecord::decode(lineage).ok(),
+                None => parse_canonical(lineage)
+                    .and_then(|value| LineageRecord::from_value(&value))
+                    .ok(),
+            },
             keys: keys
                 .iter()
-                .map(|(_, key)| HeldKeyRecord::decode(key).ok())
+                .map(|key| HeldKeyRecord::decode(key).ok())
                 .collect(),
         },
         &bytes[..body_len],
         verification,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPOCHS: [&str; 3] = [
+        "e0000000-0000-4000-8000-000000000000",
+        "e1000000-0000-4000-8000-000000000000",
+        "e2000000-0000-4000-8000-000000000000",
+    ];
+
+    fn successor(index: usize, bytes: Vec<u8>) -> SpaceSuccessor {
+        SpaceSuccessor {
+            id: format!("2000000{index}-0000-4000-8000-000000000000"),
+            scope_id: "5c0e1d2a-3b4c-7d5e-8f60-718293a4b5c6".into(),
+            identifier: "018f2e3d-4c5b-7a69-8877-665544332211".into(),
+            predecessor: EPOCHS[index - 1].into(),
+            history_epoch_id: EPOCHS[index - 1].into(),
+            epoch_id: EPOCHS[index].into(),
+            author_account_id: "a11ce000-0000-5000-8000-00000000a11c".into(),
+            author_device_id: "d0000000-0000-4000-8000-000000000000".into(),
+            author_epoch_id: "a0000000-0000-4000-8000-000000000000".into(),
+            verification: bytes.clone(),
+            history: vec![],
+            account_envelope: vec![0, 9, 10, 99, 100, 255],
+            signature: bytes,
+        }
+    }
+
+    /// A lineage whose strings need escaping and whose bytes take every
+    /// value, so both encoders meet every case they handle differently.
+    fn lineage() -> LineageRecord {
+        let every_byte: Vec<u8> = (0..=255).collect();
+        LineageRecord {
+            binding: Binding {
+                application: "app \"quoted\" \\ \n\u{1f} é \u{1F600}".into(),
+                device: "d0000000-0000-4000-8000-000000000000".into(),
+                keys: "ab".repeat(32),
+            },
+            root: SpaceRoot {
+                id: "10000000-0000-4000-8000-000000000001".into(),
+                scope_id: "5c0e1d2a-3b4c-7d5e-8f60-718293a4b5c6".into(),
+                identifier: "018f2e3d-4c5b-7a69-8877-665544332211".into(),
+                creator_account_id: "a11ce000-0000-5000-8000-00000000a11c".into(),
+                device_id: "d0000000-0000-4000-8000-000000000000".into(),
+                account_epoch_id: "a0000000-0000-4000-8000-000000000000".into(),
+                epoch_id: EPOCHS[0].into(),
+                mechanism: "jazz.wrap.xchacha20poly1305".into(),
+                version: u32::MAX,
+                verification: vec![1, 2],
+                account_envelope: vec![3],
+                signature: every_byte.clone(),
+            },
+            successors: vec![successor(1, every_byte), successor(2, vec![7])],
+            signature: vec![4, 255],
+        }
+    }
+
+    /// The generic decoder alone, as `decode` was before its fast path.
+    fn generic(bytes: &[u8]) -> ProtocolResult<LineageRecord> {
+        LineageRecord::from_value(&parse_canonical(bytes)?)
+    }
+
+    #[test]
+    fn the_borrowed_encoding_is_the_value_encoding() {
+        let record = lineage();
+        for signature in [false, true] {
+            assert_eq!(
+                record.borrowed(signature).encode().unwrap(),
+                record.value(signature).encode().unwrap()
+            );
+        }
+        assert_eq!(
+            record.signed_bytes().unwrap(),
+            canonical::framed(LINEAGE_FORMAT, record.value(false)).unwrap()
+        );
+        for row in &record.successors {
+            assert_eq!(
+                row.borrowed().encode().unwrap(),
+                successor_value(row).encode().unwrap()
+            );
+        }
+        assert_eq!(
+            record.root.borrowed().encode().unwrap(),
+            root_value(&record.root).encode().unwrap()
+        );
+    }
+
+    #[test]
+    fn prefix_hashes_are_the_hashes_of_the_value_encoding() {
+        let record = lineage();
+        for depth in 0..=record.successors.len() {
+            let bytes = canonical::framed(
+                PREFIX_FORMAT,
+                Value::Array(vec![
+                    root_value(&record.root),
+                    Value::Array(
+                        record.successors[..depth]
+                            .iter()
+                            .map(successor_value)
+                            .collect(),
+                    ),
+                ]),
+            )
+            .unwrap();
+            let expected = hex(&sha256(&bytes));
+            assert_eq!(
+                prefix_hash(&record.root, &record.successors[..depth]).unwrap(),
+                expected
+            );
+            assert_eq!(
+                prefix_hashes(&record.root, &record.successors, [depth].into_iter()).unwrap(),
+                [expected]
+            );
+        }
+    }
+
+    /// Every input the fast path accepts, the generic decoder accepts as
+    /// the same record; and it accepts every canonical record. Checked on
+    /// the canonical encoding and on every deletion, duplication and
+    /// space at each position, and on reordered, repeated and extra
+    /// fields.
+    #[test]
+    fn the_fast_decoder_accepts_exactly_what_the_generic_decoder_accepts() {
+        let record = lineage();
+        let bytes = record.encode().unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        let mut inputs = vec![bytes.clone()];
+        for at in 0..bytes.len() {
+            let mut deleted = bytes.clone();
+            deleted.remove(at);
+            let mut duplicated = bytes.clone();
+            duplicated.insert(at, bytes[at]);
+            let mut spaced = bytes.clone();
+            spaced.insert(at, b' ');
+            inputs.extend([deleted, duplicated, spaced]);
+            if bytes[at].is_ascii_digit() {
+                let mut digit = bytes.clone();
+                digit[at] = if digit[at] == b'0' { b'9' } else { b'0' };
+                inputs.push(digit);
+            }
+        }
+        for variant in [
+            text.replacen(r#""signature":[4,255],"#, "", 1).replacen(
+                r#""root":"#,
+                r#""signature":[4,255],"root":"#,
+                1,
+            ),
+            text.replacen(
+                r#""signature":[4,255]"#,
+                r#""signature":[4,255],"signature":[4]"#,
+                1,
+            ),
+            text.replacen(
+                r#""signature":[4,255]"#,
+                r#""signature":[4,255],"extra":[1]"#,
+                1,
+            ),
+            text.replacen(r#""signature":[4,255]"#, r#""signature":[4,256]"#, 1),
+            text.replacen(r#""signature":[4,255]"#, r#""signature":[4,0255]"#, 1),
+            text.replacen(r#""signature":[4,255]"#, r#""signature":"04ff""#, 1),
+            text.replacen(r#""version":4294967295"#, r#""version":4294967296"#, 1),
+            text.replacen("jazz-e2ee-held-lineage-v1", "jazz-e2ee-held-lineage-v2", 1),
+            text.replacen(r#""keys":"#, r#""keys":"ab","keys":"#, 1),
+            text.replacen(r#"\n"#, r#"\u000a"#, 1),
+            text.replacen(r#"é"#, r#"\u00e9"#, 1),
+            text.replacen(r#""history":[],"#, "", 1),
+        ] {
+            assert_ne!(variant, text);
+            inputs.push(variant.into_bytes());
+        }
+        let mut accepted = 0;
+        for input in &inputs {
+            let fast = LineageRecord::read_canonical(input)
+                .filter(|(_, length)| *length == input.len())
+                .map(|(record, _)| record);
+            let generic = generic(input);
+            match (&fast, &generic) {
+                (Some(fast), Ok(generic)) => {
+                    assert_eq!(fast, generic);
+                    accepted += 1;
+                }
+                (None, Err(_)) => {}
+                _ => panic!(
+                    "fast {fast:?} and generic {generic:?} disagree on {}",
+                    String::from_utf8_lossy(input)
+                ),
+            }
+            assert_eq!(
+                LineageRecord::decode(input).map_err(|error| error.to_string()),
+                generic.map_err(|error| error.to_string()),
+            );
+        }
+        // The record itself, and the mutations that only change a string's
+        // or a byte's value (still canonical, another record), decode;
+        // every refused variant was refused by both.
+        assert!(accepted > 1 && accepted < inputs.len() / 2, "{accepted}");
+    }
+
+    /// The document decoder with the lineage's fast path decodes exactly
+    /// what it decoded before, on a stored document and on every deletion,
+    /// duplication and inserted space.
+    #[test]
+    fn a_document_decodes_as_before_the_fast_lineage() {
+        let lineage = lineage();
+        let key = HeldKeyRecord {
+            binding: lineage.binding.clone(),
+            root_id: lineage.root.id.clone(),
+            epoch_id: EPOCHS[2].into(),
+            depth: 2,
+            prefix: "cd".repeat(32),
+            unpublished: None,
+            refused: false,
+            envelope: vec![5, 200],
+            signature: vec![6],
+        };
+        let body = HeldDocument {
+            revision: 3,
+            lineage,
+            keys: vec![key],
+        }
+        .encode()
+        .unwrap();
+        let bytes = encode_verified_document(&body[..body.len() - 1], 2, &[7; 32]).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        let mut inputs = vec![bytes.clone(), body];
+        for at in 0..bytes.len() {
+            let mut deleted = bytes.clone();
+            deleted.remove(at);
+            let mut duplicated = bytes.clone();
+            duplicated.insert(at, bytes[at]);
+            let mut spaced = bytes.clone();
+            spaced.insert(at, b' ');
+            inputs.extend([deleted, duplicated, spaced]);
+        }
+        inputs.push(
+            text.replacen(r#""lineage":"#, r#""lineage": "#, 1)
+                .into_bytes(),
+        );
+        inputs.push(
+            text.replacen(r#""lineage":{"#, r#""lineage":{ "#, 1)
+                .into_bytes(),
+        );
+        inputs.push(
+            text.replacen(r#","revision":3"#, r#","revision":3,"lineage":{}"#, 1)
+                .into_bytes(),
+        );
+        let mut decoded = 0;
+        for input in &inputs {
+            let fast = decode_stored_document_with(input, true);
+            assert_eq!(
+                fast,
+                decode_stored_document_with(input, false),
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+            decoded += usize::from(fast.is_ok_and(|(document, _, _)| document.lineage.is_some()));
+        }
+        assert!(decoded > 1, "{decoded}");
+    }
+
+    /// A document encodes as it did through [`Value`], with key records of
+    /// every mark.
+    #[test]
+    fn a_document_encodes_as_its_value() {
+        let lineage = lineage();
+        let key = |depth: u64, unpublished: Option<&str>, refused: bool| HeldKeyRecord {
+            binding: lineage.binding.clone(),
+            root_id: lineage.root.id.clone(),
+            epoch_id: EPOCHS[depth.min(2) as usize].into(),
+            depth,
+            prefix: "cd".repeat(32),
+            unpublished: unpublished.map(str::to_owned),
+            refused,
+            envelope: (0..=255).collect(),
+            signature: vec![6],
+        };
+        let document = HeldDocument {
+            revision: MAX_SAFE_INTEGER,
+            keys: vec![
+                key(0, None, false),
+                key(1, Some("tx \"1\""), false),
+                key(2, None, true),
+                key(u64::MAX, None, false),
+            ],
+            lineage: lineage.clone(),
+        };
+        let value = Value::object(vec![
+            ("format", Some(Value::string(DOCUMENT_FORMAT))),
+            ("revision", Some(Value::Number(document.revision))),
+            ("lineage", Some(document.lineage.value(true))),
+            (
+                "keys",
+                Some(Value::Array(
+                    document
+                        .keys
+                        .iter()
+                        .map(|key| key.value(true, true))
+                        .collect(),
+                )),
+            ),
+        ]);
+        assert_eq!(document.encode().unwrap(), value.encode().unwrap());
+        for key in &document.keys {
+            for (envelope, signature) in [(false, false), (true, false), (true, true)] {
+                assert_eq!(
+                    key.borrowed(envelope, signature).encode().unwrap(),
+                    key.value(envelope, signature).encode().unwrap()
+                );
+            }
+        }
+    }
 }

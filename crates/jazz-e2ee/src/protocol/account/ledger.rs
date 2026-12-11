@@ -76,6 +76,27 @@ impl PublicAccountLedger {
         }
     }
 
+    /// The position of every row of every table, sorted, without repeats:
+    /// [`Self::before`] two cuts gives the same rows exactly when no
+    /// position lies between them.
+    pub fn row_positions(&self) -> Vec<Position> {
+        fn positions<T>(rows: &[Accepted<T>]) -> impl Iterator<Item = Position> + '_ {
+            rows.iter().map(|row| row.position)
+        }
+        let mut all: Vec<Position> = positions(&self.roots)
+            .chain(positions(&self.keys))
+            .chain(positions(&self.approvals))
+            .chain(positions(&self.successors))
+            .chain(positions(&self.recovery_roots))
+            .chain(positions(&self.account_keys))
+            .chain(positions(&self.removal_requests))
+            .chain(positions(&self.commitments))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     /// Whether the account has any of the public evidence that refuses a
     /// bootstrap (§2.3): roots, approvals, successors or recovery roots.
     pub fn is_empty(&self) -> bool {

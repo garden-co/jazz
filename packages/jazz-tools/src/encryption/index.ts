@@ -280,7 +280,10 @@ function takeSecretHex(bytes: Uint8Array): string {
 
 function failure(error: unknown, operation?: string): EncryptionError {
   // Only these calls hand the runtime the account secret's text.
-  const secretCall = operation === "recoveryRegister" || operation === "recoveryRestore";
+  const secretCall =
+    operation === "recoveryRegister" ||
+    operation === "recoveryRestore" ||
+    operation === "recoveryAtStart";
   if (secretCall && isOlderBuildSecretRefusal(error)) {
     return new EncryptionError("secret-format-mismatch", SECRET_FORMAT_MISMATCH);
   }
@@ -500,6 +503,36 @@ export class Encryption {
     }
   }
 
+  /**
+   * `recovering`, which waits for the loop's verification: up to the
+   * verification deadline while the loop has verified nothing, as
+   * {@link verified}, and then for as long as the recovery takes. A
+   * recovery still waiting at the deadline is withdrawn.
+   */
+  private readonly beforeVerificationDeadline = async <T>(recovering: Promise<T>): Promise<T> => {
+    let settled = false;
+    const done = recovering.finally(() => {
+      settled = true;
+    });
+    done.catch(() => undefined);
+    for (;;) {
+      this.assertOpen();
+      const state = JSON.parse(this.native.encryptionState()) as {
+        status: AccountStatus | null;
+        error: string | null;
+        stage?: string;
+      };
+      if (settled || state.status !== null) return recovering;
+      if (Date.now() >= this.verificationDeadline) {
+        this.call("recoveryWithdraw", {}).catch(() => undefined);
+        throw verificationTimeout(state);
+      }
+      await Promise.race([done, this.waitForStateChange(100, this.verificationDeadline)]).catch(
+        () => undefined,
+      );
+    }
+  };
+
   /** The loop's verification, once it has one (see {@link ready}). */
   private async verified(): Promise<AccountStatus> {
     for (;;) {
@@ -544,6 +577,21 @@ export class Encryption {
 
   private async verifyOnce(): Promise<AccountStatus> {
     const known = JSON.parse(this.native.encryptionState()) as { status: AccountStatus | null };
+    if (known.status === null && this.options.accountSecret) {
+      // Before the loop's first verification, the account secret is asked
+      // first and handed to the loop, which recovers in the turn that
+      // verifies rather than in a later one.
+      const secret = await this.options.accountSecret();
+      this.assertOpen();
+      if (secret === undefined) return this.verified();
+      const { status, restored } = await this.beforeVerificationDeadline(
+        this.call<{ status: AccountStatus; restored: AccountStatus | null }>("recoveryAtStart", {
+          secret,
+          automatic: true,
+        }),
+      );
+      return restored ?? status;
+    }
     const status =
       known.status === null ? await this.verified() : await this.call<AccountStatus>("ready", {});
     const secret = await this.options.accountSecret?.();

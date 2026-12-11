@@ -2648,6 +2648,7 @@ dependencies = [
  "aead-stream",
  "blake2",
  "chacha20poly1305",
+ "codspeed-divan-compat",
  "curve25519-dalek 5.0.0",
  "ed25519-dalek 3.0.0",
  "fips205",
@@ -2674,6 +2675,7 @@ name = "jazz-e2ee-client"
 version = "2.0.0-beta.9"
 dependencies = [
  "base64 0.22.1",
+ "codspeed-divan-compat",
  "futures",
  "getrandom 0.2.17",
  "jazz-core",

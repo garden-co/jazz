@@ -2662,6 +2662,366 @@ fn a_device_accounts_automatic_registration_refuses_another_identitys_secret() {
     });
 }
 
+/// A browser-style runtime (`Encryption::new`) over `device`, whose loop has
+/// not run yet.
+fn unstarted_runtime(
+    device: Device,
+) -> (
+    Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    Rc<E2eeClient>,
+    Rc<Db>,
+    jazz::db::Upstream,
+) {
+    use jazz_e2ee_client::host::{bridge::JsStore, runtime};
+    let client = Rc::new(device.client);
+    let db = Rc::new(device.db);
+    let runtime = runtime::Encryption::new(
+        runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        Rc::clone(&db),
+    );
+    (runtime, client, db, device._link)
+}
+
+/// Runs `op` on `runtime` while driving its loop, until the call answers.
+fn call_driving(
+    server: &Db,
+    dbs: &[&Db],
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    op: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut call = runtime.call(op.to_owned(), args);
+    drive(
+        server,
+        dbs,
+        std::future::poll_fn(|context| {
+            let answer = call.as_mut().poll(context);
+            runtime.drive();
+            answer
+        }),
+    )
+}
+
+/// Contract: an automatic recovery handed to the runtime before its loop
+/// has verified the account (`recoveryAtStart`) runs on the status that
+/// verification reaches, and answers with that status and the one recovery
+/// reached: lena's new device, awaiting approval, recovers with her account
+/// secret, and the runtime's status is then `active`.
+///
+/// ```text
+/// lena's first device ──start──► root + delivery
+/// lena's new device ──recoveryAtStart (secret)──► (loop not run yet)
+/// loop ──verify──► awaiting-approval ──recover──► active
+/// ```
+#[test]
+fn a_recovery_handed_over_before_the_first_verification_runs_on_it() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, _client, db, _link) = unstarted_runtime(second);
+        assert!(runtime.state()["status"].is_null());
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(runtime.state()["status"], "active");
+    });
+}
+
+/// Contract: a recovery handed over and then withdrawn before the loop
+/// verified (`recoveryWithdraw`, as a caller whose deadline passed does)
+/// never runs: the device stays awaiting approval, and the handed call
+/// answers `closed`. A secret with nothing to recover from (mallory's)
+/// answers the verified status and no recovery, and leaves the loop's
+/// verification as it was.
+///
+/// ```text
+/// lena's new device ──recoveryAtStart──► ──recoveryWithdraw──► closed
+/// loop ──verify──► awaiting-approval (nothing recovered)
+/// lena's new device ──recoveryAtStart (mallory's secret)──► awaiting-approval, none
+/// runtime status still awaiting-approval, no error
+/// ```
+#[test]
+fn a_withdrawn_or_empty_recovery_at_start_leaves_the_verification_as_it_is() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, _client, db, _link) = unstarted_runtime(second);
+        let args = |secret: &RecoverySecret| serde_json::json!({ "secret": secret.format().as_str(), "automatic": true });
+        let mut handed = runtime.call("recoveryAtStart".to_owned(), args(&secret));
+        assert!(
+            futures::FutureExt::now_or_never(&mut handed).is_none(),
+            "handed to the loop"
+        );
+        drive(
+            &server,
+            &[&db],
+            runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
+        )
+        .unwrap();
+        let withdrawn = futures::FutureExt::now_or_never(handed)
+            .expect("answered once withdrawn")
+            .unwrap_err();
+        assert!(withdrawn.starts_with("closed"), "{withdrawn}");
+        drive(
+            &server,
+            &[&db, &first.db],
+            std::future::poll_fn(|_| {
+                runtime.drive();
+                if runtime.state()["status"].is_null() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            }),
+        );
+        assert_eq!(runtime.state()["status"], "awaiting-approval");
+
+        let mallory = RecoverySecret::from_bytes([0x5f; 32]);
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            args(&mallory),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": null })
+        );
+        let state = runtime.state();
+        assert_eq!(state["status"], "awaiting-approval", "{state}");
+        assert!(state["error"].is_null(), "{state}");
+    });
+}
+
+/// Every row of every `__e2ee_*` table of the schema that `db` holds, as
+/// its table, id and cells, in order: what two runs compare.
+fn e2ee_rows(db: &Db) -> Vec<String> {
+    let schema = secure_schema_with(&EncryptionSettings::default());
+    let tables: Vec<_> = schema
+        .tables()
+        .iter()
+        .filter(|table| table.name.starts_with("__e2ee_"))
+        .collect();
+    assert!(
+        tables
+            .iter()
+            .any(|table| table.name == "__e2ee_recovery_roots"),
+        "the schema's E2EE tables"
+    );
+    let mut rows = Vec::new();
+    for table in tables {
+        for row in all(db, Query::from(table.name.as_str())).unwrap() {
+            rows.push(format!(
+                "{} {:?} {:?}",
+                table.name,
+                row.row_uuid(),
+                row.cells().collect::<Vec<_>>()
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// A random source that draws the same bytes from the same seed (an
+/// xorshift64* stream), so two runs of one scenario write the same rows.
+/// Only for comparing such runs: it is not secure.
+struct SeededRandom(u64);
+
+impl jazz_e2ee::RandomSource for SeededRandom {
+    fn fill(&mut self, dest: &mut [u8]) -> jazz_e2ee::Result<()> {
+        for byte in dest {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            *byte = (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8;
+        }
+        Ok(())
+    }
+}
+
+/// Contract: a recovery handed to the runtime before its loop has verified
+/// the account (`recoveryAtStart`) runs only on a status the loop verified.
+/// When verification fails, here because the server holds a root for
+/// lena's account that her identity did not sign (`root-not-mine`), the
+/// secret stays unused: the runtime's status stays unset, the handed call
+/// does not answer until withdrawn, and then answers `closed`, and every
+/// row of every E2EE table, ids and values, on the server and on the
+/// device, is exactly that of the same failed verification with no secret
+/// handed over: no recovery root, delivery or account key among them.
+///
+/// ```text
+/// server ──root "app" for lena's account──► (stored)
+/// lena's device ──recoveryAtStart (secret)──► (loop not run yet)
+/// loop ──verify──✗ root-not-mine   (secret unused)
+/// lena's device ──recoveryWithdraw──► handed call answers closed
+/// every E2EE row == that of the same verification without the secret
+/// ```
+#[test]
+fn a_recovery_handed_over_before_a_failed_verification_stays_unused() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let with_secret = failed_verification(Some(RecoverySecret::from_bytes([0x3c; 32])));
+        let without = failed_verification(None);
+        assert_eq!(with_secret.0, without.0, "the server's rows");
+        assert_eq!(with_secret.1, without.1, "the device's rows");
+        for row in with_secret.0.iter().chain(&with_secret.1) {
+            assert!(
+                !row.starts_with("__e2ee_recovery_") && !row.starts_with("__e2ee_account_keys"),
+                "{row}"
+            );
+        }
+    });
+}
+
+/// Runs lena's device against a server holding a root of her account that
+/// her identity did not sign, handing `secret` over with `recoveryAtStart`
+/// before the loop verifies, until verification has failed with
+/// `root-not-mine`. Checks that the status stays unset and that the handed
+/// call answers `closed` once withdrawn, then returns the [`e2ee_rows`] of
+/// the server and of the device. The device draws from a seeded random
+/// source and the server's rows have fixed ids, so two runs that write the
+/// same rows return the same.
+fn failed_verification(
+    secret: Option<jazz_e2ee_client::host::RecoverySecret>,
+) -> (Vec<String>, Vec<String>) {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let (lena, identity) = device_account(0x3c);
+    let device = uuid::Uuid::parse_str("3887b2ad-b21b-4821-bdd9-06f6eab17799").unwrap();
+    let mut key_row =
+        std::collections::BTreeMap::from([("deviceId".to_owned(), Value::Uuid(device))]);
+    key_row.insert("publicKey".to_owned(), Value::Bytes(vec![7; 32]));
+    key_row.insert("mechanism".to_owned(), text("jazz.wrap.hpke-x25519"));
+    key_row.insert("version".to_owned(), Value::I64(1));
+    key_row.insert("signingPublicKey".to_owned(), Value::Bytes(vec![8; 32]));
+    key_row.insert("signingMechanism".to_owned(), text("jazz.sodium.sign"));
+    key_row.insert("signingVersion".to_owned(), Value::I64(1));
+    // Fixed row ids (UUIDv7, as generated ones are), so both runs match.
+    let fixed = |id: &str| jazz::db::InsertOptions {
+        row_id: Some(jazz::ids::RowUuid::from_bytes(
+            *uuid::Uuid::parse_str(id).unwrap().as_bytes(),
+        )),
+        ..Default::default()
+    };
+    block_on(server.insert(
+        "__e2ee_device_keys",
+        key_row,
+        fixed("01a25d89-bd21-7a91-893a-39c2bfb3f0a8"),
+    ))
+    .unwrap();
+    block_on(server.insert(
+        "__e2ee_account_roots",
+        std::collections::BTreeMap::from([
+            ("ledgerVersion".to_owned(), Value::I64(1)),
+            ("generation".to_owned(), Value::I64(0)),
+            (
+                "accountId".to_owned(),
+                Value::Uuid(lena.account_id().unwrap().0),
+            ),
+            ("deviceId".to_owned(), Value::Uuid(device)),
+            (
+                "epochId".to_owned(),
+                Value::Uuid(uuid::Uuid::parse_str("5d1c2a4e-8f3b-4c6d-9e7a-1b2c3d4e5f60").unwrap()),
+            ),
+            ("kind".to_owned(), text("app")),
+        ]),
+        fixed("01a25d89-bd3a-7581-ba97-3b6217f1c029"),
+    ))
+    .unwrap();
+
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: memory(),
+        declarations: declarations_with(EncryptionSettings::default()),
+        account_id: account_id(lena),
+        registry: jazz_e2ee::registry::Registry::builtin(),
+        random: Box::new(SeededRandom(0x3c)),
+        device_account: Some(&identity),
+    }))
+    .unwrap();
+    let lena_device = attach(&server, client, lena, 1);
+    let (runtime, _client, db, _link) = unstarted_runtime(lena_device);
+    let mut handed = secret.map(|secret| {
+        runtime.call(
+            "recoveryAtStart".to_owned(),
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+    });
+    let mut answer = None;
+    drive(
+        &server,
+        &[&db],
+        std::future::poll_fn(|context| {
+            if answer.is_none()
+                && let Some(handed) = handed.as_mut()
+                && let std::task::Poll::Ready(outcome) = handed.as_mut().poll(context)
+            {
+                answer = Some(outcome);
+            }
+            runtime.drive();
+            if runtime.state()["error"].is_null() {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        }),
+    );
+    let state = runtime.state();
+    let error = state["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("root-not-mine"), "{state}");
+    assert!(state["status"].is_null(), "{state}");
+    if let Some(handed) = handed {
+        assert!(answer.is_none(), "answered before withdrawn: {answer:?}");
+        drive(
+            &server,
+            &[&db],
+            runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
+        )
+        .unwrap();
+        let answer = futures::FutureExt::now_or_never(handed).expect("answered once withdrawn");
+        assert!(
+            matches!(&answer, Err(refused) if refused.starts_with("closed")),
+            "{answer:?}"
+        );
+    }
+    let state = runtime.state();
+    assert!(state["status"].is_null(), "{state}");
+    (e2ee_rows(&server), e2ee_rows(&db))
+}
+
 /// Contract: a device account registers the recovery root its account
 /// secret derives when it starts (§2.9, "Register"), without the
 /// application asking: lena's first device starts, and a new device of hers
@@ -3825,6 +4185,62 @@ fn a_provider_failure_opening_the_recovery_delivery_fails_the_registration() {
         register().unwrap();
         pump(&server, &first.db);
         assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
+    });
+}
+
+/// Contract: a device account's start checks that its registered recovery
+/// root's delivery opens, as a registration does: when the provider fails
+/// while opening it, the start fails with the provider's error and writes
+/// nothing; once the provider works again, the start succeeds.
+///
+/// ```text
+/// lena's device ──start──► root + delivery
+/// provider fails opening recovery deliveries
+/// lena's device ──start──✗ provider failure, still one delivery
+/// provider works ──start──► active
+/// ```
+#[test]
+fn a_provider_failure_opening_the_recovery_delivery_fails_a_device_account_start() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = hooked_registry(|builtin| {
+            std::sync::Arc::new(RecoveryOpenFails(fails.clone(), builtin))
+        });
+        let (lena, secret) = device_account(0x4e);
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: memory(),
+            declarations: declarations_with(EncryptionSettings::default()),
+            account_id: account_id(lena),
+            registry,
+            random: Box::new(jazz_e2ee::OsRandom),
+            device_account: Some(&secret),
+        }))
+        .unwrap();
+        let first = attach(&server, client, lena, 1);
+        let start = || {
+            drive(
+                &server,
+                &[&first.db],
+                first.client.start_device_account(&first.db, &secret),
+            )
+        };
+        assert_eq!(start().unwrap(), AccountStatus::Active);
+        pump(&server, &first.db);
+        assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
+        fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = start();
+        assert!(
+            matches!(
+                failed,
+                Err(ClientError::Protocol(ProtocolError::ProviderFailure))
+            ),
+            "{failed:?}"
+        );
+        pump(&server, &first.db);
+        assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
+        fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(start().unwrap(), AccountStatus::Active);
     });
 }
 

@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 
 use zeroize::Zeroizing;
 
+use crate::agility::{KeyPair, KeySealer};
 use crate::envelope;
 use crate::error::Error;
 use crate::registry::Registry;
@@ -67,12 +68,25 @@ pub(crate) fn open_account_envelope(
     context: &[u8],
     envelope: &[u8],
 ) -> ProtocolResult<Outcome<Zeroizing<[u8; 32]>>> {
+    open_account_envelope_with(registry, context, envelope, |sealer| {
+        derive::account_sealing_key_pair(sealer, epoch_key)
+    })
+}
+
+/// [`open_account_envelope`] with the key pair of the envelope's mechanism
+/// from `pair_for`.
+fn open_account_envelope_with(
+    registry: &Registry,
+    context: &[u8],
+    envelope: &[u8],
+    pair_for: impl FnOnce(&dyn KeySealer) -> ProtocolResult<KeyPair>,
+) -> ProtocolResult<Outcome<Zeroizing<[u8; 32]>>> {
     let sealer = match space_candidate(classify(registry.key_sealer_for(envelope)))? {
         Outcome::Ok(sealer) => sealer,
         Outcome::Invalid => return Ok(Outcome::Invalid),
         Outcome::Unsupported => return Ok(Outcome::Unsupported),
     };
-    let pair = derive::account_sealing_key_pair(sealer, epoch_key)?;
+    let pair = pair_for(sealer)?;
     space_candidate(classify(registry.open_sealed(
         core::slice::from_ref(&pair),
         context,
@@ -523,7 +537,7 @@ pub fn acquire(
         {
             let (context, envelope) = version.account_envelope(chain)?;
             match try_candidate(
-                chain, &depths, registry, depth, epoch_key, &context, envelope,
+                chain, &depths, registry, depth, own, epoch_key, &context, envelope,
             )? {
                 PathCheck::Ok(found) => {
                     keys.insert(found);
@@ -550,6 +564,7 @@ pub fn acquire(
                     &depths,
                     registry,
                     depth,
+                    own,
                     epoch_key,
                     &context,
                     &row.envelope,
@@ -625,17 +640,22 @@ fn sealed_to_non_derived<'k>(
         .find(|record| record.is_selected_for(&row.recipient_account_epoch_id, mechanism))
 }
 
-/// Opens one candidate for the version at `depth` and authenticates it.
+/// Opens one candidate for the version at `depth` with `own`'s
+/// `epoch_key` and authenticates it.
+#[allow(clippy::too_many_arguments)]
 fn try_candidate(
     chain: &SpaceChain,
     depths: &BTreeMap<&str, usize>,
     registry: &Registry,
     depth: usize,
+    own: &AccountEpochKeys,
     epoch_key: &[u8; 32],
     context: &[u8],
     envelope: &[u8],
 ) -> ProtocolResult<PathCheck> {
-    match open_account_envelope(registry, epoch_key, context, envelope)? {
+    match open_account_envelope_with(registry, context, envelope, |sealer| {
+        own.sealing_key_pair(sealer, epoch_key)
+    })? {
         Outcome::Ok(key) => authenticate(chain, depths, registry, depth, key),
         Outcome::Invalid => Ok(PathCheck::Unopened),
         Outcome::Unsupported => Ok(PathCheck::Unsupported),

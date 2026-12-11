@@ -625,6 +625,17 @@ impl CurrentRow {
     pub fn set_cell(&mut self, column: &str, value: Option<Value>, ty: ValueType) {
         let at = self.cells.iter().position(|(name, _)| name == column);
         let cells = std::sync::Arc::make_mut(&mut self.cells);
+        // A row that already owns its types (an earlier cell of it was set)
+        // retypes the cell in place; one sharing them copies them first.
+        if let Some(at) = at
+            && let Some(types) = std::sync::Arc::get_mut(&mut self.types)
+        {
+            cells[at].1 = value;
+            if let Some(slot) = types.get_mut(at) {
+                *slot = ty;
+            }
+            return;
+        }
         let mut types = self.types.to_vec();
         match at {
             Some(at) => {
@@ -687,4 +698,53 @@ pub(crate) fn refuse_stored_defaults(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod set_cell_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn sealed_row(id: u8, types: &Arc<[ValueType]>) -> CurrentRow {
+        CurrentRow {
+            table: Arc::from("notes"),
+            id: RowUuid::from_bytes([id; 16]),
+            seq: crate::db::Pos::at(u64::from(id)),
+            writer: None,
+            deleted: false,
+            cells: Arc::new(vec![
+                ("title".to_owned(), Some(Value::Bytes(vec![id]))),
+                ("body".to_owned(), Some(Value::Bytes(vec![id]))),
+            ]),
+            types: Arc::clone(types),
+            joined: Arc::from([]),
+            version: None,
+            union_arm: None,
+        }
+    }
+
+    /// Opening the cells of rows that share one read's types retypes each
+    /// row's own cells and never another row's: the first opened cell of a
+    /// row copies the shared types, later ones retype that copy.
+    #[test]
+    fn opening_a_rows_cells_leaves_the_other_rows_types_alone() {
+        let shared: Arc<[ValueType]> = Arc::from([ValueType::Bytes, ValueType::Bytes]);
+        let mut opened = sealed_row(1, &shared);
+        let untouched = sealed_row(2, &shared);
+        opened.set_cell("title", Some(Value::String("a".into())), ValueType::String);
+        opened.set_cell("body", Some(Value::String("b".into())), ValueType::String);
+        opened.set_cell("title", Some(Value::String("c".into())), ValueType::String);
+        opened.set_cell("extra", Some(Value::Bool(true)), ValueType::Bool);
+        assert_eq!(
+            &*opened.types,
+            [ValueType::String, ValueType::String, ValueType::Bool]
+        );
+        assert_eq!(opened.cell("title"), Some(Value::String("c".into())));
+        assert_eq!(opened.cell("body"), Some(Value::String("b".into())));
+        assert_eq!(opened.cell("extra"), Some(Value::Bool(true)));
+        assert_eq!(&*untouched.types, [ValueType::Bytes, ValueType::Bytes]);
+        assert_eq!(&*shared, [ValueType::Bytes, ValueType::Bytes]);
+        assert_eq!(untouched.cell("title"), Some(Value::Bytes(vec![2])));
+    }
 }
