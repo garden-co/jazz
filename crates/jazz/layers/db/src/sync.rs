@@ -51,6 +51,7 @@ use crate::storage::Scoped;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
+use crate::tools::HistoryPolicy;
 use crate::values::CurrentRow;
 use crate::values::query_error;
 use crate::values::{
@@ -19237,6 +19238,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     &delta.key,
                     Pos::at(seq),
                     identity,
+                    VersionUse::OwnBase,
                 )
                 .await?
                 {
@@ -19315,7 +19317,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             ) {
                 (Some(table), Some(at))
                     if still_readable_version(
-                        inner, &policies, table, row, &pull.key, at, identity,
+                        inner,
+                        &policies,
+                        table,
+                        row,
+                        &pull.key,
+                        at,
+                        identity,
+                        VersionUse::Pull,
                     )
                     .await? =>
                 {
@@ -19468,6 +19477,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &proof.key,
                 Pos::at(proof.seq),
                 identity,
+                VersionUse::OwnBase,
             )
             .await?
             {
@@ -20460,8 +20470,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let readable = match identity {
                 None => true,
                 Some(identity) => {
-                    still_readable_version(self, policies, &table, row, &from, at, Some(identity))
-                        .await?
+                    still_readable_version(
+                        self,
+                        policies,
+                        &table,
+                        row,
+                        &from,
+                        at,
+                        Some(identity),
+                        VersionUse::OwnBase,
+                    )
+                    .await?
                 }
             };
             if !held || !readable {
@@ -20476,6 +20495,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 }
 
+/// Why a version of a row is being read (SPEC 7.6, 19.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VersionUse {
+    /// Its content is read: a chunk pull. A superseded version follows the
+    /// table's history rule.
+    Pull,
+    /// A writer names it as the base of its own edit (a delta base, an
+    /// access proof, an inherited merge base). Allowed when the history
+    /// rule lets the writer read it, or when the writer could read it while
+    /// it was current: it held that version already, so this discloses
+    /// nothing, and concurrent edits merge the same under every rule.
+    OwnBase,
+}
+
 async fn still_readable_version<Driver: SqlConnection + Send>(
     inner: &Store<Driver>,
     policies: &Schema,
@@ -20484,37 +20517,90 @@ async fn still_readable_version<Driver: SqlConnection + Send>(
     key: &[u8],
     at: Pos,
     identity: Option<AuthorSubject>,
+    purpose: VersionUse,
 ) -> Result<bool, Error> {
-    if !readable(inner, policies, table, row, key, identity).await? {
-        return Ok(false);
-    }
-    if inner
+    let Some(author) = identity else {
+        return Ok(true);
+    };
+    let current = inner
         .current_image(table, row, key)
         .await?
-        .is_some_and(|current| current.at == at)
-    {
-        return Ok(true);
+        .is_some_and(|current| current.at == at);
+    // The current version is read under `read` alone.
+    if current {
+        return readable(inner, policies, table, row, key, identity).await;
     }
+    let read_while_current = async {
+        Ok::<_, Error>(
+            readable(inner, policies, table, row, key, identity).await?
+                && readable_at_the_time(inner, policies, table, row, key, at, identity).await?,
+        )
+    };
+    let governing = policies.policy_schema();
+    let rule = governing
+        .by_stored(table)
+        .map(|governing| governing.policies.history.clone())
+        .unwrap_or_default();
+    match (rule, purpose) {
+        (HistoryPolicy::Omitted, _) => read_while_current.await,
+        (HistoryPolicy::All, _) => Ok(true),
+        (HistoryPolicy::None, VersionUse::Pull) => Ok(false),
+        (HistoryPolicy::None, VersionUse::OwnBase) => read_while_current.await,
+        (HistoryPolicy::Rule(_), purpose) => {
+            let checked = owned_table(governing, table)?;
+            if inner
+                .check_history_rule(governing, checked, row, key, at, author)
+                .await?
+            {
+                return Ok(true);
+            }
+            match purpose {
+                VersionUse::Pull => Ok(false),
+                VersionUse::OwnBase => read_while_current.await,
+            }
+        }
+    }
+}
+
+/// Whether `identity` could read the superseded version of `row` at `at`
+/// while it was current (SPEC 19.9, 7.6): at an end of the span it was
+/// current over, from this store alone. The ends are its own position and
+/// the last position before the version that superseded it; a grant that
+/// came and went within the span is not seen. A version with no accepted
+/// successor here (pending, or current) has only its own position.
+async fn readable_at_the_time<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    policies: &Schema,
+    table: &str,
+    row: RowUuid,
+    key: &[u8],
+    at: Pos,
+    identity: Option<AuthorSubject>,
+) -> Result<bool, Error> {
     if readable_version(inner, policies, table, row, key, at, identity).await? {
         return Ok(true);
     }
-    // The version's last position before it was superseded: the row as of
-    // there is this version, with the grants as they stood then.
-    match inner.superseded_at(table, row, key, at).await? {
-        Some(next) if next.seq > at.seq + 1 => {
-            readable_version(
-                inner,
-                policies,
-                table,
-                row,
-                key,
-                Pos::at(next.seq - 1),
-                identity,
-            )
-            .await
-        }
-        _ => Ok(false),
+    match last_position_current(inner, table, row, key, at).await? {
+        Some(last) => readable_version(inner, policies, table, row, key, last, identity).await,
+        None => Ok(false),
     }
+}
+
+/// The last position at which the version of `row` at `at` was current,
+/// when that is not `at` itself: the one before the version that
+/// superseded it. `None` while it is current or pending, when no accepted
+/// version follows it here, or when the next one followed at once.
+async fn last_position_current<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    table: &str,
+    row: RowUuid,
+    key: &[u8],
+    at: Pos,
+) -> Result<Option<Pos>, Error> {
+    Ok(match inner.superseded_at(table, row, key, at).await? {
+        Some(next) if next.seq > at.seq + 1 => Some(Pos::at(next.seq - 1)),
+        _ => None,
+    })
 }
 
 /// Whether `identity` may read a row of stored table `table`, by

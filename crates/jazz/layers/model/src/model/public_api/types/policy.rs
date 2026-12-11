@@ -48,6 +48,48 @@ impl OperationPolicy {
     }
 }
 
+/// Who may read a table's superseded versions: `history.<table>` rows
+/// and their large values' chunks (SPEC 7.6, `readHistory`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum HistoryPolicy {
+    /// No rule declared: the default.
+    #[default]
+    Omitted,
+    /// `readHistory: false`: no version is readable as history.
+    None,
+    /// `readHistory: true`: every version is readable.
+    All,
+    /// A condition over current state, with [`PolicyExpr::SelfRead`] for
+    /// the table's read policy and [`PolicyExpr::AtVersion`] for `past`.
+    Rule(PolicyExpr),
+}
+
+impl HistoryPolicy {
+    pub fn is_omitted(&self) -> bool {
+        matches!(self, HistoryPolicy::Omitted)
+    }
+
+    /// The rule `allOf(hasCurrentAccess(), hasHistoricalAccess())`, which
+    /// an omitted rule will mean (SPEC 7.6).
+    pub fn current_and_historical_access() -> PolicyExpr {
+        PolicyExpr::And(vec![
+            PolicyExpr::SelfRead,
+            PolicyExpr::AtVersion(Box::new(PolicyExpr::SelfRead)),
+        ])
+    }
+
+    /// `{ now, past }`: `now` over current state and `past` at the
+    /// version's span; a side left out adds nothing.
+    pub fn now_past(now: Option<PolicyExpr>, past: Option<PolicyExpr>) -> PolicyExpr {
+        let past = past.map(|past| PolicyExpr::AtVersion(Box::new(past)));
+        match (now, past) {
+            (Some(now), Some(past)) => PolicyExpr::And(vec![now, past]),
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => PolicyExpr::True,
+        }
+    }
+}
+
 /// Policies for all operations on a table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +98,10 @@ pub struct TablePolicies {
     pub insert: OperationPolicy,
     pub update: OperationPolicy,
     pub delete: OperationPolicy,
+    /// The history rule (`readHistory`). Absent from the JSON while
+    /// omitted, so a table without one encodes (and hashes) as before.
+    #[serde(skip_serializing_if = "HistoryPolicy::is_omitted")]
+    pub history: HistoryPolicy,
 }
 
 impl TablePolicies {
@@ -97,6 +143,12 @@ impl TablePolicies {
             using,
             with_check: Some(with_check),
         };
+        self
+    }
+
+    /// Set the history rule (`readHistory`).
+    pub fn with_history(mut self, history: HistoryPolicy) -> Self {
+        self.history = history;
         self
     }
 
@@ -937,5 +989,82 @@ pub mod policy_expr {
                 right,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod history_policy_tests {
+    use super::*;
+
+    fn read_policies() -> TablePolicies {
+        TablePolicies::new()
+            .with_select(PolicyExpr::eq_session("owner", vec!["user".into()]))
+            .with_insert(PolicyExpr::True)
+    }
+
+    /// A table without a history rule encodes as it did before the field
+    /// existed, and such JSON decodes to an omitted rule.
+    #[test]
+    fn an_omitted_history_rule_is_absent_from_the_json() {
+        let json = r#"{"select":{"using":{"type":"Cmp","column":"owner","op":"Eq","value":{"type":"SessionRef","path":["user"]}},"with_check":null},"insert":{"using":null,"with_check":{"type":"True"}},"update":{"using":null,"with_check":null},"delete":{"using":null,"with_check":null}}"#;
+        assert_eq!(serde_json::to_string(&read_policies()).unwrap(), json);
+        let decoded: TablePolicies = serde_json::from_str(json).unwrap();
+        assert_eq!(decoded.history, HistoryPolicy::Omitted);
+        assert_eq!(decoded, read_policies());
+    }
+
+    /// Each declared history rule's JSON, read back exactly.
+    #[test]
+    fn history_rules_json_is_pinned() {
+        for (history, json) in [
+            (HistoryPolicy::None, r#""None""#),
+            (HistoryPolicy::All, r#""All""#),
+            (
+                HistoryPolicy::Rule(PolicyExpr::SelfRead),
+                r#"{"Rule":{"type":"SelfRead"}}"#,
+            ),
+            (
+                HistoryPolicy::Rule(HistoryPolicy::current_and_historical_access()),
+                r#"{"Rule":{"type":"And","exprs":[{"type":"SelfRead"},{"type":"AtVersion","expr":{"type":"SelfRead"}}]}}"#,
+            ),
+            (
+                HistoryPolicy::Rule(HistoryPolicy::now_past(
+                    Some(PolicyExpr::eq_literal("role", Value::Text("admin".into()))),
+                    Some(PolicyExpr::eq_literal("role", Value::Text("admin".into()))),
+                )),
+                r#"{"Rule":{"type":"And","exprs":[{"type":"Cmp","column":"role","op":"Eq","value":{"type":"Literal","value":{"type":"Text","value":"admin"}}},{"type":"AtVersion","expr":{"type":"Cmp","column":"role","op":"Eq","value":{"type":"Literal","value":{"type":"Text","value":"admin"}}}}]}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&history).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<HistoryPolicy>(json).unwrap(),
+                history
+            );
+            let policies = read_policies().with_history(history.clone());
+            let encoded = serde_json::to_string(&policies).unwrap();
+            assert!(
+                encoded.ends_with(&format!(r#","history":{json}}}"#)),
+                "{encoded}"
+            );
+            assert_eq!(
+                serde_json::from_str::<TablePolicies>(&encoded).unwrap(),
+                policies
+            );
+        }
+    }
+
+    /// `{ now, past }` is `allOf(now, past)`; a side left out adds nothing.
+    #[test]
+    fn now_and_past_lower_to_at_version() {
+        let admin = || PolicyExpr::eq_literal("role", Value::Text("admin".into()));
+        assert_eq!(
+            HistoryPolicy::now_past(Some(PolicyExpr::SelfRead), Some(PolicyExpr::SelfRead)),
+            HistoryPolicy::current_and_historical_access()
+        );
+        assert_eq!(HistoryPolicy::now_past(Some(admin()), None), admin());
+        assert_eq!(
+            HistoryPolicy::now_past(None, Some(admin())),
+            PolicyExpr::AtVersion(Box::new(admin()))
+        );
     }
 }

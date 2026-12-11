@@ -905,6 +905,7 @@ fn immutable(select: PolicyExpr, insert: PolicyExpr) -> TablePolicies {
         insert: OperationPolicy::with_check(insert),
         update: OperationPolicy::using_and_check(PolicyExpr::False, PolicyExpr::False),
         delete: OperationPolicy::using(PolicyExpr::False),
+        ..TablePolicies::default()
     }
 }
 
@@ -977,6 +978,7 @@ pub fn derive_e2ee_policies(
                 eq("accountId", me()),
                 manages.clone(),
             ])),
+            ..TablePolicies::default()
         },
     );
     let create_or_rotate = |author: &str| {

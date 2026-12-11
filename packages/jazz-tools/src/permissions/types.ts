@@ -2,7 +2,7 @@
  * The permissions DSL's types: handles for rows, columns, relations and
  * session values, the condition objects a table takes, and the checks
  * `definePermissions` runs on what it is given (every table listed, only the
- * six rule keys, `update` apart from `updateIf`/`updateTo`, known columns
+ * seven rule keys, `update` apart from `updateIf`/`updateTo`, known columns
  * and relations, values of the column's type).
  */
 import type {
@@ -26,6 +26,7 @@ declare const policyBrand: unique symbol;
 declare const relBrand: unique symbol;
 declare const opBrand: unique symbol;
 declare const inheritsBrand: unique symbol;
+declare const historyBrand: unique symbol;
 
 /**
  * A value a condition can compare with: a column of a row, a session value
@@ -116,6 +117,21 @@ export interface Inherits {
 }
 
 /**
+ * What `hasCurrentAccess()` / `hasHistoricalAccess()` give, and `anyOf` /
+ * `allOf` of them: a policy only `readHistory` takes, never under `not`.
+ */
+export interface HistoryOnly {
+  readonly [historyBrand]: true;
+}
+
+/** `HistoryOnly` when any of the inputs `I` (a union) is one, else `unknown`. */
+export type HistoryIn<I> = 0 extends 1 & I
+  ? unknown
+  : [Extract<I, HistoryOnly>] extends [never]
+    ? unknown
+    : HistoryOnly;
+
+/**
  * `isMember(table, id)`: the session's account is a member of the space `id`
  * of `table`. `id` is the checked row's `id` (on `table` itself) or a
  * `uuid` column of it whose forward relation leads to `table`.
@@ -126,7 +142,10 @@ export type IsMember<S> = <const T extends keyof S & string>(
 ) => Policy;
 
 /** A policy an `exists` takes in its conditions: any but one inheriting with `allowedTo`. */
-export type NestedPolicy<X = any> = Policy<X> & { readonly [inheritsBrand]?: never };
+export type NestedPolicy<X = any> = Policy<X> & {
+  readonly [inheritsBrand]?: never;
+  readonly [historyBrand]?: never;
+};
 
 /**
  * `Inherits` when any of the inputs `I` (a union) inherits, else `unknown`.
@@ -334,7 +353,28 @@ export interface RulesShape<S, T extends keyof S> {
     | Conditions<S, T>
     | ((row: Row<S, T>, old: OldRow<S, T>) => PolicyInput);
   delete?: RuleInput<S, T>;
+  /**
+   * Who may read the table's past versions (`$history`): `true`, `false`,
+   * `{ now, past }` (conditions over current state and at the version's
+   * own time), or a rule with `hasCurrentAccess()` / `hasHistoricalAccess()`
+   * and `allOf` / `anyOf`. Every way it can pass must check current access.
+   * Left out, whoever can read the row now can.
+   */
+  readHistory?: RuleInput<S, T> | NowPast<Conditions<S, T>>;
 }
+
+/**
+ * `readHistory`'s `{ now, past }`: `now` holds over current state, `past`
+ * at the version's own time (either end of the span it was current). With
+ * both, both must hold. `past` alone is refused at deploy: losing access
+ * to a row must hide its history too.
+ */
+export type NowPast<C = any> =
+  | { readonly now: HistoryInput<C>; readonly past?: PastInput<C> }
+  | { readonly now?: HistoryInput<C>; readonly past: PastInput<C> };
+type HistoryInput<C> = boolean | Policy<any> | C;
+type PastInput<C> = boolean | NestedPolicyOrConditions<C>;
+type NestedPolicyOrConditions<C> = (Policy<any> & { readonly [historyBrand]?: never }) | C;
 
 /** What `definePermissions` takes: every table of the schema. */
 export type PermissionsShape<S> = { [T in keyof S]: RulesShape<S, T> };
@@ -372,7 +412,58 @@ type CheckRule<S, T extends keyof S, X, WithOld extends boolean> = [
   ? unknown
   : ConditionErrors<S, T, ConditionsIn<X>, WithOld>;
 
-type RuleKey = "read" | "insert" | "update" | "updateIf" | "updateTo" | "delete";
+type RuleKey = "read" | "readHistory" | "insert" | "update" | "updateIf" | "updateTo" | "delete";
+
+/** `X` is `readHistory`'s `{ now, past }`: a plain object with only those keys. */
+type IsNowPast<X> =
+  X extends Policy<any>
+    ? false
+    : X extends object
+      ? [keyof X] extends [never]
+        ? false
+        : [Exclude<keyof X, "now" | "past">] extends [never]
+          ? true
+          : false
+      : false;
+
+type HistoryHelperMessage =
+  "hasCurrentAccess() / hasHistoricalAccess() only belong in a table's `readHistory` rule";
+
+/** The errors of `{ now, past }`: its conditions, and no history helper inside `past`. */
+type NowPastErrors<S, T extends keyof S, X> =
+  | ConditionErrors<S, T, ConditionsIn<Exclude<Part<X, "now">, undefined>>, false>
+  | ConditionErrors<S, T, ConditionsIn<Exclude<Part<X, "past">, undefined>>, false>
+  | (HistoryIn<Exclude<Part<X, "past">, undefined>> extends HistoryOnly
+      ? PermissionError<"hasCurrentAccess() / hasHistoricalAccess() can't be inside `past`">
+      : never);
+
+type Part<X, K extends string> = X extends { readonly [P in K]?: infer V } ? V : never;
+
+/** The errors of the objects `X` written at a `readHistory` rule's top: `{ now, past }` or conditions. */
+type HistoryErrors<S, T extends keyof S, X> = [X] extends [never]
+  ? never
+  : X extends unknown
+    ? IsNowPast<X> extends true
+      ? NowPastErrors<S, T, X>
+      : CheckObject<S, T, X, false>
+    : never;
+
+/** `readHistory`'s checks: `{ now, past }` (alone or inside `anyOf` / `allOf`) and every condition. */
+type CheckHistoryRule<
+  S,
+  T extends keyof S,
+  X,
+  E = IsNowPast<X> extends true ? NowPastErrors<S, T, X> : HistoryErrors<S, T, ConditionsIn<X>>,
+> = [E] extends [never] ? unknown : E;
+
+/** What a rule gives: itself, or what it returns when it is a function of the row. */
+type RuleResult<X> = X extends (...args: any[]) => infer R ? R : X;
+
+/** Any other rule's checks: its conditions, and no history helper (in either form). */
+type CheckPlainRule<S, T extends keyof S, X, WithOld extends boolean> =
+  HistoryIn<RuleResult<X>> extends HistoryOnly
+    ? PermissionError<HistoryHelperMessage>
+    : CheckRule<S, T, X, WithOld>;
 
 type Has<R, K extends string> = [Extract<keyof R, K>] extends [never] ? false : true;
 
@@ -381,17 +472,19 @@ type CheckRules<S, T extends keyof S, R> = {
     ? K extends "update"
       ? Has<R, "updateIf" | "updateTo"> extends true
         ? PermissionError<"`update` can't be combined with `updateIf`/`updateTo`">
-        : CheckRule<S, T, R[K], false>
+        : CheckPlainRule<S, T, R[K], false>
       : K extends "updateIf"
         ? Has<R, "updateTo"> extends true
-          ? CheckRule<S, T, R[K], false>
+          ? CheckPlainRule<S, T, R[K], false>
           : PermissionError<"`updateIf` needs `updateTo` (what a row may be updated to)">
         : K extends "updateTo"
           ? Has<R, "updateIf"> extends true
-            ? CheckRule<S, T, R[K], true>
+            ? CheckPlainRule<S, T, R[K], true>
             : PermissionError<"`updateTo` needs `updateIf` (which rows may be updated)">
-          : CheckRule<S, T, R[K], false>
-    : PermissionError<`unknown rule key ${K & string}: use read, insert, update, updateIf, updateTo or delete`>;
+          : K extends "readHistory"
+            ? CheckHistoryRule<S, T, R[K]>
+            : CheckPlainRule<S, T, R[K], false>
+    : PermissionError<`unknown rule key ${K & string}: use read, readHistory, insert, update, updateIf, updateTo or delete`>;
 };
 
 /**

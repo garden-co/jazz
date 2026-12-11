@@ -58,7 +58,10 @@ export type Ast =
       target: { kind: "relation"; name: string } | { kind: "via"; table?: string; column: string };
       maxDepth?: number;
     }
-  | { kind: "call"; name: string; args: Operand[] };
+  | { kind: "call"; name: string; args: Operand[] }
+  /** `hasCurrentAccess()`, `hasHistoricalAccess()`, `past(…)`: `readHistory` only (SPEC 7.6). */
+  | { kind: "currentAccess" | "historicalAccess" }
+  | { kind: "past"; inner: Ast };
 
 // The relation IR, inside `exists ( … )`.
 export interface ColRef {
@@ -390,6 +393,20 @@ class Parser {
       }
       if (word === "exists") return this.exists();
       if (word === "allowedTo" && this.isTok(".", 1)) return this.allowed();
+      if ((word === "hasCurrentAccess" || word === "hasHistoricalAccess") && this.isTok("(", 1)) {
+        this.at += 2;
+        this.expect(")", `\`)\`: ${word}() takes no arguments`);
+        return { kind: word === "hasCurrentAccess" ? "currentAccess" : "historicalAccess" };
+      }
+      if (word === "past" && this.isTok("(", 1)) {
+        this.at += 2;
+        const inner = this.expr();
+        this.expect(")", "`)` after past's condition");
+        // `past(hasCurrentAccess())` is how the engine spells hasHistoricalAccess().
+        return inner.kind === "currentAccess"
+          ? { kind: "historicalAccess" }
+          : { kind: "past", inner };
+      }
       if (
         !["this", "session", "null", "outer"].includes(word) &&
         word !== "table_id" &&

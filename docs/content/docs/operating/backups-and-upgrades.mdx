@@ -79,6 +79,11 @@ can't talk to a newer backend.
 Back up before you upgrade. Releases don't migrate a data directory back to an older format, so
 rolling back means restoring the backup.
 
+A server from before [`readHistory`](/docs/schemas/policies#history-access-readhistory) ignores the
+rule rather than refusing it, and shows a row's history to anyone who can read the row now. That is
+wider than `readHistory: false` or a stricter rule, so don't roll a server back past the release that
+added `readHistory` while your deployed permissions set it.
+
 From `2.0.0-beta.0` on, we try not to break the parts that [What beta means](#what-beta-means)
 lists as stable. When a beta release must, it gets an "Upgrading from …" section below, and where
 feasible the old API keeps working for a deprecation period first. Experimental parts can change in

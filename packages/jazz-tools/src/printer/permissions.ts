@@ -3,6 +3,7 @@
  * idiomatically:
  *
  * - `update {old, new}` → `updateIf` / `updateTo`;
+ * - `readHistory`'s `X and past(Y)` → `{ now: X, past: Y }`;
  * - `allowedTo.op(rel)` → `allowedTo.op(row.rel)`;
  * - `exists t(id = this.col, …)` along a forward relation → `row.rel.where({…})`;
  * - a self-`exists(id = this.id, a = this.a, …)` in `updateTo` → `{ a: old.a, … }`;
@@ -105,6 +106,8 @@ const TOOL_ORDER = [
   "anyOf",
   "allOf",
   "not",
+  "hasCurrentAccess",
+  "hasHistoricalAccess",
   "eq",
   "ne",
   "gt",
@@ -188,6 +191,10 @@ interface RuleCtx {
   row: string;
   /** Inside `updateTo`: `old` may be used. */
   allowOld: boolean;
+  /** In `readHistory`: `past(…)` and the history helpers may be used. */
+  history?: boolean;
+  /** Printing the `now` side of a `{ now, past }`. */
+  inNow?: boolean;
 }
 
 /** Where bare names point while printing conditions. */
@@ -536,6 +543,7 @@ class Printer {
       entries.push(`${op}: ${this.rule(table, policy, `${path}.${op}`, allowOld)},`);
     };
     rule("read", rules.read);
+    rule("readHistory", rules.readHistory);
     rule("insert", rules.insert);
     const update = rules.update;
     if (update !== undefined && typeof update === "object" && "old" in update && "new" in update) {
@@ -551,7 +559,12 @@ class Printer {
   }
 
   private rule(table: string, policy: PolicyJson, path: string, allowOld: boolean): string {
-    const ctx: RuleCtx = { table, row: rowName(table), allowOld };
+    const ctx: RuleCtx = {
+      table,
+      row: rowName(table),
+      allowOld,
+      ...(path.endsWith(".readHistory") ? { history: true } : {}),
+    };
     let frag: Frag;
     try {
       frag = this.policy(policy, ctx, path);
@@ -599,6 +612,10 @@ class Printer {
     }
     if ("allOf" in policy) {
       const items = policy.allOf.map((p) => (typeof p === "string" ? safeParse(p) : undefined));
+      const withPast = this.withPast(items, ctx, (i, now) =>
+        this.policy(policy.allOf[i]!, now, `${path}.allOf[${i}]`),
+      );
+      if (withPast) return withPast;
       const merged = this.mergeConditions(items, ctx, { table: ctx.table });
       if (merged) return merged;
       return this.combinator(
@@ -667,11 +684,21 @@ class Printer {
       if (!cond || entries.some(([k]) => k === cond[0])) return undefined;
       entries.push(cond);
     }
-    return this.conditionObject(entries, scope);
+    return this.conditionObject(entries, scope, ctx);
   }
 
   /** A condition object: a helper when it is a check on the session that repeats (`mine`). */
-  private conditionObject(entries: [string, Frag][], scope: Scope): Frag {
+  private conditionObject(entries: [string, Frag][], scope: Scope, ctx?: RuleCtx): Frag {
+    // At a `readHistory` rule's top, an object of only `now` / `past` keys
+    // reads as the `{ now, past }` form: a condition on such columns goes
+    // in the form's `now`, where it reads as columns.
+    if (
+      ctx?.history &&
+      !ctx.inNow &&
+      !scope.inExists &&
+      entries.every(([key]) => key === "now" || key === "past")
+    )
+      return objectFrag([["now", this.conditionObject(entries, scope)]]);
     const frag = objectFrag(entries);
     frag.hint = frag.label = conditionHint(entries);
     if (scope.inExists || entries.length !== 1) return frag;
@@ -698,6 +725,10 @@ class Printer {
           ast.items.map((i) => this.expr(i, ctx, scope)),
         );
       case "and": {
+        const withPast = scope.inExists
+          ? undefined
+          : this.withPast(ast.items, ctx, (i, now) => this.expr(ast.items[i]!, now, scope));
+        if (withPast) return withPast;
         const merged = this.mergeConditions(ast.items, ctx, scope);
         if (merged) return merged;
         return this.combinator(
@@ -736,14 +767,55 @@ class Printer {
       }
       case "call":
         throw new Unprintable("", "`defs` calls are not part of the alpha.66 format");
+      case "currentAccess":
+      case "historicalAccess": {
+        if (!ctx.history || scope.inExists)
+          throw new Unprintable("", "history helpers belong only in `readHistory`");
+        const name = ast.kind === "currentAccess" ? "hasCurrentAccess" : "hasHistoricalAccess";
+        this.tools.add(name);
+        return lit(`${name}()`, ast.kind);
+      }
+      case "past":
+        if (!ctx.history || scope.inExists)
+          throw new Unprintable("", "`past(…)` belongs only in `readHistory`");
+        return this.nowPast(undefined, ast, ctx);
       default: {
         const cond = this.condition(ast, ctx, scope);
-        if (cond) return this.conditionObject([cond], scope);
+        if (cond) return this.conditionObject([cond], scope, ctx);
         const session = this.sessionComparison(ast, ctx, scope);
         if (session) return session;
         throw new Unprintable("", "a comparison the DSL has no condition for");
       }
     }
+  }
+
+  /** In `readHistory`, `allOf` with one `past(…)` item: `{ now: <the rest>, past }`. */
+  private withPast(
+    items: (Ast | undefined)[],
+    ctx: RuleCtx,
+    print: (index: number, now: RuleCtx) => Frag,
+  ): Frag | undefined {
+    const pasts = items.filter((item) => item?.kind === "past");
+    if (!ctx.history || pasts.length !== 1) return undefined;
+    const at = items.indexOf(pasts[0]);
+    const now = { ...ctx, inNow: true };
+    const rest = items.flatMap((_, i) => (i === at ? [] : [print(i, now)]));
+    const side = rest.length === 1 ? rest[0]! : this.combinator("allOf", rest);
+    return this.nowPast(side, pasts[0] as Extract<Ast, { kind: "past" }>, ctx);
+  }
+
+  /** `readHistory`'s `{ now, past }`: `now` over current state, `past` at the version's time. */
+  private nowPast(now: Frag | undefined, past: Extract<Ast, { kind: "past" }>, ctx: RuleCtx): Frag {
+    const inner = this.expr(past.inner, { ...ctx, history: false }, { table: ctx.table });
+    const entries: [string, Frag][] = now
+      ? [
+          ["now", now],
+          ["past", inner],
+        ]
+      : [["past", inner]];
+    const frag = objectFrag(entries);
+    frag.hint = frag.label = now ? "nowAndThen" : "atTheTime";
+    return frag;
   }
 
   /** The checked row itself, as an argument (for its relations). */

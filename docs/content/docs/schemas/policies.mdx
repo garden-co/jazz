@@ -127,15 +127,17 @@ Only backends read `jazz.permissions.json`: `createJazz({ app, permissions })` t
 `{}` grants nothing, so every operation on that table is denied. A table's rules are its
 operations:
 
-| Key                     | Checks                                                                |
-| ----------------------- | --------------------------------------------------------------------- |
-| `read`                  | Rows a session may read                                               |
-| `insert`                | Rows a session may create                                             |
-| `update`                | Rows a session may change, checked before and after the change        |
-| `updateIf` / `updateTo` | An update with different checks before and after it (always together) |
-| `delete`                | Rows a session may delete                                             |
+| Key                     | Checks                                                                                         |
+| ----------------------- | ---------------------------------------------------------------------------------------------- |
+| `read`                  | Rows a session may read                                                                        |
+| `insert`                | Rows a session may create                                                                      |
+| `update`                | Rows a session may change, checked before and after the change                                 |
+| `updateIf` / `updateTo` | An update with different checks before and after it (always together)                          |
+| `delete`                | Rows a session may delete                                                                      |
+| `readHistory`           | Past versions a session may read (optional; see [History access](#history-access-readhistory)) |
 
-An operation without a key is denied. Each rule is one of:
+An operation without a key is denied, except `readHistory`: without it, history follows `read`.
+Each rule is one of:
 
 - a condition such as `{ owner_id: session.user }`, which applies to the row being checked;
 - `true` or `false`;
@@ -906,6 +908,81 @@ export const permissions = definePermissions({
 comparisons of one object become one `exists` on the same table: while the update is checked, the
 stored row is still the old version, also inside a transaction that wrote the row before. `old`
 can't be used inside another `exists`, and TypeScript rejects it there.
+
+### History access (`readHistory`)
+
+`readHistory` decides who may read a table's past versions through
+[`$history`](/docs/reading/history). Without it, anyone who can read the current row can read
+all of its history.
+
+| Form                                               | Who reads a past version                                      |
+| -------------------------------------------------- | ------------------------------------------------------------- |
+| `hasCurrentAccess()`                               | Anyone who can read the row now (the same as leaving it out)  |
+| `allOf(hasCurrentAccess(), hasHistoricalAccess())` | Anyone who can read the row now and could read it at the time |
+| `{ now: X }`                                       | Anyone for whom `X` holds now                                 |
+| `{ now: X, past: Y }`                              | Anyone for whom `X` holds now and `Y` held at the time        |
+| `false`                                            | Nobody                                                        |
+| `true`                                             | Everyone, even without read access to the row (deploy warns)  |
+
+`hasCurrentAccess()` is the table's own `read` rule, checked now. `hasHistoricalAccess()` is the
+same rule at the version's time, and `past: Y` checks `Y` there: it passes if it holds at either
+end of the time the version was current (when it was written, or just before it was replaced, or
+now if it is still current). Both helpers follow `read`: change `read` and history follows. They
+combine with `allOf` and `anyOf`:
+
+```ts title="schema.ts"
+export const permissions = definePermissions({
+  documents: {
+    read: { teamId: isIn(session.claims.teams) },
+    // Members see what they could see at the time; current admins see everything.
+    readHistory: anyOf(allOf(hasCurrentAccess(), hasHistoricalAccess()), {
+      now: { role: "admin" },
+    }),
+  },
+});
+```
+
+```json title="jazz.permissions.json"
+"readHistory": {
+  "anyOf": [
+    { "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] },
+    "role = 'admin'"
+  ]
+}
+```
+
+#### Every rule needs a current check
+
+Every way a `readHistory` rule can pass must include a check of current state: a `now`
+condition or `hasCurrentAccess()`. Losing what that check requires then hides the history at
+once: with `hasCurrentAccess()`, losing read access to the row; with `{ now: { role: "admin" } }`,
+losing the admin role (even if the row itself stays readable).
+Deploy (and `jazz-tools generate`) refuses a rule that can pass on the past alone:
+
+| Refused                                            | Allowed                                                  |
+| -------------------------------------------------- | -------------------------------------------------------- |
+| `{ past: X }`                                      | `{ now: X }`                                             |
+| `hasHistoricalAccess()`                            | `{ now: X, past: Y }`                                    |
+| `anyOf(hasCurrentAccess(), hasHistoricalAccess())` | `allOf(hasCurrentAccess(), hasHistoricalAccess())`       |
+| `{ now: true, past: X }`                           | `anyOf(hasCurrentAccess(), { now: admin, past: admin })` |
+
+`readHistory: true` also gets a deploy warning unless `read` is `true`: it makes the table's
+history public, including versions of rows the reader can't read now.
+
+`hasCurrentAccess()`, `hasHistoricalAccess()`, `now` and `past` belong only in `readHistory`.
+TypeScript rejects them in other rules, inside `exists`, under `not`, and nested inside `past`.
+There is no `allowedTo.readHistory`. In `readHistory`, an object whose only keys are `now` and
+`past` is this form; on a table with a `now` or `past` column, compare it with
+`eq(row.now, …)` instead.
+
+<Callout type="info" title="History without current access">
+  To read history for someone without current access to the row (an audit log, a compliance export,
+  or a former member's own records), read it from your backend with backend authority and expose
+  only what that user should see through your own endpoint. See [Policy enforcement and request
+  context](#policy-enforcement-and-request-context), [Main
+  Backend](/docs/setup/deployment/own-server) and the [backend example on the History
+  page](/docs/reading/history#permissions).
+</Callout>
 
 ## Relation queries
 

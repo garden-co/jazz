@@ -7866,21 +7866,65 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(plan.join(" | "))
     }
 
+    /// Whether `author` passes `table`'s history rule (SPEC 7.6) for the
+    /// superseded version of `row` at `at`: the rule `history.<table>`
+    /// reads compile, on the current row (`a`) and that version in the
+    /// table's `__h` (`v`). No such version here fails closed.
+    pub(crate) async fn check_history_rule(
+        &self,
+        schema: &Schema,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        at: sync::Pos,
+        author: AuthorSubject,
+    ) -> Result<bool, Error> {
+        let session = self.session(author);
+        let binding = BTreeMap::new();
+        let claims = Session::default();
+        let mut ctx = Ctx::new(schema, None, &claims, &binding)
+            .with_cut(None, false)
+            .with_namespace(self.identity_namespace(schema.policy_schema()).await?);
+        let condition = ctx.history_policy(table, "a", "v", &session)?;
+        let source = ctx.source(table)?;
+        let mut params = ctx.params;
+        params.push(Sql::Blob(row.0.as_bytes().to_vec()));
+        params.push(Sql::Blob(key.to_vec()));
+        params.push(Sql::Integer(at.t()));
+        let n = params.len();
+        let sql = format!(
+            "SELECT COALESCE({condition}, 0) FROM {source} AS a JOIN {} AS v \
+             ON v.id = a.id AND v._branch = a._branch \
+             WHERE a.id = ?{} AND a._branch = ?{} AND v._clock = ?{n}",
+            quote(&format!("{}__h", table.stored)),
+            n - 2,
+            n - 1,
+        );
+        let value: Option<i64> = self
+            .conn
+            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(value.is_some_and(|value| value != 0))
+    }
+
     /// [`Store::holds`] for `row` as of `cut`: the row under check and
-    /// the policy's other rows are each read as of `cut`.
+    /// the policy's other rows are each read as of `cut` (as they stand,
+    /// without one).
     async fn holds_as_of(
         &self,
         schema: &Schema,
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        cut: Cut,
+        cut: Option<Cut>,
         policy: impl FnOnce(&mut Ctx<'_>) -> Result<String, Error>,
     ) -> Result<bool, Error> {
         let binding = BTreeMap::new();
         let claims = Session::default();
         let mut ctx = Ctx::new(schema, None, &claims, &binding)
-            .with_cut(Some(cut), false)
+            .with_cut(cut, false)
             .with_namespace(self.identity_namespace(schema.policy_schema()).await?);
         let condition = policy(&mut ctx)?;
         let source = ctx.source(table)?;
@@ -7925,7 +7969,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             },
             None => Cut::at(at.0),
         };
-        self.holds_as_of(schema, table, row, key, cut, |ctx| {
+        self.holds_as_of(schema, table, row, key, Some(cut), |ctx| {
             ctx.operation_policy(table, operation, "a", &session)
         })
         .await
@@ -8743,7 +8787,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
         };
-        self.holds_as_of(active_schema, table, row, key, cut, policy)
+        self.holds_as_of(active_schema, table, row, key, Some(cut), policy)
             .await
             .map(Some)
     }

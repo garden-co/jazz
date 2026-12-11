@@ -1,0 +1,1276 @@
+//! History rules (`readHistory`, SPEC 7.6, INV-RLS-27): which versions of
+//! a row `history.<table>` lists, and to whom. The rule is evaluated by
+//! the authority on the current row (and, for `past`, at an end of the
+//! version's span), in place of the current row's read policy; reading the
+//! current row is unchanged.
+
+use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
+
+use std::collections::BTreeMap;
+
+use jazz::db::{CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, block_on};
+use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::query::{OrderDirection, Query, col, eq, lit};
+use jazz::records::Value;
+use jazz::schema::JazzSchema;
+use jazz::tools::{
+    CmpOp, ColumnType, HistoryPolicy, PolicyExpr, PolicyValue, SchemaBuilder, TablePolicies,
+    TableSchemaBuilder,
+};
+
+use common::compile_schema;
+
+const NODE: [u8; 16] = [0x11; 16];
+
+fn alice() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xa1; 16])
+}
+
+fn bob() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xb0; 16])
+}
+
+fn subject(author: AuthorSubject) -> String {
+    author.principal_parts().1
+}
+
+/// `column = session.identity.subject`.
+fn is_me(column: &str) -> PolicyExpr {
+    PolicyExpr::eq_session(column, vec!["identity".into(), "subject".into()])
+}
+
+/// Notes with an owner and a reviewer: the owner and the reviewer read a
+/// note; anyone writes; `history` is the history rule.
+fn notes_schema(history: HistoryPolicy) -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("owner", ColumnType::Text)
+                    .column("reviewer", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::Or(vec![is_me("owner"), is_me("reviewer")]))
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_history(history),
+                    ),
+            )
+            .build(),
+    )
+}
+
+fn open(schema: JazzSchema) -> Db {
+    block_on(Db::open(DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes(NODE),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap()
+}
+
+fn note() -> RowUuid {
+    RowUuid::from_bytes([1; 16])
+}
+
+fn cells(
+    owner: AuthorSubject,
+    reviewer: Option<AuthorSubject>,
+    title: &str,
+) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("owner".to_owned(), Value::String(subject(owner))),
+        (
+            "reviewer".to_owned(),
+            Value::String(reviewer.map_or(String::new(), subject)),
+        ),
+        ("title".to_owned(), Value::String(title.to_owned())),
+    ])
+}
+
+/// The note's versions, oldest first: `(owner, reviewer, title)` per step.
+fn write_versions(db: &Db, steps: &[(AuthorSubject, Option<AuthorSubject>, &str)]) {
+    let mut steps = steps.iter();
+    let (owner, reviewer, title) = steps.next().unwrap();
+    block_on(db.insert(
+        "notes",
+        cells(*owner, *reviewer, title),
+        jazz::db::InsertOptions {
+            row_id: Some(note()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    for (owner, reviewer, title) in steps {
+        block_on(db.update(
+            "notes",
+            note(),
+            cells(*owner, *reviewer, title),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+}
+
+fn titles(rows: &[CurrentRow]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            match row
+                .cells()
+                .find(|(cell, _)| *cell == "title")
+                .and_then(|(_, value)| value.cloned())
+            {
+                Some(Value::String(text)) => text,
+                other => panic!("title {other:?}"),
+            }
+        })
+        .collect()
+}
+
+fn history_of(id: RowUuid) -> Query {
+    Query::from("history.notes")
+        .filter(eq(col("id"), lit(Value::Uuid(id.0))))
+        .order_by("$acceptedAt", OrderDirection::Asc)
+}
+
+/// `who`'s history of the note, as the authority lists it.
+fn history(db: &Db, who: AuthorSubject) -> Result<Vec<String>, String> {
+    let prepared = db.prepare_query(&history_of(note())).unwrap();
+    block_on(db.all_for_identity(&prepared, ReadOpts::default(), who))
+        .map(|rows| titles(&rows))
+        .map_err(|error| error.message)
+}
+
+/// `who`'s read of the note as it stands.
+fn current(db: &Db, who: AuthorSubject) -> Vec<String> {
+    let query = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    let prepared = db.prepare_query(&query).unwrap();
+    titles(&block_on(db.all_for_identity(&prepared, ReadOpts::default(), who)).unwrap())
+}
+
+/// `readHistory: false`: Alice owns the note throughout, yet lists none of
+/// its versions, the current one included; she still reads the note.
+#[test]
+fn no_history_hides_every_version_but_not_the_current_row() {
+    let db = open(notes_schema(HistoryPolicy::None));
+    write_versions(&db, &[(alice(), None, "draft"), (alice(), None, "final")]);
+    assert_eq!(history(&db, alice()).unwrap(), Vec::<String>::new());
+    assert_eq!(current(&db, alice()), ["final"]);
+}
+
+/// `readHistory: true`: Alice gave the note to Bob, so she can't read it
+/// now, but she lists all its versions, his included.
+#[test]
+fn all_history_lists_versions_of_a_row_the_reader_cannot_read_now() {
+    let db = open(notes_schema(HistoryPolicy::All));
+    write_versions(&db, &[(alice(), None, "mine"), (bob(), None, "his")]);
+    assert!(current(&db, alice()).is_empty());
+    assert_eq!(history(&db, alice()).unwrap(), ["mine", "his"]);
+}
+
+/// `readHistory: { now: { reviewer: me } }`: the current reviewer, Bob,
+/// lists every version, from before he was reviewer too; the owner,
+/// Alice, reads the note but lists none of its history.
+///
+/// ```text
+/// v1 owner alice              v2 owner alice, reviewer bob
+///                                   bob ──history──► v1, v2
+///                                   alice ──history──► (none)
+/// ```
+#[test]
+fn a_now_rule_shows_all_history_to_whoever_passes_it_now() {
+    let db = open(notes_schema(HistoryPolicy::Rule(is_me("reviewer"))));
+    write_versions(
+        &db,
+        &[
+            (alice(), None, "draft"),
+            (alice(), Some(bob()), "for review"),
+        ],
+    );
+    assert_eq!(history(&db, bob()).unwrap(), ["draft", "for review"]);
+    assert_eq!(current(&db, alice()), ["for review"]);
+    assert_eq!(history(&db, alice()).unwrap(), Vec::<String>::new());
+}
+
+/// `readHistory: hasCurrentAccess()` lists what an omitted rule lists
+/// today: every version to whoever reads the note now (Bob, given it
+/// last), none to whoever doesn't (Alice, its first owner).
+#[test]
+fn has_current_access_follows_the_current_rows_read_policy() {
+    for history_rule in [
+        HistoryPolicy::Omitted,
+        HistoryPolicy::Rule(PolicyExpr::SelfRead),
+    ] {
+        let db = open(notes_schema(history_rule.clone()));
+        write_versions(&db, &[(alice(), None, "hers"), (bob(), None, "his")]);
+        assert_eq!(
+            history(&db, bob()).unwrap(),
+            ["hers", "his"],
+            "{history_rule:?}"
+        );
+        assert_eq!(
+            history(&db, alice()).unwrap(),
+            Vec::<String>::new(),
+            "{history_rule:?}"
+        );
+    }
+}
+
+/// Current-state checks compose: `allOf(hasCurrentAccess(), anyOf({
+/// owner: me }, { reviewer: me }))` lists history to the owner, Alice, and
+/// the reviewer, Bob, and to no one else.
+#[test]
+fn now_rules_compose_with_any_of_and_all_of() {
+    let rule = PolicyExpr::And(vec![
+        PolicyExpr::SelfRead,
+        PolicyExpr::Or(vec![is_me("owner"), is_me("reviewer")]),
+    ]);
+    let db = open(notes_schema(HistoryPolicy::Rule(rule)));
+    write_versions(
+        &db,
+        &[(alice(), None, "draft"), (alice(), Some(bob()), "review")],
+    );
+    assert_eq!(history(&db, alice()).unwrap(), ["draft", "review"]);
+    assert_eq!(history(&db, bob()).unwrap(), ["draft", "review"]);
+    let mallory = AuthorSubject::for_test_bytes([0x66; 16]);
+    assert_eq!(history(&db, mallory).unwrap(), Vec::<String>::new());
+}
+
+/// The system identity reads every version under every rule (INV-RLS-2).
+#[test]
+fn the_system_identity_reads_all_history_under_every_rule() {
+    for history_rule in [HistoryPolicy::None, HistoryPolicy::Rule(is_me("reviewer"))] {
+        let db = open(notes_schema(history_rule));
+        write_versions(&db, &[(alice(), None, "one"), (bob(), None, "two")]);
+        let prepared = db.prepare_query(&history_of(note())).unwrap();
+        let rows = block_on(db.all(&prepared, ReadOpts::default())).unwrap();
+        assert_eq!(titles(&rows), ["one", "two"]);
+    }
+}
+
+// ---- past: membership granted and revoked over a document's history ----
+
+fn carol() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xca; 16])
+}
+
+/// A member row of `docs` for me: `exists members where doc = this.id
+/// and account = me` (and `role = 'admin'` when `admin`).
+fn member_of_doc(admin: bool) -> PolicyExpr {
+    let mut condition = vec![
+        PolicyExpr::Cmp {
+            column: "doc".to_owned(),
+            op: CmpOp::Eq,
+            value: PolicyValue::SessionRef(vec!["__jazz_outer_row".to_owned(), "id".to_owned()]),
+        },
+        is_me("account"),
+    ];
+    if admin {
+        condition.push(PolicyExpr::eq_literal(
+            "role",
+            jazz::tools::Value::Text("admin".into()),
+        ));
+    }
+    PolicyExpr::Exists {
+        table: "members".to_owned(),
+        condition: Box::new(PolicyExpr::And(condition)),
+    }
+}
+
+/// Documents members read, and their members, readable by all.
+fn docs_schema(history: HistoryPolicy) -> JazzSchema {
+    let writable = || {
+        TablePolicies::new()
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+            .with_delete(PolicyExpr::True)
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("docs")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        writable()
+                            .with_select(member_of_doc(false))
+                            .with_history(history),
+                    ),
+            )
+            .table(
+                TableSchemaBuilder::new("members")
+                    .fk_column("doc", "docs")
+                    .column("account", ColumnType::Text)
+                    .column("role", ColumnType::Text)
+                    .policies(writable().with_select(PolicyExpr::True)),
+            )
+            .build(),
+    )
+}
+
+/// One shared document and its membership, written step by step.
+struct Doc {
+    db: Db,
+}
+
+impl Doc {
+    fn new(history: HistoryPolicy) -> Self {
+        Self {
+            db: open(docs_schema(history)),
+        }
+    }
+
+    fn write(&self, title: &str) {
+        let cells = BTreeMap::from([("title".to_owned(), Value::String(title.to_owned()))]);
+        let exists = !block_on(
+            self.db.all(
+                &self
+                    .db
+                    .prepare_query(
+                        &Query::from("docs").filter(eq(col("id"), lit(Value::Uuid(note().0)))),
+                    )
+                    .unwrap(),
+                ReadOpts::default(),
+            ),
+        )
+        .unwrap()
+        .is_empty();
+        if exists {
+            block_on(self.db.update("docs", note(), cells, Default::default())).unwrap();
+        } else {
+            block_on(self.db.insert(
+                "docs",
+                cells,
+                jazz::db::InsertOptions {
+                    row_id: Some(note()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+    }
+
+    fn member_row(who: AuthorSubject) -> RowUuid {
+        RowUuid::from_bytes([who.principal_parts().1.as_bytes()[0] ^ 0x5a; 16])
+    }
+
+    /// Make `who` a member with `role`, or change their role.
+    fn grant(&self, who: AuthorSubject, role: &str) {
+        let cells = BTreeMap::from([
+            ("doc".to_owned(), Value::Uuid(note().0)),
+            ("account".to_owned(), Value::String(subject(who))),
+            ("role".to_owned(), Value::String(role.to_owned())),
+        ]);
+        let row = Self::member_row(who);
+        if block_on(
+            self.db
+                .update("members", row, cells.clone(), Default::default()),
+        )
+        .is_ok()
+        {
+            return;
+        }
+        let inserted = block_on(self.db.insert(
+            "members",
+            cells.clone(),
+            jazz::db::InsertOptions {
+                row_id: Some(row),
+                ..Default::default()
+            },
+        ));
+        if inserted.is_err() {
+            // A member removed earlier comes back.
+            block_on(
+                self.db
+                    .restore("members", row, Some(cells), Default::default()),
+            )
+            .unwrap();
+        }
+    }
+
+    fn revoke(&self, who: AuthorSubject) {
+        block_on(
+            self.db
+                .delete("members", Self::member_row(who), Default::default()),
+        )
+        .unwrap();
+    }
+
+    fn history(&self, who: AuthorSubject) -> Vec<String> {
+        let query = Query::from("history.docs")
+            .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+            .order_by("$acceptedAt", OrderDirection::Asc);
+        let prepared = self.db.prepare_query(&query).unwrap();
+        titles(
+            &block_on(
+                self.db
+                    .all_for_identity(&prepared, ReadOpts::default(), who),
+            )
+            .unwrap(),
+        )
+    }
+}
+
+/// `allOf(hasCurrentAccess(), hasHistoricalAccess())`: Alice, a member
+/// throughout, lists every version. Bob joined while v2 was current: he
+/// lists v2 and v3 but not v1, superseded before he joined. Under
+/// `hasCurrentAccess()` alone he lists all three.
+///
+/// ```text
+/// alice joins ── v1 ── v2 ── bob joins ── v3
+///                 ✗     ✓                  ✓    (bob, current and historical)
+///                 ✓     ✓                  ✓    (bob, current only)
+/// ```
+#[test]
+fn has_historical_access_hides_versions_superseded_before_a_grant() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    doc.write("v3");
+    assert_eq!(doc.history(alice()), ["v1", "v2", "v3"]);
+    assert_eq!(doc.history(bob()), ["v2", "v3"]);
+
+    let doc = Doc::new(HistoryPolicy::Rule(PolicyExpr::SelfRead));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    doc.write("v3");
+    assert_eq!(doc.history(bob()), ["v1", "v2", "v3"]);
+}
+
+/// Losing current access hides every version, whatever was readable at
+/// the time: Alice, removed, lists nothing.
+#[test]
+fn has_historical_access_still_needs_current_access() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.grant(bob(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.revoke(alice());
+    assert!(doc.history(alice()).is_empty());
+    assert_eq!(doc.history(bob()), ["v1", "v2"]);
+}
+
+/// Only the ends of a version's span count (SPEC 19.9): Carol was a
+/// member for a while in the middle of v1's span, not at either end, so
+/// v1 stays hidden from her once she rejoins.
+///
+/// ```text
+/// v1 ── carol joins ── carol leaves ── v2 ── carol joins
+/// ✗ (neither end)                       ✓ (current)
+/// ```
+#[test]
+fn a_grant_that_came_and_went_within_a_span_is_not_seen() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.write("v1");
+    doc.grant(carol(), "editor");
+    doc.revoke(carol());
+    doc.write("v2");
+    doc.grant(carol(), "editor");
+    assert_eq!(doc.history(carol()), ["v2"]);
+}
+
+/// `{ now: admin, past: admin }`: admins who were admins at the time.
+/// Bob was an admin for v1 and v2, then demoted; Carol was promoted while
+/// v2 was current. Now Bob is promoted again: he lists v1 and v2 (admin
+/// then) and v3 (current, admin now). Carol, an editor now, lists nothing.
+#[test]
+fn now_and_past_admins_list_the_versions_they_administered() {
+    let admin = member_of_doc(true);
+    let doc = Doc::new(HistoryPolicy::Rule(HistoryPolicy::now_past(
+        Some(admin.clone()),
+        Some(admin),
+    )));
+    doc.grant(bob(), "admin");
+    doc.grant(carol(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(carol(), "admin");
+    doc.grant(bob(), "editor");
+    doc.write("v3");
+    doc.grant(bob(), "admin");
+    doc.grant(carol(), "editor");
+    assert_eq!(doc.history(bob()), ["v1", "v2", "v3"]);
+    assert!(doc.history(carol()).is_empty());
+    doc.grant(carol(), "admin");
+    // Carol was an admin at the end of v2's span, and is one now (v3).
+    assert_eq!(doc.history(carol()), ["v2", "v3"]);
+}
+
+/// `anyOf(hasCurrentAccess(), { now: admin, past: admin })`: members list
+/// every version (hasCurrentAccess), and so do admins; a rule that mixes
+/// current and past checks under `anyOf` passes either way.
+#[test]
+fn any_of_mixes_current_and_past_checks() {
+    let admin = member_of_doc(true);
+    let rule = PolicyExpr::Or(vec![
+        PolicyExpr::SelfRead,
+        HistoryPolicy::now_past(Some(admin.clone()), Some(admin)),
+    ]);
+    let doc = Doc::new(HistoryPolicy::Rule(rule));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    assert_eq!(doc.history(bob()), ["v1", "v2"]);
+    let mallory = AuthorSubject::for_test_bytes([0x66; 16]);
+    assert!(doc.history(mallory).is_empty());
+}
+
+/// A rule with `past` reads the membership table through a cut per
+/// version, by the policy's correlated keys: never a scan of every
+/// member of every document (#4298).
+#[test]
+fn past_reads_its_evidence_by_key() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    let query = Query::from("history.docs").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    let prepared = doc.db.prepare_query(&query).unwrap();
+    let (_, plan) = block_on(doc.db.explain_query_plan(&prepared, Some(alice()))).unwrap();
+    assert!(!plan.contains("SCAN members"), "{plan}");
+}
+
+/// A deleted document hides its history unless the read includes deleted
+/// rows; with them, `past` judges each version by its span as before.
+#[test]
+fn past_rules_apply_to_a_deleted_rows_history_when_deleted_rows_are_read() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    block_on(doc.db.delete("docs", note(), Default::default())).unwrap();
+    let deleted = ReadOpts {
+        read_view: jazz::protocol::ReadViewSpec {
+            include_deleted: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let query = Query::from("history.docs")
+        .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+        .order_by("$acceptedAt", OrderDirection::Asc);
+    let prepared = doc.db.prepare_query(&query).unwrap();
+    let read = |who: AuthorSubject, opts: ReadOpts| {
+        titles(&block_on(doc.db.all_for_identity(&prepared, opts, who)).unwrap())
+    };
+    assert!(read(alice(), ReadOpts::default()).is_empty());
+    assert_eq!(read(alice(), deleted.clone()), ["v1", "v2"]);
+    // Bob joined while v2 was current, before the delete superseded it.
+    assert_eq!(read(bob(), deleted), ["v2"]);
+}
+
+// ---- subscriptions follow the rule ----
+
+/// Every delta a subscription has ready: titles added and how many rows
+/// were removed.
+fn drain(subscription: &mut jazz::db::SubscriptionStream) -> (Vec<String>, usize) {
+    let mut added = Vec::new();
+    let mut removed = 0;
+    while let Some(event) = subscription.try_next_event() {
+        if let jazz::db::SubscriptionEvent::Delta {
+            added: rows,
+            removed: gone,
+            ..
+        } = event
+        {
+            let rows: Vec<CurrentRow> = rows.iter().map(|row| (**row).clone()).collect();
+            added.extend(titles(&rows));
+            removed += gone.len();
+        }
+    }
+    (added, removed)
+}
+
+/// `readHistory: true`: Alice subscribes to the history of a note she
+/// gave Bob. His later versions reach her, though the read policy alone
+/// (owner or reviewer is Alice) would never let a change of his note wake
+/// her subscription.
+#[test]
+fn a_history_subscription_under_all_follows_rows_the_reader_cannot_read() {
+    let db = open(notes_schema(HistoryPolicy::All));
+    write_versions(&db, &[(alice(), None, "mine"), (bob(), None, "his")]);
+    let prepared = db.prepare_query(&history_of(note())).unwrap();
+    let mut subscription =
+        block_on(db.subscribe_for_identity(&prepared, ReadOpts::default(), alice())).unwrap();
+    assert_eq!(
+        drain(&mut subscription),
+        (vec!["mine".into(), "his".into()], 0)
+    );
+    block_on(db.update(
+        "notes",
+        note(),
+        cells(bob(), None, "his, again"),
+        Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(drain(&mut subscription), (vec!["his, again".into()], 0));
+}
+
+/// Losing what a rule checks of current state retracts every version from
+/// a history subscription, under a `now` rule and under the default
+/// shape alike: Bob's membership ends, and the document's history leaves
+/// his result.
+///
+/// ```text
+/// bob ──subscribe──► v1, v2
+/// revoke(bob) ─────► −v1, −v2
+/// ```
+#[test]
+fn revoking_current_access_retracts_history_under_every_rule() {
+    for rule in [
+        PolicyExpr::SelfRead,
+        member_of_doc(false),
+        HistoryPolicy::current_and_historical_access(),
+    ] {
+        let doc = Doc::new(HistoryPolicy::Rule(rule.clone()));
+        doc.grant(bob(), "editor");
+        doc.write("v1");
+        doc.write("v2");
+        let query = Query::from("history.docs")
+            .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+            .order_by("$acceptedAt", OrderDirection::Asc);
+        let prepared = doc.db.prepare_query(&query).unwrap();
+        let mut subscription = block_on(doc.db.subscribe_for_identity(
+            &prepared,
+            ReadOpts::default(),
+            bob(),
+        ))
+        .unwrap();
+        assert_eq!(
+            drain(&mut subscription),
+            (vec!["v1".into(), "v2".into()], 0),
+            "{rule:?}"
+        );
+        doc.revoke(bob());
+        assert_eq!(drain(&mut subscription), (vec![], 2), "{rule:?}");
+    }
+}
+
+/// A grant that makes a superseded version readable at the time is
+/// history: Carol, made an admin, now lists the versions she administered
+/// under `{ now: admin, past: admin }`, as they enter her subscription.
+#[test]
+fn a_history_subscription_follows_now_and_past_checks() {
+    let admin = member_of_doc(true);
+    let doc = Doc::new(HistoryPolicy::Rule(HistoryPolicy::now_past(
+        Some(admin.clone()),
+        Some(admin),
+    )));
+    doc.grant(carol(), "admin");
+    doc.write("v1");
+    doc.grant(carol(), "editor");
+    doc.write("v2");
+    let query = Query::from("history.docs")
+        .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+        .order_by("$acceptedAt", OrderDirection::Asc);
+    let prepared = doc.db.prepare_query(&query).unwrap();
+    let mut subscription = block_on(doc.db.subscribe_for_identity(
+        &prepared,
+        ReadOpts::default(),
+        carol(),
+    ))
+    .unwrap();
+    assert_eq!(drain(&mut subscription), (vec![], 0));
+    doc.grant(carol(), "admin");
+    // v1: admin at its own position. v2: current, and she is admin now.
+    assert_eq!(
+        drain(&mut subscription),
+        (vec!["v1".into(), "v2".into()], 0)
+    );
+}
+
+// ---- clients: the authority decides what a replica receives ----
+
+const SERVER_NODE: [u8; 16] = [0x01; 16];
+
+/// A server, and a client for `who` connected to it.
+fn synced(schema: JazzSchema, who: AuthorSubject) -> (Db, Db) {
+    let server = block_on(Db::open(DbConfig::new(
+        schema.clone(),
+        DbIdentity {
+            node: NodeUuid::from_bytes(SERVER_NODE),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    let client = block_on(Db::open(DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes([0x02; 16]),
+            author: who,
+        },
+    )))
+    .unwrap();
+    let (client_side, server_side) = jazz::db::duplex();
+    std::mem::forget(block_on(client.connect_upstream(client_side)));
+    server.accept_subscriber(server_side, who).unwrap();
+    block_on(client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    (server, client)
+}
+
+fn pump(server: &Db, client: &Db) {
+    for _ in 0..4 {
+        block_on(client.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    block_on(client.tick()).unwrap();
+}
+
+/// A client's remote read of `query`, ticking both while it waits.
+fn remote_read(server: &Db, client: &Db, query: &Query) -> Vec<String> {
+    use std::future::Future;
+    let bytes = postcard::to_allocvec(query).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::Remote,
+        ..Default::default()
+    };
+    let read = client.all_serialized_query(&bytes, opts, None, None, None);
+    let mut read = std::pin::pin!(read);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..50 {
+        if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            return match result.unwrap() {
+                jazz::db::SerializedReadResult::Rows(rows) => titles(&rows),
+                other => panic!("{other:?}"),
+            };
+        }
+        block_on(server.tick()).unwrap();
+        block_on(client.tick()).unwrap();
+    }
+    panic!("the read did not complete");
+}
+
+/// Alice's client reads the history of a note she gave Bob: under
+/// `readHistory: true` the server sends every version, under `false`
+/// none, under the omitted rule none (she can't read the note now).
+#[test]
+fn a_remote_history_read_gets_what_the_rule_allows() {
+    for (rule, expected) in [
+        (HistoryPolicy::All, vec!["mine", "his"]),
+        (HistoryPolicy::None, vec![]),
+        (HistoryPolicy::Omitted, vec![]),
+    ] {
+        let (server, client) = synced(notes_schema(rule.clone()), alice());
+        write_versions(&server, &[(alice(), None, "mine"), (bob(), None, "his")]);
+        pump(&server, &client);
+        assert_eq!(
+            remote_read(&server, &client, &history_of(note())),
+            expected,
+            "{rule:?}"
+        );
+    }
+}
+
+/// Bob joined a document while v2 was current. Under the default shape
+/// his client's history subscription receives v2 and v3, never v1; Alice's
+/// receives all three.
+#[test]
+fn a_local_first_history_subscription_receives_only_versions_past_allows() {
+    let schema = docs_schema(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    for (who, expected) in [(alice(), vec!["v1", "v2", "v3"]), (bob(), vec!["v2", "v3"])] {
+        let (server, client) = synced(schema.clone(), who);
+        let doc = Doc { db: server };
+        doc.grant(alice(), "editor");
+        doc.write("v1");
+        doc.write("v2");
+        doc.grant(bob(), "editor");
+        doc.write("v3");
+        let query = Query::from("history.docs")
+            .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+            .order_by("$acceptedAt", OrderDirection::Asc);
+        let prepared = client.prepare_query(&query).unwrap();
+        let mut subscription = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+        pump(&doc.db, &client);
+        let (added, _) = drain(&mut subscription);
+        assert_eq!(added, expected);
+    }
+}
+
+// ---- deployment checks ----
+
+/// `docs` with `history` as its history rule and `read` as its read
+/// policy, checked as a deployment checks it.
+fn deploy(read: PolicyExpr, history: HistoryPolicy) -> Result<(), String> {
+    let mut schema = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("docs")
+                .column("title", ColumnType::Text)
+                .policies(
+                    TablePolicies::new()
+                        .with_select(read)
+                        .with_insert(PolicyExpr::True)
+                        .with_history(history),
+                ),
+        )
+        .table(
+            TableSchemaBuilder::new("members")
+                .fk_column("doc", "docs")
+                .column("account", ColumnType::Text)
+                .column("role", ColumnType::Text)
+                .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+        )
+        .build();
+    let _ = &mut schema;
+    jazz::schema::JazzSchema::new(&schema).map_err(|error| error.to_string())?;
+    jazz::tools::public_schema_convert::check_deployable_policies(&schema)
+        .map_err(|error| error.to_string())
+}
+
+fn past(expr: PolicyExpr) -> PolicyExpr {
+    PolicyExpr::AtVersion(Box::new(expr))
+}
+
+/// A history rule must check current state on every way it can pass
+/// (SPEC 7.6): the four refused shapes of the spec, and the four allowed.
+#[test]
+fn a_history_rule_without_a_current_check_is_refused() {
+    let admin = member_of_doc(true);
+    let has_historical = || past(PolicyExpr::SelfRead);
+    for refused in [
+        past(admin.clone()),
+        has_historical(),
+        PolicyExpr::Or(vec![PolicyExpr::SelfRead, has_historical()]),
+        PolicyExpr::And(vec![PolicyExpr::True, past(admin.clone())]),
+    ] {
+        let error = deploy(member_of_doc(false), HistoryPolicy::Rule(refused.clone()))
+            .expect_err("refused");
+        assert!(
+            error.contains("must check current access"),
+            "{refused:?}: {error}"
+        );
+        assert!(error.contains("$.docs.policies.history"), "{error}");
+    }
+    for allowed in [
+        admin.clone(),
+        HistoryPolicy::now_past(Some(admin.clone()), Some(admin.clone())),
+        HistoryPolicy::current_and_historical_access(),
+        PolicyExpr::Or(vec![
+            PolicyExpr::SelfRead,
+            HistoryPolicy::now_past(Some(admin.clone()), Some(admin.clone())),
+        ]),
+    ] {
+        deploy(member_of_doc(false), HistoryPolicy::Rule(allowed.clone()))
+            .unwrap_or_else(|error| panic!("{allowed:?}: {error}"));
+    }
+    for plain in [
+        HistoryPolicy::None,
+        HistoryPolicy::All,
+        HistoryPolicy::Omitted,
+    ] {
+        deploy(member_of_doc(false), plain).unwrap();
+    }
+}
+
+/// History is never a condition of a permission, and the history helpers
+/// belong to history rules only (SPEC 7.6, "No chaining").
+#[test]
+fn history_cannot_be_a_condition_of_a_permission() {
+    let reads_history = PolicyExpr::Exists {
+        table: "history.docs".to_owned(),
+        condition: Box::new(PolicyExpr::True),
+    };
+    for (read, history, refusal) in [
+        // A policy that reads a history table.
+        (
+            reads_history.clone(),
+            HistoryPolicy::Omitted,
+            "history.docs",
+        ),
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![PolicyExpr::SelfRead, reads_history])),
+            "history.docs",
+        ),
+        // The helpers outside a history rule.
+        (
+            PolicyExpr::SelfRead,
+            HistoryPolicy::Omitted,
+            "only allowed in a table's readHistory",
+        ),
+        (
+            past(PolicyExpr::True),
+            HistoryPolicy::Omitted,
+            "only allowed in a table's readHistory",
+        ),
+        // `past` inside `past`, and hasCurrentAccess() inside `past`.
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![
+                PolicyExpr::SelfRead,
+                past(past(PolicyExpr::SelfRead)),
+            ])),
+            "cannot hold another `past`",
+        ),
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![
+                PolicyExpr::SelfRead,
+                past(PolicyExpr::And(vec![
+                    PolicyExpr::SelfRead,
+                    member_of_doc(true),
+                ])),
+            ])),
+            "cannot hold hasCurrentAccess()",
+        ),
+        // `not` around a helper.
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![
+                member_of_doc(false),
+                PolicyExpr::Not(Box::new(past(PolicyExpr::SelfRead))),
+            ])),
+            "`not` cannot wrap",
+        ),
+    ] {
+        let error = deploy(read.clone(), history.clone()).expect_err("refused");
+        assert!(error.contains(refusal), "{read:?} / {history:?}: {error}");
+    }
+}
+
+/// A history rule's conditions are checked like a read policy's: a column
+/// the table doesn't have is refused where the schema compiles.
+#[test]
+fn a_history_rules_conditions_name_real_columns() {
+    let error = deploy(
+        member_of_doc(false),
+        HistoryPolicy::Rule(PolicyExpr::eq_literal(
+            "nope",
+            jazz::tools::Value::Text("x".into()),
+        )),
+    )
+    .expect_err("refused");
+    assert!(error.contains("policies.history"), "{error}");
+}
+
+// ---- past on branches ----
+
+/// A branched note, readable while `visibility = 'shared'`, with
+/// `history` as its history rule.
+fn branched_schema(history: HistoryPolicy) -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("visibility", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::eq_literal(
+                                "visibility",
+                                jazz::tools::Value::Text("shared".into()),
+                            ))
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_history(history),
+                    ),
+            )
+            .build(),
+    )
+}
+
+fn branch(n: u8) -> jazz::protocol::BranchSelector {
+    jazz::protocol::BranchSelector::new([(
+        "branch_id",
+        Value::Uuid(uuid::Uuid::from_bytes([n; 16])),
+    )])
+}
+
+/// `main` (branch 1) is shared throughout. A draft (branch 2) of the same
+/// row is written privately twice, then published. Reading the draft's
+/// history, `past` judges each version by the draft's own state at its
+/// span, not by `main`'s: under `allOf(hasCurrentAccess(),
+/// hasHistoricalAccess())` Bob sees only the published version, under
+/// `hasCurrentAccess()` all three.
+///
+/// ```text
+/// main:  "main" (shared) ─────────────────────────────────────────
+/// draft: "draft 1" (private) ── "draft 2" (private) ── "draft 3" (shared)
+///          ✗                      ✗                      ✓   (current and historical)
+///          ✓                      ✓                      ✓   (current only)
+/// ```
+#[test]
+fn past_on_a_branch_reads_that_branchs_own_history() {
+    let fields = |visibility: &str, title: &str| {
+        BTreeMap::from([
+            (
+                "visibility".to_owned(),
+                Value::String(visibility.to_owned()),
+            ),
+            ("title".to_owned(), Value::String(title.to_owned())),
+        ])
+    };
+    let write = |db: &Db| {
+        for (n, visibility, title) in [(1, "shared", "main"), (2, "private", "draft 1")] {
+            block_on(db.insert(
+                "notes",
+                fields(visibility, title),
+                jazz::db::InsertOptions {
+                    row_id: Some(note()),
+                    target: jazz::db::ExactWriteTarget::Branch(branch(n)),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        for (visibility, title) in [("private", "draft 2"), ("shared", "draft 3")] {
+            block_on(db.update(
+                "notes",
+                note(),
+                fields(visibility, title),
+                jazz::db::UpdateOptions {
+                    target: jazz::db::WriteTarget::BranchView {
+                        head: branch(2),
+                        base: None,
+                    },
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+    };
+    let history = |db: &Db, n: u8| {
+        let prepared = db.prepare_query(&history_of(note())).unwrap();
+        titles(
+            &block_on(db.all_for_identity(
+                &prepared,
+                ReadOpts::default().branch_view(branch(n), None),
+                bob(),
+            ))
+            .unwrap(),
+        )
+    };
+
+    let strict = open(branched_schema(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    )));
+    write(&strict);
+    assert_eq!(history(&strict, 1), ["main"]);
+    assert_eq!(history(&strict, 2), ["draft 3"]);
+
+    let retroactive = open(branched_schema(HistoryPolicy::Rule(PolicyExpr::SelfRead)));
+    write(&retroactive);
+    assert_eq!(history(&retroactive, 1), ["main"]);
+    assert_eq!(history(&retroactive, 2), ["draft 1", "draft 2", "draft 3"]);
+}
+
+/// A `past` condition on the branch row's own columns judges each version
+/// by its own state: whoever reads a shared draft sees the versions
+/// written while it was shared, not the private one between them.
+///
+/// ```text
+/// draft: "a" (shared) ── "b" (private) ── "c" (shared)
+///          ✓               ✗                ✓
+/// ```
+#[test]
+fn past_conditions_on_a_branch_judge_each_version_by_its_own_state() {
+    let db = open(branched_schema(HistoryPolicy::Rule(
+        HistoryPolicy::now_past(
+            Some(PolicyExpr::SelfRead),
+            Some(PolicyExpr::eq_literal(
+                "visibility",
+                jazz::tools::Value::Text("shared".into()),
+            )),
+        ),
+    )));
+    let fields = |visibility: &str, title: &str| {
+        BTreeMap::from([
+            (
+                "visibility".to_owned(),
+                Value::String(visibility.to_owned()),
+            ),
+            ("title".to_owned(), Value::String(title.to_owned())),
+        ])
+    };
+    block_on(db.insert(
+        "notes",
+        fields("shared", "a"),
+        jazz::db::InsertOptions {
+            row_id: Some(note()),
+            target: jazz::db::ExactWriteTarget::Branch(branch(2)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    for (visibility, title) in [("private", "b"), ("shared", "c")] {
+        block_on(db.update(
+            "notes",
+            note(),
+            fields(visibility, title),
+            jazz::db::UpdateOptions {
+                target: jazz::db::WriteTarget::BranchView {
+                    head: branch(2),
+                    base: None,
+                },
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    let prepared = db.prepare_query(&history_of(note())).unwrap();
+    let seen = titles(
+        &block_on(db.all_for_identity(
+            &prepared,
+            ReadOpts::default().branch_view(branch(2), None),
+            bob(),
+        ))
+        .unwrap(),
+    );
+    assert_eq!(seen, ["a", "c"]);
+}
+
+/// Branched notes, and branched members readable by all: a note is
+/// readable while shared, and `history` is its history rule.
+fn branched_members_schema(history: HistoryPolicy) -> JazzSchema {
+    let writable = || {
+        TablePolicies::new()
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("visibility", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(
+                        writable()
+                            .with_select(PolicyExpr::eq_literal(
+                                "visibility",
+                                jazz::tools::Value::Text("shared".into()),
+                            ))
+                            .with_history(history),
+                    ),
+            )
+            .table(
+                TableSchemaBuilder::new("members")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("account", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(writable().with_select(PolicyExpr::True)),
+            )
+            .build(),
+    )
+}
+
+/// A draft (branch 2) read over `main` (branch 1), live or frozen at a
+/// snapshot, is refused for history. Inside `past` every row is read as of
+/// the version's position, which would override a frozen base's snapshot
+/// (`Ctx::at_version`): when history over a base is supported, `past` has
+/// to read the base as of the earlier of the two. Bob joins `main` after
+/// the snapshot, so through the frozen view he should list nothing, and
+/// over `main` as it stands, `v2` (its span ended after he joined) and
+/// `v3`.
+///
+/// ```text
+/// main:  snapshot ─────────────── bob joins ──────────
+/// draft:   "v1" ── "v2" ──────────────────── "v3"
+/// ```
+#[test]
+fn past_through_a_branch_base_is_refused_until_it_reads_the_base_as_of_the_snapshot() {
+    let db = open(branched_members_schema(HistoryPolicy::Rule(
+        HistoryPolicy::now_past(
+            Some(PolicyExpr::SelfRead),
+            Some(PolicyExpr::Exists {
+                table: "members".to_owned(),
+                condition: Box::new(is_me("account")),
+            }),
+        ),
+    )));
+    let note_cells = |title: &str| {
+        BTreeMap::from([
+            ("visibility".to_owned(), Value::String("shared".to_owned())),
+            ("title".to_owned(), Value::String(title.to_owned())),
+        ])
+    };
+    let insert = |table: &str, cells: BTreeMap<String, Value>, row: RowUuid, n: u8| {
+        block_on(db.insert(
+            table,
+            cells,
+            jazz::db::InsertOptions {
+                row_id: Some(row),
+                target: jazz::db::ExactWriteTarget::Branch(branch(n)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    };
+    let update_draft = |title: &str| {
+        block_on(db.update(
+            "notes",
+            note(),
+            note_cells(title),
+            jazz::db::UpdateOptions {
+                target: jazz::db::WriteTarget::BranchView {
+                    head: branch(2),
+                    base: None,
+                },
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    };
+    let carol_member = RowUuid::from_bytes([0xc0; 16]);
+    insert(
+        "members",
+        BTreeMap::from([("account".to_owned(), Value::String(subject(carol())))]),
+        carol_member,
+        1,
+    );
+    let snapshot = block_on(db.capture_snapshot()).unwrap();
+    insert("notes", note_cells("v1"), note(), 2);
+    update_draft("v2");
+    insert(
+        "members",
+        BTreeMap::from([("account".to_owned(), Value::String(subject(bob())))]),
+        RowUuid::from_bytes([0xb1; 16]),
+        1,
+    );
+    update_draft("v3");
+
+    let prepared = db.prepare_query(&history_of(note())).unwrap();
+    let history = |base: jazz::protocol::BranchViewBase| {
+        block_on(db.all_for_identity(
+            &prepared,
+            ReadOpts::default().branch_view(branch(2), Some(base)),
+            bob(),
+        ))
+        .map(|rows| titles(&rows))
+        .map_err(|error| error.to_string())
+    };
+    for base in [
+        jazz::protocol::BranchViewBase::Current(branch(1)),
+        jazz::protocol::BranchViewBase::Snapshot {
+            branch: branch(1),
+            snapshot,
+        },
+    ] {
+        let error = history(base).expect_err("history over a branch base is refused");
+        assert!(error.contains("history with a branch base"), "{error}");
+    }
+}

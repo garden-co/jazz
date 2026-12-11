@@ -16,7 +16,7 @@ use crate::query::{
     RelationKeyRef, RelationPredicate, RelationProjectExpr, RelationRowIdRef, RelationValueRef,
 };
 use crate::records::{Value, ValueType};
-use crate::tools::{CmpOp, Operation, PolicyExpr, PolicyValue};
+use crate::tools::{CmpOp, HistoryPolicy, Operation, PolicyExpr, PolicyValue};
 
 use crate::values::{
     STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, claim_as, claims_as,
@@ -281,6 +281,16 @@ pub struct Ctx<'a> {
     /// refused rather than followed (it could recurse without end). A
     /// deployment refuses such a policy first (`check_deployable_policies`).
     in_inherits_from: bool,
+    /// Compiling a history rule (SPEC 7.6) for the version at this alias:
+    /// [`PolicyExpr::SelfRead`] and [`PolicyExpr::AtVersion`] are allowed
+    /// only then.
+    history_version: Option<String>,
+    /// Compiling a `past` condition ([`PolicyExpr::AtVersion`]): the
+    /// cut's position is this SQL expression of the version, not a bound
+    /// value (see [`Ctx::at_version`]).
+    cut_seq_sql: Option<String>,
+    /// Compiling a `past` condition: no other may nest in it.
+    in_past: bool,
     /// Pins of the root row's columns: `(column SQL, placeholder)` for each
     /// top-level `column IS literal` filter of a plain read (see
     /// [`Ctx::pinned_term`]). Recorded while `capture_pins` is set.
@@ -485,6 +495,9 @@ impl<'a> Ctx<'a> {
             next_alias: 0,
             namespace: None,
             in_inherits_from: false,
+            history_version: None,
+            cut_seq_sql: None,
+            in_past: false,
             unknown_identities: 0,
             pins: Vec::new(),
             capture_pins: false,
@@ -540,7 +553,10 @@ impl<'a> Ctx<'a> {
         let Some(cut) = cut else {
             return name;
         };
-        let seq = self.bind(Sql::Integer(cut.seq.t()));
+        let seq = match &self.cut_seq_sql {
+            Some(seq) => seq.clone(),
+            None => self.bind(Sql::Integer(cut.seq.t())),
+        };
         let history = quote(&format!("{}__h", table.stored));
         // A named version: at its position, and for a pending one by its
         // writer too (`_writer`), in the current table or in history.
@@ -2452,6 +2468,93 @@ impl<'a> Ctx<'a> {
         self.operation_policy(table, Operation::Select, alias, session)
     }
 
+    /// The history rule of `table` (SPEC 7.6) for the version at
+    /// `version`, whose current row is at `alias`, as `session`: `1` when
+    /// every version passes. An omitted rule is the read policy of the
+    /// current row (`hasCurrentAccess()`).
+    pub fn history_policy(
+        &mut self,
+        table: &Table,
+        alias: &str,
+        version: &str,
+        session: &Session,
+    ) -> Result<String, Error> {
+        if session.system {
+            return Ok("1".to_owned());
+        }
+        self.under_policy_schema(table, |ctx, table| match &table.policies.history {
+            HistoryPolicy::Omitted => match table.policy(Operation::Select) {
+                None => Ok("0".to_owned()),
+                Some(policy) => {
+                    ctx.policy_expr(policy, table, alias, None, session, DEFAULT_INHERITS_DEPTH)
+                }
+            },
+            HistoryPolicy::None => Ok("0".to_owned()),
+            HistoryPolicy::All => Ok("1".to_owned()),
+            HistoryPolicy::Rule(rule) => {
+                let outer = ctx.history_version.replace(version.to_owned());
+                let compiled =
+                    ctx.policy_expr(rule, table, alias, None, session, DEFAULT_INHERITS_DEPTH);
+                ctx.history_version = outer;
+                compiled
+            }
+        })
+    }
+
+    /// `expr` held for the version being listed (at `history_version`)
+    /// at an end of the span it was current over (SPEC 7.6, 19.9): its
+    /// own position; the last position before the next accepted version
+    /// of its row in its branch; or, while it has none, now. At each end
+    /// the row is the version itself and every other row is read as of
+    /// that position. That position replaces any cut's, a frozen branch
+    /// base's included: history over a branch base is refused for now
+    /// (`history_source`), and supporting it means reading the base as of
+    /// the earlier of the two.
+    fn at_version(
+        &mut self,
+        expr: &PolicyExpr,
+        table: &Table,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let version = self
+            .history_version
+            .clone()
+            .expect("past is compiled in a history rule");
+        let name = quote(&table.stored);
+        let history = quote(&format!("{}__h", table.stored));
+        let settled = self.bind(Sql::Integer(Pos::SETTLED.t()));
+        let later = |source: &str| {
+            format!(
+                "(SELECT MIN(n._clock) FROM {source} AS n WHERE n.id = {version}.id \
+                 AND n._branch = {version}._branch AND n._clock > {version}._clock \
+                 AND n._clock <= {settled})"
+            )
+        };
+        let (current, superseded) = (later(&name), later(&history));
+        let next = format!("COALESCE(MIN({current}, {superseded}), {current}, {superseded})");
+        let at = |ctx: &mut Self, seq: Option<String>| -> Result<String, Error> {
+            let cut = std::mem::replace(&mut ctx.cut, seq.as_ref().map(|_| Cut::default()));
+            let settled_only = std::mem::replace(&mut ctx.settled_only, false);
+            let cut_seq = std::mem::replace(&mut ctx.cut_seq_sql, seq);
+            ctx.in_past = true;
+            let compiled = ctx.policy_expr(expr, table, &version, outer, session, depth);
+            ctx.in_past = false;
+            ctx.cut = cut;
+            ctx.settled_only = settled_only;
+            ctx.cut_seq_sql = cut_seq;
+            compiled
+        };
+        let own = at(self, Some(format!("{version}._clock")))?;
+        let last = at(self, Some(format!("({next}) - 1")))?;
+        let now = at(self, None)?;
+        Ok(format!(
+            "(COALESCE({own}, 0) OR ({next} IS NOT NULL AND COALESCE({last}, 0)) \
+             OR ({next} IS NULL AND COALESCE({now}, 0)))"
+        ))
+    }
+
     pub fn operation_policy(
         &mut self,
         table: &Table,
@@ -2564,6 +2667,28 @@ impl<'a> Ctx<'a> {
         Ok(match policy {
             PolicyExpr::True => "1".to_owned(),
             PolicyExpr::False => "0".to_owned(),
+            // `hasCurrentAccess()`: this table's read policy, on the row
+            // the rule is evaluated on.
+            PolicyExpr::SelfRead if self.history_version.is_some() => {
+                match table.policy(Operation::Select) {
+                    None => "0".to_owned(),
+                    Some(read) => recurse(self, read)?,
+                }
+            }
+            PolicyExpr::AtVersion(inner) if self.history_version.is_some() => {
+                if self.in_past {
+                    return Err(query_error(
+                        "a readHistory rule cannot nest past or hasHistoricalAccess() inside past",
+                    ));
+                }
+                self.at_version(inner, table, outer, session, depth)?
+            }
+            PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => {
+                return Err(query_error(
+                    "hasCurrentAccess(), hasHistoricalAccess(), now and past are only \
+                     allowed in a readHistory rule",
+                ));
+            }
             PolicyExpr::And(parts) => {
                 let parts = parts
                     .iter()
