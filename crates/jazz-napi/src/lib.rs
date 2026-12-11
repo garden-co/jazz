@@ -41,7 +41,8 @@ mod schema_checks;
 mod serve_core;
 mod text;
 
-#[cfg(feature = "rn-test-bridge")]
+// Node loads these exports from the addon during React Native acceptance tests.
+#[cfg(all(feature = "rn-test-bridge", not(test)))]
 mod rn_test_bridge;
 
 #[global_allocator]

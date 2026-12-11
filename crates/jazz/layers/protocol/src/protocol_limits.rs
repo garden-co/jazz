@@ -5,7 +5,7 @@
 //! oversized shape registration is rejected before key derivation and is
 //! therefore fatal to the offending peer link. The core owns this contract.
 
-use crate::protocol::{RegisterShapeOptions, ShapeAst, VersionRecord};
+use crate::protocol::VersionRecord;
 
 /// Maximum encoded `WireFrame` bytes accepted before postcard decode.
 ///
@@ -48,39 +48,9 @@ pub const MAX_FRAGMENT_REASSEMBLY_IDLE_MS: u64 = 30_000;
 /// Maximum total lifetime of an incomplete fragmented message, even with progress.
 pub const MAX_FRAGMENT_REASSEMBLY_AGE_MS: u64 = 5 * 60 * 1_000;
 
-/// Maximum postcard-encoded query shape AST payload.
-///
-/// This remains the public AST-only contract for callers that validate shapes
-/// before constructing registration options.
-pub const MAX_SHAPE_AST_BYTES: usize = 64 * 1024;
-
 pub use crate::query::policy_limits::{
     MAX_POLICY_EXPRESSION_DEPTH, MAX_POLICY_EXPRESSION_NODES, PolicyExpressionLimitError,
 };
-
-/// Maximum postcard-encoded retained shape registration payload.
-///
-/// Source: existing wire fixtures use tiny registrations; 64 KiB leaves
-/// headroom for generated policy/query shapes and ordinary read views without
-/// letting either `ShapeAst` or `RegisterShapeOptions` become an allocation
-/// vector. Server shells may make this configurable later for unusually large
-/// generated schemas.
-pub const MAX_SHAPE_REGISTRATION_BYTES: usize = MAX_SHAPE_AST_BYTES;
-/// Maximum retained shape-registration keys for one live peer.
-///
-/// At the 64 KiB registration byte ceiling this caps one peer's retained
-/// registration payloads at 64 MiB while accommodating the existing
-/// 1,000-active-query single-peer topology. Re-registering the same
-/// shape/read-view key is idempotent and does not consume another slot.
-pub const MAX_SHAPE_REGISTRATIONS_PER_PEER: usize = 1024;
-
-/// Maximum distinct peer-owned shapes retained by one node.
-///
-/// Shared shapes consume one global slot regardless of owner count. Matching
-/// the per-peer ceiling prevents one peer from exceeding the node-wide bound,
-/// while the global check still caps combined distinct-shape retention at
-/// 64 MiB.
-pub const MAX_RETAINED_PEER_SHAPES: usize = 1024;
 
 /// Maximum number of row-version records in one commit unit.
 ///
@@ -88,12 +58,6 @@ pub const MAX_RETAINED_PEER_SHAPES: usize = 1024;
 /// authorization decisions charged to one peer turn. It is independent of
 /// encoded byte size and physical framing.
 pub const MAX_COMMIT_UNIT_VERSIONS: usize = 4096;
-
-/// Maximum outcomes in one local availability receipt.
-///
-/// Source: the count tier formerly shared with exact known-state declarations;
-/// larger batches split rather than grow one semantic vector.
-pub const MAX_KNOWN_STATE_EXACT_REFS: usize = 1024;
 
 /// Validate raw frame bytes before postcard can allocate from declared lengths.
 pub fn validate_wire_frame_len(len: usize) -> Result<(), String> {
@@ -104,24 +68,6 @@ pub fn validate_wire_frame_len(len: usize) -> Result<(), String> {
 /// semantic decoding.
 pub fn validate_logical_message_len(len: usize) -> Result<(), String> {
     validate_len("logical message payload", len, MAX_LOGICAL_MESSAGE_BYTES)
-}
-
-/// Validate the shape AST independently of its registration options.
-pub fn validate_shape_ast_size(ast: &ShapeAst) -> Result<(), String> {
-    let size = postcard::experimental::serialized_size(ast)
-        .map_err(|err| format!("failed to measure shape AST payload: {err}"))?;
-    validate_len("shape AST", size, MAX_SHAPE_AST_BYTES)
-}
-
-/// Validate a complete shape registration after sync-message decode but before
-/// deriving its read-view key or storing either component.
-pub fn validate_shape_registration_size(
-    ast: &ShapeAst,
-    opts: &RegisterShapeOptions,
-) -> Result<(), String> {
-    let size = postcard::experimental::serialized_size(&(ast, opts))
-        .map_err(|err| format!("failed to measure shape registration payload: {err}"))?;
-    validate_len("shape registration", size, MAX_SHAPE_REGISTRATION_BYTES)
 }
 
 /// Return a malformed-commit reason when the commit unit exceeds protocol limits.

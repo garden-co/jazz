@@ -923,6 +923,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await
             .optional()
             .map_err(storage)?;
+        #[cfg(any(test, feature = "testing"))]
         self.origin_lookups.set(self.origin_lookups.get() + 1);
         let Some((at, role, base)) = newest else {
             return Ok(CellOrigin::Unmarked);

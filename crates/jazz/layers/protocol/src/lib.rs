@@ -23,7 +23,7 @@
 use jazz_model::{model, query, schema, tx};
 #[cfg(test)]
 use jazz_types::account_registry;
-use jazz_types::{debug_env, ids, object, postcard_exact, time};
+use jazz_types::{debug_env, ids, postcard_exact, time};
 
 pub mod authorization_scope;
 /// Simulation-first sync and local event messages.

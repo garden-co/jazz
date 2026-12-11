@@ -67,8 +67,8 @@ mod text_resolutions;
 pub use sync::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use sync::{
-    FollowMemoStats, FollowReadHook, follow_memo_stats_for_test, set_follow_memo_oracle_for_test,
-    set_follow_read_hook_for_test,
+    FollowMemoStats, FollowReadHook, WriteConflict, follow_memo_stats_for_test,
+    set_follow_memo_oracle_for_test, set_follow_read_hook_for_test,
 };
 pub use sync::{ORIGIN_ENTRY_RETENTION_MS, origin_node};
 pub use text_marks::{CellOrigin, copy_digest, decode_chain, encode_chain, inputs_digest};
@@ -112,8 +112,8 @@ pub use sync::{
     RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
     Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
     WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
-    WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
-    duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
+    WireTarget, WireTransport, WireTransportAdapter, WireWrite, decode_message, duplex,
+    encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -2352,6 +2352,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 since_tick: RefCell::new(Vec::new()),
                 merge_bases: RefCell::new(HashMap::new()),
                 inherited_merge_bases: RefCell::new(HashMap::new()),
+                #[cfg(any(test, feature = "testing"))]
                 decision_reads: Cell::new(0),
                 #[cfg(feature = "testing")]
                 blind_link_fast_paths: Cell::new(0),
@@ -2372,6 +2373,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
                 serializable_unit: Cell::new(false),
+                #[cfg(any(test, feature = "testing"))]
                 origin_lookups: Cell::new(0),
                 core_merge_write: Cell::new(false),
                 unit_shape: Cell::new((0, false)),
@@ -12045,6 +12047,7 @@ struct Store<
     inherited_merge_bases: RefCell<InheritedMergeBases>,
     /// How many history versions merge decisions have read (SPEC 4 §4.3):
     /// what their cost is measured by.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) decision_reads: Cell<u64>,
     /// How many decisions the bounded read took the fast path on where the
     /// whole-row read merged (a chain ending at a blind link, SPEC 4 §4.3).
@@ -12093,7 +12096,7 @@ struct Store<
     /// decision, plaintext merge or mark is made for it.
     pub(crate) serializable_unit: Cell<bool>,
     /// How many mark lookups cell origins have made.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) origin_lookups: Cell<u64>,
     /// Whether Core is inserting its own mark or copy row, which no other
     /// writer may (E2EE R20, [`text_resolutions`]).

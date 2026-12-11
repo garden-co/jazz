@@ -6,18 +6,16 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(any(test, feature = "testing"))]
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 #[cfg(test)]
 use jazz_types::records::ValueType;
 use jazz_types::records::{OwnedRecord, RecordDescriptor, Value};
 
 use crate::ids::{AuthorSubject, MigrationLensId, NodeUuid, RowAuthor, RowUuid, SchemaVersionId};
-use crate::object::{ObjectId, OutputOccurrenceId};
 use crate::query::{BindingId, Query, RelationQuery, ShapeId};
 use crate::schema::{JazzSchema, TableSchema};
 use crate::time::GlobalTime;
+#[cfg(test)]
 use crate::time::TxTime;
 use crate::tx::{DeletionEvent, DurabilityTier, Fate, Transaction, TxId};
 
@@ -291,9 +289,6 @@ impl EncryptionStages {
     }
 }
 
-/// Maximum known rows in one current-availability request.
-pub const MAX_CURRENT_ROWS: usize = 64;
-
 /// Exact current-default-view coordinate. Local physical aliases never cross this wire.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct CurrentRowCoordinate {
@@ -529,21 +524,6 @@ pub enum PermissionAdviceAction {
     },
 }
 
-/// The policy operation proven by an authorization-scope receipt.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
-)]
-pub enum AuthorizationScopeOperation {
-    /// Read-policy evaluation.
-    Read,
-    /// Insert-check evaluation.
-    Insert,
-    /// Update-using and update-check evaluation.
-    Update,
-    /// Delete-using evaluation.
-    Delete,
-}
-
 /// Stable, action-specific identity for one authority-hydrated policy scope.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
 pub struct AuthorizationSupportScopeKey {
@@ -555,19 +535,6 @@ pub struct AuthorizationSupportScopeKey {
     pub claims_digest: [u8; 32],
     /// Compiled policy shape and selected policy epoch.
     pub policy_digest: [u8; 32],
-}
-
-/// Ephemeral candidate-specific key used only for final evaluation.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct AuthorizationOperationKey {
-    /// Exact operation to evaluate.
-    pub operation: AuthorizationScopeOperation,
-    /// Protected table.
-    pub table: String,
-    /// Target row when applicable.
-    pub row: Option<RowUuid>,
-    /// Canonical candidate/patch digest when applicable.
-    pub candidate_digest: [u8; 32],
 }
 
 /// Authority-issued receipt proving one scope was hydrated through its stated cut.
@@ -755,36 +722,6 @@ pub fn validate_version_records(versions: &[VersionRecord]) -> Result<(), Versio
         version.validate_receipt()?;
     }
     Ok(())
-}
-
-/// Exact row-version identity used by known-state repair requests.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct RowVersionRef {
-    /// Table containing the row.
-    pub table: jazz_types::Intern<String>,
-    /// Stable row id.
-    pub row_uuid: RowUuid,
-    /// Transaction HLC time.
-    pub tx_time: TxTime,
-    /// Transaction node id in wire form.
-    pub tx_node_id: NodeUuid,
-}
-
-impl RowVersionRef {
-    /// Construct an exact row-version reference.
-    pub fn new(table: impl Into<String>, row_uuid: RowUuid, tx_id: TxId) -> Self {
-        Self {
-            table: jazz_types::Intern::new(table.into()),
-            row_uuid,
-            tx_time: tx_id.time,
-            tx_node_id: tx_id.node,
-        }
-    }
-
-    /// Transaction id addressed by this row-version reference.
-    pub fn tx_id(&self) -> TxId {
-        TxId::new(self.tx_time, self.tx_node_id)
-    }
 }
 
 /// Payload coverage that the sender believes the peer already has.
@@ -2934,29 +2871,12 @@ pub fn build_version_bundle_runs_from_singletons(
 pub fn build_version_carriers_from_singletons(
     bundles: Vec<VersionBundle>,
 ) -> Result<Vec<VersionCarrier>, VersionBundleRunError> {
-    if force_singleton_version_carriers() || bundles.len() <= 1 {
+    if crate::debug_env::force_singleton_version_carriers() || bundles.len() <= 1 {
         return Ok(bundles.into_iter().map(VersionCarrier::Bundle).collect());
     }
     Ok(vec![VersionCarrier::Run(
         VersionBundleRun::from_adjacent_singleton_bundles(bundles)?,
     )])
-}
-
-fn force_singleton_version_carriers() -> bool {
-    #[cfg(any(test, feature = "testing"))]
-    if FORCE_SINGLETON_VERSION_CARRIERS_FOR_TESTS.load(AtomicOrdering::Relaxed) {
-        return true;
-    }
-    crate::debug_env::force_singleton_version_carriers()
-}
-
-#[cfg(any(test, feature = "testing"))]
-static FORCE_SINGLETON_VERSION_CARRIERS_FOR_TESTS: AtomicBool = AtomicBool::new(false);
-
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub fn set_force_singleton_version_carriers_for_tests(enabled: bool) {
-    FORCE_SINGLETON_VERSION_CARRIERS_FOR_TESTS.store(enabled, AtomicOrdering::Relaxed);
 }
 
 /// Expand a carrier stream into singleton bundles.
@@ -2993,103 +2913,10 @@ fn common_run_table(bundles: &[VersionBundle]) -> Option<jazz_types::Intern<Stri
 pub struct SubscriptionKey {
     /// Registered query shape.
     pub shape_id: ShapeId,
-    /// Usage-site subscription id. Historically this was often the
-    /// deterministic binding id; settled state must use [`BindingViewKey`]
-    /// instead.
+    /// Subscription id chosen by the subscriber for this usage site.
     pub binding_id: BindingId,
     /// Serving-options identity for this usage site.
     pub read_view: ReadViewKey,
-}
-
-/// Canonical settled-state key for one query binding in one read view.
-///
-/// Unlike [`SubscriptionKey`], this is not a wire subscription handle. It is
-/// keyed by the actual canonical binding values and serving-options identity, so
-/// multiple usage-site subscriptions for the same binding share one settled
-/// result/fact state.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub struct BindingViewKey {
-    /// Registered query shape.
-    pub shape_id: ShapeId,
-    /// Deterministic binding id derived from canonical binding values.
-    pub binding_id: BindingId,
-    /// Serving-options identity.
-    pub read_view: ReadViewKey,
-}
-
-/// Exact identity of a result selected by an authority.
-///
-/// A canonical query binding alone is not a permission boundary: a relay may
-/// carry the same query for two delegated claim snapshots. The full policy
-/// snapshot is therefore part of the Jazz result identity, never a truncated
-/// or hash-only discriminator.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub struct AuthorityResultKey {
-    /// Canonical query binding and requested serving view.
-    pub binding_view: BindingViewKey,
-    /// Complete immutable policy snapshot that selected the result.
-    pub policy_binding: Option<PolicyBindingKey>,
-}
-
-impl AuthorityResultKey {
-    /// Construct a result identity for an already scope-isolated local view.
-    pub const fn unscoped(binding_view: BindingViewKey) -> Self {
-        Self {
-            binding_view,
-            policy_binding: None,
-        }
-    }
-
-    /// Construct a result identity for a delegated authority policy snapshot.
-    pub fn policy_scoped(binding_view: BindingViewKey, policy_binding: PolicyBindingKey) -> Self {
-        Self {
-            binding_view,
-            policy_binding: Some(policy_binding),
-        }
-    }
-}
-
-impl BindingViewKey {
-    /// Create a canonical binding-view key.
-    pub fn new(shape_id: ShapeId, binding_id: BindingId, read_view: ReadViewKey) -> Self {
-        Self {
-            shape_id,
-            binding_id,
-            read_view,
-        }
-    }
-
-    /// Treat a wire subscription key as already canonical.
-    ///
-    /// Use this only for internal whole-table/coverage paths whose subscription
-    /// key was intentionally constructed from canonical binding values.
-    pub fn from_canonical_subscription_key(subscription: SubscriptionKey) -> Self {
-        Self::new(
-            subscription.shape_id,
-            subscription.binding_id,
-            subscription.read_view,
-        )
-    }
-}
-
-/// Shared coverage group for equivalent query bindings.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub struct CoverageKey {
-    /// Registered query shape.
-    pub shape_id: ShapeId,
-    /// Deterministic binding id derived from canonical binding values.
-    pub binding_id: BindingId,
-    /// Registration options that affect the view or its upstream routing.
-    pub opts: RegisterShapeOptions,
-    /// Exact logical policy context for a relay-multiplexed coverage group.
-    /// Empty for direct/local coverage, whose transport is already singular.
-    pub policy_binding: Option<PolicyBindingKey>,
 }
 
 /// Collision-safe canonical identity of a subscription policy snapshot.
@@ -3722,193 +3549,6 @@ pub enum SubscribeServerFailureCode {
     Internal,
 }
 
-/// Legacy-compatible table-qualified current content row entry:
-/// `(table, row_uuid, content_tx_id)`.
-pub type ResultRowEntry = (jazz_types::Intern<String>, RowUuid, TxId);
-
-/// Opaque replacement discriminator for a synthetic result member.
-///
-/// Aggregate result rows have no revision or version. The runtime needs a
-/// token solely to pair a retracted aggregate record with its replacement;
-/// callers cannot inspect or construct the token as a meaningful value.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct SyntheticReplacementToken(Vec<u8>);
-
-impl std::fmt::Debug for SyntheticReplacementToken {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SyntheticReplacementToken(..)")
-    }
-}
-
-impl SyntheticReplacementToken {
-    #[doc(hidden)]
-    pub fn from_encoded_record(value: Vec<u8>) -> Self {
-        Self(value)
-    }
-
-    #[doc(hidden)]
-    pub fn encoded_record(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-mod synthetic_replacement_token_tests {
-    use super::SyntheticReplacementToken;
-
-    #[test]
-    fn replacement_token_does_not_expose_a_plausible_revision_value() {
-        let token = SyntheticReplacementToken::from_encoded_record(vec![6]);
-        assert_eq!(format!("{token:?}"), "SyntheticReplacementToken(..)");
-    }
-}
-
-/// Internal result member. Peer source-closure delivery rejects result-member
-/// deltas; this type is retained for local query evaluation and bookkeeping.
-///
-/// A member identifies one terminal output of a lowered query program. Ordinary
-/// current-row views use [`ResultMemberEntry::Row`] with a compatibility
-/// [`ResultRowEntry`] projection, but the member also carries enough optional
-/// identity to represent deleted-row, historical, branch, and schema-projected
-/// rows within the same internal result model.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub enum ResultMemberEntry {
-    /// Real table row membership.
-    Row(RealRowMemberEntry),
-    /// Synthetic result row, such as aggregate output.
-    Synthetic {
-        /// Logical synthetic result kind. This is a label, not identity.
-        table: String,
-        /// Stable identity derived from the aggregate group key.
-        row: Vec<u8>,
-        /// Opaque runtime-only discriminator for replacement pairing.
-        replacement: SyntheticReplacementToken,
-    },
-    /// Relation/path tuple membership.
-    PathTuple {
-        /// Path identity.
-        path: String,
-        /// Source row table.
-        source_table: jazz_types::Intern<String>,
-        /// Source row.
-        source_row: RowUuid,
-        /// Target table.
-        target_table: jazz_types::Intern<String>,
-        /// Target row.
-        target_row: RowUuid,
-        /// Optional edge/correlation identity for multipath relations.
-        edge_id: Option<Vec<u8>>,
-        /// Stable tuple revision.
-        revision: Vec<u8>,
-    },
-}
-
-/// Real table row membership, including both the ordinary current-content
-/// compatibility identity and the extra branch columns needed by historic,
-/// branch/prefix, include-deleted, and schema-projected reads.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct RealRowMemberEntry {
-    /// Logical table.
-    pub table: jazz_types::Intern<String>,
-    /// Row identity.
-    pub row_uuid: RowUuid,
-    /// Stable identity of the rendered output occurrence. This is the root
-    /// row for ordinary single-source output and the ordered source tuple for
-    /// a flat join. History roots also include their content transaction.
-    /// Serialized using the complete ResultKey encoding.
-    pub occurrence_id: Option<OutputOccurrenceId>,
-    /// Visible content transaction, when this member has a content row.
-    #[serde(default)]
-    pub content_tx: Option<TxId>,
-    /// Which register/layer this member represents.
-    #[serde(default)]
-    pub layer: ResultRowLayer,
-    /// Deletion-register transaction when membership is tombstone-aware.
-    #[serde(default)]
-    pub deletion_tx: Option<TxId>,
-    /// Source/read frontier this member was produced from.
-    #[serde(default)]
-    pub source: ResultRowSource,
-    /// Resolved read-view key for this member.
-    #[serde(default)]
-    pub read_view: ReadViewKey,
-    /// Schema version after lens/projection, when known on the result member.
-    #[serde(default)]
-    pub schema_version: Option<SchemaVersionId>,
-    /// Branch/prefix discriminator when it participates in member identity.
-    #[serde(default)]
-    pub branch_or_prefix: Option<Vec<u8>>,
-    /// Optional stable digest of the visible member row.
-    #[serde(default)]
-    pub row_digest: Option<Vec<u8>>,
-    /// Batch/transaction grouping identity for batch-centric visibility.
-    #[serde(default)]
-    pub batch: Option<TxId>,
-    /// Settled global position of this member's visible current winner, when
-    /// known. Unfated/local members carry `None` and are never eligible for
-    /// fast known-state body skipping.
-    #[serde(default)]
-    pub settle_position: Option<GlobalTime>,
-}
-
-impl RealRowMemberEntry {
-    /// Build the ordinary current-content row member used by current row views.
-    pub fn current_content(row: ResultRowEntry) -> Self {
-        let (table, row_uuid, content_tx) = row;
-        Self {
-            table,
-            row_uuid,
-            occurrence_id: Some(OutputOccurrenceId::single_source(ObjectId::from_uuid(
-                row_uuid.0,
-            ))),
-            content_tx: Some(content_tx),
-            layer: ResultRowLayer::Content,
-            deletion_tx: None,
-            source: ResultRowSource::Current,
-            read_view: ReadViewKey::default(),
-            schema_version: None,
-            branch_or_prefix: None,
-            row_digest: None,
-            batch: None,
-            settle_position: None,
-        }
-    }
-
-    /// Attach the known global settle position for this member.
-    pub fn with_settle_position(mut self, settle_position: Option<GlobalTime>) -> Self {
-        self.settle_position = settle_position;
-        self
-    }
-
-    /// Attach the stable rendered-output address supplied by the maintained
-    /// terminal. Join contributors remain in declared source order.
-    pub fn with_occurrence_id(mut self, occurrence_id: OutputOccurrenceId) -> Self {
-        self.occurrence_id = Some(occurrence_id);
-        self
-    }
-
-    /// Attach the rendered-output revision. Flat joins use this to distinguish
-    /// a source-content replacement while retaining the same occurrence id.
-    pub fn with_row_digest(mut self, row_digest: Vec<u8>) -> Self {
-        self.row_digest = Some(row_digest);
-        self
-    }
-
-    /// Stable output occurrence identity. Members constructed without an
-    /// explicit occurrence default to their single-source row identity.
-    pub fn output_occurrence_id(&self) -> OutputOccurrenceId {
-        self.occurrence_id.clone().unwrap_or_else(|| {
-            OutputOccurrenceId::single_source(ObjectId::from_uuid(self.row_uuid.0))
-        })
-    }
-
-    /// Return the ordinary current-content projection when available.
-    pub fn row_projection(&self) -> Option<ResultRowEntry> {
-        self.content_tx
-            .map(|tx| (self.table.clone(), self.row_uuid, tx))
-    }
-}
-
 /// Version/register layer represented by a real-row result member.
 #[derive(
     Clone,
@@ -3931,125 +3571,6 @@ pub enum ResultRowLayer {
     Deletion,
     /// Membership is determined by content-or-deletion identity.
     ContentOrDeletion,
-}
-
-/// Source/read frontier that produced a real-row result member.
-#[derive(
-    Clone,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    serde::Deserialize,
-    serde::Serialize,
-)]
-pub enum ResultRowSource {
-    /// Current default source.
-    #[default]
-    Current,
-    /// Historic snapshot ref.
-    Snapshot {
-        /// Snapshot frontier.
-        snapshot: SnapshotRef,
-    },
-    /// Historic cut by global timestamp.
-    HistoryCut {
-        /// Global timestamp frontier.
-        global_time: GlobalTime,
-    },
-    /// Merge/composition of several source alternatives.
-    Merge {
-        /// Source alternatives.
-        inputs: Vec<ResultRowSource>,
-    },
-    /// Schema/lens projection over a base source.
-    LensProjection {
-        /// Projected schema version.
-        schema_version: SchemaVersionId,
-        /// Base source before projection.
-        base: Box<ResultRowSource>,
-    },
-    /// Local/open overlay over another source.
-    Overlay {
-        /// Overlay transaction.
-        tx: TxId,
-        /// Base source under the overlay.
-        base: Box<ResultRowSource>,
-    },
-}
-
-impl ResultMemberEntry {
-    /// Construct an ordinary row membership entry.
-    pub fn row(entry: ResultRowEntry) -> Self {
-        Self::Row(RealRowMemberEntry::current_content(entry))
-    }
-
-    /// Return the logical table name when this member belongs to a table-like
-    /// output. Synthetic rows use their synthetic table/relation name.
-    pub fn table_name(&self) -> Option<&str> {
-        match self {
-            Self::Row(entry) => Some(entry.table.as_str()),
-            Self::Synthetic { table, .. } => Some(table.as_str()),
-            Self::PathTuple { target_table, .. } => Some(target_table.as_str()),
-        }
-    }
-
-    /// Return the real-row member payload, when this member is a real row.
-    pub fn as_real_row(&self) -> Option<&RealRowMemberEntry> {
-        match self {
-            Self::Row(entry) => Some(entry),
-            Self::Synthetic { .. } | Self::PathTuple { .. } => None,
-        }
-    }
-
-    /// Return the stable rendered-output address for a real-row member.
-    pub fn output_occurrence_id(&self) -> Option<OutputOccurrenceId> {
-        self.as_real_row()
-            .map(RealRowMemberEntry::output_occurrence_id)
-    }
-
-    /// Return the ordinary current-content projection when this member has one.
-    pub fn as_row(&self) -> Option<ResultRowEntry> {
-        match self {
-            Self::Row(entry) => entry.row_projection(),
-            Self::Synthetic { .. } | Self::PathTuple { .. } => None,
-        }
-    }
-
-    /// Consume the ordinary row entry when this member is row-shaped.
-    pub fn into_row(self) -> Option<ResultRowEntry> {
-        match self {
-            Self::Row(entry) => entry.row_projection(),
-            Self::Synthetic { .. } | Self::PathTuple { .. } => None,
-        }
-    }
-}
-
-impl From<ResultRowEntry> for ResultMemberEntry {
-    fn from(entry: ResultRowEntry) -> Self {
-        Self::row(entry)
-    }
-}
-
-impl From<RealRowMemberEntry> for ResultMemberEntry {
-    fn from(entry: RealRowMemberEntry) -> Self {
-        Self::Row(entry)
-    }
-}
-
-impl PartialEq<ResultRowEntry> for ResultMemberEntry {
-    fn eq(&self, other: &ResultRowEntry) -> bool {
-        self.as_row() == Some(*other)
-    }
-}
-
-impl PartialEq<ResultMemberEntry> for ResultRowEntry {
-    fn eq(&self, other: &ResultMemberEntry) -> bool {
-        other == self
-    }
 }
 
 /// One exact native row version in a subscription's atomic supporting set.
@@ -4164,116 +3685,6 @@ mod supporting_table_name {
     }
 }
 
-/// One typed non-row fact emitted by a maintained view.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub enum ProgramFactEntry {
-    /// Payload bytes for a non-versioned result member, such as aggregate/window output.
-    ResultPayload(ResultMemberPayloadEntry),
-    /// A relation edge between two materialized rows.
-    RelationEdge(RelationEdgeEntry),
-    /// Coverage for one correlated path expansion.
-    PathCorrelationCoverage(PathCorrelationCoverageEntry),
-    /// Complete authority-selected closure for one normalized program source.
-    ProgramSourceCoverage(ProgramSourceCoverageEntry),
-    /// Settled read-frontier fact.
-    ReadFrontierSettled(ReadFrontierSettledEntry),
-    /// Complete transaction payload coverage fact.
-    CompleteTxPayloadCoverage(CompleteTxPayloadCoverageEntry),
-    /// View-complete serializable transaction coverage fact.
-    #[serde(rename = "ViewCompleteExclusiveCoverage")]
-    ViewCompleteSerializableCoverage(ViewCompleteSerializableCoverageEntry),
-    /// Policy decision fact.
-    PolicyDecision(PolicyDecisionEntry),
-    /// Content/deletion/replacement version witness.
-    VersionWitness(VersionWitnessEntry),
-    /// A source version that belongs to the authority-approved input closure.
-    ///
-    /// This is an input fact, not a rendered result row: receivers use it to
-    /// advance their local maintained program even when output membership and
-    /// relation facts are unchanged.
-    CoveredInput(CoveredInputEntry),
-    /// Policy dependency witness.
-    PolicyWitness(PolicyWitnessEntry),
-    /// Contributing member/batch provenance.
-    ContributingMembers(ContributingMembersEntry),
-    /// Predicate-read validation fact.
-    PredicateRead(PredicateReadEntry),
-    /// Predicate output-set fact.
-    PredicateOutputSet(PredicateOutputSetEntry),
-    /// Point row-read validation fact.
-    PointRead(PointReadEntry),
-}
-
-impl ProgramFactEntry {
-    /// The only typed facts permitted in a peer `ViewUpdate` under
-    /// INV-SYNC-36. They describe the exact receiver input closure; every
-    /// other variant is authority output, policy-internal proof, or local
-    /// validation state and must not cross this boundary.
-    pub fn is_peer_source_closure_fact(&self) -> bool {
-        matches!(self, Self::ProgramSourceCoverage(_) | Self::CoveredInput(_))
-    }
-}
-
-/// Compatibility alias while current code still imports the previous name.
-pub type ViewFactEntry = ProgramFactEntry;
-
-/// Non-versioned result payload keyed by a typed result member.
-///
-/// Ordinary real rows travel via `VersionBundle`; synthetic/aggregate/window
-/// outputs use this fact to keep member identity and row bytes in the same
-/// typed program-output stream.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct ResultMemberPayloadEntry {
-    /// Member whose payload is encoded here.
-    pub member: ResultMemberEntry,
-    /// Descriptor or schema identity for decoding `record`.
-    pub descriptor: Vec<u8>,
-    /// Custom row-record encoded payload bytes.
-    pub record: Vec<u8>,
-}
-
-/// Relation edge fact emitted by query payloads.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct RelationEdgeEntry {
-    /// Logical path or relation name.
-    pub path: String,
-    /// Source row table.
-    pub source_table: jazz_types::Intern<String>,
-    /// Source row id.
-    pub source_row: RowUuid,
-    /// Target row table.
-    pub target_table: jazz_types::Intern<String>,
-    /// Target row id.
-    pub target_row: RowUuid,
-    /// Edge kind, when this is more specific than a plain include/join edge.
-    #[serde(default)]
-    pub kind: Option<RelationEdgeKind>,
-    /// Source version identity, when edge membership depends on a concrete version.
-    #[serde(default)]
-    pub source_version: Option<RowVersionRefEntry>,
-    /// Target version identity, when edge membership depends on a concrete version.
-    #[serde(default)]
-    pub target_version: Option<RowVersionRefEntry>,
-    /// Recursive depth for reachability/gather paths.
-    #[serde(default)]
-    pub depth: Option<u32>,
-    /// Multipath/edge id when several edges connect the same source/target.
-    #[serde(default)]
-    pub edge_id: Option<Vec<u8>>,
-    /// Union/policy branch alternative.
-    #[serde(default)]
-    pub branch: Option<Vec<u8>>,
-    /// Terminal role for intermediate/frontier/output relation rows.
-    #[serde(default)]
-    pub role: Option<RelationEdgeRole>,
-    /// Stable edge order when order affects the maintained output.
-    #[serde(default)]
-    pub order: Option<Vec<u8>>,
-    /// Whether this edge is a materialized match or a hole/null placeholder.
-    #[serde(default)]
-    pub hole_state: Option<PathHoleState>,
-}
-
 /// Concrete row-version reference used by facts.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
 pub struct RowVersionRefEntry {
@@ -4294,332 +3705,6 @@ pub struct RowVersionRefEntry {
     /// Optional visible row digest.
     #[serde(default)]
     pub row_digest: Option<Vec<u8>>,
-}
-
-/// Version/replacement witness for payload and removal materialization.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct VersionWitnessEntry {
-    /// Witness role, such as payload, replacement, or deletion.
-    pub role: String,
-    /// Witnessed version.
-    pub version: RowVersionRefEntry,
-    /// Result member this witness serves, when scoped to one member.
-    pub member: Option<ResultMemberEntry>,
-}
-
-/// One concrete source occurrence/version in a peer's covered query input.
-///
-/// The surrounding `ViewUpdate` supplies the exact subscription (and an
-/// authorization-scope wrapper, when present); `source` preserves the stable
-/// row occurrence and `version` pins the concrete content or deletion layer.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct CoveredInputEntry {
-    /// Stable normalized query source occurrence, never a runtime-local slot.
-    pub source: ProgramSourceId,
-    /// Logical table naming the concrete version body.
-    ///
-    /// This remains explicit because a source may be reached through a lens
-    /// whose source-role table and authored version-table label differ.
-    pub version_table: jazz_types::Intern<String>,
-    /// Source row occurrence within that table.
-    pub source_row: RowUuid,
-    /// Exact source version admitted in the covered input closure.
-    pub version: RowVersionRefEntry,
-}
-
-impl CoveredInputEntry {
-    /// Validate the frozen peer-wire identity without consulting local state.
-    ///
-    /// The subsequent receiver lookup is intentionally stricter: it must find
-    /// this complete `source` value among sources compiled for the subscription.
-    pub fn is_wire_valid(&self) -> bool {
-        self.source.is_wire_valid() && !self.version_table.is_empty()
-    }
-}
-
-/// Canonical, wire-safe identity of one logical source occurrence in a
-/// normalized maintained program.
-///
-/// It deliberately distinguishes repeated scans of the same table (aliases,
-/// relation paths, policy sources, and recursive roles) without referring to
-/// a collector slot or runtime allocation.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct ProgramSourceId {
-    /// Logical table emitted by this source occurrence.
-    pub table: jazz_types::Intern<String>,
-    /// Ordered normalized-role path from the query root to this occurrence.
-    pub path: Vec<ProgramSourceRole>,
-}
-
-/// Maximum normalized source-path depth admitted on the v1 peer wire.
-pub const MAX_PROGRAM_SOURCE_PATH_SEGMENTS: usize = 32;
-
-impl ProgramSourceId {
-    /// Whether this is a syntactically valid frozen source occurrence key.
-    ///
-    /// A receiver resolves this key only by complete equality against a source
-    /// occurrence compiled from its registered shape. Matching the table,
-    /// result member, collector position, or any path prefix is forbidden:
-    /// self-joins and repeated relation paths can share all of those weaker
-    /// properties. A missing exact occurrence therefore parks/rejects the
-    /// authority update rather than falling back to another source.
-    pub fn is_wire_valid(&self) -> bool {
-        !self.table.is_empty()
-            && !self.path.is_empty()
-            && self.path.len() <= MAX_PROGRAM_SOURCE_PATH_SEGMENTS
-            && self.path.iter().all(|role| match role {
-                ProgramSourceRole::Root => true,
-                ProgramSourceRole::Alias(name)
-                | ProgramSourceRole::RecursiveSeed(name)
-                | ProgramSourceRole::RecursiveStep(name)
-                | ProgramSourceRole::CorrelatedChild(name)
-                | ProgramSourceRole::Policy(name) => !name.is_empty(),
-            })
-    }
-}
-
-/// One component of a [`ProgramSourceId`] path.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub enum ProgramSourceRole {
-    /// Root query source.
-    Root,
-    /// Explicit alias in a join or relation path.
-    Alias(String),
-    /// Recursive seed source.
-    RecursiveSeed(String),
-    /// Recursive step/frontier source.
-    RecursiveStep(String),
-    /// Correlated child source.
-    CorrelatedChild(String),
-    /// Policy-augmentation source.
-    Policy(String),
-}
-
-/// Policy dependency witness fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct PolicyWitnessEntry {
-    /// Protected result member or row.
-    pub protected: ResultMemberEntry,
-    /// Policy path/branch identity.
-    pub policy_path: String,
-    /// Witness version proving or revoking visibility.
-    pub witness: RowVersionRefEntry,
-    /// Dependency edge kind.
-    pub edge_kind: Option<RelationEdgeKind>,
-}
-
-/// Derived-output provenance fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct ContributingMembersEntry {
-    /// Derived result member.
-    pub result: ResultMemberEntry,
-    /// Contributing member.
-    pub contributor: ResultMemberEntry,
-    /// Optional contributing transaction/batch.
-    pub batch: Option<TxId>,
-    /// Optional contribution role.
-    pub role: Option<String>,
-}
-
-/// Predicate-read validation fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct PredicateReadEntry {
-    /// Validation side: base or now.
-    pub role: PredicateOutputSetRoleEntry,
-    /// Shape id.
-    pub shape_id: ShapeId,
-    /// Binding id.
-    pub binding_id: BindingId,
-    /// Encoded predicate/range identity.
-    pub predicate: Vec<u8>,
-    /// Encoded read frontier or snapshot point.
-    pub frontier: Vec<u8>,
-}
-
-/// Point row-read validation fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct PointReadEntry {
-    /// Whether the row was present in this read.
-    pub present: bool,
-    /// Logical table.
-    pub table: jazz_types::Intern<String>,
-    /// Row identity.
-    pub row: RowUuid,
-    /// Concrete version read, when present.
-    pub version: Option<RowVersionRefEntry>,
-    /// Shape id.
-    pub shape_id: ShapeId,
-    /// Binding id.
-    pub binding_id: BindingId,
-}
-
-/// Relation edge kind.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub enum RelationEdgeKind {
-    /// Include edge.
-    Include,
-    /// Join edge.
-    Join,
-    /// Relation traversal edge.
-    Relation,
-    /// Recursive frontier/reachability edge.
-    Recursive,
-    /// Policy dependency edge.
-    Policy,
-}
-
-/// Role of a relation edge in the maintained program.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub enum RelationEdgeRole {
-    /// Internal edge only.
-    Intermediate,
-    /// Frontier/worklist edge.
-    Frontier,
-    /// Edge contributes directly to output membership.
-    Terminal,
-}
-
-/// Placeholder state for optional relation/include paths.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub enum PathHoleState {
-    /// Concrete matched edge.
-    Matched,
-    /// Placeholder for an absent optional target.
-    Hole,
-}
-
-/// Correlation coverage fact for relation/path materialization.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct PathCorrelationCoverageEntry {
-    /// Logical path or relation name.
-    pub path: String,
-    /// Source row table.
-    pub source_table: jazz_types::Intern<String>,
-    /// Source row id.
-    pub source_row: RowUuid,
-    /// Canonical encoded correlation key for the path expansion.
-    pub correlation_key: Vec<u8>,
-    /// Whether this correlation is complete for the subscription read view.
-    pub complete: bool,
-}
-
-/// Complete authority-selected closure for one normalized program source.
-///
-/// This is a control-plane receipt, not a row/range fact. A complete receiver
-/// receipt has exactly one entry for every compiled [`ProgramSourceId`], even
-/// when that source contributes zero rows. Its enclosing view-update generation
-/// identifies the immutable closure being installed.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct ProgramSourceCoverageEntry {
-    /// Exact normalized source occurrence whose input closure is complete.
-    pub source: ProgramSourceId,
-    /// Must be true for a receipt that may settle a receiver.
-    pub complete: bool,
-}
-
-/// Settled read-frontier fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct ReadFrontierSettledEntry {
-    /// Scope this frontier settles.
-    pub scope: String,
-    /// Durability tier that settled.
-    pub tier: DurabilityTier,
-    /// Optional ordered stream identity.
-    pub stream: Option<String>,
-    /// Canonical encoded frontier position.
-    pub frontier: Vec<u8>,
-}
-
-/// Complete transaction payload coverage fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct CompleteTxPayloadCoverageEntry {
-    /// Covered transaction/batch.
-    pub tx: TxId,
-    /// Durability tier at which the payload is complete.
-    pub tier: DurabilityTier,
-    /// Canonical payload digest.
-    pub payload_digest: Vec<u8>,
-}
-
-/// View-complete serializable transaction coverage fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct ViewCompleteSerializableCoverageEntry {
-    /// Covered transaction/batch.
-    pub tx: TxId,
-    /// View/source scope.
-    pub scope: String,
-    /// Optional result member this coverage is complete for.
-    pub result: Option<ResultMemberEntry>,
-    /// Durability tier at which this view coverage is complete.
-    pub tier: DurabilityTier,
-    /// Digest of members covered by this view/result.
-    pub covered_members_digest: Vec<u8>,
-}
-
-/// Tri-state policy decision fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct PolicyDecisionEntry {
-    /// Decision identity inside the program.
-    pub decision: Vec<u8>,
-    /// Decision outcome.
-    pub outcome: PolicyDecisionOutcomeEntry,
-    /// Optional machine-readable reason.
-    pub reason: Option<String>,
-}
-
-/// Wire policy decision outcome.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub enum PolicyDecisionOutcomeEntry {
-    /// Policy grants the operation.
-    Allowed,
-    /// Policy denies the operation.
-    Denied,
-    /// Caller did not provide input required by the policy.
-    IndeterminateRequiresInput {
-        /// Missing input name/category.
-        input: String,
-    },
-    /// The local node has not observed enough source/frontier coverage.
-    RequiresCoverage {
-        /// Coverage scope required before the decision can be known.
-        scope: String,
-        /// Canonical encoded frontier requirement.
-        frontier: Vec<u8>,
-    },
-}
-
-/// Predicate output-set fact.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-pub struct PredicateOutputSetEntry {
-    /// Validation side: base or now.
-    pub role: PredicateOutputSetRoleEntry,
-    /// Logical table.
-    pub table: jazz_types::Intern<String>,
-    /// Row identity.
-    pub row: RowUuid,
-    /// Version identity compared by validation.
-    pub version: RowVersionRefEntry,
-    /// Shape id.
-    pub shape_id: ShapeId,
-    /// Binding id.
-    pub binding_id: BindingId,
-}
-
-/// Predicate output-set comparison side.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
-)]
-pub enum PredicateOutputSetRoleEntry {
-    /// Base snapshot side.
-    Base,
-    /// Validation/current side.
-    Now,
 }
 
 /// Namespace used for migration-lens UUIDv5 ids.
@@ -4649,27 +3734,6 @@ struct SchemaVersionWire {
 
 fn durable_public_schema_json(schema: &JazzSchema) -> Result<Vec<u8>, String> {
     serde_json::to_vec(schema.public_schema()).map_err(|error| error.to_string())
-}
-
-/// Storage encoding version shared by all catalogue schemas.
-pub const CATALOGUE_SCHEMA_VERSION: u8 = 2;
-
-/// Canonical schema bytes used by catalogue storage and publication identity.
-///
-/// This is deliberately a small explicit envelope rather than the serde layout
-/// of `SchemaVersion`: version (see [`CATALOGUE_SCHEMA_VERSION`]), raw
-/// schema UUID, little-endian JSON length, and the canonical public-schema
-/// JSON bytes.
-pub fn canonical_catalogue_schema_bytes(schema: &SchemaVersion) -> Result<Vec<u8>, String> {
-    let public_schema = durable_public_schema_json(&schema.schema)?;
-    let length = u32::try_from(public_schema.len())
-        .map_err(|_| "catalogue public schema payload too large".to_owned())?;
-    let mut payload = Vec::with_capacity(1 + 16 + 4 + public_schema.len());
-    payload.push(CATALOGUE_SCHEMA_VERSION);
-    payload.extend_from_slice(schema.id.0.as_bytes());
-    payload.extend_from_slice(&length.to_le_bytes());
-    payload.extend_from_slice(&public_schema);
-    Ok(payload)
 }
 
 fn compile_public_schema_json(bytes: &[u8]) -> Result<JazzSchema, String> {
@@ -5368,30 +4432,6 @@ pub enum Event {
     Sync(SyncMessage),
     /// Local input.
     Local(LocalEvent),
-}
-
-/// Values emitted by a node after handling one event.
-#[derive(Clone, Debug, PartialEq)]
-pub enum OutboxMessage {
-    /// Sync output.
-    Sync(SyncMessage),
-    /// Query result notification.
-    QueryResult {
-        /// Query reference.
-        query_ref: u64,
-    },
-    /// Subscription change notification.
-    SubscriptionNotification {
-        /// Query binding result set.
-        subscription: SubscriptionKey,
-    },
-    /// Transaction fate notification.
-    TxFate {
-        /// Transaction id.
-        tx_id: TxId,
-        /// Observed fate.
-        fate: Fate,
-    },
 }
 
 #[cfg(test)]
@@ -6304,53 +5344,6 @@ mod tests {
         );
     }
 
-    /// Alice's row-member identity retains union and history discriminators.
-    /// This lower-layer test covers the serializable internal member wrapper;
-    /// peer delivery rejects result members rather than transmitting them.
-    #[test]
-    fn result_member_serialization_preserves_complete_occurrence() {
-        let root = ObjectId::from_uuid(uuid::Uuid::from_bytes([1; 16]));
-        let joined = ObjectId::from_uuid(uuid::Uuid::from_bytes([2; 16]));
-        for occurrence in [
-            OutputOccurrenceId::single_source(root),
-            OutputOccurrenceId::with_union_arms(root, [joined], [(0, "direct".to_owned())])
-                .unwrap(),
-            OutputOccurrenceId::history(root, TxTime(42), NodeUuid::from_bytes([3; 16])),
-        ] {
-            let member: ResultMemberEntry = RealRowMemberEntry::current_content((
-                jazz_types::Intern::new("todos".to_owned()),
-                RowUuid(*root.uuid()),
-                TxId::new(TxTime(1), NodeUuid::from_bytes([3; 16])),
-            ))
-            .with_occurrence_id(occurrence.clone())
-            .into();
-            assert!(matches!(&member, ResultMemberEntry::Row(_)));
-            let bytes = postcard::to_allocvec(&member).unwrap();
-            let decoded: ResultMemberEntry = postcard::from_bytes(&bytes).unwrap();
-            assert_eq!(decoded.output_occurrence_id(), Some(occurrence));
-        }
-    }
-
-    #[test]
-    fn row_member_postcard_golden_decodes() {
-        // The occurrence crosses as its ResultKey (main's encoding since the
-        // unified occurrence serialization).
-        const GOLDEN: &[u8] = &[
-            0, 1, 116, 16, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 26, 2, 1, 1, 1, 1, 1,
-            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 16, 3, 3, 3, 3, 3, 3,
-            3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0,
-        ];
-        let member = ResultMemberEntry::Row(RealRowMemberEntry::current_content((
-            jazz_types::Intern::new("t".to_owned()),
-            RowUuid::from_bytes([1; 16]),
-            TxId::new(TxTime(2), NodeUuid::from_bytes([3; 16])),
-        )));
-        assert_eq!(postcard::to_allocvec(&member).unwrap(), GOLDEN);
-        let decoded: ResultMemberEntry = postcard::from_bytes(GOLDEN).unwrap();
-        assert_eq!(decoded, member);
-    }
-
     #[test]
     fn version_record_ordering_distinguishes_authored_presence() {
         let table = TableSchema::new("todos", [ColumnSchema::new("title", ColumnType::String)]);
@@ -6666,9 +5659,6 @@ mod tests {
         );
     }
 }
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub mod supporting_set_test_oracle;
 
 // Durable record-field encodings for these types. They live beside the types
 // so the impls stay coherent once this layer is its own crate.

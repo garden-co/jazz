@@ -27,19 +27,6 @@ const WINDOWS: [usize; 6] = [
     1024 * 1024,
     1024 * 1024,
 ];
-/// All channel-frame credit (charged at [`channel_frame_credit_cost`]) that a
-/// conforming sender can have outstanding on one connection, across classes.
-/// A receiver that queues raw inbound channel frames must admit at least this
-/// much, or a peer that honours every window can still overrun it.
-pub const MAX_OUTSTANDING_CHANNEL_CREDIT: usize = {
-    let mut total = 0;
-    let mut index = 0;
-    while index < WINDOWS.len() {
-        total += WINDOWS[index];
-        index += 1;
-    }
-    total
-};
 fn bucket(class: ChannelClass) -> usize {
     match class {
         ChannelClass::Control => 0,

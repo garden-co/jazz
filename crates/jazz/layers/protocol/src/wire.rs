@@ -30,6 +30,7 @@ pub const WIRE_PROTOCOL_VERSION: u16 = 6;
 /// frame in the complete Rust message/Hello fixtures, plus these explicit
 /// rejection cases, through this module's production decoders. This is
 /// test-only input, not a second wire format.
+#[cfg(any(test, feature = "testing"))]
 pub const WIRE_FRAME_ARTIFACT_CORPUS: &str =
     include_str!("../fixtures/wire_frame_artifact_corpus_v6.json");
 

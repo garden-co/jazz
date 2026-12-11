@@ -23,13 +23,6 @@ use crate::ids::{PhysicalColumnId, RowUuid};
 use crate::object::ResultKey;
 use crate::records::{OwnedRecord, RecordDescriptor, Value, ValueType};
 
-/// Encode only the descriptor portion of the named-cell input role. This is
-/// also the owner for cross-language descriptor corpus generation.
-pub fn encode_named_cell_descriptor(descriptor: &RecordDescriptor) -> Result<Vec<u8>, String> {
-    postcard::to_allocvec(&publication_type::NativeDescriptor(descriptor))
-        .map_err(|error| error.to_string())
-}
-
 /// Encode the named-cell input ABI used by both native hosts. The descriptor
 /// contains names and recursive value types, never compiler field identities.
 pub fn encode_named_cells(record: &OwnedRecord) -> Result<Vec<u8>, String> {

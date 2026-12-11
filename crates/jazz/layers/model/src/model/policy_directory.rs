@@ -74,11 +74,6 @@ pub fn policy_directory_payload(presence: u8, claims: Value) -> Result<Value, St
     )))
 }
 
-/// Direct-store value type for the collision-checked policy-binding directory.
-pub fn policy_binding_directory_claims_value_type() -> ValueType {
-    ValueType::Record(Box::new(policy_directory_descriptor()))
-}
-
 const POLICY_CLAIM_DIRECTORY_MAX_NODES: usize = 1024;
 
 const POLICY_CLAIM_U8: u32 = 0;

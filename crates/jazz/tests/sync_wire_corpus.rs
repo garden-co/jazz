@@ -1405,14 +1405,8 @@ fn produce_sqlite_sync_wire_corpus_v1() {
     let subscribe = unhex(&messages[0].frame_hex);
     let unsubscribe = unhex(&messages[1].frame_hex);
     // Wire v5 hellos are refused; the frame comes from the v6 corpus.
-    let v6_corpus: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("layers/protocol/fixtures/wire_frame_artifact_corpus_v6.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let v6_corpus: serde_json::Value =
+        serde_json::from_str(jazz::wire::WIRE_FRAME_ARTIFACT_CORPUS).unwrap();
     let v5_hello = v6_corpus["rejections"]
         .as_array()
         .unwrap()

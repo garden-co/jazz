@@ -2078,7 +2078,7 @@ fn validate_value_inner(
             // NaN has no representation in any persisted record state. This
             // structural check intentionally does not depend on the stronger
             // constructibility mode: `OwnedRecord::validate` is a durable
-            // admission boundary for externally supplied raw VariantRecords.
+            // admission boundary for externally supplied record bytes.
             if value.is_nan() {
                 Err(Error::InvalidF64NaN)
             } else {

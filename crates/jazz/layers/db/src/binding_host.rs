@@ -627,17 +627,7 @@ fn untrusted_author(config: &OpenConfig) -> Result<(), AuthorSubjectError> {
     AuthorSubject::from_untrusted_canonical(config.identity.author.canonical()).map(|_| ())
 }
 
-/// Verify a Jazz self-signed client identity against the browser-safe
-/// clock (`std::time` panics on wasm32).
-pub fn verify_self_signed(
-    token: &str,
-    app_id: &str,
-    claimed_author: &str,
-) -> HostResult<AuthorSubject> {
-    verify_self_signed_founded(token, app_id, None, claimed_author)
-}
-
-/// [`verify_self_signed`] for a device account founded in `founding` (see
+/// Verify a self-signed proof for a device account founded in `founding` (see
 /// [`OpenAs::SelfSigned`]).
 pub fn verify_self_signed_founded(
     token: &str,
@@ -656,7 +646,7 @@ fn now_seconds() -> HostResult<u64> {
         .as_secs())
 }
 
-/// [`verify_self_signed`], with the proof's `exp` in Unix seconds.
+/// Verify the proof and return its expiration in Unix seconds.
 fn verify_self_signed_until(
     token: &str,
     app_id: &str,

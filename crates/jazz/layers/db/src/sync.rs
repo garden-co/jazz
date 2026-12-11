@@ -95,6 +95,7 @@ mod pending;
 pub use crate::wire::TransportError;
 pub(crate) use conflicts::Built;
 pub use conflicts::CellRef;
+#[cfg(any(test, feature = "testing"))]
 pub use conflicts::WriteConflict;
 pub use large_delta::{CellDelta, WireDelta};
 pub(crate) use pending::PENDING_DDL;
@@ -4592,11 +4593,13 @@ impl FollowMemo {
     /// What `key` found, unless a row changed since it was read.
     fn get(&mut self, key: &FollowKey, at: FollowAt) -> Option<Rc<Vec<Image>>> {
         if at != self.at {
+            #[cfg(any(test, feature = "testing"))]
             follow_memo_count(|stats| stats.dropped += u64::from(!self.by.is_empty()));
             self.by.clear();
             self.at = at;
         }
         let found = self.by.get(key).cloned();
+        #[cfg(any(test, feature = "testing"))]
         follow_memo_count(|stats| {
             if found.is_some() {
                 stats.hits += 1;
@@ -4627,7 +4630,7 @@ impl Drop for FollowMemoGuard {
 /// Follow-memo uses on this thread (tests only): rows reused, read, and
 /// memos dropped because a row changed while they were kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
+#[cfg(any(test, feature = "testing"))]
 pub struct FollowMemoStats {
     pub hits: u64,
     pub misses: u64,
@@ -4646,15 +4649,13 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 pub type FollowReadHook = Box<dyn FnMut(&Storage, &str, &str)>;
 
+#[cfg(any(test, feature = "testing"))]
 fn follow_memo_count(f: impl FnOnce(&mut FollowMemoStats)) {
-    #[cfg(any(test, feature = "testing"))]
     FOLLOW_MEMO_STATS.with(|cell| {
         let mut stats = cell.get();
         f(&mut stats);
         cell.set(stats);
     });
-    #[cfg(not(any(test, feature = "testing")))]
-    let _ = f;
 }
 
 /// Tests only: this thread's follow-memo counts so far.

@@ -27,6 +27,7 @@ use crate::storage::SqlConnection;
 
 /// What the authority's accepted history says about one accepted write of a
 /// row. Derived on demand; nothing of it is stored.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteConflict {
     /// The seq the write landed at.
@@ -144,6 +145,7 @@ impl Knowledge {
     /// What a write built on `built` saw: an accepted version and every
     /// version before it, or an unsettled commit's version and what that
     /// was built on, down the chain.
+    #[cfg(any(test, feature = "testing"))]
     fn of(built: Built, versions: &[Version]) -> Self {
         let mut also = BTreeSet::new();
         let mut at = built;
@@ -175,6 +177,7 @@ const DELETION: &str = "_state";
 
 /// Whether two writes' authored-column bitmasks overlap; `None` authors
 /// every column, `_state` included.
+#[cfg(any(test, feature = "testing"))]
 fn authored_overlap(left: Option<&[u8]>, right: Option<&[u8]>) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => left.iter().zip(right).any(|(l, r)| l & r != 0),
@@ -668,7 +671,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The accepted versions of a row, in seq order: its whole history,
     /// for conflict analysis in tests. A merge decision never reads this
     /// ([`Self::merge_base`]).
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    #[cfg(any(test, feature = "testing"))]
     async fn accepted_versions(
         &self,
         table: &str,
@@ -706,7 +709,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Whether each accepted write of a row maybe conflicts, and its
     /// conflict analysis (SPEC 4 §4.6, "Maybe conflicting"), in seq order:
     /// derived on demand and never stored.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))] // Derived on demand; tests read it.
+    #[cfg(any(test, feature = "testing"))]
     pub(super) async fn row_write_conflicts(
         &self,
         table: &str,
@@ -798,6 +801,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .collect::<Vec<_>>()
             .await
             .map_err(storage)?;
+        #[cfg(any(test, feature = "testing"))]
         self.decision_reads
             .set(self.decision_reads.get() + versions.len() as u64);
         Ok(versions)
@@ -833,7 +837,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(at.map(|at| at as u64))
     }
 
-    /// What a write built on `built` saw ([`Knowledge::of`]), and the
+    /// What a write built on `built` saw (following the write’s base chain), and the
     /// row's versions it needs to tell: from the lowest version its chain
     /// names up to `before`. Read downwards in ranges as the chain walks
     /// back, so it never reads a version below the chain's floor.
@@ -1019,6 +1023,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         Some(v) => Some(v.seq),
                         None => {
                             let at = self.version_at_or_before(table, row, key, floor).await?;
+                            #[cfg(any(test, feature = "testing"))]
                             self.decision_reads
                                 .set(self.decision_reads.get() + u64::from(at.is_some()));
                             at
@@ -1136,7 +1141,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// conflict rather than merged or written over the version it missed.
     ///
     /// What the writer saw of each branch key it wrote is its base there
-    /// ([`Knowledge::of`]); with no base there it held no image of the row
+    /// (following the write’s base chain); with no base there it held no image of the row
     /// and saw none of its versions. A branch-view write whose writer held
     /// no head version showed the base's row: over a live base it saw what
     /// its base on the base's key names (none without one), and a frozen
@@ -1367,7 +1372,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// `None` unbranched) maybe conflicts, and its conflict analysis, in seq
     /// order (SPEC 4 §4.6, INV-HIST-21). Derived from this store's accepted
     /// history on demand; meaningful on the authority.
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn write_conflicts(
         &self,
         table: &str,
