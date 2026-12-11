@@ -2545,7 +2545,9 @@ fn foreground_command(
             row_id,
             column,
         } => {
-            let progress = block_on(binding.download_progress(table, &row_id, column)?)?;
+            // What the device holds is in the scope's persistent store; the
+            // foreground's in-memory store only holds what it has read.
+            let progress = block_on(client.authority.download_progress(table, &row_id, column)?)?;
             Response::Progress {
                 progress_json: serde_json::to_string(&progress)
                     .expect("a transfer's progress serializes"),

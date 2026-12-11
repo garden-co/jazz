@@ -439,7 +439,7 @@ export class NativeForegroundDb {
 
   /**
    * How much of the large value in `column` of row `rowId` (16 bytes) this
-   * foreground holds; `null` for a value held inline, or from an older
+   * device holds (in its scope's persistent store); `null` for a value held inline, or from an older
    * native build.
    */
   downloadProgress(table: string, rowId: Uint8Array, column: string): TransferProgress | null {

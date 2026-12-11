@@ -602,7 +602,8 @@ pub enum ForegroundDbCommandRequest {
     /// with [`ForegroundDbCommandResponse::Transfers`]. The first drain
     /// starts watching, and answers every upload under way. Append-only.
     DrainTransfers,
-    /// How much of a large value the foreground holds (SPEC 19.12),
+    /// How much of a large value the device holds, in the scope's
+    /// persistent store (SPEC 19.12),
     /// answered with [`ForegroundDbCommandResponse::Progress`]. Append-only.
     DownloadProgress {
         table: String,
