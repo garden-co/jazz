@@ -823,9 +823,11 @@ verified route/request correlation precede this internal receipt application.
   explicitly mapped or tombstoned by the lineage publication. The decision must
   preserve deterministic authorization for old authored versions, live clients
   on older schemas, historical reads, and operation-specific permission advice.
-- **History visibility rule.** Decide whether current-row readability should
-  imply visibility for all historical versions of that row, or whether history
-  sync/read must evaluate read policy per historical cut.
+- ✅ **History visibility rule.** Each table decides with its history rule
+  (§7.6, `INV-RLS-27`): from current readability alone (`hasCurrentAccess()`)
+  to the read policy at each version's own span (`hasHistoricalAccess()`,
+  `past`), always with a check of current state. A table without one keeps
+  current-row visibility.
 - **Write-denial surfacing to clients.** A permission-denied write currently
   never reaches global durability and `AsyncWriteHandle.wait({ tier })` hangs
   instead of rejecting. Clients need a deterministic rejection signal (analogous

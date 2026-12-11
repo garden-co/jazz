@@ -118,8 +118,8 @@ definePermissions({
 - `hasCurrentAccess()` is the table's own `read` rule now, and
   `hasHistoricalAccess()` is the same rule at the version's time. If `read` changes,
   history follows.
-- Every way a `readHistory` rule can pass must check current access, so losing
-  access to a row hides its history too. See
+- Every way a `readHistory` rule can pass must check current state, so losing
+  what that check requires hides the history at once. See
   [the rule's reference](/docs/schemas/policies#history-access-readhistory) for
   what deploy accepts.
 

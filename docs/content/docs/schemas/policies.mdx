@@ -954,7 +954,9 @@ export const permissions = definePermissions({
 #### Every rule needs a current check
 
 Every way a `readHistory` rule can pass must include a check of current state: a `now`
-condition or `hasCurrentAccess()`. Losing access to a row then hides its history at once, too.
+condition or `hasCurrentAccess()`. Losing what that check requires then hides the history at
+once: with `hasCurrentAccess()`, losing read access to the row; with `{ now: { role: "admin" } }`,
+losing the admin role (even if the row itself stays readable).
 Deploy (and `jazz-tools generate`) refuses a rule that can pass on the past alone:
 
 | Refused                                            | Allowed                                                  |

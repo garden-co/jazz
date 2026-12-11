@@ -963,3 +963,181 @@ fn a_history_rules_conditions_name_real_columns() {
     .expect_err("refused");
     assert!(error.contains("policies.history"), "{error}");
 }
+
+// ---- past on branches ----
+
+/// A branched note, readable while `visibility = 'shared'`, with
+/// `history` as its history rule.
+fn branched_schema(history: HistoryPolicy) -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("visibility", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::eq_literal(
+                                "visibility",
+                                jazz::tools::Value::Text("shared".into()),
+                            ))
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_history(history),
+                    ),
+            )
+            .build(),
+    )
+}
+
+fn branch(n: u8) -> jazz::protocol::BranchSelector {
+    jazz::protocol::BranchSelector::new([(
+        "branch_id",
+        Value::Uuid(uuid::Uuid::from_bytes([n; 16])),
+    )])
+}
+
+/// `main` (branch 1) is shared throughout. A draft (branch 2) of the same
+/// row is written privately twice, then published. Reading the draft's
+/// history, `past` judges each version by the draft's own state at its
+/// span, not by `main`'s: under `allOf(hasCurrentAccess(),
+/// hasHistoricalAccess())` Bob sees only the published version, under
+/// `hasCurrentAccess()` all three.
+///
+/// ```text
+/// main:  "main" (shared) ─────────────────────────────────────────
+/// draft: "draft 1" (private) ── "draft 2" (private) ── "draft 3" (shared)
+///          ✗                      ✗                      ✓   (current and historical)
+///          ✓                      ✓                      ✓   (current only)
+/// ```
+#[test]
+fn past_on_a_branch_reads_that_branchs_own_history() {
+    let fields = |visibility: &str, title: &str| {
+        BTreeMap::from([
+            (
+                "visibility".to_owned(),
+                Value::String(visibility.to_owned()),
+            ),
+            ("title".to_owned(), Value::String(title.to_owned())),
+        ])
+    };
+    let write = |db: &Db| {
+        for (n, visibility, title) in [(1, "shared", "main"), (2, "private", "draft 1")] {
+            block_on(db.insert(
+                "notes",
+                fields(visibility, title),
+                jazz::db::InsertOptions {
+                    row_id: Some(note()),
+                    target: jazz::db::ExactWriteTarget::Branch(branch(n)),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        for (visibility, title) in [("private", "draft 2"), ("shared", "draft 3")] {
+            block_on(db.update(
+                "notes",
+                note(),
+                fields(visibility, title),
+                jazz::db::UpdateOptions {
+                    target: jazz::db::WriteTarget::BranchView {
+                        head: branch(2),
+                        base: None,
+                    },
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+    };
+    let history = |db: &Db, n: u8| {
+        let prepared = db.prepare_query(&history_of(note())).unwrap();
+        titles(
+            &block_on(db.all_for_identity(
+                &prepared,
+                ReadOpts::default().branch_view(branch(n), None),
+                bob(),
+            ))
+            .unwrap(),
+        )
+    };
+
+    let strict = open(branched_schema(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    )));
+    write(&strict);
+    assert_eq!(history(&strict, 1), ["main"]);
+    assert_eq!(history(&strict, 2), ["draft 3"]);
+
+    let retroactive = open(branched_schema(HistoryPolicy::Rule(PolicyExpr::SelfRead)));
+    write(&retroactive);
+    assert_eq!(history(&retroactive, 1), ["main"]);
+    assert_eq!(history(&retroactive, 2), ["draft 1", "draft 2", "draft 3"]);
+}
+
+/// A `past` condition on the branch row's own columns judges each version
+/// by its own state: whoever reads a shared draft sees the versions
+/// written while it was shared, not the private one between them.
+///
+/// ```text
+/// draft: "a" (shared) ── "b" (private) ── "c" (shared)
+///          ✓               ✗                ✓
+/// ```
+#[test]
+fn past_conditions_on_a_branch_judge_each_version_by_its_own_state() {
+    let db = open(branched_schema(HistoryPolicy::Rule(
+        HistoryPolicy::now_past(
+            Some(PolicyExpr::SelfRead),
+            Some(PolicyExpr::eq_literal(
+                "visibility",
+                jazz::tools::Value::Text("shared".into()),
+            )),
+        ),
+    )));
+    let fields = |visibility: &str, title: &str| {
+        BTreeMap::from([
+            (
+                "visibility".to_owned(),
+                Value::String(visibility.to_owned()),
+            ),
+            ("title".to_owned(), Value::String(title.to_owned())),
+        ])
+    };
+    block_on(db.insert(
+        "notes",
+        fields("shared", "a"),
+        jazz::db::InsertOptions {
+            row_id: Some(note()),
+            target: jazz::db::ExactWriteTarget::Branch(branch(2)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    for (visibility, title) in [("private", "b"), ("shared", "c")] {
+        block_on(db.update(
+            "notes",
+            note(),
+            fields(visibility, title),
+            jazz::db::UpdateOptions {
+                target: jazz::db::WriteTarget::BranchView {
+                    head: branch(2),
+                    base: None,
+                },
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    let prepared = db.prepare_query(&history_of(note())).unwrap();
+    let seen = titles(
+        &block_on(db.all_for_identity(
+            &prepared,
+            ReadOpts::default().branch_view(branch(2), None),
+            bob(),
+        ))
+        .unwrap(),
+    );
+    assert_eq!(seen, ["a", "c"]);
+}

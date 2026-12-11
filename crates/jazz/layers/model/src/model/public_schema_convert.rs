@@ -463,8 +463,8 @@ pub fn check_history_rule_expr(rule: &PolicyExpr, path: &str) -> Result<(), Sche
         return Err(err(
             path,
             "a readHistory rule must check current access on every way it can pass, so losing \
-             access to a row hides its history too: add hasCurrentAccess() or a `now` \
-             condition (for example allOf(hasCurrentAccess(), hasHistoricalAccess())). To read \
+             what that check requires hides the history at once: add hasCurrentAccess() or a \
+             `now` condition (for example allOf(hasCurrentAccess(), hasHistoricalAccess())). To read \
              history without current access (an audit), read it from your backend",
         ));
     }
