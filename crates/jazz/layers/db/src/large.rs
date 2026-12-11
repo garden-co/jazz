@@ -2018,10 +2018,8 @@ async fn held_bytes<Driver: SqlConnection + Send>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlannedNode {
     pub(crate) request: ChunkRequest,
-    /// Its encoded bytes; for a leaf whose bytes moved to the chunk store,
-    /// the logical bytes its parent counts for it, which differ from the
-    /// encoded length by the leaf's few header bytes. Progress counts in
-    /// these.
+    /// What progress counts for it: a leaf's logical bytes (as its parent
+    /// counts them), none for a branch. Batches are cut by encoded bytes.
     pub(crate) size: u64,
 }
 
@@ -2067,14 +2065,13 @@ pub(crate) async fn push_plan<Driver: SqlConnection + Send>(
         })
         .await
         .map_err(storage)?;
-        let Some((length, branch)) = found else {
+        let Some((_, branch)) = found else {
             absent.push(request);
             continue;
         };
-        let size = match u64::try_from(length) {
-            Ok(0) | Err(_) => logical,
-            Ok(length) => length,
-        };
+        // Progress counts the logical bytes leaves carry; a branch
+        // carries none of its own.
+        let size = if branch { 0 } else { logical };
         if branch {
             // A branch's bytes stay in this store; stored nodes were
             // verified on the way in.

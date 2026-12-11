@@ -109,12 +109,12 @@ func TestFilesReportProgress(t *testing.T) {
 	if held == nil || held.DoneBytes != uint64(len(content)) || held.TotalBytes != held.DoneBytes || held.State != TransferDone {
 		t.Fatalf("download progress: %+v", held)
 	}
-	// With no server to take it, the upload waits.
+	// Without a server nothing uploads.
 	transfers, err := db.Transfers(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(transfers) != 1 || transfers[0].State != TransferWaiting || transfers[0].TotalBytes != uint64(len(content)) || transfers[0].Transaction == "" {
+	if len(transfers) != 0 {
 		t.Fatalf("transfers: %+v", transfers)
 	}
 }

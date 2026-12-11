@@ -48,10 +48,8 @@ fn uploads_stream_a_value_in_pieces() {
         held,
         json!({ "totalBytes": bytes.len(), "doneBytes": bytes.len(), "state": "done" })
     );
-    // With no server to take it, the upload waits.
-    let transfers = parse(&jazz.transfers().unwrap());
-    assert_eq!(transfers[0]["state"], "waiting", "{transfers}");
-    assert_eq!(transfers[0]["totalBytes"], bytes.len(), "{transfers}");
+    // Without a server nothing uploads.
+    assert_eq!(parse(&jazz.transfers().unwrap()), json!([]));
 
     let update = jazz
         .clone()
@@ -277,12 +275,8 @@ async fn an_uploads_progress_is_reported_until_done() {
         while let Ok(reported) = changes.recv_timeout(Duration::from_secs(10)) {
             let transfer = reported.as_array().unwrap()[0].clone();
             assert!(transfer["transaction"].is_string(), "{transfer}");
-            // What is pushed: leaves as stored (compressed), branches.
-            let total = transfer["totalBytes"].as_u64().unwrap();
-            assert!(
-                total > 0 && total <= bytes.len() as u64 + 4096,
-                "{transfer}"
-            );
+            // In the value's bytes, however its leaves are stored.
+            assert_eq!(transfer["totalBytes"], bytes.len(), "{transfer}");
             let done = transfer["state"] == "done";
             last = Some(transfer);
             if done {

@@ -8779,6 +8779,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Vec::new();
         };
         let client = &mut *client;
+        if client.no_server() {
+            // Nothing uploads without a server: nothing to report.
+            client.uploads_changed.clear();
+            return Vec::new();
+        }
         if client.uploads_changed.is_empty() {
             return Vec::new();
         }
@@ -13038,6 +13043,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     pub fn transfer_progress(&self, tx: u64) -> Option<TransferProgress> {
         let inner = self.inner.without_overlay();
         let client = inner.client()?;
+        if client.no_server() {
+            return None;
+        }
         let connected = client.port.connected();
         client
             .uploads
@@ -13052,6 +13060,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let Some(client) = inner.client() else {
             return Vec::new();
         };
+        if client.no_server() {
+            return Vec::new();
+        }
         let connected = client.port.connected();
         client
             .uploads
@@ -14641,8 +14652,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if let Some(tx) = own
                         && let Some(upload) = client.uploads.get_mut(&tx)
                     {
-                        upload.planned = Some(nodes.iter().map(|node| node.size).sum());
-                        upload.done = 0;
+                        // Progress counts logical bytes, so the total
+                        // stays the values' length: what this link need
+                        // not push (held already, or repeated) counts as
+                        // done from the start.
+                        let left: u64 = nodes.iter().map(|node| node.size).sum();
+                        upload.planned = Some(upload.estimate.max(left));
+                        upload.done = upload.estimate.saturating_sub(left);
                         client.uploads_changed.insert(tx);
                     }
                     if !nodes.is_empty() {
