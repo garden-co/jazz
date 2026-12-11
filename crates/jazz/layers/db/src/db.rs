@@ -1005,12 +1005,11 @@ fn json_item_len(value: &Sql) -> Option<usize> {
     }
 }
 
-/// One read's nesting of its relations (`Store::node`), shared by every row
-/// it nests: one read, as one identity, through one view and cut. Its
-/// relations' rows depend only on the relation and the parent value, so
-/// the run builds each relation's SQL (and each parent-cell read) once and
-/// rebinds only the parent, and reads each (relation, parent value) once
-/// where values repeat (relations keyed by a parent's column).
+/// One read's nesting of its relations ([`Store::nest`]), shared by every
+/// level it nests: one read, as one identity, through one view and cut.
+/// A level reads each distinct parent value once ([`Store::relation_level`]);
+/// where it reads per parent value, the run builds each relation's SQL once
+/// and rebinds only the parent.
 ///
 /// It lives for one call and dies with it, so nothing it holds outlives the
 /// read: relations are keyed by address, valid while the run borrows the
@@ -1021,23 +1020,12 @@ struct RelationRun<'q> {
     prepared: &'q PreparedQuery,
     read: &'q ReadSpec,
     sessions: (Option<Session>, Session),
-    /// Whether to reuse at all (always, outside tests that compare with the
-    /// uncached path).
-    reuse: bool,
     /// Per relation and parent shape (an array of references or a scalar):
     /// its compiled children and the parameter holding the parent.
     sql: HashMap<(*const crate::query::ArraySubquery, bool), (Compiled, usize)>,
-    /// Per relation: the read of its parent cell.
-    cells: HashMap<*const crate::query::ArraySubquery, crate::compile::CellRead>,
-    /// Per relation keyed by a parent's column, parent shape and bound
-    /// parent value: its children.
-    children:
-        HashMap<(*const crate::query::ArraySubquery, bool, Option<ParentKey>), Vec<ResultNode>>,
     /// Whether to nest a level's rows with one statement per relation
     /// ([`Store::nest_level`]) rather than per row (always, outside tests
     /// that compare the two).
-    /// Each relation is then read once per run, so there is nothing to
-    /// cache for it.
     batch: bool,
     /// A live result's relation statements, kept across its runs
     /// ([`Store::nest_relations_kept`]); `None` for any other read.
@@ -1229,10 +1217,7 @@ impl<'q> RelationRun<'q> {
             read,
             owner: inner.owner(),
             sessions: inner.read_sessions(prepared, identity),
-            reuse: relation_reuse(),
             sql: HashMap::new(),
-            cells: HashMap::new(),
-            children: HashMap::new(),
             batch: relation_batch(),
             kept: None,
             path: Vec::new(),
@@ -1276,30 +1261,6 @@ impl ParentKey {
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
-    static RELATION_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// Whether relation nesting reuses SQL and rows within a read.
-fn relation_reuse() -> bool {
-    #[cfg(any(test, feature = "testing"))]
-    {
-        RELATION_REUSE.with(std::cell::Cell::get)
-    }
-    #[cfg(not(any(test, feature = "testing")))]
-    {
-        true
-    }
-}
-
-/// Tests only: nest relations without reusing SQL or rows within a read
-/// (`false`), on this thread, to compare with the reusing path.
-#[cfg(any(test, feature = "testing"))]
-pub fn set_relation_reuse_for_test(reuse: bool) {
-    RELATION_REUSE.with(|cell| cell.set(reuse));
-}
-
-#[cfg(any(test, feature = "testing"))]
-thread_local! {
     static RELATION_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
@@ -1335,6 +1296,20 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 pub fn take_vm_steps_for_test() -> u64 {
     VM_STEPS.with(|cell| cell.replace(0))
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static QUERY_STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: the row-reading query statements (roots and relation
+/// children, not parent-cell reads) this thread has run since the last
+/// call, then zero, so a test can tell a level read in one statement from
+/// one read per parent.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_query_statements_for_test() -> u64 {
+    QUERY_STATEMENTS.with(|cell| cell.replace(0))
 }
 
 /// The application tables a store holds, by their stored columns.
@@ -6711,6 +6686,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
             VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+            QUERY_STATEMENTS.with(|cell| cell.set(cell.get() + 1));
         }
         if let Some(error) = blocked {
             return Err(error);
@@ -7171,35 +7147,39 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// relations: what [`Store::relation`] returns for each, read with one
     /// statement for all distinct parent values (per [`BATCH_BYTES`] of
     /// them, as bound). A parent that binds as SQL `NULL` (or not at all,
-    /// NaN) has no children, as `= NULL` matches no row. These fall back
-    /// to [`Store::relation`]: a parent value too large to share a bound
-    /// list (over [`BATCH_BYTES`] encoded), and for the whole level,
-    /// parents with no exact shared JSON form (reals, text that is not
-    /// UTF-8, blobs mixed with other values), of mixed shapes, or children
-    /// too wide to batch (see [`crate::compile::Ctx::compile_children_batch`]).
+    /// NaN) has no children, as `= NULL` matches no row. These are read
+    /// with one statement per distinct value instead: a value too large to
+    /// share a bound list (over [`BATCH_BYTES`] encoded), and for the whole
+    /// level, parents with no exact shared JSON form (reals, text that is
+    /// not UTF-8, blobs mixed with other values), of mixed shapes, or
+    /// children too wide to batch (see
+    /// [`crate::compile::Ctx::compile_children_batch`]). Either way the
+    /// children of the whole level then nest together, so the level below
+    /// batches again.
     async fn relation_level(
         &self,
         run: &mut RelationRun<'_>,
         array: &crate::query::ArraySubquery,
         parents: &[Value],
     ) -> Result<Vec<Vec<ResultNode>>, Error> {
-        let mut index: HashMap<ParentKey, usize> = HashMap::new();
-        // Each distinct bound value, and a parent that binds it.
+        let mut index: HashMap<(bool, ParentKey), usize> = HashMap::new();
+        // Each distinct bound value (per shape), and a parent that binds it.
         let mut values: Vec<(Sql, &Value)> = Vec::new();
         let mut of_parent: Vec<Option<usize>> = Vec::with_capacity(parents.len());
         let mut shape = None;
+        let mut blobs = None;
         let mut batchable = true;
         for parent in parents {
-            let elements = match parent {
-                Value::Nullable(Some(inner)) => matches!(**inner, Value::Array(_)),
-                value => matches!(value, Value::Array(_)),
-            };
+            let elements = crate::compile::is_ref_array(parent);
             match crate::values::to_sql(parent)? {
                 None | Some(Sql::Null) => of_parent.push(None),
                 Some(sql) => {
                     batchable &= *shape.get_or_insert(elements) == elements;
+                    // A bound list holds blobs or other values, not both.
+                    let blob = matches!(sql, Sql::Blob(_));
+                    batchable &= *blobs.get_or_insert(blob) == blob;
                     let next = values.len();
-                    let at = *index.entry(ParentKey::of(&sql)).or_insert(next);
+                    let at = *index.entry((elements, ParentKey::of(&sql))).or_insert(next);
                     if at == next {
                         values.push((sql, parent));
                     }
@@ -7208,9 +7188,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         let elements = shape.unwrap_or(false);
+        let blobs = blobs.unwrap_or(false);
         let (_, max_bytes) = batch_limits();
         // Chunks of distinct values, each bound as one list of at most
-        // `max_bytes` (as encoded); values alone over it read per parent.
+        // `max_bytes` (as encoded); values alone over it read by themselves.
         let mut chunks: Vec<Vec<usize>> = Vec::new();
         let mut alone: Vec<usize> = Vec::new();
         if batchable {
@@ -7236,6 +7217,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 chunks.push(chunk);
             }
         }
+        // The level's children, and for each the value it belongs to.
         let mut rows = Vec::new();
         let mut keys = Vec::new();
         for (n, chunk) in chunks.iter().enumerate() {
@@ -7243,7 +7225,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 break;
             }
             let list: Vec<&Sql> = chunk.iter().map(|at| &values[*at].0).collect();
-            let blobs = list.iter().any(|value| matches!(value, Sql::Blob(_)));
             let Some((_, list)) = crate::compile::json_list(&list, "?") else {
                 batchable = false;
                 break;
@@ -7269,11 +7250,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         if !batchable {
-            let mut out = Vec::with_capacity(parents.len());
-            for parent in parents {
-                out.push(Box::pin(self.relation(run, array, parent)).await?);
-            }
-            return Ok(out);
+            rows.clear();
+            keys.clear();
+            alone = (0..values.len()).collect();
+        }
+        for at in alone {
+            let children = self.relation_rows(run, array, values[at].1).await?;
+            keys.extend(std::iter::repeat_n(at, children.len()));
+            rows.extend(children);
         }
         // The levels below this one are on its path.
         run.path.push(array.column_name.clone());
@@ -7283,9 +7267,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut groups: Vec<Vec<ResultNode>> = (0..values.len()).map(|_| Vec::new()).collect();
         for (at, node) in keys.into_iter().zip(nodes) {
             groups[at].push(node);
-        }
-        for at in alone {
-            groups[at] = self.relation(run, array, values[at].1).await?;
         }
         // A value shared by several parents gives each a copy; its last
         // parent takes the original.
@@ -7377,21 +7358,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         array: &crate::query::ArraySubquery,
         id: RowUuid,
     ) -> Result<Value, Error> {
-        let key = array as *const crate::query::ArraySubquery;
-        let cell = match run.reuse.then(|| run.cells.get(&key)).flatten() {
-            Some(cached) => {
-                let mut cell = cached.clone();
-                cell.params[cell.id_param] = Sql::Blob(id.0.as_bytes().to_vec());
-                cell
-            }
-            None => {
-                let cell = run.ctx(self).compile_cell(table, &array.outer_column, id)?;
-                if run.reuse {
-                    run.cells.insert(key, cell.clone());
-                }
-                cell
-            }
-        };
+        let cell = run.ctx(self).compile_cell(table, &array.outer_column, id)?;
         let value: Option<Sql> = self
             .conn
             .cached_row(&cell.sql, params_from_iter(cell.params.iter()), |r| {
@@ -7411,59 +7378,52 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// The children `array` relates to `parent`, each with its own
-    /// relations. Within one run the same relation of the same parent value
-    /// reads the same rows, so a relation keyed by a parent's column (a
-    /// forward reference, or an array of them) reads them once. One keyed
-    /// by the parent's own id meets each parent once, so it is not kept.
+    /// relations (nested by [`Store::nest`], so a level below reads in
+    /// one statement where it can).
     async fn relation(
         &self,
         run: &mut RelationRun<'_>,
         array: &crate::query::ArraySubquery,
         parent: &Value,
     ) -> Result<Vec<ResultNode>, Error> {
-        let key = array as *const crate::query::ArraySubquery;
-        let elements = match parent {
-            Value::Nullable(Some(inner)) => matches!(**inner, Value::Array(_)),
-            value => matches!(value, Value::Array(_)),
-        };
+        let children = self.relation_rows(run, array, parent).await?;
+        // The levels below this one are on its path.
+        run.path.push(array.column_name.clone());
+        let nodes = Box::pin(self.nest(run, &array.table, &array.nested_arrays, children)).await;
+        run.path.pop();
+        nodes
+    }
+
+    /// The rows `array` relates to `parent`, without their relations, in
+    /// one statement for this parent. Only the parent's own parameter
+    /// differs between parents of one shape (a scalar, or an array of
+    /// references), so the run compiles it once per relation and shape.
+    async fn relation_rows(
+        &self,
+        run: &mut RelationRun<'_>,
+        array: &crate::query::ArraySubquery,
+        parent: &Value,
+    ) -> Result<Vec<CurrentRow>, Error> {
+        let key = (
+            array as *const crate::query::ArraySubquery,
+            crate::compile::is_ref_array(parent),
+        );
         let bound = crate::values::to_sql(parent)?;
-        let memo = (key, elements, bound.as_ref().map(ParentKey::of));
-        let memoise = run.reuse && array.outer_column != "id";
-        if memoise && let Some(nodes) = run.children.get(&memo) {
-            return Ok(nodes.clone());
-        }
-        // Only the parent's own parameter differs between parents of one
-        // shape (a scalar, or an array of references).
-        let compiled = match run
-            .reuse
-            .then(|| run.sql.get(&(key, elements)))
-            .flatten()
-            .zip(bound.as_ref())
-        {
+        let compiled = match run.sql.get(&key).zip(bound) {
             Some(((cached, at), bound)) => {
                 let mut compiled = cached.clone();
-                compiled.params[*at] = bound.clone();
+                compiled.params[*at] = bound;
                 compiled
             }
             None => {
                 let (compiled, at) = run.ctx(self).compile_children(array, parent)?;
-                if run.reuse
-                    && let Some(at) = at
-                {
-                    run.sql.insert((key, elements), (compiled.clone(), at));
+                if let Some(at) = at {
+                    run.sql.insert(key, (compiled.clone(), at));
                 }
                 compiled
             }
         };
-        let children = self.execute(&compiled, &array.table).await?;
-        let mut nodes = Vec::with_capacity(children.len());
-        for child in children {
-            nodes.push(Box::pin(self.node(run, &array.table, &array.nested_arrays, child)).await?);
-        }
-        if memoise {
-            run.children.insert(memo, nodes.clone());
-        }
-        Ok(nodes)
+        self.execute(&compiled, &array.table).await
     }
 
     // ---- write primitives ---------------------------------------------
@@ -15877,4 +15837,126 @@ pub(crate) fn unsupported_merge_fn(
         crate::options::Reason::UnsupportedMergeFunction,
         format!("{table}.{column}: {unsupported}"),
     )
+}
+
+#[cfg(test)]
+mod relation_level_tests {
+    use super::*;
+    use crate::options::block_on;
+    use crate::query::{ArraySubquery, Query};
+    use jazz_model::model::public_schema::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+    /// A level whose parent values mix blobs with other values can't share
+    /// one bound list, so it reads one statement per distinct value; the
+    /// level below it still reads in one statement, and every parent gets
+    /// what nesting one row at a time gives it.
+    ///
+    /// This is a white-box test of [`Store::relation_level`] because the
+    /// public API can't build such a level: its parent values all decode
+    /// by one declared column type, so they are all blobs or none are.
+    ///
+    /// ```
+    /// parents (blob, blob, text, blob again) ──1 stmt per value──► items
+    ///                                                                └──1 stmt──► tags of every item
+    /// ```
+    #[test]
+    fn mixed_blob_parents_read_per_value_and_the_level_below_batches() {
+        let schema = SchemaBuilder::new()
+            .table(TableSchemaBuilder::new("parents").column("k", ColumnType::Bytea))
+            .table(TableSchemaBuilder::new("items").column("key", ColumnType::Bytea))
+            .table(
+                TableSchemaBuilder::new("tags")
+                    .column("item", ColumnType::Uuid)
+                    .column("label", ColumnType::Text),
+            )
+            .build();
+        let db = block_on(Db::open(DbConfig::new(
+            JazzSchema::new(&schema).unwrap(),
+            DbIdentity {
+                node: crate::ids::NodeUuid::from_bytes([0x36; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let insert = |table: &str, row: RowUuid, values: Vec<(&str, Value)>| {
+            block_on(
+                db.insert(
+                    table,
+                    values
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), value))
+                        .collect(),
+                    InsertOptions {
+                        row_id: Some(row),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .unwrap();
+        };
+        let mut items = 0;
+        for (key, count) in [(&b"a"[..], 2), (&b"b"[..], 3)] {
+            for _ in 0..count {
+                items += 1;
+                let item = RowUuid::from_bytes([items; 16]);
+                insert("items", item, vec![("key", Value::Bytes(key.to_vec()))]);
+                for t in 0..2 {
+                    insert(
+                        "tags",
+                        RowUuid::from_bytes([0x80 + items * 2 + t; 16]),
+                        vec![
+                            ("item", Value::Uuid(item.0)),
+                            ("label", Value::String(format!("tag {t} of {items}"))),
+                        ],
+                    );
+                }
+            }
+        }
+        block_on(db.tick()).unwrap();
+
+        let query = Query::from("parents").array_subquery(
+            ArraySubquery::new("items", "items", "key", "k")
+                .nested(ArraySubquery::new("tags", "tags", "item", "id")),
+        );
+        let prepared = db.prepare_query(&query).unwrap();
+        let array = &prepared.query.array_subqueries[0];
+        // Three distinct values, one of them text, and a blob repeated.
+        let parents = [
+            Value::Bytes(b"a".to_vec()),
+            Value::Bytes(b"b".to_vec()),
+            Value::String("a".to_owned()),
+            Value::Bytes(b"a".to_vec()),
+            Value::Nullable(None),
+        ];
+        let store = db.inner.as_ref();
+        let read = ReadSpec::default();
+        let level = |batch: bool| {
+            set_relation_batch_for_test(batch);
+            take_query_statements_for_test();
+            let nodes = block_on(async {
+                let namespace = store.read_namespace(&prepared).await.unwrap();
+                let mut run = RelationRun::new(store, &prepared, None, &read, namespace);
+                store.relation_level(&mut run, array, &parents).await
+            })
+            .unwrap();
+            (nodes, take_query_statements_for_test())
+        };
+        let (per_row, per_row_statements) = level(false);
+        let (batched, batched_statements) = level(true);
+        set_relation_batch_for_test(true);
+
+        assert_eq!(batched, per_row);
+        let counts: Vec<usize> = batched.iter().map(Vec::len).collect();
+        assert_eq!(counts, [2, 3, 0, 2, 0]);
+        for item in batched.iter().flatten() {
+            let ResultRelation::Array(tags) = &item.relations["tags"] else {
+                panic!("expected an array relation");
+            };
+            assert_eq!(tags.len(), 2);
+        }
+        // The items per distinct value, then every item's tags at once.
+        assert_eq!(batched_statements, 3 + 1);
+        // Nesting per row reads each item's tags by itself.
+        assert_eq!(per_row_statements, 3 + 5);
+    }
 }
