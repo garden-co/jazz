@@ -12,6 +12,7 @@ import {
   FEATURE_PAYLOAD_ZSTD,
   HANDSHAKE_TIMEOUT_MS,
   HEARTBEAT_SILENCE_MS,
+  SUSPENDED_SILENCE_MS,
   MAX_WIRE_PROTOCOL_VERSION,
   MIN_WIRE_PROTOCOL_VERSION,
   WIRE_PROTOCOL_VERSION,
@@ -1219,7 +1220,8 @@ describe("websocket frame carrier", () => {
         expect(isSocketDropWireError(terminals[0] as WireError)).toBe(true);
         expect(socket.closed).toBe(true);
         await expect(ready).resolves.toMatchObject({
-          message: "the server did not answer the connection within 10 s",
+          message:
+            "the server did not answer the connection within 10 s (the socket opened, but the server sent no hello)",
         });
       } finally {
         vi.useRealTimers();
@@ -1244,6 +1246,150 @@ describe("websocket frame carrier", () => {
         expect(socket.closed).toBe(false);
         carrier.close();
       } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    /**
+     * Suspend this process for `ms`, as Vercel freezes a function between
+     * requests: the clock moves on, and no timer or socket event runs until
+     * it resumes. Fake timers don't move for it, so expired timers fire late,
+     * the way they do on resume.
+     */
+    function suspendFor(ms: number, now: { offset: number }) {
+      now.offset += ms;
+    }
+    function suspendableClock() {
+      const now = { offset: 0 };
+      const fakeNow = performance.now.bind(performance);
+      vi.spyOn(performance, "now").mockImplementation(() => fakeNow() + now.offset);
+      return now;
+    }
+
+    // A function frozen between short requests: the handshake timeout
+    // expired during one freeze, the next request ran for a few
+    // milliseconds, then another freeze. On resume, the confirmation timer
+    // fired before the hello waiting in the socket was read, and gave up a
+    // connection the server had answered.
+    it("keeps an attempt whose hello a suspension held back past the handshake timeout", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { carrier, socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        suspendFor(HANDSHAKE_TIMEOUT_MS + 2_000, clock);
+        // Resumed for a moment: the expired timeout starts its confirmation.
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS);
+        expect(terminals).toEqual([]);
+        // Suspended again, past the confirmation, then resumed: timers first.
+        suspendFor(5_000, clock);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([]);
+        // Then the hello the suspension held back.
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await expect(carrier.ready()).resolves.toBeDefined();
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS * 2);
+        expect(terminals).toEqual([]);
+        carrier.close();
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("says which step a timed-out attempt was stuck in, and how long it was suspended", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { carrier, terminals } = heartbeatCarrier();
+        const ready = carrier.ready().catch((error: unknown) => error);
+        suspendFor(HANDSHAKE_TIMEOUT_MS + 5_000, clock);
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS);
+        // Awake for the whole confirmation, and still no hello.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+        await expect(ready).resolves.toMatchObject({
+          message:
+            "the server did not answer the connection within 10 s (the socket opened, but the server sent no hello; this process was suspended for 15 s of 26 s)",
+        });
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    // A function frozen while idle: a proxy dropped its link without a
+    // close meanwhile. The next request waited for the full silence limit
+    // (its queries timing out after 15 s) before the link was replaced.
+    it("gives a heartbeat link up soon after a suspension when no heartbeat was waiting", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        suspendFor(SUSPENDED_SILENCE_MS + 25_000, clock);
+        // Resumed: the late check notices the suspension and confirms.
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(terminals).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+        expect(socket.closed).toBe(true);
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps a link whose heartbeats were waiting when the process resumed", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { carrier, socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        suspendFor(SUSPENDED_SILENCE_MS + 25_000, clock);
+        // Resumed: the late check starts its confirmation, and the heartbeat
+        // that waited in the socket arrives within it.
+        await vi.advanceTimersByTimeAsync(5_000);
+        socket.emitMessage(heartbeat);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([]);
+        await vi.advanceTimersByTimeAsync(19_000);
+        // Heartbeats again from here on: the ordinary limit applies.
+        for (let beat = 0; beat < 5; beat += 1) {
+          await vi.advanceTimersByTimeAsync(20_000);
+          socket.emitMessage(heartbeat);
+        }
+        expect(terminals).toEqual([]);
+        expect(socket.closed).toBe(false);
+        carrier.close();
+      } finally {
+        vi.restoreAllMocks();
         vi.useRealTimers();
       }
     });
@@ -1303,7 +1449,8 @@ describe("websocket frame carrier", () => {
         ]);
         expect(socket.closed).toBe(true);
         await expect(ready).resolves.toMatchObject({
-          message: "the server did not answer the connection within 10 s",
+          message:
+            "the server did not answer the connection within 10 s (the socket opened, but the server sent no hello)",
         });
       } finally {
         vi.useRealTimers();
