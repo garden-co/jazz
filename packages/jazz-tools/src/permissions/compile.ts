@@ -612,7 +612,7 @@ function conditionList(object: Record<string, unknown>, ctx: Ctx): string[] {
   return out;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   if (isNode(value) || handleOf(value) || opOf(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -697,8 +697,7 @@ function historyForm(input: unknown, ctx: Ctx): { text: string; json: PolicyJson
   if (!ctx.history || ctx.depth > 0 || ctx.relation) fail(historyOutsideReadHistory(what));
   if (ctx.history === "past")
     fail(`${what} can't be inside \`past\`: \`past\` already reads the version's own time`);
-  if (what === "hasCurrentAccess()") return { text: what, json: what };
-  if (what === "hasHistoricalAccess()") return { text: what, json: what };
+  if (what !== "{ now, past }") return { text: what, json: what };
   const form = input as { now?: unknown; past?: unknown };
   const columns = tableMeta(ctx.meta, ctx.table).columns;
   const shadowed = Object.keys(form).find((key) => columns.has(key));

@@ -449,13 +449,12 @@ type HistoryErrors<S, T extends keyof S, X> = [X] extends [never]
     : never;
 
 /** `readHistory`'s checks: `{ now, past }` (alone or inside `anyOf` / `allOf`) and every condition. */
-type CheckHistoryRule<S, T extends keyof S, X> = [
-  IsNowPast<X> extends true ? NowPastErrors<S, T, X> : HistoryErrors<S, T, ConditionsIn<X>>,
-] extends [never]
-  ? unknown
-  : IsNowPast<X> extends true
-    ? NowPastErrors<S, T, X>
-    : HistoryErrors<S, T, ConditionsIn<X>>;
+type CheckHistoryRule<
+  S,
+  T extends keyof S,
+  X,
+  E = IsNowPast<X> extends true ? NowPastErrors<S, T, X> : HistoryErrors<S, T, ConditionsIn<X>>,
+> = [E] extends [never] ? unknown : E;
 
 /** Any other rule's checks: its conditions, and no history helper. */
 type CheckPlainRule<S, T extends keyof S, X, WithOld extends boolean> =

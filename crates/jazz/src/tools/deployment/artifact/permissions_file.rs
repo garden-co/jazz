@@ -183,8 +183,20 @@ pub fn read(
                 }
             }
         }
-        for (op, policy) in super::policy_clauses(&policies) {
-            if let Some(system) = [&policy.using, &policy.with_check]
+        let history = match &policies.history {
+            HistoryPolicy::Rule(rule) => Some(rule),
+            _ => None,
+        };
+        if let Some(rule) = history {
+            jazz_model::model::public_schema_convert::check_history_rule_expr(rule, "")
+                .map_err(|error| refuse(format!("{path}.readHistory"), error.message()))?;
+        }
+        let clauses = super::policy_clauses(&policies)
+            .into_iter()
+            .map(|(op, policy)| (op, [policy.using.as_ref(), policy.with_check.as_ref()]))
+            .chain(history.map(|rule| ("readHistory", [Some(rule), None])));
+        for (op, exprs) in clauses {
+            if let Some(system) = exprs
                 .into_iter()
                 .flatten()
                 .find_map(super::encryption::reaches_system_table)
@@ -197,25 +209,6 @@ pub fn read(
                     ),
                 ));
             }
-        }
-        if let HistoryPolicy::Rule(rule) = &policies.history
-            && let Err(error) = jazz_model::model::public_schema_convert::check_history_rule_expr(
-                rule,
-                &format!("{path}.readHistory"),
-            )
-        {
-            return Err(refuse(format!("{path}.readHistory"), error.message()));
-        }
-        if let HistoryPolicy::Rule(rule) = &policies.history
-            && let Some(system) = super::encryption::reaches_system_table(rule)
-        {
-            return Err(refuse(
-                format!("{path}.readHistory"),
-                format!(
-                    "the policy reaches {system}, one of Jazz's system tables; an app policy \
-                     may only test the members table with `exists __e2ee_members(…)`"
-                ),
-            ));
         }
         if policies != TablePolicies::default() {
             permissions.insert(TableName::from(table.as_str()), policies);

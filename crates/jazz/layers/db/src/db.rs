@@ -7866,26 +7866,47 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(plan.join(" | "))
     }
 
-    /// Whether `author` passes `condition`, a part of `table`'s history
-    /// rule with no `past` in it (SPEC 7.6), for `row`: as it stands, or
-    /// with `at`, for its version at `at` with every other row as of `at`
-    /// (one end of the version's span).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn check_history_condition(
+    /// Whether `author` passes `table`'s history rule (SPEC 7.6) for the
+    /// superseded version of `row` at `at`: the rule `history.<table>`
+    /// reads compile, on the current row (`a`) and that version in the
+    /// table's `__h` (`v`). No such version here fails closed.
+    pub(crate) async fn check_history_rule(
         &self,
         schema: &Schema,
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        at: Option<Pos>,
+        at: sync::Pos,
         author: AuthorSubject,
-        condition: &PolicyExpr,
     ) -> Result<bool, Error> {
         let session = self.session(author);
-        self.holds_as_of(schema, table, row, key, at.map(Cut::at), |ctx| {
-            ctx.history_condition(condition, table, "a", &session)
-        })
-        .await
+        let binding = BTreeMap::new();
+        let claims = Session::default();
+        let mut ctx = Ctx::new(schema, None, &claims, &binding)
+            .with_cut(None, false)
+            .with_namespace(self.identity_namespace(schema.policy_schema()).await?);
+        let condition = ctx.history_policy(table, "a", "v", &session)?;
+        let source = ctx.source(table)?;
+        let mut params = ctx.params;
+        params.push(Sql::Blob(row.0.as_bytes().to_vec()));
+        params.push(Sql::Blob(key.to_vec()));
+        params.push(Sql::Integer(at.t()));
+        let n = params.len();
+        let sql = format!(
+            "SELECT COALESCE({condition}, 0) FROM {source} AS a JOIN {} AS v \
+             ON v.id = a.id AND v._branch = a._branch \
+             WHERE a.id = ?{} AND a._branch = ?{} AND v._clock = ?{n}",
+            quote(&format!("{}__h", table.stored)),
+            n - 2,
+            n - 1,
+        );
+        let value: Option<i64> = self
+            .conn
+            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(value.is_some_and(|value| value != 0))
     }
 
     /// [`Store::holds`] for `row` as of `cut`: the row under check and

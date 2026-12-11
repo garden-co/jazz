@@ -9,6 +9,7 @@ import {
   handleOf,
   HANDLE,
   isMagicColumn,
+  isPlainObject,
   json,
   literal,
   newScope,
@@ -597,13 +598,7 @@ function compileRule(
         : (rule as (row: unknown) => unknown)(rowHandle(meta, root))
       : rule;
   if (input === undefined) throw new PermissionsDslError("the rule returned undefined");
-  if (
-    history &&
-    typeof input === "object" &&
-    input !== null &&
-    Object.getPrototypeOf(input) === Object.prototype &&
-    Reflect.ownKeys(input).length === 0
-  )
+  if (history && isPlainObject(input) && Object.keys(input).length === 0)
     throw new PermissionsDslError(
       "readHistory: {} is ambiguous: write `true`, `false`, `{ now: … }`, `{ now: …, past: … }` or a rule",
     );

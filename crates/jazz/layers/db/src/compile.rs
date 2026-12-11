@@ -2501,37 +2501,6 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// `condition`, a part of `table`'s history rule (SPEC 7.6) with no
-    /// `past` in it, on the row at `alias`, as `session`: over current
-    /// state, or under a cut for a `past` part evaluated at one end of a
-    /// version's span. [`PolicyExpr::SelfRead`] is the table's read policy.
-    pub fn history_condition(
-        &mut self,
-        condition: &PolicyExpr,
-        table: &Table,
-        alias: &str,
-        session: &Session,
-    ) -> Result<String, Error> {
-        if session.system {
-            return Ok("1".to_owned());
-        }
-        self.under_policy_schema(table, |ctx, table| {
-            let outer = ctx.history_version.replace(alias.to_owned());
-            let in_past = std::mem::replace(&mut ctx.in_past, true);
-            let compiled = ctx.policy_expr(
-                condition,
-                table,
-                alias,
-                None,
-                session,
-                DEFAULT_INHERITS_DEPTH,
-            );
-            ctx.history_version = outer;
-            ctx.in_past = in_past;
-            compiled
-        })
-    }
-
     /// `expr` held for the version being listed (at `history_version`)
     /// at an end of the span it was current over (SPEC 7.6, 19.9): its
     /// own position; the last position before the next accepted version
@@ -2561,8 +2530,7 @@ impl<'a> Ctx<'a> {
             )
         };
         let (current, superseded) = (later(&name), later(&history));
-        let next =
-            format!("MIN(COALESCE({current}, {superseded}), COALESCE({superseded}, {current}))");
+        let next = format!("COALESCE(MIN({current}, {superseded}), {current}, {superseded})");
         let at = |ctx: &mut Self, seq: Option<String>| -> Result<String, Error> {
             let cut = std::mem::replace(&mut ctx.cut, seq.as_ref().map(|_| Cut::default()));
             let settled_only = std::mem::replace(&mut ctx.settled_only, false);

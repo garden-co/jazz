@@ -610,14 +610,10 @@ class Printer {
     }
     if ("allOf" in policy) {
       const items = policy.allOf.map((p) => (typeof p === "string" ? safeParse(p) : undefined));
-      const pastAt = items.findIndex((i) => i?.kind === "past");
-      if (ctx.history && pastAt >= 0 && items.filter((i) => i?.kind === "past").length === 1) {
-        const rest = policy.allOf.flatMap((p, i) =>
-          i === pastAt ? [] : [this.policy(p, ctx, `${path}.allOf[${i}]`)],
-        );
-        const now = rest.length === 1 ? rest[0]! : this.combinator("allOf", rest);
-        return this.nowPast(now, items[pastAt] as Extract<Ast, { kind: "past" }>, ctx);
-      }
+      const withPast = this.withPast(items, ctx, (i) =>
+        this.policy(policy.allOf[i]!, ctx, `${path}.allOf[${i}]`),
+      );
+      if (withPast) return withPast;
       const merged = this.mergeConditions(items, ctx, { table: ctx.table });
       if (merged) return merged;
       return this.combinator(
@@ -717,19 +713,10 @@ class Printer {
           ast.items.map((i) => this.expr(i, ctx, scope)),
         );
       case "and": {
-        const pasts = ast.items.filter((i) => i.kind === "past");
-        if (ctx.history && !scope.inExists && pasts.length === 1) {
-          const rest = ast.items.filter((i) => i.kind !== "past");
-          const now =
-            rest.length === 1
-              ? this.expr(rest[0]!, ctx, scope)
-              : (this.mergeConditions(rest, ctx, scope) ??
-                this.combinator(
-                  "allOf",
-                  rest.map((i) => this.expr(i, ctx, scope)),
-                ));
-          return this.nowPast(now, pasts[0] as Extract<Ast, { kind: "past" }>, ctx);
-        }
+        const withPast = scope.inExists
+          ? undefined
+          : this.withPast(ast.items, ctx, (i) => this.expr(ast.items[i]!, ctx, scope));
+        if (withPast) return withPast;
         const merged = this.mergeConditions(ast.items, ctx, scope);
         if (merged) return merged;
         return this.combinator(
@@ -788,6 +775,20 @@ class Printer {
         throw new Unprintable("", "a comparison the DSL has no condition for");
       }
     }
+  }
+
+  /** In `readHistory`, `allOf` with one `past(…)` item: `{ now: <the rest>, past }`. */
+  private withPast(
+    items: (Ast | undefined)[],
+    ctx: RuleCtx,
+    print: (index: number) => Frag,
+  ): Frag | undefined {
+    const pasts = items.filter((item) => item?.kind === "past");
+    if (!ctx.history || pasts.length !== 1) return undefined;
+    const at = items.indexOf(pasts[0]);
+    const rest = items.flatMap((_, i) => (i === at ? [] : [print(i)]));
+    const now = rest.length === 1 ? rest[0]! : this.combinator("allOf", rest);
+    return this.nowPast(now, pasts[0] as Extract<Ast, { kind: "past" }>, ctx);
   }
 
   /** `readHistory`'s `{ now, past }`: `now` over current state, `past` at the version's time. */

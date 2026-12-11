@@ -152,11 +152,6 @@ impl TablePolicies {
         self
     }
 
-    /// The history rule, if one was declared.
-    pub fn history_policy(&self) -> &HistoryPolicy {
-        &self.history
-    }
-
     /// Set the DELETE policy (USING only).
     /// For a table with policies, omitting DELETE grants no delete permission.
     pub fn with_delete(mut self, using: PolicyExpr) -> Self {

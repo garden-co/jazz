@@ -51,7 +51,7 @@ use crate::storage::Scoped;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
-use crate::tools::{HistoryPolicy, PolicyExpr};
+use crate::tools::HistoryPolicy;
 use crate::values::CurrentRow;
 use crate::values::query_error;
 use crate::values::{
@@ -20546,9 +20546,12 @@ async fn still_readable_version<Driver: SqlConnection + Send>(
         (HistoryPolicy::All, _) => Ok(true),
         (HistoryPolicy::None, VersionUse::Pull) => Ok(false),
         (HistoryPolicy::None, VersionUse::OwnBase) => read_while_current.await,
-        (HistoryPolicy::Rule(rule), purpose) => {
+        (HistoryPolicy::Rule(_), purpose) => {
             let checked = owned_table(governing, table)?;
-            if history_rule_holds(inner, governing, checked, row, key, at, author, &rule).await? {
+            if inner
+                .check_history_rule(governing, checked, row, key, at, author)
+                .await?
+            {
                 return Ok(true);
             }
             match purpose {
@@ -20556,83 +20559,6 @@ async fn still_readable_version<Driver: SqlConnection + Send>(
                 VersionUse::OwnBase => read_while_current.await,
             }
         }
-    }
-}
-
-/// Whether `author` passes `rule`, a table's history rule (SPEC 7.6), for
-/// the superseded version of `row` at `at`. `past` parts hold at an end of
-/// the version's span; every other part is evaluated on the row as it
-/// stands. A `past` under a `not` fails closed (deployments refuse it).
-#[allow(clippy::too_many_arguments)]
-fn history_rule_holds<'a, Driver: SqlConnection + Send>(
-    inner: &'a Store<Driver>,
-    policies: &'a Schema,
-    table: &'a crate::values::Table,
-    row: RowUuid,
-    key: &'a [u8],
-    at: Pos,
-    author: AuthorSubject,
-    rule: &'a PolicyExpr,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + 'a>> {
-    Box::pin(async move {
-        if !mentions_past(rule) {
-            return inner
-                .check_history_condition(policies, table, row, key, None, author, rule)
-                .await;
-        }
-        match rule {
-            PolicyExpr::And(parts) => {
-                for part in parts {
-                    if !history_rule_holds(inner, policies, table, row, key, at, author, part)
-                        .await?
-                    {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            PolicyExpr::Or(parts) => {
-                for part in parts {
-                    if history_rule_holds(inner, policies, table, row, key, at, author, part)
-                        .await?
-                    {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            PolicyExpr::AtVersion(past) => {
-                let check = |end: Pos| {
-                    inner.check_history_condition(
-                        policies,
-                        table,
-                        row,
-                        key,
-                        Some(end),
-                        author,
-                        past,
-                    )
-                };
-                if check(at).await? {
-                    return Ok(true);
-                }
-                match last_position_current(inner, &table.stored, row, key, at).await? {
-                    Some(last) => check(last).await,
-                    None => Ok(false),
-                }
-            }
-            _ => Ok(false),
-        }
-    })
-}
-
-/// Whether `expr` has a `past` part.
-fn mentions_past(expr: &PolicyExpr) -> bool {
-    match expr {
-        PolicyExpr::AtVersion(_) => true,
-        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => parts.iter().any(mentions_past),
-        PolicyExpr::Not(inner) => mentions_past(inner),
-        _ => false,
     }
 }
 
