@@ -314,7 +314,30 @@ pub struct Cut {
     /// A write check's unit's fresh inserts, by stored table: the rows
     /// [`PolicyExpr::InsertedByThisTransaction`] holds for. Empty outside a
     /// write check.
-    pub inserted: std::sync::Arc<InsertedRows>,
+    pub inserted: std::sync::Arc<UnitInserts>,
+}
+
+/// A write check's unit's fresh inserts: those its batch staged before it,
+/// shared with the batch rather than copied, and the checked write's own.
+/// Kept apart so a stage costs the same however many inserts came before it.
+/// Outside a write check both are empty, and `staged` allocates nothing.
+#[derive(Clone, Debug, Default)]
+pub struct UnitInserts {
+    pub staged: Option<std::sync::Arc<InsertedRows>>,
+    pub own: InsertedRows,
+}
+
+impl UnitInserts {
+    /// The unit's fresh inserts into stored table `stored`.
+    pub fn rows(&self, stored: &str) -> BTreeSet<&([u8; 16], Vec<u8>)> {
+        self.staged
+            .as_ref()
+            .and_then(|staged| staged.get(stored))
+            .into_iter()
+            .chain(self.own.get(stored))
+            .flatten()
+            .collect()
+    }
 }
 
 /// A unit's fresh inserts, by stored table: each row by its id and branch
@@ -2821,8 +2844,8 @@ impl<'a> Ctx<'a> {
             // not yet evidence.
             PolicyExpr::InsertedByThisTransaction => {
                 match (outer, self.cut.as_ref().map(|cut| cut.inserted.clone())) {
-                    (Some(_), Some(inserted)) => match inserted.get(&table.stored) {
-                        Some(rows) if !rows.is_empty() => {
+                    (Some(_), Some(inserted)) => match inserted.rows(&table.stored) {
+                        rows if !rows.is_empty() => {
                             let rows = if rows.len() > BOUND_LIST_MAX {
                                 let pairs: Vec<serde_json::Value> = rows
                                     .iter()

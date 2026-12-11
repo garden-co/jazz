@@ -31,7 +31,9 @@ pub use crate::options::{
     UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
 };
 
-use crate::compile::{Compiled, Ctx, Cut, InsertedRows, Overlay as CutOverlay, Session, View};
+use crate::compile::{
+    Compiled, Ctx, Cut, InsertedRows, Overlay as CutOverlay, Session, UnitInserts, View,
+};
 use crate::tools::{CmpOp, PolicyExpr};
 
 #[path = "cursor.rs"]
@@ -2404,6 +2406,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 gone: RefCell::new(Vec::new()),
                 #[cfg(any(test, feature = "testing"))]
                 evidence_copies: std::cell::Cell::new(0),
+                #[cfg(any(test, feature = "testing"))]
+                inserted_copies: std::cell::Cell::new(0),
                 authority: Default::default(),
                 chunks,
                 clock_for_test: Default::default(),
@@ -8205,13 +8209,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.resolution_alone()?;
         let pending = self.deferred.borrow_mut().take().unwrap_or_default();
         let trusted = std::mem::take(&mut *self.trusted_rows.borrow_mut());
-        let mut inserted = inserted;
-        for (table, rows) in self.unit_inserts.borrow().iter() {
-            Arc::make_mut(&mut inserted)
-                .entry(table.clone())
-                .or_default()
-                .extend(rows.iter().cloned());
-        }
         // Nothing to ground: writes no policy checks (a backend's own, a
         // replica's) leave only trusted rows, and merging those into the
         // set a staged write shares with its batch would copy that set on
@@ -8219,6 +8216,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if pending.is_empty() {
             return Ok(());
         }
+        // The unit's own fresh inserts go beside the batch's, not into
+        // them: merging would copy the set the batch shares on every stage.
+        let inserted = Arc::new(UnitInserts {
+            staged: Some(inserted),
+            own: self.unit_inserts.borrow().clone(),
+        });
         let mut grounded = grounded;
         #[cfg(any(test, feature = "testing"))]
         if !trusted.is_empty() && Arc::strong_count(&grounded) > 1 {
@@ -8233,6 +8236,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.ground_after(pending, seq, grounded, inserted).await
     }
 
+    /// `set`, a fresh-insert set a staged write's check may share with its
+    /// batch, for a change: a shared set is copied, which tests of staging
+    /// cost count ([`Db::inserted_copies_for_test`]).
+    fn inserted_mut<'a>(&self, set: &'a mut Arc<InsertedRows>) -> &'a mut InsertedRows {
+        #[cfg(any(test, feature = "testing"))]
+        if Arc::strong_count(set) > 1 {
+            self.inserted_copies.set(self.inserted_copies.get() + 1);
+        }
+        Arc::make_mut(set)
+    }
+
     async fn ground(&self, pending: Vec<DeferredCheck>, seq: u64) -> Result<(), Error> {
         self.ground_after(pending, seq, Arc::default(), Arc::default())
             .await
@@ -8243,7 +8257,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         mut pending: Vec<DeferredCheck>,
         seq: u64,
         mut grounded: Arc<GroundedRows>,
-        inserted: Arc<InsertedRows>,
+        inserted: Arc<UnitInserts>,
     ) -> Result<(), Error> {
         // Each check runs under the schema its write was staged with.
         let mut live = Vec::with_capacity(pending.len());
@@ -8527,7 +8541,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         rounds: Vec<(DeferredCheck, usize, BTreeSet<String>)>,
         seq: u64,
-        inserted: &Arc<InsertedRows>,
+        inserted: &Arc<UnitInserts>,
         evidence: &mut EvidenceBudget,
     ) -> Result<(), Error> {
         // Per stored table and round: how many writes passed in it, and
@@ -12226,6 +12240,10 @@ struct Store<
     /// batch: what tests of staging cost count.
     #[cfg(any(test, feature = "testing"))]
     evidence_copies: std::cell::Cell<usize>,
+    /// Times a staged write copied the fresh-insert set it shares with its
+    /// batch ([`Batch::inserted`]): what tests of staging cost count.
+    #[cfg(any(test, feature = "testing"))]
+    inserted_copies: std::cell::Cell<usize>,
     /// Large-value chunks: the cache the collation and decoders read.
     chunks: Arc<crate::large::Chunks>,
     /// The node SYSTEM provenance names ([`crate::options::DbConfig::system_node`]).
@@ -13550,6 +13568,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.evidence_copies.get()
     }
 
+    /// How many times a staged write copied the fresh-insert set it shares
+    /// with its batch (see [`Batch::inserted`]).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn inserted_copies_for_test(&self) -> usize {
+        self.inner.inserted_copies.get()
+    }
+
     /// The open transaction `id`, mergeable or serializable.
     pub fn tx_ref(&self, id: OpenTransactionId) -> TxRef<'_, Driver> {
         TxRef { db: self, id }
@@ -14175,7 +14201,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .insert(*row.0.as_bytes());
         }
         for (table, rows) in inserted {
-            Arc::make_mut(&mut batch.inserted)
+            self.inner
+                .inserted_mut(&mut batch.inserted)
                 .entry(table)
                 .or_default()
                 .extend(rows);
