@@ -2166,6 +2166,22 @@ pub(crate) async fn install_fetched<Driver: SqlConnection + Send>(
     .await
 }
 
+/// Whether this store holds `hash` and owes its upstream nothing for it:
+/// a relay counts a session's push of such a node as stored upstream.
+pub(crate) async fn settled_here<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &[u8; 32],
+) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_node WHERE hash = ?1) \
+         AND NOT EXISTS (SELECT 1 FROM _jazz_lv_unpushed WHERE hash = ?1)",
+        [hash.as_slice()],
+        |r| r.get(0),
+    )
+    .await
+    .map_err(storage)
+}
+
 /// Store a node a session (`author`) pushed ahead of its commit, held by
 /// the session's receipt until `expires`.
 pub(crate) async fn receive_pushed<Driver: SqlConnection + Send>(

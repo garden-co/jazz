@@ -112,6 +112,17 @@ pub const FEATURE_ENCRYPTION_STAGE: WireFeatures = 1 << 18;
 /// The peer receives versioned metadata on `Rows` (sync message tag 8).
 pub const FEATURE_ROWS_V1: WireFeatures = 1 << 19;
 
+/// The peer acknowledges stored large-value pushes: a server sends
+/// `ChunksStored` (sync message tag 25) to a client that negotiated this,
+/// once the nodes of its `PushChunks` are stored, and the client counts
+/// its upload's progress by them. Without it, a client counts what it
+/// handed to its transport. Acknowledgements are end to end: a relay
+/// acknowledges a session's push once its own upstream stored the nodes
+/// (or, an upstream without this feature, was handed them), so a client
+/// behind a local relay (a browser's worker, React Native's) sees its
+/// upload reach the server.
+pub const FEATURE_CHUNK_ACKS: WireFeatures = 1 << 20;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -1014,6 +1025,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_REPLACE_HOLDS
         | FEATURE_ENCRYPTION_STAGE
         | FEATURE_ROWS_V1
+        | FEATURE_CHUNK_ACKS
         | encrypted_text_merge_feature()
         | runtime_transport_compression_features()
 }

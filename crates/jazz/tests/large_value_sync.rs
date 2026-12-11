@@ -4519,9 +4519,21 @@ fn connect_bounded(
     cap: usize,
     features: jazz::wire::WireFeatures,
 ) -> (Wire, Wire) {
+    let (up, down, _) = connect_bounded_handle(server, client, identity, cap, features);
+    (up, down)
+}
+
+/// [`connect_bounded`], also handing back the client's link.
+fn connect_bounded_handle(
+    server: &Db,
+    client: &Db,
+    identity: AuthorSubject,
+    cap: usize,
+    features: jazz::wire::WireFeatures,
+) -> (Wire, Wire, jazz::db::Upstream) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
-    let _ = block_on(client.connect_upstream(Box::new(Bounded {
+    let upstream = block_on(client.connect_upstream(Box::new(Bounded {
         out: up.clone(),
         inbound: down.clone(),
         cap,
@@ -4538,7 +4550,7 @@ fn connect_bounded(
             identity,
         )
         .unwrap();
-    (up, down)
+    (up, down, upstream)
 }
 
 /// A value's nodes are read a batch at a time as the link takes them: a
@@ -4595,5 +4607,210 @@ fn a_large_push_reads_its_nodes_only_as_the_link_takes_them() {
             .count()
             == pushes,
         "every batch precedes the commit: {kinds:?}"
+    );
+}
+
+type Reported = Rc<RefCell<Vec<jazz::db::Transfer>>>;
+
+/// Every progress report `db` makes, in order.
+fn record_transfers(db: &Db) -> Reported {
+    let reported = Reported::default();
+    let into = reported.clone();
+    db.subscribe_transfers(Box::new(move |transfers| {
+        into.borrow_mut().extend_from_slice(transfers);
+    }));
+    reported
+}
+
+fn insert_blob(db: &Db, n: u8, blob: &[u8]) {
+    insert(
+        db,
+        "docs",
+        n,
+        vec![
+            ("body", Value::String(String::new())),
+            ("blob", Value::Bytes(blob.to_vec())),
+        ],
+    );
+}
+
+/// Over a link that acknowledges pushes, an upload's progress counts what
+/// the server stored: it only grows, reaches its total, and is `Done` only
+/// once the commit is accepted.
+#[test]
+fn upload_progress_counts_what_the_server_stored() {
+    use jazz::db::TransferState;
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (_up, down) = connect_bounded(&server, &alice, user(1), 2, jazz::wire::FEATURE_CHUNK_ACKS);
+    let reported = record_transfers(&alice);
+    let blob = text(12, 4 << 20).into_bytes();
+    insert_blob(&alice, 1, &blob);
+    let mut acks = 0;
+    // Polled, unthrottled: the listener reports progress within a state at
+    // most every 100 ms, and these ticks take less.
+    let mut polled = Vec::new();
+    for _ in 0..64 {
+        block_on(alice.tick()).unwrap();
+        polled.extend(alice.transfers());
+        block_on(server.tick()).unwrap();
+        acks += down
+            .borrow()
+            .iter()
+            .filter(|message| matches!(message, SyncMessage::ChunksStored { .. }))
+            .count();
+        if alice
+            .transfers()
+            .iter()
+            .any(|transfer| transfer.progress.state == TransferState::Done)
+        {
+            break;
+        }
+    }
+    block_on(alice.tick()).unwrap();
+    assert!(acks >= 4, "each stored push is acknowledged: {acks}");
+    let reported = reported.borrow();
+    let last = reported.last().expect("progress was reported");
+    assert_eq!(last.progress.state, TransferState::Done);
+    assert_eq!(last.progress.done_bytes, last.progress.total_bytes);
+    assert!(last.progress.total_bytes >= blob.len() as u64);
+    polled.extend(alice.transfers());
+    assert!(
+        polled
+            .windows(2)
+            .all(|pair| pair[0].progress.done_bytes <= pair[1].progress.done_bytes),
+        "progress only grows: {polled:?}"
+    );
+    assert!(
+        polled.iter().any(|transfer| {
+            transfer.progress.state == TransferState::Transferring
+                && transfer.progress.done_bytes > 0
+                && transfer.progress.done_bytes < transfer.progress.total_bytes
+        }),
+        "some progress shows before the end: {polled:?}"
+    );
+    assert_eq!(
+        reported
+            .iter()
+            .filter(|transfer| transfer.progress.state == TransferState::Done)
+            .count(),
+        1
+    );
+    assert_eq!(alice.transfer_progress(last.tx), Some(last.progress));
+}
+
+/// Over a link that does not acknowledge pushes (an older server), what
+/// was handed to the link counts, and no `ChunksStored` is ever sent.
+#[test]
+fn upload_progress_without_acks_counts_what_was_handed_on() {
+    use jazz::db::TransferState;
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (_up, down) = connect_bounded(&server, &alice, user(1), 2, jazz::wire::FEATURE_NONE);
+    let reported = record_transfers(&alice);
+    insert_blob(&alice, 1, &text(13, 3 << 20).into_bytes());
+    for _ in 0..64 {
+        block_on(alice.tick()).unwrap();
+        assert!(
+            !down
+                .borrow()
+                .iter()
+                .any(|message| matches!(message, SyncMessage::ChunksStored { .. })),
+            "an old peer never sees the new message"
+        );
+        block_on(server.tick()).unwrap();
+    }
+    block_on(alice.tick()).unwrap();
+    let reported = reported.borrow();
+    assert!(reported.iter().any(|transfer| {
+        transfer.progress.state == TransferState::Transferring && transfer.progress.done_bytes > 0
+    }));
+    assert_eq!(reported.last().unwrap().progress.state, TransferState::Done);
+}
+
+/// Offline, an upload waits, sized by its values until it starts.
+#[test]
+fn an_offline_upload_waits_with_its_values_length() {
+    use jazz::db::TransferState;
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (_up, _down, link) =
+        connect_bounded_handle(&server, &alice, user(1), 2, jazz::wire::FEATURE_CHUNK_ACKS);
+    alice.detach_connection(&link);
+    let blob = text(14, 1 << 20).into_bytes();
+    insert_blob(&alice, 1, &blob);
+    block_on(alice.tick()).unwrap();
+    let transfers = alice.transfers();
+    assert_eq!(transfers.len(), 1, "{transfers:?}");
+    assert_eq!(transfers[0].progress.state, TransferState::Waiting);
+    assert_eq!(transfers[0].progress.total_bytes, blob.len() as u64);
+    assert_eq!(transfers[0].progress.done_bytes, 0);
+}
+
+/// Through a relay, a tab's upload counts what the server stored, not
+/// what the relay did: with the relay's upstream away, the tab's pushes
+/// stay unacknowledged; once it is back they are acknowledged as the
+/// server stores the relay's pushes.
+#[test]
+fn upload_progress_through_a_relay_counts_what_the_server_stored() {
+    use jazz::db::TransferState;
+    let core = open(0, AuthorSubject::SYSTEM);
+    let relay = open(5, user(5));
+    let tab = open(6, user(5));
+    let (_relay_up, _relay_down, relay_link) =
+        connect_bounded_handle(&core, &relay, user(5), 2, jazz::wire::FEATURE_CHUNK_ACKS);
+    relay.detach_connection(&relay_link);
+    let (_tab_up, tab_down) = connect_bounded(
+        &relay,
+        &tab,
+        user(5),
+        usize::MAX,
+        jazz::wire::FEATURE_CHUNK_ACKS,
+    );
+    let reported = record_transfers(&tab);
+    let blob = text(15, 2 << 20).into_bytes();
+    insert_blob(&tab, 1, &blob);
+    for _ in 0..8 {
+        block_on(tab.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+    }
+    block_on(tab.tick()).unwrap();
+    assert!(
+        !tab_down
+            .borrow()
+            .iter()
+            .any(|message| matches!(message, SyncMessage::ChunksStored { .. })),
+        "the relay holds its acknowledgement while its upstream is away"
+    );
+    let progress = tab.transfers()[0].progress;
+    assert_eq!(progress.state, TransferState::Transferring);
+    assert_eq!(progress.done_bytes, 0);
+    // The relay's upstream comes back.
+    connect_bounded(&core, &relay, user(5), 1, jazz::wire::FEATURE_CHUNK_ACKS);
+    let mut polled = Vec::new();
+    for _ in 0..64 {
+        block_on(tab.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+        block_on(core.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+        block_on(tab.tick()).unwrap();
+        polled.push(tab.transfers()[0].progress);
+        if tab.transfers()[0].progress.state == TransferState::Done {
+            break;
+        }
+    }
+    assert!(
+        polled.iter().any(|progress| {
+            progress.state == TransferState::Transferring
+                && progress.done_bytes > 0
+                && progress.done_bytes < progress.total_bytes
+        }),
+        "acknowledgements reach the tab as the server stores: {polled:?}"
+    );
+    let reported = reported.borrow();
+    assert_eq!(reported.last().unwrap().progress.state, TransferState::Done);
+    assert_eq!(
+        local_cell(&core, "docs", 1, "blob").unwrap(),
+        Some(Value::Bytes(blob))
     );
 }

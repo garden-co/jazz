@@ -12,6 +12,10 @@ use std::fmt;
 const ROWS_TAG: u32 = 8;
 const LEGACY_MERGE_ROWS_TAG: u32 = 23;
 const ENCRYPTION_STAGE_TAG: u32 = 24;
+/// Variants after `EncryptionStage` sit one past their derived position
+/// (the legacy `MergeRows` holds 23 on the wire only), so each is written
+/// and read at its own tag here.
+const CHUNKS_STORED_TAG: u32 = 25;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -50,6 +54,16 @@ impl Serialize for ForPeer<'_> {
                 ENCRYPTION_STAGE_TAG,
                 "EncryptionStage",
                 stages,
+            );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::ChunksStored { through } = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                CHUNKS_STORED_TAG,
+                "ChunksStored",
+                through,
             );
         }
         let SyncMessage::Rows {
@@ -134,6 +148,13 @@ impl<'de> Visitor<'de> for MessageVisitor {
             ROWS_TAG => body.tuple_variant(usize::MAX, RowsVisitor),
             LEGACY_MERGE_ROWS_TAG => body.tuple_variant(4, LegacyMergeRowsVisitor),
             ENCRYPTION_STAGE_TAG => body.newtype_variant().map(SyncMessage::EncryptionStage),
+            CHUNKS_STORED_TAG => body
+                .newtype_variant()
+                .map(|through| SyncMessage::ChunksStored { through }),
+            // Derived positions past `EncryptionStage` are not wire tags.
+            tag if tag > CHUNKS_STORED_TAG => Err(serde::de::Error::custom(format!(
+                "unknown sync message tag {tag}"
+            ))),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }
     }

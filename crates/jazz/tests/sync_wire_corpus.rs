@@ -1529,3 +1529,18 @@ fn produce_sqlite_sync_wire_corpus_v1() {
         .join(CORPUS);
     std::fs::write(path, serde_json::to_string_pretty(&corpus).unwrap() + "\n").unwrap();
 }
+
+/// Pin `ChunksStored` (tag 25, appended after `EncryptionStage`): sent
+/// only over a link that negotiated `FEATURE_CHUNK_ACKS`, so no existing
+/// tag moves and an older peer never sees it.
+#[test]
+fn chunk_acks_follow_the_encryption_stage() {
+    let message = SyncMessage::ChunksStored { through: 300 };
+    let frame = encode_frames(message).unwrap().remove(0);
+    assert_eq!(frame, [0x19, 0xac, 0x02]);
+    assert!(matches!(
+        jazz::db::decode_message(&frame),
+        Ok(SyncMessage::ChunksStored { through: 300 })
+    ));
+    assert_eq!(jazz::wire::FEATURE_CHUNK_ACKS, 1 << 20);
+}

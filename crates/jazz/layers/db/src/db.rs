@@ -110,10 +110,11 @@ pub use sync::{
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
     MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction,
     RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
-    Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
-    WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
-    WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
-    duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
+    Transfer, TransferProgress, TransferState, TransferSubscription, Transport, TransportError,
+    TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase, WireChunk,
+    WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget, WireTransport,
+    WireTransportAdapter, WireWrite, WriteConflict, decode_message, duplex, encode_frames,
+    encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -2317,6 +2318,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 governed_builds: Cell::default(),
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
+                transfer_listeners: sync::TransferListeners::default(),
                 unit_inserts: RefCell::default(),
                 account_registry: RefCell::default(),
                 #[cfg(feature = "e2ee-client")]
@@ -12313,6 +12315,9 @@ struct Store<
     /// Limits on local streaming uploads and on pushed nodes awaiting
     /// their commit.
     staging_policy: Cell<LargeValueStagingPolicy>,
+    /// Callbacks told of uploads' progress ([`Db::subscribe_transfers`]),
+    /// by id, and the next id.
+    pub(crate) transfer_listeners: sync::TransferListeners,
     /// Dropped uploads queue cleanup without recursively borrowing the owner.
     upload_cleanup: Rc<RefCell<Vec<[u8; 32]>>>,
     /// `conn.total_changes()` after the last large-value reclaim pass that

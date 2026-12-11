@@ -1540,11 +1540,155 @@ const CHUNK_BATCH_BYTES: usize = jazz_protocol::protocol_limits::MAX_WIRE_FRAME_
 /// transport takes them, so a push holds at most a batch in memory
 /// beyond what the transport queued, however large its values.
 struct PushJob {
+    /// The commit's local seq, when it is this store's own: its upload's
+    /// progress counts the batches.
+    tx: Option<u64>,
     nodes: VecDeque<crate::large::PlannedNode>,
     /// A batch read but refused by a full queue: it goes first, before
     /// more is read.
-    ready: Option<SyncMessage>,
+    ready: Option<ReadyBatch>,
 }
+
+/// A `PushChunks` batch, with what its nodes count for.
+struct ReadyBatch {
+    message: SyncMessage,
+    bytes: u64,
+    hashes: Vec<[u8; 32]>,
+}
+
+/// A `PushChunks` sent on the current link and not yet acknowledged
+/// (`ChunksStored`), oldest first.
+struct UnackedPush {
+    tx: Option<u64>,
+    bytes: u64,
+    hashes: Vec<[u8; 32]>,
+}
+
+/// How far an upload of a commit's large values has got (SPEC 19.12):
+/// bytes and a coarse state, never nodes, attempts or retry timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgress {
+    /// The bytes the upload sends: its new nodes' encoded bytes. Until the
+    /// upload starts (offline, say) it is the new values' length, refined
+    /// once it does.
+    pub total_bytes: u64,
+    /// Of those, the bytes the server stored (or, over a link that does
+    /// not acknowledge them, that were handed to it); all of them once
+    /// the commit is accepted.
+    pub done_bytes: u64,
+    pub state: TransferState,
+}
+
+/// An upload's coarse state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferState {
+    /// Committed here; its upload has not started on this link yet.
+    Staging,
+    /// Offline, or waiting to try again: which is not said.
+    Waiting,
+    /// Going up, or waiting for the commit's verdict.
+    Transferring,
+    /// The commit was accepted with its values.
+    Done,
+    /// The commit was refused.
+    Failed,
+}
+
+/// One commit's upload: `tx` is its local seq.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transfer {
+    pub tx: u64,
+    pub progress: TransferProgress,
+}
+
+/// What a client knows of one of its own commits' uploads.
+#[derive(Clone, Copy, Debug, Default)]
+struct UploadState {
+    /// The new values' length, until the upload is planned.
+    estimate: u64,
+    /// The planned nodes' bytes, once planned on the current link.
+    planned: Option<u64>,
+    done: u64,
+    /// The commit's verdict: accepted or refused.
+    outcome: Option<bool>,
+}
+
+impl UploadState {
+    fn progress(&self, connected: bool) -> TransferProgress {
+        let total = self.planned.unwrap_or(self.estimate);
+        let (done, state) = match self.outcome {
+            Some(true) => (total, TransferState::Done),
+            Some(false) => (self.done.min(total), TransferState::Failed),
+            None if !connected => (self.done.min(total), TransferState::Waiting),
+            None if self.planned.is_none() => (0, TransferState::Staging),
+            None => (self.done.min(total), TransferState::Transferring),
+        };
+        TransferProgress {
+            total_bytes: total,
+            done_bytes: done,
+            state,
+        }
+    }
+}
+
+/// The length of a commit's large values: its upload's size until it is
+/// planned. `None` when it has none.
+fn large_estimate(commit: &SyncMessage) -> Option<u64> {
+    let SyncMessage::Commit { ops, .. } = commit else {
+        return None;
+    };
+    fn add(value: &Value, total: &mut Option<u64>) {
+        match value {
+            Value::Large(value) => {
+                *total = Some(total.unwrap_or(0).saturating_add(value.byte_length));
+            }
+            Value::Nullable(Some(inner)) => add(inner, total),
+            _ => {}
+        }
+    }
+    let mut total = None;
+    for op in ops {
+        match &op.write {
+            WireWrite::Upsert { cells, created, .. } => {
+                cells
+                    .values()
+                    .chain(created.values())
+                    .for_each(|v| add(v, &mut total));
+            }
+            WireWrite::Insert { cells, .. }
+            | WireWrite::Update { cells, .. }
+            | WireWrite::Restore {
+                cells: Some(cells), ..
+            } => cells.values().for_each(|v| add(v, &mut total)),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Callbacks told of uploads' progress, by id ([`Db::subscribe_transfers`]).
+#[derive(Default)]
+pub(crate) struct TransferListeners {
+    next: StdCell<u64>,
+    listeners: RefCell<Vec<(u64, Box<dyn FnMut(&[Transfer])>)>>,
+    /// Ids unsubscribed while the listeners ran.
+    dropped: RefCell<HashSet<u64>>,
+}
+
+/// A [`Db::subscribe_transfers`] registration; pass it to
+/// [`Db::unsubscribe_transfers`] to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransferSubscription(u64);
+
+/// Finished uploads kept for [`Db::transfer_progress`] after they were
+/// reported.
+const FINISHED_TRANSFERS_KEPT: usize = 64;
+/// The least time between two progress reports of one upload whose state
+/// did not change.
+const TRANSFER_REPORT_MS: i64 = 100;
 /// The most node bytes one range pull is answered with: a read past them
 /// pulls again for the rest.
 const PULL_BYTES: usize = 4 << 20;
@@ -1916,6 +2060,14 @@ pub enum SyncMessage {
     /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`]: the authority's encryption
     /// stage (`8_sync_protocol.md`, Encryption stage).
     EncryptionStage(crate::protocol::EncryptionStages),
+    /// Server → client (tag 25), only with
+    /// [`crate::wire::FEATURE_CHUNK_ACKS`]: the session's first `through`
+    /// `PushChunks` on this link are stored (each under the session's
+    /// receipt). Sent once per push, after its nodes' store commits;
+    /// `through` counts from 1 and only grows.
+    ChunksStored {
+        through: u64,
+    },
 }
 
 fn strip_history_floors(message: &mut SyncMessage) {
@@ -2145,6 +2297,7 @@ impl SyncMessage {
             Self::ConnectionSettled { .. } => "ConnectionSettled",
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::EncryptionStage(_) => "EncryptionStage",
+            Self::ChunksStored { .. } => "ChunksStored",
         }
     }
 }
@@ -2211,6 +2364,7 @@ fn log_message(hop: &'static str, message: &SyncMessage) {
         SyncMessage::Commit { id, ops, .. } => format!("tx={id:?} ops={}", ops.len()),
         SyncMessage::ConnectionSettled { through } => format!("through={through}"),
         SyncMessage::EncryptionStage(stages) => format!("stage={stages:?}"),
+        SyncMessage::ChunksStored { through } => format!("through={through}"),
         _ => String::new(),
     };
     tracing::debug!(target: "jazz::sync", hop, kind = message.kind(), bytes, "{detail}");
@@ -3035,6 +3189,20 @@ pub(crate) struct Client {
     /// ([`Store::push_ahead`]). The commit waits in the outbox behind
     /// its push; a new link plans it again.
     pushing: HashMap<TxId, PushJob>,
+    /// This store's own commits with large values, by local seq: how far
+    /// their uploads got.
+    uploads: BTreeMap<u64, UploadState>,
+    /// Uploads whose progress changed since it was last reported, and
+    /// when and what each last reported.
+    uploads_changed: BTreeSet<u64>,
+    uploads_reported: HashMap<u64, (i64, TransferProgress)>,
+    /// This link's `PushChunks` awaiting `ChunksStored`, oldest first, and
+    /// how many it acknowledged.
+    unacked: VecDeque<UnackedPush>,
+    acked_through: u64,
+    /// As a relay: nodes its upstream stored on this link whose commits
+    /// have not settled, so a session pushing one again learns at once.
+    stored_upstream: HashSet<[u8; 32]>,
     /// Chunks arrived this tick: results waiting for them run again.
     arrived: bool,
     /// As a relay: sessions' one-shot reads asked of the upstream, served
@@ -3649,6 +3817,15 @@ pub(crate) struct Session {
     /// Pushed chunk bytes admitted in the current staging-policy window,
     /// and when it started (the ingress rate limit).
     ingress: (Instant, usize),
+    /// The session's `PushChunks` stored here and not yet acknowledged,
+    /// oldest first: each with its nodes a relay's upstream has yet to
+    /// store (none here at the authority). `ChunksStored` acknowledges
+    /// them in order, end to end: a relay's session sees its upload's
+    /// progress to the server, not to the relay.
+    pushes: VecDeque<HashSet<[u8; 32]>>,
+    /// Of the session's `PushChunks` on this link, how many were
+    /// acknowledged.
+    pushes_acked: u64,
     /// Inbound messages held back by the rate limit, or reads waiting for
     /// large-value chunks from this relay's upstream, in order.
     backlog: VecDeque<SyncMessage>,
@@ -3781,6 +3958,8 @@ impl Session {
             open: true,
             generation: 0,
             ingress: (Instant::now(), 0),
+            pushes: VecDeque::new(),
+            pushes_acked: 0,
             backlog: VecDeque::new(),
             backlog_reads: (None, HashMap::new()),
             version: None,
@@ -8356,6 +8535,165 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// Nodes this relay's upstream stored (or, one that does not
+    /// acknowledge, was handed): the sessions' pushes waiting for them
+    /// are acknowledged once all theirs are.
+    fn stored_upstream(&self, hashes: Vec<[u8; 32]>) {
+        if self.sessions.borrow().is_empty() || hashes.is_empty() {
+            return;
+        }
+        if let Some(mut client) = self.client_mut() {
+            client.stored_upstream.extend(hashes.iter().copied());
+        }
+        let count = self.sessions.borrow().len();
+        for index in 0..count {
+            {
+                let mut sessions = self.sessions.borrow_mut();
+                let session = &mut sessions[index];
+                if !session.open || session.pushes.is_empty() {
+                    continue;
+                }
+                for pending in &mut session.pushes {
+                    for hash in &hashes {
+                        pending.remove(hash);
+                    }
+                }
+            }
+            self.flush_push_acks(index);
+        }
+    }
+
+    /// The wire features session `index`'s link negotiated.
+    fn session_link_features(&self, index: usize) -> crate::wire::WireFeatures {
+        let subscriber = SubscriberId {
+            slot: index,
+            generation: self.sessions.borrow()[index].generation,
+        };
+        self.transports
+            .borrow()
+            .get(&subscriber)
+            .map_or(crate::wire::FEATURE_NONE, |port| {
+                port.transport.borrow().features()
+            })
+    }
+
+    /// Acknowledge, in order, the session's pushes whose nodes are all
+    /// stored upstream (here, for the authority).
+    fn flush_push_acks(&self, index: usize) {
+        let acks = self.session_link_features(index) & crate::wire::FEATURE_CHUNK_ACKS != 0;
+        let mut sessions = self.sessions.borrow_mut();
+        let session = &mut sessions[index];
+        let before = session.pushes_acked;
+        while session.pushes.front().is_some_and(HashSet::is_empty) {
+            session.pushes.pop_front();
+            session.pushes_acked += 1;
+        }
+        if acks && session.pushes_acked != before {
+            session.outbox.push(SyncMessage::ChunksStored {
+                through: session.pushes_acked,
+            });
+        }
+    }
+
+    /// The upstream stored this link's first `through` pushes.
+    fn chunks_stored(&self, through: u64) {
+        let hashes = {
+            let Some(mut client) = self.client_mut() else {
+                return;
+            };
+            let client = &mut *client;
+            let mut hashes = Vec::new();
+            while client.acked_through < through
+                && let Some(push) = client.unacked.pop_front()
+            {
+                client.acked_through += 1;
+                if let Some(tx) = push.tx {
+                    client.credit_upload(tx, push.bytes);
+                }
+                hashes.extend(push.hashes);
+            }
+            hashes
+        };
+        self.stored_upstream(hashes);
+    }
+
+    /// A commit of this store settled upstream, with `hashes` its pushed
+    /// nodes: they are the upstream's now (or no longer needed), and its
+    /// upload, if it is this store's own, is done or failed.
+    fn upload_settled(
+        &self,
+        tx: Option<u64>,
+        hashes: &[jazz_types::large_values::ContentHash],
+        accepted: bool,
+    ) {
+        let hashes: Vec<[u8; 32]> = hashes.iter().map(|hash| hash.0).collect();
+        if let Some(mut client) = self.client_mut() {
+            let client = &mut *client;
+            for hash in &hashes {
+                client.stored_upstream.remove(hash);
+            }
+            if let Some(tx) = tx
+                && let Some(upload) = client.uploads.get_mut(&tx)
+            {
+                upload.outcome = Some(accepted);
+                client.uploads_changed.insert(tx);
+            }
+        }
+        // A session's push waiting on a node of a commit that settled
+        // waits no more, whatever was acknowledged of it.
+        self.stored_upstream(hashes);
+    }
+
+    /// The uploads whose progress is due to be reported: every change of
+    /// state, and others at most every [`TRANSFER_REPORT_MS`]. A change
+    /// held back stays due.
+    fn due_transfers(&self) -> Vec<Transfer> {
+        let Some(mut client) = self.client_mut() else {
+            return Vec::new();
+        };
+        let client = &mut *client;
+        if client.uploads_changed.is_empty() {
+            return Vec::new();
+        }
+        let now = now_ms();
+        let connected = client.port.connected();
+        let mut due = Vec::new();
+        let mut kept = BTreeSet::new();
+        for tx in std::mem::take(&mut client.uploads_changed) {
+            let Some(upload) = client.uploads.get(&tx) else {
+                continue;
+            };
+            let progress = upload.progress(connected);
+            match client.uploads_reported.get(&tx) {
+                Some((_, last)) if *last == progress => continue,
+                Some((at, last))
+                    if last.state == progress.state && now - at < TRANSFER_REPORT_MS =>
+                {
+                    kept.insert(tx);
+                    continue;
+                }
+                _ => {}
+            }
+            client.uploads_reported.insert(tx, (now, progress));
+            due.push(Transfer { tx, progress });
+        }
+        client.uploads_changed = kept;
+        // Finished uploads past the newest few are forgotten.
+        let finished: Vec<u64> = client
+            .uploads
+            .iter()
+            .filter(|(tx, upload)| upload.outcome.is_some() && !client.uploads_changed.contains(tx))
+            .map(|(tx, _)| *tx)
+            .collect();
+        if finished.len() > FINISHED_TRANSFERS_KEPT {
+            for tx in &finished[..finished.len() - FINISHED_TRANSFERS_KEPT] {
+                client.uploads.remove(tx);
+                client.uploads_reported.remove(tx);
+            }
+        }
+        due
+    }
+
     /// The nodes a commit's large values need pushed first: (their
     /// hashes, the batches carrying them). Every node goes but those under
     /// the trees of the settled version each op names as its access proof
@@ -8464,14 +8802,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 None => {
                     let mut nodes = Vec::new();
                     let mut size = 0;
-                    let mut stalled = false;
+                    let mut bytes_counted = 0;
+                    let mut hashes = Vec::new();
                     while size < CHUNK_BATCH_BYTES
                         && let Some(node) = job.nodes.front()
                     {
                         let request = node.request.clone();
+                        let counted = node.size;
                         match crate::large::push_bytes(&self.conn, &self.chunks, &request).await? {
                             crate::large::PushBytes::Bytes(bytes) => {
                                 size += bytes.len();
+                                bytes_counted += counted;
+                                hashes.push(request.object_hash);
                                 nodes.push(WireChunk {
                                     hash: request.object_hash,
                                     bytes,
@@ -8481,34 +8823,57 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             crate::large::PushBytes::Absent => {
                                 let client = self.client().expect("client");
                                 client.port.queues.wanted.borrow_mut().insert(request);
-                                stalled = true;
                                 break;
                             }
                             // Its chunk store's fetch wakes a later tick.
-                            crate::large::PushBytes::Fetching => {
-                                stalled = true;
-                                break;
-                            }
+                            crate::large::PushBytes::Fetching => break,
                         }
                     }
                     if nodes.is_empty() {
                         if job.nodes.is_empty() {
                             return Ok(true);
                         }
-                        debug_assert!(stalled);
                         self.client_mut().expect("client").pushing.insert(*id, job);
                         return Ok(false);
                     }
-                    SyncMessage::PushChunks { nodes }
+                    ReadyBatch {
+                        message: SyncMessage::PushChunks { nodes },
+                        bytes: bytes_counted,
+                        hashes,
+                    }
                 }
             };
-            match transport.borrow_mut().send(batch.clone()) {
+            let sent = transport.borrow_mut().send(batch.message.clone());
+            match sent {
                 Ok(()) => {
-                    log_message("client→upstream", &batch);
-                    if job.nodes.is_empty() {
+                    log_message("client→upstream", &batch.message);
+                    let acks = transport.borrow().features() & crate::wire::FEATURE_CHUNK_ACKS != 0;
+                    let ReadyBatch { bytes, hashes, .. } = batch;
+                    let done = job.nodes.is_empty();
+                    let tx = job.tx;
+                    let handed = {
+                        let client = &mut *self.client_mut().expect("client");
+                        if !done {
+                            client.pushing.insert(*id, job);
+                        }
+                        if acks {
+                            client.unacked.push_back(UnackedPush { tx, bytes, hashes });
+                            Vec::new()
+                        } else {
+                            if let Some(tx) = tx {
+                                client.credit_upload(tx, bytes);
+                            }
+                            hashes
+                        }
+                    };
+                    // An upstream that does not acknowledge: handed on is
+                    // as far as this store can tell.
+                    if !handed.is_empty() {
+                        self.stored_upstream(handed);
+                    }
+                    if done {
                         return Ok(true);
                     }
-                    self.client_mut().expect("client").pushing.insert(*id, job);
                 }
                 Err(TransportError::Backpressure) => {
                     job.ready = Some(batch);
@@ -10380,6 +10745,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
             let expected = Some(self.expected_rows(tx, &ops, &rows, &over).await?);
+            if *id.node.as_bytes() == client.node
+                && let Some(estimate) = large_estimate(&commit)
+            {
+                client.uploads.insert(
+                    tx,
+                    UploadState {
+                        estimate,
+                        ..UploadState::default()
+                    },
+                );
+                client.uploads_changed.insert(tx);
+            }
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -10499,6 +10876,34 @@ impl Client {
             rows.as_ref()
                 .is_none_or(|rows| rows.iter().any(|row| self.whole.contains_key(row)))
         })
+    }
+
+    /// Count `bytes` of upload `tx` as stored upstream.
+    fn credit_upload(&mut self, tx: u64, bytes: u64) {
+        if let Some(upload) = self.uploads.get_mut(&tx) {
+            upload.done = upload.done.saturating_add(bytes);
+            self.uploads_changed.insert(tx);
+        }
+    }
+
+    /// Every unfinished upload's state may have changed (its link came
+    /// or went).
+    fn touch_uploads(&mut self) {
+        let open: Vec<u64> = self
+            .uploads
+            .iter()
+            .filter(|(_, upload)| upload.outcome.is_none())
+            .map(|(tx, _)| *tx)
+            .collect();
+        self.uploads_changed.extend(open);
+    }
+
+    /// A new link: what the old one was told and acknowledged is gone.
+    fn reset_push_acks(&mut self) {
+        self.unacked.clear();
+        self.acked_through = 0;
+        self.stored_upstream.clear();
+        self.touch_uploads();
     }
 
     fn forget_once(&mut self, id: u64) {
@@ -10635,6 +11040,12 @@ impl Client {
             parked_advice: HashMap::new(),
             pushed: HashMap::new(),
             pushing: HashMap::new(),
+            uploads: BTreeMap::new(),
+            uploads_changed: BTreeSet::new(),
+            uploads_reported: HashMap::new(),
+            unacked: VecDeque::new(),
+            acked_through: 0,
+            stored_upstream: HashSet::new(),
             arrived: false,
             relayed_fetches: Vec::new(),
             relay_ready: false,
@@ -10778,6 +11189,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // Commits, their chunk pushes and chunk requests a full queue held
             // back are sent again below from what is still owed.
             client.pushing.clear();
+            client.reset_push_acks();
             client.port.queues.outbox.borrow_mut().retain(|m| {
                 !matches!(
                     m,
@@ -11482,6 +11894,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     let client = &mut *inner.client_mut().expect("client");
                     client.baselines.extend(baselines);
+                    if let Some(estimate) = large_estimate(&commit) {
+                        client.uploads.insert(
+                            seq,
+                            UploadState {
+                                estimate,
+                                ..UploadState::default()
+                            },
+                        );
+                        client.uploads_changed.insert(seq);
+                    }
                     client.port.queues.unsent.borrow_mut().push(commit.clone());
                     client.pending.borrow_mut().push(Pending {
                         tx: seq,
@@ -12421,6 +12843,91 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         ids
     }
 
+    /// How far the upload of this store's commit `tx` (its local seq) has
+    /// got, if it carries large values: its bytes and a coarse state
+    /// (SPEC 19.12). `None` for a commit without them, or one that
+    /// finished long enough ago to be forgotten.
+    pub fn transfer_progress(&self, tx: u64) -> Option<TransferProgress> {
+        let inner = self.inner.without_overlay();
+        let client = inner.client()?;
+        let connected = client.port.connected();
+        client
+            .uploads
+            .get(&tx)
+            .map(|upload| upload.progress(connected))
+    }
+
+    /// Every upload this store has under way, and the few it finished
+    /// last, oldest first.
+    pub fn transfers(&self) -> Vec<Transfer> {
+        let inner = self.inner.without_overlay();
+        let Some(client) = inner.client() else {
+            return Vec::new();
+        };
+        let connected = client.port.connected();
+        client
+            .uploads
+            .iter()
+            .map(|(tx, upload)| Transfer {
+                tx: *tx,
+                progress: upload.progress(connected),
+            })
+            .collect()
+    }
+
+    /// Call `listener` with the uploads whose progress changed, after the
+    /// tick that changed it: each change of state at once, and progress
+    /// within a state at most every 100 ms per upload.
+    pub fn subscribe_transfers(
+        &self,
+        listener: Box<dyn FnMut(&[Transfer])>,
+    ) -> TransferSubscription {
+        let listeners = &self.inner.transfer_listeners;
+        let id = listeners.next.get();
+        listeners.next.set(id + 1);
+        listeners.listeners.borrow_mut().push((id, listener));
+        TransferSubscription(id)
+    }
+
+    /// Stop a [`Db::subscribe_transfers`] listener.
+    pub fn unsubscribe_transfers(&self, subscription: TransferSubscription) {
+        self.inner
+            .transfer_listeners
+            .listeners
+            .borrow_mut()
+            .retain(|(id, _)| *id != subscription.0);
+        self.inner
+            .transfer_listeners
+            .dropped
+            .borrow_mut()
+            .insert(subscription.0);
+    }
+
+    /// Tell the listeners what changed of uploads' progress.
+    fn report_transfers(&self) {
+        let listeners = &self.inner.transfer_listeners;
+        if listeners.listeners.borrow().is_empty() {
+            // Nothing listens: the changes still count down the throttle.
+            let _ = self.inner.without_overlay().due_transfers();
+            return;
+        }
+        let due = self.inner.without_overlay().due_transfers();
+        if due.is_empty() {
+            return;
+        }
+        // A listener may subscribe or unsubscribe as it runs.
+        let mut taken = std::mem::take(&mut *listeners.listeners.borrow_mut());
+        for (_, listener) in &mut taken {
+            listener(&due);
+        }
+        let dropped = std::mem::take(&mut *listeners.dropped.borrow_mut());
+        taken.retain(|(id, _)| !dropped.contains(id));
+        let mut current = listeners.listeners.borrow_mut();
+        let added = std::mem::take(&mut *current);
+        *current = taken;
+        current.extend(added);
+    }
+
     /// This replica's uploads as its host reports them: what still awaits
     /// the upstream's verdict, since when, and what the upstream refused
     /// since the store opened. Refusals of the sessions it relays are
@@ -12758,7 +13265,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             self.inner.without_overlay().retry_awaiting().await;
         }
         self.flush_settled();
-        self.client_send().await
+        self.client_send().await?;
+        self.report_transfers();
+        Ok(())
     }
 
     async fn client_apply(&self) -> Result<(), Error> {
@@ -12819,6 +13328,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     SyncMessage::Chunks { nodes, missing } => {
                         inner.receive_chunks(nodes, missing).await?;
                     }
+                    SyncMessage::ChunksStored { through } => inner.chunks_stored(through),
                     other => queue.push_back(other),
                 }
             }
@@ -13436,9 +13946,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             let node = client.node;
                             (node, client.pushed.remove(&tx))
                         };
-                        if let Some(hashes) = hashes {
-                            crate::large::mark_pushed(&inner.conn, &hashes).await?;
+                        if let Some(hashes) = &hashes {
+                            crate::large::mark_pushed(&inner.conn, hashes).await?;
                         }
+                        inner.upload_settled(
+                            (!relayed).then_some(tx),
+                            hashes.as_deref().unwrap_or_default(),
+                            accepted,
+                        );
                         inner
                             .record_settled(node, tx, accepted.then_some(landed))
                             .await?;
@@ -13924,15 +14439,26 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // never deployed, and is refused (INV-SYNC-52).
         for (commit, (hashes, nodes)) in commits.into_iter().zip(pushes) {
             if let SyncMessage::Commit { id, .. } = &commit {
-                if let Some(tx) = client.local_tx(id)
+                let local = client.local_tx(id);
+                if let Some(tx) = local
                     && !hashes.is_empty()
                 {
                     client.pushed.insert(tx, hashes);
+                }
+                // This store's own upload starts over on this link.
+                let own = local.filter(|_| *id.node.as_bytes() == client.node);
+                if let Some(tx) = own
+                    && let Some(upload) = client.uploads.get_mut(&tx)
+                {
+                    upload.planned = Some(nodes.iter().map(|node| node.size).sum());
+                    upload.done = 0;
+                    client.uploads_changed.insert(tx);
                 }
                 if !nodes.is_empty() {
                     client.pushing.insert(
                         *id,
                         PushJob {
+                            tx: own,
                             nodes: nodes.into(),
                             ready: None,
                         },
@@ -14309,6 +14835,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         client.port.transport.take();
         client.clear_once_requests();
+        client.touch_uploads();
         // What the authority deployed is known again once the next
         // upstream sends its catalogue.
         client.catalogued = false;
@@ -19236,11 +19763,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // ahead of the commits that name it.
                 let relay = inner.client().is_some();
                 let author = receipt_author(&inner.sessions.borrow()[index].identity);
+                // What a relay's upstream must still store before the
+                // session's push is acknowledged (end to end).
+                let mut pending = HashSet::new();
+                let stored_upstream = inner
+                    .client()
+                    .map(|client| client.stored_upstream.clone())
+                    .unwrap_or_default();
                 inner
                     .conn
                     .clone()
                     .scope("jazz_lv_push", async |conn| {
                         for node in nodes {
+                            if relay
+                                && !stored_upstream.contains(&node.hash)
+                                && !crate::large::settled_here(conn, &node.hash).await?
+                            {
+                                pending.insert(node.hash);
+                            }
                             // A node that fails authentication is dropped; a
                             // commit that needs it is then rejected for missing
                             // chunks.
@@ -19260,11 +19800,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     &jazz_types::large_values::ContentHash(request.object_hash),
                                 )
                                 .await?;
+                            } else if received.is_err() {
+                                // Dropped: its commit is refused for it,
+                                // so nothing waits on it upstream.
+                                pending.remove(&request.object_hash);
                             }
                         }
                         Ok(())
                     })
                     .await?;
+                inner.sessions.borrow_mut()[index].pushes.push_back(pending);
+                inner.flush_push_acks(index);
             }
             other => return Err(unsupported(format!("server received {other:?}"))),
         }
