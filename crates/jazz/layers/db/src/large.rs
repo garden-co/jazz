@@ -2101,6 +2101,61 @@ pub(crate) async fn push_plan<Driver: SqlConnection + Send>(
     })
 }
 
+/// How much of the tree under `root` (`length` logical bytes, the root's
+/// as its descriptor counts it) this store holds: (held, total) logical
+/// bytes. Only branches are read; a leaf counts as held once its node is
+/// stored, here or in the chunk store. A subtree whose branch is missing
+/// counts whole, as not held.
+pub(crate) async fn held_under<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    root: &[u8; 32],
+    length: u64,
+) -> Result<(u64, u64), Error> {
+    let mut held = 0u64;
+    let mut total = 0u64;
+    let mut stack = vec![(*root, length)];
+    while let Some((hash, logical)) = stack.pop() {
+        let found: Option<bool> = (async {
+            let mut statement = conn.prepare(
+                "SELECT EXISTS (SELECT 1 FROM _jazz_lv_edge WHERE parent = n.hash) \
+                 FROM _jazz_lv_node n WHERE hash = ?1",
+                true,
+            )?;
+            {
+                statement
+                    .query_row([hash.as_slice()], |r| r.get(0))
+                    .await
+                    .optional()
+            }
+        })
+        .await
+        .map_err(storage)?;
+        match found {
+            None => total = total.saturating_add(logical),
+            Some(false) => {
+                total = total.saturating_add(logical);
+                held = held.saturating_add(logical);
+            }
+            Some(true) => {
+                let Some(bytes) = node(conn, &hash).await? else {
+                    total = total.saturating_add(logical);
+                    continue;
+                };
+                if let ChunkNode::Branch { children, .. } =
+                    lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
+                {
+                    stack.extend(
+                        children
+                            .iter()
+                            .map(|child| (child.node_ref.object_hash.0, child.metrics.byte_length)),
+                    );
+                }
+            }
+        }
+    }
+    Ok((held, total))
+}
+
 /// What [`push_bytes`] finds of a planned node.
 pub(crate) enum PushBytes {
     Bytes(Vec<u8>),

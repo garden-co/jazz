@@ -4814,3 +4814,47 @@ fn upload_progress_through_a_relay_counts_what_the_server_stored() {
         Some(Value::Bytes(blob))
     );
 }
+
+/// A download's progress is how much of a value's tree the replica holds:
+/// none before a read, part after a range read, all after a whole one.
+#[test]
+fn download_progress_counts_the_bytes_held_here() {
+    use jazz::db::TransferState;
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    connect(&server, &alice, user(1));
+    let blob = text(16, 2 << 20).into_bytes();
+    insert_blob(&server, 1, &blob);
+    let _stream = subscribe(&alice, Query::from("docs").select(["body"]));
+    pump(&server, &[&alice]);
+    let progress = |db: &Db| {
+        block_on(db.download_progress("docs", row(1), "blob"))
+            .unwrap()
+            .expect("a chunked value")
+    };
+    let before = progress(&alice);
+    assert_eq!(before.total_bytes, blob.len() as u64);
+    assert!(before.done_bytes < before.total_bytes / 4, "{before:?}");
+    assert_eq!(before.state, TransferState::Staging);
+    let range = 1_000_000..1_000_100;
+    let _ = block_on(alice.read_value_range("docs", row(1), "blob", range.clone()));
+    assert_eq!(progress(&alice).state, TransferState::Transferring);
+    pump(&server, &[&alice]);
+    let part = progress(&alice);
+    assert!(part.done_bytes > before.done_bytes && part.done_bytes < part.total_bytes);
+    let whole = 0..blob.len() as u64;
+    let mut read = Err(());
+    for _ in 0..8 {
+        read =
+            block_on(alice.read_value_range("docs", row(1), "blob", whole.clone())).map_err(|_| ());
+        if read.is_ok() {
+            break;
+        }
+        pump(&server, &[&alice]);
+    }
+    assert_eq!(read, Ok(blob));
+    let after = progress(&alice);
+    assert_eq!(after.state, TransferState::Done);
+    assert_eq!(after.done_bytes, after.total_bytes);
+    assert_eq!(progress(&server).state, TransferState::Done);
+}

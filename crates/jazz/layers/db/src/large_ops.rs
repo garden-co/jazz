@@ -965,6 +965,47 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         .await
     }
 
+    /// How much of the value `column` of `row` this replica holds, as a
+    /// download's progress (SPEC 19.12): the bytes of its tree held here
+    /// out of all of them. `Done` once it holds them all; `Transferring`
+    /// while pulls are out on a link; `Waiting` offline; `Staging` when
+    /// nothing is being fetched (a replica pulls only what reads need).
+    /// `None` for a value held inline, which has nothing to download.
+    pub async fn download_progress(
+        &self,
+        table: &str,
+        row: RowUuid,
+        column: &str,
+    ) -> Result<Option<TransferProgress>, Error> {
+        use super::TransferState;
+        let prepared = PreparedCell::new(self.operation_schema(), table, row, column)?;
+        let inner = self.inner.without_overlay();
+        let (_, cell) = inner.physical_cell(&prepared, inner.reader()).await?;
+        if !large_cell(&cell) {
+            return Ok(None);
+        }
+        let Logical::Chunked(value) = inner.chunks.logical(cell.as_ref()).await? else {
+            return Ok(None);
+        };
+        let (held, total) =
+            crate::large::held_under(&inner.conn, &value.root.object_hash.0, value.byte_length)
+                .await?;
+        let state = if held >= total {
+            TransferState::Done
+        } else if !self.connected_upstream() {
+            TransferState::Waiting
+        } else if self.awaiting_chunks() {
+            TransferState::Transferring
+        } else {
+            TransferState::Staging
+        };
+        Ok(Some(TransferProgress {
+            total_bytes: total,
+            done_bytes: held.min(total),
+            state,
+        }))
+    }
+
     /// `delta(a, b)` (SPEC 19.6): the edits that turn the value `column` of
     /// `row` holds in version `from` into its value in version `to`, for a
     /// reader allowed to read both versions. Only changed regions are read.

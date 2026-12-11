@@ -12843,6 +12843,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         ids
     }
 
+    /// Whether a link to an upstream is up.
+    pub fn connected_upstream(&self) -> bool {
+        self.inner
+            .upstream
+            .borrow()
+            .as_ref()
+            .is_some_and(|port| port.connected())
+    }
+
     /// How far the upload of this store's commit `tx` (its local seq) has
     /// got, if it carries large values: its bytes and a coarse state
     /// (SPEC 19.12). `None` for a commit without them, or one that
