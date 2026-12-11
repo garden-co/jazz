@@ -962,3 +962,39 @@ fn same_spot_typing_in_any_order_keeps_every_character() {
         }
     }
 }
+
+/// A whole write over a chunked value is written as the splice that makes
+/// it, and the written bytes are kept as the new value's: reading it back
+/// assembles nothing, and a device that builds it from its nodes and edits
+/// reads the same bytes.
+#[test]
+fn a_whole_write_as_an_edit_is_read_back_without_assembling() {
+    const LEN: usize = 16 * 1024;
+    let server = block_on(Db::open(config(0x51))).unwrap();
+    let mut a = connect(block_on(Db::open(config(0x83))).unwrap(), &server);
+    let mut b = connect(block_on(Db::open(config(0x84))).unwrap(), &server);
+    let start = text(LEN, 12);
+    insert(&a.db, &start);
+    settle(&server, &mut [&mut a, &mut b]);
+
+    let mut next = start.clone();
+    next.insert_str(LEN / 2, "a whole write ");
+    block_on(a.db.update(
+        "docs",
+        row(),
+        BTreeMap::from([("body".to_owned(), Value::String(next.clone()))]),
+        UpdateOptions::default(),
+    ))
+    .unwrap();
+    let before = jazz::full_materializations_for_test();
+    assert_eq!(body(&a.db), next);
+    assert_eq!(
+        jazz::full_materializations_for_test() - before,
+        0,
+        "the edited value's bytes were kept"
+    );
+
+    settle(&server, &mut [&mut a, &mut b]);
+    assert_eq!(body(&server), next);
+    assert_eq!(body(&b.db), next);
+}

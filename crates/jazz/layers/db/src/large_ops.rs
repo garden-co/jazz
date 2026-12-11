@@ -820,7 +820,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             delete: splice.delete,
             insert: splice.insert,
         };
-        self.edited(table, column, cell, edit).await.ok()
+        let edited = self.edited(table, column, cell, edit).await.ok()?;
+        // The splice turns the held value's bytes into `logical`, so they
+        // are the edited value's: a read of it (the next merge's held
+        // value, a query's refresh) need not assemble it.
+        if let Value::Large(next) = &edited {
+            debug_assert_eq!(
+                next.byte_length,
+                logical.len() as u64,
+                "one covering splice"
+            );
+            self.chunks.keep_assembled(next, logical);
+        }
+        Some(edited)
     }
 
     /// The value `edit` makes of the current cell. A chunked value gains a
