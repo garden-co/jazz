@@ -7866,21 +7866,44 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(plan.join(" | "))
     }
 
+    /// Whether `author` passes `condition`, a part of `table`'s history
+    /// rule with no `past` in it (SPEC 7.6), for `row`: as it stands, or
+    /// with `at`, for its version at `at` with every other row as of `at`
+    /// (one end of the version's span).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn check_history_condition(
+        &self,
+        schema: &Schema,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        at: Option<Pos>,
+        author: AuthorSubject,
+        condition: &PolicyExpr,
+    ) -> Result<bool, Error> {
+        let session = self.session(author);
+        self.holds_as_of(schema, table, row, key, at.map(Cut::at), |ctx| {
+            ctx.history_condition(condition, table, "a", &session)
+        })
+        .await
+    }
+
     /// [`Store::holds`] for `row` as of `cut`: the row under check and
-    /// the policy's other rows are each read as of `cut`.
+    /// the policy's other rows are each read as of `cut` (as they stand,
+    /// without one).
     async fn holds_as_of(
         &self,
         schema: &Schema,
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        cut: Cut,
+        cut: Option<Cut>,
         policy: impl FnOnce(&mut Ctx<'_>) -> Result<String, Error>,
     ) -> Result<bool, Error> {
         let binding = BTreeMap::new();
         let claims = Session::default();
         let mut ctx = Ctx::new(schema, None, &claims, &binding)
-            .with_cut(Some(cut), false)
+            .with_cut(cut, false)
             .with_namespace(self.identity_namespace(schema.policy_schema()).await?);
         let condition = policy(&mut ctx)?;
         let source = ctx.source(table)?;
@@ -7925,7 +7948,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             },
             None => Cut::at(at.0),
         };
-        self.holds_as_of(schema, table, row, key, cut, |ctx| {
+        self.holds_as_of(schema, table, row, key, Some(cut), |ctx| {
             ctx.operation_policy(table, operation, "a", &session)
         })
         .await
@@ -8743,7 +8766,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
         };
-        self.holds_as_of(active_schema, table, row, key, cut, policy)
+        self.holds_as_of(active_schema, table, row, key, Some(cut), policy)
             .await
             .map(Some)
     }

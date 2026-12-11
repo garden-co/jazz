@@ -51,6 +51,7 @@ use crate::storage::Scoped;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
+use crate::tools::{HistoryPolicy, PolicyExpr};
 use crate::values::CurrentRow;
 use crate::values::query_error;
 use crate::values::{
@@ -19237,6 +19238,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     &delta.key,
                     Pos::at(seq),
                     identity,
+                    VersionUse::OwnBase,
                 )
                 .await?
                 {
@@ -19315,7 +19317,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             ) {
                 (Some(table), Some(at))
                     if still_readable_version(
-                        inner, &policies, table, row, &pull.key, at, identity,
+                        inner,
+                        &policies,
+                        table,
+                        row,
+                        &pull.key,
+                        at,
+                        identity,
+                        VersionUse::Pull,
                     )
                     .await? =>
                 {
@@ -19468,6 +19477,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &proof.key,
                 Pos::at(proof.seq),
                 identity,
+                VersionUse::OwnBase,
             )
             .await?
             {
@@ -20460,8 +20470,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let readable = match identity {
                 None => true,
                 Some(identity) => {
-                    still_readable_version(self, policies, &table, row, &from, at, Some(identity))
-                        .await?
+                    still_readable_version(
+                        self,
+                        policies,
+                        &table,
+                        row,
+                        &from,
+                        at,
+                        Some(identity),
+                        VersionUse::OwnBase,
+                    )
+                    .await?
                 }
             };
             if !held || !readable {
@@ -20476,6 +20495,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 }
 
+/// Why a version of a row is being read (SPEC 7.6, 19.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VersionUse {
+    /// Its content is read: a chunk pull. A superseded version follows the
+    /// table's history rule.
+    Pull,
+    /// A writer names it as the base of its own edit (a delta base, an
+    /// access proof, an inherited merge base). Allowed when the history
+    /// rule lets the writer read it, or when the writer could read it while
+    /// it was current: it held that version already, so this discloses
+    /// nothing, and concurrent edits merge the same under every rule.
+    OwnBase,
+}
+
 async fn still_readable_version<Driver: SqlConnection + Send>(
     inner: &Store<Driver>,
     policies: &Schema,
@@ -20484,18 +20517,123 @@ async fn still_readable_version<Driver: SqlConnection + Send>(
     key: &[u8],
     at: Pos,
     identity: Option<AuthorSubject>,
+    purpose: VersionUse,
 ) -> Result<bool, Error> {
-    if !readable(inner, policies, table, row, key, identity).await? {
-        return Ok(false);
-    }
-    if inner
+    let Some(author) = identity else {
+        return Ok(true);
+    };
+    let current = inner
         .current_image(table, row, key)
         .await?
-        .is_some_and(|current| current.at == at)
-    {
-        return Ok(true);
+        .is_some_and(|current| current.at == at);
+    // The current version is read under `read` alone.
+    if current {
+        return readable(inner, policies, table, row, key, identity).await;
     }
-    readable_at_the_time(inner, policies, table, row, key, at, identity).await
+    let read_while_current = async {
+        Ok::<_, Error>(
+            readable(inner, policies, table, row, key, identity).await?
+                && readable_at_the_time(inner, policies, table, row, key, at, identity).await?,
+        )
+    };
+    let governing = policies.policy_schema();
+    let rule = governing
+        .by_stored(table)
+        .map(|governing| governing.policies.history.clone())
+        .unwrap_or_default();
+    match (rule, purpose) {
+        (HistoryPolicy::Omitted, _) => read_while_current.await,
+        (HistoryPolicy::All, _) => Ok(true),
+        (HistoryPolicy::None, VersionUse::Pull) => Ok(false),
+        (HistoryPolicy::None, VersionUse::OwnBase) => read_while_current.await,
+        (HistoryPolicy::Rule(rule), purpose) => {
+            let checked = owned_table(governing, table)?;
+            if history_rule_holds(inner, governing, checked, row, key, at, author, &rule).await? {
+                return Ok(true);
+            }
+            match purpose {
+                VersionUse::Pull => Ok(false),
+                VersionUse::OwnBase => read_while_current.await,
+            }
+        }
+    }
+}
+
+/// Whether `author` passes `rule`, a table's history rule (SPEC 7.6), for
+/// the superseded version of `row` at `at`. `past` parts hold at an end of
+/// the version's span; every other part is evaluated on the row as it
+/// stands. A `past` under a `not` fails closed (deployments refuse it).
+#[allow(clippy::too_many_arguments)]
+fn history_rule_holds<'a, Driver: SqlConnection + Send>(
+    inner: &'a Store<Driver>,
+    policies: &'a Schema,
+    table: &'a crate::values::Table,
+    row: RowUuid,
+    key: &'a [u8],
+    at: Pos,
+    author: AuthorSubject,
+    rule: &'a PolicyExpr,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + 'a>> {
+    Box::pin(async move {
+        if !mentions_past(rule) {
+            return inner
+                .check_history_condition(policies, table, row, key, None, author, rule)
+                .await;
+        }
+        match rule {
+            PolicyExpr::And(parts) => {
+                for part in parts {
+                    if !history_rule_holds(inner, policies, table, row, key, at, author, part)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            PolicyExpr::Or(parts) => {
+                for part in parts {
+                    if history_rule_holds(inner, policies, table, row, key, at, author, part)
+                        .await?
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PolicyExpr::AtVersion(past) => {
+                let check = |end: Pos| {
+                    inner.check_history_condition(
+                        policies,
+                        table,
+                        row,
+                        key,
+                        Some(end),
+                        author,
+                        past,
+                    )
+                };
+                if check(at).await? {
+                    return Ok(true);
+                }
+                match last_position_current(inner, &table.stored, row, key, at).await? {
+                    Some(last) => check(last).await,
+                    None => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    })
+}
+
+/// Whether `expr` has a `past` part.
+fn mentions_past(expr: &PolicyExpr) -> bool {
+    match expr {
+        PolicyExpr::AtVersion(_) => true,
+        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => parts.iter().any(mentions_past),
+        PolicyExpr::Not(inner) => mentions_past(inner),
+        _ => false,
+    }
 }
 
 /// Whether `identity` could read the superseded version of `row` at `at`
