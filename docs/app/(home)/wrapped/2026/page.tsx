@@ -179,21 +179,49 @@ const alsoNew = [
   },
 ];
 
-const historyCode = `// Every past version of a task, newest first
-const versions = await db.all(
-  app.$history.tasks
-    .where({ id: taskId })
-    .orderBy("$acceptedAt", "desc")
-    .select("title", "$acceptedAt", "$transactionId"),
-);`;
+const stackSchemaCode = `import { schema as s } from "jazz-tools";
 
-const pagingCode = `const newest = app.messages.orderBy("sentAt", "desc").limit(50);
+export const schema = s.defineSchema({
+  projects: s.table({ name: s.string(), owner_id: s.uuid() }),
+  tasks: s.table(
+    { title: s.string(), done: s.boolean(), projectId: s.uuid() },
+    { project: s.rel("projects", "projectId") },
+  ),
+});
 
-const firstPage = await db.all(newest);
-const lastRow = firstPage.at(-1);
+const { definePermissions, session, allowedTo } = schema;
 
-// Resumes right after lastRow, even when timestamps tie
-const nextPage = lastRow ? await db.all(newest.after(lastRow)) : [];`;
+export const permissions = definePermissions({
+  projects: {
+    read: { owner_id: session.user },
+    insert: { owner_id: session.user },
+  },
+  // Tasks follow their project: no separate rules to keep in sync
+  tasks: {
+    read: (task) => allowedTo.read(task.project),
+    insert: (task) => allowedTo.read(task.project),
+    update: (task) => allowedTo.read(task.project),
+  },
+});`;
+
+const stackComponentCode = `import { useAll } from "jazz-tools/react";
+import { app } from "./jazz.generated";
+
+export function OpenTasks() {
+  // Live: updates as anyone writes, and only ever
+  // returns tasks this user is allowed to read
+  const { data: tasks = [], db } = useAll(
+    app.tasks.where({ done: false }).include({ project: true }),
+  );
+
+  return tasks.map((task) => (
+    <label key={task.id}>
+      <input type="checkbox"
+        onChange={() => db.update(app.tasks, task.id, { done: true })} />
+      {task.title} <small>{task.project?.name}</small>
+    </label>
+  ));
+}`;
 
 const biggest = [
   {
@@ -409,11 +437,18 @@ export default function Wrapped2026Page() {
       <section className="home-section home-section-continued">
         <div className="home-container">
           <Heading level={2} type="display-3" id="in-code" className="home-anchor">
-            Two of them, in code
+            The year in one app
           </Heading>
-          <div className="home-code-pair mt-6">
-            <CodeWindow files={[{ name: "history.ts", language: "ts", code: historyCode }]} />
-            <CodeWindow files={[{ name: "pagination.ts", language: "ts", code: pagingCode }]} />
+          <Text as="p" display="block" className="mt-4 max-w-[40em]">
+            A schema, permissions that follow its relations, and a live query from a component.
+          </Text>
+          <div className="mt-6">
+            <CodeWindow
+              files={[
+                { name: "schema.ts", language: "ts", code: stackSchemaCode },
+                { name: "open-tasks.tsx", language: "tsx", code: stackComponentCode },
+              ]}
+            />
           </div>
         </div>
       </section>
