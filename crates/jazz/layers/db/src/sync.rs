@@ -14504,26 +14504,27 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         let waiting = commits.split_off(pushes.len());
         let trusted = inner.identity.author == AuthorSubject::SYSTEM;
-        let mut client_ref = inner.client_mut().expect("client");
-        let client = &mut *client_ref;
-        if !hold {
-            client.port.queues.unsent.replace(waiting);
-        }
-        // An untrusted session's server joins no message over its budget
-        // and would end the session on every resend: a commit that large is
-        // refused here, for good, as a rejected fate.
-        if !trusted {
-            let limit = jazz_protocol::protocol_limits::MAX_UNTRUSTED_MESSAGE_BYTES;
-            let mut kept = Vec::with_capacity(commits.len());
-            for (commit, push) in commits.into_iter().zip(pushes) {
-                let size = postcard::serialize_with_flavor(
-                    &commit,
-                    postcard::ser_flavors::Size::default(),
-                )
-                .unwrap_or(usize::MAX);
-                match &commit {
-                    SyncMessage::Commit { id, .. } if size > limit => {
-                        client.refused.push(SyncMessage::Fate {
+        let (out, transport, connection) = {
+            let mut client_ref = inner.client_mut().expect("client");
+            let client = &mut *client_ref;
+            if !hold {
+                client.port.queues.unsent.replace(waiting);
+            }
+            // An untrusted session's server joins no message over its budget
+            // and would end the session on every resend: a commit that large is
+            // refused here, for good, as a rejected fate.
+            if !trusted {
+                let limit = jazz_protocol::protocol_limits::MAX_UNTRUSTED_MESSAGE_BYTES;
+                let mut kept = Vec::with_capacity(commits.len());
+                for (commit, push) in commits.into_iter().zip(pushes) {
+                    let size = postcard::serialize_with_flavor(
+                        &commit,
+                        postcard::ser_flavors::Size::default(),
+                    )
+                    .unwrap_or(usize::MAX);
+                    match &commit {
+                        SyncMessage::Commit { id, .. } if size > limit => {
+                            client.refused.push(SyncMessage::Fate {
                             id: *id,
                             outcome: Outcome::Refused {
                                 through: client.known,
@@ -14537,159 +14538,160 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             },
                             global: false,
                         });
-                    }
-                    _ => kept.push((commit, push)),
-                }
-            }
-            (commits, pushes) = kept.into_iter().unzip();
-        }
-        // A commit with a read through a branch view is checked against
-        // that view only by an upstream that negotiated it (jazz#5806). It
-        // is made like any serializable commit, offline too, and decided
-        // here, when a link is up: one without the feature (an older
-        // server) would check it as a root read, against other rows, so
-        // it is refused, for good, as a rejected fate.
-        let features = client
-            .port
-            .transport
-            .borrow()
-            .as_ref()
-            .map_or(crate::wire::FEATURE_NONE, |transport| {
-                transport.borrow().features()
-            });
-        if features & crate::wire::FEATURE_SERIALIZABLE_BRANCH_READS == 0 {
-            let mut kept = Vec::with_capacity(commits.len());
-            for (commit, push) in commits.into_iter().zip(pushes) {
-                match &commit {
-                    SyncMessage::Commit { id, kind, .. } if kind.reads_branch_views() => {
-                        client.refused.push(SyncMessage::Fate {
-                            id: *id,
-                            outcome: Outcome::Refused {
-                                through: client.known,
-                                error: WireError::Rejected {
-                                    reason: None,
-                                    message: "a serializable transaction that read through a \
-                                              branch view: not supported yet by this server"
-                                        .to_owned(),
-                                },
-                            },
-                            global: false,
-                        });
-                    }
-                    _ => kept.push((commit, push)),
-                }
-            }
-            (commits, pushes) = kept.into_iter().unzip();
-        }
-        // A read or commit with a text prefix/suffix predicate is sent
-        // only to an upstream that negotiated it: an older server cannot
-        // decode it and would drop the whole link. Otherwise it is refused
-        // here, for good, as one read's error or a rejected fate.
-        if features & crate::wire::FEATURE_TEXT_AFFIX_PREDICATES == 0 {
-            const UNSUPPORTED: &str =
-                "a starts/ends-with predicate: not supported yet by this server";
-            reads.retain(|message| match message {
-                SyncMessage::Read { id, query, .. } if query.uses_text_affix() => {
-                    client.refused.push(SyncMessage::Refused {
-                        id: *id,
-                        code: ErrorCode::Query,
-                        message: UNSUPPORTED.to_owned(),
-                    });
-                    false
-                }
-                _ => true,
-            });
-            let mut kept = Vec::with_capacity(commits.len());
-            for (commit, push) in commits.into_iter().zip(pushes) {
-                match &commit {
-                    SyncMessage::Commit { id, kind, .. } if kind.reads_text_affix() => {
-                        client.refused.push(SyncMessage::Fate {
-                            id: *id,
-                            outcome: Outcome::Refused {
-                                through: client.known,
-                                error: WireError::Rejected {
-                                    reason: None,
-                                    message: UNSUPPORTED.to_owned(),
-                                },
-                            },
-                            global: false,
-                        });
-                    }
-                    _ => kept.push((commit, push)),
-                }
-            }
-            (commits, pushes) = kept.into_iter().unzip();
-        }
-        for commit in &commits {
-            client.sent.record(commit);
-        }
-        // A commit names tables and columns by stored names, whichever
-        // version wrote it, so no version travels with it. One naming
-        // what the server does not hold was written under a version it
-        // never deployed, and is refused (INV-SYNC-52).
-        for (commit, (hashes, nodes)) in commits.into_iter().zip(pushes) {
-            if let SyncMessage::Commit { id, .. } = &commit {
-                let local = client.local_tx(id);
-                if let Some(tx) = local
-                    && !hashes.is_empty()
-                {
-                    client.pushed.insert(tx, hashes);
-                }
-                // This store's own upload starts over on this link.
-                let own = local.filter(|_| *id.node.as_bytes() == client.node);
-                if let Some(tx) = own
-                    && let Some(upload) = client.uploads.get_mut(&tx)
-                {
-                    upload.planned = Some(nodes.iter().map(|node| node.size).sum());
-                    upload.done = 0;
-                    client.uploads_changed.insert(tx);
-                }
-                if !nodes.is_empty() {
-                    // Started on an earlier link: ask what the server
-                    // still holds before pushing it again.
-                    let mut asks = VecDeque::new();
-                    if client.attempted.contains(id)
-                        && features & crate::wire::FEATURE_CHUNK_RESUME != 0
-                    {
-                        for part in nodes.chunks(HELD_CHUNKS_HASHES) {
-                            let ask = client.next_ask;
-                            client.next_ask += 1;
-                            client.asks.insert(ask, *id);
-                            asks.push_back((
-                                ask,
-                                part.iter().map(|node| node.request.object_hash).collect(),
-                            ));
                         }
+                        _ => kept.push((commit, push)),
                     }
-                    client.pushing.insert(
-                        *id,
-                        PushJob {
-                            tx: own,
-                            nodes: nodes.into(),
-                            ready: None,
-                            asks,
-                            asked: HashMap::new(),
-                        },
-                    );
                 }
+                (commits, pushes) = kept.into_iter().unzip();
             }
-            out.push(commit);
-        }
-        if hold {
-            // Reads stay behind the commits they follow (INV-SYNC-49).
-            client.port.queues.outbox.borrow_mut().splice(0..0, reads);
-        } else {
-            out.extend(reads);
-        }
-        // A full outbound queue keeps the rest, in order, for the flush its
-        // drain wakes.
-        let Some(transport) = client.port.transport.borrow().clone() else {
-            return Ok(());
+            // A commit with a read through a branch view is checked against
+            // that view only by an upstream that negotiated it (jazz#5806). It
+            // is made like any serializable commit, offline too, and decided
+            // here, when a link is up: one without the feature (an older
+            // server) would check it as a root read, against other rows, so
+            // it is refused, for good, as a rejected fate.
+            let features = client
+                .port
+                .transport
+                .borrow()
+                .as_ref()
+                .map_or(crate::wire::FEATURE_NONE, |transport| {
+                    transport.borrow().features()
+                });
+            if features & crate::wire::FEATURE_SERIALIZABLE_BRANCH_READS == 0 {
+                let mut kept = Vec::with_capacity(commits.len());
+                for (commit, push) in commits.into_iter().zip(pushes) {
+                    match &commit {
+                        SyncMessage::Commit { id, kind, .. } if kind.reads_branch_views() => {
+                            client.refused.push(SyncMessage::Fate {
+                                id: *id,
+                                outcome: Outcome::Refused {
+                                    through: client.known,
+                                    error: WireError::Rejected {
+                                        reason: None,
+                                        message: "a serializable transaction that read through a \
+                                              branch view: not supported yet by this server"
+                                            .to_owned(),
+                                    },
+                                },
+                                global: false,
+                            });
+                        }
+                        _ => kept.push((commit, push)),
+                    }
+                }
+                (commits, pushes) = kept.into_iter().unzip();
+            }
+            // A read or commit with a text prefix/suffix predicate is sent
+            // only to an upstream that negotiated it: an older server cannot
+            // decode it and would drop the whole link. Otherwise it is refused
+            // here, for good, as one read's error or a rejected fate.
+            if features & crate::wire::FEATURE_TEXT_AFFIX_PREDICATES == 0 {
+                const UNSUPPORTED: &str =
+                    "a starts/ends-with predicate: not supported yet by this server";
+                reads.retain(|message| match message {
+                    SyncMessage::Read { id, query, .. } if query.uses_text_affix() => {
+                        client.refused.push(SyncMessage::Refused {
+                            id: *id,
+                            code: ErrorCode::Query,
+                            message: UNSUPPORTED.to_owned(),
+                        });
+                        false
+                    }
+                    _ => true,
+                });
+                let mut kept = Vec::with_capacity(commits.len());
+                for (commit, push) in commits.into_iter().zip(pushes) {
+                    match &commit {
+                        SyncMessage::Commit { id, kind, .. } if kind.reads_text_affix() => {
+                            client.refused.push(SyncMessage::Fate {
+                                id: *id,
+                                outcome: Outcome::Refused {
+                                    through: client.known,
+                                    error: WireError::Rejected {
+                                        reason: None,
+                                        message: UNSUPPORTED.to_owned(),
+                                    },
+                                },
+                                global: false,
+                            });
+                        }
+                        _ => kept.push((commit, push)),
+                    }
+                }
+                (commits, pushes) = kept.into_iter().unzip();
+            }
+            for commit in &commits {
+                client.sent.record(commit);
+            }
+            // A commit names tables and columns by stored names, whichever
+            // version wrote it, so no version travels with it. One naming
+            // what the server does not hold was written under a version it
+            // never deployed, and is refused (INV-SYNC-52).
+            for (commit, (hashes, nodes)) in commits.into_iter().zip(pushes) {
+                if let SyncMessage::Commit { id, .. } = &commit {
+                    let local = client.local_tx(id);
+                    if let Some(tx) = local
+                        && !hashes.is_empty()
+                    {
+                        client.pushed.insert(tx, hashes);
+                    }
+                    // This store's own upload starts over on this link.
+                    let own = local.filter(|_| *id.node.as_bytes() == client.node);
+                    if let Some(tx) = own
+                        && let Some(upload) = client.uploads.get_mut(&tx)
+                    {
+                        upload.planned = Some(nodes.iter().map(|node| node.size).sum());
+                        upload.done = 0;
+                        client.uploads_changed.insert(tx);
+                    }
+                    if !nodes.is_empty() {
+                        // Started on an earlier link: ask what the server
+                        // still holds before pushing it again.
+                        let mut asks = VecDeque::new();
+                        if client.attempted.contains(id)
+                            && features & crate::wire::FEATURE_CHUNK_RESUME != 0
+                        {
+                            for part in nodes.chunks(HELD_CHUNKS_HASHES) {
+                                let ask = client.next_ask;
+                                client.next_ask += 1;
+                                client.asks.insert(ask, *id);
+                                asks.push_back((
+                                    ask,
+                                    part.iter().map(|node| node.request.object_hash).collect(),
+                                ));
+                            }
+                        }
+                        client.pushing.insert(
+                            *id,
+                            PushJob {
+                                tx: own,
+                                nodes: nodes.into(),
+                                ready: None,
+                                asks,
+                                asked: HashMap::new(),
+                            },
+                        );
+                    }
+                }
+                out.push(commit);
+            }
+            if hold {
+                // Reads stay behind the commits they follow (INV-SYNC-49).
+                client.port.queues.outbox.borrow_mut().splice(0..0, reads);
+            } else {
+                out.extend(reads);
+            }
+            // A full outbound queue keeps the rest, in order, for the flush its
+            // drain wakes.
+            let Some(transport) = client.port.transport.borrow().clone() else {
+                return Ok(());
+            };
+            let connection = client.connection;
+            // A commit's push reads the store as it goes: no borrow of the
+            // client is held across it.
+            (out, transport, connection)
         };
-        let connection = client.connection;
-        // A commit's push reads the store as it goes: no borrow of the
-        // client is held across it.
-        drop(client_ref);
         let mut out = out.into_iter();
         while let Some(message) = out.next() {
             if !inner.client().expect("client").port.connected() {
