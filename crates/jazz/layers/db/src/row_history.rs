@@ -50,7 +50,7 @@ pub struct RowErasure {
 }
 
 /// A write built on a version a history truncation removed.
-pub(crate) fn base_truncated(table: &str, row: RowUuid, seq: u64) -> Error {
+fn base_truncated(table: &str, row: RowUuid, seq: u64) -> Error {
     Error::with_reason(
         ErrorCode::WriteRejected,
         Reason::BaseTruncated,

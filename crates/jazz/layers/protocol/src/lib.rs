@@ -13,20 +13,12 @@
     async_fn_in_trait
 )]
 
-//! Jazz's protocol layer: sync messages, versioned wire frames, protocol
-//! admission limits, authorization scopes and the persistent-codec inventory.
-//! It sits directly above `jazz-model`. The `jazz` crate re-exports every
-//! module here under its old path, so `jazz::protocol::SyncMessage` and
-//! `crate::protocol::SyncMessage` inside Jazz keep working.
+//! Jazz transport frames, protocol admission limits and shared schema types.
 
-// The layers below, under the paths this crate's code already uses.
-use jazz_model::{model, query, schema, tx};
-#[cfg(test)]
-use jazz_types::account_registry;
-use jazz_types::{debug_env, ids, postcard_exact, time};
+use jazz_model::{model, query, schema};
+use jazz_types::{ids, postcard_exact};
 
-pub mod authorization_scope;
-/// Simulation-first sync and local event messages.
+/// Shared schema, migration, read-view, permission and encryption-stage types.
 pub mod protocol;
 /// Protocol admission and semantic size limits.
 pub mod protocol_limits;

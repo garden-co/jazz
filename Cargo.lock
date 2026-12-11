@@ -2852,17 +2852,14 @@ name = "jazz-protocol"
 version = "2.0.0-beta.9"
 dependencies = [
  "hex",
- "jazz-compression",
  "jazz-model",
  "jazz-types",
  "postcard",
  "rand 0.8.5",
- "rustc-hash",
  "serde",
  "serde_bytes",
  "serde_json",
  "uuid",
- "web-time",
 ]
 
 [[package]]

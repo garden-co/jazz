@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 const SYSTEM_REGISTRY_MARKER: u64 = 1 << 63;
 
 /// Stable compact identity for a physical enum occurrence.
-pub fn variant_registry_id_for_path(path: &str) -> u64 {
+pub(crate) fn variant_registry_id_for_path(path: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in path.bytes() {
         hash ^= u64::from(byte);
@@ -73,7 +73,7 @@ pub struct EnumValue {
 }
 
 impl EnumValue {
-    pub fn new(tag: u32, record: OwnedRecord) -> Self {
+    pub(crate) fn new(tag: u32, record: OwnedRecord) -> Self {
         Self { tag, record }
     }
 
@@ -90,10 +90,6 @@ impl EnumValue {
 
     pub fn record(&self) -> &OwnedRecord {
         &self.record
-    }
-
-    pub fn into_record(self) -> OwnedRecord {
-        self.record
     }
 }
 
@@ -323,24 +319,9 @@ impl EnumSchema {
                 tag,
             })
     }
-
-    pub fn tag(&self, case: &str) -> Result<u32, Error> {
-        self.cases
-            .iter()
-            .position(|candidate| candidate.name == case)
-            .and_then(|index| u32::try_from(index).ok())
-            .ok_or_else(|| Error::UnknownEnumCase {
-                enum_name: self.name.clone(),
-                case: case.to_owned(),
-            })
-    }
 }
 
-fn assign_record_variant_registries(
-    descriptor: &RecordDescriptor,
-    path: &str,
-    replace: bool,
-) -> RecordDescriptor {
+fn assign_record_variant_registries(descriptor: &RecordDescriptor, path: &str) -> RecordDescriptor {
     RecordDescriptor::from_logical_fields(
         descriptor
             .fields()
@@ -351,7 +332,7 @@ fn assign_record_variant_registries(
                 identity: field.identity.clone(),
                 value_type: {
                     let mut value_type = field.value_type.clone();
-                    value_type.assign_variant_registries(&format!("{path}/field/{index}"), replace);
+                    value_type.rebind_variant_registries(&format!("{path}/field/{index}"));
                     value_type
                 },
             })
@@ -403,11 +384,6 @@ impl ScalarEnumSchema {
 
     fn validate(&self) -> Result<(), Error> {
         Self::validate_variants(&self.name, &self.variants)
-    }
-
-    pub fn with_registry_id(mut self, registry_id: u64) -> Self {
-        self.registry_id = registry_id & !SYSTEM_REGISTRY_MARKER;
-        self
     }
 
     pub fn registry_id(&self) -> u64 {
@@ -542,7 +518,7 @@ const DESCRIPTOR_NODE_U48: u8 = 25;
 const DESCRIPTOR_NODE_INTERNED: u8 = 26;
 
 /// Largest value representable by [`ValueType::U48`] (`2^48 - 1`).
-pub const U48_MAX: u64 = (1 << 48) - 1;
+pub(super) const U48_MAX: u64 = (1 << 48) - 1;
 
 fn checked_u48(value: u64) -> Result<u64, Error> {
     if value > U48_MAX {
@@ -557,7 +533,7 @@ fn u48_le_bytes(value: u64) -> Result<[u8; 6], Error> {
     Ok([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
 }
 
-pub(crate) fn u48_be_bytes(value: u64) -> Result<[u8; 6], Error> {
+fn u48_be_bytes(value: u64) -> Result<[u8; 6], Error> {
     let bytes = checked_u48(value)?.to_be_bytes();
     Ok([bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
 }
@@ -638,6 +614,7 @@ fn descriptor_codec_node_value(node: DescriptorCodecNode) -> Result<Value, Error
     Ok(Value::Record(OwnedRecord::new(raw, descriptor)))
 }
 
+#[cfg(test)]
 fn descriptor_codec_node_from_value(value: Value) -> Result<DescriptorCodecNode, Error> {
     let Value::Record(record) = value else {
         return Err(Error::NonCanonicalRecord);
@@ -1174,7 +1151,8 @@ pub fn encode_record_descriptor(descriptor: &RecordDescriptor) -> Result<Vec<u8>
 
 /// Decode one exact canonical descriptor encoding produced by
 /// [`encode_record_descriptor`].
-pub fn decode_record_descriptor(encoded: &[u8]) -> Result<RecordDescriptor, Error> {
+#[cfg(test)]
+pub(super) fn decode_record_descriptor(encoded: &[u8]) -> Result<RecordDescriptor, Error> {
     let envelope = descriptor_codec_envelope();
     let values = envelope.bind(encoded).to_values()?;
     if envelope.create(&values)? != encoded {
@@ -1421,48 +1399,7 @@ pub fn decode_persisted_record_descriptor(encoded: &[u8]) -> Result<RecordDescri
     Ok(descriptor)
 }
 
-/// Whether a value can be used as an ordered `collect_by` key.
-///
-/// Nullable values retain the ordering of their inner scalar. Composite values
-/// deliberately do not: collector keys must be independently ordered values.
-pub fn collect_by_ordered_scalar(value_type: &ValueType) -> bool {
-    match value_type {
-        ValueType::Nullable(inner) => collect_by_ordered_scalar(inner),
-        ValueType::U8
-        | ValueType::U16
-        | ValueType::U32
-        | ValueType::U64
-        | ValueType::U48
-        | ValueType::I32
-        | ValueType::I64
-        | ValueType::F64
-        | ValueType::Bool
-        | ValueType::String
-        | ValueType::Bytes
-        | ValueType::Uuid
-        | ValueType::EnumTag(_) => true,
-        _ => false,
-    }
-}
-
 impl ValueType {
-    /// Returns the underlying type after removing all outer `Nullable` wrappers.
-    /// Does not unwrap containers or change the nullability of their members.
-    pub fn non_nullable(&self) -> &Self {
-        let mut value_type = self;
-        while let Self::Nullable(inner) = value_type {
-            value_type = inner;
-        }
-        value_type
-    }
-
-    /// Whether this has the `Array<Uuid>` shape used for array foreign keys.
-    /// Call `non_nullable()` first to accept outer `Nullable` wrappers.
-    /// This checks the value type, not schema reference metadata.
-    pub fn is_array_fk(&self) -> bool {
-        matches!(self, Self::Array(inner) if **inner == Self::Uuid)
-    }
-
     /// Whether this is an engine-only physical backing type. Public schema and
     /// binding layers use this predicate to reject it without gaining access to
     /// the private representation.
@@ -1529,7 +1466,7 @@ impl ValueType {
 
     /// This type with every interned marker replaced by its logical type:
     /// what reads, subscriptions and the wire see for a storage column.
-    pub fn logical(&self) -> ValueType {
+    pub(crate) fn logical(&self) -> ValueType {
         if !self.contains_interned() {
             return self.clone();
         }
@@ -1581,54 +1518,6 @@ impl ValueType {
         }
     }
 
-    /// True when two descriptors have exactly the same byte layout and differ
-    /// only in the durable identities assigned to their enum registries.
-    ///
-    /// Unlike [`Self::registry_compatible_with`], this deliberately does not
-    /// admit append-only growth: a raw record projector copies enum bytes, so
-    /// the target must be able to decode every tag without a semantic remap.
-    pub(crate) fn registry_rebound_layout_compatible_with(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::EnumTag(left), Self::EnumTag(right)) => left.variants == right.variants,
-            (Self::Enum(left), Self::Enum(right)) => {
-                left.cases.len() == right.cases.len()
-                    && left.cases.iter().zip(&right.cases).all(|(a, b)| {
-                        a.name == b.name
-                            && a.payload.fields().len() == b.payload.fields().len()
-                            && a.payload
-                                .fields()
-                                .iter()
-                                .zip(b.payload.fields())
-                                .all(|(x, y)| {
-                                    x.name == y.name
-                                        && x.value_type
-                                            .registry_rebound_layout_compatible_with(&y.value_type)
-                                })
-                    })
-            }
-            (Self::Tuple(left), Self::Tuple(right)) => {
-                left.len() == right.len()
-                    && left
-                        .iter()
-                        .zip(right)
-                        .all(|(a, b)| a.registry_rebound_layout_compatible_with(b))
-            }
-            (Self::Array(left), Self::Array(right))
-            | (Self::Nullable(left), Self::Nullable(right)) => {
-                left.registry_rebound_layout_compatible_with(right)
-            }
-            (Self::Record(left), Self::Record(right)) => {
-                left.fields().len() == right.fields().len()
-                    && left.fields().iter().zip(right.fields()).all(|(a, b)| {
-                        a.name == b.name
-                            && a.value_type
-                                .registry_rebound_layout_compatible_with(&b.value_type)
-                    })
-            }
-            _ => self == other,
-        }
-    }
-
     pub(crate) fn collect_variant_registries(&self, output: &mut BTreeMap<u64, VariantRegistry>) {
         match self {
             Self::EnumTag(schema) => {
@@ -1669,57 +1558,36 @@ impl ValueType {
         }
     }
 
-    /// Stamp every nested enum occurrence with its durable physical path.
-    /// Existing explicit identities are retained so schema evolution can carry
-    /// them across renames and descriptor reconstruction.
-    pub(crate) fn stamp_variant_registries(mut self, path: &str) -> Self {
-        self.assign_variant_registries(path, false);
-        self
-    }
-
     /// Bind the complete nested registry tree to a durable physical
     /// occurrence. This is used by catalogue lowerers after logical renames.
-    pub fn rebind_variant_registries(mut self, path: &str) -> Self {
-        self.assign_variant_registries(path, true);
-        self
-    }
-
-    fn assign_variant_registries(&mut self, path: &str, replace: bool) {
+    pub(crate) fn rebind_variant_registries(&mut self, path: &str) {
         match self {
             Self::EnumTag(schema) => {
-                if schema.registry_id & SYSTEM_REGISTRY_MARKER == 0
-                    && (replace || schema.registry_id == 0)
-                {
+                if schema.registry_id & SYSTEM_REGISTRY_MARKER == 0 {
                     schema.registry_id = variant_registry_id_for_path(path);
                 }
             }
             Self::Tuple(members) => {
                 for (index, member) in members.iter_mut().enumerate() {
-                    member.assign_variant_registries(&format!("{path}/tuple/{index}"), replace);
+                    member.rebind_variant_registries(&format!("{path}/tuple/{index}"));
                 }
             }
             Self::Array(inner) => {
-                inner.assign_variant_registries(&format!("{path}/array"), replace);
+                inner.rebind_variant_registries(&format!("{path}/array"));
             }
             Self::Nullable(inner) => {
-                inner.assign_variant_registries(&format!("{path}/nullable"), replace);
+                inner.rebind_variant_registries(&format!("{path}/nullable"));
             }
             Self::Record(descriptor) => {
-                **descriptor = assign_record_variant_registries(
-                    descriptor,
-                    &format!("{path}/record"),
-                    replace,
-                );
+                **descriptor =
+                    assign_record_variant_registries(descriptor, &format!("{path}/record"));
             }
             Self::Enum(schema) => {
-                if replace || schema.registry_id == 0 {
-                    schema.registry_id = variant_registry_id_for_path(path);
-                }
+                schema.registry_id = variant_registry_id_for_path(path);
                 for (index, case) in schema.cases.iter_mut().enumerate() {
                     case.payload = assign_record_variant_registries(
                         &case.payload,
                         &format!("{path}/case/{index}"),
-                        replace,
                     );
                 }
             }
@@ -2760,7 +2628,7 @@ fn i32_from_order_preserving(bytes: [u8; 4]) -> i32 {
     (u32::from_be_bytes(bytes) ^ (1_u32 << 31)) as i32
 }
 
-pub(super) fn write_u32(bytes: &mut Vec<u8>, value: u32) {
+fn write_u32(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend(value.to_le_bytes());
 }
 

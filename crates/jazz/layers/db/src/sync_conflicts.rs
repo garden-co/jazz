@@ -96,7 +96,7 @@ impl CellRef {
     /// The ref in the merge-input refs encoding, version 1
     /// (E2EE_CRYPTO_FORMAT, "Merge-input refs"): kind, then the branch key
     /// with its four-byte length, then the seq, big-endian.
-    pub fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let (kind, key, seq) = match self {
             CellRef::Sent(key, seq) => (1u8, key, *seq),
             CellRef::Effective(key, seq) => (2u8, key, *seq),
@@ -710,7 +710,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// conflict analysis (SPEC 4 §4.6, "Maybe conflicting"), in seq order:
     /// derived on demand and never stored.
     #[cfg(any(test, feature = "testing"))]
-    pub(super) async fn row_write_conflicts(
+    async fn row_write_conflicts(
         &self,
         table: &str,
         row: RowUuid,

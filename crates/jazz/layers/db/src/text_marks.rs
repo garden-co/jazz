@@ -58,8 +58,6 @@ pub(crate) type Decisions = BTreeMap<CellKey, Option<Decided>>;
 #[cfg(feature = "testing")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionRecord {
-    /// The stored table.
-    pub table: String,
     pub row: RowUuid,
     /// The written branch key.
     pub branch: Vec<u8>,
@@ -106,7 +104,7 @@ impl CellOrigin {
 }
 
 /// How many cell origins a store keeps in memory ([`OriginCache`]).
-pub(crate) const ORIGIN_CACHE_ENTRIES: usize = 262_144;
+const ORIGIN_CACHE_ENTRIES: usize = 262_144;
 
 /// Cell origins by (cell, image seq), at most [`ORIGIN_CACHE_ENTRIES`] of
 /// them: the oldest entry goes first. An origin for an image never
@@ -141,11 +139,6 @@ impl OriginCache {
         if !self.map.contains_key(&key) {
             self.insert(key, origin);
         }
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
     }
 }
 
@@ -186,7 +179,7 @@ pub fn copy_digest(base: &CellRef) -> [u8; 16] {
 /// The `chain` column's encoding (E2EE_CRYPTO_FORMAT, "Merge-input refs"):
 /// a four-byte count, then each value with its four-byte length, unsigned
 /// big-endian.
-pub fn encode_chain(values: &[Vec<u8>]) -> Vec<u8> {
+fn encode_chain(values: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(values.len() as u32).to_be_bytes());
     for value in values {
@@ -426,7 +419,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             };
             #[cfg(feature = "testing")]
             self.decision_log_pending.borrow_mut().push(DecisionRecord {
-                table: stored.clone(),
                 row,
                 branch: key.clone(),
                 column: column.clone(),
@@ -1116,7 +1108,7 @@ mod tests {
             // Stored again: no second place in the order.
             cache.insert(key(n), CellOrigin::Unmarked);
         }
-        assert_eq!(cache.len(), ORIGIN_CACHE_ENTRIES);
+        assert_eq!(cache.map.len(), ORIGIN_CACHE_ENTRIES);
         assert!(cache.get(&key(9)).is_none(), "the oldest went first");
         assert!(cache.get(&key(10)).is_some());
         assert!(cache.get(&key(ORIGIN_CACHE_ENTRIES + 9)).is_some());

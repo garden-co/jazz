@@ -43,13 +43,13 @@ pub struct LoadedChunk {
 
 impl LoadedChunk {
     /// The encoded node.
-    pub fn bytes(&self) -> &Bytes {
+    pub(crate) fn bytes(&self) -> &Bytes {
         &self.bytes
     }
 
     /// Whether the installer already proved these bytes hash to `expected`,
     /// so decoding need not hash them again.
-    pub fn verifies_object_hash(&self, expected: &[u8; 32]) -> bool {
+    pub(crate) fn verifies_object_hash(&self, expected: &[u8; 32]) -> bool {
         self.verified.as_ref() == Some(expected)
     }
 }
@@ -75,17 +75,15 @@ impl ChunkInputs {
 
     /// The installed node `request` names, or [`AttemptError::Blocked`]
     /// after recording it as missing.
-    pub fn loaded_chunk(&mut self, request: ChunkRequest) -> Result<&LoadedChunk, AttemptError> {
+    pub(crate) fn loaded_chunk(
+        &mut self,
+        request: ChunkRequest,
+    ) -> Result<&LoadedChunk, AttemptError> {
         if !self.loaded.contains_key(&request) {
             self.missing.insert(request);
             return Err(AttemptError::Blocked);
         }
         Ok(&self.loaded[&request])
-    }
-
-    /// The installed node's bytes.
-    pub fn chunk(&mut self, request: ChunkRequest) -> Result<&Bytes, AttemptError> {
-        self.loaded_chunk(request).map(LoadedChunk::bytes)
     }
 
     /// Hand in a node's logical hash, as an earlier operation computed it
@@ -116,24 +114,6 @@ impl ChunkInputs {
     /// Every node found missing since the last call.
     pub fn take_missing_chunks(&mut self) -> Vec<ChunkRequest> {
         std::mem::take(&mut self.missing).into_iter().collect()
-    }
-
-    /// Forget every installed node, to bound memory between operations.
-    pub fn clear(&mut self) {
-        self.loaded.clear();
-        self.missing.clear();
-        self.logical.clear();
-        self.fresh.clear();
-    }
-
-    /// The number of installed nodes.
-    pub fn len(&self) -> usize {
-        self.loaded.len()
-    }
-
-    /// Whether no node is installed.
-    pub fn is_empty(&self) -> bool {
-        self.loaded.is_empty()
     }
 }
 

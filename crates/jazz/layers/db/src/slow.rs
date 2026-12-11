@@ -4,8 +4,8 @@
 //! shape (the compiled SQL, which binds every literal as a parameter),
 //! with what SQLite did for it and its query plan, until the host takes
 //! the log to show the developer: every host takes it after ticking
-//! ([`crate::Db::take_slow_query_report`]), which reports the first slow
-//! query right away and then at most every [`REPORT_EVERY`], and writes one
+//! ([`crate::db::Db::take_slow_query_report`]), which reports the first slow
+//! query right away and then at most every ten seconds, and writes one
 //! line per shape ([`SlowQuery::line`]) where that host reports problems
 //! (the server's log, the browser or React Native console, a Rust client's
 //! tracing). Nothing is refused or reordered: the log only reports.
@@ -20,11 +20,11 @@ pub const DEFAULT_SLOW_QUERY_THRESHOLD: Duration = Duration::from_millis(50);
 /// sorted) before its report blames the scan (or the sort): reading or
 /// sorting a few hundred rows takes well under a millisecond, so a slow run
 /// over fewer was slow for some other reason, and no index would help it.
-pub const INDEX_HINT_MIN_ROWS: u64 = 1_000;
+const INDEX_HINT_MIN_ROWS: u64 = 1_000;
 
 /// How often a host reports: each report sums a shape's slow runs since
 /// the last, so a hot slow query is one line per window.
-pub const REPORT_EVERY: Duration = Duration::from_secs(10);
+const REPORT_EVERY: Duration = Duration::from_secs(10);
 
 /// Shapes kept per window; later new shapes only count as dropped.
 const MAX_SHAPES: usize = 256;
@@ -128,10 +128,10 @@ impl SlowQuery {
 
 /// Plan steps a report line shows: a policy that expands into thousands of
 /// `UNION ALL` branches would otherwise make one line tens of megabytes.
-pub const LINE_PLAN_STEPS: usize = 40;
+const LINE_PLAN_STEPS: usize = 40;
 
 /// Characters of SQL a report line shows.
-pub const LINE_SQL_CHARS: usize = 2_000;
+const LINE_SQL_CHARS: usize = 2_000;
 
 /// `plan`'s first [`LINE_PLAN_STEPS`] steps on one line, then how many more
 /// it has.
@@ -299,7 +299,7 @@ impl SlowLog {
 }
 
 /// Report lines for a window's shapes and its dropped count.
-pub fn report_lines(shapes: &[SlowQuery], dropped: u64, app: Option<&str>) -> Vec<String> {
+pub(crate) fn report_lines(shapes: &[SlowQuery], dropped: u64, app: Option<&str>) -> Vec<String> {
     let mut lines: Vec<String> = shapes.iter().map(|shape| shape.line(app)).collect();
     if dropped > 0 {
         let app = app.map(|app| format!(" in app {app}")).unwrap_or_default();

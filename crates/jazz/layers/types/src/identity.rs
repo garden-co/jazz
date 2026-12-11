@@ -19,7 +19,7 @@ pub const DEVICE_ACCOUNT_ISSUER: &str = "urn:jazz:local-first";
 pub const ANONYMOUS_ISSUER: &str = "urn:jazz:anonymous";
 
 /// The portable text prefix for a device account or recovery secret.
-pub const SECRET_PREFIX: &str = "jazz-auth-v1:";
+const SECRET_PREFIX: &str = "jazz-auth-v1:";
 
 /// The refusal of a device account secret given as 64 hexadecimal
 /// characters, the format hosts passed before `jazz-auth-v1:` text.
@@ -208,19 +208,6 @@ pub fn verify_jazz_self_signed_proof(
     )
 }
 
-pub fn verify_jazz_self_signed_proof_with_max_ttl(
-    token: &str,
-    expected_audience: &str,
-    max_ttl_seconds: u64,
-) -> Result<VerifiedSelfSigned, String> {
-    verify_jazz_self_signed_proof_with_max_ttl_at(
-        token,
-        expected_audience,
-        max_ttl_seconds,
-        current_unix_timestamp_secs()?,
-    )
-}
-
 pub fn verify_jazz_self_signed_proof_at(
     token: &str,
     expected_audience: &str,
@@ -234,46 +221,10 @@ pub fn verify_jazz_self_signed_proof_at(
     )
 }
 
-/// Verify a self-signed client proof and bind it to the exact author the
-/// native runtime will use for locally authored rows.
-///
-/// `claimed_author` is not trusted on its own: it must be the canonical
-/// author derived from the signed issuer and public-key-bound subject. This
-/// lets public native open configuration keep its ordinary author field on
-/// the untrusted parser while admitting the two client-owned Jazz issuers only
-/// through a proof that is valid for this app and instant.
-pub fn verify_client_runtime_author_at(
-    token: &str,
-    expected_audience: &str,
-    claimed_author: &str,
-    now_seconds: u64,
-) -> Result<AuthorSubject, String> {
-    verify_client_runtime_author_until_at(token, expected_audience, claimed_author, now_seconds)
-        .map(|(author, _)| author)
-}
-
-/// [`verify_client_runtime_author_at`], with the proof's `exp` (Unix
-/// seconds): when what it proves stops being proven.
-pub fn verify_client_runtime_author_until_at(
-    token: &str,
-    expected_audience: &str,
-    claimed_author: &str,
-    now_seconds: u64,
-) -> Result<(AuthorSubject, u64), String> {
-    verify_client_runtime_author_founded_until_at(
-        token,
-        expected_audience,
-        None,
-        claimed_author,
-        now_seconds,
-    )
-}
-
-/// [`verify_client_runtime_author_until_at`] for a device account founded in
-/// `founding`, when that is not the proof's audience: a browser signs its
-/// proofs for the endpoint it syncs with, and founds its account under the
-/// app id its backend told it (`local_first_founding`). `None` founds in the
-/// audience's namespace, as before.
+/// Verify the proof and bind its signed issuer and subject to the claimed row author.
+/// Return the verified author and the proof's expiry in Unix seconds. A browser
+/// may found its account under a different app than the proof's audience.
+/// With no founding namespace, the audience supplies the app ID.
 pub fn verify_client_runtime_author_founded_until_at(
     token: &str,
     expected_audience: &str,
@@ -327,20 +278,6 @@ pub fn verify_client_runtime_author_founded_with_key_until_at(
         ));
     }
     Ok((author, expires_at))
-}
-
-/// Verify a self-signed client proof using the current system time.
-pub fn verify_client_runtime_author(
-    token: &str,
-    expected_audience: &str,
-    claimed_author: &str,
-) -> Result<AuthorSubject, String> {
-    verify_client_runtime_author_at(
-        token,
-        expected_audience,
-        claimed_author,
-        current_unix_timestamp_secs()?,
-    )
 }
 
 pub fn verify_jazz_self_signed_proof_with_max_ttl_at(
@@ -551,7 +488,7 @@ pub fn sign_device_account_challenge(seed: &[u8; 32], challenge: &str) -> Result
 
 /// Verify a [`sign_device_account_challenge`] proof for `challenge`: the
 /// device-account user id it proves.
-pub fn verify_device_account_challenge(proof: &str, challenge: &str) -> Result<Uuid, String> {
+fn verify_device_account_challenge(proof: &str, challenge: &str) -> Result<Uuid, String> {
     let invalid = || "invalid device account challenge proof".to_owned();
     let (public_key, signature) = proof.split_once('.').ok_or_else(invalid)?;
     let public_key: [u8; 32] = URL_SAFE_NO_PAD
@@ -586,9 +523,9 @@ pub const COMPOSITE_PUBLIC_KEY_BYTES: usize = ML_DSA_PUBLIC_KEY_BYTES + 32;
 pub const COMPOSITE_SIGNATURE_BYTES: usize = ML_DSA_SIGNATURE_BYTES + 64;
 pub const COMPOSITE_TOKEN_CONTEXT: &[u8] = b"jazz-local-first-token-v1";
 pub const DEVICE_ACCOUNT_PUBLISH_CONTEXT: &[u8] = b"jazz-local-first-publish-v1";
-pub const COMPOSITE_TOKEN_ALG: &str = "ML-DSA-65-Ed25519";
+const COMPOSITE_TOKEN_ALG: &str = "ML-DSA-65-Ed25519";
 /// How long a publish's `issuedAt` stays acceptable, either way from now.
-pub const DEVICE_ACCOUNT_PUBLISH_WINDOW_SECONDS: u64 = 600;
+const DEVICE_ACCOUNT_PUBLISH_WINDOW_SECONDS: u64 = 600;
 
 const PQ_SIGN_DOMAIN: &str = "jazz-auth-pq-sign-v1";
 const ML_DSA_PUBLIC_KEY_BYTES: usize = 1952;
@@ -605,7 +542,7 @@ pub enum SignInMechanism {
 }
 
 impl SignInMechanism {
-    pub const ED25519: &'static str = "ed25519";
+    const ED25519: &'static str = "ed25519";
     pub const COMPOSITE: &'static str = "jazz.sign.mldsa65-ed25519/1";
 
     pub fn as_str(self) -> &'static str {
@@ -744,7 +681,7 @@ pub fn verify_composite_signature(
 }
 
 /// The device-account subject the key's Ed25519 half derives.
-pub fn composite_key_subject(public_key: &[u8]) -> Option<String> {
+fn composite_key_subject(public_key: &[u8]) -> Option<String> {
     if public_key.len() != COMPOSITE_PUBLIC_KEY_BYTES {
         return None;
     }
@@ -970,7 +907,7 @@ fn verify_composite_token(
     })
 }
 
-pub const COMPOSITE_CHALLENGE_CONTEXT: &[u8] = b"jazz-local-first-challenge-v1";
+const COMPOSITE_CHALLENGE_CONTEXT: &[u8] = b"jazz-local-first-challenge-v1";
 
 /// [`sign_device_account_challenge`] with the composite key:
 /// `<public key>.<signature>`, both base64url.
@@ -1219,6 +1156,16 @@ pub fn verify_device_account_key_publish_at(
 mod tests {
     use super::*;
 
+    fn verify_client_runtime_author_at(
+        token: &str,
+        audience: &str,
+        claimed: &str,
+        now: u64,
+    ) -> Result<AuthorSubject, String> {
+        verify_client_runtime_author_founded_until_at(token, audience, None, claimed, now)
+            .map(|(author, _)| author)
+    }
+
     #[test]
     fn a_challenge_proof_proves_its_seed_for_that_challenge_only() {
         let seed = [9u8; 32];
@@ -1338,7 +1285,12 @@ mod tests {
         let token =
             mint_jazz_self_signed_token(&alice_seed(), DEVICE_ACCOUNT_ISSUER, "my-app", 3600)
                 .unwrap();
-        let result = verify_jazz_self_signed_proof_with_max_ttl(&token, "my-app", 1800);
+        let result = verify_jazz_self_signed_proof_with_max_ttl_at(
+            &token,
+            "my-app",
+            1800,
+            current_unix_timestamp_secs().unwrap(),
+        );
         assert!(result.is_err());
     }
 

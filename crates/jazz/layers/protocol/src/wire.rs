@@ -1,23 +1,12 @@
-//! Versioned transport frames around Jazz sync semantics.
-//!
-//! The wire layer is intentionally thinner than [`crate::protocol`]: it owns
-//! link/session negotiation, feature discovery, binary framing, and structured
-//! protocol errors. Channel payloads carry the canonical encoding of
-//! [`crate::protocol::SyncMessage`]; current v6 byte fixtures pin both the
-//! transport frames and semantic messages.
+//! Versioned transport frames for link negotiation, channel payloads and protocol errors.
 
-pub mod channel_credit;
 pub mod channels;
-pub mod stream_backend;
 
 use postcard::{take_from_bytes, to_allocvec};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AuthorSubject, NodeUuid};
-use crate::protocol::{SyncMessage, with_message_descriptor_table};
-use crate::protocol_limits::{
-    MAX_WIRE_BATCH_FRAMES, validate_logical_message_len, validate_wire_frame_len,
-};
+use crate::protocol_limits::{MAX_WIRE_BATCH_FRAMES, validate_wire_frame_len};
 
 /// Current Jazz wire protocol version.
 ///
@@ -37,9 +26,15 @@ pub const WIRE_FRAME_ARTIFACT_CORPUS: &str =
 /// No optional features.
 pub const FEATURE_NONE: WireFeatures = 0;
 /// Message frame payloads may be LZ4-compressed at the transport frame seam.
-pub const FEATURE_PAYLOAD_LZ4: WireFeatures = 1 << 3;
+#[cfg(feature = "transport-compression-lz4")]
+const FEATURE_PAYLOAD_LZ4: WireFeatures = 1 << 3;
 /// Message frame payloads may be Zstandard-compressed at the transport frame seam.
-pub const FEATURE_PAYLOAD_ZSTD: WireFeatures = 1 << 4;
+#[cfg(any(
+    test,
+    feature = "transport-compression-zstd",
+    all(target_arch = "wasm32", feature = "transport-compression-ruzstd")
+))]
+const FEATURE_PAYLOAD_ZSTD: WireFeatures = 1 << 4;
 /// Authority-owned authorization scope hydration.  Unlike the first receipt
 /// experiment this never accepts caller supplied support query identities.
 pub const FEATURE_AUTHORIZATION_SCOPE_VIEWS: WireFeatures = 1 << 7;
@@ -169,7 +164,7 @@ pub enum WireErrorReason {
 
 impl WireErrorReason {
     /// The reason with this postcard-v1 tag, if this build knows it.
-    pub fn from_tag(tag: u32) -> Option<Self> {
+    fn from_tag(tag: u32) -> Option<Self> {
         Some(match tag {
             0 => Self::Expired,
             1 => Self::Missing,
@@ -193,13 +188,13 @@ impl WireErrorReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireReasonedError {
     /// As [`WireError::code`].
-    pub code: WireErrorCode,
+    code: WireErrorCode,
     /// As [`WireError::retry`].
-    pub retry: WireRetry,
+    retry: WireRetry,
     /// As [`WireError::message`].
-    pub message: String,
+    message: String,
     /// Why.
-    pub reason: WireErrorReason,
+    reason: WireErrorReason,
 }
 
 /// Which independently bounded transport resource this grant releases.
@@ -220,32 +215,32 @@ pub enum WireCreditKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireChannelCredit {
     /// Admitted protocol version.
-    pub protocol_version: u16,
+    protocol_version: u16,
     /// Admitted capability bits.
-    pub features: WireFeatures,
+    features: WireFeatures,
     /// Immutable admitted session metadata.
-    pub session: Option<WireSession>,
+    session: Option<WireSession>,
     /// Credit class (Writes also represents the shared large-value bulk pool).
-    pub class: channels::ChannelClass,
+    class: channels::ChannelClass,
     /// Contiguous grant sequence in this connection direction.
-    pub sequence: u64,
+    sequence: u64,
     /// Exact returned physical-byte charges, including the tiny-frame floor.
-    pub consumed_bytes: u64,
+    consumed_bytes: u64,
     /// Physical queue capacity or retained decoded byte-message capacity.
-    pub kind: WireCreditKind,
+    kind: WireCreditKind,
 }
 
 /// Authenticated metadata around one independently compressed channel extent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireChannelEnvelope {
     /// Admitted wire protocol version.
-    pub protocol_version: u16,
+    protocol_version: u16,
     /// Admitted features with exactly the active directional codec bit.
-    pub features: WireFeatures,
+    features: WireFeatures,
     /// Immutable admitted session metadata.
-    pub session: Option<WireSession>,
+    session: Option<WireSession>,
     /// Explicit postcard-v1 channel metadata and bounded payload.
-    pub extent: channels::ChannelFrame,
+    extent: channels::ChannelFrame,
 }
 
 /// Link role advertised during handshake.
@@ -264,9 +259,9 @@ pub enum WirePeerRole {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireHello {
     /// Lowest protocol version this peer can speak.
-    pub min_protocol_version: u16,
+    min_protocol_version: u16,
     /// Highest protocol version this peer can speak.
-    pub max_protocol_version: u16,
+    max_protocol_version: u16,
     /// Optional features supported by this peer.
     pub features: WireFeatures,
     /// Runtime/link role for topology and admission decisions.
@@ -336,50 +331,15 @@ pub struct WireNegotiated {
     pub features: WireFeatures,
 }
 
-/// Transport payload compression codec.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireCompression {
-    /// No transport compression.
-    None,
-    /// LZ4 stream payload compression.
-    Lz4,
-    /// Zstandard stream payload compression.
-    Zstd,
-}
-
-impl WireCompression {
-    /// Select the active codec from negotiated feature bits.
-    ///
-    /// LZ4 wins ties intentionally: it is the default low-CPU transport codec.
-    pub fn from_features(features: WireFeatures) -> Self {
-        if features & FEATURE_PAYLOAD_LZ4 != 0 {
-            Self::Lz4
-        } else if features & FEATURE_PAYLOAD_ZSTD != 0 {
-            Self::Zstd
-        } else {
-            Self::None
-        }
-    }
-
-    /// Feature bit carried on frames using this codec.
-    pub fn feature(self) -> WireFeatures {
-        match self {
-            Self::None => FEATURE_NONE,
-            Self::Lz4 => FEATURE_PAYLOAD_LZ4,
-            Self::Zstd => FEATURE_PAYLOAD_ZSTD,
-        }
-    }
-}
-
 /// Session metadata carried by message frames after handshake/admission.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireSession {
     /// Binding/server assigned resumable session id.
-    pub session_id: String,
+    session_id: String,
     /// Monotone session incarnation. Reconnects that abandon prior ordering use a new epoch.
-    pub epoch: u64,
+    epoch: u64,
     /// Authenticated user identity for client links, once admission succeeds.
-    pub identity: Option<AuthorSubject>,
+    identity: Option<AuthorSubject>,
 }
 
 impl std::fmt::Debug for WireSession {
@@ -394,150 +354,6 @@ impl std::fmt::Debug for WireSession {
             .field("epoch", &self.epoch)
             .field("identity_fingerprint", &identity_fingerprint)
             .finish()
-    }
-}
-
-/// Immutable admission requirements for complete inbound envelopes.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct WireInboundContext {
-    expected_protocol_version: u16,
-    negotiated_features: WireFeatures,
-    expected_session: Option<WireSession>,
-    trusted_encoder: bool,
-}
-
-impl WireInboundContext {
-    pub fn new(
-        expected_protocol_version: u16,
-        negotiated_features: WireFeatures,
-        expected_session: Option<WireSession>,
-    ) -> Self {
-        Self {
-            expected_protocol_version,
-            negotiated_features,
-            expected_session,
-            trusted_encoder: false,
-        }
-    }
-
-    pub fn set_trusted_encoder(&mut self, trusted: bool) {
-        self.trusted_encoder = trusted;
-    }
-
-    /// Whether semantic payloads admitted through this context pass the
-    /// checked decoder, which validates every carried version receipt.
-    pub fn validates_receipts(&self) -> bool {
-        !self.trusted_encoder
-    }
-
-    pub fn decode_semantic_payload(&self, bytes: &[u8]) -> Result<SyncMessage, WireError> {
-        if self.trusted_encoder {
-            let message = decode_sync_message_trusted(bytes).map_err(|error| {
-                WireError::new(
-                    WireErrorCode::MalformedFrame,
-                    WireRetry::Never,
-                    error.to_string(),
-                )
-            })?;
-            ensure_sync_message_features(&message, self.negotiated_features)?;
-            Ok(message)
-        } else {
-            decode_sync_message_for_features(bytes, self.negotiated_features)
-        }
-    }
-
-    pub fn validate_channel_metadata(&self, frame: &WireChannelEnvelope) -> Result<(), WireError> {
-        self.validate_metadata(
-            frame.protocol_version,
-            frame.features,
-            frame.session.as_ref(),
-        )
-    }
-
-    pub fn decode_frame(&self, bytes: &[u8]) -> Result<WireFrame, postcard::Error> {
-        if self.trusted_encoder {
-            postcard::from_bytes(bytes)
-        } else {
-            decode_frame(bytes)
-        }
-    }
-
-    pub fn expected_protocol_version(&self) -> u16 {
-        self.expected_protocol_version
-    }
-
-    pub fn negotiated_features(&self) -> WireFeatures {
-        self.negotiated_features
-    }
-
-    pub fn expected_session(&self) -> Option<&WireSession> {
-        self.expected_session.as_ref()
-    }
-
-    fn validate_metadata(
-        &self,
-        protocol_version: u16,
-        features: WireFeatures,
-        session: Option<&WireSession>,
-    ) -> Result<(), WireError> {
-        if protocol_version != self.expected_protocol_version {
-            return Err(WireError::new(
-                WireErrorCode::UnsupportedProtocolVersion,
-                WireRetry::AfterResume,
-                format!(
-                    "wire message protocol version {protocol_version} does not match negotiated {}",
-                    self.expected_protocol_version
-                ),
-            ));
-        }
-        let unnegotiated = features & !self.negotiated_features;
-        if unnegotiated != 0 {
-            return Err(WireError::new(
-                WireErrorCode::UnsupportedFeature,
-                WireRetry::AfterResume,
-                format!("wire message declares unnegotiated features {unnegotiated:#x}"),
-            ));
-        }
-        let Some(expected) = &self.expected_session else {
-            return Ok(());
-        };
-        let Some(actual) = session else {
-            return Err(WireError::new(
-                WireErrorCode::AuthFailed,
-                WireRetry::AfterAuth,
-                "missing wire session metadata",
-            ));
-        };
-        if actual.session_id != expected.session_id {
-            return Err(WireError::new(
-                WireErrorCode::AuthFailed,
-                WireRetry::AfterResume,
-                "wire session id does not match this connection",
-            ));
-        }
-        if actual.identity != expected.identity {
-            return Err(WireError::new(
-                WireErrorCode::AuthFailed,
-                WireRetry::AfterAuth,
-                "wire session identity does not match this connection",
-            ));
-        }
-        if actual.epoch < expected.epoch {
-            return Err(WireError::new(
-                WireErrorCode::AuthFailed,
-                WireRetry::AfterResume,
-                "stale wire session epoch",
-            ));
-        }
-        if actual.epoch != expected.epoch {
-            return Err(WireError::new(
-                WireErrorCode::AuthFailed,
-                WireRetry::AfterResume,
-                "wire session epoch does not match this connection",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -627,14 +443,6 @@ pub fn encode_frame(frame: &WireFrame) -> Result<Vec<u8>, postcard::Error> {
     to_allocvec(frame)
 }
 
-/// Whether encoded frame bytes carry a [`WireFrame::ChannelCredit`] grant,
-/// judged by its pinned postcard-v1 enum tag (3) alone. Callers still decode
-/// and validate the grant; this only lets a receiver route credit frames
-/// without decoding every channel payload.
-pub fn is_channel_credit_frame(bytes: &[u8]) -> bool {
-    bytes.first() == Some(&3)
-}
-
 /// Whether encoded frame bytes are a [`WireFrame::Error`], judged by its
 /// pinned postcard-v1 enum tag (1) alone. Lets a receiver tell a server's
 /// refusal it cannot decode (a code it does not know) from other bytes.
@@ -703,147 +511,6 @@ pub fn encode_error_frame_for_client(
         )),
         _ => encode_frame(&WireFrame::Error(error.clone())),
     }
-}
-
-/// Exercise the owning v6 frame and payload decoders for the generated-host
-/// compatibility matrix.
-///
-/// This deliberately has no transport, queue, or session side effects.  The
-/// test bridges in NAPI and WASM pass frozen complete frame bytes here so the
-/// matrix proves that both generated artifacts reach the same exact-decoding,
-/// version-negotiation, feature, and compression seams as a real peer.  It is
-/// not a public host API.
-#[doc(hidden)]
-pub fn validate_frame_for_artifact_corpus(
-    bytes: &[u8],
-    negotiated_features: WireFeatures,
-) -> Result<(), String> {
-    validate_frames_for_artifact_corpus(&[bytes.to_vec()], negotiated_features)
-}
-
-/// Execute a complete frozen frame sequence through the production channel decoder.
-#[doc(hidden)]
-pub fn validate_frames_for_artifact_corpus(
-    frames: &[Vec<u8>],
-    negotiated_features: WireFeatures,
-) -> Result<(), String> {
-    let context = WireInboundContext::new(WIRE_PROTOCOL_VERSION, negotiated_features, None);
-    let mut receiver = stream_backend::OrderedChannelBackend::new(context.clone())?;
-    let mut pending = std::collections::BTreeSet::new();
-    for bytes in frames {
-        // A Hello's version range is read before its version-scoped body
-        // (`INV-WIRE-2`), as a real peer does.
-        if wire_hello_version_range(bytes).is_some() {
-            decode_hello_frame(bytes)
-                .and_then(|hello| negotiate_wire(&hello, negotiated_features))
-                .map_err(|error| format!("hello negotiation rejected: {}", error.message))?;
-            continue;
-        }
-        match decode_frame(bytes).map_err(|error| format!("malformed wire frame: {error}"))? {
-            WireFrame::Hello(hello) => {
-                negotiate_wire(&hello, negotiated_features)
-                    .map_err(|error| format!("hello negotiation rejected: {}", error.message))?;
-            }
-            WireFrame::Channel(envelope) => {
-                let channel = envelope.extent.channel;
-                pending.insert(channel);
-                if let Some(message) = receiver.receive(envelope, bytes.len())? {
-                    context
-                        .decode_semantic_payload(&message.payload)
-                        .map_err(|error| format!("semantic payload rejected: {}", error.message))?;
-                    pending.remove(&channel);
-                }
-            }
-            WireFrame::Error(_) => {}
-            WireFrame::ChannelCredit(_) => {
-                return Err("credit frames require a persistent admitted endpoint".to_owned());
-            }
-            WireFrame::ThinRequest(_) | WireFrame::ThinResponse(_) | WireFrame::ThinPart(_) => {
-                if negotiated_features & FEATURE_THIN_RESULTS == 0 {
-                    return Err("thin frames require the thin results feature".to_owned());
-                }
-            }
-            WireFrame::Heartbeat => {
-                if negotiated_features & FEATURE_HEARTBEAT == 0 {
-                    return Err("heartbeat frames require the heartbeat feature".to_owned());
-                }
-            }
-        }
-    }
-    if !pending.is_empty() {
-        return Err("incomplete channel message in artifact corpus".to_owned());
-    }
-    Ok(())
-}
-
-/// Serialize a semantic sync message with the canonical Jazz payload codec.
-///
-/// Every row version in the message shares one descriptor table: a row
-/// descriptor is written once, at its first use, and later rows reference it
-/// (`JVRR` v3, SPEC 16).
-pub fn encode_sync_message(message: &SyncMessage) -> Result<Vec<u8>, postcard::Error> {
-    // Our encoder owns correctness; do not decode/revalidate its input rows.
-    if matches!(message, SyncMessage::ViewUpdate(_)) {
-        // A view update can carry a whole snapshot. Growing the buffer while
-        // encoding it holds the old and new allocation at each doubling and
-        // leaves up to twice its bytes queued, so size it exactly first.
-        let len = encoded_sync_message_len(message)?;
-        return with_message_descriptor_table(|| {
-            postcard::to_extend(message, Vec::with_capacity(len))
-        });
-    }
-    with_message_descriptor_table(|| to_allocvec(message))
-}
-
-/// Exact byte length `encode_sync_message` would produce, without allocating
-/// or copying the encoding. For diagnostics that only need the size.
-pub fn encoded_sync_message_len(message: &SyncMessage) -> Result<usize, postcard::Error> {
-    with_message_descriptor_table(|| {
-        postcard::serialize_with_flavor(message, postcard::ser_flavors::Size::default())
-    })
-}
-
-/// Serialize a semantic message only when its required capabilities were
-/// negotiated for this link.
-///
-/// Keep this check immediately adjacent to the canonical codec.  Postcard
-/// encodes Rust enums by ordinal, so allowing an unsupported variant past this
-/// seam would make an older peer decode a different message (or fail after it
-/// has already accepted a semantic frame).
-pub fn encode_sync_message_for_features(
-    message: &SyncMessage,
-    negotiated_features: WireFeatures,
-) -> Result<Vec<u8>, WireError> {
-    ensure_sync_message_features(message, negotiated_features)?;
-    encode_sync_message(message).map_err(|error| {
-        WireError::new(
-            WireErrorCode::MalformedFrame,
-            WireRetry::Never,
-            format!("failed to encode sync message payload: {error}"),
-        )
-    })
-}
-
-/// Decode a semantic sync message serialized by [`encode_sync_message`].
-pub fn decode_sync_message(bytes: &[u8]) -> Result<SyncMessage, postcard::Error> {
-    if validate_logical_message_len(bytes.len()).is_err() {
-        return Err(postcard::Error::DeserializeUnexpectedEnd);
-    }
-    // Wire receipts and replay fixtures name bytes, not only deserialized
-    // values. `decode_postcard_exact` already rejects any alternate postcard
-    // representation of the same transaction/version message.
-    let message: SyncMessage = with_message_descriptor_table(|| decode_postcard_exact(bytes))?;
-    message
-        .validate_wire_contract()
-        .map_err(|_| postcard::Error::DeserializeBadOption)?;
-    Ok(message)
-}
-
-/// Decode output from a topology-trusted encoder without representation checks.
-/// Trust is assigned locally when the transport is installed, never on the wire.
-#[doc(hidden)]
-pub fn decode_sync_message_trusted(bytes: &[u8]) -> Result<SyncMessage, postcard::Error> {
-    with_message_descriptor_table(|| postcard::from_bytes(bytes))
 }
 
 pub use crate::postcard_exact::decode_postcard_exact;
@@ -924,47 +591,8 @@ fn take_canonical_postcard_usize(bytes: &mut &[u8]) -> Result<usize, postcard::E
     Ok(value)
 }
 
-/// Decode a semantic message only when its required capabilities were
-/// negotiated for this link.
-pub fn decode_sync_message_for_features(
-    bytes: &[u8],
-    negotiated_features: WireFeatures,
-) -> Result<SyncMessage, WireError> {
-    let message = decode_sync_message(bytes).map_err(|error| {
-        WireError::new(
-            WireErrorCode::MalformedFrame,
-            WireRetry::Never,
-            format!("failed to decode sync message payload: {error}"),
-        )
-    })?;
-    ensure_sync_message_features(&message, negotiated_features)?;
-    Ok(message)
-}
-
-/// Decode a semantic sync message for receiver apply.
-pub fn decode_sync_message_for_receive(bytes: &[u8]) -> Result<SyncMessage, postcard::Error> {
-    decode_sync_message(bytes)
-}
-
-/// Reject semantic extensions that this connection did not negotiate.
-pub fn ensure_sync_message_features(
-    message: &SyncMessage,
-    negotiated_features: WireFeatures,
-) -> Result<(), WireError> {
-    let required = message.required_wire_features();
-    let missing = required & !negotiated_features;
-    if missing == 0 {
-        return Ok(());
-    }
-    Err(WireError::new(
-        WireErrorCode::UnsupportedFeature,
-        WireRetry::AfterResume,
-        format!("sync message requires unnegotiated features {missing:#x}"),
-    ))
-}
-
 /// Optional transport compression features enabled for this process.
-pub fn runtime_transport_compression_features() -> WireFeatures {
+fn runtime_transport_compression_features() -> WireFeatures {
     let Ok(value) = std::env::var("JAZZ_TRANSPORT_COMPRESSION") else {
         return default_transport_compression_features();
     };
@@ -1114,14 +742,14 @@ impl std::fmt::Display for TransportError {
 /// The wire version 2.0.0-alpha.58 and alpha.59 spoke. Its `WireFrame` put
 /// `Message` at enum tag 1 and `Error` at tag 2; the `WireError` body (code,
 /// retry, message) and its baseline codes are unchanged since.
-pub const ALPHA_59_WIRE_PROTOCOL_VERSION: u16 = 3;
+const ALPHA_59_WIRE_PROTOCOL_VERSION: u16 = 3;
 
-/// `WireFrame::Error`'s enum tag in [`ALPHA_59_WIRE_PROTOCOL_VERSION`].
+/// `WireFrame::Error`'s enum tag in `ALPHA_59_WIRE_PROTOCOL_VERSION`.
 const ALPHA_59_ERROR_FRAME_TAG: u32 = 2;
 
 /// Encode `error` as a `WireFrame::Error` a peer whose `Hello` advertised
 /// `peer_max_version` as its highest wire version decodes: in the
-/// [`ALPHA_59_WIRE_PROTOCOL_VERSION`] layout for a released alpha.59 peer, in
+/// `ALPHA_59_WIRE_PROTOCOL_VERSION` layout for a released alpha.59 peer, in
 /// this version's otherwise. Only a version refusal needs this; nothing else
 /// is ever sent to a peer on another version.
 pub fn encode_error_frame_for_peer(
@@ -1209,25 +837,6 @@ pub fn negotiate_wire(
 mod tests {
     // The entropy boundary needs a controlled internal test: a real process
     // restart cannot deterministically assert random allocation or zero retry.
-    fn test_channel_frame(version: u16, features: u64, payload: Vec<u8>) -> WireFrame {
-        WireFrame::Channel(WireChannelEnvelope {
-            protocol_version: version,
-            features,
-            session: None,
-            extent: channels::ChannelFrame {
-                channel: 0,
-                generation: 0,
-                sequence: 0,
-                class: channels::ChannelClass::Control,
-                first: true,
-                last: true,
-                message_len: payload.len() as u32,
-                decoded_len: payload.len() as u32,
-                payload,
-            },
-        })
-    }
-
     #[test]
     fn authority_incarnations_use_fresh_entropy_across_allocator_restarts() {
         let node = super::NodeUuid::from_bytes([91; 16]);
@@ -1247,25 +856,10 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use jazz_types::column_schema::ColumnType;
     use serde_json::json;
 
     use super::*;
-    use crate::ids::SchemaVersionId;
-    use crate::ids::{NodeUuid, RowUuid};
-    use crate::protocol::{
-        AuthorizationSupportScopeKey, PermissionAdviceRequestId, RegisterShapeOptions, ShapeAst,
-        Subscribe, SubscribeRejectReason, SubscriptionKey, VersionBundle, VersionBundleRun,
-        VersionBundleRunError, VersionCarrier, VersionRecord,
-        build_version_bundle_runs_from_singletons, expand_version_carriers,
-    };
-    use crate::protocol_limits::{
-        MAX_POLICY_EXPRESSION_DEPTH, MAX_POLICY_EXPRESSION_NODES, MAX_WIRE_FRAME_BYTES,
-    };
-    use crate::query::{BindingId, Operand, Predicate, Query, ShapeId};
-    use crate::schema::{ColumnSchema, TableSchema};
-    use crate::time::{GlobalTime, TxTime};
-    use crate::tx::{DurabilityTier, Fate, RejectionReason, Transaction, TxId, TxKind};
+    use crate::protocol_limits::MAX_WIRE_FRAME_BYTES;
 
     /// A serializable transaction's aggregate read travels with the result it
     /// observed (garden-co/jazz#3768). The wire form of `PredicateRead` ends
@@ -1275,7 +869,8 @@ mod tests {
     /// not a contract; the result bytes themselves are opaque at this layer.
     #[test]
     fn predicate_read_aggregate_result_wire_bytes_are_pinned() {
-        use crate::tx::{AggregateReadResult, PredicateRead};
+        use crate::query::{BindingId, Query, ShapeId};
+        use jazz_model::tx::{AggregateReadResult, PredicateRead};
         let read = |aggregate_result| PredicateRead {
             table: "t".to_owned(),
             shape_id: ShapeId(uuid::Uuid::from_bytes([0x44; 16])),
@@ -1404,37 +999,6 @@ mod tests {
             Err(postcard::Error::DeserializeBadEncoding),
             "the frozen frame codec admits only canonical varints"
         );
-
-        let message = SyncMessage::FateUpdate {
-            tx_id: TxId::new(TxTime(12), NodeUuid::from_bytes([0x11; 16])),
-            fate: Fate::Accepted,
-            global_time: Some(GlobalTime(7)),
-            durability: Some(DurabilityTier::Global),
-        };
-        let mut payload = encode_sync_message(&message).expect("message encodes");
-        payload.push(0);
-        assert!(
-            postcard::from_bytes::<SyncMessage>(&payload).is_ok(),
-            "planted sensitivity: postcard accepts a valid prefix and ignores its suffix"
-        );
-        assert_eq!(
-            decode_sync_message(&payload),
-            Err(postcard::Error::DeserializeBadEncoding),
-            "a logical payload is exactly one postcard value"
-        );
-
-        let canonical_payload = encode_sync_message(&message).expect("message encodes");
-        assert_eq!(canonical_payload[0], 2, "FateUpdate is tag 2");
-        let nonminimal_payload = [vec![0x82, 0], canonical_payload[1..].to_vec()].concat();
-        assert!(
-            postcard::from_bytes::<SyncMessage>(&nonminimal_payload).is_ok(),
-            "planted sensitivity: postcard accepts the overlong SyncMessage tag"
-        );
-        assert_eq!(
-            decode_sync_message(&nonminimal_payload),
-            Err(postcard::Error::DeserializeBadEncoding),
-            "the frozen semantic codec admits only canonical varints"
-        );
     }
 
     #[test]
@@ -1524,571 +1088,6 @@ mod tests {
         assert!(decode_frame(&oversized).is_err());
     }
 
-    #[test]
-    fn sync_message_round_trips_through_postcard_codec() {
-        let tx_id = TxId::new(TxTime(12), NodeUuid::from_bytes([0x11; 16]));
-        let message = SyncMessage::FateUpdate {
-            tx_id,
-            fate: Fate::Rejected(RejectionReason::Cascade { root: tx_id }),
-            global_time: Some(GlobalTime(7)),
-            durability: Some(DurabilityTier::Global),
-        };
-
-        let encoded = encode_sync_message(&message).unwrap();
-        let decoded = decode_sync_message(&encoded).unwrap();
-
-        assert_eq!(decoded, message);
-    }
-
-    // This stays a codec-level test: exact transport bytes are intentionally
-    // not observable through the public database API.  The fixture is written
-    // independently of the encoder call so a field reordering, enum-tag drift,
-    // UUID-width change, or fate/durability swap cannot update its own oracle.
-    #[test]
-    fn transaction_fate_receipt_has_one_canonical_postcard_spelling() {
-        const ACCEPTED_GLOBAL_RECEIPT_HEX: &str =
-            "020c10111111111111111111111111111111110101070102";
-        let tx_id = TxId::new(TxTime(12), NodeUuid::from_bytes([0x11; 16]));
-        let expected = SyncMessage::FateUpdate {
-            tx_id,
-            fate: Fate::Accepted,
-            global_time: Some(GlobalTime(7)),
-            durability: Some(DurabilityTier::Global),
-        };
-        let fixture = hex::decode(ACCEPTED_GLOBAL_RECEIPT_HEX).expect("fixture hex");
-
-        // semantic -> bytes
-        assert_eq!(encode_sync_message(&expected).unwrap(), fixture);
-        // independent bytes -> semantic
-        assert_eq!(decode_sync_message(&fixture).unwrap(), expected);
-
-        // The former Global tag is invalid in the compact v2 durability encoding.
-        let mut invalid = fixture.clone();
-        *invalid.last_mut().expect("non-empty fixture") = 3;
-        assert!(decode_sync_message(&invalid).is_err());
-        assert!(decode_sync_message_trusted(&invalid).is_err());
-    }
-
-    #[test]
-    fn transaction_fate_receipt_rejects_trailing_and_noncanonical_bytes() {
-        let canonical =
-            hex::decode("020c10111111111111111111111111111111110101070102").expect("fixture hex");
-
-        let mut trailing = canonical.clone();
-        trailing.push(0);
-        assert!(decode_sync_message(&trailing).is_err());
-
-        // `12` has the one-byte varint spelling `0x0c`; `0x8c, 0x00` is the
-        // same number in a permissive LEB128 decoder.  Whether postcard
-        // rejects it directly or after decode, Jazz must reject it.
-        let mut noncanonical = canonical;
-        noncanonical.splice(1..2, [0x8c, 0x00]);
-        assert!(decode_sync_message(&noncanonical).is_err());
-    }
-
-    fn nested_policy_predicate(nodes: usize) -> Predicate {
-        assert!(nodes > 0);
-        (1..nodes).fold(
-            Predicate::IsNull(Operand::Column("owner".to_owned())),
-            |predicate, _| Predicate::Not(Box::new(predicate)),
-        )
-    }
-
-    fn wide_policy_predicate(nodes: usize) -> Predicate {
-        assert!(nodes > 0);
-        Predicate::All(
-            (1..nodes)
-                .map(|_| Predicate::IsNull(Operand::Column("owner".to_owned())))
-                .collect(),
-        )
-    }
-
-    /// Alice's replica rejects a query carrying an unknown field.
-    /// This exercises the exact-byte check used at the sync boundary.
-    #[test]
-    fn a_query_with_an_unknown_field_is_rejected_at_the_sync_boundary() {
-        let mut q = Query::from("documents");
-        q.after = Some(Box::default());
-        let shape = ShapeAst::new(q, SchemaVersionId::from_bytes([0x33; 16]));
-        let mut bytes = postcard::to_allocvec(&shape).unwrap();
-        assert!(bytes.ends_with(&[3, 1, 1, 0]));
-        bytes.truncate(bytes.len() - 4);
-        bytes.extend_from_slice(&[6, 1, 1, 0, 2, 1, 42]);
-        assert!(decode_postcard_exact::<ShapeAst>(&bytes).is_err());
-    }
-
-    fn register_shape_with_policy_predicate(predicate: Predicate) -> SyncMessage {
-        SyncMessage::RegisterShape {
-            shape_id: ShapeId(uuid::Uuid::from_bytes([0x22; 16])),
-            ast: ShapeAst::new(
-                Query::from("documents").filter(predicate),
-                SchemaVersionId::from_bytes([0x33; 16]),
-            ),
-            opts: RegisterShapeOptions::default(),
-        }
-    }
-
-    #[test]
-    fn policy_predicate_wire_decode_enforces_depth_and_total_node_boundaries() {
-        // This stays internal because postcard decode is the untrusted wire
-        // boundary; public query builders only construct already-owned trees.
-        let at_depth_limit = register_shape_with_policy_predicate(nested_policy_predicate(
-            MAX_POLICY_EXPRESSION_DEPTH,
-        ));
-        let encoded = encode_sync_message(&at_depth_limit).expect("encode depth-limit policy");
-        assert_eq!(
-            decode_sync_message(&encoded).expect("exact policy depth boundary remains valid"),
-            at_depth_limit
-        );
-
-        let over_depth_limit = register_shape_with_policy_predicate(nested_policy_predicate(
-            MAX_POLICY_EXPRESSION_DEPTH + 1,
-        ));
-        let encoded =
-            encode_sync_message(&over_depth_limit).expect("encode over-depth policy fixture");
-        assert!(
-            decode_sync_message(&encoded).is_err(),
-            "policy depth must be rejected while postcard is parsing"
-        );
-
-        let at_node_limit = register_shape_with_policy_predicate(wide_policy_predicate(
-            MAX_POLICY_EXPRESSION_NODES,
-        ));
-        let encoded = encode_sync_message(&at_node_limit).expect("encode node-limit policy");
-        assert_eq!(
-            decode_sync_message(&encoded).expect("exact policy node boundary remains valid"),
-            at_node_limit
-        );
-
-        let over_node_limit = register_shape_with_policy_predicate(wide_policy_predicate(
-            MAX_POLICY_EXPRESSION_NODES + 1,
-        ));
-        let encoded =
-            encode_sync_message(&over_node_limit).expect("encode over-node policy fixture");
-        assert!(
-            decode_sync_message(&encoded).is_err(),
-            "policy node count must be rejected while postcard is parsing"
-        );
-    }
-
-    #[test]
-    fn ordinary_policy_predicate_variants_keep_their_postcard_roundtrip() {
-        let operands = || {
-            (
-                Operand::Column("owner".to_owned()),
-                Operand::Param("subject".to_owned()),
-            )
-        };
-        let (eq_left, eq_right) = operands();
-        let (ne_left, ne_right) = operands();
-        let (gt_left, gt_right) = operands();
-        let (gte_left, gte_right) = operands();
-        let (lt_left, lt_right) = operands();
-        let (lte_left, lte_right) = operands();
-        let (contains_left, contains_right) = operands();
-        let predicate = Predicate::All(vec![
-            Predicate::Any(Vec::new()),
-            Predicate::Eq(eq_left, eq_right),
-            Predicate::Ne(ne_left, ne_right),
-            Predicate::In(
-                Operand::Column("team".to_owned()),
-                vec![Operand::Param("team".to_owned())],
-            ),
-            Predicate::Gt(gt_left, gt_right),
-            Predicate::Gte(gte_left, gte_right),
-            Predicate::Lt(lt_left, lt_right),
-            Predicate::Lte(lte_left, lte_right),
-            Predicate::Contains(contains_left, contains_right),
-            Predicate::IsNull(Operand::Column("deleted_at".to_owned())),
-        ]);
-        let message = register_shape_with_policy_predicate(predicate);
-        let encoded = encode_sync_message(&message).expect("encode ordinary policy variants");
-
-        assert_eq!(
-            decode_sync_message(&encoded).expect("decode ordinary policy variants"),
-            message
-        );
-    }
-
-    #[test]
-    fn authorization_scope_view_has_a_nonrecursive_view_update_payload() {
-        let view = crate::protocol::ViewUpdatePayload::from_view_update(view_update_with_carriers(
-            Vec::new(),
-        ))
-        .expect("fixture is a view update");
-        let message = SyncMessage::AuthorizationScopeView {
-            request_id: PermissionAdviceRequestId([0x11; 16]),
-            key: AuthorizationSupportScopeKey {
-                support_shape_digest: [0x22; 32],
-                subject: AuthorSubject::for_test_bytes([0x33; 16]),
-                claims_digest: [0x44; 32],
-                policy_digest: [0x55; 32],
-            },
-            clause_index: 0,
-            clause_count: 1,
-            view,
-        };
-        let encoded = encode_sync_message(&message).expect("encode scope view fixture");
-        assert_eq!(
-            decode_sync_message(&encoded).expect("decode scope view fixture"),
-            message,
-            "the scope wrapper admits only its dedicated, non-recursive payload"
-        );
-    }
-
-    #[test]
-    fn shared_view_update_payload_preserves_postcard_shape() {
-        #[allow(dead_code)]
-        #[derive(serde::Serialize)]
-        enum FlatSyncMessage {
-            V0,
-            V1,
-            V2,
-            V3,
-            V4,
-            V5,
-            V6,
-            V7,
-            V8,
-            V9,
-            V10,
-            ViewUpdate {
-                subscription: SubscriptionKey,
-                settled_through: GlobalTime,
-                version_carriers: Vec<VersionCarrier>,
-                peer_payload_inventory: crate::protocol::PeerPayloadInventory,
-                supporting_rows: crate::protocol::SupportingRowsUpdate,
-            },
-        }
-
-        let SyncMessage::ViewUpdate(payload) = view_update_with_carriers(Vec::new()) else {
-            unreachable!()
-        };
-        let flat = FlatSyncMessage::ViewUpdate {
-            subscription: payload.subscription,
-            settled_through: payload.settled_through,
-            version_carriers: payload.version_carriers.clone(),
-            peer_payload_inventory: payload.peer_payload_inventory.clone(),
-            supporting_rows: payload.supporting_rows.clone(),
-        };
-        let current = SyncMessage::ViewUpdate(payload);
-
-        assert_eq!(
-            encode_sync_message(&current).unwrap(),
-            postcard::to_allocvec(&flat).unwrap(),
-            "a newtype struct is postcard-transparent relative to the former struct variant"
-        );
-    }
-
-    #[test]
-    fn view_update_mixed_version_carrier_runs_round_trip_and_survive_receive_decode() {
-        let bundles = version_bundles(4);
-        let singleton_run = VersionCarrier::Run(
-            build_version_bundle_runs_from_singletons(&bundles[..1])
-                .unwrap()
-                .remove(0),
-        );
-        let multi_run = VersionCarrier::Run(
-            build_version_bundle_runs_from_singletons(&bundles[1..])
-                .unwrap()
-                .remove(0),
-        );
-        let message = view_update_with_carriers(vec![singleton_run, multi_run]);
-
-        let encoded = encode_sync_message(&message).unwrap();
-        assert_eq!(decode_sync_message(&encoded).unwrap(), message);
-
-        assert_eq!(decode_sync_message_for_receive(&encoded).unwrap(), message);
-        let SyncMessage::ViewUpdate(crate::protocol::ViewUpdatePayload {
-            version_carriers, ..
-        }) = message
-        else {
-            panic!("expected view update");
-        };
-        assert_eq!(expand_version_carriers(&version_carriers).unwrap(), bundles);
-    }
-
-    #[test]
-    fn large_version_carrier_run_round_trips() {
-        let bundles = version_bundles(128);
-        let run = build_version_bundle_runs_from_singletons(&bundles)
-            .unwrap()
-            .remove(0);
-        let message = view_update_with_carriers(vec![VersionCarrier::Run(run)]);
-        let encoded = encode_sync_message(&message).unwrap();
-
-        assert_eq!(decode_sync_message_for_receive(&encoded).unwrap(), message);
-        let SyncMessage::ViewUpdate(crate::protocol::ViewUpdatePayload {
-            version_carriers, ..
-        }) = message
-        else {
-            panic!("expected view update");
-        };
-        assert_eq!(expand_version_carriers(&version_carriers).unwrap(), bundles);
-    }
-
-    #[test]
-    fn malformed_version_carrier_run_body_count_is_rejected() {
-        let mut run = build_version_bundle_runs_from_singletons(&version_bundles(2))
-            .unwrap()
-            .remove(0);
-        run.header.body_count = 3;
-
-        assert_eq!(
-            run.validate(),
-            Err(VersionBundleRunError::BodyCountMismatch {
-                declared: 3,
-                actual: 2
-            })
-        );
-        assert!(encode_then_decode_run(run).is_err());
-    }
-
-    #[test]
-    fn malformed_version_carrier_run_is_rejected_in_ordinary_and_scope_views() {
-        let mut run = build_version_bundle_runs_from_singletons(&version_bundles(2))
-            .unwrap()
-            .remove(0);
-        run.header.body_count = 3;
-
-        let ordinary = view_update_with_carriers(vec![VersionCarrier::Run(run.clone())]);
-        let scope_view = SyncMessage::AuthorizationScopeView {
-            request_id: PermissionAdviceRequestId([0x11; 16]),
-            key: AuthorizationSupportScopeKey {
-                support_shape_digest: [0x22; 32],
-                subject: AuthorSubject::for_test_bytes([0x33; 16]),
-                claims_digest: [0x44; 32],
-                policy_digest: [0x55; 32],
-            },
-            clause_index: 0,
-            clause_count: 1,
-            view: crate::protocol::ViewUpdatePayload::from_view_update(view_update_with_carriers(
-                vec![VersionCarrier::Run(run)],
-            ))
-            .expect("fixture is a view update"),
-        };
-
-        for message in [ordinary, scope_view] {
-            // Hostile peers are not constrained by the semantic encoder.  Use
-            // postcard directly to construct the malformed bytes so this
-            // exercises receive-side validation rather than merely proving
-            // the guarded sender rejects its own invalid value.
-            let encoded = with_message_descriptor_table(|| to_allocvec(&message))
-                .expect("serialize malformed fixture bytes");
-            assert!(
-                decode_sync_message(&encoded).is_err(),
-                "malformed runs must be rejected at either view-update seam"
-            );
-        }
-    }
-
-    #[test]
-    fn malformed_version_carrier_run_override_index_is_rejected() {
-        let mut run = build_version_bundle_runs_from_singletons(&version_bundles(2))
-            .unwrap()
-            .remove(0);
-        run.overrides
-            .push(crate::protocol::VersionBundleRunOverride {
-                body_index: 2,
-                tx: None,
-                scope: None,
-                fate: Some(Fate::Pending),
-                global_time: None,
-                durability: None,
-            });
-
-        assert_eq!(
-            run.validate(),
-            Err(VersionBundleRunError::OverrideIndexOutOfRange {
-                index: 2,
-                body_count: 2
-            })
-        );
-        assert!(encode_then_decode_run(run).is_err());
-    }
-
-    #[test]
-    fn build_expand_version_carrier_run_preserves_singletons() {
-        let bundles = version_bundles(6);
-        let run = build_version_bundle_runs_from_singletons(&bundles)
-            .unwrap()
-            .remove(0);
-
-        assert_eq!(run.expand().unwrap(), bundles);
-        assert_eq!(
-            VersionCarrier::Run(run).expand().unwrap(),
-            bundles,
-            "expanded run applies the same singleton carrier sequence at the type level"
-        );
-    }
-
-    fn encode_then_decode_run(run: VersionBundleRun) -> Result<SyncMessage, postcard::Error> {
-        let message = view_update_with_carriers(vec![VersionCarrier::Run(run)]);
-        // Deliberately bypass `encode_sync_message`: this helper is used only
-        // for receiver-boundary tests of malformed data which a remote peer
-        // can serialize without our sender-side guard.
-        decode_sync_message(&with_message_descriptor_table(|| to_allocvec(&message)).unwrap())
-    }
-
-    fn view_update_with_carriers(version_carriers: Vec<VersionCarrier>) -> SyncMessage {
-        SyncMessage::ViewUpdate(crate::protocol::ViewUpdatePayload {
-            subscription: SubscriptionKey {
-                shape_id: ShapeId(uuid::Uuid::from_bytes([0x22; 16])),
-                binding_id: BindingId(uuid::Uuid::from_bytes([0x33; 16])),
-                read_view: Default::default(),
-            },
-            settled_through: GlobalTime(500),
-            version_carriers,
-            peer_payload_inventory: crate::protocol::PeerPayloadInventory::default(),
-            supporting_rows: crate::protocol::SupportingRowsUpdate::snapshot(Vec::new()),
-        })
-    }
-
-    // Internal work accounting is needed: decoded values alone cannot expose
-    // a redundant receipt pass or prove the locally selected trust boundary.
-    #[test]
-    fn trusted_encoder_skips_receipt_validation_but_session_admission_keeps_it() {
-        let message = view_update_with_carriers(
-            version_bundles(2)
-                .into_iter()
-                .map(VersionCarrier::Bundle)
-                .collect(),
-        );
-        crate::protocol::RECEIPT_VALIDATIONS.with(|count| count.set(0));
-        let payload = encode_sync_message(&message).unwrap();
-        assert_eq!(
-            crate::protocol::RECEIPT_VALIDATIONS.with(|count| count.get()),
-            0
-        );
-        let mut trusted = WireInboundContext::new(WIRE_PROTOCOL_VERSION, FEATURE_NONE, None);
-        trusted.set_trusted_encoder(true);
-        assert_eq!(trusted.decode_semantic_payload(&payload).unwrap(), message);
-        assert_eq!(
-            crate::protocol::RECEIPT_VALIDATIONS.with(|count| count.get()),
-            0
-        );
-        let session = WireInboundContext::new(WIRE_PROTOCOL_VERSION, FEATURE_NONE, None);
-        assert_eq!(session.decode_semantic_payload(&payload).unwrap(), message);
-        assert!(crate::protocol::RECEIPT_VALIDATIONS.with(|count| count.get()) > 0);
-    }
-
-    // Byte-level: the descriptor table is a wire encoding property (#3380).
-    /// A 1k-row x 10-column view update writes its row descriptor once: the
-    /// first row defines it and every later row references it, so the message
-    /// is smaller than the per-row-descriptor encoding by at least one
-    /// descriptor per extra row, and it decodes back to the same rows.
-    #[test]
-    fn view_update_rows_share_one_descriptor_definition() {
-        let columns = (0..10)
-            .map(|column| ColumnSchema::new(format!("column_{column}"), ColumnType::String))
-            .collect::<Vec<_>>();
-        let table = TableSchema::new("wide", columns);
-        let schema_version = SchemaVersionId::from_bytes([0x44; 16]);
-        let node = NodeUuid::from_bytes([0x11; 16]);
-        let author = AuthorSubject::for_test_bytes([0x55; 16]);
-        let bundles = (0..1_000u64)
-            .map(|index| {
-                let cells = (0..10)
-                    .map(|column| (format!("column_{column}"), format!("{index}-{column}")))
-                    .collect::<BTreeMap<_, _>>();
-                let mut bundle = version_bundles(1).remove(0);
-                bundle.tx.tx_id = TxId::new(TxTime(1_000 + index), node);
-                bundle.versions = vec![
-                    VersionRecord::from_cells(
-                        &table,
-                        schema_version,
-                        RowUuid::from_bytes(uuid::Uuid::from_u128(u128::from(index)).into_bytes()),
-                        author,
-                        1_000 + index,
-                        author,
-                        1_000 + index,
-                        &cells,
-                        None,
-                    )
-                    .unwrap(),
-                ];
-                bundle
-            })
-            .collect::<Vec<_>>();
-        let descriptor = jazz_types::records::encode_persisted_record_descriptor(
-            bundles[0].versions[0].record().descriptor(),
-        )
-        .unwrap();
-        let message = view_update_with_carriers(
-            crate::protocol::build_version_carriers_from_singletons(bundles).unwrap(),
-        );
-
-        let encoded = encode_sync_message(&message).unwrap();
-        assert_eq!(encoded.len(), encoded_sync_message_len(&message).unwrap());
-        let definitions = encoded
-            .windows(descriptor.len())
-            .filter(|window| *window == descriptor.as_slice())
-            .count();
-        assert_eq!(definitions, 1);
-        // Without a message scope every row defines its descriptor inline,
-        // which is the previous per-row layout's size.
-        let per_row = to_allocvec(&message).unwrap();
-        assert!(
-            encoded.len() + 999 * descriptor.len() <= per_row.len(),
-            "table {} bytes vs per-row {} bytes ({} byte descriptor)",
-            encoded.len(),
-            per_row.len(),
-            descriptor.len()
-        );
-        assert_eq!(decode_sync_message(&encoded).unwrap(), message);
-        assert_eq!(decode_sync_message_trusted(&encoded).unwrap(), message);
-        // Per-row inline definitions of one descriptor are not this
-        // encoder's spelling and are rejected.
-        assert!(decode_sync_message(&per_row).is_err());
-    }
-
-    fn version_bundles(count: usize) -> Vec<VersionBundle> {
-        let table = TableSchema::new("todos", [ColumnSchema::new("title", ColumnType::String)]);
-        let schema_version = SchemaVersionId::from_bytes([0x44; 16]);
-        let node = NodeUuid::from_bytes([0x11; 16]);
-        let author = AuthorSubject::for_test_bytes([0x55; 16]);
-        (0..count)
-            .map(|index| {
-                let tx_id = TxId::new(TxTime(1_000 + index as u64), node);
-                VersionBundle {
-                    tx: Transaction {
-                        tx_id,
-                        kind: TxKind::Mergeable,
-                        n_total_writes: 1,
-                        made_by: author,
-                        permission_subject: None,
-                        base_snapshot: None,
-                        row_read_set: None,
-                        absent_read_set: None,
-                        predicate_read_set: None,
-                        user_metadata_json: None,
-                        contribution_merge: None,
-                    },
-                    versions: vec![
-                        VersionRecord::from_cells(
-                            &table,
-                            schema_version,
-                            RowUuid::from_bytes([index as u8; 16]),
-                            author,
-                            1_000 + index as u64,
-                            author,
-                            1_000 + index as u64,
-                            &BTreeMap::from([("title".to_owned(), format!("todo-{index}"))]),
-                            None,
-                        )
-                        .unwrap(),
-                    ],
-                    scope: crate::protocol::VersionBundleScope::CompleteTransaction,
-                    fate: Fate::Accepted,
-                    global_time: Some(GlobalTime(10_000 + index as u64)),
-                    // A sequence is the global-authority receipt, and so its
-                    // companion durability is Global in every valid fixture.
-                    durability: DurabilityTier::Global,
-                }
-            })
-            .collect()
-    }
-
     #[cfg(all(not(target_arch = "wasm32"), feature = "transport-compression-zstd"))]
     #[test]
     fn native_default_transport_compression_advertises_zstd() {
@@ -2098,287 +1097,50 @@ mod tests {
         );
     }
 
-    fn channel_backend(features: WireFeatures) -> stream_backend::OrderedChannelBackend {
-        stream_backend::OrderedChannelBackend::new(WireInboundContext::new(
-            WIRE_PROTOCOL_VERSION,
-            features,
-            None,
-        ))
-        .unwrap()
-    }
-
-    fn next_channel_message(
-        sender: &mut stream_backend::OrderedChannelBackend,
-        payload: &[u8],
-    ) -> (WireChannelEnvelope, usize) {
-        sender
-            .enqueue(0, 0, channels::ChannelClass::Control, payload.to_vec())
-            .unwrap();
-        let bytes = sender
-            .peek_outbound()
-            .unwrap()
-            .expect("small message fits one extent");
-        sender.accept_outbound().unwrap();
-        let WireFrame::Channel(frame) = decode_frame(&bytes).unwrap() else {
-            unreachable!()
-        };
-        (frame, bytes.len())
-    }
-
-    fn channel_round_trips_messages(features: WireFeatures) {
-        let mut sender = channel_backend(features);
-        let mut receiver = channel_backend(features);
-        for (sequence, payload) in [
-            b"alpha alpha alpha".as_slice(),
-            b"alpha alpha beta",
-            b"alpha alpha gamma",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (frame, len) = next_channel_message(&mut sender, payload);
-            assert_eq!(frame.extent.sequence, sequence as u64);
-            assert_eq!(frame.features, features);
-            assert_eq!(
-                receiver.receive(frame, len).unwrap().unwrap().payload,
-                payload
-            );
-        }
-    }
-
-    /// Alice's uncompressed messages reach Bob in order on one channel.
-    /// The byte backend is tested directly to observe message boundaries.
+    /// Pin the v6 envelope and extent bytes a peer decodes as a delivery frame.
     #[test]
-    fn uncompressed_channel_round_trips_message_boundaries() {
-        channel_round_trips_messages(FEATURE_NONE);
-    }
-
-    /// Bob can receive Alice's raw channel even when their link offers zstd.
-    /// This byte-level test covers peers without an outbound compression encoder.
-    #[cfg(feature = "transport-compression-zstd")]
-    #[test]
-    fn compressed_channel_receiver_accepts_raw_extents() {
-        let payload = b"client without outbound zstd encoder";
-        let (frame, len) = next_channel_message(&mut channel_backend(FEATURE_NONE), payload);
-        let mut receiver = channel_backend(FEATURE_PAYLOAD_ZSTD);
-        assert_eq!(
-            receiver.receive(frame, len).unwrap().unwrap().payload,
-            payload
-        );
-    }
-
-    /// Alice selects LZ4 when Bob negotiates both codecs, and zstd when Bob
-    /// offers only zstd. A byte-level test checks the actual emitted feature bit.
-    #[cfg(all(
-        feature = "transport-compression-lz4",
-        feature = "transport-compression-zstd"
-    ))]
-    #[test]
-    fn dual_compression_negotiation_gives_outbound_lz4_precedence() {
-        let both = FEATURE_PAYLOAD_LZ4 | FEATURE_PAYLOAD_ZSTD;
-        for (offered, expected) in [
-            (both, FEATURE_PAYLOAD_LZ4),
-            (FEATURE_PAYLOAD_ZSTD, FEATURE_PAYLOAD_ZSTD),
-        ] {
-            let remote = WireHello::current(WirePeerRole::Core, offered);
-            let negotiated = negotiate_wire(&remote, both).unwrap();
-            assert_eq!(negotiated.features, offered);
-            let payload = b"negotiated channel payload";
-            let (frame, len) =
-                next_channel_message(&mut channel_backend(negotiated.features), payload);
-            assert_eq!(
-                frame.features & (FEATURE_PAYLOAD_LZ4 | FEATURE_PAYLOAD_ZSTD),
-                expected
-            );
-            assert_eq!(
-                channel_backend(negotiated.features)
-                    .receive(frame, len)
-                    .unwrap()
-                    .unwrap()
-                    .payload,
-                payload
-            );
-        }
-    }
-
-    /// Bob rejects Mallory's corrupt compressed channel before semantic decode.
-    /// Direct frame injection is required to exercise the codec failure boundary.
-    #[cfg(feature = "transport-compression-zstd")]
-    #[test]
-    fn zstd_channel_receiver_rejects_corrupt_compressed_payload() {
-        let WireFrame::Channel(frame) = test_channel_frame(
-            WIRE_PROTOCOL_VERSION,
-            FEATURE_PAYLOAD_ZSTD,
-            b"not a zstd frame".to_vec(),
-        ) else {
-            unreachable!()
-        };
-        assert!(
-            channel_backend(FEATURE_PAYLOAD_ZSTD)
-                .receive(frame, 64)
-                .is_err()
-        );
-    }
-
-    /// Alice's successive zstd messages reach Bob using one persistent channel.
-    /// Direct backend coverage pins the streaming codec's message boundaries.
-    #[cfg(feature = "transport-compression-zstd")]
-    #[test]
-    fn zstd_channel_round_trips_multiple_message_boundaries() {
-        channel_round_trips_messages(FEATURE_PAYLOAD_ZSTD);
-    }
-
-    /// Alice's successive LZ4 messages reach Bob using one persistent channel.
-    /// Direct backend coverage pins the streaming codec's message boundaries.
-    #[cfg(feature = "transport-compression-lz4")]
-    #[test]
-    fn lz4_channel_round_trips_multiple_message_boundaries() {
-        channel_round_trips_messages(FEATURE_PAYLOAD_LZ4);
-    }
-
-    /// Bob rejects Mallory's compressed extent when it expands beyond its
-    /// declared output size. Frame injection tests the pre-semantic output cap
-    /// with a small payload instead of allocating a near-limit decompression bomb.
-    #[cfg(any(
-        feature = "transport-compression-lz4",
-        feature = "transport-compression-zstd"
-    ))]
-    #[test]
-    fn compressed_channel_rejects_output_beyond_declared_extent() {
-        let codecs: &[WireFeatures] = &[
-            #[cfg(feature = "transport-compression-lz4")]
-            FEATURE_PAYLOAD_LZ4,
-            #[cfg(feature = "transport-compression-zstd")]
-            FEATURE_PAYLOAD_ZSTD,
-        ];
-        for &features in codecs {
-            let (mut frame, len) =
-                next_channel_message(&mut channel_backend(features), &[42; 1024]);
-            frame.extent.decoded_len = 1;
-            frame.extent.message_len = 1;
-            let error = channel_backend(features)
-                .receive(frame, len)
-                .err()
-                .expect("decompression must respect declared extent size");
-            assert!(
-                error.contains("exceeded declared decoded extent"),
-                "{error}"
-            );
-        }
-    }
-
-    /// `last_resume_bytes` reports this length for diagnostics and receipts,
-    /// so it must equal the real encoding's length for every message shape.
-    #[test]
-    fn encoded_sync_message_len_matches_the_encoding() {
-        for message in sync_message_payload_variants() {
-            assert_eq!(
-                encoded_sync_message_len(&message).unwrap(),
-                encode_sync_message(&message).unwrap().len(),
-                "{message:?}"
-            );
-        }
-    }
-
-    fn sync_message_payload_variants() -> Vec<SyncMessage> {
-        let node = NodeUuid::from_bytes([0x11; 16]);
-        let tx_id = TxId::new(TxTime(12), node);
-        let shape_id = ShapeId(uuid::Uuid::from_bytes([0x22; 16]));
-        let binding_id = BindingId(uuid::Uuid::from_bytes([0x33; 16]));
-        let schema_version = SchemaVersionId::from_bytes([0x44; 16]);
-        let subscription = SubscriptionKey {
-            shape_id,
-            binding_id,
-            read_view: Default::default(),
-        };
-        vec![
-            SyncMessage::RegisterShape {
-                shape_id,
-                ast: ShapeAst::new(Query::from("todos"), schema_version),
-                opts: RegisterShapeOptions::default(),
+    fn channel_frame_matches_the_wire_fixture() {
+        let frame = WireFrame::Channel(WireChannelEnvelope {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            features: FEATURE_NONE,
+            session: None,
+            extent: channels::ChannelFrame {
+                channel: 2,
+                generation: 1,
+                sequence: 0,
+                class: channels::ChannelClass::Delivery,
+                first: true,
+                last: true,
+                message_len: 3,
+                decoded_len: 3,
+                payload: b"abc".to_vec(),
             },
-            SyncMessage::Subscribe(Subscribe {
-                shape_id,
-                subscription,
-                values: Vec::new(),
-                known_state: None,
-                delegated_session: None,
-            }),
-            SyncMessage::SubscribeRejected {
-                subscription,
-                reason: SubscribeRejectReason::UnsupportedShapeCapability {
-                    detail: "SourceGap::BranchOverlay".to_owned(),
-                },
-            },
-            SyncMessage::SubscribeRejected {
-                subscription,
-                reason: SubscribeRejectReason::ServerFailure {
-                    code: crate::protocol::SubscribeServerFailureCode::TableNotFound,
-                },
-            },
-            SyncMessage::ViewUpdate(crate::protocol::ViewUpdatePayload {
-                subscription,
-                settled_through: GlobalTime(7),
-                version_carriers: Vec::new(),
-                peer_payload_inventory: crate::protocol::PeerPayloadInventory {
-                    complete_tx_payloads: vec![tx_id],
-                    authorization_progress: None,
-                    opening_pending: false,
-                },
-                supporting_rows: crate::protocol::SupportingRowsUpdate::snapshot(Vec::new()),
-            }),
-            SyncMessage::CommitUnit {
-                tx: Transaction {
-                    tx_id,
-                    kind: TxKind::Mergeable,
-                    n_total_writes: 0,
-                    made_by: AuthorSubject::for_test_bytes([0x55; 16]),
-                    permission_subject: None,
-                    base_snapshot: None,
-                    row_read_set: None,
-                    absent_read_set: None,
-                    predicate_read_set: None,
-                    user_metadata_json: None,
-                    contribution_merge: None,
-                },
-                versions: Vec::new(),
-            },
-            SyncMessage::FateUpdate {
-                tx_id,
-                fate: Fate::Accepted,
-                global_time: Some(GlobalTime(7)),
-                durability: Some(DurabilityTier::Global),
-            },
-        ]
+        });
+        let mut bytes = hex::decode("02060000020100020101030303616263").unwrap();
+        assert_eq!(encode_frame(&frame).unwrap(), bytes);
+        assert_eq!(decode_frame(&bytes).unwrap(), frame);
+        bytes.push(0);
+        assert!(decode_frame(&bytes).is_err());
     }
 
+    /// Pin the exact v6 bytes of the credit grant a peer reads from the wire.
     #[test]
-    fn message_frame_round_trips_sync_message_payload_variants() {
-        let messages = sync_message_payload_variants();
-
-        for message in messages {
-            let payload = encode_sync_message(&message).unwrap();
-            let frame = test_channel_frame(WIRE_PROTOCOL_VERSION, 0, payload);
-
-            let decoded = decode_frame(&encode_frame(&frame).unwrap()).unwrap();
-            let WireFrame::Channel(envelope) = decoded else {
-                panic!("expected message frame");
-            };
-
-            assert_eq!(
-                decode_sync_message(&envelope.extent.payload).unwrap(),
-                message
-            );
-        }
+    fn channel_credit_frame_matches_the_wire_fixture() {
+        let frame = WireFrame::ChannelCredit(WireChannelCredit {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            features: FEATURE_NONE,
+            session: None,
+            class: channels::ChannelClass::Requests,
+            sequence: 0,
+            consumed_bytes: 16_384,
+            kind: WireCreditKind::Frames,
+        });
+        let bytes = hex::decode("03060000010080800100").unwrap();
+        assert_eq!(encode_frame(&frame).unwrap(), bytes);
+        assert_eq!(decode_frame(&bytes).unwrap(), frame);
     }
 
-    /// `decode_postcard_exact` compares while serializing instead of
-    /// allocating a re-encode (#3376). Pin that it accepts exactly what the
-    /// old decode-then-`to_allocvec` equality accepted, across truncations,
-    /// insertions, substitutions, overlong varints and deletions of every
-    /// payload variant and of canonical maps and sets. This is a white-box
-    /// differential test because the equivalence is a property of one
-    /// internal function that no public path can enumerate.
+    /// Compare streaming canonical validation with a full decode and re-encode.
     #[test]
     fn canonical_postcard_check_matches_allocating_re_encode() {
         fn allocating_exact<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> bool {
@@ -2428,9 +1190,9 @@ mod tests {
             }
         }
 
-        for message in sync_message_payload_variants() {
-            mutations_agree::<SyncMessage>(&encode_sync_message(&message).unwrap());
-        }
+        let hello = WireFrame::Hello(WireHello::current(WirePeerRole::Client, 0));
+        mutations_agree::<WireFrame>(&encode_frame(&hello).unwrap());
+
         type Map = std::collections::BTreeMap<u32, String>;
         let map: Map = [(1, "a".to_owned()), (2, "b".to_owned())].into();
         mutations_agree::<Map>(&postcard::to_allocvec(&map).unwrap());
@@ -2440,38 +1202,6 @@ mod tests {
         assert!(!streaming_exact::<Map>(&unsorted_keys));
         let set: std::collections::BTreeSet<u64> = [1, 300, 70_000].into();
         mutations_agree::<std::collections::BTreeSet<u64>>(&postcard::to_allocvec(&set).unwrap());
-    }
-
-    #[test]
-    fn view_update_rejects_invalid_supporting_row_reference() {
-        let SyncMessage::ViewUpdate(mut payload) = view_update_with_carriers(Vec::new()) else {
-            unreachable!()
-        };
-        payload
-            .supporting_rows
-            .added_rows_mut()
-            .push(crate::protocol::SupportingRow {
-                is_current: true,
-                physical_table: crate::ids::GlobalPhysicalTableId(uuid::Uuid::from_bytes(
-                    [0x21; 16],
-                )),
-                version_table: "todos".to_owned().into(),
-                row: RowUuid::from_bytes([0x22; 16]),
-                version: crate::protocol::RowVersionRefEntry {
-                    tx: TxId::new(TxTime(21), NodeUuid::from_bytes([0x33; 16])),
-                    schema_version: None,
-                    layer: crate::protocol::ResultRowLayer::ContentOrDeletion,
-                    batch: None,
-                    branch_or_prefix: None,
-                    row_digest: None,
-                },
-            });
-        assert!(
-            SyncMessage::ViewUpdate(payload)
-                .validate_wire_contract()
-                .is_err(),
-            "an exact snapshot reference must name one native register layer"
-        );
     }
 
     #[test]
@@ -2496,51 +1226,6 @@ mod tests {
                 protocol_version: WIRE_PROTOCOL_VERSION,
                 features: FEATURE_AUTHORIZATION_SCOPE_VIEWS
             }
-        );
-    }
-
-    #[test]
-    fn v2_supporting_transition_encoding_and_v1_rejection_are_pinned() {
-        // Internal wire-level corpus: public row equality cannot pin enum tags,
-        // fixed-array revision bytes or rejection before semantic decoding.
-        use crate::protocol::SupportingRowsUpdate;
-        let snapshot = SupportingRowsUpdate::Snapshot {
-            revision: [0x51; 16],
-            rows: vec![],
-        };
-        let delta = SupportingRowsUpdate::Delta {
-            predecessor: [0x51; 16],
-            revision: [0x52; 16],
-            adds: vec![],
-            removes: vec![],
-        };
-        let snapshot_bytes = [vec![0], vec![0x51; 16], vec![0]].concat();
-        let delta_bytes = [vec![1], vec![0x51; 16], vec![0x52; 16], vec![0, 0]].concat();
-        assert_eq!(postcard::to_allocvec(&snapshot).unwrap(), snapshot_bytes);
-        assert_eq!(postcard::to_allocvec(&delta).unwrap(), delta_bytes);
-        assert_eq!(
-            postcard::from_bytes::<SupportingRowsUpdate>(&snapshot_bytes).unwrap(),
-            snapshot
-        );
-        assert_eq!(
-            postcard::from_bytes::<SupportingRowsUpdate>(&delta_bytes).unwrap(),
-            delta
-        );
-        for end in 0..delta_bytes.len() {
-            assert!(postcard::from_bytes::<SupportingRowsUpdate>(&delta_bytes[..end]).is_err());
-        }
-        let old = WireHello {
-            min_protocol_version: 1,
-            max_protocol_version: 1,
-            features: current_wire_features(),
-            role: WirePeerRole::Core,
-            authority: None,
-        };
-        assert_eq!(
-            negotiate_wire(&old, current_wire_features())
-                .unwrap_err()
-                .code,
-            WireErrorCode::UnsupportedProtocolVersion
         );
     }
 
@@ -2695,11 +1380,6 @@ mod tests {
             let error = decode_hello_frame(&foreign).unwrap_err();
             assert_eq!(error.code, WireErrorCode::UnsupportedProtocolVersion);
             assert_eq!(error.retry, WireRetry::Never);
-            assert!(
-                validate_frame_for_artifact_corpus(&foreign, FEATURE_NONE)
-                    .unwrap_err()
-                    .contains("unsupported wire protocol advertisement")
-            );
         }
     }
 
@@ -2788,49 +1468,6 @@ mod tests {
         assert_ne!(
             negotiate_wire(&accepted, feature).unwrap().features & feature,
             0
-        );
-    }
-
-    /// Alice cannot send Bob a scope receipt without its negotiated capability.
-    /// This codec-level test pins rejection before semantic dispatch.
-    #[test]
-    fn authorization_scope_semantics_fail_closed_without_negotiated_feature() {
-        let message = SyncMessage::AuthorizationScopeAggregateReceipt {
-            request_id: PermissionAdviceRequestId([1; 16]),
-            receipt: crate::protocol::AuthorizationScopeReceipt {
-                key: AuthorizationSupportScopeKey {
-                    support_shape_digest: [4; 32],
-                    subject: AuthorSubject::SYSTEM,
-                    claims_digest: [5; 32],
-                    policy_digest: [6; 32],
-                },
-                authority: [3; 16],
-                link: AuthorSubject::SYSTEM,
-                authority_epoch: 1,
-                claims_revision: 0,
-                policy_epoch: 0,
-                settled_through: GlobalTime(0),
-                authorization_progress: 0,
-            },
-        };
-        let old_features = 0;
-        assert_eq!(
-            encode_sync_message_for_features(&message, old_features)
-                .unwrap_err()
-                .code,
-            WireErrorCode::UnsupportedFeature
-        );
-
-        let encoded = encode_sync_message_for_features(
-            &message,
-            old_features | FEATURE_AUTHORIZATION_SCOPE_VIEWS,
-        )
-        .unwrap();
-        assert_eq!(
-            decode_sync_message_for_features(&encoded, old_features)
-                .unwrap_err()
-                .code,
-            WireErrorCode::UnsupportedFeature
         );
     }
 

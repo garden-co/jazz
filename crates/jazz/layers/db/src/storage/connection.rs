@@ -45,23 +45,23 @@ impl<C: SqlConnection> Storage<C> {
     }
 
     /// The rowid of the last row inserted.
-    pub async fn last_insert_rowid(&self) -> SqlResult<i64> {
+    pub(crate) async fn last_insert_rowid(&self) -> SqlResult<i64> {
         self.provider.last_insert_rowid().await
     }
 
     /// How many rows all statements so far changed.
-    pub async fn total_changes(&self) -> SqlResult<u64> {
+    pub(crate) async fn total_changes(&self) -> SqlResult<u64> {
         self.provider.total_changes().await
     }
 
     /// The most `?` parameters a statement may bind.
-    pub fn max_parameters(&self) -> SqlResult<usize> {
+    pub(crate) fn max_parameters(&self) -> SqlResult<usize> {
         self.provider.max_parameters()
     }
 
     /// Run `hook` as each outermost transaction (or scope) commits; `true`
     /// turns the commit into a rollback.
-    pub fn commit_hook(
+    pub(crate) fn commit_hook(
         &self,
         hook: Option<impl FnMut() -> bool + Send + 'static>,
     ) -> SqlResult<()> {
@@ -70,7 +70,10 @@ impl<C: SqlConnection> Storage<C> {
 
     /// Run `hook` as each outermost transaction (or scope) rolls back,
     /// including SQLite's own rollbacks after an error.
-    pub fn rollback_hook(&self, hook: Option<impl FnMut() + Send + 'static>) -> SqlResult<()> {
+    pub(crate) fn rollback_hook(
+        &self,
+        hook: Option<impl FnMut() + Send + 'static>,
+    ) -> SqlResult<()> {
         self.provider.rollback_hook(hook.map(|h| Box::new(h) as _))
     }
 }

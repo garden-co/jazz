@@ -958,14 +958,14 @@ fn relation_expr(value: WireRelationExpr) -> WireResult<RelationExpr> {
 }
 
 #[doc(hidden)]
-pub fn relation_query_to_wire(value: &RelationQuery) -> WireResult<WireRelationQuery> {
+fn relation_query_to_wire(value: &RelationQuery) -> WireResult<WireRelationQuery> {
     let wire = WireRelationQuery::try_from(value)?;
     ensure_wire_size(&wire)?;
     validate_wire(&wire)?;
     Ok(wire)
 }
 #[doc(hidden)]
-pub fn relation_query_from_wire(value: WireRelationQuery) -> WireResult<RelationQuery> {
+fn relation_query_from_wire(value: WireRelationQuery) -> WireResult<RelationQuery> {
     ensure_wire_size(&value)?;
     validate_wire(&value)?;
     RelationQuery::try_from(value)
@@ -976,23 +976,6 @@ fn ensure_wire_size(value: &WireRelationQuery) -> WireResult<()> {
     } else {
         Ok(())
     }
-}
-/// Encode the typed relation-query Postcard payload used by direct native reads.
-pub fn encode_relation_query_postcard(value: &RelationQuery) -> WireResult<Vec<u8>> {
-    let wire = relation_query_to_wire(value)?;
-    let bytes = postcard::to_allocvec(&wire)?;
-    if bytes.len() > MAX_RELATION_BYTES {
-        return Err(RelationWireError::TooLarge);
-    }
-    Ok(bytes)
-}
-/// Decode a typed relation-query Postcard payload used by direct native reads.
-pub fn decode_relation_query_postcard(bytes: &[u8]) -> WireResult<RelationQuery> {
-    if bytes.len() > MAX_RELATION_BYTES {
-        return Err(RelationWireError::TooLarge);
-    }
-    let wire = crate::postcard_exact::decode_postcard_exact::<WireRelationQuery>(bytes)?;
-    relation_query_from_wire(wire)
 }
 fn validate_wire(value: &WireRelationQuery) -> WireResult<()> {
     struct Validator {
@@ -1250,6 +1233,24 @@ fn validate_wire(value: &WireRelationQuery) -> WireResult<()> {
 mod relation_postcard_tests {
     use super::*;
 
+    /// Encode the typed relation-query Postcard payload used by direct native reads.
+    fn encode_relation_query_postcard(value: &RelationQuery) -> WireResult<Vec<u8>> {
+        let wire = relation_query_to_wire(value)?;
+        let bytes = postcard::to_allocvec(&wire)?;
+        if bytes.len() > MAX_RELATION_BYTES {
+            return Err(RelationWireError::TooLarge);
+        }
+        Ok(bytes)
+    }
+    /// Decode a typed relation-query Postcard payload used by direct native reads.
+    fn decode_relation_query_postcard(bytes: &[u8]) -> WireResult<RelationQuery> {
+        if bytes.len() > MAX_RELATION_BYTES {
+            return Err(RelationWireError::TooLarge);
+        }
+        let wire = jazz_types::postcard_exact::decode_postcard_exact::<WireRelationQuery>(bytes)?;
+        relation_query_from_wire(wire)
+    }
+
     #[derive(serde::Deserialize)]
     struct Corpus {
         cases: Vec<CorpusCase>,
@@ -1377,7 +1378,7 @@ mod relation_postcard_tests {
         assert!(postcard::from_bytes::<Query>(&query_bytes).is_err());
         let valid_query_bytes = postcard::to_allocvec(&query).unwrap();
         assert_eq!(
-            crate::postcard_exact::decode_postcard_exact::<Query>(&valid_query_bytes).unwrap(),
+            jazz_types::postcard_exact::decode_postcard_exact::<Query>(&valid_query_bytes).unwrap(),
             query
         );
 

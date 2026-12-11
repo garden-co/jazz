@@ -525,7 +525,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The row `op` is placed with: for a merge table row, the target row
     /// `(tableId, rowId)` names, by its stored table; for any other row (or
     /// a merge row naming no table this store knows), its own.
-    pub(crate) async fn placement_row(&self, op: &super::WireOp) -> Result<shard::HeldRow, Error> {
+    async fn placement_row(&self, op: &super::WireOp) -> Result<shard::HeldRow, Error> {
         let own = shard::HeldRow {
             table: op.table().to_owned(),
             row: op.write.row(),

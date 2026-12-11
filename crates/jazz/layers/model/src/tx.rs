@@ -9,7 +9,9 @@ use crate::model::branch::{BranchKey, SnapshotRef};
 use crate::query::{BindingId, Query, ShapeId};
 use crate::time::{GlobalTime, TxTime};
 use jazz_types::records::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 /// Immutable transaction payload before upstream fate state are learned.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -47,41 +49,41 @@ pub struct Transaction {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ContributionMergeProvenance {
     /// Exact source branch coordinate read by the calculator.
-    pub source: BranchKey,
+    source: BranchKey,
     /// Exact target branch coordinate written by the calculator.
-    pub target: BranchKey,
+    target: BranchKey,
     /// Field-grained substitutions emitted by this transaction.
-    pub substitutions: Vec<ContributionSubstitution>,
+    substitutions: Vec<ContributionSubstitution>,
     /// Non-causal authorization evidence for a first head overlay copied from
     /// an inherited branch-view row.  It deliberately shares the existing
     /// non-causal transaction-provenance carrier with calculated merge
     /// substitutions: neither form is a history edge, merge dependency, read
     /// set, or CAS condition.
-    pub branch_view_copies: Vec<BranchViewCopyEvidence>,
+    branch_view_copies: Vec<BranchViewCopyEvidence>,
     /// Mandatory, canonical operation classification for every non-root
     /// branch write in this transaction. This is authorization metadata, not
     /// a history edge or a caller-trusted hint: admission matches it to the
     /// exact authored version and independently proves the declared case.
     #[serde(default)]
-    pub branch_write_intents: Vec<BranchWriteIntent>,
+    branch_write_intents: Vec<BranchWriteIntent>,
 }
 
 /// Version-one operation intent for one branch-local row version.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct BranchWriteIntent {
     /// Explicit durable layout version for this intent.
-    pub version: u8,
+    version: u8,
     /// Stable physical table identity, paired with the schema that authored
     /// the version so renamed logical tables remain resolvable.
-    pub physical_table_id: PhysicalTableId,
+    physical_table_id: PhysicalTableId,
     /// Schema version that supplied the logical coordinate.
-    pub authored_schema: SchemaVersionId,
+    authored_schema: SchemaVersionId,
     /// Row coordinate within the physical table and head.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Canonical exact target head coordinate.
-    pub head: BranchKey,
+    head: BranchKey,
     /// Authority-verifiable operation classification.
-    pub operation: BranchWriteOperation,
+    operation: BranchWriteOperation,
 }
 
 /// The authority-verifiable meaning of a branch-local write.
@@ -105,17 +107,17 @@ pub enum BranchWriteOperation {
 pub struct BranchViewCopyEvidence {
     /// Explicit durable schema for this evidence; never infer a serializer
     /// layout or unversioned variant from the enclosing transaction.
-    pub version: u8,
+    version: u8,
     /// Newly materialized target branch coordinate.
-    pub head: BranchKey,
+    head: BranchKey,
     /// Live or frozen branch-view base from which the source was selected.
-    pub base: BranchViewCopyBase,
+    base: BranchViewCopyBase,
     /// Logical table containing the inherited source row.
-    pub table: String,
+    table: String,
     /// Logical row identity copied into the head.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Exact admitted source content-version identity.
-    pub source_version: TxId,
+    source_version: TxId,
 }
 
 /// Canonical branch coordinates of the inherited source, with the only two
@@ -133,9 +135,10 @@ pub enum BranchViewCopyBase {
     },
 }
 
+#[cfg(test)]
 impl ContributionMergeProvenance {
     /// Canonicalize and validate locally calculated provenance.
-    pub fn canonical(
+    fn canonical(
         source: BranchKey,
         target: BranchKey,
         mut substitutions: Vec<ContributionSubstitution>,
@@ -163,26 +166,8 @@ impl ContributionMergeProvenance {
         })
     }
 
-    /// Construct the non-causal provenance carried by an inherited
-    /// branch-view update or existing-target upsert.
-    pub fn branch_view_copy(evidence: BranchViewCopyEvidence) -> Self {
-        Self {
-            // Calculated contribution merges use these coordinates as part of
-            // their substitution algebra. A branch-view copy is only
-            // authorization evidence, and its per-write coordinates live in
-            // `branch_view_copies`; do not accidentally make a multi-table
-            // branch-view transaction pretend it has one shared source or
-            // target branch.
-            source: BranchKey::default(),
-            target: BranchKey::default(),
-            substitutions: Vec::new(),
-            branch_view_copies: vec![evidence],
-            branch_write_intents: Vec::new(),
-        }
-    }
-
     /// Reject non-canonical or incomplete provenance received from a helper.
-    pub fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), &'static str> {
         // These keys are later encoded into durable records. Validate
         // every ordinary contribution coordinate before any caller can reach
         // the infallible `canonical_bytes` encoder through a transaction that
@@ -291,9 +276,9 @@ impl ContributionMergeProvenance {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
 pub struct ContributionSubstitution {
     /// Field or register emitted by the target transaction.
-    pub target: ContributionCoordinate,
+    target: ContributionCoordinate,
     /// Canonically sorted source dots represented by the target field.
-    pub sources: Vec<ContributionDot>,
+    sources: Vec<ContributionDot>,
 }
 
 /// Stable field-grained coordinate within one branch-keyed row branch-local row.
@@ -302,15 +287,15 @@ pub struct ContributionSubstitution {
 )]
 pub struct ContributionCoordinate {
     /// Exact branch key containing the field.
-    pub branch_key: BranchKey,
+    branch_key: BranchKey,
     /// Logical table name.
-    pub table: String,
+    table: String,
     /// Global object identity.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Independent content or deletion layer.
-    pub layer: MergeAspect,
+    layer: MergeAspect,
     /// Column, operation, or register identity.
-    pub component: ContributionComponent,
+    component: ContributionComponent,
 }
 
 /// Field or strategy-operation identity within one row layer.
@@ -337,97 +322,9 @@ pub enum ContributionComponent {
 )]
 pub struct ContributionDot {
     /// Transaction that introduced the native contribution.
-    pub tx_id: TxId,
+    tx_id: TxId,
     /// Exact branch-keyed field or register introduced by the transaction.
-    pub coordinate: ContributionCoordinate,
-}
-
-/// Index of non-causal substitutions used to compare contribution histories.
-///
-/// The index deliberately contains no branch lifecycle or merge cursor. It is
-/// reconstructed from ordinary visible transaction metadata for each local
-/// calculation.
-#[derive(Clone, Debug, Default)]
-pub struct ContributionSubstitutionIndex {
-    substitutions: BTreeMap<ContributionDot, Vec<ContributionDot>>,
-}
-
-impl ContributionSubstitutionIndex {
-    /// Add the substitutions introduced by one calculated merge transaction.
-    pub fn observe(
-        &mut self,
-        tx_id: TxId,
-        provenance: &ContributionMergeProvenance,
-    ) -> Result<(), &'static str> {
-        for substitution in &provenance.substitutions {
-            let target = ContributionDot {
-                tx_id,
-                coordinate: substitution.target.clone(),
-            };
-            if self
-                .substitutions
-                .insert(target, substitution.sources.clone())
-                .is_some()
-            {
-                return Err("contribution substitution target observed twice");
-            }
-        }
-        Ok(())
-    }
-
-    /// Recursively replace derived dots with their native contribution roots.
-    pub fn expand(
-        &self,
-        dots: impl IntoIterator<Item = ContributionDot>,
-    ) -> Result<BTreeSet<ContributionDot>, &'static str> {
-        fn visit(
-            index: &ContributionSubstitutionIndex,
-            dot: ContributionDot,
-            visiting: &mut BTreeSet<ContributionDot>,
-            expanded: &mut BTreeSet<ContributionDot>,
-        ) -> Result<(), &'static str> {
-            let Some(sources) = index.substitutions.get(&dot) else {
-                expanded.insert(dot);
-                return Ok(());
-            };
-            if !visiting.insert(dot.clone()) {
-                return Err("contribution substitution cycle");
-            }
-            for source in sources {
-                visit(index, source.clone(), visiting, expanded)?;
-            }
-            visiting.remove(&dot);
-            Ok(())
-        }
-
-        let mut expanded = BTreeSet::new();
-        for dot in dots {
-            visit(self, dot, &mut BTreeSet::new(), &mut expanded)?;
-        }
-        Ok(expanded)
-    }
-
-    /// Return source roots not already represented by target history.
-    pub fn novel(
-        &self,
-        source: impl IntoIterator<Item = ContributionDot>,
-        target: impl IntoIterator<Item = ContributionDot>,
-    ) -> Result<BTreeSet<ContributionDot>, &'static str> {
-        let source = self.expand(source)?;
-        let target = self.expand(target)?;
-        Ok(source.difference(&target).cloned().collect())
-    }
-}
-
-/// Deletion register event carried by a row version.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub enum DeletionEvent {
-    /// Row was deleted.
-    Deleted,
-    /// Row was restored.
-    Restored,
+    coordinate: ContributionCoordinate,
 }
 
 /// Transaction identity: HLC time plus creating node tie-breaker.
@@ -451,11 +348,6 @@ impl TxId {
     /// Construct a transaction id.
     pub fn new(time: TxTime, node: NodeUuid) -> Self {
         Self { time, node }
-    }
-
-    /// Return the time's physical milliseconds component.
-    pub fn physical_ms(self) -> u64 {
-        self.time.physical_ms()
     }
 }
 
@@ -503,10 +395,11 @@ pub enum RejectionReason {
     MalformedCommit(String),
 }
 
+#[cfg(test)]
 impl RejectionReason {
     /// Physical payload type shared by transaction audit and retry records.
     #[doc(hidden)]
-    pub fn storage_value_type() -> jazz_types::records::ValueType {
+    fn storage_value_type() -> jazz_types::records::ValueType {
         use jazz_types::records::{EnumCase, EnumSchema, RecordDescriptor, ValueType};
         ValueType::Enum(Box::new(
             EnumSchema::new(
@@ -532,7 +425,7 @@ impl RejectionReason {
 
     /// Encode only the payload belonging to this rejection kind.
     #[doc(hidden)]
-    pub fn to_storage_value(&self) -> Result<Value, jazz_types::records::Error> {
+    fn to_storage_value(&self) -> Result<Value, jazz_types::records::Error> {
         use jazz_types::records::{EnumValue, ValueType};
         let (tag, fields) = match self {
             Self::ClientClockTooFarAhead => (0, vec![]),
@@ -560,7 +453,7 @@ impl RejectionReason {
 
     /// Decode the exact case payload; missing or unrelated fields are invalid.
     #[doc(hidden)]
-    pub fn from_storage_value(value: Value) -> Result<Self, jazz_types::records::Error> {
+    fn from_storage_value(value: Value) -> Result<Self, jazz_types::records::Error> {
         use jazz_types::records::{Error, ValueType};
         let Value::Enum(value) = value else {
             return Err(Error::NonCanonicalRecord);
@@ -615,50 +508,33 @@ pub enum MergeAspect {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct Snapshot {
     /// Node that opened the transaction.
-    pub owner: NodeUuid,
+    pub(crate) owner: NodeUuid,
     /// Contiguous global base visible at open time.
-    pub global_base: GlobalTime,
+    pub(crate) global_base: GlobalTime,
     /// Local base visible at open time.
-    pub local_base: TxTime,
+    pub(crate) local_base: TxTime,
     /// Additional visible transaction dots.
-    pub dots: Vec<TxId>,
-}
-
-impl Snapshot {
-    /// Create a serializable base snapshot.
-    pub fn serializable_base(
-        owner: NodeUuid,
-        global_base: GlobalTime,
-        local_base: TxTime,
-        dots: Vec<TxId>,
-    ) -> Result<Self, &'static str> {
-        Ok(Self {
-            owner,
-            global_base,
-            local_base,
-            dots,
-        })
-    }
+    pub(crate) dots: Vec<TxId>,
 }
 
 /// Point read captured by an open serializable transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct RowRead {
     /// Table read.
-    pub table: String,
+    table: String,
     /// Row read.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Version observed by the read.
-    pub version: TxId,
+    version: TxId,
 }
 
 /// Absent-row read captured by an open serializable transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct AbsentRead {
     /// Table read.
-    pub table: String,
+    table: String,
     /// Row proven absent.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
 }
 
 /// Predicate read captured by an open serializable transaction.
@@ -691,6 +567,7 @@ pub struct PredicateRead {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct AggregateReadResult(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
+#[cfg(test)]
 fn tx_id_from_value(value: Value) -> Result<TxId, &'static str> {
     match value {
         Value::Tuple(values) if values.len() == 2 => {
@@ -785,18 +662,6 @@ mod contribution_tests {
             layer: MergeAspect::Content,
             component: ContributionComponent::Column(format!("{branch}:title")),
         }
-    }
-
-    fn provenance(target: &str, source: ContributionDot) -> ContributionMergeProvenance {
-        ContributionMergeProvenance::canonical(
-            BranchKey::default(),
-            BranchKey::default(),
-            vec![ContributionSubstitution {
-                target: coordinate(target),
-                sources: vec![source],
-            }],
-        )
-        .unwrap()
     }
 
     fn branch_intent(row: u8) -> BranchWriteIntent {
@@ -936,64 +801,6 @@ mod contribution_tests {
         }];
         assert!(malformed_substitution.validate().is_err());
     }
-
-    #[test]
-    fn contribution_dot_closure_prevents_a_b_c_a_echo() {
-        let root = ContributionDot {
-            tx_id: tx(1),
-            coordinate: coordinate("a"),
-        };
-        let b_tx = tx(2);
-        let c_tx = tx(3);
-        let mut index = ContributionSubstitutionIndex::default();
-        index.observe(b_tx, &provenance("b", root.clone())).unwrap();
-        index
-            .observe(
-                c_tx,
-                &provenance(
-                    "c",
-                    ContributionDot {
-                        tx_id: b_tx,
-                        coordinate: coordinate("b"),
-                    },
-                ),
-            )
-            .unwrap();
-
-        let novel = index
-            .novel(
-                [ContributionDot {
-                    tx_id: c_tx,
-                    coordinate: coordinate("c"),
-                }],
-                [root],
-            )
-            .unwrap();
-        assert!(novel.is_empty());
-    }
-
-    #[test]
-    fn contribution_dot_closure_rejects_cycles() {
-        let first = ContributionDot {
-            tx_id: tx(1),
-            coordinate: coordinate("a"),
-        };
-        let second = ContributionDot {
-            tx_id: tx(2),
-            coordinate: coordinate("b"),
-        };
-        let mut index = ContributionSubstitutionIndex::default();
-        index
-            .observe(tx(1), &provenance("a", second.clone()))
-            .unwrap();
-        index
-            .observe(tx(2), &provenance("b", first.clone()))
-            .unwrap();
-        assert_eq!(
-            index.expand([first]),
-            Err("contribution substitution cycle")
-        );
-    }
 }
 
 // Durable record-field encodings for these types. They live beside the types
@@ -1010,10 +817,6 @@ jazz_types::impl_record_field_enum!(DurabilityTier {
     DurabilityTier::Global = 2,
 });
 
-jazz_types::impl_record_field_enum!(DeletionEvent {
-    DeletionEvent::Deleted = 0,
-    DeletionEvent::Restored = 1,
-});
 jazz_types::impl_record_field_enum!(MergeAspect {
     MergeAspect::Content = 0,
     MergeAspect::Deletion = 1,

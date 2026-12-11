@@ -5,8 +5,6 @@
 //! oversized shape registration is rejected before key derivation and is
 //! therefore fatal to the offending peer link. The core owns this contract.
 
-use crate::protocol::VersionRecord;
-
 /// Maximum encoded `WireFrame` bytes accepted before postcard decode.
 ///
 /// Source: twice the 1 MiB scalar-byte payload budget called out by the
@@ -33,21 +31,6 @@ pub const MAX_LOGICAL_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 /// client refuses a larger commit before sending it.
 pub const MAX_UNTRUSTED_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Resource ceiling for one encoded logical-message payload.
-///
-/// The installed LZ4 encoder's worst-case bound is `floor(1.1 * D) + 20`
-/// bytes, and `compress_prepend_size` adds its four-byte decoded-size prefix.
-/// The installed zstd encoder's `ZSTD_compressBound(D)` also fits this
-/// ceiling. The additive/division form avoids an intermediate multiplication
-/// overflow on wasm32.
-pub const MAX_ENCODED_MESSAGE_BYTES: usize =
-    MAX_LOGICAL_MESSAGE_BYTES + MAX_LOGICAL_MESSAGE_BYTES / 10 + 24;
-
-/// Maximum inactivity after the last novel fragment before reassembly expires.
-pub const MAX_FRAGMENT_REASSEMBLY_IDLE_MS: u64 = 30_000;
-/// Maximum total lifetime of an incomplete fragmented message, even with progress.
-pub const MAX_FRAGMENT_REASSEMBLY_AGE_MS: u64 = 5 * 60 * 1_000;
-
 pub use crate::query::policy_limits::{
     MAX_POLICY_EXPRESSION_DEPTH, MAX_POLICY_EXPRESSION_NODES, PolicyExpressionLimitError,
 };
@@ -57,7 +40,7 @@ pub use crate::query::policy_limits::{
 /// This bounds one atomic validation/storage critical section and the number of
 /// authorization decisions charged to one peer turn. It is independent of
 /// encoded byte size and physical framing.
-pub const MAX_COMMIT_UNIT_VERSIONS: usize = 4096;
+const MAX_COMMIT_UNIT_VERSIONS: usize = 4096;
 
 /// Validate raw frame bytes before postcard can allocate from declared lengths.
 pub fn validate_wire_frame_len(len: usize) -> Result<(), String> {
@@ -68,29 +51,6 @@ pub fn validate_wire_frame_len(len: usize) -> Result<(), String> {
 /// semantic decoding.
 pub fn validate_logical_message_len(len: usize) -> Result<(), String> {
     validate_len("logical message payload", len, MAX_LOGICAL_MESSAGE_BYTES)
-}
-
-/// Return a malformed-commit reason when the commit unit exceeds protocol limits.
-pub fn commit_unit_limit_violation(versions: &[VersionRecord]) -> Option<String> {
-    if versions.len() > MAX_COMMIT_UNIT_VERSIONS {
-        return Some(format!(
-            "commit unit version count {} exceeds max {}",
-            versions.len(),
-            MAX_COMMIT_UNIT_VERSIONS
-        ));
-    }
-    // Union cells belong to Core's row images; a commit unit's versions are
-    // authored writes, which carry only their own schema's cells.
-    if let Some(version) = versions
-        .iter()
-        .find(|version| !version.extra_cells().is_empty())
-    {
-        return Some(format!(
-            "row version for table '{}' is an authored write but carries union cells",
-            version.table()
-        ));
-    }
-    None
 }
 
 fn validate_len(label: &str, len: usize, max: usize) -> Result<(), String> {

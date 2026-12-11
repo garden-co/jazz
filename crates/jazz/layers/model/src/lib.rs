@@ -20,7 +20,7 @@
 //! Jazz keep working.
 
 // The layer below, under the paths this crate's code already uses.
-use jazz_types::{account_registry, ids, object, postcard_exact, time};
+use jazz_types::{account_registry, ids, object, time};
 
 /// Public data model: schema builders, values, policies and lenses.
 #[allow(missing_docs)]
