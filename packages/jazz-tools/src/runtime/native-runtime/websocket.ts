@@ -271,6 +271,17 @@ const HEARTBEAT_CONFIRM_MS = 1_000;
  * nothing about the server, so the carrier's deadlines don't count it.
  */
 const SUSPEND_TOLERANCE_MS = 500;
+
+/**
+ * Whether this timer fired late because the process was suspended. A hidden
+ * browser tab's timers are throttled, by up to a minute: lateness there says
+ * nothing, and the carrier keeps its ordinary deadlines.
+ */
+function lateFromSuspension(lateMs: number): boolean {
+  if (lateMs <= SUSPEND_TOLERANCE_MS) return false;
+  const page = (globalThis as { document?: { visibilityState?: string } }).document;
+  return page?.visibilityState !== "hidden";
+}
 /**
  * How long a heartbeat link may have been silent across a suspension. The
  * server sends a heartbeat every 20 s, and the operating system keeps
@@ -754,7 +765,7 @@ export class WebSocketCarrier {
     const check = () => {
       const now = performance.now();
       const late = now - due;
-      const suspended = late > SUSPEND_TOLERANCE_MS;
+      const suspended = lateFromSuspension(late);
       if (suspended) onSuspended(late);
       if (!confirming || suspended) {
         confirming = true;
@@ -817,7 +828,7 @@ export class WebSocketCarrier {
     const now = performance.now();
     // A check that comes late saw this process suspended. A live link has a
     // heartbeat waiting by then, so a shorter silence gives it away.
-    const suspended = now - due > SUSPEND_TOLERANCE_MS;
+    const suspended = lateFromSuspension(now - due);
     if (suspended) this.silenceAfterSuspend = true;
     const limit = this.silenceAfterSuspend ? SUSPENDED_SILENCE_MS : HEARTBEAT_SILENCE_MS;
     const silentFor = now - this.lastInbound;

@@ -1394,6 +1394,64 @@ describe("websocket frame carrier", () => {
       }
     });
 
+    // A hidden tab's timers are throttled, by up to a minute: that lateness
+    // is no suspension, so the ordinary limits apply (a slow link in a
+    // background tab keeps 120 s, an unanswered attempt still ends).
+    it("keeps the ordinary limits in a hidden tab, whose timers fire late", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      vi.stubGlobal("document", { visibilityState: "hidden" });
+      try {
+        const { socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        // Throttled: the next check runs 50 s late, 55 s into the silence.
+        suspendFor(SUSPENDED_SILENCE_MS + 20_000, clock);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([]);
+        expect(socket.closed).toBe(false);
+        // The ordinary limit still applies.
+        await vi.advanceTimersByTimeAsync(HEARTBEAT_SILENCE_MS);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("still ends an unanswered attempt in a hidden tab", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      vi.stubGlobal("document", { visibilityState: "hidden" });
+      try {
+        const { terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        // Every timer fires a throttled minute late.
+        suspendFor(60_000, clock);
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS);
+        suspendFor(60_000, clock);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
     // #6294: `vercel()`'s socket wakes the core before it connects, under a
     // deadline of its own. A wake longer than the handshake timeout gave up
     // attempts that would have connected.
