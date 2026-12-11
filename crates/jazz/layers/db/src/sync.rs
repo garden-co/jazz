@@ -1534,6 +1534,17 @@ impl WireChunk {
 /// flushed once it reaches this, so with one more node at most and the
 /// message's framing it still fits one wire frame.
 const CHUNK_BATCH_BYTES: usize = jazz_protocol::protocol_limits::MAX_WIRE_FRAME_BYTES / 2;
+
+/// A commit's large-value nodes still to push ahead of it. Only their
+/// hashes are held: their bytes are read a batch at a time as the
+/// transport takes them, so a push holds at most a batch in memory
+/// beyond what the transport queued, however large its values.
+struct PushJob {
+    nodes: VecDeque<crate::large::PlannedNode>,
+    /// A batch read but refused by a full queue: it goes first, before
+    /// more is read.
+    ready: Option<SyncMessage>,
+}
 /// The most node bytes one range pull is answered with: a read past them
 /// pulls again for the rest.
 const PULL_BYTES: usize = 4 << 20;
@@ -3019,6 +3030,11 @@ pub(crate) struct Client {
     parked_advice: HashMap<u64, ParkedAdvice>,
     /// Nodes pushed for each unsettled commit.
     pushed: HashMap<u64, Vec<jazz_types::large_values::ContentHash>>,
+    /// Commits whose large-value nodes are still going out ahead of them,
+    /// read from the store a batch at a time as the transport takes them
+    /// ([`Store::push_ahead`]). The commit waits in the outbox behind
+    /// its push; a new link plans it again.
+    pushing: HashMap<TxId, PushJob>,
     /// Chunks arrived this tick: results waiting for them run again.
     arrived: bool,
     /// As a relay: sessions' one-shot reads asked of the upstream, served
@@ -8346,10 +8362,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// (SPEC 19.4). `None` when this replica must first fetch nodes it
     /// lacks (a value copied from a row it holds only partly): they are
     /// asked for, and the commit waits.
+    #[allow(clippy::type_complexity)]
     async fn pushes_for(
         &self,
         commit: &SyncMessage,
-    ) -> Result<Option<(Vec<jazz_types::large_values::ContentHash>, Vec<SyncMessage>)>, Error> {
+    ) -> Result<
+        Option<(
+            Vec<jazz_types::large_values::ContentHash>,
+            Vec<crate::large::PlannedNode>,
+        )>,
+        Error,
+    > {
         let SyncMessage::Commit { ops, .. } = commit else {
             return Ok(Some((Vec::new(), Vec::new())));
         };
@@ -8361,9 +8384,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         let mut hashes = Vec::new();
-        let mut batches = Vec::new();
-        let mut batch = Vec::new();
-        let mut size = 0;
+        let mut planned = Vec::new();
         let mut absent = Vec::new();
         for op in ops {
             // An upsert's created cells (the defaults it fills in when it
@@ -8401,27 +8422,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 named = self.large_roots(table, &image).await?;
             }
             for value in &values {
-                let nodes =
-                    match crate::large::to_push(&self.conn, &self.chunks, value, &named).await? {
-                        Ok(nodes) => nodes,
-                        Err(missing) => {
-                            absent.extend(missing);
-                            continue;
-                        }
-                    };
-                for (request, bytes) in nodes {
-                    hashes.push(jazz_types::large_values::ContentHash(request.object_hash));
-                    size += bytes.len();
-                    batch.push(WireChunk {
-                        hash: request.object_hash,
-                        bytes,
-                    });
-                    if size >= CHUNK_BATCH_BYTES {
-                        batches.push(SyncMessage::PushChunks {
-                            nodes: std::mem::take(&mut batch),
-                        });
-                        size = 0;
+                let nodes = match crate::large::push_plan(&self.conn, value, &named).await? {
+                    Ok(nodes) => nodes,
+                    Err(missing) => {
+                        absent.extend(missing);
+                        continue;
                     }
+                };
+                for node in nodes {
+                    hashes.push(jazz_types::large_values::ContentHash(
+                        node.request.object_hash,
+                    ));
+                    planned.push(node);
                 }
             }
         }
@@ -8430,10 +8442,82 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             client.port.queues.wanted.borrow_mut().extend(absent);
             return Ok(None);
         }
-        if !batch.is_empty() {
-            batches.push(SyncMessage::PushChunks { nodes: batch });
+        Ok(Some((hashes, planned)))
+    }
+
+    /// Send what is left of commit `id`'s push ahead of it, a batch at a
+    /// time, reading each batch's nodes only as the transport takes it.
+    /// `false` while some is left: the transport's queue is full, or a
+    /// node must reach this store first (it is asked for). The commit then
+    /// waits, and so does what follows it.
+    async fn push_ahead(
+        &self,
+        id: &TxId,
+        transport: &Rc<RefCell<Box<dyn Transport>>>,
+    ) -> Result<bool, Error> {
+        loop {
+            let Some(mut job) = self.client_mut().expect("client").pushing.remove(id) else {
+                return Ok(true);
+            };
+            let batch = match job.ready.take() {
+                Some(batch) => batch,
+                None => {
+                    let mut nodes = Vec::new();
+                    let mut size = 0;
+                    let mut stalled = false;
+                    while size < CHUNK_BATCH_BYTES
+                        && let Some(node) = job.nodes.front()
+                    {
+                        let request = node.request.clone();
+                        match crate::large::push_bytes(&self.conn, &self.chunks, &request).await? {
+                            crate::large::PushBytes::Bytes(bytes) => {
+                                size += bytes.len();
+                                nodes.push(WireChunk {
+                                    hash: request.object_hash,
+                                    bytes,
+                                });
+                                job.nodes.pop_front();
+                            }
+                            crate::large::PushBytes::Absent => {
+                                let client = self.client().expect("client");
+                                client.port.queues.wanted.borrow_mut().insert(request);
+                                stalled = true;
+                                break;
+                            }
+                            // Its chunk store's fetch wakes a later tick.
+                            crate::large::PushBytes::Fetching => {
+                                stalled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if nodes.is_empty() {
+                        if job.nodes.is_empty() {
+                            return Ok(true);
+                        }
+                        debug_assert!(stalled);
+                        self.client_mut().expect("client").pushing.insert(*id, job);
+                        return Ok(false);
+                    }
+                    SyncMessage::PushChunks { nodes }
+                }
+            };
+            match transport.borrow_mut().send(batch.clone()) {
+                Ok(()) => {
+                    log_message("client→upstream", &batch);
+                    if job.nodes.is_empty() {
+                        return Ok(true);
+                    }
+                    self.client_mut().expect("client").pushing.insert(*id, job);
+                }
+                Err(TransportError::Backpressure) => {
+                    job.ready = Some(batch);
+                    self.client_mut().expect("client").pushing.insert(*id, job);
+                    return Ok(false);
+                }
+                Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
+            }
         }
-        Ok(Some((hashes, batches)))
     }
 
     /// Record the version each chunked value of a received image
@@ -10550,6 +10634,7 @@ impl Client {
             #[cfg(feature = "e2ee-client")]
             parked_advice: HashMap::new(),
             pushed: HashMap::new(),
+            pushing: HashMap::new(),
             arrived: false,
             relayed_fetches: Vec::new(),
             relay_ready: false,
@@ -10692,6 +10777,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .collect();
             // Commits, their chunk pushes and chunk requests a full queue held
             // back are sent again below from what is still owed.
+            client.pushing.clear();
             client.port.queues.outbox.borrow_mut().retain(|m| {
                 !matches!(
                     m,
@@ -13713,7 +13799,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         let waiting = commits.split_off(pushes.len());
         let trusted = inner.identity.author == AuthorSubject::SYSTEM;
-        let client = &mut *inner.client_mut().expect("client");
+        let mut client_ref = inner.client_mut().expect("client");
+        let client = &mut *client_ref;
         if !hold {
             client.port.queues.unsent.replace(waiting);
         }
@@ -13835,14 +13922,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // version wrote it, so no version travels with it. One naming
         // what the server does not hold was written under a version it
         // never deployed, and is refused (INV-SYNC-52).
-        for (commit, (hashes, batches)) in commits.into_iter().zip(pushes) {
-            if let SyncMessage::Commit { id, .. } = &commit
-                && let Some(tx) = client.local_tx(id)
-                && !hashes.is_empty()
-            {
-                client.pushed.insert(tx, hashes);
+        for (commit, (hashes, nodes)) in commits.into_iter().zip(pushes) {
+            if let SyncMessage::Commit { id, .. } = &commit {
+                if let Some(tx) = client.local_tx(id)
+                    && !hashes.is_empty()
+                {
+                    client.pushed.insert(tx, hashes);
+                }
+                if !nodes.is_empty() {
+                    client.pushing.insert(
+                        *id,
+                        PushJob {
+                            nodes: nodes.into(),
+                            ready: None,
+                        },
+                    );
+                }
             }
-            out.extend(batches);
             out.push(commit);
         }
         if hold {
@@ -13857,11 +13953,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(());
         };
         let connection = client.connection;
+        // A commit's push reads the store as it goes: no borrow of the
+        // client is held across it.
+        drop(client_ref);
         let mut out = out.into_iter();
         while let Some(message) = out.next() {
-            if !client.port.connected() {
+            if !inner.client().expect("client").port.connected() {
                 return Ok(());
             }
+            // A commit's large-value nodes go out ahead of it. While some
+            // are left, the commit and what follows it wait in the outbox
+            // for the flush the queue's drain (or the node's arrival)
+            // wakes.
+            if let SyncMessage::Commit { id, .. } = &message
+                && !inner.push_ahead(id, &transport).await?
+            {
+                let client = inner.client().expect("client");
+                let mut held: Vec<SyncMessage> = std::iter::once(message).chain(out).collect();
+                held.append(&mut client.port.queues.outbox.borrow_mut());
+                client.port.queues.outbox.replace(held);
+                break;
+            }
+            let client = &mut *inner.client_mut().expect("client");
             match transport.borrow_mut().send(message.clone()) {
                 Ok(()) => {
                     log_message("client→upstream", &message);
@@ -13886,6 +13999,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // With nothing new to send, the rest of a split message still goes
         // out as the queue drains.
+        let client = inner.client().expect("client");
         if !client.port.connected() {
             return Ok(());
         }

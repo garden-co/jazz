@@ -4482,3 +4482,118 @@ fn an_uploaded_bytes_value_that_does_not_prove_its_tree_is_refused() {
         );
     }
 }
+
+/// A duplex whose queue up to the server takes at most `cap` messages:
+/// past that it refuses with `Backpressure`, as a full socket does.
+struct Bounded {
+    out: Wire,
+    inbound: Wire,
+    cap: usize,
+    features: jazz::wire::WireFeatures,
+}
+
+impl Transport for Bounded {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if self.out.borrow().len() >= self.cap {
+            return Err(TransportError::Backpressure);
+        }
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.features
+    }
+}
+
+/// Connect `client` to `server` over a [`Bounded`] link of `cap`
+/// messages each way, both negotiating `features`.
+fn connect_bounded(
+    server: &Db,
+    client: &Db,
+    identity: AuthorSubject,
+    cap: usize,
+    features: jazz::wire::WireFeatures,
+) -> (Wire, Wire) {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let _ = block_on(client.connect_upstream(Box::new(Bounded {
+        out: up.clone(),
+        inbound: down.clone(),
+        cap,
+        features,
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Bounded {
+                out: down.clone(),
+                inbound: up.clone(),
+                cap: usize::MAX,
+                features,
+            }),
+            identity,
+        )
+        .unwrap();
+    (up, down)
+}
+
+/// A value's nodes are read a batch at a time as the link takes them: a
+/// full queue holds at most what it took, and the commit follows its
+/// last batch.
+#[test]
+fn a_large_push_reads_its_nodes_only_as_the_link_takes_them() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (up, _down) = connect_bounded(&server, &alice, user(1), 2, jazz::wire::FEATURE_NONE);
+    let blob = text(11, 8 << 20).into_bytes();
+    insert(
+        &alice,
+        "docs",
+        1,
+        vec![
+            ("body", Value::String(String::new())),
+            ("blob", Value::Bytes(blob.clone())),
+        ],
+    );
+    let mut kinds = Vec::new();
+    let mut ticks = 0;
+    loop {
+        block_on(alice.tick()).unwrap();
+        assert!(
+            up.borrow().len() <= 2,
+            "the link took no more than it holds"
+        );
+        let sent: Vec<SyncMessage> = up.borrow().iter().cloned().collect();
+        kinds.extend(sent.iter().map(SyncMessage::kind));
+        block_on(server.tick()).unwrap();
+        ticks += 1;
+        if local_cell(&server, "docs", 1, "blob").unwrap().is_some() || ticks > 64 {
+            break;
+        }
+    }
+    assert_eq!(
+        local_cell(&server, "docs", 1, "blob").unwrap(),
+        Some(Value::Bytes(blob))
+    );
+    let pushes = kinds.iter().filter(|kind| **kind == "PushChunks").count();
+    assert!(
+        pushes >= 8,
+        "8 MiB goes in batches of a frame's half: {kinds:?}"
+    );
+    let commit = kinds
+        .iter()
+        .position(|kind| *kind == "Commit")
+        .expect("a commit");
+    assert!(
+        kinds[..commit]
+            .iter()
+            .filter(|kind| **kind == "PushChunks")
+            .count()
+            == pushes,
+        "every batch precedes the commit: {kinds:?}"
+    );
+}

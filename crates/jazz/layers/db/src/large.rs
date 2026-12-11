@@ -2013,52 +2013,116 @@ async fn held_bytes<Driver: SqlConnection + Send>(
     }
 }
 
-/// The nodes of `value` to push for a commit: all but those under the
-/// trees of `named` (roots of the settled version the commit names as its
-/// source), which the upstream counts as the writer's (SPEC 19.4). A
-/// node held by the upstream for others proves nothing, so nothing else
-/// is skipped. `Err` lists the nodes this replica must fetch first.
-pub(crate) async fn to_push<Driver: SqlConnection + Send>(
+/// One node of a push plan ([`push_plan`]): its bytes are read only as it
+/// goes out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedNode {
+    pub(crate) request: ChunkRequest,
+    /// Its encoded bytes; for a leaf whose bytes moved to the chunk store,
+    /// the logical bytes its parent counts for it, which differ from the
+    /// encoded length by the leaf's few header bytes. Progress counts in
+    /// these.
+    pub(crate) size: u64,
+}
+
+/// The nodes of `value` to push for a commit, without their bytes: all
+/// but those under the trees of `named` (roots of the settled version the
+/// commit names as its source), which the upstream counts as the writer's
+/// (SPEC 19.4). A node held by the upstream for others proves nothing, so
+/// nothing else is skipped. `Err` lists the nodes this replica must fetch
+/// first.
+///
+/// Only branches are read (they name their children); a leaf is sized
+/// from its stored row, so planning a value costs its branch bytes, not
+/// its leaves'. The leaves are read a batch at a time as the transport
+/// takes them ([`push_bytes`]).
+pub(crate) async fn push_plan<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
-    chunks: &Chunks,
     value: &LargeValueRef,
     named: &BTreeSet<[u8; 32]>,
-) -> Result<Result<Vec<(ChunkRequest, Vec<u8>)>, Vec<ChunkRequest>>, Error> {
+) -> Result<Result<Vec<PlannedNode>, Vec<ChunkRequest>>, Error> {
     let covered = named_nodes(conn, named).await?;
     let mut out = Vec::new();
     let mut absent = Vec::new();
-    let mut stack = vec![request_of(&value.root)];
+    let mut stack = vec![(request_of(&value.root), value.byte_length)];
     let mut seen = BTreeSet::new();
-    while let Some(request) = stack.pop() {
+    while let Some((request, logical)) = stack.pop() {
         if covered.contains(&request.object_hash) || !seen.insert(request.object_hash) {
             continue;
         }
-        let bytes = match stored_bytes(conn, chunks, &request).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                absent.push(request);
-                continue;
+        let found: Option<(i64, bool)> = (async {
+            let mut statement = conn.prepare(
+                "SELECT length(bytes), EXISTS (SELECT 1 FROM _jazz_lv_edge WHERE parent = n.hash) \
+                 FROM _jazz_lv_node n WHERE hash = ?1",
+                true,
+            )?;
+            {
+                statement
+                    .query_row([request.object_hash.as_slice()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .await
+                    .optional()
             }
-            // In the chunk store: a fetch is under way.
-            Err(error) if is_missing(&error) => {
-                absent.push(request);
-                continue;
-            }
-            Err(error) => return Err(error),
+        })
+        .await
+        .map_err(storage)?;
+        let Some((length, branch)) = found else {
+            absent.push(request);
+            continue;
         };
-        // Stored nodes were verified on the way in.
-        if let ChunkNode::Branch { children, .. } =
-            lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
-        {
-            stack.extend(children.iter().map(|child| request_of(&child.node_ref)));
+        let size = match u64::try_from(length) {
+            Ok(0) | Err(_) => logical,
+            Ok(length) => length,
+        };
+        if branch {
+            // A branch's bytes stay in this store; stored nodes were
+            // verified on the way in.
+            let Some(bytes) = node(conn, &request.object_hash).await? else {
+                absent.push(request);
+                continue;
+            };
+            if let ChunkNode::Branch { children, .. } =
+                lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
+            {
+                stack.extend(
+                    children
+                        .iter()
+                        .map(|child| (request_of(&child.node_ref), child.metrics.byte_length)),
+                );
+            }
         }
-        out.push((request, bytes));
+        out.push(PlannedNode { request, size });
     }
     Ok(if absent.is_empty() {
         Ok(out)
     } else {
         Err(absent)
     })
+}
+
+/// What [`push_bytes`] finds of a planned node.
+pub(crate) enum PushBytes {
+    Bytes(Vec<u8>),
+    /// This store no longer holds it: it must be fetched first.
+    Absent,
+    /// Only a chunk store holds it, and answers asynchronously: the read
+    /// is demand for its next fetch.
+    Fetching,
+}
+
+/// A planned node's bytes, to push now.
+pub(crate) async fn push_bytes<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    chunks: &Chunks,
+    request: &ChunkRequest,
+) -> Result<PushBytes, Error> {
+    match stored_bytes(conn, chunks, request).await {
+        Ok(Some(bytes)) => Ok(PushBytes::Bytes(bytes)),
+        Ok(None) => Ok(PushBytes::Absent),
+        Err(error) if is_missing(&error) => Ok(PushBytes::Fetching),
+        Err(error) => Err(error),
+    }
 }
 
 /// The upstream accepted (or finally refused) the commit these nodes were
