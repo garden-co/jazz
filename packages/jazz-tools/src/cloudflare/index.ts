@@ -25,7 +25,12 @@
 import { createJazzCore, type JazzCoreEnv } from "jazz-wasm/durable-object";
 
 // Through the workerd entry, which installs jazz-wasm as the backend engine.
-import { jazzBackend, routeToJazzBackend, type JazzBackendApp } from "../backend/workerd.js";
+import {
+  jazzBackend,
+  routeToJazzBackend,
+  type JazzBackendApp,
+  type JazzBackendOptions,
+} from "../backend/workerd.js";
 
 export type { JazzBackendApp };
 
@@ -51,14 +56,18 @@ export interface JazzWorker<Env extends JazzWorkerEnv> {
  * every request outside the Jazz's `/jazz`). Export the result as the
  * Worker's default, and its `JazzCore` and `JazzBackend` under those names:
  * a renamed class is a new, empty app.
+ *
+ * `options` are the core's (`blobs`), plus `idleCloseSeconds`: how long the
+ * backend object stays idle before it closes its Jazz (see `jazzBackend`).
  */
 export function jazzWorker<Env extends JazzWorkerEnv>(
   make: (env: Env) => JazzBackendApp,
-  options: Parameters<typeof createJazzCore<Env>>[0],
+  options: Parameters<typeof createJazzCore<Env>>[0] & JazzBackendOptions,
 ): JazzWorker<Env> {
+  const { idleCloseSeconds, ...core } = options ?? ({} as typeof options);
   return {
     fetch: (request, env) => routeToJazzBackend(request, env),
-    JazzCore: createJazzCore<Env>(options),
-    JazzBackend: jazzBackend(make),
+    JazzCore: createJazzCore<Env>(core as Parameters<typeof createJazzCore<Env>>[0]),
+    JazzBackend: jazzBackend(make, { idleCloseSeconds }),
   };
 }
