@@ -2598,6 +2598,81 @@ impl JazzClient {
         self.shared.db.upload_status()
     }
 
+    /// The id this client's commit `seq` goes by.
+    fn transaction_of(&self, seq: u64) -> TransactionId {
+        TransactionId::from_committed_tx(TxId {
+            time: crate::time::TxTime(seq),
+            node: self.shared.identity.node,
+        })
+    }
+
+    /// How far the upload of a transaction's large values has got: bytes
+    /// and a coarse state (SPEC 19.12). `None` for a transaction without
+    /// large values, or one that finished long enough ago to be forgotten.
+    pub fn transfer_progress(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<crate::db::TransferProgress>> {
+        let seq = self.committed_seq(transaction_id)?;
+        Ok(self.shared.db.transfer_progress(seq))
+    }
+
+    /// Every upload under way, and the few that finished last, oldest
+    /// first.
+    pub fn transfers(&self) -> Vec<(TransactionId, crate::db::TransferProgress)> {
+        self.shared
+            .db
+            .transfers()
+            .into_iter()
+            .map(|transfer| (self.transaction_of(transfer.tx), transfer.progress))
+            .collect()
+    }
+
+    /// Call `listener` with the uploads whose progress changed: each change
+    /// of state at once, progress within a state at most every 100 ms.
+    pub fn subscribe_transfers(
+        &self,
+        mut listener: impl FnMut(&[(TransactionId, crate::db::TransferProgress)]) + 'static,
+    ) -> crate::db::TransferSubscription {
+        let node = self.shared.identity.node;
+        self.shared
+            .db
+            .subscribe_transfers(Box::new(move |transfers: &[crate::db::Transfer]| {
+                let named: Vec<_> = transfers
+                    .iter()
+                    .map(|transfer| {
+                        (
+                            TransactionId::from_committed_tx(TxId {
+                                time: crate::time::TxTime(transfer.tx),
+                                node,
+                            }),
+                            transfer.progress,
+                        )
+                    })
+                    .collect();
+                listener(&named);
+            }))
+    }
+
+    /// Stop a [`JazzClient::subscribe_transfers`] listener.
+    pub fn unsubscribe_transfers(&self, subscription: crate::db::TransferSubscription) {
+        self.shared.db.unsubscribe_transfers(subscription);
+    }
+
+    /// How much of the value `column` of `row` this replica holds, as a
+    /// download's progress (SPEC 19.12); `None` for a value held inline.
+    pub async fn download_progress(
+        &self,
+        table: &str,
+        row: crate::ids::RowUuid,
+        column: &str,
+    ) -> Result<Option<crate::db::TransferProgress>> {
+        self.db()?
+            .download_progress(table, row, column)
+            .await
+            .map_err(|error| JazzError::Query(error.to_string()))
+    }
+
     /// Why the database stopped the upstream link on its own, until a new
     /// link is admitted: [`crate::db::ErrorCode::AuthorityChanged`] when the
     /// server serves another history than this store (its store was

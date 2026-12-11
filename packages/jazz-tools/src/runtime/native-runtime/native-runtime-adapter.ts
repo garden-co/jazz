@@ -38,6 +38,8 @@ import {
   sameUploadStatus,
   type LinkFailure,
   type LinkStatus,
+  type Transfer,
+  type TransferProgress,
   type UploadStatus,
 } from "../sync-status.js";
 import type {
@@ -388,6 +390,11 @@ type NativeDb = {
   /** How many local commits still wait for the server's verdict. */
   /** This store's uploads; see {@link UploadStatus}. */
   uploadStatus?(): UploadStatus;
+  /** Every upload of large values under way, and the few that finished last. */
+  transfers?(): Transfer[];
+  /** Call `callback` with the uploads whose progress changed; returns an id. */
+  subscribeTransfers?(callback: (transfers: Transfer[]) => void): number;
+  unsubscribeTransfers?(id: number): void;
   /** Ids of `table`'s rows with an undecided write; `null` when the host cannot tell. */
   pendingUploadRows?(table: string): string[] | null;
   /**
@@ -677,6 +684,8 @@ type Write = {
   readonly rowId: Uint8Array;
   wait(tier: string, observeOnly?: boolean): Promise<void>;
   writeState(): unknown;
+  /** How far its upload of large values has got; `null` without them. */
+  progress?(): TransferProgress | null;
   close?(): boolean;
 };
 
@@ -2192,6 +2201,36 @@ export class NativeRuntimeAdapter implements Runtime {
     if (this !== this.ownerRuntime) return this.ownerRuntime.uploadStatus();
     if (this.closed) return NO_UPLOADS;
     return this.db?.uploadStatus?.() ?? NO_UPLOADS;
+  }
+
+  /** How far a write's upload of large values has got; see {@link Runtime}. */
+  transferProgress(txId: TxId): TransferProgress | null {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.transferProgress(txId);
+    if (this.closed) return null;
+    return this.writes.get(txId)?.progress?.() ?? null;
+  }
+
+  /** Every upload under way, and the few that finished last; see {@link Runtime}. */
+  transfers(): Transfer[] {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.transfers();
+    if (this.closed) return [];
+    return this.db?.transfers?.() ?? [];
+  }
+
+  /** Call `listener` with the uploads whose progress changed; see {@link Runtime}. */
+  subscribeTransfers(listener: (transfers: Transfer[]) => void): () => void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.subscribeTransfers(listener);
+    const db = this.db;
+    if (this.closed || !db?.subscribeTransfers) return () => undefined;
+    const id = db.subscribeTransfers((transfers) => {
+      if (!this.closed) listener(transfers);
+    });
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      if (!this.closed) db.unsubscribeTransfers?.(id);
+    };
   }
 
   /** Ids of `table`'s rows with a write the server has not decided yet; see {@link Runtime}. */

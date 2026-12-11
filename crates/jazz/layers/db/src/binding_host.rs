@@ -1054,6 +1054,11 @@ struct WriteResultPayload {
     tx_id: TxId,
 }
 
+/// The id a binding's write carries for local commit `seq` of `node`.
+fn transfer_tx_id(node: NodeUuid, seq: u64) -> String {
+    TransactionId::from_committed_tx(TxId::new(TxTime(seq), node)).to_string()
+}
+
 /// A committed write as a binding returns it.
 #[derive(Clone, Debug)]
 pub struct Write {
@@ -2164,6 +2169,65 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     /// See [`crate::db::Db::upload_status`].
     pub fn upload_status(&self) -> crate::db::UploadStatus {
         self.db.upload_status()
+    }
+
+    /// How far `write`'s upload of large values has got
+    /// ([`crate::db::Db::transfer_progress`]); `None` for a write without
+    /// them, or one from another database node.
+    pub fn transfer_progress(&self, write: &Write) -> Option<crate::db::TransferProgress> {
+        if self.node != write.node {
+            return None;
+        }
+        self.db.transfer_progress(write.seq)
+    }
+
+    /// Every upload under way and the few that finished last, as
+    /// `(txId, progress)` with the id the binding's writes carry.
+    pub fn transfers(&self) -> Vec<(String, crate::db::TransferProgress)> {
+        let node = self.node;
+        self.db
+            .transfers()
+            .into_iter()
+            .map(|transfer| (transfer_tx_id(node, transfer.tx), transfer.progress))
+            .collect()
+    }
+
+    /// Call `listener` with `(txId, progress)` of each upload whose
+    /// progress changed ([`crate::db::Db::subscribe_transfers`]).
+    pub fn subscribe_transfers(
+        &self,
+        mut listener: impl FnMut(Vec<(String, crate::db::TransferProgress)>) + 'static,
+    ) -> crate::db::TransferSubscription {
+        let node = self.node;
+        self.db
+            .subscribe_transfers(Box::new(move |transfers: &[crate::db::Transfer]| {
+                listener(
+                    transfers
+                        .iter()
+                        .map(|transfer| (transfer_tx_id(node, transfer.tx), transfer.progress))
+                        .collect(),
+                );
+            }))
+    }
+
+    /// Stop a [`Binding::subscribe_transfers`] listener.
+    pub fn unsubscribe_transfers(&self, subscription: crate::db::TransferSubscription) {
+        self.db.unsubscribe_transfers(subscription);
+    }
+
+    /// See [`crate::db::Db::download_progress`]; `row` is the row id's 16
+    /// bytes.
+    pub fn download_progress(
+        &self,
+        table: String,
+        row: &[u8],
+        column: String,
+    ) -> HostResult<HostFuture<Option<crate::db::TransferProgress>>> {
+        let row = row_uuid(row)?;
+        let db = self.db.clone();
+        Ok(Box::pin(async move {
+            Ok(db.download_progress(&table, row, &column).await?)
+        }))
     }
 
     /// See [`crate::db::Db::pending_upload_rows`].

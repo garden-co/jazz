@@ -1692,7 +1692,7 @@ pub(crate) struct TransferListeners {
 /// A [`Db::subscribe_transfers`] registration; pass it to
 /// [`Db::unsubscribe_transfers`] to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TransferSubscription(u64);
+pub struct TransferSubscription(pub u64);
 
 /// Finished uploads kept for [`Db::transfer_progress`] after they were
 /// reported.

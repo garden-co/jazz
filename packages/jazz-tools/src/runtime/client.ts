@@ -25,7 +25,13 @@ import { getTrustedReservedSession, setTrustedReservedSession } from "./db-inter
 import { authFailureReasonOf, isRenewableAuthFailure } from "./auth-state.js";
 import { httpUrlToWs } from "./url.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
-import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
+import type {
+  LinkFailure,
+  LinkStatus,
+  Transfer,
+  TransferProgress,
+  UploadStatus,
+} from "./sync-status.js";
 import { toError } from "./util.js";
 import { parseUuidBytes } from "./hex.js";
 import { cloneRowData } from "./structural-values.js";
@@ -228,6 +234,12 @@ export interface Runtime {
   upstreamLinkStatus?(): LinkStatus;
   /** @internal This client's uploads: pending, since when, and refusals. */
   uploadStatus?(): UploadStatus;
+  /** @internal How far a write's upload of large values has got; `null` without them. */
+  transferProgress?(txId: TxId): TransferProgress | null;
+  /** @internal Every upload under way, and the few that finished last. */
+  transfers?(): Transfer[];
+  /** @internal Call `listener` with the uploads whose progress changed. */
+  subscribeTransfers?(listener: (transfers: Transfer[]) => void): () => void;
   /**
    * @internal Ids of `table`'s rows with a write the server has not decided
    * yet, sorted; `null` when this runtime cannot tell.
@@ -1110,6 +1122,44 @@ export class WriteHandle<T = void, WaitResult = void> {
    * or a {@link WriteWaitTimeoutError} once `timeoutMs` passes. Without
    * `timeoutMs`, a Global wait lasts through network outages and reconnects.
    */
+  /**
+   * Follow the upload of this write's large values (a file or long text
+   * column): `listener` gets its progress now, if the write has any, and
+   * each time it changes, until `done` or `failed`.
+   *
+   * ```ts
+   * const handle = await db.insertStreaming(app.files, { name, body: file.stream() });
+   * const stop = handle.onProgress(({ doneBytes, totalBytes }) => setBar(doneBytes / totalBytes));
+   * await handle.wait({ tier: "global" });
+   * stop();
+   * ```
+   *
+   * @returns a callback that stops listening
+   */
+  onProgress(listener: (progress: TransferProgress) => void): () => void {
+    let stop: (() => void) | undefined;
+    let stopped = false;
+    void this.txId.then(
+      (txId) => {
+        if (stopped) return;
+        stop = this.#client.onTransferProgress(txId, listener);
+      },
+      () => undefined,
+    );
+    return () => {
+      stopped = true;
+      stop?.();
+    };
+  }
+
+  /**
+   * How far the upload of this write's large values has got, or `null` for a
+   * write without them (or before its transaction id is known).
+   */
+  async progress(): Promise<TransferProgress | null> {
+    return this.#client.transferProgress(await this.txId);
+  }
+
   async wait(options: WriteWaitOptions): Promise<WaitResult> {
     const tier = resolveWriteWaitTier(options.tier);
     validateWriteWaitTimeout(options.timeoutMs);
@@ -2653,6 +2703,45 @@ export class JazzClient {
   /** @internal Connection managers use this to attach native peer transports. */
   getRuntime(): Runtime {
     return this.runtime;
+  }
+
+  /** @internal How far a write's upload of large values has got. */
+  transferProgress(txId: TxId): TransferProgress | null {
+    return this.runtime.transferProgress?.(txId) ?? null;
+  }
+
+  /** @internal Every upload under way, and the few that finished last. */
+  transfers(): Transfer[] {
+    return this.runtime.transfers?.() ?? [];
+  }
+
+  /** @internal Call `listener` with the uploads whose progress changed. */
+  subscribeTransfers(listener: (transfers: Transfer[]) => void): () => void {
+    return this.runtime.subscribeTransfers?.(listener) ?? (() => undefined);
+  }
+
+  /** @internal Follow one write's upload until it is done or failed. */
+  onTransferProgress(txId: TxId, listener: (progress: TransferProgress) => void): () => void {
+    let finished = false;
+    const deliver = (progress: TransferProgress) => {
+      if (finished) return;
+      if (progress.state === "done" || progress.state === "failed") finished = true;
+      listener(progress);
+      if (finished) stop();
+    };
+    const stop = this.subscribeTransfers((transfers) => {
+      for (const transfer of transfers) {
+        if (transfer.txId !== txId) continue;
+        const { totalBytes, doneBytes, state } = transfer;
+        deliver({ totalBytes, doneBytes, state });
+      }
+    });
+    const now = this.transferProgress(txId);
+    if (now) deliver(now);
+    return () => {
+      finished = true;
+      stop();
+    };
   }
 
   async waitForTransaction(

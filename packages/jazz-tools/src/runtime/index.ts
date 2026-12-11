@@ -77,6 +77,8 @@ export type {
   OfflineReason,
   SyncError,
   SyncStatus,
+  Transfer,
+  TransferProgress,
 } from "./sync-status.js";
 export type { JazzPageHandle, PageDbInfo } from "./page-handle.js";
 export {

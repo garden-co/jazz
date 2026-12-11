@@ -134,6 +134,32 @@ export interface UploadStatus {
   pendingRevision: number;
 }
 
+/**
+ * How far a transfer of large values (a file, a long text) has got: bytes
+ * and a coarse state, nothing finer (SPEC 19.12).
+ *
+ * - `staging`: committed here; its upload has not started on this link yet.
+ * - `waiting`: offline, or waiting to try again.
+ * - `transferring`: going up, or waiting for the server's verdict.
+ * - `done`: the write was accepted with its values.
+ * - `failed`: the write was refused.
+ *
+ * For an upload, `doneBytes` counts what the server stored (through any
+ * worker or relay on the way). `totalBytes` is the values' length until the
+ * upload starts, then the bytes it sends.
+ */
+export interface TransferProgress {
+  totalBytes: number;
+  doneBytes: number;
+  state: "staging" | "waiting" | "transferring" | "done" | "failed";
+}
+
+/** One write's upload, as `db.transfers` lists it. */
+export interface Transfer extends TransferProgress {
+  /** The write's transaction id, as its handle's `txId` resolves to. */
+  txId: string;
+}
+
 /** @internal The upload status of a client that has uploaded nothing. */
 export const NO_UPLOADS: UploadStatus = Object.freeze({
   pending: 0,
