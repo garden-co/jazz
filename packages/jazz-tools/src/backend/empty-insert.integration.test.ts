@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { createJazzClient, type BackendClientSession } from "./index.js";
 import {
   deploy,
   startLocalJazzServer,
@@ -17,16 +18,21 @@ describe("inserting with every optional column omitted through the native backen
       },
     });
     const server = await startLocalJazzServer({ appId: randomUUID(), inMemory: true });
-    // Each session is an app's own Jazz (createJazz) in front of the core.
+    // Each session is a client of an app's own Jazz (createJazz) in front of the core.
     const sessions: TestJazz[] = [];
+    const clients: BackendClientSession[] = [];
     const openSession = async () => {
-      const session = await startTestJazz({
-        app,
-        permissions: { format: 1, tables: {} },
-        core: server,
-      });
+      const permissions = { format: 1, tables: {} };
+      const session = await startTestJazz({ app, permissions, core: server });
       sessions.push(session);
-      return session.jazz.db;
+      const client = await createJazzClient({
+        app,
+        permissions,
+        jazz: session.jazz,
+        driver: { type: "memory" },
+      });
+      clients.push(client);
+      return client.db;
     };
     try {
       await deploy({
@@ -57,6 +63,7 @@ describe("inserting with every optional column omitted through the native backen
         { id: note.id, label: "set", rank: null },
       ]);
     } finally {
+      for (const client of clients) await client.close();
       for (const session of sessions) await session.stop();
       await server.stop();
     }

@@ -16,64 +16,83 @@ sign-in or sign-out, call `refresh()` from `useJazzSession()` and the session fo
 sign-out on the server or changed claims apply without client code. See
 [How Auth Works in Jazz](/docs/setup/auth/backend#in-the-browser).
 
-## Trusted backend use
+## Read and write from your backend
 
-`jazz.db` acts with backend authority: it sees and writes everything, so check access in your own
+`createJazz` serves Jazz's routes and decides who each request is. To read and write from your own
+code, open a client of it with `createJazzClient`. It reaches the Jazz in the same process, so it
+needs no URL or credential. Open one per process, on first use, so a module that only imports
+`jazz.server.ts` (a Next build worker, say) opens nothing:
+
+```ts title="jazz.server.ts"
+import { createJazzClient, type BackendClientSession } from "jazz-tools/backend";
+
+let client: Promise<BackendClientSession> | undefined;
+
+/** Your backend's client of `jazz`, opened once. */
+export function jazzClient(): Promise<BackendClientSession> {
+  client ??= createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }).catch(
+    (error: unknown) => {
+      client = undefined; // let the next call try again
+      throw error;
+    },
+  );
+  return client;
+}
+```
+
+Close it before Jazz when the process stops: `await (await jazzClient()).close()`, then
+`await jazz.close()`.
+
+### Trusted backend use
+
+`client.db` acts with backend authority: it sees and writes everything, so check access in your own
 code first. Use it for system work: jobs, webhooks, migrations, admin routes.
 
 ```ts
-import { jazz } from "./jazz.server";
+import { jazzClient } from "./jazz.server";
 import { app } from "./jazz.generated";
 
-await jazz.db.insert(app.auditLog, { event: "invoice.paid" });
+const client = await jazzClient();
+await client.db.insert(app.auditLog, { event: "invoice.paid" });
 ```
 
-## User-scoped use
+### User-scoped use
 
-`await jazz.forReqUser(request)` runs your `authenticate` and returns a database with that user's
-policies and authorship. It's the default for anything a user triggers: route handlers, server
-actions, server components. Concurrent requests stay isolated.
+`await jazz.sessionFor(request)` runs your `authenticate` and names the request's user, or returns
+`null` when no one is signed in. `await client.forUser(session)` then returns a database with that
+user's policies and authorship. It's the default for anything a user triggers: route handlers,
+server actions, server components. Concurrent requests stay isolated.
 
 <Callout type="info" title="One handle per request">
-  Call `jazz.forReqUser(request)` in each request that needs it. Don't keep the handle it returns in
+  Call `client.forUser(session)` in each request that needs it. Don't keep the handle it returns in
   module-level state: it belongs to that request's user.
 </Callout>
 
 ```ts title="app/api/todos/route.ts"
-import { jazz } from "@/jazz.server";
+import { jazz, jazzClient } from "@/jazz.server";
 import { app } from "@/jazz.generated";
 
 export async function GET(request: Request) {
-  const db = await jazz.forReqUser(request);
+  const session = await jazz.sessionFor(request);
+  if (!session) return new Response(null, { status: 401 });
+  const db = await (await jazzClient()).forUser(session);
   return Response.json(await db.all(app.todos));
 }
 ```
 
-For a signed-out request, `forReqUser` throws a `RequestAuthenticationError` (`code: "signed_out"`).
-Map it to a 401 rather than a 500:
-
-```ts
-import { isRequestAuthenticationError } from "jazz-tools/backend";
-
-try {
-  const db = await jazz.forReqUser(request);
-  // …
-} catch (error) {
-  if (isRequestAuthenticationError(error)) return new Response(null, { status: 401 });
-  throw error;
-}
-```
-
 When a route acts with backend authority on a user's behalf (placing an order the user can't write
-directly, say), `await jazz.accountFor(request)` names that user's account, or `null` when signed
-out or when the user has no Jazz account yet, so the backend's `db` can write rows that point at it.
+directly, say), `client.withAttribution(session)` returns the backend's database with every write
+stamped as that user, and `session.account` names their account, so the rows it writes can point at
+it. Your permissions are not checked there, so check yourself that the user may do what the route
+does. `await jazz.accountFor(request)` names the account alone, or `null` when signed out or when
+the user has no Jazz account yet.
 
 ### Users without an account
 
 Your backend never creates an account on its own. A user gets one when they sign in from a Jazz
 client, when a guest [links to them](/docs/setup/auth/backend#guests-and-linking), or when you call
-`jazz.createAccountFor(userId)`. Until then, `forReqUser` and `withAttribution` throw a
-`NoJazzAccountError` (`code: "no_account"`, with the `userId`), and `accountFor` returns `null`.
+`jazz.createAccountFor(userId)`. Until then, `sessionFor` throws a `NoJazzAccountError`
+(`code: "no_account"`, with the `userId`), and `accountFor` returns `null`.
 
 For users who never open a client, such as API-only users, webhooks or imports, create the account
 yourself, for example in your sign-in route. It returns the account id, and calling it again

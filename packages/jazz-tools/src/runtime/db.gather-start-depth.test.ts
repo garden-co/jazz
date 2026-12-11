@@ -4,6 +4,7 @@ import { createDb } from "./default-create-db.js";
 import type { Db } from "./db.js";
 import { localAccountConfig } from "./testing/account-fixtures.js";
 import { startTestJazz } from "../testing/index.js";
+import { createJazzClient, type BackendClientSession } from "../backend/index.js";
 
 // garden-co/jazz#3778: `gather` honours `start` and `maxDepth` for a backend
 // client and for a user client whose rows are behind a read policy.
@@ -21,6 +22,7 @@ const permissions = {
 };
 
 let server: Awaited<ReturnType<typeof startTestJazz>>;
+let backendClient: BackendClientSession;
 let backend: Db;
 let user: Db;
 const ids: Record<string, string> = {};
@@ -53,11 +55,18 @@ beforeAll(async () => {
     ids[name] = row.id;
   }
   // The app's own backend database.
-  backend = server.jazz.db;
+  backendClient = await createJazzClient({
+    app,
+    permissions,
+    jazz: server.jazz,
+    driver: { type: "memory" },
+  });
+  backend = backendClient.db;
 }, 60_000);
 
 afterAll(async () => {
   await user?.shutdown();
+  await backendClient?.close();
   await server?.stop();
 });
 

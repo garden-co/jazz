@@ -402,7 +402,7 @@ first Sandbox's `jazz-live` tag names holds the current data.
 - The Sandbox stops after 5 minutes with no requests and no connected clients; a connected
   client keeps it awake, even when idle. The next request wakes it, which took 0.6 to 1 s in our
   benchmarks and 4.2 s on a real project; requests after the wake took about 0.45 s.
-- Only a request, or work on `jazz.db` that needs the core (a remote read, a live subscription, an
+- Only a request, or work on your backend's client of Jazz (`client.db`) that needs the core (a remote read, a live subscription, an
   open transaction, or a write the core doesn't have yet), wakes a stopped core. A function
   instance with nothing to do leaves it stopped, and never recreates a core you deleted. That
   includes the instances of a deployment you removed, which keep running while a request they

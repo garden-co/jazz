@@ -1,4 +1,5 @@
 import { createTestJazz, type Jazz } from "../../src/backend/create-jazz.js";
+import { createJazzClient, type BackendClientSession } from "../../src/backend/index.js";
 import { remote } from "../../src/backend/remote-provider.js";
 import { readFileSync } from "node:fs";
 import { testApp } from "../../src/testing/test-app.js";
@@ -13,12 +14,12 @@ const largeValueRewritePermissions = JSON.parse(
   readFileSync(new URL("jazz.permissions.json", appDir), "utf8"),
 );
 
-const backends = new Map<string, Jazz>();
+const backends = new Map<string, { jazz: Jazz; client: BackendClientSession }>();
 
 function backendDb(appId: string) {
-  const jazz = backends.get(appId);
-  if (!jazz) throw new Error("Large-value rewrite backend is not open");
-  return jazz.db;
+  const backend = backends.get(appId);
+  if (!backend) throw new Error("Large-value rewrite backend is not open");
+  return backend.client.db;
 }
 
 export async function largeValueRewriteBackendOpen(info: JazzServerInfo): Promise<void> {
@@ -27,7 +28,18 @@ export async function largeValueRewriteBackendOpen(info: JazzServerInfo): Promis
     permissions: largeValueRewritePermissions,
     store: remote({ url: info.serverUrl, appId: info.appId, secret: info.adminSecret }),
   });
-  backends.set(info.appId, jazz);
+  try {
+    const client = await createJazzClient({
+      app,
+      permissions: largeValueRewritePermissions,
+      jazz,
+      driver: { type: "memory" },
+    });
+    backends.set(info.appId, { jazz, client });
+  } catch (error) {
+    await jazz.close();
+    throw error;
+  }
 }
 
 /** Insert a large attachment and an empty reply into the conversation. */
@@ -78,7 +90,12 @@ export async function largeValueRewriteBackendAppend(
 }
 
 export async function largeValueRewriteBackendClose(appId: string): Promise<void> {
-  const jazz = backends.get(appId);
-  await jazz?.close();
-  if (backends.get(appId) === jazz) backends.delete(appId);
+  const backend = backends.get(appId);
+  if (!backend) return;
+  try {
+    await backend.client.close();
+  } finally {
+    await backend.jazz.close();
+    if (backends.get(appId) === backend) backends.delete(appId);
+  }
 }

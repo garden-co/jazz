@@ -1,7 +1,7 @@
 import { app } from "../../jazz.generated";
 import permissions from "../../jazz.permissions.json" with { type: "json" };
 import { assertConfiguration } from "./config.mjs";
-import type { Jazz } from "jazz-tools/backend";
+import type { BackendClientSession, Jazz } from "jazz-tools/backend";
 import { createRequire as createRequireFromModule } from "node:module";
 
 // Keep the NAPI load on the server, resolved from this app (a monorepo
@@ -9,12 +9,13 @@ import { createRequire as createRequireFromModule } from "node:module";
 const createRequire =
   process.getBuiltinModule?.("module")?.createRequire ?? createRequireFromModule;
 const nodeRequire = createRequire(import.meta.url);
-const { createJazz, memory, remote, files, sqlite } = nodeRequire(
+const { createJazz, createJazzClient, memory, remote, files, sqlite } = nodeRequire(
   "jazz-tools/backend",
 ) as typeof import("jazz-tools/backend");
 
 declare global {
   var __bandChatJazz: Promise<Jazz> | undefined;
+  var __bandChatJazzClient: Promise<BackendClientSession> | undefined;
 }
 
 /**
@@ -47,6 +48,21 @@ export function jazz(): Promise<Jazz> {
   // A failed start must not poison every later request.
   pending.catch(() => {
     if (globalThis.__bandChatJazz === pending) globalThis.__bandChatJazz = undefined;
+  });
+  return pending;
+}
+
+/**
+ * The server's client of that Jazz, in this process: its `db` holds backend
+ * authority, and Better Auth persists its rows through it. One per process,
+ * shared like `jazz()`.
+ */
+export function jazzClient(): Promise<BackendClientSession> {
+  const pending = (globalThis.__bandChatJazzClient ??= jazz().then((jazz) =>
+    createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }),
+  ));
+  pending.catch(() => {
+    if (globalThis.__bandChatJazzClient === pending) globalThis.__bandChatJazzClient = undefined;
   });
   return pending;
 }

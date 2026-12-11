@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { testApp } from "../testing/index.js";
-import { createJazz, memory } from "../backend/index.js";
+import { createJazz, createJazzClient as createBackendClient, memory } from "../backend/index.js";
 import { createDb as createLocalFirstDb } from "../runtime/default-create-db.js";
 import { isThinDb } from "../runtime/local-first-upgrade.js";
 import type { AccountStore } from "../accounts/persistence.js";
@@ -94,7 +94,15 @@ describe("a host without cookies signing in with the app's bearer", () => {
     const owner = thin.session!.user!;
 
     const row = await thin.db.insert(app.todos, { title: "thin", owner }).wait({ tier: "global" });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+    // The backend's own database: a client of its Jazz, closed before it.
+    const backend = await createBackendClient({
+      app,
+      permissions,
+      jazz,
+      driver: { type: "memory" },
+    });
+    cleanups.push(() => backend.close({ timeoutMs: 0 }));
+    const [written] = await backend.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
     expect(written?.$createdBy).toMatchObject({ account: owner });
     expect((await thin.db.all(app.todos)).map((todo) => todo.title)).toEqual(["thin"]);
 

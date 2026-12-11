@@ -160,7 +160,7 @@ test("removing a member renews the room's key at once; they read nothing written
   await send(a.page, later);
   await until(
     "the later message on the server",
-    () => serverRead(async ({ jazz, app }) => jazz.db.all(app.messages.where({ roomId }))),
+    () => serverRead(async ({ db, app }) => db.all(app.messages.where({ roomId }))),
     (rows) => rows.length === 2,
   );
   // The room leaves bob's list; nothing written later shows, also after a reload.
@@ -199,7 +199,7 @@ test("a read marker is written only once this browser can read the room", async 
   });
   await until(
     "bob's join request on the server",
-    () => serverRead(async ({ jazz, app }) => jazz.db.all(app.joinRequests.where({ roomId }))),
+    () => serverRead(async ({ db, app }) => db.all(app.joinRequests.where({ roomId }))),
     (rows) => rows.length === 1,
   );
   await bobFirst.page.close();

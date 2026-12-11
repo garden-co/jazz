@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { acceptDeviceAccounts } from "../../src/backend/index.js";
+import { acceptDeviceAccounts, createJazzClient, type Jazz } from "../../src/backend/index.js";
 import { hostBuilt } from "./host.js";
 import { testApp } from "../../src/testing/index.js";
 import { loadBackendApp } from "../../src/dev/codegen-napi.js";
@@ -17,10 +17,27 @@ import { app, inAnHour, permissionsFile, setupTestApp, tables } from "./test-app
 describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durable Object", () => {
   const { appOn, signInAs, cleanups } = setupTestApp("hibernate");
 
+  /**
+   * The backend's own client of `jazz`: its writes and reads are the work
+   * that must wake the core, while it otherwise lets the core sleep.
+   */
+  async function backendOf(jazz: Jazz) {
+    const backend = await createJazzClient({
+      app,
+      permissions: permissionsFile,
+      jazz,
+      driver: { type: "memory" },
+    });
+    // Cleanups run last-in first-out: this closes before `jazz` does.
+    cleanups.push(() => backend.close());
+    return backend;
+  }
+
   it("an HTTP wake recovers Alice's admitted socket by its original ID", async () => {
     const { jazz, client, core } = await appOn((request) => acceptDeviceAccounts(request));
+    const backend = await backendOf(jazz);
     const alice = await client("device");
-    const row = await jazz.db
+    const row = await backend.db
       .insert(app.todos, { title: "open", owner: alice.session!.user! })
       .wait({ tier: "global" });
     let visible: string[] = [];
@@ -69,8 +86,9 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
 
   it("delivers a removal on Alice's open-todos subscription across idle sleep", async () => {
     const { jazz, client, core, server } = await appOn((request) => acceptDeviceAccounts(request));
+    const backend = await backendOf(jazz);
     const alice = await client("device");
-    const todo = await jazz.db
+    const todo = await backend.db
       .insert(app.todos, { title: "open", owner: alice.session!.user! })
       .wait({ tier: "global" });
     let rows: string[] | undefined;
@@ -86,7 +104,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
       upgrades++;
     });
     const update = (title: string) =>
-      jazz.db.update(app.todos, todo.id, { title }).wait({ tier: "global" });
+      backend.db.update(app.todos, todo.id, { title }).wait({ tier: "global" });
     try {
       const waitForRows = (expected: string[]) =>
         vi.waitFor(() => expect(rows).toEqual(expected), { timeout: 10_000 });
@@ -120,9 +138,10 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
     "keeps the original subscription across sleep after a completed %s",
     async (operation) => {
       const { jazz, client, core } = await appOn(acceptDeviceAccounts);
+      const backend = await backendOf(jazz);
       const alice = await client("device");
       const owner = alice.session!.user!;
-      const seed = await jazz.db
+      const seed = await backend.db
         .insert(app.todos, { title: "seed", owner })
         .wait({ tier: "global" });
       let visible: string[] = [];
@@ -143,7 +162,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
         expect(after.admitted).toContain(before.id);
         const saved = attachmentParts(Buffer.from(after.attachments[before.id]!));
         expect(saved.reads).toEqual(before.reads);
-        const update = await jazz.db
+        const update = await backend.db
           .insert(app.todos, { title: "watched", owner })
           .wait({ tier: "global" });
         await vi.waitFor(() => expect(visible).toEqual([update.id]), { timeout: 10_000 });
@@ -186,8 +205,9 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
     "a %s deployment wakes the object and ends the reader pinned to the old bundle",
     async (change) => {
       const { jazz, core, client } = await appOn(acceptDeviceAccounts);
+      const backend = await backendOf(jazz);
       const reader = await client("device");
-      const row = await jazz.db
+      const row = await backend.db
         .insert(app.todos, { title: "visible", owner: reader.session!.user! })
         .wait({ tier: "global" });
       let visible: string[] = [];
@@ -278,6 +298,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
       const userId = request.headers.get("x-test-user");
       return userId ? { userId, expiresAt: inAnHour() } : null;
     });
+    const backend = await backendOf(jazz);
     signInAs(origin, "alice");
     const writer = await client();
     const stopWriter = writer.db.subscribe(app.todos.where({ title: "writer" }), () => {});
@@ -307,7 +328,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
         async () => {
           const dropped = (await inspect(core.url)).dropped;
           for (const socket of ids) expect(dropped?.[socket]).toBeGreaterThan(0);
-          expect((await jazz.db.all(app.todos)).map((r) => r.id)).toEqual([id]);
+          expect((await backend.db.all(app.todos)).map((r) => r.id)).toEqual([id]);
         },
         { timeout: 10_000 },
       );
@@ -321,7 +342,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
       expect(after.generation).not.toBe(before.generation);
       for (const socket of ids) expect(after.ids).not.toContain(socket);
       expect(views.filter((rows) => rows.includes(id))).toEqual([[id]]);
-      expect((await jazz.db.all(app.todos)).map((r) => r.id)).toEqual([id]);
+      expect((await backend.db.all(app.todos)).map((r) => r.id)).toEqual([id]);
     } finally {
       stopReader();
       stopWriter();
@@ -397,6 +418,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
 
   it("finishes an upload on its original socket after eviction between chunk pushes", async () => {
     const { jazz, client, core } = await appOn(acceptDeviceAccounts);
+    const backend = await backendOf(jazz);
     const alice = await client("device");
     const stop = alice.db.subscribe(app.todos, () => {});
     try {
@@ -419,7 +441,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
       gate.resume();
       await write.wait({ tier: "global" });
       expect((await inspect(core.url)).admitted).toContain(before.id);
-      const stored = await jazz.db.all(app.todos.where({ id: write.value.id }));
+      const stored = await backend.db.all(app.todos.where({ id: write.value.id }));
       expect(stored[0]?.title === value).toBe(true);
     } finally {
       stop();
@@ -475,6 +497,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
       const userId = request.headers.get("x-test-user");
       return userId ? { userId, expiresAt: inAnHour() } : null;
     });
+    const backend = await backendOf(jazz);
     signInAs(origin, "alice");
     vi.stubGlobal("document", {});
     cleanups.push(async () => vi.unstubAllGlobals());
@@ -496,7 +519,9 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
     const alice = session.getSnapshot().client!;
     expect(isThinDb(alice.db)).toBe(true);
     const owner = alice.session!.user!;
-    const todo = await jazz.db.insert(app.todos, { title: "open", owner }).wait({ tier: "global" });
+    const todo = await backend.db
+      .insert(app.todos, { title: "open", owner })
+      .wait({ tier: "global" });
     const views: string[][] = [];
     const stop = alice.db.subscribe(app.todos.where({ title: "open" }), (rows) =>
       views.push(rows.map((r) => r.id)),
@@ -522,12 +547,12 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
       // A completed request on this socket also drains any earlier wake output.
       await alice.db.all(app.todos.where({ id: todo.id }));
       expect(views.length).toBe(count);
-      await jazz.db.update(app.todos, todo.id, { title: "closed" }).wait({ tier: "global" });
+      await backend.db.update(app.todos, todo.id, { title: "closed" }).wait({ tier: "global" });
       await vi.waitFor(() => expect(views.at(-1)).toEqual([]));
       await tx.commit().wait({ tier: "global" });
-      expect((await jazz.db.all(app.todos.where({ title: "staged" }))).map((r) => r.id)).toEqual([
-        staged.id,
-      ]);
+      expect((await backend.db.all(app.todos.where({ title: "staged" }))).map((r) => r.id)).toEqual(
+        [staged.id],
+      );
     } finally {
       stop();
     }
@@ -559,6 +584,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
 
   it("reconnects a live reader after its registrations exceed 16 KiB", async () => {
     const { jazz, client, core } = await appOn((request) => acceptDeviceAccounts(request));
+    const backend = await backendOf(jazz);
     const alice = await client("device");
     let visible: string[] = [];
     const keep = alice.db.subscribe(app.todos.where({ title: "keep" }), (rows) => {
@@ -592,7 +618,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("WebSocket hibernation on a Durab
       expect(wake.admitted).not.toContain(id);
       const restored = await registeredReader(core.url, true);
       expect(restored.id).not.toBe(id);
-      const row = await jazz.db
+      const row = await backend.db
         .insert(app.todos, { title: "keep", owner: alice.session!.user! })
         .wait({ tier: "global" });
       await vi.waitFor(() => expect(visible).toEqual([row.id]));

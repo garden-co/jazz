@@ -5,8 +5,9 @@
  * (`jazz-wasm/backend`, which the browser build leaves out), initialised
  * from its statically imported module, which wrangler bundles as a
  * CompiledWasm module.
- * `createJazz` runs in the app's backend Durable Object (`jazzBackend`),
- * with a bound Durable Object core or a remote core.
+ * `createJazz` serves its routes in the Worker itself (`jazzWorkerFetch`),
+ * with a bound Durable Object core or a remote core; its HTTP stream
+ * sessions go to the app's `JazzBackend` object (`jazzBackend`).
  */
 import * as wasm from "jazz-wasm/backend";
 import { provideBackendNative, type BackendNative } from "./backend-native.js";
@@ -16,10 +17,9 @@ provideBackendNative(wasmBackendNative(wasm));
 export * from "./api.js";
 export {
   jazzBackend,
-  routeToJazzBackend,
-  serveJazz,
+  jazzWorkerFetch,
+  type BackendNamespace,
   type JazzBackendApp,
-  type JazzBackendOptions,
 } from "./workerd-backend.js";
 
 // The same encryption names as under Node (index.ts), so an app's backend

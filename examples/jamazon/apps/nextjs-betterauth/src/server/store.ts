@@ -1,4 +1,4 @@
-import { backend } from "./backend";
+import { backendClient } from "./backend";
 import { startFulfilmentWorker } from "./fulfilment";
 import { seedCatalogue } from "./seed";
 
@@ -9,7 +9,7 @@ declare global {
 /** Seed the catalogue and start the fulfilment worker, once per server process. */
 export async function ensureStore(): Promise<void> {
   const pending = (globalThis.__jamazonStore ??= (async () => {
-    const { db } = await backend();
+    const { db } = await backendClient();
     await seedCatalogue(db);
     startFulfilmentWorker(db);
   })());

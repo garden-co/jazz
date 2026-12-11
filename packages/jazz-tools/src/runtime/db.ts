@@ -3547,7 +3547,8 @@ export class Db {
   /**
    * A short-lived JWT proving possession of the current device account: what
    * a device account sends its own backend's routes as
-   * `Authorization: Bearer` (`jazz.forReqUser(request)` there). Returns
+   * `Authorization: Bearer` (`jazz.sessionFor(request, { deviceAccounts: true })`
+   * there). Returns
    * `null` if the current session is not a device account.
    *
    * A Db opened by a session (`createJazzClient`, a provider) doesn't hold the
@@ -3559,8 +3560,8 @@ export class Db {
    *
    * Once the account has published its post-quantum key, the proof is a
    * post-quantum (ML-DSA-65 + Ed25519) token, checked against that key. Only
-   * `createJazz` from this version on checks it (`forReqUser`,
-   * `accountFor`, `withAttribution`): update every backend that checks these
+   * `createJazz` from this version on checks it (`sessionFor`,
+   * `accountFor`): update every backend that checks these
    * proofs before your clients. There is no Ed25519 fallback on purpose: under
    * `deviceAccounts.classicalKeys` `"unpublished-only"` or `"refuse"` the core
    * refuses a published account's Ed25519 proof anyway.

@@ -17,7 +17,15 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createJazz, memory, remote, trustWorkload, type Jazz } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  memory,
+  remote,
+  trustWorkload,
+  type Db,
+  type Jazz,
+} from "jazz-tools/backend";
 import { startLocalJazzServer } from "jazz-tools/dev";
 import type { App } from "jazz-tools";
 import { testApp, type LooseAppTypes } from "jazz-tools/testing";
@@ -35,7 +43,9 @@ export const USER_B = "user-b";
 
 export interface MainBackend {
   jazz: Jazz;
-  /** The app as `createJazz` serves it, for reading through `jazz.db`. */
+  /** A client of `jazz` with backend authority, for the tests to read and write the app. */
+  db: Db;
+  /** The app as `createJazz` serves it, for reading through `db`. */
   app: App<LooseAppTypes>;
   /** USER_A's and USER_B's accounts. */
   accounts: { a: string; b: string };
@@ -155,12 +165,15 @@ export async function startMainBackend(
     b: await jazz.createAccountFor(USER_B),
   };
 
+  const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+
   const server = createServer((req, res) => jazz.nodeHandler(req, res));
   await jazz.attach(server);
   const origin = await listen(server);
 
   return {
     jazz,
+    db: client.db,
     app,
     accounts,
     serverUrl: `${origin}/jazz`,
@@ -200,6 +213,8 @@ export async function startMainBackend(
     },
     async close() {
       await shut(server);
+      // The client before the Jazz it is a client of.
+      await client.close();
       await jazz.close();
       await core?.stop();
       await shut(issuerServer);

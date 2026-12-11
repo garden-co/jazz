@@ -1,22 +1,31 @@
 import type { Db } from "jazz-tools";
-import { createJazz, memory, type Jazz } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  memory,
+  type BackendClientSession,
+  type Jazz,
+} from "jazz-tools/backend";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import permissions from "../../jazz.permissions.json" with { type: "json" };
 import { app } from "../../jazz.generated.js";
 import { ensurePersonalCanvas, seedPersonalCanvas } from "../../src/lib/bootstrap.js";
 import { redeemInvite } from "../../src/lib/join.js";
 
-// The server actions run against the app's own Jazz with backend authority,
-// exactly as the API routes run them.
+// The server actions run against a client of the app's own Jazz with backend
+// authority, exactly as the API routes run them.
 let jazz: Jazz;
+let client: BackendClientSession;
 let db: Db;
 
 beforeAll(async () => {
   jazz = createJazz({ app, permissions, store: memory() });
-  db = jazz.db;
+  client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+  db = client.db;
 }, 120_000);
 
 afterAll(async () => {
+  await client?.close();
   await jazz?.close();
 });
 

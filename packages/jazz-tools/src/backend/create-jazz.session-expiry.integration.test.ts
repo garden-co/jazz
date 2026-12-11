@@ -342,15 +342,19 @@ describe("createJazz: ending and re-authenticating sessions", () => {
     }).ready();
     cleanups.push(() => jazz.close());
     const request = () => new Request("http://app.test/");
-    await expect(jazz.forReqUser(request())).rejects.toThrow(
+    await expect(jazz.sessionFor(request())).rejects.toThrow(
       /authenticate must return expiresAt with the user.*It returned none/,
     );
     answer = { userId: "alice", expiresAt: Date.now() + 60_000 };
-    await expect(jazz.forReqUser(request())).rejects.toThrow(/looks like milliseconds/);
+    await expect(jazz.sessionFor(request())).rejects.toThrow(/looks like milliseconds/);
     answer = { userId: "alice", expiresAt: Number.NaN };
-    await expect(jazz.forReqUser(request())).rejects.toThrow(/It returned NaN/);
+    await expect(jazz.sessionFor(request())).rejects.toThrow(/It returned NaN/);
     // A valid answer passes the check: alice just has no account yet.
     answer = { userId: "alice", expiresAt: inAnHour() };
-    await expect(jazz.forReqUser(request())).rejects.toThrow(/has no Jazz account yet/);
+    await expect(jazz.sessionFor(request())).rejects.toMatchObject({
+      name: "NoJazzAccountError",
+      code: "no_account",
+      message: expect.stringMatching(/has no Jazz account yet/),
+    });
   });
 });

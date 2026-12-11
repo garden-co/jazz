@@ -1,5 +1,5 @@
 import { app } from "@/jazz.generated";
-import { backend } from "@/src/server/backend";
+import { backendClient } from "@/src/server/backend";
 import { CheckoutError, settlePayment, startPayment } from "@/src/server/orders";
 import { configuredPaymentProvider } from "@/src/server/payments";
 import { jsonRoute, requireShopper } from "@/src/server/shopper";
@@ -22,7 +22,7 @@ export async function POST(request: Request, context: { params: Promise<{ orderI
         ? body.sandboxOutcome
         : undefined;
     await ensureStore();
-    const { db } = await backend();
+    const { db } = await backendClient();
     const order = await db.one(app.orders.where({ id: orderId }), { tier: "remote" });
     // Someone else's order is indistinguishable from a missing one.
     if (!order || order.shopper !== account) throw new CheckoutError("Order not found", 404);

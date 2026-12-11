@@ -6,7 +6,7 @@ import {
   type AddressInfo,
   type Socket,
 } from "node:net";
-import { createJazz, vercel } from "./index.js";
+import { createJazz, createJazzClient, vercel } from "./index.js";
 import {
   app,
   cleanups,
@@ -71,7 +71,9 @@ describe("vercel() store: connections waiting for a wake", () => {
       }),
     }).ready();
     cleanups.push(() => jazz.close());
-    const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
+    const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+    cleanups.push(() => client.close({ timeoutMs: 0 }));
+    const row = await client.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
 
     // The Sandbox stops under the backend's live session, and resuming it
     // takes longer than two handshake timeouts (reconnects used to give up
@@ -95,7 +97,7 @@ describe("vercel() store: connections waiting for a wake", () => {
     let seen: string[] | undefined;
     while (!seen && Date.now() < deadline) {
       try {
-        const notes = await jazz.db.all(app.notes.where({ id: row.id }));
+        const notes = await client.db.all(app.notes.where({ id: row.id }));
         seen = notes.map((note) => note.text);
       } catch {
         await sleep(1_000);

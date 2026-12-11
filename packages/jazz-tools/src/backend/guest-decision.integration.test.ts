@@ -256,7 +256,14 @@ describe.each(stores)("on a %s store", (_kind, store) => {
     const row = await guest.db
       .insert(app.todos, { title: "made as a guest", owner: guest.session!.user! })
       .wait({ tier: "global" });
-    const seen = await jazz.db.all(app.todos.where({ id: row.id }));
+    const backend = await createJazzClient({
+      app,
+      permissions: permissionsFile,
+      jazz,
+      driver: { type: "memory" },
+    });
+    cleanups.push(() => backend.close());
+    const seen = await backend.db.all(app.todos.where({ id: row.id }));
     expect(seen.map((todo) => todo.title)).toEqual(["made as a guest"]);
   }, 60_000);
 

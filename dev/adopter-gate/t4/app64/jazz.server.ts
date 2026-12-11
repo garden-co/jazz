@@ -1,6 +1,13 @@
 import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
-import { acceptDeviceAccounts, createJazz, perBranch, vercel } from "jazz-tools/backend";
+import {
+  acceptDeviceAccounts,
+  createJazz,
+  createJazzClient,
+  perBranch,
+  vercel,
+  type BackendClientSession,
+} from "jazz-tools/backend";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "./schema";
 import permissions from "./permissions";
@@ -47,8 +54,14 @@ export const jazz = createJazz({
   },
 });
 
+// The backend's client of that Jazz (backend authority), for Better Auth's rows:
+// opened on first use, once per function instance.
+let client: Promise<BackendClientSession> | undefined;
+export const jazzClient = () =>
+  (client ??= createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }));
+
 export const auth = betterAuth({
   ...authOptions,
-  database: jazzAdapter({ db: async () => jazz.db, schema: app.wasmSchema }),
+  database: jazzAdapter({ db: async () => (await jazzClient()).db, schema: app.wasmSchema }),
   plugins: [nextCookies()],
 });

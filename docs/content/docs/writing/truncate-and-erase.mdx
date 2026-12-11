@@ -7,14 +7,14 @@ By default, Jazz keeps every accepted version of each row. When you delete a row
 
 This enables Jazz features like history reads, snapshots and branches, but there are cases where you may want to actually delete data. Common reasons include honoring a person's right to have their data deleted, redacting sensitive information that was accidentally written into Jazz, and reducing the database's size.
 
-Both operations run on the core. Call them from trusted backend code using the `jazz` handle from [`createJazz`](/docs/setup/auth/backend).
+Both operations run on the core. Call them from trusted backend code using the `jazz` handle from [`createJazz`](/docs/setup/auth/backend). The examples write through your backend's client of it, `createJazzClient({ app, permissions, jazz })`.
 
 ## Clear a row's history
 
 Use `jazz.truncateHistory()` to keep a row's current values and remove its older versions. Core deletes older versions. To redact, clear the sensitive fields and wait for that update to reach Core before truncating. A soft delete alone keeps the current values.
 
 ```ts
-await jazz.db.update(app.notes, noteId, { body: "" }).wait({ tier: "global" });
+await client.db.update(app.notes, noteId, { body: "" }).wait({ tier: "global" });
 await jazz.truncateHistory(app.notes, [noteId]);
 ```
 

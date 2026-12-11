@@ -1,182 +1,124 @@
 /**
- * Jazz in a Cloudflare Worker: `createJazz` runs in a Durable Object (the
- * app's backend object), because a Worker can't use a socket one request
- * opened from another request, and a Jazz keeps its socket to the core open
- * across requests. The Worker's `fetch` forwards to that object; the object
- * serves Jazz's routes under `basePath` and hands everything else to the
- * app's own `fetch` (a Hono app, say), where `jazz.db` and `forReqUser` work.
+ * Jazz in a Cloudflare Worker. The Worker serves `createJazz`'s routes
+ * itself: a browser's sync socket is relayed to the core inside the request
+ * that holds it, and nothing a request opens outlives it, so the Worker
+ * needs no Durable Object of its own and an open, quiet socket costs it no
+ * CPU. The core (a Durable Object reached through `durableObjects()`) sleeps
+ * between messages.
+ *
+ * The one exception is the HTTP stream, the fallback for clients whose
+ * network blocks WebSockets: a stream session's later requests must reach
+ * the instance that opened it, which a Worker's requests don't. Those go to
+ * one Durable Object, `JazzBackend`, which serves them with a Jazz of its
+ * own. It is awake while a stream is open, and holds nothing otherwise.
+ *
+ * `jazzWorker` (`jazz-tools/cloudflare`) wires this up; by hand:
  *
  * ```ts
- * import { createJazz, durableObjects, jazzBackend, routeToJazzBackend } from "jazz-tools/backend";
- * import { createJazzCore } from "jazz-tools/durable-object";
+ * const make = (env: Env) => {
+ *   const jazz = createJazz({ app, permissions, authenticate, store: durableObjects({ binding: env.JAZZ }) });
+ *   return { jazz, fetch: routes(jazz).fetch };
+ * };
  * export const JazzCore = createJazzCore({ blobs: "sqlite" });
- *
- * export const JazzBackend = jazzBackend((env: Env) => {
- *   const jazz = createJazz({
- *     app, permissions, authenticate,
- *     store: durableObjects({ binding: env.JAZZ, secret: env.JAZZ_CORE_SECRET }),
- *   });
- *   return { jazz, fetch: honoApp(jazz).fetch };
- * });
- * export default { fetch: routeToJazzBackend };
+ * export const JazzBackend = jazzBackend(make);
+ * export default { fetch: jazzWorkerFetch(make) };
  * ```
  *
- * with the bindings `JAZZ` (class `JazzCore`), `JAZZ_BACKEND` (class
- * `JazzBackend`) and the secret `JAZZ_CORE_SECRET`.
+ * with the bindings `JAZZ` (class `JazzCore`) and `JAZZ_BACKEND` (class
+ * `JazzBackend`).
  */
-import { jazzBusy, type Jazz } from "./create-jazz.js";
+import type { Jazz } from "./create-jazz.js";
 
-/** What the app's backend object runs: its Jazz, and its own routes. */
+/** What the app's Worker runs: its Jazz, and its own routes. */
 export interface JazzBackendApp {
   readonly jazz: Jazz;
   /** The app's routes: everything outside `jazz.basePath`. */
   fetch?(request: Request): Response | Promise<Response>;
 }
 
-/** A Durable Object namespace binding, as `routeToJazzBackend` uses it. */
-interface BackendNamespace {
+/** A Durable Object namespace binding, as the Worker reaches `JazzBackend` through it. */
+export interface BackendNamespace {
   idFromName(name: string): unknown;
   get(id: unknown): { fetch(request: Request): Promise<Response> };
 }
 
-/** The name of the app's one backend object. */
+/** The name of the app's one `JazzBackend` object. */
 const BACKEND_OBJECT_NAME = "app";
 
-/**
- * How long the backend object waits, once idle, before it closes its Jazz.
- * Long enough that a page reload, a tab coming back or a burst of API calls
- * reuses the open Jazz rather than opening a new one each time (an open asks
- * the core for its app id, publishes the bundle and opens a session); short
- * next to the 70 to 140 seconds Cloudflare waits before it evicts an idle
- * object, so it adds little to the duration billed after the last browser
- * leaves.
- */
-const DEFAULT_IDLE_CLOSE_SECONDS = 30;
+/** An HTTP stream session's routes, under `basePath`: its opening, its sends and its end. */
+const STREAM_ROUTE = /^\/apps\/[^/]+\/stream(?:\/[^/]+)?$/;
 
-export interface JazzBackendOptions {
-  /**
-   * How many seconds the backend object stays idle (no browser sockets, no
-   * requests in flight, no app subscriptions or open transactions on
-   * `jazz.db`, no writes still on their way to the core) before it closes
-   * its Jazz, so the object can be evicted and isn't billed. The next
-   * request opens a new one with `make`. Default 30.
-   */
-  idleCloseSeconds?: number;
+/**
+ * Each isolate's app, by the Worker's `env`: `make` runs once per isolate,
+ * and its Jazz serves every request the isolate takes.
+ */
+function isolateApp<Env extends object>(
+  make: (env: Env) => JazzBackendApp,
+): (env: Env) => JazzBackendApp {
+  const apps = new WeakMap<Env, JazzBackendApp>();
+  return (env) => {
+    let app = apps.get(env);
+    if (!app) {
+      app = make(env);
+      apps.set(env, app);
+    }
+    return app;
+  };
 }
 
 /**
- * The app's backend object class: export it from the Worker (as
- * `JazzBackend`, bound as `JAZZ_BACKEND`). `make` runs with the Worker's
- * `env` when the object first serves a request, and again after the object
- * closed its Jazz for being idle.
- *
- * A Jazz holds a socket to its core, and an object with an outgoing socket
- * open is never evicted. So once nothing uses it (no browser connected, no
- * requests, no subscriptions or transactions the app holds on `jazz.db`) for
- * `idleCloseSeconds`, the object closes its Jazz and forgets what `make`
- * returned: keep the Jazz, and anything holding it, inside `make`. A request
- * arriving meanwhile waits for the close, then gets a new Jazz. While any
- * browser is connected the object stays awake, and billed.
+ * The Worker's `fetch`: Jazz's routes (under the Jazz's `basePath`) in the
+ * Worker, its HTTP stream sessions in the `JazzBackend` object
+ * (`env.JAZZ_BACKEND`), and everything else to the app's own `fetch`.
  */
-export function jazzBackend<Env>(
+export function jazzWorkerFetch<Env extends { readonly JAZZ_BACKEND: BackendNamespace }>(
   make: (env: Env) => JazzBackendApp,
-  options: JazzBackendOptions = {},
+): (request: Request, env: Env) => Promise<Response> {
+  const appOf = isolateApp(make);
+  return async (request, env) => {
+    const app = appOf(env);
+    const inner = innerPath(new URL(request.url).pathname, app.jazz.basePath);
+    if (inner !== null && STREAM_ROUTE.test(inner)) return backendObject(env).fetch(request);
+    if (inner !== null) return app.jazz.handle(request);
+    if (app.fetch) return app.fetch(request);
+    return new Response("Not found", { status: 404 });
+  };
+}
+
+/**
+ * The `JazzBackend` Durable Object class: export it from the Worker (bound
+ * as `JAZZ_BACKEND`). It serves the HTTP stream sessions the Worker sends
+ * it, with the Jazz `make` returns, made on its first request.
+ */
+export function jazzBackend<Env extends object>(
+  make: (env: Env) => JazzBackendApp,
 ): new (ctx: unknown, env: Env) => { fetch(request: Request): Promise<Response> } {
-  const idleCloseSeconds = options.idleCloseSeconds ?? DEFAULT_IDLE_CLOSE_SECONDS;
-  if (
-    !(typeof idleCloseSeconds === "number" && idleCloseSeconds >= 0 && idleCloseSeconds < Infinity)
-  ) {
-    throw new TypeError(
-      `jazzBackend(): idleCloseSeconds must be a number of seconds, 0 or more; got ${JSON.stringify(idleCloseSeconds)}`,
-    );
-  }
-  const idleCloseMs = idleCloseSeconds * 1000;
-  // Checked this often while the object has a Jazz: socket closes reach
-  // the Jazz, not the object, so the object looks rather than being told.
-  const checkEveryMs = Math.min(Math.max(idleCloseMs / 4, 50), 5_000);
   return class JazzBackend {
     #app: JazzBackendApp | undefined;
-    /** The close of the previous Jazz, while it runs. */
-    #closing: Promise<void> | undefined;
-    /** Requests this object is serving now. */
-    #inFlight = 0;
-    /** When the object was last seen in use. */
-    #lastBusy = 0;
-    #timer: ReturnType<typeof setTimeout> | undefined;
     constructor(
       readonly ctx: unknown,
       readonly env: Env,
     ) {}
 
-    async fetch(request: Request): Promise<Response> {
-      this.#inFlight += 1;
-      try {
-        // A close under way finishes first: its Jazz is gone either way.
-        while (this.#closing) await this.#closing;
-        const app = (this.#app ??= make(this.env));
-        if (underBasePath(new URL(request.url).pathname, app.jazz.basePath)) {
-          return await serveJazz(app.jazz, request);
-        }
-        if (app.fetch) return await app.fetch(request);
-        return new Response("Not found", { status: 404 });
-      } finally {
-        this.#inFlight -= 1;
-        this.#lastBusy = Date.now();
-        this.#watch();
-      }
-    }
-
-    /** Look again in a while, unless a look is already due or there is no Jazz. */
-    #watch(): void {
-      if (this.#timer !== undefined || !this.#app) return;
-      this.#timer = setTimeout(() => {
-        this.#timer = undefined;
-        this.#closeIfIdle();
-      }, checkEveryMs);
-    }
-
-    #closeIfIdle(): void {
-      const app = this.#app;
-      if (!app || this.#closing) return;
-      const now = Date.now();
-      if (this.#inFlight > 0 || jazzBusy(app.jazz) !== undefined) this.#lastBusy = now;
-      if (now - this.#lastBusy < idleCloseMs) return this.#watch();
-      this.#app = undefined;
-      const closing = app.jazz
-        .close()
-        .catch((error: unknown) => console.error("jazz: the idle backend did not close", error))
-        .finally(() => {
-          if (this.#closing === closing) this.#closing = undefined;
-        });
-      this.#closing = closing;
+    fetch(request: Request): Promise<Response> {
+      this.#app ??= make(this.env);
+      return this.#app.jazz.handle(request);
     }
   };
 }
 
-/**
- * The Worker's `fetch`: every request goes to the app's backend object
- * (`env.JAZZ_BACKEND`).
- */
-export function routeToJazzBackend(
-  request: Request,
-  env: { JAZZ_BACKEND: BackendNamespace },
-): Promise<Response> {
+function backendObject(env: { readonly JAZZ_BACKEND: BackendNamespace }) {
   const namespace = env.JAZZ_BACKEND;
   if (!namespace || typeof namespace.idFromName !== "function") {
     throw new Error(
-      "routeToJazzBackend: the Worker has no JAZZ_BACKEND Durable Object binding (class JazzBackend)",
+      "jazzWorker: the Worker has no JAZZ_BACKEND Durable Object binding (class JazzBackend), which serves Jazz's HTTP stream sessions",
     );
   }
-  return namespace.get(namespace.idFromName(BACKEND_OBJECT_NAME)).fetch(request);
+  return namespace.get(namespace.idFromName(BACKEND_OBJECT_NAME));
 }
 
-/**
- * Serve Jazz through its configured provider inside a Durable Object.
- */
-export async function serveJazz(jazz: Jazz, request: Request): Promise<Response> {
-  return jazz.handle(request);
-}
-
-function underBasePath(pathname: string, basePath: string): boolean {
-  return pathname === basePath || pathname.startsWith(`${basePath}/`);
+/** `pathname` below `basePath`, or null outside it. */
+function innerPath(pathname: string, basePath: string): string | null {
+  if (pathname === basePath) return "";
+  return pathname.startsWith(`${basePath}/`) ? pathname.slice(basePath.length) : null;
 }

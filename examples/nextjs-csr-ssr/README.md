@@ -11,4 +11,4 @@ The canonical Next.js server-side rendering / RSC story for Jazz: a Server Compo
 - `next.config.ts` only marks `jazz-napi` as a server external package
 - `lib/jazz-server.ts` creates the app's Jazz; `app/jazz/[...path]/route.ts` serves browser sync on the app's own origin
 - The browser needs no Jazz env vars: it syncs with `/jazz`
-- Server-side database access uses `getBackendDb()` (the backend's own `db`)
+- Server-side database access uses `getBackendDb()`: the `db` of the server's client of its Jazz (`createJazzClient({ app, permissions, jazz })`), with backend authority

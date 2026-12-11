@@ -40,25 +40,30 @@ Jazz runs inside your backend: no separate database server and no deploy step. T
 
 ```ts title="server.ts"
 import { Hono } from "hono";
-import { createJazz, files, sqlite } from "jazz-tools/backend";
+import { createJazz, createJazzClient, files, sqlite } from "jazz-tools/backend";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
 
+// Serves sync and decides who each request is
 const jazz = createJazz({
   app,
   permissions,
   store: sqlite({ path: "./data/jazz", blobs: files() }),
   authenticate: async (request) => getSignedInUser(request), // your own auth: { userId, expiresAt } or null
 });
+// Your backend's own client of it, for reads and writes
+const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
 
 new Hono()
   // Runs with backend authority and sees every todo (check admin access in your app first)
   .get("/admin/todos", async (c) => {
-    return c.json(await jazz.db.all(app.todos));
+    return c.json(await client.db.all(app.todos));
   })
   // Runs as the signed-in user: the query only returns their own todos
   .get("/todos", async (c) => {
-    const db = await jazz.forReqUser(c.req.raw);
+    const session = await jazz.sessionFor(c.req.raw);
+    if (!session) return c.json({ error: "Sign in first" }, 401);
+    const db = await client.forUser(session);
     return c.json(await db.all(app.todos.where({ done: false })));
   })
   // Sync for browsers, on your own origin

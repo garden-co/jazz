@@ -9,7 +9,8 @@ The server stores and relays those columns as ciphertext and holds no keys.
   `/jazz` (plain requests through `jazz.handle`, sync sockets through
   `jazz.attach(server)`), next to Better Auth at `/api/auth/*`. The browser
   talks only to this app's own origin.
-- Better Auth's tables live in BandChat's own Jazz (`jazz.db`), and
+- Better Auth's tables live in BandChat's own Jazz, written through the
+  server's client of it (`createJazzClient({ app, permissions, jazz })`), and
   `authenticate` reads the Better Auth session cookie. No JWTs.
 - In production the Hono server also serves the built SPA from `dist/`. In
   development Vite serves the app on http://127.0.0.1:3000 and proxies `/api`

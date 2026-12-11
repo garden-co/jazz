@@ -105,6 +105,13 @@ async function backendRefusingUpgrades(
   return { jazz, origin, upgrades };
 }
 
+/** The main backend's own database: a client of `jazz` in its process, closed before it. */
+async function mainBackendDb(jazz: Jazz) {
+  const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client.db;
+}
+
 async function backendClient(appId: string, origin: string) {
   const session = await createJazzClient({
     appId,
@@ -129,7 +136,7 @@ describe("a backend client whose main backend can't upgrade sockets", () => {
     const row = await client.db
       .insert(app.todos, { title: "over the stream", owner })
       .wait({ tier: "global" });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }));
+    const [written] = await (await mainBackendDb(jazz)).all(app.todos.where({ id: row.id }));
     expect(written?.title).toBe("over the stream");
     // One socket tried, then the stream: the backend's answer to a plain
     // request for the socket path (426 + x-jazz-stream) says so.
@@ -147,7 +154,8 @@ describe("a backend client whose main backend can't upgrade sockets", () => {
     const row = await client.db
       .insert(app.todos, { title: "after retries", owner: randomUUID() })
       .wait({ tier: "global" });
-    expect((await jazz.db.all(app.todos.where({ id: row.id })))[0]?.title).toBe("after retries");
+    const backendDb = await mainBackendDb(jazz);
+    expect((await backendDb.all(app.todos.where({ id: row.id })))[0]?.title).toBe("after retries");
     // Failed sockets are retried, then the stream takes over, saying why.
     expect(upgrades.length).toBeGreaterThanOrEqual(3);
     expect(warn.mock.calls.flat().join(" ")).toMatch(/doesn't pass WebSocket upgrades on/);

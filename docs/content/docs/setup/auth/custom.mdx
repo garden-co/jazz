@@ -307,12 +307,14 @@ each user: `fromJWT` checks that every token comes from the one `issuer` you con
 
 ## Backend request contexts
 
-`await jazz.forReqUser(request)` runs your `authenticate` and returns a database with that user's
-policies and authorship; `jazz.db` acts with backend authority. See
+`await jazz.sessionFor(request)` runs your `authenticate` and names the request's user, or returns
+`null` when no one is signed in. Your backend's client of Jazz (`createJazzClient({ app, permissions, jazz })`)
+then acts for them: `await client.forUser(session)` returns a database with that user's policies
+and authorship, while `client.db` acts with backend authority. See
 [Main Backend](/docs/setup/deployment/own-server#user-scoped-use).
 
 Only a sign-in from a Jazz client (step 3 above), a guest link or `jazz.createAccountFor(userId)`
-gives a user an account. For a user who has none yet, `forReqUser` throws `NoJazzAccountError`
+gives a user an account. For a user who has none yet, `sessionFor` throws `NoJazzAccountError`
 (`code: "no_account"`). Users of a REST or API-only server never open a client, so call
 `createAccountFor` in your sign-in route; see
 [Users without an account](/docs/setup/deployment/own-server#users-without-an-account).

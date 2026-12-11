@@ -73,7 +73,13 @@ app's typed bindings) and a schema snapshot in `migrations/`. Commit them with
 
 ```ts
 // jazz.server.ts
-import { createJazz, files, sqlite } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  files,
+  sqlite,
+  type BackendClientSession,
+} from "jazz-tools/backend";
 // Generated from schema.ts by `jazz-tools generate`
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
@@ -92,6 +98,12 @@ export const jazz = createJazz({
     return { userId: user.id, expiresAt: user.sessionExpiresAt, claims: { role: user.role } };
   },
 });
+
+// Your backend's client of it, for the reads and writes your routes make.
+// Opened on first use, once per process.
+let client: Promise<BackendClientSession> | undefined;
+export const jazzClient = () =>
+  (client ??= createJazzClient({ app, permissions, jazz, driver: { type: "memory" } }));
 ```
 
 ```ts
@@ -106,13 +118,15 @@ export const { GET, POST, DELETE } = jazz.next();
 
 ```ts
 // app/api/todos/route.ts
-import { jazz } from "@/jazz.server";
+import { jazz, jazzClient } from "@/jazz.server";
 import { app } from "@/jazz.generated";
 
 export async function GET(request: Request) {
+  const session = await jazz.sessionFor(request);
+  if (!session) return new Response(null, { status: 401 });
   // Runs as the signed-in user: only their todos,
   // according to the permissions in schema.ts
-  const db = await jazz.forReqUser(request);
+  const db = await (await jazzClient()).forUser(session);
   const todos = await db.all(app.todos.where({ done: false }));
   return Response.json(todos);
 }

@@ -2,7 +2,7 @@ import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
 import { admin } from "better-auth/plugins";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
-import { jazz } from "./jazz.server";
+import { jazzClient } from "./jazz.server";
 import { app } from "../../jazz.generated";
 
 const BETTER_AUTH_SECRET = "auth-betterauth-chat-development-secret";
@@ -18,7 +18,7 @@ async function createBetterAuth() {
     rateLimit:
       process.env.JAZZ_E2E_DISABLE_AUTH_RATE_LIMIT === "1" ? { enabled: false } : undefined,
     database: jazzAdapter({
-      db: async () => (await jazz()).db,
+      db: async () => (await jazzClient()).db,
       schema: app.wasmSchema,
     }),
     secret: BETTER_AUTH_SECRET,

@@ -2,7 +2,7 @@ import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "@/jazz.generated";
-import { jazz } from "@/src/lib/jazz.server";
+import { jazzClient } from "@/src/lib/jazz.server";
 import { serverSecret } from "@/src/lib/server-secret";
 
 const appOrigin = process.env.NEXT_PUBLIC_APP_ORIGIN ?? "http://127.0.0.1:3000";
@@ -20,7 +20,7 @@ export const auth = betterAuth({
   ),
   // Better Auth's tables live in PosterShop's own Jazz, through the backend's
   // database; their client policies deny everything.
-  database: jazzAdapter({ db: async () => (await jazz()).db, schema: app.wasmSchema }),
+  database: jazzAdapter({ db: async () => (await jazzClient()).db, schema: app.wasmSchema }),
   emailAndPassword: {
     enabled: true,
     autoSignIn: true,

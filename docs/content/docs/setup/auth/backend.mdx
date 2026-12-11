@@ -54,7 +54,7 @@ export const jazz = createJazz({
   refused otherwise. An app with no sign-in at all passes `authenticate: acceptDeviceAccounts`.
   This gates device-account sync only; [linking](#guests-and-linking) doesn't depend on it.
 
-Jazz asks `authenticate` on every sign-in, on every sync connection and in `jazz.forReqUser`, always
+Jazz asks `authenticate` on every sign-in, on every sync connection and in `jazz.sessionFor`, always
 while handling that request, so your framework's request helpers (`cookies()`, `withAuth()`,
 `auth()`) work there. Return claims that only change when the user's access does.
 
@@ -403,15 +403,17 @@ account and issuer can't be registered or linked, and they grant no way around y
 
 ## Acting for a user in your backend
 
-Your main backend has full access by default. To run code as a user instead:
+Your main backend reads and writes through a client of its Jazz,
+`createJazzClient({ app, permissions, jazz })`, whose `db` has full access. To run code as a user
+instead, `await jazz.sessionFor(request)` runs `authenticate` on the request and names its user (or
+returns `null` when no one is signed in). Then:
 
-- `await jazz.forReqUser(request)` runs `authenticate` on the request and returns a scope with that
-  user's policies and authorship.
-- `await jazz.withAttribution(request)` keeps backend access but records the request's user as
+- `await client.forUser(session)` returns a scope with that user's policies and authorship.
+- `client.withAttribution(session)` keeps backend access but records the request's user as
   author. Use it only after your own code has made the authorization decision.
 
 Both need the user to have a Jazz account already, from a client sign-in, a guest link or
-`jazz.createAccountFor(userId)`. Otherwise they throw `NoJazzAccountError` (`code: "no_account"`):
+`jazz.createAccountFor(userId)`. Otherwise `sessionFor` throws `NoJazzAccountError` (`code: "no_account"`):
 your backend never creates an account on its own. See
 [Users without an account](/docs/setup/deployment/own-server#users-without-an-account).
 

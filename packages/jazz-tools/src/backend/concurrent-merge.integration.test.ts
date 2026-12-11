@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
+import { createJazzClient, type BackendClientSession } from "./index.js";
 import {
   deploy,
   startLocalJazzServer,
@@ -40,12 +41,20 @@ describe("finite concurrent local write convergence", () => {
           backendSecret: randomUUID(),
         };
         let server = await startLocalJazzServer({ ...settings, schema: app, permissions });
-        // Each editor is an app's own Jazz (createJazz) in front of the core.
+        // Each editor is a client of an app's own Jazz (createJazz) in front of the core.
         const sessions: TestJazz[] = [];
+        const clients: BackendClientSession[] = [];
         async function open() {
           const session = await startTestJazz({ app, permissions: permissionsFile, core: server });
           sessions.push(session);
-          return session.jazz.db;
+          const client = await createJazzClient({
+            app,
+            permissions: permissionsFile,
+            jazz: session.jazz,
+            driver: { type: "memory" },
+          });
+          clients.push(client);
+          return client.db;
         }
         try {
           await deploy({ ...settings, app, permissions: permissionsFile, serverUrl: server.url });
@@ -106,6 +115,7 @@ describe("finite concurrent local write convergence", () => {
             .poll(() => writer.all(app.records, { tier: "remote" }))
             .toMatchObject([{ title: "settled", revision: 100, archived: true }]);
         } finally {
+          for (const client of clients) await client.close();
           for (const session of sessions.reverse()) await session.stop();
           await server.stop();
           await rm(directory, { recursive: true, force: true });

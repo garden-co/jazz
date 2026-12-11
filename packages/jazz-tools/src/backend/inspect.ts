@@ -125,7 +125,20 @@ export interface InspectorOptions {
   maxTokenTtlSeconds?: number;
 }
 
+/**
+ * A client the Inspector opened for one request: the database it acts with,
+ * and the same client's with backend authority, whose reads load rows for
+ * `db` too (an update, or an explain, needs the rows it is about).
+ */
+export interface InspectDb {
+  db: Db;
+  backend: Db;
+  /** Close it, once the request is answered. */
+  close(): Promise<void>;
+}
+
 /** What the inspector needs from the createJazz it serves. */
+
 export interface InspectorDeps {
   appId: string;
   /**
@@ -139,10 +152,12 @@ export interface InspectorDeps {
   publicUrls: string[];
   schema(): WasmSchema;
   permissions: unknown;
-  /** The backend's own database (backend authority). */
-  db(): Db;
-  /** The database as `userId`, judged by the app's permissions. */
-  dbAs(user: { userId: string; claims?: Record<string, unknown> }): Promise<Db>;
+  /**
+   * A database for one Inspector request, closed once the request is done:
+   * with backend authority, or with `user` as `userId`, judged by the app's
+   * permissions.
+   */
+  openDb(user?: { userId: string; claims?: Record<string, unknown> }): Promise<InspectDb>;
   sessions(): InspectSessionInfo[];
   /** How many device accounts published their post-quantum key, or null when the core can't say. */
   deviceAccountKeyCounts?(): Promise<InspectDeviceAccountKeyCounts | null>;
@@ -360,7 +375,12 @@ export function createInspector(deps: InspectorDeps) {
   async function mintToken(
     admitted: Admitted,
     request: Extract<InspectRequest, { op: "mint_token" }>,
-  ): Promise<{ token: string; expiresAt: number; tokenId: string; label?: string }> {
+  ): Promise<{
+    token: string;
+    expiresAt: number;
+    tokenId: string;
+    label?: string;
+  }> {
     // A token is a person's delegation: another token can't make one.
     if (admitted.via === "token") {
       throw new InspectError(
@@ -500,6 +520,13 @@ export function createInspector(deps: InspectorDeps) {
     };
   }
 
+  /** Load the rows `ids` of `table` into `backend`'s client, as far as they exist. */
+  async function loadRows(backend: Db, table: string, ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const json = buildQueryJson({ table, where: { id: { in: ids } } }, ids.length);
+    await backend.all(queryBuilder(table, json), { tier: "remote" });
+  }
+
   function tableProxy(table: string): TableProxy<Record<string, unknown>, Record<string, unknown>> {
     return {
       _table: table,
@@ -513,15 +540,18 @@ export function createInspector(deps: InspectorDeps) {
   /** Whether the app's permissions read anything from `session.claims`. */
   function permissionsReadClaims(): boolean {
     if (!claimsReadFor || claimsReadFor.permissions !== deps.permissions) {
-      claimsReadFor = { permissions: deps.permissions, reads: readsClaims(deps.permissions) };
+      claimsReadFor = {
+        permissions: deps.permissions,
+        reads: readsClaims(deps.permissions),
+      };
     }
     return claimsReadFor.reads;
   }
 
   async function dbFor(
     as: InspectAs | undefined,
-  ): Promise<{ db: Db; as?: string; asClaims?: string[]; warning?: string }> {
-    if (as === undefined) return { db: deps.db() };
+  ): Promise<InspectDb & { as?: string; asClaims?: string[]; warning?: string }> {
+    if (as === undefined) return deps.openDb();
     const user = typeof as === "string" ? { userId: as } : as;
     if (!user || typeof user.userId !== "string" || !user.userId) {
       throw new InspectError("bad_request", "as must name a user id");
@@ -541,7 +571,7 @@ export function createInspector(deps: InspectorDeps) {
         : undefined;
     try {
       return {
-        db: await deps.dbAs(user),
+        ...(await deps.openDb(user)),
         as: user.userId,
         ...(user.claims ? { asClaims: Object.keys(user.claims).sort() } : {}),
         ...(warning ? { warning } : {}),
@@ -557,7 +587,12 @@ export function createInspector(deps: InspectorDeps) {
     admitted: Admitted,
     query: InspectQuery,
     as: InspectAs | undefined,
-    options: { summarize?: boolean; part?: { column: string; from: number; to: number } } = {},
+    options: {
+      summarize?: boolean;
+      part?: { column: string; from: number; to: number };
+      /** Read with backend authority on this already open client, and leave it open. */
+      on?: InspectDb;
+    } = {},
   ): Promise<{
     rows: Record<string, unknown>[];
     truncated: boolean;
@@ -599,59 +634,74 @@ export function createInspector(deps: InspectorDeps) {
       });
     }
     const summarize = options.summarize ?? true;
-    const { db, as: asUser, asClaims, warning } = await dbFor(as);
-    const found = await db.all(queryBuilder(query.table, json), {
-      tier: "remote",
-    });
-    let truncated = found.length > limit;
-    const rows: Record<string, unknown>[] = [];
-    let bytes = 0;
-    for (const row of found.slice(0, limit)) {
-      const shown = toJsonValue(row) as Record<string, unknown>;
-      if (hidden) for (const column of hidden) if (column in shown) shown[column] = REDACTED;
-      // A large value is summarized, so its row is listed (`get` with
-      // `column` answers the value itself).
-      if (summarize) {
-        for (const [column, value] of Object.entries(shown)) {
-          shown[column] = summarizeLargeValue(value);
+    const {
+      db,
+      as: asUser,
+      asClaims,
+      warning,
+      close,
+    } = options.on ? { db: options.on.backend, close: async () => {} } : await dbFor(as);
+    try {
+      const found = await db.all(queryBuilder(query.table, json), {
+        tier: "remote",
+      });
+      let truncated = found.length > limit;
+      const rows: Record<string, unknown>[] = [];
+      let bytes = 0;
+      for (const row of found.slice(0, limit)) {
+        const shown = toJsonValue(row) as Record<string, unknown>;
+        if (hidden) for (const column of hidden) if (column in shown) shown[column] = REDACTED;
+        // A large value is summarized, so its row is listed (`get` with
+        // `column` answers the value itself).
+        if (summarize) {
+          for (const [column, value] of Object.entries(shown)) {
+            shown[column] = summarizeLargeValue(value);
+          }
         }
-      }
-      let size = JSON.stringify(shown).length;
-      // Always the first row: a row that exists is never answered as none.
-      // Should it alone be larger than an answer carries (many values just
-      // under the limit), summarize its largest values until it fits.
-      if (rows.length === 0 && size > MAX_ANSWER_BYTES) {
-        const bySize = Object.entries(shown)
-          .filter(([column]) => column !== "id")
-          .map(([column, value]) => [column, JSON.stringify(value)?.length ?? 0] as const)
-          .sort((a, b) => b[1] - a[1]);
-        for (const [column] of bySize) {
-          if (size <= MAX_ANSWER_BYTES) break;
-          shown[column] = summarizeLargeValue(shown[column], 0);
-          size = JSON.stringify(shown).length;
+        let size = JSON.stringify(shown).length;
+        // Always the first row: a row that exists is never answered as none.
+        // Should it alone be larger than an answer carries (many values just
+        // under the limit), summarize its largest values until it fits.
+        if (rows.length === 0 && size > MAX_ANSWER_BYTES) {
+          const bySize = Object.entries(shown)
+            .filter(([column]) => column !== "id")
+            .map(([column, value]) => [column, JSON.stringify(value)?.length ?? 0] as const)
+            .sort((a, b) => b[1] - a[1]);
+          for (const [column] of bySize) {
+            if (size <= MAX_ANSWER_BYTES) break;
+            shown[column] = summarizeLargeValue(shown[column], 0);
+            size = JSON.stringify(shown).length;
+          }
         }
+        bytes += size;
+        if (bytes > MAX_ANSWER_BYTES && rows.length > 0) {
+          truncated = true;
+          break;
+        }
+        rows.push(shown);
       }
-      bytes += size;
-      if (bytes > MAX_ANSWER_BYTES && rows.length > 0) {
-        truncated = true;
-        break;
-      }
-      rows.push(shown);
+      return {
+        rows,
+        truncated,
+        ...(asUser ? { as: asUser } : {}),
+        ...(asClaims ? { asClaims } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    } finally {
+      await close();
     }
-    return {
-      rows,
-      truncated,
-      ...(asUser ? { as: asUser } : {}),
-      ...(asClaims ? { asClaims } : {}),
-      ...(warning ? { warning } : {}),
-    };
   }
 
   async function write(
     admitted: Admitted,
     ops: InspectWriteOp[],
     as: InspectAs | undefined,
-  ): Promise<{ ids: string[]; as?: string; asClaims?: string[]; warning?: string }> {
+  ): Promise<{
+    ids: string[];
+    as?: string;
+    asClaims?: string[];
+    warning?: string;
+  }> {
     if (!admitted.write) {
       throw new InspectError(
         "forbidden",
@@ -701,40 +751,52 @@ export function createInspector(deps: InspectorDeps) {
       }
       return { op, values };
     });
-    const { db, as: asUser, asClaims, warning } = await dbFor(as);
-    const ids: string[] = [];
-    let result;
+    const { db, backend, as: asUser, asClaims, warning, close } = await dbFor(as);
     try {
-      result = await db.transaction((tx) => {
-        for (const { op, values } of prepared) {
-          const table = tableProxy(op.table);
-          if (op.kind === "insert") {
-            const inserted = tx.insert(table, values!, op.id ? { id: op.id } : undefined);
-            ids.push(String((inserted as { id?: unknown }).id ?? op.id ?? ""));
-          } else if (op.kind === "update") {
-            tx.update(table, op.id, values!);
-            ids.push(op.id);
-          } else {
-            tx.delete(table, op.id);
-            ids.push(op.id);
+      // This request's client starts empty: an update or delete needs the
+      // current row loaded.
+      const existing = new Map<string, string[]>();
+      for (const { op } of prepared) {
+        if (op.kind === "insert") continue;
+        existing.set(op.table, [...(existing.get(op.table) ?? []), op.id!]);
+      }
+      for (const [table, ids] of existing) await loadRows(backend, table, ids);
+      const ids: string[] = [];
+      let result;
+      try {
+        result = await db.transaction((tx) => {
+          for (const { op, values } of prepared) {
+            const table = tableProxy(op.table);
+            if (op.kind === "insert") {
+              const inserted = tx.insert(table, values!, op.id ? { id: op.id } : undefined);
+              ids.push(String((inserted as { id?: unknown }).id ?? op.id ?? ""));
+            } else if (op.kind === "update") {
+              tx.update(table, op.id, values!);
+              ids.push(op.id);
+            } else {
+              tx.delete(table, op.id);
+              ids.push(op.id);
+            }
           }
-        }
-      });
-      // The answer says the write stands: the core accepted it.
-      await result.wait({ tier: "global" });
-    } catch (error) {
-      if (error instanceof InspectError) throw error;
-      throw new InspectError(
-        "forbidden",
-        `the write was refused: ${errorMessage(error)}${warning ? `. ${warning}` : ""}`,
-      );
+        });
+        // The answer says the write stands: the core accepted it.
+        await result.wait({ tier: "global" });
+      } catch (error) {
+        if (error instanceof InspectError) throw error;
+        throw new InspectError(
+          "forbidden",
+          `the write was refused: ${errorMessage(error)}${warning ? `. ${warning}` : ""}`,
+        );
+      }
+      return {
+        ids,
+        ...(asUser ? { as: asUser } : {}),
+        ...(asClaims ? { asClaims } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    } finally {
+      await close();
     }
-    return {
-      ids,
-      ...(asUser ? { as: asUser } : {}),
-      ...(asClaims ? { asClaims } : {}),
-      ...(warning ? { warning } : {}),
-    };
   }
 
   /** `get` with `column`: one value of one row, whole or `from`–`to` of it. */
@@ -757,7 +819,12 @@ export function createInspector(deps: InspectorDeps) {
     const ranged = type.type === "Bytea" || type.type === "Text";
     const unit = type.type === "Bytea" ? "bytes" : "UTF-16 code units";
     const partLimit = type.type === "Bytea" ? MAX_PART_BYTES : MAX_PART_TEXT;
-    const where = { table: body.table, where: { id: body.id }, select: [column], limit: 1 };
+    const where = {
+      table: body.table,
+      where: { id: body.id },
+      select: [column],
+      limit: 1,
+    };
     const read = (part?: { from: number; to: number }) =>
       readRows(admitted, where, body.as, {
         summarize: false,
@@ -776,9 +843,18 @@ export function createInspector(deps: InspectorDeps) {
         value: found.value,
         ...extra,
         ...(found.answer.warning ? { warning: found.answer.warning } : {}),
-        inspectorUrl: inspectorLink(url, { table: body.table, row: body.id, as: body.as }),
+        inspectorUrl: inspectorLink(url, {
+          table: body.table,
+          row: body.id,
+          as: body.as,
+        }),
       },
-      event: { table: body.table, rows: 1, as: found.answer.as, asClaims: found.answer.asClaims },
+      event: {
+        table: body.table,
+        rows: 1,
+        as: found.answer.as,
+        asClaims: found.answer.asClaims,
+      },
     });
 
     if (body.from !== undefined || body.to !== undefined) {
@@ -881,82 +957,96 @@ export function createInspector(deps: InspectorDeps) {
     }
     // Every row the query matches, whoever may see it; then, as the user,
     // which clauses hold for each.
-    const read = await readRows(admitted, query, undefined);
-    const { db, as: asUser, asClaims, warning } = await dbFor(as);
-    const policies = (deps.permissions as Record<string, TablePolicies> | undefined)?.[query.table];
-    const policy = policies?.select?.using ?? policies?.select?.with_check;
-    const clauses = policyClauses(policy);
-    const ids = read.rows.map((row) => String(row.id));
-    const engine = db.explainReadClauses(tableProxy(query.table), ids);
-    // The clause numbers are the engine's, the text ours: both must split
-    // the same policy.
-    if (engine.clauses !== clauses.length) {
-      throw new InspectError(
-        "failed",
-        `the read policy this backend was given for ${query.table} has ${clauses.length} clause(s), but the store judges reads by one with ${engine.clauses}: explain can't say which is which`,
-      );
+    const { db, backend, as: asUser, asClaims, warning, close } = await dbFor(as);
+    try {
+      // Read on the same client, so the rows are loaded for the user's db.
+      const read = await readRows(admitted, query, undefined, { on: { db, backend, close } });
+      const policies = (deps.permissions as Record<string, TablePolicies> | undefined)?.[
+        query.table
+      ];
+      const policy = policies?.select?.using ?? policies?.select?.with_check;
+      const clauses = policyClauses(policy);
+      const ids = read.rows.map((row) => String(row.id));
+      const engine = db.explainReadClauses(tableProxy(query.table), ids);
+      // The clause numbers are the engine's, the text ours: both must split
+      // the same policy.
+      if (engine.clauses !== clauses.length) {
+        throw new InspectError(
+          "failed",
+          `the read policy this backend was given for ${query.table} has ${clauses.length} clause(s), but the store judges reads by one with ${engine.clauses}: explain can't say which is which`,
+        );
+      }
+      const found = new Map(engine.rows.map((row) => [row.id, row.holds]));
+      // A table-scoped token doesn't see the app's permissions (see `schema`),
+      // so it gets the clauses' numbers without their text. Nor which clause
+      // let a row through, for it or a token with redacted columns here: a
+      // clause's verdict tells about what it reads (a redacted column's
+      // value, a table outside the token's scope).
+      const scoped = admitted.via === "token" && admitted.tables !== undefined;
+      const showPolicy = !scoped;
+      const showWhy = !scoped && !redactedFor(admitted, query.table);
+      const clauseList = (of: unknown[]) =>
+        of.map((clause, index) => ({
+          index,
+          ...(showPolicy ? { text: renderPolicy(clause) } : {}),
+        }));
+      // One level through each inherited clause: the parent row each row
+      // points to, and that row's own verdict, by the parent table's clauses.
+      const inherited = showWhy
+        ? await explainParents(admitted, db, backend, query.table, clauses, read.rows)
+        : [];
+      const answer: Omit<InspectExplainAnswer, "inspectorUrl"> = {
+        table: query.table,
+        as: asUser!,
+        clauses: clauseList(clauses),
+        rows: read.rows.flatMap((row) => {
+          const holds = found.get(String(row.id));
+          // Gone between the two reads.
+          if (!holds) return [];
+          const by = holds.flatMap((held, index) => (held ? [index] : []));
+          type Via = { id: string | null; allowed: boolean; by?: number[] };
+          const via: Record<number, Via> = {};
+          for (const { index, column, parents } of inherited) {
+            const parent = row[column];
+            if (parent === null || parent === undefined) {
+              via[index] = { id: null, allowed: false };
+              continue;
+            }
+            const verdict = parents.get(String(parent));
+            if (verdict) via[index] = { id: String(parent), ...verdict };
+          }
+          return [
+            {
+              id: String(row.id),
+              allowed: by.length > 0,
+              ...(showWhy ? { by } : {}),
+              row,
+              ...(Object.keys(via).length ? { via } : {}),
+            },
+          ];
+        }),
+        ...(inherited.length
+          ? {
+              inherited: Object.fromEntries(
+                inherited.map(({ index, table, column, clauses: parentClauses }) => [
+                  index,
+                  { table, column, clauses: clauseList(parentClauses) },
+                ]),
+              ),
+            }
+          : {}),
+        truncated: read.truncated,
+        ...(policy === undefined
+          ? {
+              note: `${query.table} has no read policy, so every row is denied`,
+            }
+          : {}),
+        ...(warning ? { warning } : {}),
+      };
+      return { answer, as: asUser, asClaims };
+    } finally {
+      await close();
     }
-    const found = new Map(engine.rows.map((row) => [row.id, row.holds]));
-    // A table-scoped token doesn't see the app's permissions (see `schema`),
-    // so it gets the clauses' numbers without their text. Nor which clause
-    // let a row through, for it or a token with redacted columns here: a
-    // clause's verdict tells about what it reads (a redacted column's
-    // value, a table outside the token's scope).
-    const scoped = admitted.via === "token" && admitted.tables !== undefined;
-    const showPolicy = !scoped;
-    const showWhy = !scoped && !redactedFor(admitted, query.table);
-    const clauseList = (of: unknown[]) =>
-      of.map((clause, index) => ({ index, ...(showPolicy ? { text: renderPolicy(clause) } : {}) }));
-    // One level through each inherited clause: the parent row each row
-    // points to, and that row's own verdict, by the parent table's clauses.
-    const inherited = showWhy ? explainParents(admitted, db, query.table, clauses, read.rows) : [];
-    const answer: Omit<InspectExplainAnswer, "inspectorUrl"> = {
-      table: query.table,
-      as: asUser!,
-      clauses: clauseList(clauses),
-      rows: read.rows.flatMap((row) => {
-        const holds = found.get(String(row.id));
-        // Gone between the two reads.
-        if (!holds) return [];
-        const by = holds.flatMap((held, index) => (held ? [index] : []));
-        type Via = { id: string | null; allowed: boolean; by?: number[] };
-        const via: Record<number, Via> = {};
-        for (const { index, column, parents } of inherited) {
-          const parent = row[column];
-          if (parent === null || parent === undefined) {
-            via[index] = { id: null, allowed: false };
-            continue;
-          }
-          const verdict = parents.get(String(parent));
-          if (verdict) via[index] = { id: String(parent), ...verdict };
-        }
-        return [
-          {
-            id: String(row.id),
-            allowed: by.length > 0,
-            ...(showWhy ? { by } : {}),
-            row,
-            ...(Object.keys(via).length ? { via } : {}),
-          },
-        ];
-      }),
-      ...(inherited.length
-        ? {
-            inherited: Object.fromEntries(
-              inherited.map(({ index, table, column, clauses: parentClauses }) => [
-                index,
-                { table, column, clauses: clauseList(parentClauses) },
-              ]),
-            ),
-          }
-        : {}),
-      truncated: read.truncated,
-      ...(policy === undefined
-        ? { note: `${query.table} has no read policy, so every row is denied` }
-        : {}),
-      ...(warning ? { warning } : {}),
-    };
-    return { answer, as: asUser, asClaims };
   }
 
   /**
@@ -970,9 +1060,10 @@ export function createInspector(deps: InspectorDeps) {
    * backend's permissions and the store's don't number alike, and one the
    * store can't explain.
    */
-  function explainParents(
+  async function explainParents(
     admitted: Admitted,
     db: Db,
+    backend: Db,
     table: string,
     clauses: unknown[],
     rows: Record<string, unknown>[],
@@ -980,19 +1071,23 @@ export function createInspector(deps: InspectorDeps) {
     const schema = deps.schema();
     const permissions = deps.permissions as Record<string, TablePolicies> | undefined;
     // Two clauses through the same column read the same parents: once.
-    const byColumn = new Map<string, ReturnType<typeof explainParentTable>>();
+    const byColumn = new Map<string, Awaited<ReturnType<typeof explainParentTable>>>();
     const explained = [];
     for (const [index, clause] of clauses.entries()) {
-      const node = clause as { type?: string; operation?: string; via_column?: string };
+      const node = clause as {
+        type?: string;
+        operation?: string;
+        via_column?: string;
+      };
       if (node.type !== "Inherits" || node.operation !== "Select" || !node.via_column) continue;
       const column = node.via_column;
-      if (!byColumn.has(column)) byColumn.set(column, explainParentTable(column));
+      if (!byColumn.has(column)) byColumn.set(column, await explainParentTable(column));
       const parent = byColumn.get(column);
       if (parent) explained.push({ index, column, ...parent });
     }
     return explained;
 
-    function explainParentTable(column: string) {
+    async function explainParentTable(column: string) {
       const parentTable = schema[table]?.columns.find((c) => c.name === column)?.references;
       if (!parentTable || schema[parentTable]?.branchBy?.length) return undefined;
       if (redactedFor(admitted, parentTable)) return undefined;
@@ -1008,6 +1103,7 @@ export function createInspector(deps: InspectorDeps) {
       ];
       let engine: { clauses: number; rows: { id: string; holds: boolean[] }[] };
       try {
+        await loadRows(backend, parentTable, ids);
         engine = ids.length
           ? db.explainReadClauses(tableProxy(parentTable), ids)
           : { clauses: parentClauses.length, rows: [] };
@@ -1152,7 +1248,10 @@ export function createInspector(deps: InspectorDeps) {
       case "write": {
         const done = await write(admitted, body.ops, body.as);
         return {
-          answer: { ids: done.ids, ...(done.warning ? { warning: done.warning } : {}) },
+          answer: {
+            ids: done.ids,
+            ...(done.warning ? { warning: done.warning } : {}),
+          },
           event: {
             table: [...new Set(body.ops.map((op) => op.table))].join(","),
             rows: done.ids.length,
@@ -1185,7 +1284,10 @@ export function createInspector(deps: InspectorDeps) {
         return {
           answer: {
             ...explained.answer,
-            inspectorUrl: inspectorLink(url, { query: body.query, as: body.as }),
+            inspectorUrl: inspectorLink(url, {
+              query: body.query,
+              as: body.as,
+            }),
           },
           event: {
             table: body.query?.table,

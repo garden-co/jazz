@@ -15,7 +15,7 @@ async function memberRowsOf(
   roomId: string,
 ) {
   const filter = await by.db.encryption.members.where(space(roomId));
-  return host.jazz.db.all(app.__e2ee_members.where(filter));
+  return host.db.all(app.__e2ee_members.where(filter));
 }
 
 async function admit(
@@ -81,7 +81,7 @@ describe("membership writes", () => {
     expect((await memberRowsOf(host, alice, roomId)).map((row) => row.accountId).sort()).toEqual(
       [alice.account, bob.account].sort(),
     );
-    expect(await host.jazz.db.all(app.joinRequests.where({ roomId }))).toEqual([]);
+    expect(await host.db.all(app.joinRequests.where({ roomId }))).toEqual([]);
 
     // The room has a key once something encrypted is written in it.
     await alice.db
@@ -92,9 +92,9 @@ describe("membership writes", () => {
     expect((await memberRowsOf(host, alice, roomId)).map((row) => row.accountId)).toEqual([
       alice.account,
     ]);
-    expect(
-      await host.jazz.db.all(app.roomMembers.where({ roomId, memberAuthor: bob.account })),
-    ).toEqual([]);
+    expect(await host.db.all(app.roomMembers.where({ roomId, memberAuthor: bob.account }))).toEqual(
+      [],
+    );
     expect(await renewRoomKey(alice.db, roomId)).toBeGreaterThanOrEqual(0);
   }, 90_000);
 
@@ -118,7 +118,7 @@ describe("membership writes", () => {
           alice.account,
         ]);
         expect(
-          await host.jazz.db.all(app.roomMembers.where({ roomId, memberAuthor: bob.account })),
+          await host.db.all(app.roomMembers.where({ roomId, memberAuthor: bob.account })),
         ).toEqual([]);
       },
     );
@@ -178,8 +178,8 @@ describe("membership writes", () => {
     expect((await memberRowsOf(host, alice, roomId)).map((row) => row.accountId)).toEqual([
       alice.account,
     ]);
-    expect(
-      await host.jazz.db.all(app.roomMembers.where({ roomId, memberAuthor: bob.account })),
-    ).toEqual([]);
+    expect(await host.db.all(app.roomMembers.where({ roomId, memberAuthor: bob.account }))).toEqual(
+      [],
+    );
   }, 90_000);
 });

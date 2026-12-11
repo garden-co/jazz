@@ -12,7 +12,7 @@ Minimal Wrangler example that proves Jazz can boot inside Cloudflare Workers by 
 
 The smoke example supplies an ephemeral request-local store and sets `serverUrl: null`, so it performs no sync or registry request.
 
-For an authenticated application, run your backend's `createJazz` in the Worker too: in a backend Durable Object next to the Jazz core's (`jazzBackend` and `routeToJazzBackend` from `jazz-tools/backend`). See "Run your backend in the Worker too" in the Cloudflare Durable Objects deployment docs, and BandChat's `react-hono-betterauth` app, which runs entirely on Cloudflare.
+For an authenticated application, run your backend's `createJazz` in the Worker too, with `jazzWorker` from `jazz-tools/cloudflare`: the Worker serves Jazz's routes itself, next to the Jazz core's Durable Object (`JazzCore`), and a second Durable Object (`JazzBackend`, bound as `JAZZ_BACKEND`) serves only HTTP stream sessions. A route that reads or writes opens a client of the Jazz (`createJazzClient({ app, permissions, jazz, driver: { type: "memory" } })`) and closes it before it returns, acting for the request's user with `client.forUser(await jazz.sessionFor(request))`. See "Run your backend in the Worker too" in the Cloudflare Durable Objects deployment docs, and BandChat's `react-hono-betterauth` app, which runs entirely on Cloudflare.
 
 ## Run locally
 

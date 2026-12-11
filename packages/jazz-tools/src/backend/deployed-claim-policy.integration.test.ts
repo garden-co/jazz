@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { startTestJazz, testApp } from "../testing/index.js";
+import { createJazzClient } from "./index.js";
 
 const app = testApp({
   tables: {
@@ -44,19 +45,26 @@ const outcome = (write: { wait(options: { tier: "global" }): Promise<unknown> })
 describe("deployed permissions with claims in referenced read policies", () => {
   it("authorizes inserts that check a row whose read policy compares a session claim", async () => {
     const server = await startTestJazz({ app, permissions });
+    const backend = await createJazzClient({
+      app,
+      permissions,
+      jazz: server.jazz,
+      driver: { type: "memory" },
+    });
     // Each user is a request scope the app's `authenticate` names, carrying
     // the claims the policies compare.
     const connect = async (subject: string, claims: Record<string, unknown>) => {
       await server.jazz.createAccountFor(subject);
-      const db = await server.jazz.forReqUser(
+      const session = await server.jazz.sessionFor(
         new Request("http://app.example/", {
           headers: { authorization: `Bearer ${server.bearer(subject, claims)}` },
         }),
       );
+      const db = await backend.forUser(session!);
       // Learn the user's account from a row it wrote.
       const probe = db.insert(app.topics, { title: `${subject}'s first topic` });
       expect(await outcome(probe)).toBe("accepted");
-      const { $createdBy } = (await server.jazz.db.one(
+      const { $createdBy } = (await backend.db.one(
         app.topics.select("$createdBy").where({ id: probe.value.id }),
       ))!;
       const user = db.insert(app.users, { accountId: $createdBy.account });
@@ -104,10 +112,11 @@ describe("deployed permissions with claims in referenced read policies", () => {
       // It is the editor's: another user's wait, and the backend's own, are
       // not told of it.
       await viewer.db.waitForSync();
-      await server.jazz.db.waitForSync();
+      await backend.db.waitForSync();
       await expect(editor.db.waitForSync()).rejects.toThrow(/authorization_denied/);
       await editor.db.waitForSync();
     } finally {
+      await backend.close();
       await server.stop();
     }
   }, 60_000);

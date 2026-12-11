@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createJazz, createJazzClient, remote, type Jazz } from "jazz-tools/backend";
+import {
+  createJazz,
+  createJazzClient,
+  remote,
+  type BackendClientSession,
+  type Jazz,
+} from "jazz-tools/backend";
 import {
   startLocalJazzServer,
   startTestJazz,
@@ -12,12 +18,18 @@ import { memoryAccountStore } from "../../../../testing/accounts";
 
 describe("Better Auth storage boundary", () => {
   let server: LocalJazzServerHandle | undefined;
-  let session: Jazz | undefined;
+  let backend: { jazz: Jazz; client: BackendClientSession } | undefined;
   let front: TestJazz | undefined;
   let client: Awaited<ReturnType<typeof createJazzClient>> | undefined;
 
+  const closeBackend = async () => {
+    await backend?.client.close();
+    await backend?.jazz.close();
+    backend = undefined;
+  };
+
   afterEach(async () => {
-    await session?.close();
+    await closeBackend();
     await client?.close({ timeoutMs: 0 });
     await front?.stop();
     await server?.stop();
@@ -28,16 +40,20 @@ describe("Better Auth storage boundary", () => {
     // it ships.
     server = await startLocalJazzServer({ schema: app, permissions });
 
-    // The app's backend, as its server runs it.
-    const openSession = () =>
-      createJazz({
+    // The app's backend, as its server runs it: its Jazz, and the client of
+    // it Better Auth persists through.
+    const openBackend = async () => {
+      const jazz = createJazz({
         app,
         permissions,
         store: remote({ url: server!.url, appId: server!.appId, secret: server!.adminSecret }),
       });
+      const client = await createJazzClient({ app, permissions, jazz, driver: { type: "memory" } });
+      return { jazz, client };
+    };
 
-    session = await openSession();
-    const stored = await session.db
+    backend = await openBackend();
+    const stored = await backend.client.db
       .insert(app.better_auth_user, {
         name: "Persisted auth user",
         email: "persisted@example.test",
@@ -71,12 +87,12 @@ describe("Better Auth storage boundary", () => {
         .wait({ tier: "global" }),
     ).rejects.toThrow(/AuthorizationDenied|Write rejected by server authorization/);
 
-    await session.close();
-    session = await openSession();
+    await closeBackend();
+    backend = await openBackend();
     await expect
       .poll(
         async () =>
-          (await session!.db.all(app.better_auth_user, { tier: "remote" })).find(
+          (await backend!.client.db.all(app.better_auth_user, { tier: "remote" })).find(
             (row) => row.id === stored.id,
           ),
         { timeout: 10_000 },
