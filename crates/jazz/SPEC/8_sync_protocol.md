@@ -1525,10 +1525,13 @@ those bytes are refused with it at once until the fetch backoff ends.
     replica (§8.9): a client built against an earlier version of the app
     is served as before.
 
-  This holds for a thin connection through the app's backend. The core
-  still serves thin transactions itself for one that reaches it otherwise
-  (or through a backend from before this), staging each write in order,
-  until such connections are gone.
+  The core itself serves no thin transactions and holds none open between
+  calls. It answers `Begin`, `Commit`, `Rollback` and every request naming
+  an open transaction with the error `transactions_not_on_core`
+  (`jazz::thin::TRANSACTIONS_NOT_ON_CORE`), writes nothing for it, and the
+  session goes on. A client that sees it reached the core without a backend,
+  or through a backend from before this, which relays transaction requests
+  to the core: its transactions need an app backend that serves them.
 
 - `CaptureSnapshot` answers `Snapshot` with the persisted snapshot reference
   of the authority's current frontier, for frozen branch bases.
