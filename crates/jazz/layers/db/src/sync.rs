@@ -20495,26 +20495,48 @@ async fn still_readable_version<Driver: SqlConnection + Send>(
     {
         return Ok(true);
     }
+    readable_at_the_time(inner, policies, table, row, key, at, identity).await
+}
+
+/// Whether `identity` could read the superseded version of `row` at `at`
+/// while it was current (SPEC 19.9, 7.6): at an end of the span it was
+/// current over, from this store alone. The ends are its own position and
+/// the last position before the version that superseded it; a grant that
+/// came and went within the span is not seen. A version with no accepted
+/// successor here (pending, or current) has only its own position.
+async fn readable_at_the_time<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    policies: &Schema,
+    table: &str,
+    row: RowUuid,
+    key: &[u8],
+    at: Pos,
+    identity: Option<AuthorSubject>,
+) -> Result<bool, Error> {
     if readable_version(inner, policies, table, row, key, at, identity).await? {
         return Ok(true);
     }
-    // The version's last position before it was superseded: the row as of
-    // there is this version, with the grants as they stood then.
-    match inner.superseded_at(table, row, key, at).await? {
-        Some(next) if next.seq > at.seq + 1 => {
-            readable_version(
-                inner,
-                policies,
-                table,
-                row,
-                key,
-                Pos::at(next.seq - 1),
-                identity,
-            )
-            .await
-        }
-        _ => Ok(false),
+    match last_position_current(inner, table, row, key, at).await? {
+        Some(last) => readable_version(inner, policies, table, row, key, last, identity).await,
+        None => Ok(false),
     }
+}
+
+/// The last position at which the version of `row` at `at` was current,
+/// when that is not `at` itself: the one before the version that
+/// superseded it. `None` while it is current or pending, when no accepted
+/// version follows it here, or when the next one followed at once.
+async fn last_position_current<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    table: &str,
+    row: RowUuid,
+    key: &[u8],
+    at: Pos,
+) -> Result<Option<Pos>, Error> {
+    Ok(match inner.superseded_at(table, row, key, at).await? {
+        Some(next) if next.seq > at.seq + 1 => Some(Pos::at(next.seq - 1)),
+        _ => None,
+    })
 }
 
 /// Whether `identity` may read a row of stored table `table`, by
