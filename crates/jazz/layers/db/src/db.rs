@@ -2278,6 +2278,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                commit_replays: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 failing_pulls: Default::default(),
                 #[cfg(all(feature = "e2ee-client", any(test, feature = "testing")))]
                 pausing_advice_seal: Default::default(),
@@ -8174,6 +8176,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.inherited_heads.borrow_mut().clear();
     }
 
+    /// Continue the unit [`Store::defer_checks`] just started with what a
+    /// batch's staging steps collected for it (see [`UnitChecks`]), its
+    /// writes already applied: [`Store::finish_checks`] then checks it as
+    /// after applying them.
+    fn resume_unit(&self, unit: &UnitChecks, inserted: &InsertedRows) {
+        *self.deferred.borrow_mut() = Some(unit.checks.clone());
+        self.unit_shape.set(unit.shape);
+        self.trusted_rows.borrow_mut().clone_from(&unit.trusted);
+        self.unit_inserts.borrow_mut().clone_from(inserted);
+    }
+
     /// Drop a unit's pending checks (it rolled back).
     pub(crate) fn abandon_checks(&self) {
         *self.deferred.borrow_mut() = None;
@@ -11971,6 +11984,81 @@ struct Overlay {
     applied: usize,
     /// `changed` before the overlay, restored when it is undone.
     mark: usize,
+    /// The seq its writes are at: the one the batch's commit would take
+    /// when the overlay was opened ([`Store::fresh_seq`]), so a commit
+    /// that finds it still applied can keep its writes there.
+    own: u64,
+    /// The store's last commit when the overlay was opened: a commit since
+    /// moved what its writes and their checks were applied on.
+    base: u64,
+    /// How many writes opening it replayed: none when the batch's every
+    /// write was staged into this overlay, each by its own checked step.
+    replayed: usize,
+}
+
+/// What a mergeable batch's staged writes left for its commit's whole-unit
+/// checks (SPEC 7), collected from each write's staging step as the commit's
+/// replay would collect it (see [`Db::commit_ops_now`]): the write checks
+/// with each row's first one kept, the rows its trusted writes left, and the
+/// unit's shape as E2EE R20 counts it.
+#[derive(Default)]
+struct UnitChecks {
+    /// How many staged writes this covers, in order: all of the batch's,
+    /// or the commit replays.
+    steps: usize,
+    checks: Vec<DeferredCheck>,
+    /// `checks` by (table, row, branch key), as [`Store::write_check`]
+    /// keys a row's first write.
+    first: HashSet<(String, [u8; 16], Vec<u8>)>,
+    trusted: BTreeMap<String, BTreeSet<[u8; 16]>>,
+    shape: (u32, bool),
+}
+
+impl UnitChecks {
+    /// Add one staging step's checks, trusted rows and shape, in order.
+    fn add_step(
+        &mut self,
+        checks: Vec<DeferredCheck>,
+        trusted: BTreeMap<String, BTreeSet<[u8; 16]>>,
+        shape: (u32, bool),
+    ) {
+        for check in checks {
+            let key = (
+                check.table.clone(),
+                *check.row.0.as_bytes(),
+                check.key.clone(),
+            );
+            if self.first.insert(key) {
+                self.checks.push(check);
+            }
+        }
+        for (table, rows) in trusted {
+            self.trusted.entry(table).or_default().extend(rows);
+        }
+        self.shape = (
+            self.shape.0.saturating_add(shape.0),
+            self.shape.1 || shape.1,
+        );
+        self.steps += 1;
+    }
+}
+
+/// A staging overlay a commit took over ([`Db::live_overlay`]): undone if
+/// the commit is dropped before it ends the overlay's savepoint.
+struct OverlayCommit<'a, Driver: SqlConnection + Send> {
+    inner: &'a Store<Driver>,
+    /// `changed` before the overlay.
+    mark: usize,
+    open: bool,
+}
+
+impl<Driver: SqlConnection + Send> Drop for OverlayCommit<'_, Driver> {
+    fn drop(&mut self) {
+        if self.open {
+            self.inner.changed.borrow_mut().truncate(self.mark);
+            let _ = self.inner.conn.end_savepoint("overlay", false);
+        }
+    }
 }
 
 /// Rows a unit's checks may take as evidence, by stored table.
@@ -12374,6 +12462,10 @@ struct Store<
     /// of staging cost count.
     #[cfg(any(test, feature = "testing"))]
     overlay_replays: Cell<usize>,
+    /// Staged writes commits replayed so far, rather than keeping their
+    /// batch's staging overlay.
+    #[cfg(any(test, feature = "testing"))]
+    commit_replays: Cell<usize>,
     /// Pulls a replica sends that fail with a storage error before they
     /// read anything (see `Db::fail_next_pulls_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -12602,6 +12694,8 @@ struct Batch {
     /// staging decides the row by its first write as the commit and the
     /// authority do (SPEC 7).
     first_checks: HashMap<(String, [u8; 16]), Vec<DeferredCheck>>,
+    /// What its staging steps left for its commit's whole-unit checks.
+    unit: UnitChecks,
     /// What the batch's partial large-value updates built: descriptors
     /// derived from stored trees and the nodes consolidations prepared,
     /// trusted and stored whenever the staged writes apply.
@@ -13516,6 +13610,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 rows: Arc::default(),
                 inserted: Arc::default(),
                 first_checks: HashMap::new(),
+                unit: UnitChecks::default(),
                 edits: LargeEdits::default(),
                 uploads: Vec::new(),
                 claims: None,
@@ -13541,6 +13636,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     pub fn overlay_replays_for_test(&self) -> usize {
         // A peek: the store gate would undo the cached overlay.
         self.inner.overlay_replays.get()
+    }
+
+    /// How many staged writes commits have replayed: a mergeable commit
+    /// whose staging overlay is still applied keeps it instead.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn commit_replays_for_test(&self) -> usize {
+        // A peek: the store gate would undo the cached overlay.
+        self.inner.commit_replays.get()
     }
 
     /// What this store holds open between calls: anything a later call
@@ -13603,7 +13707,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     fn take_batch(&self, id: OpenTransactionId) -> Result<Batch, Error> {
-        self.inner.without_overlay().require_mutation_admission()?;
+        // A peek: the store gate would undo the batch's overlay, which its
+        // commit may keep ([`Self::live_overlay`]).
+        self.inner.as_ref().require_mutation_admission()?;
         let batch = self
             .inner
             .batches
@@ -13637,7 +13743,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if !matches!(batch.kind, BatchKind::Mergeable) {
             return Err(rejected(format!("transaction {id:?} is not mergeable")));
         }
-        self.commit_ops(batch, sync::Kind::Mergeable).await
+        self.commit_ops(batch, sync::Kind::Mergeable, Some(id))
+            .await
     }
 
     /// Serializable commit: every row the batch writes must still be at a
@@ -13776,7 +13883,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 reads,
                 own: own.to_vec(),
             };
-            return self.commit_ops(batch, kind).await;
+            return self.commit_ops(batch, kind, None).await;
         }
         {
             let inner = self.inner.without_overlay();
@@ -13806,45 +13913,164 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             }
         }
-        self.commit_ops(batch, sync::Kind::Mergeable).await
+        self.commit_ops(batch, sync::Kind::Mergeable, None).await
     }
 
-    async fn commit_ops(&self, mut batch: Batch, kind: sync::Kind) -> Result<TxReceipt, Error> {
-        crate::db::large_ops::renew_upload_leases(self.inner.without_overlay(), &batch.uploads)
-            .await?;
-        self.inner
-            .without_overlay()
-            .add_creator_members(&mut batch)
-            .await?;
-        let receipt = self
-            .with_upload(async || self.commit_ops_now(&batch, kind).await)
-            .await?;
+    /// Commit `batch`, mergeable batch `id`'s when `id` is given: on top of
+    /// its staging overlay when that is still applied as its staging left it
+    /// ([`Self::live_overlay`]), otherwise by replaying its writes.
+    async fn commit_ops(
+        &self,
+        mut batch: Batch,
+        kind: sync::Kind,
+        id: Option<OpenTransactionId>,
+    ) -> Result<TxReceipt, Error> {
+        let live = id.and_then(|id| self.live_overlay(id, &batch, &kind));
+        let Some(overlay) = live else {
+            crate::db::large_ops::renew_upload_leases(self.inner.without_overlay(), &batch.uploads)
+                .await?;
+            self.inner
+                .without_overlay()
+                .add_creator_members(&mut batch)
+                .await?;
+            let receipt = self
+                .with_upload(async || self.commit_ops_now(&batch, kind, None).await)
+                .await?;
+            batch.companions.committed();
+            return Ok(receipt);
+        };
+        // The overlay is the batch's now: no other use of the store undoes
+        // it. Its savepoint encloses the commit's own scopes and ends with
+        // it; dropped before then, the guard undoes it.
+        let inner = self.inner.as_ref();
+        let mut open = OverlayCommit {
+            inner,
+            mark: overlay.mark,
+            open: true,
+        };
+        let prior = inner.seq.get();
+        let committed = self
+            .with_upload(async || self.commit_ops_now(&batch, kind, Some(&overlay)).await)
+            .await;
+        open.open = false;
+        let ended = inner.conn.end_savepoint("overlay", committed.is_ok());
+        let receipt = match (committed, ended) {
+            (Ok(receipt), Ok(())) => receipt,
+            (Err(error), _) => return Err(error),
+            (Ok(_), Err(error)) => {
+                let _ = inner.conn.end_savepoint("overlay", false);
+                inner.seq.set(prior);
+                inner.changed.borrow_mut().truncate(overlay.mark);
+                return Err(error);
+            }
+        };
+        self.notify().await;
         batch.companions.committed();
         Ok(receipt)
     }
 
-    async fn commit_ops_now(&self, batch: &Batch, kind: sync::Kind) -> Result<TxReceipt, Error> {
+    /// Take batch `id`'s staging overlay for its commit, when the commit can
+    /// keep it instead of replaying the batch: it holds every write the
+    /// batch staged, each applied by its own checked staging step (so
+    /// [`Batch::unit`] holds the unit's checks), on the store as it still is
+    /// (no commit since it opened, nothing else has used the store since,
+    /// which would have undone it), and the commit adds nothing to it (no
+    /// creator memberships, no upload leases to renew). A replica's overlay
+    /// writes are at the HLC its first write stamped: that must still be
+    /// after every HLC the store gave or saw. A store whose commit seq is
+    /// not covered yet covers it inside the overlay's savepoint, so the cover
+    /// lands or rolls back with the commit, as it does inside a replica's
+    /// upload scope ([`Store::cover_commit_seq`]).
+    fn live_overlay(
+        &self,
+        id: OpenTransactionId,
+        batch: &Batch,
+        kind: &sync::Kind,
+    ) -> Option<Overlay> {
+        let inner = self.inner.as_ref();
+        let keeps = {
+            let overlay = inner.overlay.borrow();
+            let overlay = overlay.as_ref()?;
+            matches!(kind, sync::Kind::Mergeable)
+                && matches!(batch.kind, BatchKind::Mergeable)
+                && !batch.ops.is_empty()
+                && overlay.batch == id
+                && overlay.replayed == 0
+                && overlay.applied == batch.ops.len()
+                && batch.unit.steps == batch.ops.len()
+                && overlay.base == inner.seq.get()
+                && overlay.own > inner.seq.get()
+                && batch.uploads.is_empty()
+                && !inner.add_creator_as_member
+                && (inner.me.get() == sync::ACCEPTED
+                    || inner
+                        .own_order
+                        .borrow()
+                        .get(&overlay.own)
+                        .is_some_and(|order| order.0 >= inner.hlc_last.get()))
+        };
+        if keeps { inner.overlay.take() } else { None }
+    }
+
+    /// Apply and record `batch` at a fresh seq, or, given its staging
+    /// `overlay` ([`Self::live_overlay`]), keep the overlay's writes at the
+    /// seq they are at and only run the unit's checks and record it.
+    /// Without an overlay it notifies; with one, the caller does once the
+    /// overlay's savepoint is released.
+    async fn commit_ops_now(
+        &self,
+        batch: &Batch,
+        kind: sync::Kind,
+        overlay: Option<&Overlay>,
+    ) -> Result<TxReceipt, Error> {
         self.inner.without_overlay().require_mutation_admission()?;
         self.inner.refuse_held(&batch.rows())?;
         let ops = &batch.ops;
         let (seq, prior, mark) = {
             let inner = self.inner.without_overlay();
-            let seq = inner.fresh_seq();
+            let (seq, mark) = match overlay {
+                Some(overlay) => (overlay.own, overlay.mark),
+                None => (inner.fresh_seq(), inner.changed.borrow().len()),
+            };
             let conn = inner.conn.clone();
-            let mark = inner.changed.borrow().len();
             // Each write passed its check as it was staged, with the rows
             // staged before it as evidence. The commit grounds the unit's
             // end state as the authority will on upload (SPEC 7), so a unit
             // commits here exactly when the authority accepts it: a row the
             // unit deleted is no evidence, and rows can't ground each other
             // in a cycle.
+            //
+            // On a live overlay the end state is already applied, and the
+            // unit's checks are the ones its staging steps collected
+            // ([`UnitChecks`]); `finish_checks` grounds them exactly as after
+            // a replay. A replay would apply the same writes, in the same
+            // order, at the same seq, on the same committed state (nothing
+            // committed or used the store since the overlay opened) with the
+            // same head-row copies (the overlay keeps the unit's
+            // `inherited_heads` from its start), so each write raises the same
+            // checks; staging raises them under a unit too ([`Self::in_overlay`]),
+            // and keeping each row's first check across steps is what the
+            // replay's single unit does ([`Store::write_check`]). Trusted rows
+            // are the union, R20's shape the sum, the fresh inserts the
+            // batch's ([`Batch::inserted`]).
             inner.cover_commit_seq().await?;
-            inner.start_unit_heads();
+            if overlay.is_none() {
+                inner.start_unit_heads();
+            }
             let applied = conn
                 .db_scope("commit_batch", async || {
                     inner.defer_checks();
                     let applied = (async {
-                        let () = inner.apply_with_edits(ops, &batch.edits, 0, seq).await?;
+                        match overlay {
+                            Some(_) => inner.resume_unit(&batch.unit, &batch.inserted),
+                            None => {
+                                #[cfg(any(test, feature = "testing"))]
+                                inner
+                                    .commit_replays
+                                    .set(inner.commit_replays.get() + ops.len());
+                                let () = inner.apply_with_edits(ops, &batch.edits, 0, seq).await?;
+                            }
+                        }
                         inner.finish_checks(seq).await.map_err(refused_at_commit)
                     })
                     .await;
@@ -13886,7 +14112,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             inner.changed.borrow_mut().truncate(mark);
             return Err(error);
         }
-        self.notify().await;
+        if overlay.is_none() {
+            self.notify().await;
+        }
         Ok(TxReceipt(seq))
     }
 
@@ -13967,7 +14195,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             Some((snapshot, own)) => Some(inner.serializable_cut(snapshot, &own).await?),
             None => None,
         };
-        let own = inner.seq.get() + 1;
+        // A live overlay's writes are at the seq it took when it opened; a
+        // new one takes the seq the batch's commit would take now.
+        let own = match (&ops, inner.overlay.borrow().as_ref()) {
+            (None, Some(overlay)) => overlay.own,
+            _ => inner.fresh_seq(),
+        };
         inner.derived.borrow_mut().extend(edits.derived);
         inner.pending_nodes.borrow_mut().extend(edits.pending_nodes);
         if let Some(ops) = ops {
@@ -13991,6 +14224,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 batch: id,
                 applied: staged,
                 mark,
+                own,
+                base: inner.seq.get(),
+                replayed: ops.len(),
             }));
         }
         if let Err(error) = inner.conn.begin_savepoint("overlay_step") {
@@ -14004,6 +14240,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let joins = extra.is_some();
         let mut first = Vec::new();
         let mut first_key = None;
+        let mut step = None;
         let applied = match extra {
             Some(op) => {
                 (async {
@@ -14021,11 +14258,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             let () = inner
                                 .apply_all_checking(std::slice::from_ref(op), 0, own)
                                 .await?;
-                            if let Some(key) = &extra_row
-                                && let Some(pending) = inner.deferred.borrow().as_ref()
-                            {
-                                first.extend(pending.iter().cloned());
-                                first_key = Some(key.clone());
+                            if let Some(pending) = inner.deferred.borrow().as_ref() {
+                                if let Some(key) = &extra_row {
+                                    first.extend(pending.iter().cloned());
+                                    first_key = Some(key.clone());
+                                }
+                                // What the commit's whole-unit checks need of
+                                // this write (see [`UnitChecks`]).
+                                step = Some((
+                                    pending.clone(),
+                                    inner.trusted_rows.borrow().clone(),
+                                    inner.unit_shape.get(),
+                                ));
                             }
                             inner
                                 .finish_checks_after(own, staged_rows, staged_inserts)
@@ -14063,12 +14307,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if keep && let Some(overlay) = inner.overlay.borrow_mut().as_mut() {
             overlay.applied += 1;
         }
-        if keep
-            && let Some(key) = first_key
-            && !first.is_empty()
-            && let Some(batch) = self.inner.batches.borrow_mut().get_mut(&id)
-        {
-            batch.first_checks.entry(key).or_insert(first);
+        if keep && let Some(batch) = self.inner.batches.borrow_mut().get_mut(&id) {
+            if let Some(key) = first_key
+                && !first.is_empty()
+            {
+                batch.first_checks.entry(key).or_insert(first);
+            }
+            if let Some((checks, trusted, shape)) = step {
+                batch.unit.add_step(checks, trusted, shape);
+            }
         }
         result
     }
