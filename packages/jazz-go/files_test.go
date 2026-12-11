@@ -83,3 +83,38 @@ func TestFilesReadAPageAtATime(t *testing.T) {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestFilesReportProgress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db, err := Open(ctx, Config{App: filesApp, Storage: StorageMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// The watch reports through a server (crates/jazz-ffi/tests/uploads.rs);
+	// here it only opens.
+	if _, err := db.OnTransfers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	content := bytes.Repeat([]byte("0123456789abcdef"), (3*StreamChunk)/16)
+	row, err := InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "big.bin"}, "content", bytes.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := db.DownloadProgress(ctx, "files", row.ID, "content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held == nil || held.DoneBytes != uint64(len(content)) || held.TotalBytes != held.DoneBytes || held.State != TransferDone {
+		t.Fatalf("download progress: %+v", held)
+	}
+	// With no server to take it, the upload waits.
+	transfers, err := db.Transfers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(transfers) != 1 || transfers[0].State != TransferWaiting || transfers[0].TotalBytes != uint64(len(content)) || transfers[0].Transaction == "" {
+		t.Fatalf("transfers: %+v", transfers)
+	}
+}

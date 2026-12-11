@@ -218,6 +218,29 @@ public class Jazz internal constructor(
         awaitClose { cancel() }
     }.buffer(Channel.UNLIMITED)
 
+    /** Every upload of large values under way, and the few that finished last, oldest first. */
+    public suspend fun transfers(): List<Transfer> = io { Transfer.parseList(native.transfers()) }
+
+    /**
+     * The uploads whose progress changed, as they change: each change of
+     * state at once, progress within a state at most every 100 ms.
+     * Collecting starts watching.
+     */
+    public val transferChanges: Flow<List<Transfer>> get() = callbackFlow {
+        val cancel = startHandle(dispatcher, giveBack = { it() }) {
+            checkOpen()
+            native.watchTransfers { json ->
+                // The app closing ends the watch: the Flow completes.
+                if (isClosedNotice(json)) close() else trySend(Transfer.parseList(json))
+            }
+        }
+        awaitClose { cancel() }
+    }.buffer(Channel.UNLIMITED)
+
+    /** How much of [column]'s large value in row [id] this app holds; `null` for a value held inline. */
+    public suspend fun downloadProgress(table: BaseTable<*, *>, id: String, column: Column<*>): TransferProgress? =
+        io { native.downloadProgress(table.tableName, id, column.name)?.let(TransferProgress::parse) }
+
     private fun isClosedNotice(json: String): Boolean =
         json.contains("\"kind\"") &&
             ((jazzJson.parseToJsonElement(json) as? JsonObject)?.get("kind") as? JsonPrimitive)?.content == "closed"

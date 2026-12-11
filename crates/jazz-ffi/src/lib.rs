@@ -217,6 +217,22 @@ impl JazzHandle {
         self.core().surface(self.core().sync_status())
     }
 
+    /// Every upload of large values under way, and the few that finished
+    /// last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
+    /// "state"}, ...]`, state `"staging"`, `"waiting"`, `"transferring"`,
+    /// `"done"` or `"failed"`.
+    pub fn transfers(&self) -> Result<String> {
+        self.core().surface(self.core().transfers())
+    }
+
+    /// How much of the large value in `column` of row `id` this client
+    /// holds, as JSON: `{"totalBytes", "doneBytes", "state"}`, or `null`
+    /// for a value held inline.
+    pub fn download_progress(&self, table: String, id: String, column: String) -> Result<String> {
+        self.core()
+            .surface(self.core().download_progress(&table, &id, &column))
+    }
+
     /// Asks the token provider for a fresh token (reason `refresh`).
     pub fn refresh(&self) -> Result<()> {
         self.core().surface(self.core().refresh())
@@ -244,6 +260,13 @@ impl JazzHandle {
     /// Calls `listener` with each sync status, the current one first.
     pub fn watch_sync(&self, listener: Arc<dyn StateListener>) -> Result<Arc<Watch>> {
         self.watch("sync", listener)
+    }
+
+    /// Calls `listener` with the uploads whose progress changed, as
+    /// `transfers` lists them: each change of state at once, progress
+    /// within a state at most every 100 ms.
+    pub fn watch_transfers(&self, listener: Arc<dyn StateListener>) -> Result<Arc<Watch>> {
+        self.watch("transfers", listener)
     }
 
     /// Not part of the documented surface (the backend publish mode); `None`

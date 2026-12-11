@@ -236,7 +236,18 @@ another thread.
   `permission_denied`, `serialization_conflict`, `transaction_conflict`,
   `client_clock_too_far_ahead` or `write_rejected`). Refusals from
   before the first watch come first.
-- Every watch (session, sync, mutation errors) ends when the app closes,
+- `transfers()` / `"transfers"`: the uploads of large values under way,
+  and the few that finished last, as
+  `[{"transaction", "totalBytes", "doneBytes", "state"}]` (state
+  `staging`, `waiting`, `transferring`, `done` or `failed`; `transaction`
+  as `mutationErrors` names it). `watch_transfers(listener)` /
+  `jazz_watch(h, "transfers", …)` reports the uploads whose progress
+  changed: each change of state at once, progress within a state at most
+  every 100 ms.
+- `download_progress(table, id, column)` / `"downloadProgress"`: how much
+  of a large value this app holds, `{"totalBytes", "doneBytes", "state"}`,
+  or `null` for a value held inline.
+- Every watch (session, sync, mutation errors, transfers) ends when the app closes,
   whichever way (`shutdown`, `sign_out`, `delete_client_storage`): a last
   state `{"kind": "closed", "message"}` (UniFFI), or a last callback with
   kind `"error"` and `{"kind": "closed", …}` (C), after which nothing

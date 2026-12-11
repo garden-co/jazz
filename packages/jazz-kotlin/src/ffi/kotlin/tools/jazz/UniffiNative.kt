@@ -197,6 +197,9 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
     override fun waitForSync(tier: String): Unit = live { handle.waitForSync(tier) }
     override fun sessionState(): String? = live { handle.sessionState() }
     override fun syncStatus(): String = live { handle.syncStatus() }
+    override fun transfers(): String = live { handle.transfers() }
+    override fun downloadProgress(table: String, id: String, column: String): String? =
+        live { handle.downloadProgress(table, id, column) }.takeUnless { it == "null" }
     override fun refresh(): Unit = live { handle.refresh() }
     override fun bundle(): String? = live { handle.bundle() }
     override fun memberAdd(table: String, id: String, accountId: String, tier: String?): String =
@@ -277,6 +280,20 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
             override fun onChange(stateJson: String) = onError(stateJson)
         }
         val watch = live { handle.watchMutationErrors(listener) }
+        return {
+            try {
+                watch.cancel()
+            } finally {
+                watch.destroy()
+            }
+        }
+    }
+
+    override fun watchTransfers(onChange: (String) -> Unit): () -> Unit {
+        val listener = object : uniffi.jazz_ffi.StateListener {
+            override fun onChange(stateJson: String) = onChange(stateJson)
+        }
+        val watch = live { handle.watchTransfers(listener) }
         return {
             try {
                 watch.cancel()

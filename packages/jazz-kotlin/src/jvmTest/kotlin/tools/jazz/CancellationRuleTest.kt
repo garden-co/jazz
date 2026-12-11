@@ -88,6 +88,9 @@ class CancellationRuleTest {
             "watch" to { it.watch(query).first() },
             "subscribe" to { it.subscribe(query).first() },
             "mutationErrors" to { it.mutationErrors.first() },
+            "transfers" to { it.transfers() },
+            "transferChanges" to { it.transferChanges.first() },
+            "downloadProgress" to { it.downloadProgress(Items, "i", Items.note) },
         )
         val failures = calls.mapNotNull { (name, call) ->
             val made = cancelledBefore(call)

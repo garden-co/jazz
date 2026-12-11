@@ -137,6 +137,13 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *   "session"  {}  -> {"status": "signedIn"|"expired"|"signedOut", "user"?}
  *                     | null (a local app)
  *   "syncStatus" {} -> {"link": ...}
+ *   "transfers" {} -> [{"transaction", "totalBytes", "doneBytes", "state"}, ...]
+ *              (uploads of large values under way and the few that
+ *              finished last; state "staging"|"waiting"|"transferring"|
+ *              "done"|"failed"; transaction as "mutationErrors" names it)
+ *   "downloadProgress" {"table", "id", "column"}
+ *              -> {"totalBytes", "doneBytes", "state"} | null (how much of
+ *              a large value this app holds; null for a value held inline)
  *   "refresh"  {}  -> null (asks the token callback for a fresh token)
  *   "link"     {"bearer"} -> the user (links a device account to the app's
  *                            own sign-in; the session becomes that user's)
@@ -314,7 +321,10 @@ typedef struct JazzWatch JazzWatch;
  * server refused that no durable wait reported (TS's onMutationError):
  * {"transaction", "message", "code", "reason", "denied", "serializable"}
  * (code and reason as TS's MutationErrorEvent); refusals from
- * before the first such watch come first. When the app closes (jazz_close,
+ * before the first such watch come first. With what "transfers", cb gets kind
+ * "transfers" and the uploads whose progress changed, as "transfers"
+ * lists them: each change of state at once, progress within a state at
+ * most every 100 ms. When the app closes (jazz_close,
  * "close", signOut, deleteClientStorage), cb gets a last call with kind "error" and
  * {"kind":"closed",...}, after which no callback comes; free the watch
  * with jazz_unwatch, before or after.

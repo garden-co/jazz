@@ -294,6 +294,10 @@ pub unsafe extern "C" fn jazz_call(
             }
             "session" => core.session_state()?.unwrap_or_else(|| "null".into()),
             "syncStatus" => core.sync_status()?,
+            "transfers" => core.transfers()?,
+            "downloadProgress" => {
+                core.download_progress(&string("table")?, &string("id")?, &string("column")?)?
+            }
             "refresh" => {
                 core.refresh()?;
                 "null".into()

@@ -833,6 +833,13 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     func disconnect() throws 
     
     /**
+     * How much of the large value in `column` of row `id` this client
+     * holds, as JSON: `{"totalBytes", "doneBytes", "state"}`, or `null`
+     * for a value held inline.
+     */
+    func downloadProgress(table: String, id: String, column: String) throws  -> String
+    
+    /**
      * Partial edits of a row's text, bytes and JSON values (`edits_json`:
      * `text`, `splice` and `jsonSet` edits), with an optional whole-column
      * `patch_json`, in one write.
@@ -985,6 +992,14 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     func syncStatus() throws  -> String
     
     /**
+     * Every upload of large values under way, and the few that finished
+     * last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
+     * "state"}, ...]`, state `"staging"`, `"waiting"`, `"transferring"`,
+     * `"done"` or `"failed"`.
+     */
+    func transfers() throws  -> String
+    
+    /**
      * Sets the columns `patch_json` names on the row with this id.
      */
     func update(table: String, id: String, patchJson: String) throws 
@@ -1033,6 +1048,13 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
      * Calls `listener` with each sync status, the current one first.
      */
     func watchSync(listener: StateListener) throws  -> Watch
+    
+    /**
+     * Calls `listener` with the uploads whose progress changed, as
+     * `transfers` lists them: each change of state at once, progress
+     * within a state at most every 100 ms.
+     */
+    func watchTransfers(listener: StateListener) throws  -> Watch
     
 }
 /**
@@ -1336,6 +1358,23 @@ open func disconnect()throws   {try rustCallWithError(FfiConverterTypeJazzError_
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * How much of the large value in `column` of row `id` this client
+     * holds, as JSON: `{"totalBytes", "doneBytes", "state"}`, or `null`
+     * for a value held inline.
+     */
+open func downloadProgress(table: String, id: String, column: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_download_progress(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(table),
+        FfiConverterString.lower(id),
+        FfiConverterString.lower(column),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -1678,6 +1717,21 @@ open func syncStatus()throws  -> String  {
 }
     
     /**
+     * Every upload of large values under way, and the few that finished
+     * last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
+     * "state"}, ...]`, state `"staging"`, `"waiting"`, `"transferring"`,
+     * `"done"` or `"failed"`.
+     */
+open func transfers()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_transfers(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Sets the columns `patch_json` names on the row with this id.
      */
 open func update(table: String, id: String, patchJson: String)throws   {try rustCallWithError(FfiConverterTypeJazzError_lift) {
@@ -1792,6 +1846,21 @@ open func watchSync(listener: StateListener)throws  -> Watch  {
     return try  FfiConverterTypeWatch_lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
         uniffiCallStatus in
     uniffi_jazz_ffi_fn_method_jazzhandle_watch_sync(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeStateListener_lower(listener),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Calls `listener` with the uploads whose progress changed, as
+     * `transfers` lists them: each change of state at once, progress
+     * within a state at most every 100 ms.
+     */
+open func watchTransfers(listener: StateListener)throws  -> Watch  {
+    return try  FfiConverterTypeWatch_lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_watch_transfers(
             self.uniffiCloneHandle(),
         FfiConverterTypeStateListener_lower(listener),uniffiCallStatus
     )
@@ -4795,6 +4864,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_disconnect() != 12631) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_download_progress() != 43270) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_edit() != 18210) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4861,6 +4933,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_sync_status() != 19594) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_transfers() != 65466) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_update() != 36759) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4883,6 +4958,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_watch_sync() != 26183) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_watch_transfers() != 63382) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_session_controlled() != 4363) {

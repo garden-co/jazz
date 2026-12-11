@@ -1434,6 +1434,25 @@ impl Core {
         Ok(serde_json::json!(rows).to_string())
     }
 
+    /// Every upload of large values under way, and the few that finished
+    /// last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
+    /// "state"}, ...]`.
+    pub fn transfers(&self) -> Result<String> {
+        let transfers = self.wait(self.open_jazz()?.transfers())?;
+        Ok(serde_json::to_string(&transfers).unwrap_or_default())
+    }
+
+    /// How much of the large value in `column` of row `id` this client
+    /// holds, as JSON: `{"totalBytes", "doneBytes", "state"}`, or `null`
+    /// for a value held inline.
+    pub fn download_progress(&self, table: &str, id: &str, column: &str) -> Result<String> {
+        let jazz = self.open_jazz()?;
+        let id = convert::parse_id(id, "the id")?;
+        self.table(table)?;
+        let progress = self.wait(jazz.download_progress(table, id, column))?;
+        Ok(serde_json::to_string(&progress).unwrap_or_default())
+    }
+
     pub fn member_remove(&self, table: &str, id: &str, account: &str) -> Result<u64> {
         let jazz = self.open_jazz()?;
         let id = convert::parse_id(id, "the space id")?;
@@ -1616,9 +1635,13 @@ impl Core {
                 jazz.sync_changes()
                     .map(|status| serde_json::to_string(&status).unwrap_or_default()),
             ),
+            "transfers" => Box::pin(
+                self.wait(jazz.transfer_changes())?
+                    .map(|transfers| serde_json::to_string(&transfers).unwrap_or_default()),
+            ),
             other => {
                 return Err(refused(format!(
-                    "watch \"session\" or \"sync\", not {other:?}"
+                    "watch \"session\", \"sync\", \"mutationErrors\" or \"transfers\", not {other:?}"
                 )));
             }
         };

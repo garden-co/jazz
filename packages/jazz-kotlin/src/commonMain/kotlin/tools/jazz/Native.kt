@@ -75,6 +75,15 @@ public interface Native : AutoCloseable {
     /** Calls [onError] with each refused write nobody waited on (JSON); returns a cancel. */
     public fun watchMutationErrors(onError: (String) -> Unit): () -> Unit = {}
 
+    /** Uploads of large values under way, and the few that finished last, as JSON. */
+    public fun transfers(): String = "[]"
+
+    /** Calls [onChange] with the uploads whose progress changed (JSON); returns a cancel. */
+    public fun watchTransfers(onChange: (String) -> Unit): () -> Unit = {}
+
+    /** How much of [column]'s large value in row [id] this app holds, as JSON, or `null` (held inline). */
+    public fun downloadProgress(table: String, id: String, column: String): String? = null
+
     /** The end user's session as JSON, or `null` for a local app or a backend. */
     public fun sessionState(): String? = null
 

@@ -980,7 +980,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         use super::TransferState;
         let prepared = PreparedCell::new(self.operation_schema(), table, row, column)?;
         let inner = self.inner.without_overlay();
-        let (_, cell) = inner.physical_cell(&prepared, inner.reader()).await?;
+        // What this replica holds of its own rows, as a write's base
+        // reads them: a client store may hold no policies to read with.
+        let reader = inner.write_base_reader(inner.reader());
+        let (_, cell) = inner.physical_cell(&prepared, reader).await?;
         if !large_cell(&cell) {
             return Ok(None);
         }

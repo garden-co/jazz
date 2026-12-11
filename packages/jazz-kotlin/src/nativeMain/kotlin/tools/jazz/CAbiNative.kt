@@ -183,6 +183,18 @@ public class CAbiNative private constructor(
     }
     override fun sessionState(): String? = nullable(call("session"))
     override fun syncStatus(): String = call("syncStatus")
+    override fun transfers(): String = call("transfers")
+    override fun downloadProgress(table: String, id: String, column: String): String? =
+        nullable(
+            call(
+                "downloadProgress",
+                buildJsonObject {
+                    put("table", table)
+                    put("id", id)
+                    put("column", column)
+                },
+            ),
+        )
     override fun refresh() {
         call("refresh")
     }
@@ -324,6 +336,7 @@ public class CAbiNative private constructor(
         watchWith(if (sync) "sync" else "session", onChange)
 
     override fun watchMutationErrors(onError: (String) -> Unit): () -> Unit = watchWith("mutationErrors", onError)
+    override fun watchTransfers(onChange: (String) -> Unit): () -> Unit = watchWith("transfers", onChange)
 
     private fun watchWith(what: String, onChange: (String) -> Unit): () -> Unit {
         // A watch's last call is kind "error" with {"kind":"closed"}: as UniffiNative's

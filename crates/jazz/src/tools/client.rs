@@ -2664,11 +2664,11 @@ impl JazzClient {
     pub async fn download_progress(
         &self,
         table: &str,
-        row: crate::ids::RowUuid,
+        object_id: ObjectId,
         column: &str,
     ) -> Result<Option<crate::db::TransferProgress>> {
         self.db()?
-            .download_progress(table, row, column)
+            .download_progress(table, RowUuid(*object_id.uuid()), column)
             .await
             .map_err(|error| JazzError::Query(error.to_string()))
     }
