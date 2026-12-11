@@ -51,7 +51,9 @@ pub use super::stored::{
     Binding, DecodedDocument, HeldDocument, HeldKeyRecord, LineageRecord, UnrecognisedDocument,
     decode_document, device_hash, prefix_hash,
 };
-use super::stored::{decode_stored_document, encode_verified_document, prefix_hashes};
+use super::stored::{
+    EncodedLineage, decode_stored_document, document_value, encode_verified_document, prefix_hashes,
+};
 
 /// Why a stored record was skipped on load (§6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -289,6 +291,36 @@ impl StoreOwner<'_> {
         previous: &SealedKeys,
         rng: &mut dyn RandomSource,
     ) -> ProtocolResult<(HeldDocument, SealedKeys)> {
+        let rows = EncodedLineage::new(&space.root, &space.successors)?;
+        let (binding, signature, keys, sealed) =
+            self.seal_records(space, carried, previous, &rows, rng)?;
+        let lineage = LineageRecord {
+            binding,
+            root: space.root.clone(),
+            successors: space.successors.clone(),
+            signature,
+        };
+        Ok((
+            HeldDocument {
+                revision,
+                lineage,
+                keys,
+            },
+            sealed,
+        ))
+    }
+
+    /// What a document of `space` holds besides its rows: the binding, the
+    /// lineage signature over `rows`, and its key records (see
+    /// [`Self::seal_document`]), with the records for the next rewrite.
+    fn seal_records(
+        &self,
+        space: &HeldSpace,
+        carried: &[HeldKeyRecord],
+        previous: &SealedKeys,
+        rows: &EncodedLineage,
+        rng: &mut dyn RandomSource,
+    ) -> ProtocolResult<(Binding, Vec<u8>, Vec<HeldKeyRecord>, SealedKeys)> {
         if carried.iter().any(|record| record.root_id != space.root.id) {
             return Err(ProtocolError::InvalidRecord(
                 "a carried record of another root",
@@ -302,7 +334,9 @@ impl StoreOwner<'_> {
                 "a carried record deeper than the lineage",
             ));
         }
-        let lineage = self.seal_lineage(space)?;
+        // As `seal_lineage`, from the rows already encoded.
+        let binding = self.binding()?;
+        let signature = self.sign(&rows.signed_bytes(&binding)?)?;
         let left_out = self.derived_on_load(space, carried)?;
         let stored = || {
             space
@@ -310,15 +344,12 @@ impl StoreOwner<'_> {
                 .iter()
                 .filter(|(depth, _)| !left_out.contains(depth))
         };
-        let prefixes = prefix_hashes(
-            &space.root,
-            &space.successors,
+        let prefixes = rows.prefix_hashes(
             stored()
                 .map(|(&depth, _)| depth)
                 .collect::<Vec<_>>()
                 .into_iter(),
         )?;
-        let binding = lineage.binding.clone();
         // Carried records first: a reader that opens both lets this
         // device's own record of an epoch replace one carried, unless the
         // carried one is `refused`.
@@ -346,14 +377,7 @@ impl StoreOwner<'_> {
                 .insert(depth, (entry.clone(), record.clone()));
             keys.push(record);
         }
-        Ok((
-            HeldDocument {
-                revision,
-                lineage,
-                keys,
-            },
-            sealed,
-        ))
+        Ok((binding, signature, keys, sealed))
     }
 
     /// The held depths whose records a document of `space` leaves out: the
@@ -507,9 +531,13 @@ impl StoreOwner<'_> {
         previous: &SealedKeys,
         rng: &mut dyn RandomSource,
     ) -> ProtocolResult<(Vec<u8>, SealedKeys)> {
-        let (document, sealed) =
-            self.seal_document_reusing(space, carried, revision, previous, rng)?;
-        let bytes = document.encode()?;
+        let rows = EncodedLineage::new(&space.root, &space.successors)?;
+        let (binding, signature, keys, sealed) =
+            self.seal_records(space, carried, previous, &rows, rng)?;
+        // The bytes `seal_document_reusing(..).encode()` gives, without
+        // copying the lineage.
+        let bytes =
+            document_value(revision, rows.record(&binding, Some(&signature)), &keys)?.encode()?;
         let verified = space
             .verified_through
             .filter(|&verified| carried.iter().all(|record| record.depth > verified as u64));
@@ -558,15 +586,34 @@ impl StoreOwner<'_> {
     /// The lineage checks of §6.2: binding, signature, the root decodes and
     /// is a root of its address, and `successors` is a chain from the
     /// root's epoch with no epoch repeated.
+    ///
+    /// `authenticated`: the document's authenticator verified, so this
+    /// device stored this lineage after its signature verified (on a load
+    /// that rejected nothing, or when it signed it). The authenticator's key
+    /// is derived from the same signing seed, and a signature's validity
+    /// under a key does not change, so the signature is not verified again;
+    /// a signing mechanism this registry no longer routes is still
+    /// unsupported.
     fn check_lineage(
         &self,
         record: &LineageRecord,
         binding: &Binding,
+        authenticated: bool,
     ) -> ProtocolResult<Checked<()>> {
         if &record.binding != binding {
             return Ok(Err(Rejection::Binding));
         }
-        if let Err(reason) = self.verify(&record.signed_bytes()?, &record.signature)? {
+        if authenticated {
+            #[cfg(test)]
+            LINEAGE_SIGNATURES_TRUSTED.set(LINEAGE_SIGNATURES_TRUSTED.get() + 1);
+            if self
+                .registry
+                .signer(self.device.signing.public.mechanism.as_mechanism())
+                .is_err()
+            {
+                return Ok(Err(Rejection::Unsupported));
+            }
+        } else if let Err(reason) = self.verify(&record.signed_bytes()?, &record.signature)? {
             return Ok(Err(reason));
         }
         let Ok(scope) = record.root.validate().and_then(|()| record.root.scope()) else {
@@ -675,7 +722,7 @@ impl StoreOwner<'_> {
     /// except that a `refused` mark is final. A provider failure fails the
     /// load.
     pub fn load(&self, document: &DecodedDocument) -> ProtocolResult<Loaded> {
-        self.load_with_verification(document, None)
+        self.load_with_verification(document.clone(), None)
     }
 
     /// Reopens the stored bytes. A missing or invalid authenticator uses
@@ -697,7 +744,7 @@ impl StoreOwner<'_> {
                     .as_ref()
                     .is_some_and(|lineage| depth <= lineage.successors.len())
             });
-        let mut loaded = self.load_with_verification(&document, verified)?;
+        let mut loaded = self.load_with_verification(document, verified)?;
         if let (Some(space), Some(key)) = (&mut loaded.space, key)
             && loaded.rejected.is_empty()
         {
@@ -725,31 +772,38 @@ impl StoreOwner<'_> {
         Ok(Some(loaded))
     }
 
+    /// Takes the document, so that its lineage moves into the held space.
     fn load_with_verification(
         &self,
-        document: &DecodedDocument,
+        document: DecodedDocument,
         verified_through: Option<usize>,
     ) -> ProtocolResult<Loaded> {
-        let Some(lineage) = &document.lineage else {
-            return Ok(Self::skipped(document, Rejection::Malformed));
+        let DecodedDocument {
+            revision,
+            lineage,
+            keys,
+        } = document;
+        let Some(lineage) = lineage else {
+            return Ok(Self::skipped(revision, Rejection::Malformed));
         };
         let binding = self.binding()?;
-        if let Err(reason) = self.check_lineage(lineage, &binding)? {
-            return Ok(Self::skipped(document, reason));
+        if let Err(reason) = self.check_lineage(&lineage, &binding, verified_through.is_some())? {
+            return Ok(Self::skipped(revision, reason));
         }
-        let root = &lineage.root;
+        let LineageRecord {
+            root, successors, ..
+        } = lineage;
         let mut space = HeldSpace {
             application: self.domain.account(&root.creator_account_id)?,
             scope: root.scope()?,
-            root: root.clone(),
-            successors: lineage.successors.clone(),
+            root,
+            successors,
             keys: BTreeMap::new(),
             verified_through: None,
         };
         // Hash the lineage once, then check keys in document order so
         // duplicate and refused records keep their existing precedence.
-        let prefix_count = document
-            .keys
+        let prefix_count = keys
             .iter()
             .flatten()
             .filter_map(|record| usize::try_from(record.depth).ok())
@@ -761,7 +815,7 @@ impl StoreOwner<'_> {
         let mut rejected = Vec::new();
         let mut unsupported = Vec::new();
         let mut sealed = SealedKeys::default();
-        for (index, record) in document.keys.iter().enumerate() {
+        for (index, record) in keys.iter().enumerate() {
             let outcome = match record {
                 Some(record) => {
                     self.check_key(&space, &prefixes, record, &binding, verified_through)?
@@ -796,7 +850,7 @@ impl StoreOwner<'_> {
         }
         self.derive_held_keys(&mut space, &unsupported)?;
         Ok(Loaded {
-            revision: document.revision,
+            revision,
             space: Some(space),
             rejected,
             unsupported,
@@ -805,9 +859,9 @@ impl StoreOwner<'_> {
         })
     }
 
-    fn skipped(document: &DecodedDocument, reason: Rejection) -> Loaded {
+    fn skipped(revision: u64, reason: Rejection) -> Loaded {
         Loaded {
-            revision: document.revision,
+            revision,
             space: None,
             rejected: vec![Rejected {
                 record: RejectedRecord::Lineage,
@@ -949,6 +1003,7 @@ pub(super) fn verify_stored_signature(
 std::thread_local! {
     static BINDINGS_DERIVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_RECORDS_VERIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LINEAGE_SIGNATURES_TRUSTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_RECORDS_SEALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_ENVELOPES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Lineage epochs compared or indexed to find a version's depth.
@@ -1545,6 +1600,153 @@ mod tests {
             .iter()
             .map(|record| record.as_ref().unwrap().depth)
             .collect()
+    }
+
+    /// The stored bytes of a seal are the encoding of the sealed document
+    /// (with the authenticator when the space carries a verified depth),
+    /// and its lineage signature verifies over the record's signed bytes.
+    #[test]
+    fn a_stored_seal_writes_the_sealed_document() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        for rotations in [0, 1, 4] {
+            let space = alice.space(rotations, &mut rng);
+            let document = owner
+                .seal_document(&space, &[], 2, &mut cycling_random())
+                .unwrap();
+            let lineage = &document.lineage;
+            assert_eq!(
+                owner
+                    .verify(&lineage.signed_bytes().unwrap(), &lineage.signature)
+                    .unwrap(),
+                Ok(())
+            );
+            let bytes = owner
+                .seal_stored_document(&space, &[], 2, &mut cycling_random())
+                .unwrap();
+            assert!(bytes == document.encode().unwrap());
+
+            // Reopened, the space carries its verified depth; a record
+            // carried over unchanged sits beside the device's own.
+            let loaded = owner.load_stored_document(&bytes).unwrap().unwrap();
+            let verified = loaded.updated_document.unwrap();
+            let space = owner
+                .load_stored_document(&verified)
+                .unwrap()
+                .unwrap()
+                .space
+                .unwrap();
+            let depth = space.verified_through.unwrap();
+            let mut carried = owner.seal_key(&space, rotations, &mut rng).unwrap();
+            carried.refused = true;
+            for carried in [&[][..], std::slice::from_ref(&carried)] {
+                let document = owner
+                    .seal_document(&space, carried, 3, &mut cycling_random())
+                    .unwrap();
+                let encoded = document.encode().unwrap();
+                let expected = if carried.is_empty() {
+                    let key = owner.document_key().unwrap();
+                    StoreOwner::authenticate_document(&encoded[..encoded.len() - 1], depth, &key)
+                        .unwrap()
+                } else {
+                    encoded
+                };
+                let bytes = owner
+                    .seal_stored_document(&space, carried, 3, &mut cycling_random())
+                    .unwrap();
+                assert!(
+                    bytes == expected,
+                    "{rotations} rotations, {} carried",
+                    carried.len()
+                );
+            }
+        }
+    }
+
+    /// A reopen whose authenticator verifies does not verify the lineage
+    /// signature again; one whose bytes changed under the authenticator
+    /// does, and refuses a bad signature; a signing mechanism the registry
+    /// no longer routes leaves the lineage unsupported either way.
+    #[test]
+    fn an_authenticated_reopen_trusts_the_lineage_signature_it_stored() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let space = alice.space(3, &mut rng);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+
+        LINEAGE_SIGNATURES_TRUSTED.set(0);
+        let first = owner.load_stored_document(&bytes).unwrap().unwrap();
+        assert_eq!(LINEAGE_SIGNATURES_TRUSTED.get(), 0);
+        let verified = first.updated_document.unwrap();
+        let held: Vec<_> = first
+            .space
+            .unwrap()
+            .held()
+            .map(|(depth, _)| depth)
+            .collect();
+
+        let again = owner.load_stored_document(&verified).unwrap().unwrap();
+        assert_eq!(LINEAGE_SIGNATURES_TRUSTED.get(), 1);
+        assert_eq!(again.rejected, []);
+        let again: Vec<_> = again
+            .space
+            .unwrap()
+            .held()
+            .map(|(depth, _)| depth)
+            .collect();
+        assert_eq!(again, held);
+
+        // The last byte of the lineage signature, changed under the tag.
+        let lineage = verified
+            .windows(b"\"lineage\":".len())
+            .position(|window| window == b"\"lineage\":")
+            .unwrap();
+        let signature = lineage
+            + verified[lineage..]
+                .windows(b"},\"signature\":[".len())
+                .position(|window| window == b"},\"signature\":[")
+                .unwrap();
+        let end = signature
+            + verified[signature..]
+                .iter()
+                .position(|&byte| byte == b']')
+                .unwrap();
+        let mut tampered = verified.clone();
+        tampered[end - 1] = if tampered[end - 1] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        LINEAGE_SIGNATURES_TRUSTED.set(0);
+        let loaded = owner.load_stored_document(&tampered).unwrap().unwrap();
+        assert_eq!(LINEAGE_SIGNATURES_TRUSTED.get(), 0);
+        assert_eq!(
+            loaded.rejected,
+            [Rejected {
+                record: RejectedRecord::Lineage,
+                reason: Rejection::Signature,
+            }]
+        );
+
+        let unrouted = Registry::empty();
+        let owner = StoreOwner {
+            registry: &unrouted,
+            ..owner
+        };
+        for document in [&bytes, &verified] {
+            let loaded = owner.load_stored_document(document).unwrap().unwrap();
+            assert_eq!(
+                loaded.rejected,
+                [Rejected {
+                    record: RejectedRecord::Lineage,
+                    reason: Rejection::Unsupported,
+                }]
+            );
+        }
     }
 
     /// Reopens `bytes`, checks that nothing is rejected, and returns the

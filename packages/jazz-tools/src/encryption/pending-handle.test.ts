@@ -63,6 +63,102 @@ describe("a handle taken while thin", () => {
     }
   });
 
+  /**
+   * Contract: a `ready()` made while thin joins the verification the
+   * local-first client starts as it opens; it does not verify the account a
+   * second time once that one has ended.
+   *
+   *   page ──ready()──► thin ··· handover ──► local-first: start() verifies ──► active
+   *                                  └── the page's ready() shares that verification
+   */
+  it("joins the verification the local-first client starts at the handover", async () => {
+    let status: string | null = null;
+    let wake = () => {};
+    const calls: string[] = [];
+    const real = new Encryption(
+      {
+        encryptionState: () => JSON.stringify({ status }),
+        encryptionCall: async (op: string) => {
+          calls.push(op);
+          return JSON.stringify("active");
+        },
+        takeEncryptionReports: () => [],
+      },
+      {
+        stateChanges: (listener) => {
+          wake = listener;
+          return () => {};
+        },
+      },
+    );
+    let handOver: ((real: Encryption) => void) | undefined;
+    let verified!: () => void;
+    const handle = pendingEncryption({
+      live: () => undefined,
+      // As a thin Db's: it ends once the local-first client has verified.
+      resolve: () => new Promise((done) => (verified = () => done(real))),
+      refuseSync: (op) => new Error(op),
+      whenLocalFirst: (attach) => {
+        handOver = attach;
+        return () => {};
+      },
+    });
+    const ready = handle.ready();
+    const started = real.ready();
+    handOver?.(real);
+    status = "active";
+    wake();
+    await expect(started).resolves.toBe("active");
+    verified();
+    await expect(ready).resolves.toBe("active");
+    expect(calls).toEqual([]);
+  });
+
+  /**
+   * Contract: when the verification a thin `ready()` joined fails, the call
+   * verifies again, as one made after that verification would.
+   *
+   *   local-first: start() verifies ──✗
+   *   page's ready() ──joined, failed──► its own verification ──► active
+   */
+  it("verifies again when the joined verification fails", async () => {
+    const answers = [
+      Promise.reject(new Error("store: the private store failed")),
+      Promise.resolve(JSON.stringify("active")),
+    ];
+    answers[0]!.catch(() => undefined);
+    const calls: string[] = [];
+    const real = new Encryption({
+      encryptionState: () => JSON.stringify({ status: "active" }),
+      encryptionCall: (op: string) => {
+        calls.push(op);
+        return answers.shift()!;
+      },
+      takeEncryptionReports: () => [],
+    });
+    let handOver: ((real: Encryption) => void) | undefined;
+    const started = real.ready();
+    const handle = pendingEncryption({
+      live: () => undefined,
+      // As a thin Db's: it ends once the local-first client's verification has.
+      resolve: () =>
+        started.then(
+          () => real,
+          () => real,
+        ),
+      refuseSync: (op) => new Error(op),
+      whenLocalFirst: (attach) => {
+        handOver = attach;
+        return () => {};
+      },
+    });
+    const ready = handle.ready();
+    handOver?.(real);
+    await expect(started).rejects.toMatchObject({ code: "store" });
+    await expect(ready).resolves.toBe("active");
+    expect(calls).toEqual(["ready", "ready"]);
+  });
+
   it("refuses recovery.create() and ignores stop() before the upgrade", () => {
     const { handle, real, refuseSync } = setup();
     expect(() => handle.recovery.create()).toThrow("not-loaded");

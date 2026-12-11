@@ -270,9 +270,9 @@ impl E2eeClient {
     async fn refresh_accounts(&self, db: &Db, watch: &mut SpaceWatch) -> Result<(), ClientError> {
         let mut active = self.shared.recent_writes();
         self.shared.notice_member_changes();
-        let mut by_account = BTreeMap::<_, BTreeSet<_>>::new();
-        {
+        let accounts_by_table = {
             let mut members = self.shared.member_watch.borrow_mut();
+            let members = &mut *members;
             members.subscribed = watch.uses.keys().cloned().collect();
             active.extend(members.subscribed.iter().cloned());
             let mut keys = self.shared.keys.borrow_mut();
@@ -284,29 +284,53 @@ impl E2eeClient {
                 }
                 keep
             });
-            for space in active {
-                let deps = members.spaces.entry(space.clone()).or_default();
-                for (table, accounts) in WATCHED_ACCOUNT_TABLES.into_iter().zip([
-                    &deps.members,
-                    &deps.holders,
-                    &deps.waiting,
-                ]) {
-                    for account in accounts {
-                        by_account
-                            .entry((table, account.clone()))
-                            .or_default()
-                            .insert(space.clone());
+            for space in &active {
+                members.spaces.entry(space.clone()).or_default();
+            }
+            // The accounts to watch depend only on the watched spaces and
+            // their accounts: unchanged since the last refresh, they are
+            // what it built.
+            let unchanged = members.by_account_inputs.as_ref().is_some_and(|inputs| {
+                inputs.len() == members.spaces.len()
+                    && inputs.iter().zip(&members.spaces).all(
+                        |((space, accounts), (watched, deps))| {
+                            space == watched && deps.accounts() == accounts.each_ref()
+                        },
+                    )
+            });
+            if !unchanged {
+                let mut by_account = BTreeMap::<_, BTreeSet<_>>::new();
+                for (space, deps) in &members.spaces {
+                    for (table, accounts) in WATCHED_ACCOUNT_TABLES.into_iter().zip(deps.accounts())
+                    {
+                        for account in accounts {
+                            by_account
+                                .entry((table, account.clone()))
+                                .or_default()
+                                .insert(space.clone());
+                        }
                     }
                 }
+                let by_table = WATCHED_ACCOUNT_TABLES.map(|table| {
+                    by_account
+                        .keys()
+                        .filter(|(t, _)| *t == table)
+                        .map(|(_, account)| account.clone())
+                        .collect::<BTreeSet<_>>()
+                });
+                members.by_account = by_account;
+                members.accounts_by_table = std::rc::Rc::new(by_table);
+                members.by_account_inputs = Some(
+                    members
+                        .spaces
+                        .iter()
+                        .map(|(space, deps)| (space.clone(), deps.accounts().map(Clone::clone)))
+                        .collect(),
+                );
             }
-            members.by_account = by_account.clone();
-        }
-        for table in WATCHED_ACCOUNT_TABLES {
-            let accounts: BTreeSet<_> = by_account
-                .keys()
-                .filter(|(t, _)| *t == table)
-                .map(|(_, account)| account.clone())
-                .collect();
+            std::rc::Rc::clone(&members.accounts_by_table)
+        };
+        for (table, accounts) in WATCHED_ACCOUNT_TABLES.into_iter().zip(&*accounts_by_table) {
             if accounts.is_empty() {
                 self.shared.member_watch.borrow_mut().streams.remove(table);
                 continue;
@@ -317,7 +341,7 @@ impl E2eeClient {
                 .borrow()
                 .streams
                 .get(table)
-                .is_some_and(|stream| stream.accounts == accounts)
+                .is_some_and(|stream| stream.accounts == *accounts)
             {
                 continue;
             }
@@ -330,9 +354,13 @@ impl E2eeClient {
             if let Some(previous) = members.streams.remove(table) {
                 rows.rows = previous.rows.rows;
             }
-            members
-                .streams
-                .insert(table, crate::state::AccountStream { accounts, rows });
+            members.streams.insert(
+                table,
+                crate::state::AccountStream {
+                    accounts: accounts.clone(),
+                    rows,
+                },
+            );
         }
         Ok(())
     }

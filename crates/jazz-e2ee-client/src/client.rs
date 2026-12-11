@@ -110,6 +110,10 @@ pub struct E2eeClient {
     pub(crate) account_secret_root_id: Option<String>,
     /// The account as this device last verified it.
     pub(crate) account: RefCell<Option<OwnAccount>>,
+    /// The read [`Self::account`] was verified from, while it is the
+    /// account's: what a check that writes nothing may run on instead of a
+    /// read of its own (`as_verified` in the account module).
+    pub(crate) verified_read: RefCell<Option<Rc<crate::account::AccountRead>>>,
     /// Whether this run reconciled the creations it found stored.
     pub(crate) reconciled: Cell<bool>,
     /// Whether the core refused this device's post-quantum keys or a
@@ -297,6 +301,7 @@ impl E2eeClient {
             device_account: identity.into(),
             account_secret_root_id,
             account: RefCell::new(None),
+            verified_read: RefCell::new(None),
             reconciled: Cell::new(false),
             post_quantum_refused: Cell::new(false),
             documents: Mutex::new(Documents::default()),
@@ -1248,6 +1253,18 @@ impl E2eeClient {
             .insert(root_id.to_owned(), error);
     }
 
+    /// How many account sealing key pairs the verified account's epoch
+    /// keys keep (`None`: no verified account, and nothing kept). Only for
+    /// tests of when they are let go.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn kept_account_key_pairs(&self) -> Option<usize> {
+        self.account
+            .borrow()
+            .as_ref()
+            .map(|account| account.epoch_keys.derived_sealing_key_pairs())
+    }
+
     /// Test observation for a host retaining its client through shutdown.
     #[cfg(any(test, feature = "testing"))]
     pub fn has_device_account_identity(&self) -> bool {
@@ -1259,6 +1276,7 @@ impl E2eeClient {
         self.shared.forget_secrets();
         self.device_account.borrow_mut().take();
         self.account.borrow_mut().take();
+        self.verified_read.borrow_mut().take();
         // Refused creations belong to this run's device and account.
         self.shared.creations.borrow_mut().refused.clear();
         ClientError::Closed
@@ -1668,6 +1686,7 @@ impl E2eeClient {
         self.shared.reset_reports();
         self.reconciled.set(false);
         *self.account.borrow_mut() = None;
+        *self.verified_read.borrow_mut() = None;
         *documents = Documents::default();
         // Once the old incarnation is deleted, the runtime has no device
         // until the new one is stored: any failure from here closes it, so

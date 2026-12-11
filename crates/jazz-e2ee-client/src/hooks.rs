@@ -31,7 +31,7 @@ use jazz_e2ee::protocol::content::{
     ContentError, DataError, EncryptedColumn, KeyMark, RowTarget, WriteChoice, WriteKey,
 };
 use jazz_e2ee::protocol::records::space::SpaceAddress;
-use jazz_e2ee::records::{EqualityValue, RecordKind, read_stored_record};
+use jazz_e2ee::records::{EqualityValue, RecordKind, StoredRecord, read_stored_record};
 
 use crate::account::rows::{Row, SPACE_ROOTS, unwrap_optional};
 use crate::merges::{Deriver, Effective, Notice};
@@ -302,12 +302,9 @@ impl Hooks {
     }
 }
 
-/// Whether the stored `cell` names an epoch whose key this device holds only
-/// as the key of a refused or lost creation of `address`.
-fn under_refused_key(keys: &KeyState, address: &SpaceAddress, cell: &[u8]) -> bool {
-    let Ok(record) = read_stored_record(cell) else {
-        return false;
-    };
+/// Whether a stored cell, read as `record`, names an epoch whose key this
+/// device holds only as the key of a refused or lost creation of `address`.
+fn under_refused_key(keys: &KeyState, address: &SpaceAddress, record: &StoredRecord<'_>) -> bool {
     keys.held.roots_of(address).into_iter().any(|space| {
         space
             .depth_of(record.epoch_id)
@@ -818,9 +815,9 @@ impl E2eeHooks for Hooks {
                     }
                 };
                 let stored = stored.ok().flatten();
-                let streamed = stored.is_some_and(|stored| {
-                    read_stored_record(stored).is_ok_and(|record| record.kind == RecordKind::Stream)
-                });
+                // The stored value's record, read once for what follows.
+                let record = stored.and_then(|stored| read_stored_record(stored).ok());
+                let streamed = record.is_some_and(|record| record.kind == RecordKind::Stream);
                 let notice = |code: UnreadableCode, space: &SpaceAddress| Unreadable {
                     table: site.table.to_owned(),
                     id: Some(row_uuid),
@@ -903,8 +900,8 @@ impl E2eeHooks for Hooks {
                 row.set_cell(name, Some(decoded), codec.value_type.clone());
                 // A cell that opened under the key of a refused or lost
                 // creation is for the repair to rewrite (protocol §3.2).
-                if let Some(stored) = stored
-                    && under_refused_key(&keys, &address, stored)
+                if let Some(record) = &record
+                    && under_refused_key(&keys, &address, record)
                 {
                     self.shared
                         .note_repairable(site.table, row_uuid, &address, name);

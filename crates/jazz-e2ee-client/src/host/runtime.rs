@@ -261,6 +261,16 @@ struct NativeReadiness {
     finished: Cell<u64>,
 }
 
+/// An automatic recovery handed to the loop before its first verification
+/// (`recoveryAtStart`): run in the turn that verifies, on the status it
+/// verified, and answered with that status and the one recovery reached.
+struct HandedRecovery {
+    secret: RecoverySecret,
+    answer: futures::channel::oneshot::Sender<RecoveryAtStart>,
+}
+
+type RecoveryAtStart = Result<(AccountStatus, Option<AccountStatus>), String>;
+
 enum Verification {
     Pending,
     AwaitingRecovery,
@@ -321,6 +331,8 @@ pub struct Encryption {
     /// before the loop starts), with or without the server.
     readable: Cell<bool>,
     native: Option<NativeReadiness>,
+    /// Automatic recoveries waiting for the loop's first verification.
+    handed: RefCell<VecDeque<HandedRecovery>>,
     last_error: RefCell<Option<String>>,
     /// What the loop is doing or waiting on, for a call that waits on it.
     stage: Cell<&'static str>,
@@ -582,6 +594,7 @@ impl Encryption {
             status: Cell::new(None),
             readable: Cell::new(false),
             native,
+            handed: RefCell::default(),
             last_error: RefCell::default(),
             stage: Cell::new("starting"),
             woken_batch: Cell::new(None),
@@ -626,8 +639,14 @@ impl Encryption {
         }
     }
 
-    /// Lets the loop run as far as it can without waiting.
+    /// Lets the loop run as far as it can without waiting, on one reading
+    /// of the clock ([`crate::state::DriveClock`]).
     pub fn drive(&self) {
+        let shared = Rc::clone(&self.client.shared);
+        shared.drive_clock.during(|| self.drive_once());
+    }
+
+    fn drive_once(&self) {
         self.preparations.settle();
         let turn_was_held = self.gate.held.get();
         let mut main = self.main.borrow_mut();
@@ -662,6 +681,7 @@ impl Encryption {
         self.client.close();
         self.approvals.borrow_mut().clear();
         self.commands.borrow_mut().clear();
+        self.handed.borrow_mut().clear();
         if let Some(native) = &self.native {
             native.recovery.borrow_mut().take();
             *native.result.borrow_mut() = Verification::Failed(ClientError::Closed);
@@ -1006,11 +1026,12 @@ impl Encryption {
     ) -> Result<Option<AccountStatus>, ClientError> {
         match status {
             AccountStatus::Active => {
-                // Native startup verifies again around registration. JS returns the
-                // status it already verified once the registration succeeds.
+                // Native startup verifies again after a registration that
+                // wrote anything. JS returns the status it already verified
+                // once the registration succeeds.
                 if verify_registration {
                     self.client
-                        .start_device_account(&self.db, secret)
+                        .start_verified_device_account(&self.db, secret)
                         .await
                         .map(Some)
                 } else {
@@ -1034,6 +1055,67 @@ impl Encryption {
                 }
             }
             AccountStatus::Reenrolled => Ok(Some(status)),
+        }
+    }
+
+    /// The automatic recovery a caller runs on the status the loop verified
+    /// (`active` or `awaiting-approval`): what recovery reached, which
+    /// becomes the runtime's status when the device was awaiting approval.
+    async fn automatic_recovery(
+        &self,
+        status: AccountStatus,
+        secret: &RecoverySecret,
+    ) -> Result<Option<AccountStatus>, String> {
+        let restored = self
+            .recover_after_verification(status, secret, false)
+            .await
+            .map_err(describe)?;
+        if status == AccountStatus::AwaitingApproval
+            && let Some(restored) = restored
+        {
+            self.set_status(restored);
+        }
+        Ok(restored)
+    }
+
+    /// `recoveryAtStart`: the automatic recovery of a start, on the status
+    /// the loop verifies. Before the loop's first verification it is handed
+    /// to the loop, which runs it in the turn that verifies, before anything
+    /// else can take that turn: the same recovery a caller waiting for the
+    /// status and then asking for it would run, with no other turn between.
+    /// After it, the caller's turn runs it on the status verified, as an
+    /// automatic `recoveryRestore` does.
+    async fn recover_at_start(&self, secret: RecoverySecret) -> RecoveryAtStart {
+        let Some(status) = self.status.get() else {
+            let (answer, answered) = futures::channel::oneshot::channel();
+            self.handed
+                .borrow_mut()
+                .push_back(HandedRecovery { secret, answer });
+            (self.wake)();
+            return answered
+                .await
+                .unwrap_or_else(|_| Err(describe(ClientError::Closed)));
+        };
+        let _turn = self.gate.enter().await;
+        self.client.ensure_open().map_err(describe)?;
+        let restored = self.automatic_recovery(status, &secret).await?;
+        Ok((status, restored))
+    }
+
+    /// Runs the recoveries handed to the loop, once it holds a verified
+    /// status, each on the status as it stands when it runs.
+    async fn run_handed(&self) {
+        loop {
+            let Some(status) = self.status.get() else {
+                return;
+            };
+            let Some(handed) = self.handed.borrow_mut().pop_front() else {
+                return;
+            };
+            let outcome = self.automatic_recovery(status, &handed.secret).await;
+            let _ = handed
+                .answer
+                .send(outcome.map(|restored| (status, restored)));
         }
     }
 
@@ -1063,7 +1145,9 @@ impl Encryption {
             _ => None,
         });
         let phrase = match op.as_str() {
-            "recoveryRegister" | "recoveryRestore" => take_recovery_phrase(&mut args),
+            "recoveryRegister" | "recoveryRestore" | "recoveryAtStart" => {
+                take_recovery_phrase(&mut args)
+            }
             _ => None,
         };
         Box::pin(async move {
@@ -1152,6 +1236,30 @@ impl Encryption {
                 })
                 .collect();
             return Ok(json!({ "active": active, "queued": queued }));
+        }
+        if op == "recoveryAtStart" {
+            // Waits for the loop's verification, or takes a turn of its own.
+            let secret = recovery_secret(args, phrase, secret)?;
+            let (status, restored) = self.recover_at_start(secret).await?;
+            return Ok(json!({
+                "status": status_name(status),
+                "restored": restored.map(status_name),
+            }));
+        }
+        if op == "recoveryWithdraw" {
+            // The caller stopped waiting: what the loop has not started
+            // stays undone, as when a caller times out before asking.
+            //
+            // This withdraws every handed recovery, not only the caller's.
+            // That is fine: the host hands over at most one at a time (its
+            // start-up verification is one attempt shared by every caller,
+            // and it withdraws only when that attempt's deadline passes,
+            // before a new attempt can hand over another). Each recovery
+            // withdrawn answers `closed`, as its sender is dropped, so none
+            // is left waiting; none has run, so nothing is undone, and a
+            // later start asks for the secret again.
+            self.handed.borrow_mut().clear();
+            return Ok(Value::Null);
         }
         if op == "mergeResolutionMetrics" {
             // Memory only: never waits for the loop's turn.
@@ -1273,15 +1381,7 @@ impl Encryption {
                     None => AccountStatus::AwaitingApproval,
                 };
                 let secret = recovery_secret(args, phrase, secret)?;
-                let restored = self
-                    .recover_after_verification(status, &secret, false)
-                    .await
-                    .map_err(describe)?;
-                if status == AccountStatus::AwaitingApproval
-                    && let Some(restored) = restored
-                {
-                    self.set_status(restored);
-                }
+                let restored = self.automatic_recovery(status, &secret).await?;
                 if op == "recoveryRegister" {
                     Value::Null
                 } else {
@@ -1510,6 +1610,12 @@ async fn main_loop(this: Rc<Encryption>) {
     loop {
         this.stage.set("waiting for its turn");
         let turn = this.gate.enter().await;
+        if this.native.is_none() {
+            // A status another call verified: the recoveries handed over
+            // run on it, as their callers would have once they saw it.
+            this.stage.set("recovering with the account secret");
+            Box::pin(this.run_handed()).await;
+        }
         this.stage.set("watching the account");
         if account.is_none() {
             match Box::pin(client.watch_account(&db)).await {
@@ -1579,6 +1685,19 @@ async fn main_loop(this: Rc<Encryption>) {
             }
             if let Some(native) = &this.native {
                 native.finished.set(native.started.get());
+            }
+            // The recoveries handed over before this verification run on
+            // the status it verified, before anything else takes a turn.
+            // Their outcome is their callers'; the verification stands as
+            // verified, at the status recovery reached.
+            if this.native.is_none()
+                && let Ok(Some(status)) = verified
+                && !this.handed.borrow().is_empty()
+            {
+                this.set_status(status);
+                this.stage.set("recovering with the account secret");
+                Box::pin(this.run_handed()).await;
+                verified = Ok(this.status.get());
             }
             match verified {
                 Ok(Some(status)) => {
