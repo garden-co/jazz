@@ -314,7 +314,11 @@ export default function Wrapped2026Page() {
               <span className="block -ml-[0.04em]">wrapped</span>
               <span className="block wrapped-year">2026</span>
             </Heading>
-            <Text as="p" display="block" className="max-w-[40em] text-xl leading-relaxed">
+            <Text
+              as="p"
+              display="block"
+              className="wrapped-hero-lede max-w-[40em] text-xl leading-relaxed"
+            >
               This year Jazz was rebuilt from an empty repository into a relational database that
               runs in your own cloud: reactive, permissioned, encrypted end to end, and fast on
               every platform. 3,959 merged pull requests and a beta later, here&apos;s how it went.

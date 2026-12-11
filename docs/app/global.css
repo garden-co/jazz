@@ -1400,6 +1400,8 @@ nav.astryx-side-nav .astryx-side-nav-item {
 /* Jazz Wrapped 2026 (app/(home)/wrapped/2026/page.tsx): the homepage's
    sections, with full-bleed brand-colour bands between them. */
 .wrapped-hero {
+  /* The three-line title lifts the intro into the densest dots: fade harder. */
+  --pattern-fade: 0.85;
   min-height: 80vh;
   display: flex;
   align-items: flex-end;
@@ -1407,6 +1409,14 @@ nav.astryx-side-nav .astryx-side-nav-item {
 }
 .wrapped-year {
   color: var(--color-jazz-blue);
+}
+.wrapped-hero-lede {
+  /* A soft wash of the page background right behind the intro paragraph. */
+  padding: var(--spacing-3) var(--spacing-4);
+  margin-inline: calc(var(--spacing-4) * -1);
+  border-radius: var(--radius-container);
+  background-color: color-mix(in srgb, var(--color-background-body) 80%, transparent);
+  backdrop-filter: blur(6px);
 }
 .wrapped-kicker {
   margin: 0;
