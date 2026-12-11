@@ -205,6 +205,12 @@ export type NativeForegroundCommand =
   | { type: "drainTransfers" }
   /** How much of a large value the foreground holds (append-only command). */
   | { type: "downloadProgress"; table: string; rowId: Uint8Array; column: string }
+  /** Keep `columns` of `query`'s rows on this device, in the scope's store (append-only command). */
+  | { type: "keepOffline"; query: Uint8Array; columns: string[] }
+  /** Stop keeping a keep current; what it fetched stays (append-only command). */
+  | { type: "releaseOffline"; id: number }
+  /** How much of what a keep covers is held, answered with `progress` (append-only command). */
+  | { type: "keptProgress"; id: number }
   | { type: "encryptionOpen" }
   | { type: "takeStoreRequests" }
   | { type: "replyStore"; id: string; ok: boolean; payload: string }
@@ -340,7 +346,10 @@ export type NativeForegroundResponse =
   /** A JSON array of `{ txId, totalBytes, doneBytes, state }`. */
   | { type: "transfers"; transfersJson: string }
   /** `{ totalBytes, doneBytes, state }`, or `null`. */
-  | { type: "progress"; progressJson: string };
+  | { type: "progress"; progressJson: string }
+  /** The keep's id, the same for an equal keep made before. */
+  | { type: "keptOffline"; id: number }
+  | { type: "releasedOffline" };
 
 export type NativeForegroundSubscriptionEvent =
   | {
@@ -542,6 +551,20 @@ export function encodeNativeForegroundCommand(command: NativeForegroundCommand):
       encodeForegroundId(command.rowId, "row id"),
       encodeForegroundString(command.column),
     );
+  }
+  if (command.type === "keepOffline") {
+    return concatForegroundBytes(
+      Uint8Array.of(51),
+      encodeForegroundBytes(command.query),
+      encodeForegroundU64(command.columns.length),
+      ...command.columns.map(encodeForegroundString),
+    );
+  }
+  if (command.type === "releaseOffline") {
+    return concatForegroundBytes(Uint8Array.of(52), encodeForegroundI64(command.id));
+  }
+  if (command.type === "keptProgress") {
+    return concatForegroundBytes(Uint8Array.of(53), encodeForegroundI64(command.id));
   }
   if (command.type === "encryptionOpen") return Uint8Array.of(42);
   if (command.type === "takeStoreRequests") return Uint8Array.of(43);
@@ -1037,6 +1060,10 @@ export function decodeNativeForegroundResponse(bytes: Uint8Array): NativeForegro
       progressJson: decodeForegroundString(bytes.subarray(1), "progress"),
     };
   }
+  if (tag === 43) {
+    return { type: "keptOffline", id: decodeForegroundI64(bytes.subarray(1), "keep id") };
+  }
+  if (tag === 44 && bytes.length === 1) return { type: "releasedOffline" };
   if (tag === 38) {
     // ReportedRows: the rows, then the rows left out as JSON.
     let lengthEnd = 1;
@@ -1114,6 +1141,19 @@ function encodeForegroundU64(value: number): Uint8Array {
     bytes.push(byte);
   } while (remaining > 0);
   return Uint8Array.from(bytes);
+}
+
+/** A postcard `i64`: a zigzag varint. */
+function encodeForegroundI64(value: number): Uint8Array {
+  if (!Number.isSafeInteger(value)) {
+    throw new Error("Jazz native foreground id must be a safe integer");
+  }
+  return encodeForegroundU64(value >= 0 ? value * 2 : -value * 2 - 1);
+}
+
+function decodeForegroundI64(bytes: Uint8Array, label: string): number {
+  const zigzag = decodeForegroundU64(bytes, label);
+  return zigzag % 2 === 0 ? zigzag / 2 : -(zigzag + 1) / 2;
 }
 
 function encodeForegroundBytes(value: Uint8Array): Uint8Array {

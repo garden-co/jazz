@@ -2127,3 +2127,76 @@ fn transfer_commands_have_pinned_bytes_and_answer() {
     );
     fixture.close(foreground);
 }
+
+#[test]
+fn keep_offline_commands_have_pinned_bytes_and_keep_in_the_persistent_store() {
+    // Appended after the transfer commands; `crates/jazz-rn`'s codec writes
+    // and reads these same bytes.
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandRequest::KeepOffline {
+            query: vec![7],
+            columns: vec!["c".to_owned()],
+        })
+        .unwrap(),
+        vec![51, 1, 7, 1, 1, b'c']
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandRequest::ReleaseOffline { id: 3 }).unwrap(),
+        vec![52, 6]
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandRequest::KeptProgress { id: 3 }).unwrap(),
+        vec![53, 6]
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::KeptOffline { id: 3 }).unwrap(),
+        vec![43, 6]
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::ReleasedOffline).unwrap(),
+        vec![44]
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("alice.sqlite");
+    let fixture = Fixture::new();
+    let capability = fixture.admit(&path, "alice", 0x14);
+    let foreground = fixture.open(&capability);
+    fixture.insert_todo(foreground, [0xa2; 16], "kept");
+    fixture.tick(foreground);
+    let keep = ForegroundDbCommandRequest::KeepOffline {
+        query: todos_query(),
+        columns: vec!["title".to_owned()],
+    };
+    let ForegroundDbCommandResponse::KeptOffline { id } = fixture.execute(foreground, keep.clone())
+    else {
+        panic!("KeepOffline");
+    };
+    // An equal keep is the same keep.
+    assert_eq!(
+        fixture.execute(foreground, keep),
+        ForegroundDbCommandResponse::KeptOffline { id }
+    );
+    // Written here, so it is all on this device already.
+    let ForegroundDbCommandResponse::Progress { progress_json } =
+        fixture.execute(foreground, ForegroundDbCommandRequest::KeptProgress { id })
+    else {
+        panic!("KeptProgress");
+    };
+    let progress: serde_json::Value = serde_json::from_str(&progress_json).unwrap();
+    assert_eq!(progress["state"], "done", "{progress_json}");
+    assert_eq!(
+        fixture.execute(
+            foreground,
+            ForegroundDbCommandRequest::ReleaseOffline { id }
+        ),
+        ForegroundDbCommandResponse::ReleasedOffline
+    );
+    assert_eq!(
+        fixture.execute(foreground, ForegroundDbCommandRequest::KeptProgress { id }),
+        ForegroundDbCommandResponse::Progress {
+            progress_json: "null".to_owned()
+        }
+    );
+    fixture.close(foreground);
+}

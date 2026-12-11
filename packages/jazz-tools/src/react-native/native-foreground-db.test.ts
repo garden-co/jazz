@@ -535,3 +535,52 @@ it("hands over a refusal nobody waits for any more without another tick", async 
 
   await vi.waitFor(() => expect(reported).toHaveBeenCalledExactlyOnceWith(event));
 });
+
+it("keeps values offline through the foreground channel", () => {
+  const answers: Record<string, unknown> = {
+    keepOffline: { type: "keptOffline", id: 3 },
+    releaseOffline: { type: "releasedOffline" },
+    keptProgress: {
+      type: "progress",
+      progressJson: JSON.stringify({ totalBytes: 10, doneBytes: 4, state: "waiting" }),
+    },
+  };
+  const sent: unknown[] = [];
+  const db = new NativeForegroundDb(
+    { execute: (command: Uint8Array) => command, tick: vi.fn(), close: () => true },
+    {
+      encodeNativeForegroundCommand(command: { type: string }) {
+        sent.push(command);
+        return Uint8Array.from(command.type, (char) => char.charCodeAt(0));
+      },
+      decodeNativeForegroundResponse: (bytes: Uint8Array) => answers[String.fromCharCode(...bytes)],
+    } as never,
+  );
+  expect(db.keepOfflineQuery(Uint8Array.of(7), ["body"])).toBe(3);
+  expect(db.keptProgress(3)).toEqual({ totalBytes: 10, doneBytes: 4, state: "waiting" });
+  db.releaseOffline(3);
+  expect(sent).toEqual([
+    { type: "keepOffline", query: Uint8Array.of(7), columns: ["body"] },
+    { type: "keptProgress", id: 3 },
+    { type: "releaseOffline", id: 3 },
+  ]);
+});
+
+it("refuses to keep values offline on a native build without the commands", () => {
+  const db = new NativeForegroundDb(
+    {
+      execute: () => {
+        throw new Error("Unsupported native foreground command");
+      },
+      tick: vi.fn(),
+      close: () => true,
+    },
+    {
+      encodeNativeForegroundCommand: () => Uint8Array.of(51),
+      decodeNativeForegroundResponse: () => ({ type: "rows" }),
+    } as never,
+  );
+  expect(() => db.keepOfflineQuery(Uint8Array.of(7), ["body"])).toThrow(
+    /cannot keep values offline/,
+  );
+});
