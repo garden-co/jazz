@@ -3117,6 +3117,11 @@ impl Printer<'_, '_> {
             PolicyExpr::And(items) if items.len() >= 2 => {
                 wrap(self.all(items, levels, 3).join(" and "), 2, precedence)
             }
+            PolicyExpr::SelfRead => "hasCurrentAccess()".into(),
+            PolicyExpr::AtVersion(inner) if **inner == PolicyExpr::SelfRead => {
+                "hasHistoricalAccess()".into()
+            }
+            PolicyExpr::AtVersion(inner) => format!("past({})", self.policy(inner, levels, 0)),
             PolicyExpr::Or(items) => format!("anyOf({})", self.all(items, levels, 0).join(", ")),
             PolicyExpr::And(items) => format!("allOf({})", self.all(items, levels, 0).join(", ")),
             PolicyExpr::Not(inner) => wrap(

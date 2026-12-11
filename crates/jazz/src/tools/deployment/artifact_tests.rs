@@ -48,6 +48,7 @@ fn always() -> TablePolicies {
         insert: OperationPolicy::with_check(PolicyExpr::True),
         update: OperationPolicy::using_and_check(PolicyExpr::True, PolicyExpr::True),
         delete: OperationPolicy::using(PolicyExpr::True),
+        ..TablePolicies::default()
     }
 }
 
@@ -243,6 +244,7 @@ fn shared_todos() -> ArtifactInput {
                         column: "owner".into(),
                     })),
                 ])),
+                ..TablePolicies::default()
             },
         ),
         (
@@ -1374,6 +1376,11 @@ fn policy_variants(expr: &PolicyExpr, seen: &mut BTreeSet<&'static str>) {
             policy_variants(inner, seen);
             "Not"
         }
+        PolicyExpr::SelfRead => "SelfRead",
+        PolicyExpr::AtVersion(inner) => {
+            policy_variants(inner, seen);
+            "AtVersion"
+        }
         PolicyExpr::True => "True",
         PolicyExpr::False => "False",
     };
@@ -1395,6 +1402,7 @@ fn through_the_permissions_file(expr: &PolicyExpr) -> TablePolicies {
             using: Some(expr.clone()),
             with_check: Some(PolicyExpr::False),
         },
+        ..TablePolicies::default()
     };
     permissions.insert(TableName::from("todos"), policies.clone());
     let file = permissions_file::write(&permissions, &current, &relations).unwrap();

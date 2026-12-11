@@ -5009,6 +5009,8 @@ impl EvidenceWalk<'_> {
                 list.iter().all(|p| self.walk(p, table, own, outer))
             }
             PolicyExpr::Not(inner) => self.walk(inner, table, own, outer),
+            // History-rule nodes: no read policy holds them.
+            PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => false,
             PolicyExpr::Cmp {
                 column: c,
                 value: v,

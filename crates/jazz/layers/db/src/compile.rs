@@ -2564,6 +2564,12 @@ impl<'a> Ctx<'a> {
         Ok(match policy {
             PolicyExpr::True => "1".to_owned(),
             PolicyExpr::False => "0".to_owned(),
+            PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => {
+                return Err(query_error(
+                    "hasCurrentAccess(), hasHistoricalAccess(), now and past are only \
+                     allowed in a readHistory rule",
+                ));
+            }
             PolicyExpr::And(parts) => {
                 let parts = parts
                     .iter()
