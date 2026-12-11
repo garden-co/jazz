@@ -1234,6 +1234,21 @@ server answers only for a version the reader may read, with nodes of that
 version's tree (`Chunks { nodes, missing }`). A row is installed only once its
 chunks are present (`INV-SYNC-46`).
 
+Two optional exchanges are negotiated by `Hello` feature bits; protocol
+version 6 is unchanged, and their messages take new tags after the existing
+ones, so a peer without the bit neither sends nor receives them:
+
+- `FEATURE_CHUNK_ACKS` (`1 << 20`): the server answers each `PushChunks`, once
+  its nodes are stored, with `ChunksStored { through }` (tag 25), `through`
+  counting the session's pushes on this link from 1. A relay sends it only
+  once its own upstream stored the nodes (SPEC 19.8, Relays).
+- `FEATURE_CHUNK_RESUME` (`1 << 21`): before pushing again the nodes of a
+  commit whose push started on an earlier link, the client sends
+  `HeldChunks { id, hashes }` (tag 26) and waits for `Held { id, held }`
+  (tag 27), a bit per hash (least significant first) set where an unexpired
+  receipt of the session's author holds it. `HeldChunks` counts as a push for
+  `ChunksStored`.
+
 Within a session the server ships later versions' chunked cells as deltas over
 the version it last shipped of that row. A replica that cannot apply a delta
 (it lacks that base version) sends `ResendWhole { rows }` for those rows, and
