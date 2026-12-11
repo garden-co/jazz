@@ -74,3 +74,48 @@ export function runAfterPreparation<T>(
   const result = attempt();
   return result instanceof Promise ? ownerPreparation(client).run(() => result) : result;
 }
+
+/**
+ * `operation` of a transaction: after the transaction's earlier operations
+ * (`preparation`) and, among the writes of `client`'s runtime, at the place
+ * this call takes now. A transaction whose begin waits in the runtime's
+ * queue (a hand-off from the thin client, an encrypted space's key) would
+ * otherwise join that queue only once its own preparation reached the
+ * operation, behind writes made after it (a write right after `commit()`
+ * ran before the commit). Without both waiting, as
+ * `preparation.run(() => runAfterPreparation(client, operation))`.
+ */
+export function runInTransactionOrder<T>(
+  preparation: WritePreparation,
+  client: object & {
+    preparationOwner?: () => object;
+    retryAfterKey?: <R>(operation: () => R) => R | Promise<R>;
+  },
+  operation: () => T | Promise<T>,
+): T | Promise<T> {
+  const owner = getOwnerPreparation(client);
+  if (!preparation.pending || !owner?.pending)
+    return preparation.run(() => runAfterPreparation(client, operation));
+  // Its place in the runtime's queue, taken now: reached once the writes
+  // ahead of it ran, held until the operation ran.
+  let reach!: () => void;
+  let refuse!: (error: unknown) => void;
+  const reached = new Promise<void>((resolve, reject) => {
+    reach = resolve;
+    refuse = reject;
+  });
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => (finish = resolve));
+  void Promise.resolve(
+    owner.run(() => {
+      reach();
+      return finished;
+    }),
+  ).catch(refuse);
+  const ran = preparation.run(async () => {
+    await reached;
+    return client.retryAfterKey ? client.retryAfterKey(operation) : operation();
+  });
+  void Promise.resolve(ran).then(finish, finish);
+  return ran;
+}
