@@ -7,7 +7,6 @@ members = [
   "crates/jazz/layers/model",
   "crates/jazz/layers/protocol",
   "crates/jazz/layers/types",
-  "crates/jazz-compression",
   "crates/jazz-e2ee",
   "crates/jazz-e2ee-client",
   "crates/jazz-text",
@@ -52,13 +51,7 @@ members = [
   "examples/jamazon-warehouse/benchmarks",
   "examples/wequencer/benchmarks",
 ]
-exclude = [
-  # The patched ruzstd fork, published as jazz-ruzstd. Not a member, since its
-  # upstream tests aren't vendored; dev/scripts/publish-crates.mjs adds it
-  # while packaging so it verifies with the crates that depend on it.
-  "vendor/ruzstd",
-  "vendor/sqlite-wasm-rs",
-]
+exclude = ["vendor/sqlite-wasm-rs"]
 
 # The browser build's SQLite. A global patch, so rusqlite's wasm FFI and
 # jazz-wasm link the same copy; it drops SQLite extensions Jazz never uses.

@@ -2459,15 +2459,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jazz-compression"
-version = "2.0.0-beta.9"
-dependencies = [
- "jazz-ruzstd",
- "lz4_flex",
- "zstd",
-]
-
-[[package]]
 name = "jazz-core"
 version = "2.0.0-beta.9"
 dependencies = [
@@ -2877,10 +2868,6 @@ dependencies = [
  "tokio-util",
  "tracing-subscriber",
 ]
-
-[[package]]
-name = "jazz-ruzstd"
-version = "0.8.3"
 
 [[package]]
 name = "jazz-server"
@@ -3384,15 +3371,6 @@ name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
-
-[[package]]
-name = "lz4_flex"
-version = "0.11.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "373f5eceeeab7925e0c1098212f2fbc4d416adec9d35051a6ab251e824c1854a"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "macroific"
@@ -6820,12 +6798,6 @@ dependencies = [
  "keccak 0.2.2",
  "sponge-cursor",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
 
 [[package]]
 name = "typed-path"

@@ -174,6 +174,13 @@ impl Part {
         }
     }
 
+    /// The byte range `range` of a bytes column ([`Part::Bytes`]).
+    pub fn bytes(range: std::ops::Range<usize>) -> Self {
+        Self::Bytes {
+            from: range.start as u64,
+            to: range.end as u64,
+        }
+    }
 }
 
 /// Human-readable query JSON retains the relation tree. Non-human serializers
