@@ -298,6 +298,29 @@ public class Jazz internal constructor(
             }
         }.buffer(Channel.UNLIMITED)
 
+    /**
+     * Keeps the large [columns] (bytes or long strings) of every row [query]
+     * matches on this device: their whole values download now, and so do
+     * those of rows that join the query later and of new versions, while the
+     * app is online. The keep is saved, so it outlives a restart; keeping the
+     * same query and columns again returns the same [KeepId]. To keep one
+     * row, query it by id.
+     */
+    public suspend fun <Row : Any> keepOffline(query: Query<Row>, vararg columns: Column<*>): KeepId = io {
+        val json = native.keepOffline(query.toJson(), columns.map { it.name })
+        KeepId((jazzJson.parseToJsonElement(json) as JsonObject)["id"]!!.jsonPrimitive.long)
+    }
+
+    /** Stops keeping [id]. What was downloaded stays until its row changes. */
+    public suspend fun releaseOffline(id: KeepId): Unit = io { native.releaseOffline(id.value) }
+
+    /** How much of what [id] keeps is on this device, summed over its query's rows; `null` when not kept. */
+    public suspend fun keptProgress(id: KeepId): TransferProgress? =
+        io { native.keptProgress(id.value)?.let(TransferProgress::parse) }
+
+    /** What this device keeps offline. */
+    public suspend fun keptOffline(): List<Kept> = io { Kept.parseList(native.keptOffline()) }
+
     private fun isClosedNotice(json: String): Boolean =
         json.contains("\"kind\"") &&
             ((jazzJson.parseToJsonElement(json) as? JsonObject)?.get("kind") as? JsonPrimitive)?.content == "closed"

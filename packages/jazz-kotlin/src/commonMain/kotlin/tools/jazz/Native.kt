@@ -120,6 +120,19 @@ public interface Native : AutoCloseable {
     public fun beginUpload(table: String, column: String, kind: String, id: String?, rowJson: String?): NativeUpload =
         throw JazzException.NotSupported("streaming uploads")
 
+    /** Keeps [columns] of every row the query matches on this device; `{"id": n}`. */
+    public fun keepOffline(queryJson: String, columns: List<String>): String =
+        throw JazzException.NotSupported("keeping values offline")
+
+    /** Stops keeping [id] offline. */
+    public fun releaseOffline(id: Long): Unit = throw JazzException.NotSupported("keeping values offline")
+
+    /** How much of keep [id]'s values is here, as JSON, or `null` when not kept. */
+    public fun keptProgress(id: Long): String? = throw JazzException.NotSupported("keeping values offline")
+
+    /** What is kept offline, as JSON: `[{"id", "table", "columns"}]`. */
+    public fun keptOffline(): String = "[]"
+
     /** The permissions bundle a backend published, or `null` for a client. */
     public fun bundle(): String? = null
 

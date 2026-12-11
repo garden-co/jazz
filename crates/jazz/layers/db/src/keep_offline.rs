@@ -103,8 +103,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(kept)
     }
 
-    /// The stored cell `column` of `row`, as this store's own reads see
-    /// it, or `None` when the row is not held (or not readable here).
+    /// The stored cell `column` of `row`, or `None` when the row is not
+    /// held. Read unfiltered, as [`Self::kept_rows`] lists rows: a replica
+    /// holds only what it was given, and the upstream checks each pull
+    /// against the version it cites (SPEC 19.8).
     async fn held_cell(
         &self,
         schema: Rc<Schema>,
@@ -113,7 +115,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         column: &str,
     ) -> Result<Option<Sql>, Error> {
         let prepared = large_ops::PreparedCell::new(schema, table, row, column)?;
-        match self.physical_cell(&prepared, self.reader()).await {
+        match self.physical_cell(&prepared, None).await {
             Ok((_, cell)) => Ok(Some(cell)),
             Err(error) if error.code == ErrorCode::NotObserved => Ok(None),
             Err(error) => Err(error),
@@ -304,7 +306,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// A kept query's download progress: [`Self::download_progress`]
-    /// summed over the rows of the query held here and every kept column.
+    /// summed over the rows of the query held here and every kept column,
+    /// with inline values counted as held.
     /// `None` when `id` is not kept.
     pub async fn kept_progress(&self, id: KeepId) -> Result<Option<TransferProgress>, Error> {
         let inner = self.inner.without_overlay();
@@ -312,18 +315,33 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(None);
         };
         let prepared = self.prepare_query_bound(&query, binding)?;
+        let schema = self.operation_schema();
         let (mut total, mut done) = (0u64, 0u64);
         for row in inner.kept_rows(&prepared).await? {
             for column in &columns {
-                match self.download_progress(&query.table, row, column).await {
-                    Ok(Some(progress)) => {
-                        total += progress.total_bytes;
-                        done += progress.done_bytes;
-                    }
-                    Ok(None) => {}
-                    Err(error) if error.code == ErrorCode::NotObserved => {}
-                    Err(error) => return Err(error),
+                let Some(cell) = inner
+                    .held_cell(schema.clone(), &query.table, row, column)
+                    .await?
+                else {
+                    continue;
+                };
+                if matches!(cell, Sql::Null) {
+                    continue;
                 }
+                // An inline value is held whole with its row.
+                let (held, length) = match inner.chunks.logical(cell.as_ref()).await? {
+                    Logical::Inline(bytes) => (bytes.len() as u64, bytes.len() as u64),
+                    Logical::Chunked(value) => {
+                        crate::large::held_under(
+                            &inner.conn,
+                            &value.root.object_hash.0,
+                            value.byte_length,
+                        )
+                        .await?
+                    }
+                };
+                total += length;
+                done += held.min(length);
             }
         }
         let state = if done >= total {

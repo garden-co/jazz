@@ -526,6 +526,21 @@ RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_insert(uint64_t ptr, RustBuffer 
 RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_insert_at(uint64_t ptr, RustBuffer table, RustBuffer row_json, RustBuffer tier, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_KEEP_OFFLINE
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_KEEP_OFFLINE
+RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_keep_offline(uint64_t ptr, RustBuffer query_json, RustBuffer columns, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_KEPT_OFFLINE
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_KEPT_OFFLINE
+RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_kept_offline(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_KEPT_PROGRESS
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_KEPT_PROGRESS
+RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_kept_progress(uint64_t ptr, int64_t id, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_LINK
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_LINK
 RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_link(uint64_t ptr, RustBuffer bearer, RustCallStatus *_Nonnull out_status
@@ -569,6 +584,11 @@ void uniffi_jazz_ffi_fn_method_jazzhandle_reconnect(uint64_t ptr, RustCallStatus
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_REFRESH
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_REFRESH
 void uniffi_jazz_ffi_fn_method_jazzhandle_refresh(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_RELEASE_OFFLINE
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_RELEASE_OFFLINE
+void uniffi_jazz_ffi_fn_method_jazzhandle_release_offline(uint64_t ptr, int64_t id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_RESTORE
@@ -1422,6 +1442,24 @@ uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_insert_at(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_KEEP_OFFLINE
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_KEEP_OFFLINE
+uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_keep_offline(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_KEPT_OFFLINE
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_KEPT_OFFLINE
+uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_kept_offline(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_KEPT_PROGRESS
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_KEPT_PROGRESS
+uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_kept_progress(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_LINK
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_LINK
 uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_link(void
@@ -1473,6 +1511,12 @@ uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_reconnect(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_REFRESH
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_REFRESH
 uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_refresh(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_RELEASE_OFFLINE
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_RELEASE_OFFLINE
+uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_release_offline(void
     
 );
 #endif

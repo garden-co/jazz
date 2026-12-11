@@ -211,6 +211,11 @@ public class UniffiNative internal constructor(private val root: JazzHandle) : N
     override fun unwatchDownload(watch: Long) {
         live { handle.unwatchDownload(watch.toULong()) }
     }
+    override fun keepOffline(queryJson: String, columns: List<String>): String =
+        live { handle.keepOffline(queryJson, columns) }
+    override fun releaseOffline(id: Long): Unit = live { handle.releaseOffline(id) }
+    override fun keptProgress(id: Long): String? = live { handle.keptProgress(id) }.takeUnless { it == "null" }
+    override fun keptOffline(): String = live { handle.keptOffline() }
     override fun refresh(): Unit = live { handle.refresh() }
     override fun bundle(): String? = live { handle.bundle() }
     override fun memberAdd(table: String, id: String, accountId: String, tier: String?): String =

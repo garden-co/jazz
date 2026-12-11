@@ -1376,6 +1376,64 @@ impl Core {
         Ok(())
     }
 
+    /// Keeps the large `columns` of every row `query_json` matches on this
+    /// device: their whole values download now, and so do those of rows
+    /// that join the query and of new versions. Persisted. `{"id": n}`,
+    /// the same id for the same query and columns.
+    pub fn keep_offline(&self, query_json: &str, columns: Vec<String>) -> Result<String> {
+        let (table_name, query, _) = convert::query(
+            &self.schema,
+            &self.relations,
+            &convert::parse(query_json, "the query")?,
+        )?;
+        let table = self.table(&table_name)?.clone();
+        for column in &columns {
+            convert::column(&table, &table_name, column)?;
+        }
+        let id = self.wait(self.open_jazz()?.with_client(move |client| async move {
+            let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+            Ok(client.keep_offline_query(&query, &columns).await?)
+        }))?;
+        Ok(serde_json::json!({ "id": id.0 }).to_string())
+    }
+
+    /// Stops keeping `id` offline; what was downloaded stays until its row
+    /// version goes.
+    pub fn release_offline(&self, id: i64) -> Result<()> {
+        self.wait(self.open_jazz()?.with_client(move |client| async move {
+            Ok(client
+                .release_offline(jazz_app_support::jazz::db::KeepId(id))
+                .await?)
+        }))
+    }
+
+    /// How much of keep `id`'s values is on this device:
+    /// `{"totalBytes", "doneBytes", "state"}`, or `null` when not kept.
+    pub fn kept_progress(&self, id: i64) -> Result<String> {
+        let progress = self.wait(self.open_jazz()?.with_client(move |client| async move {
+            Ok(client
+                .kept_progress(jazz_app_support::jazz::db::KeepId(id))
+                .await?)
+        }))?;
+        Ok(serde_json::to_string(&progress).unwrap_or_else(|_| "null".into()))
+    }
+
+    /// What is kept offline: `[{"id", "table", "columns"}]`.
+    pub fn kept_offline(&self) -> Result<String> {
+        let kept = self.wait(
+            self.open_jazz()?
+                .with_client(move |client| async move { Ok(client.kept_offline().await?) }),
+        )?;
+        Ok(Json::Array(
+            kept.into_iter()
+                .map(|kept| {
+                    serde_json::json!({ "id": kept.id.0, "table": kept.query.table, "columns": kept.columns })
+                })
+                .collect(),
+        )
+        .to_string())
+    }
+
     /// Begins a transaction: its reads see a snapshot and its own writes,
     /// and its writes commit together or not at all. Serializable, its
     /// commit is refused (`Conflict`) if what it read changed meanwhile;
