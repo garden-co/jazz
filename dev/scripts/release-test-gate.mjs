@@ -19,7 +19,7 @@
  * Examples E2E and succeeds only when both did, so its successful dispatch on
  * the same head stands for them.
  */
-export const RELEASE_CANDIDATE_GATE = Object.freeze({
+const RELEASE_CANDIDATE_GATE = Object.freeze({
   file: "release-candidate.yml",
   label: "Release candidate gate",
   events: Object.freeze(["workflow_dispatch"]),
@@ -45,7 +45,7 @@ export const RELEASE_TEST_WORKFLOWS = Object.freeze([
 ]);
 
 /** True when a run is a completed success of the given workflow at `headSha`. */
-export function isQualifyingRun(run, workflow, headSha) {
+function isQualifyingRun(run, workflow, headSha) {
   return (
     run.head_sha === headSha &&
     run.status === "completed" &&

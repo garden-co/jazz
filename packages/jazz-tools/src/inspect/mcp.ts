@@ -280,7 +280,7 @@ type Json = Record<string, unknown>;
  * Never dropped: a call that names a user must not run with the backend's
  * authority instead.
  */
-export function asArgument(args: Json): { as?: InspectAs } {
+function asArgument(args: Json): { as?: InspectAs } {
   const { as, claims } = args;
   const refuse = (message: string) => new InspectError("bad_request", message);
   if (as === undefined) {

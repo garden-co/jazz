@@ -22,7 +22,7 @@ export const COMPOSITE_MECHANISM_VERSION = 1;
 /** How a backend names the mechanism when it forwards a proof to the core. */
 export const COMPOSITE_PROOF_MECHANISM = `${COMPOSITE_MECHANISM}/${COMPOSITE_MECHANISM_VERSION}`;
 /** The JWT `alg` of a composite sign-in token. */
-export const COMPOSITE_TOKEN_ALG = "ML-DSA-65-Ed25519";
+const COMPOSITE_TOKEN_ALG = "ML-DSA-65-Ed25519";
 
 const ML_SEED_DOMAIN = "jazz-auth-pq-sign-v1";
 const LABEL = "COMPSIG-MLDSA65-Ed25519-SHA512";
@@ -33,8 +33,8 @@ const CHALLENGE_CONTEXT = "jazz-local-first-challenge-v1";
 
 const ML_PUBLIC_BYTES = 1952;
 const ML_SIGNATURE_BYTES = 3309;
-export const COMPOSITE_PUBLIC_KEY_BYTES = ML_PUBLIC_BYTES + 32;
-export const COMPOSITE_SIGNATURE_BYTES = ML_SIGNATURE_BYTES + 64;
+const COMPOSITE_PUBLIC_KEY_BYTES = ML_PUBLIC_BYTES + 32;
+const COMPOSITE_SIGNATURE_BYTES = ML_SIGNATURE_BYTES + 64;
 
 const DEFAULT_TTL_SECONDS = 3600;
 const MAX_CLOCK_SKEW_SECONDS = 60;
@@ -104,7 +104,7 @@ function isSmallOrder(bytes: Uint8Array): boolean {
 }
 
 /** Both halves must verify; anything malformed is false. */
-export function verifyComposite(
+function verifyComposite(
   publicKey: Uint8Array,
   context: Uint8Array,
   message: Uint8Array,
@@ -138,7 +138,7 @@ export function verifyComposite(
 }
 
 /** The subject a composite public key stands for: the one its Ed25519 half derives. */
-export function subjectOfCompositeKey(publicKey: Uint8Array): string {
+function subjectOfCompositeKey(publicKey: Uint8Array): string {
   if (publicKey.length !== COMPOSITE_PUBLIC_KEY_BYTES) {
     throw new LocalFirstTokenError("composite public key must be 1984 bytes");
   }

@@ -10,11 +10,11 @@ export interface StrokeData {
   width: number;
 }
 
-export const INTERNAL_WIDTH = 1000;
-export const INTERNAL_HEIGHT = 750;
+const INTERNAL_WIDTH = 1000;
+const INTERNAL_HEIGHT = 750;
 export const STROKE_WIDTH = 6;
-export const ERASER_SCALE = 2.5;
-export const ERASER_RADIUS = STROKE_WIDTH * ERASER_SCALE;
+const ERASER_SCALE = 2.5;
+const ERASER_RADIUS = STROKE_WIDTH * ERASER_SCALE;
 export const ERASER_WIDTH = ERASER_RADIUS * 2;
 
 export function renderCanvasFrame(
@@ -81,7 +81,7 @@ export function colorFromUserId(userId: string) {
   return `hsl(${hue} ${saturation}% ${lightness}%)`;
 }
 
-export function drawStroke(ctx: CanvasRenderingContext2D, stroke: StrokeData) {
+function drawStroke(ctx: CanvasRenderingContext2D, stroke: StrokeData) {
   if (stroke.points.length === 0) return;
   const [first, ...rest] = stroke.points;
 
@@ -104,7 +104,7 @@ export function drawStroke(ctx: CanvasRenderingContext2D, stroke: StrokeData) {
   ctx.stroke();
 }
 
-export function drawErasePreview(ctx: CanvasRenderingContext2D, point: Point, radius: number) {
+function drawErasePreview(ctx: CanvasRenderingContext2D, point: Point, radius: number) {
   ctx.save();
   ctx.strokeStyle = "rgba(0, 0, 0, 0.4)";
   ctx.lineWidth = 1;

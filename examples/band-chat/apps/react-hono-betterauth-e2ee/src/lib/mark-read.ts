@@ -14,7 +14,7 @@ export interface MarkerState {
  * An empty read, a locked newest message or an older readable one prove
  * nothing, so none of them write.
  */
-export function markerToWrite({
+function markerToWrite({
   newest,
   decryptedIds,
   markers,

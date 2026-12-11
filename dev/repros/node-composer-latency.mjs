@@ -29,8 +29,11 @@ execFileSync(
   { cwd, stdio: "inherit" },
 );
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const require = createRequire(resolve(root, "crates/jazz-napi/native-binding.cjs"));
-const { nativeBinding, expectedNativeArtifactFingerprint } = require("./native-binding.cjs");
+const require = createRequire(import.meta.url);
+const {
+  nativeBinding,
+  expectedNativeArtifactFingerprint,
+} = require("../../crates/jazz-napi/native-binding.cjs");
 const binaryPath = Object.keys(require.cache).find(
   (path) => path.startsWith(resolve(root, "crates/jazz-napi")) && path.endsWith(".node"),
 );

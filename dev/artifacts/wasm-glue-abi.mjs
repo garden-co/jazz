@@ -206,7 +206,7 @@ export function assertWasmGluePairs(builds, bundleSource) {
   if (problem) throw new Error(problem);
 }
 
-export function assertWasmGlueAbi(wasm, glueSource) {
+function assertWasmGlueAbi(wasm, glueSource) {
   const problem = verifyWasmGlueAbi(wasm, glueSource);
   if (problem) throw new Error(problem);
 }

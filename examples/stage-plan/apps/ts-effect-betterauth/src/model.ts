@@ -21,7 +21,7 @@ export type Me = { account: string; profile: Crew };
 export type ShowInput = Pick<Show, "name" | "venue" | "date" | "doors">;
 
 /** The pre-show checklist the server adds on request. */
-export const STANDARD_CHECKLIST = ["Load in", "Line check", "Soundcheck", "Doors"] as const;
+const STANDARD_CHECKLIST = ["Load in", "Line check", "Soundcheck", "Doors"] as const;
 
 const activityEntry = (
   me: Me,

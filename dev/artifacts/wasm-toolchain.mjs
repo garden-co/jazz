@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 
 // Target-specific overrides, in cc-rs precedence order.
-export const wasmArchiverVariables = ["AR_wasm32-unknown-unknown", "AR_wasm32_unknown_unknown"];
+const wasmArchiverVariables = ["AR_wasm32-unknown-unknown", "AR_wasm32_unknown_unknown"];
 
 export function wasmBuildEnvironment(
   env = process.env,

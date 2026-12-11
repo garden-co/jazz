@@ -6,7 +6,6 @@
  * and relations, values of the column's type).
  */
 import type {
-  AnyColumnDefinition,
   AnyTypedColumnBuilder,
   ColumnBuilderOptional,
   ColumnBuilderSqlType,
@@ -313,32 +312,6 @@ export type PolicyInput = Policy<any> | boolean | { readonly [column: string]: u
 export type ConditionsIn<I> =
   I extends Policy<infer X> ? X : I extends boolean ? never : I extends object ? I : never;
 
-type RuleInput<S, T extends keyof S> =
-  | boolean
-  | Policy<any>
-  | Conditions<S, T>
-  | ((row: Row<S, T>) => PolicyInput);
-
-/** What `definePermissions` takes for one table. Every missing operation is denied. */
-export interface RulesShape<S, T extends keyof S> {
-  read?: RuleInput<S, T>;
-  insert?: RuleInput<S, T>;
-  /** The same check before and after an update. Not with `updateIf`/`updateTo`. */
-  update?: RuleInput<S, T>;
-  /** Which rows may be updated (checked on the row before the update). Needs `updateTo`. */
-  updateIf?: RuleInput<S, T>;
-  /** What a row may be updated to; `old` is the row before, for direct comparisons. Needs `updateIf`. */
-  updateTo?:
-    | boolean
-    | Policy<any>
-    | Conditions<S, T>
-    | ((row: Row<S, T>, old: OldRow<S, T>) => PolicyInput);
-  delete?: RuleInput<S, T>;
-}
-
-/** What `definePermissions` takes: every table of the schema. */
-export type PermissionsShape<S> = { [T in keyof S]: RulesShape<S, T> };
-
 /** A refusal `definePermissions`' types report. */
 export interface PermissionError<Message extends string> {
   readonly "jazz permissions error": Message;
@@ -487,5 +460,3 @@ export interface Session<Claims = AnyClaims> {
   /** The provider's claims, `session.claims.<path>`. */
   readonly claims: Claims;
 }
-
-export type { AnyColumnDefinition };

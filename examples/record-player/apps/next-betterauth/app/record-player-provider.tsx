@@ -59,7 +59,7 @@ export function RecordPlayerProvider({
   );
 }
 
-export function SignIn() {
+function SignIn() {
   const [email, setEmail] = useState("listener@example.com");
   const [password, setPassword] = useState("record-player-demo");
   const [error, setError] = useState<string | null>(null);

@@ -1,7 +1,7 @@
 import { fetchFor } from "../runtime/in-process-transport.js";
 import { appScopedUrl } from "../runtime/url.js";
 
-export type GraphPresence = "local" | "server" | "both";
+type GraphPresence = "local" | "server" | "both";
 
 export interface MigrationGraph {
   /** The schema of the bundle the server published last: new sessions pin to it. */

@@ -12,11 +12,9 @@ import {
   type DeploymentBody,
   type DeploymentResponse,
 } from "./catalogue-api.js";
-import { shortSchemaHash } from "./schema-utils.js";
 import { fetchMigrationGraph } from "./migration-graph.js";
 import { isPermissionsFile, loadBackendAppFor, type PermissionsFile } from "./codegen-napi.js";
 
-export { shortSchemaHash };
 export type { SchemaSourceInput };
 
 export interface CatalogueServerOptions {
@@ -139,6 +137,3 @@ export async function deploy(options: DeployOptions): Promise<DeployResult> {
     await loadBackendAppFor(options.app, options.permissions),
   );
 }
-
-/** {@link deploy}, by the name `createJazz` and the test servers use. */
-export const deployApp = deploy;

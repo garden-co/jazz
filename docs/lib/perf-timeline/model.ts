@@ -1,7 +1,7 @@
 import type { HistoricalBackfill } from "./backfills.ts";
 
 export type Stage = "released" | "main" | "open";
-export type Distribution = { min: number; median: number; max: number };
+type Distribution = { min: number; median: number; max: number };
 export type RawRun = {
   id: string;
   date: string;
@@ -44,12 +44,6 @@ export type Timeline = {
   excludedRuns: number;
   excludedResults: number;
   warnings: string[];
-};
-
-export const stages: Record<Stage, { label: string; color: string; dash: string }> = {
-  released: { label: "Released", color: "#b66822", dash: "" },
-  main: { label: "Main", color: "#167968", dash: "" },
-  open: { label: "Open PR", color: "#7761b8", dash: "7 5" },
 };
 
 /**

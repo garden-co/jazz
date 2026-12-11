@@ -1064,7 +1064,7 @@ export type SlowQueryLogOptions = {
 };
 
 /** @internal Split a slow-query report line into its summary and its plan and SQL. */
-export function slowQuerySummary(line: string): string {
+function slowQuerySummary(line: string): string {
   // `SlowQuery::line` ends every line with ". Plan: <plan>. SQL: <sql>".
   const plan = line.indexOf(". Plan: ");
   return plan === -1 ? line : line.slice(0, plan);
@@ -5850,7 +5850,7 @@ export function txIdFromContext(writeContext?: string | null): OpenTransactionId
 export type EncodedBranchView = { head: unknown; base?: unknown };
 
 /** Options of a view-aware partial-value update (`updateLargeValuesWithOptions`). */
-export type LargeValueUpdateOptions = {
+type LargeValueUpdateOptions = {
   head?: unknown;
   base?: unknown;
   updatedAtMs?: number;

@@ -1332,8 +1332,6 @@ export function createInspector(deps: InspectorDeps) {
   };
 }
 
-export type Inspector = ReturnType<typeof createInspector>;
-
 /** The most of a bytes value `get` answers at once: its base64 stays within an answer. */
 const MAX_PART_BYTES = 512 * 1024;
 /** The most UTF-16 code units of a text value `get` answers at once. */

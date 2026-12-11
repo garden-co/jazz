@@ -231,19 +231,6 @@ export const readOrdersWithRequiredCustomer = Effect.gen(function* () {
 });
 // #endregion reading-require-includes-effect
 
-// #region reading-seeding-effect
-export const seedDefaultProject = Effect.gen(function* () {
-  const jazz = yield* Jazz;
-  // Read from the server before seeding — prevents duplicate seeding
-  // from concurrent fresh clients on first visit.
-  const existing = yield* jazz.all(app.projects, { tier: "remote" });
-
-  if (existing.length === 0) {
-    yield* jazz.insert(app.projects, { name: "Default" });
-  }
-});
-// #endregion reading-seeding-effect
-
 // #region writing-crud-effect
 export const writeTodoCrud = Effect.fn("writeTodoCrud")(function* (todoId: string) {
   const jazz = yield* Jazz;

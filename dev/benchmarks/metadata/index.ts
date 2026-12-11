@@ -11,13 +11,8 @@ import { musicAgentBenchmarks } from "../../../examples/music-agent/benchmarks/m
 import { bigLabelBenchmarks } from "../../../examples/big-label/benchmarks/metadata.ts";
 import { permissionedBenchmarks } from "../../../examples/permissioned-resources/benchmarks/metadata.ts";
 import { loadTimeBenchmarks } from "../example-load-times/metadata.ts";
-export { metadataRevision, throughput, type BenchmarkMetadata } from "./types.ts";
-export {
-  formerBenchmarks,
-  formerBenchmarkNames,
-  stitchedFormerNames,
-  type FormerBenchmark,
-} from "./former-names.ts";
+export { throughput, type BenchmarkMetadata } from "./types.ts";
+export { formerBenchmarks, formerBenchmarkNames, stitchedFormerNames } from "./former-names.ts";
 
 // Hero examples in the docs page's order, then the anonymized adopter
 // workload, then the example apps' browser load times.

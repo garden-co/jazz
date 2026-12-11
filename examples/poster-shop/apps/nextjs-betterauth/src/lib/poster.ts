@@ -18,8 +18,6 @@ export const PALETTE = [
   { key: "teal", label: "Teal", token: "--color-data-teal-3" },
 ] as const;
 
-export type PaletteKey = (typeof PALETTE)[number]["key"];
-
 /** Resolve a stored fill to a CSS colour. Unknown values (for example rows
  * written by older clients) fall back to ink instead of reaching the DOM. */
 export function fillColor(fill: string): string {

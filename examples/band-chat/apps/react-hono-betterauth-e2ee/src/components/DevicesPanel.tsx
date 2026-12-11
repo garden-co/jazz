@@ -602,7 +602,7 @@ export function ApprovalCode({
   return <ErrorText>{approvalMessage(approval.failure)}</ErrorText>;
 }
 
-export function approvalMessage(failure: Failure): string {
+function approvalMessage(failure: Failure): string {
   switch (failure.code) {
     case "no-challenge":
       return "Your other device hasn't started the approval yet. Choose Approve next to this browser there, then show the code again.";

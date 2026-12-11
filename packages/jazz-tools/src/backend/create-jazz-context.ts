@@ -34,7 +34,7 @@ export type BackendSchemaSource = WasmSchemaSource;
 export type BackendQuerySchemaSource = QuerySchemaSource;
 export type BackendSchemaInput = SchemaSourceInput;
 
-export type BackendDriver =
+type BackendDriver =
   | {
       type: "persistent";
       /** Directory of the server runtime's SQLite store. */

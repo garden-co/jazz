@@ -3,7 +3,7 @@ import { anthropicProvider } from "./anthropic-provider";
 import type { AgentProvider } from "./provider";
 import { scriptedProvider } from "./scripted-provider";
 
-export const DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5";
+const DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5";
 
 /**
  * The scripted agent is the default so the example runs offline and its

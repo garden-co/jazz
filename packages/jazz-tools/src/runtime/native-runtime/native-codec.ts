@@ -1,16 +1,5 @@
 import { compareUtf8, Utf8Decoder } from "../utf8.js";
 import { parseUuidBytes } from "../hex.js";
-import {
-  type NativeRowBatch,
-  type NativeRelationSubscriptionSnapshot,
-  type NativeRemovedRow,
-  type DescriptorField,
-  readNativeRowBatch,
-  readNativeRelationSubscriptionSnapshot,
-  readNativeRemovedRow,
-  readNativeSubscriptionDelta,
-  writeValueType,
-} from "./native-row-codec.js";
 import { parseCanonicalAuthorSubject } from "../author-id.js";
 import { exactSignedI64 } from "./exact-integer.js";
 import { runtimeSchemaJsonReplacer } from "../../drivers/schema-wire.js";
@@ -26,19 +15,12 @@ export {
   nativeRowDescriptorPublicName,
   readNativeRowBatch,
   readNativeRelationSubscriptionSnapshot,
-  readNativeRemovedRow,
   readNativeSubscriptionDelta,
-  readDescriptor,
-  readNativeRowDescriptor,
-  readValueType,
   writeDescriptor,
   writeNativeRowDescriptor,
-  writeValueType,
 } from "./native-row-codec.js";
 export type {
   NativeRelationSubscriptionSnapshot,
-  NativeRemovedRow,
-  NativeRow,
   NativeRowBatch,
   NativeRowDescriptorField,
   NativeSplice,
@@ -78,31 +60,6 @@ export function authorForNativeOpenConfig(
   selfSignedClientProof?: NativeSelfSignedClientProof,
 ): Uint8Array {
   return selfSignedClientProof ? SELF_SIGNED_OPEN_CONFIG_AUTHOR : author;
-}
-
-export function tableSchema(tableName: string, descriptor: DescriptorField[]): Uint8Array {
-  const writer = new PostcardWriter();
-  writer.vec((table) => {
-    table.string(tableName);
-    table.vec((column, index) => {
-      const columnSpec = descriptor[index];
-      column.string(columnSpec.name ?? "");
-      writeValueType(column, columnSpec.valueType);
-      column.none();
-      column.none();
-    }, descriptor.length);
-    table.map(0);
-    table.none();
-    table.none();
-    table.none();
-    table.none();
-    table.none();
-    table.set(0);
-    table.map(0);
-  }, 1);
-  writer.none();
-  writer.none();
-  return writer.finish();
 }
 
 export function openConfig(
@@ -212,10 +169,7 @@ export type QueryOrder = {
   column: string;
   direction: "Asc" | "Desc";
 };
-export type QueryArraySubqueryRequirement =
-  | "Optional"
-  | "AtLeastOne"
-  | "MatchCorrelationCardinality";
+type QueryArraySubqueryRequirement = "Optional" | "AtLeastOne" | "MatchCorrelationCardinality";
 export type QueryArraySubquery = {
   columnName: string;
   table: string;
@@ -601,10 +555,6 @@ function writeRecordValue(writer: PostcardWriter, value: QueryLiteral): void {
   writer.string(value.value);
 }
 
-export function rowCount(batches: NativeRowBatch[]): number {
-  return batches.reduce((sum, batch) => sum + batch.rows.length, 0);
-}
-
 /** Byte strings at least this long are copied whole, not byte by byte. */
 const POSTCARD_WHOLE_BYTES = 64;
 
@@ -848,32 +798,11 @@ export class PostcardReader {
   }
 }
 
-export function assertBytes(value: unknown, label: string): Uint8Array {
-  if (value instanceof Uint8Array) {
-    return value;
-  }
-  if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value);
-  }
-  if (ArrayBuffer.isView(value)) {
-    return new Uint8Array(
-      value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
-    );
-  }
-  if (
-    Array.isArray(value) &&
-    value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)
-  ) {
-    return Uint8Array.from(value);
-  }
-  throw new Error(`expected ${label} to be bytes`);
-}
-
 /** An app's migrations as the bindings take them (JSON). */
 export function clientMigrationsBytes(migrations: ClientMigrations): Uint8Array {
   return utf8(JSON.stringify(migrations, runtimeSchemaJsonReplacer));
 }
 
-export function utf8(value: string): Uint8Array {
+function utf8(value: string): Uint8Array {
   return new TextEncoder().encode(value);
 }
