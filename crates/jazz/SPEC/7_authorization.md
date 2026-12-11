@@ -632,8 +632,8 @@ it governs only read/view shipping.
 
 Historical/as-of reads served for a link evaluate read policy **at the requested
 cut**. An ownership change across cuts therefore changes visibility at those
-cuts (`INV-RLS-13`, ch. 5, ch. 11). Superseded versions are further gated by
-the table's history rule (§7.6, `INV-RLS-27`).
+cuts (`INV-RLS-13`, ch. 5, ch. 11). A table with a history rule (§7.6,
+`INV-RLS-27`) gates its superseded versions by that rule instead.
 
 ### 7.6 History access (`readHistory`)
 
