@@ -5704,6 +5704,10 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
     });
 }
 
+/// The most steps a removal test turns the runtime, moving its held clock
+/// on 2 ms each: 10 s on that clock, for a retry due after 250 ms.
+const REMOVAL_STEPS: u32 = 5000;
+
 /// Contract: when the runtime's completion of another device's removal
 /// request fails (here the random source refuses once, so its rotation
 /// fails), the runtime reports it and tries again after a wait, with no
@@ -5778,9 +5782,12 @@ fn a_failed_removal_completion_is_retried_by_the_runtime() {
         let removed = || {
             client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
         };
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut reported = false;
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !removed() {
             runtime.drive();
             reported |= runtime.state()["error"]
@@ -5788,12 +5795,9 @@ fn a_failed_removal_completion_is_retried_by_the_runtime() {
                 .is_some_and(|error| error.contains("random"));
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "not removed: {}",
-                runtime.state()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(steps < REMOVAL_STEPS, "not removed: {}", runtime.state());
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         assert!(!fail_next.get(), "the first completion failed");
         assert!(reported, "the failed completion was reported");
@@ -5857,17 +5861,18 @@ fn a_refused_removal_completion_is_reported_and_not_retried() {
         let removed = || {
             client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
         };
-        // A retry would wait on the real clock: turn the runtime meanwhile.
+        // A retry would wait on the runtime clock, held here: turn the
+        // runtime meanwhile, moving the clock on 2 ms a step, for 1.5 s.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut reported = false;
-        let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_millis(1500) {
+        for _ in 0..1500 / 2 {
             runtime.drive();
             reported |= runtime.state()["error"]
                 .as_str()
                 .is_some_and(|error| error.contains("device-not-active"));
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
         }
         assert!(reported, "the refusal was reported: {}", runtime.state());
         assert_eq!(client.removal_completions_for_test(), 1, "tried again");
@@ -5955,9 +5960,12 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
             client.with_account(|account| account.state.removed.contains(device)) == Some(true)
         };
         let (second_id, third_id) = (second.id(), third.id());
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut errors: Vec<String> = Vec::new();
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !(removed(&second_id) && removed(&third_id)) {
             runtime.drive();
             if let Some(error) = runtime.state()["error"].as_str()
@@ -5968,12 +5976,13 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                steps < REMOVAL_STEPS,
                 "not removed: {} {:?}",
                 runtime.state(),
                 client.removal_completion_devices_for_test()
             );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         let attempts = client.removal_completion_devices_for_test();
         let (refused, failed) = (attempts[0].clone(), attempts[1].clone());
@@ -6068,9 +6077,12 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
             client.with_account(|account| account.state.removed.contains(device)) == Some(true)
         };
         let (second_id, third_id) = (second.id(), third.id());
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut errors: Vec<String> = Vec::new();
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !(removed(&second_id) && removed(&third_id)) {
             runtime.drive();
             if let Some(error) = runtime.state()["error"].as_str()
@@ -6081,12 +6093,13 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                steps < REMOVAL_STEPS,
                 "not removed: {} {:?}",
                 runtime.state(),
                 client.removal_completion_devices_for_test()
             );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         let attempts = client.removal_completion_devices_for_test();
         let (refused, other) = (attempts[0].clone(), attempts[1].clone());
@@ -6107,6 +6120,243 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
                 .any(|error| error.contains("account read failed for the test")),
             "the read failure was told: {errors:?}"
         );
+        runtime.stop();
+    });
+}
+
+/// The wait of the runtime's first retry, `RETRY_FIRST` (250 ms), and a
+/// little more: how far a test that holds the runtime clock moves it on to
+/// make a retry due.
+const PAST_FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The most steps a retry may take to start once the held runtime clock
+/// passed its wait: the retry is tried on the next turn, with a few turns
+/// for the server to answer its reads. Each step takes milliseconds when
+/// idle, so a retry waiting on real time instead (250 ms) is not due yet.
+const RETRY_STEPS: u32 = 20;
+
+/// Contract: the runtime's retry of a failed removal completion waits on
+/// the runtime clock, which a test holds: once that clock passes the first
+/// wait, the completion is tried again within a few turns, though hardly
+/// any real time passed. A retry timed on the real clock would not be due.
+///
+/// ```text
+/// clock held
+/// second ──request removal──► authority
+/// first's runtime ──complete ✗ (random)──► reported
+/// clock +300 ms ──► complete tried again within a few turns
+/// ```
+#[test]
+fn a_removal_completion_retry_waits_on_the_runtime_clock() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let fail_next = Rc::new(std::cell::Cell::new(false));
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: memory(),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(alice),
+            registry: jazz_e2ee::registry::Registry::builtin(),
+            random: Box::new(FlakyRandom {
+                fail_next: fail_next.clone(),
+            }),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, &server, alice, &settings, 1, None);
+        let first = Device {
+            client,
+            db,
+            notes: None,
+            _link: link,
+        };
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        fail_next.set(true);
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        let step = || {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        };
+        // The completion fails, on a clock that stands still.
+        let mut steps = 0;
+        while !runtime.state()["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("random"))
+        {
+            step();
+            assert!(
+                steps < REMOVAL_STEPS,
+                "the failed completion was not reported: {}",
+                runtime.state()
+            );
+            steps += 1;
+        }
+        assert!(!fail_next.get(), "the first completion failed");
+        assert_eq!(client.removal_completions_for_test(), 1, "tried once");
+        // The runtime clock passes the wait; real time hardly moves.
+        client.advance_settle_clock(PAST_FIRST_RETRY);
+        let mut steps = 0;
+        while client.removal_completions_for_test() < 2 {
+            assert!(
+                steps < RETRY_STEPS,
+                "the failed removal completion was not tried again within {RETRY_STEPS} \
+                 steps of the runtime clock passing its wait: the retry does not wait on \
+                 the runtime clock: {}",
+                runtime.state()
+            );
+            step();
+            steps += 1;
+        }
+        runtime.stop();
+    });
+}
+
+/// Contract: the runtime's retry of a verification that failed in a way
+/// that may pass (here the private store refuses a save once) waits on the
+/// runtime clock, which a test holds: once that clock passes the first
+/// wait, the account is verified again within a few turns, though hardly
+/// any real time passed, and the removal request that verification found
+/// is completed. A retry timed on the real clock would not be due.
+///
+/// ```text
+/// clock held
+/// second ──request removal──► authority
+/// first's runtime ──verify ✗ (store)──► reported, nothing completed
+/// clock +300 ms ──► verify ✓, complete within a few turns
+/// ```
+#[test]
+fn a_verification_retry_waits_on_the_runtime_clock() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let fail_saves = Rc::new(Cell::new(0u32));
+        let store = jazz_e2ee_client::testing::StoreWithSaveHook::new(MemoryStore::new(), {
+            let fail_saves = fail_saves.clone();
+            move |_, _, _, _| {
+                let fail = fail_saves.get() > 0;
+                if fail {
+                    fail_saves.set(fail_saves.get() - 1);
+                }
+                Box::pin(async move {
+                    if fail {
+                        Err(jazz_e2ee_client::StoreError::Failed(
+                            "save failed for the test".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        });
+        let first = device(&server, alice, Rc::new(store), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        fail_saves.set(1);
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        let step = || {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        };
+        // The verification fails, on a clock that stands still.
+        let mut steps = 0;
+        while !runtime.state()["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("save failed for the test"))
+        {
+            step();
+            assert!(
+                steps < REMOVAL_STEPS,
+                "the failed verification was not reported: {}",
+                runtime.state()
+            );
+            steps += 1;
+        }
+        assert_eq!(
+            client.removal_completions_for_test(),
+            0,
+            "the failed verification completed nothing"
+        );
+        // The runtime clock passes the wait; real time hardly moves.
+        client.advance_settle_clock(PAST_FIRST_RETRY);
+        let mut steps = 0;
+        while client.removal_completions_for_test() < 1 {
+            assert!(
+                steps < RETRY_STEPS,
+                "the account was not verified again within {RETRY_STEPS} steps of the \
+                 runtime clock passing its wait: the retry does not wait on the runtime \
+                 clock: {}",
+                runtime.state()
+            );
+            step();
+            steps += 1;
+        }
         runtime.stop();
     });
 }

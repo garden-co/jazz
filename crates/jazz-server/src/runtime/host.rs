@@ -368,6 +368,9 @@ pub(super) struct StoreThread {
     /// Tests: runtime ticks so far.
     #[cfg(test)]
     pub(super) ticks: Arc<AtomicU64>,
+    /// Tests: sessions served ahead of each host job ([`HostWaits`]).
+    #[cfg(test)]
+    pub(super) host_waits: HostWaits,
 }
 
 /// The running runtime's [`jazz::db::HeldRows`], readable from any thread.
@@ -818,6 +821,10 @@ impl AppStore {
         let ticks = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let thread_tick_count = Arc::clone(&ticks);
+        #[cfg(test)]
+        let host_waits = HostWaits::default();
+        #[cfg(test)]
+        let thread_host_waits = host_waits.clone();
         let mut thread = thread::Builder::new().name("jazz-server-store".to_owned());
         if let Some(bytes) = storage.store_stack {
             thread = thread.stack_size(bytes);
@@ -851,6 +858,8 @@ impl AppStore {
                     restarted: None,
                     #[cfg(test)]
                     ticks: thread_tick_count,
+                    #[cfg(test)]
+                    host_waits: thread_host_waits,
                 }
                 .run();
             })
@@ -881,8 +890,16 @@ impl AppStore {
                 held,
                 #[cfg(test)]
                 ticks,
+                #[cfg(test)]
+                host_waits,
             }),
         })
+    }
+
+    /// Tests: sessions served ahead of each host job ([`HostWaits`]).
+    #[cfg(test)]
+    pub(crate) fn host_waits(&self) -> HostWaits {
+        self.inner.host_waits.clone()
     }
 
     /// Name the app this store serves in its reports (slow queries).
@@ -922,6 +939,8 @@ impl AppStore {
             HostSender {
                 host: self.inner.host.clone(),
                 wake: self.sender()?,
+                #[cfg(test)]
+                waits: self.inner.host_waits.clone(),
             },
         ))
     }
@@ -933,6 +952,8 @@ impl AppStore {
             HostSender {
                 host: self.inner.host.clone(),
                 wake: self.sender()?,
+                #[cfg(test)]
+                waits: self.inner.host_waits.clone(),
             },
         ))
     }
@@ -944,6 +965,8 @@ impl AppStore {
             HostSender {
                 host: self.inner.host.clone(),
                 wake: self.sender()?,
+                #[cfg(test)]
+                waits: self.inner.host_waits.clone(),
             },
         ))
     }
@@ -1085,6 +1108,258 @@ impl AppStore {
 pub(crate) struct HostSender {
     pub(super) host: std_mpsc::Sender<HostJob>,
     pub(super) wake: std_mpsc::Sender<Work>,
+    #[cfg(test)]
+    pub(super) waits: HostWaits,
+}
+
+/// Tests: how many runtime ticks finished, and how many sessions they
+/// served, while each host job waited in the queue, counted at its enqueue
+/// and when it runs. The store drains host work before every tick, so a job
+/// waits for at most the tick in progress when it was queued.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct HostWaits(Arc<HostWaitsInner>);
+
+/// Tests: what ran ahead of one host job while it was queued.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ahead {
+    /// Runtime ticks that finished.
+    pub(crate) ticks: u64,
+    /// Sessions those ticks served.
+    pub(crate) sessions: u64,
+}
+
+/// Tests: store rounds a [`HostWaits`] wait lets pass without what it waits
+/// for before failing. Rounds, not real time: a store thread that is slow
+/// under load still counts the same rounds.
+#[cfg(test)]
+const HOST_WAIT_ROUNDS: u64 = 1000;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct HostWaitsInner {
+    /// Sessions served by finished ticks so far.
+    served: AtomicU64,
+    /// Runtime ticks finished so far.
+    ticks: AtomicU64,
+    /// Rounds the store thread started so far.
+    rounds: AtomicU64,
+    /// The store thread's loop has ended (returned or panicked).
+    stopped: std::sync::atomic::AtomicBool,
+    /// The `served` and `ticks` counts at each queued job's enqueue, oldest
+    /// first: host work runs in the order it was queued.
+    queued: Mutex<VecDeque<(u64, u64)>>,
+    /// What ran ahead of each job that ran.
+    ahead: Mutex<Vec<Ahead>>,
+    /// The store's slices of real time never run out ([`Self::hold_slices`]).
+    held: std::sync::atomic::AtomicBool,
+    /// A runtime tick is in progress.
+    ticking: std::sync::atomic::AtomicBool,
+    /// The store waits for work without its idle tick
+    /// ([`HostWaits::hold_idle_ticks`]).
+    idle_held: std::sync::atomic::AtomicBool,
+    /// Received frame batches the store thread took so far.
+    receives: AtomicU64,
+    /// `receives` when the store thread last waited for work with nothing
+    /// left to do.
+    idle_after: AtomicU64,
+    /// The store thread is waiting for work now, with nothing left to do.
+    waiting: std::sync::atomic::AtomicBool,
+    /// Runtime jobs sent to the store thread through the runtime handle so
+    /// far (large-value I/O results are not).
+    jobs_sent: AtomicU64,
+    /// Runtime jobs the store thread took so far.
+    jobs_taken: AtomicU64,
+}
+
+#[cfg(test)]
+impl HostWaits {
+    fn enqueue(&self, send: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let mut queued = self.0.queued.lock().expect("host waits");
+        queued.push_back((
+            self.0.served.load(Ordering::Acquire),
+            self.0.ticks.load(Ordering::Acquire),
+        ));
+        let sent = send();
+        if sent.is_err() {
+            queued.pop_back();
+        }
+        sent
+    }
+
+    fn ran(&self) {
+        let queued_at = self.0.queued.lock().expect("host waits").pop_front();
+        if let Some((served, ticks)) = queued_at {
+            let ahead = Ahead {
+                ticks: self.0.ticks.load(Ordering::Acquire) - ticks,
+                sessions: self.0.served.load(Ordering::Acquire) - served,
+            };
+            self.0.ahead.lock().expect("host waits").push(ahead);
+        }
+    }
+
+    /// A tick finished; `served` is the sessions served so far, when the
+    /// runtime is still running.
+    fn ticked(&self, served: Option<u64>) {
+        if let Some(total) = served {
+            self.0.served.store(total, Ordering::Release);
+        }
+        self.0.ticks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn round(&self) {
+        self.0.rounds.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks the store loop stopped when dropped, also on a panic.
+    fn stopped_on_drop(&self) -> impl Drop + use<> {
+        struct Stopped(HostWaits);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                self.0.0.stopped.store(true, Ordering::Release);
+            }
+        }
+        Stopped(self.clone())
+    }
+
+    /// Wait until `done`, failing with `what` if the store thread stops or
+    /// [`HOST_WAIT_ROUNDS`] of its rounds pass without it.
+    pub(crate) fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+        let start = self.0.rounds.load(Ordering::Acquire);
+        while !done() {
+            assert!(
+                !self.0.stopped.load(Ordering::Acquire),
+                "{what}: the store thread stopped"
+            );
+            let rounds = self.0.rounds.load(Ordering::Acquire) - start;
+            assert!(
+                rounds <= HOST_WAIT_ROUNDS,
+                "{what}: {rounds} store rounds passed without it"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Hold the store's slice clock still: a round's work is never cut
+    /// short by real time, so what runs ahead of host work does not depend
+    /// on the machine's speed or load.
+    pub(crate) fn hold_slices(&self) {
+        self.0.held.store(true, Ordering::Release);
+    }
+
+    /// No idle ticks: with nothing to do the store waits for work as long
+    /// as it takes, so every tick is one that work asked for.
+    pub(crate) fn hold_idle_ticks(&self) {
+        self.0.idle_held.store(true, Ordering::Release);
+    }
+
+    fn idle_ticks_held(&self) -> bool {
+        self.0.idle_held.load(Ordering::Acquire)
+    }
+
+    fn received(&self) {
+        self.0.receives.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn idle(&self) {
+        let receives = self.0.receives.load(Ordering::Acquire);
+        self.0.idle_after.store(receives, Ordering::Release);
+        self.0.waiting.store(true, Ordering::Release);
+    }
+
+    fn woke(&self) {
+        self.0.waiting.store(false, Ordering::Release);
+    }
+
+    fn job_sent(&self) {
+        self.0.jobs_sent.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn job_taken(&self) {
+        self.0.jobs_taken.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Runtime jobs or host work sent to the store thread that it has not
+    /// taken yet.
+    fn in_flight(&self) -> bool {
+        self.0.jobs_sent.load(Ordering::Acquire) != self.0.jobs_taken.load(Ordering::Acquire)
+            || !self.0.queued.lock().expect("host waits").is_empty()
+    }
+
+    /// Received frame batches the store thread has taken so far.
+    pub(crate) fn receives(&self) -> u64 {
+        self.0.receives.load(Ordering::Acquire)
+    }
+
+    /// Wait until the store thread has taken `receives` received frame
+    /// batches in all and then had nothing left to do, failing as
+    /// [`Self::wait_until`] does. Yields to the calling task's runtime,
+    /// which may be what still has to hand the batches over.
+    ///
+    /// Also fails when the batches can no longer come: the store waits for
+    /// work short of them, and stays waiting, with nothing sent to it and
+    /// not taken, while every task of the calling runtime (a current-thread
+    /// one, which hands the batches over) runs until it waits too. That is
+    /// seen on tokio's paused clock, which moves on only once no task can
+    /// run.
+    pub(crate) async fn idle_after_receives(&self, what: &str, receives: u64) {
+        let mut since = self.0.rounds.load(Ordering::Acquire);
+        let mut seen = self.0.receives.load(Ordering::Acquire);
+        while self.0.idle_after.load(Ordering::Acquire) < receives {
+            if self.0.waiting.load(Ordering::Acquire) {
+                let rounds = self.0.rounds.load(Ordering::Acquire);
+                let taken = self.0.receives.load(Ordering::Acquire);
+                tokio::time::pause();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::time::resume();
+                let still = self.0.waiting.load(Ordering::Acquire)
+                    && !self.in_flight()
+                    && self.0.rounds.load(Ordering::Acquire) == rounds
+                    && self.0.receives.load(Ordering::Acquire) == taken;
+                assert!(
+                    !still,
+                    "{what}: the store has nothing left to do after taking {taken} of {receives} received batches, and no more are on their way"
+                );
+            }
+            assert!(
+                !self.0.stopped.load(Ordering::Acquire),
+                "{what}: the store thread stopped"
+            );
+            // Batches still on their way count as progress.
+            let now = self.0.receives.load(Ordering::Acquire);
+            if now != seen {
+                seen = now;
+                since = self.0.rounds.load(Ordering::Acquire);
+            }
+            let rounds = self.0.rounds.load(Ordering::Acquire) - since;
+            assert!(
+                rounds <= HOST_WAIT_ROUNDS,
+                "{what}: {rounds} store rounds passed without it"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait until a runtime tick is in progress.
+    pub(crate) fn wait_for_tick(&self) {
+        self.wait_until("a runtime tick", || self.0.ticking.load(Ordering::Acquire));
+    }
+
+    /// Runtime ticks finished so far.
+    pub(crate) fn ticks(&self) -> u64 {
+        self.0.ticks.load(Ordering::Acquire)
+    }
+
+    /// Sessions served by the runtime's ticks so far.
+    pub(crate) fn sessions_served(&self) -> u64 {
+        self.0.served.load(Ordering::Acquire)
+    }
+
+    /// What ran ahead of each host job that ran since the last call.
+    pub(crate) fn take(&self) -> Vec<Ahead> {
+        std::mem::take(&mut *self.0.ahead.lock().expect("host waits"))
+    }
 }
 
 impl HostSender {
@@ -1094,6 +1369,10 @@ impl HostSender {
 
     pub(crate) fn enqueue(&self, job: HostJob) -> Result<(), String> {
         let closed = "server store is closed";
+        #[cfg(test)]
+        self.waits
+            .enqueue(|| self.host.send(job).map_err(|_| closed.to_owned()))?;
+        #[cfg(not(test))]
         self.host.send(job).map_err(|_| closed.to_owned())?;
         self.wake.send(Work::Host).map_err(|_| closed.to_owned())
     }
@@ -1173,6 +1452,8 @@ pub(super) struct StoreLoop<C: jazz::storage::SqlConnection + Send> {
     pub(super) restarted: Option<Instant>,
     #[cfg(test)]
     pub(super) ticks: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(super) host_waits: HostWaits,
 }
 
 // One per store: its size does not matter.
@@ -1224,7 +1505,11 @@ impl<C: jazz::storage::SqlConnection + Send> State<C> {
 
 impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
     pub(super) fn run(mut self) {
+        #[cfg(test)]
+        let _stopped = self.host_waits.stopped_on_drop();
         loop {
+            #[cfg(test)]
+            self.host_waits.round();
             let inbound = self.owner().is_some_and(|owner| owner.inbound_pending());
             let busy = inbound || !self.backlog.is_empty();
             let first = if busy {
@@ -1233,14 +1518,19 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     Err(std_mpsc::TryRecvError::Empty) => None,
                     Err(std_mpsc::TryRecvError::Disconnected) => break,
                 }
-            } else if self.owner().is_some() {
+            } else if self.owner().is_some() && !self.idle_ticks_held() {
                 match self.work.recv_timeout(IDLE_TICK) {
                     Ok(next) => Some(next),
                     Err(std_mpsc::RecvTimeoutError::Timeout) => None,
                     Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
-                match self.work.recv() {
+                #[cfg(test)]
+                self.host_waits.idle();
+                let next = self.work.recv();
+                #[cfg(test)]
+                self.host_waits.woke();
+                match next {
                     Ok(next) => Some(next),
                     Err(_) => break,
                 }
@@ -1253,11 +1543,21 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             while let Some(item) = next.take() {
                 self.host_work(deadline);
                 tick |= !matches!(item, Work::Host);
+                #[cfg(test)]
+                if let Work::Owner(job) = &item {
+                    // Large-value I/O lanes send their results directly.
+                    if !matches!(job, Job::ChunkIo(..) | Job::ChunkFetch(..)) {
+                        self.host_waits.job_taken();
+                    }
+                    if matches!(job, Job::Receive(..)) {
+                        self.host_waits.received();
+                    }
+                }
                 if !self.handle(item) {
                     self.stop();
                     return;
                 }
-                if Instant::now() >= deadline {
+                if self.slice_over(deadline) {
                     break;
                 }
                 next = self.work.try_recv().ok();
@@ -1265,12 +1565,37 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             self.host_work(deadline);
             if tick && self.owner().is_some() {
                 self.tick_queued.store(false, Ordering::Release);
+                #[cfg(test)]
+                self.host_waits.0.ticking.store(true, Ordering::Release);
                 self.on_owner(Owner::tick);
                 #[cfg(test)]
                 self.ticks.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                self.host_waits
+                    .ticked(self.owner().map(|owner| owner.sessions_served_for_test()));
+                #[cfg(test)]
+                self.host_waits.0.ticking.store(false, Ordering::Release);
             }
         }
         self.stop();
+    }
+
+    /// Tests may turn the idle tick off ([`HostWaits::hold_idle_ticks`]).
+    fn idle_ticks_held(&self) -> bool {
+        #[cfg(test)]
+        return self.host_waits.idle_ticks_held();
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Whether this round's [`TICK_SLICE`] of real time is used up. Never,
+    /// for a test that holds the slice clock ([`HostWaits::hold_slices`]).
+    fn slice_over(&self, deadline: Instant) -> bool {
+        #[cfg(test)]
+        if self.host_waits.0.held.load(Ordering::Acquire) {
+            return false;
+        }
+        Instant::now() >= deadline
     }
 
     pub(super) fn owner(&self) -> Option<&Owner<C>> {
@@ -1283,7 +1608,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
     /// Run queued host work, ahead of runtime work, until `deadline`.
     pub(super) fn host_work(&mut self, deadline: Instant) {
         self.backlog.extend(self.host.try_iter());
-        while Instant::now() < deadline
+        while !self.slice_over(deadline)
             && let Some(job) = self.backlog.pop_front()
         {
             self.host_job(job);
@@ -1291,6 +1616,8 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
     }
 
     pub(super) fn host_job(&mut self, job: HostJob) {
+        #[cfg(test)]
+        self.host_waits.ran();
         if let State::Idle(Err(_)) = self.state {
             self.state = State::Idle(self.provider.open_writer());
         }
@@ -1947,6 +2274,17 @@ impl ServerRuntimeHandle {
             .expect("owner")
     }
 
+    /// Size the owner's ticks as if serving one session cost `cost`.
+    #[cfg(test)]
+    pub(crate) async fn fix_tick_cost_for_test(&self, cost: Duration) {
+        self.run(move |owner| {
+            owner.fix_tick_cost_for_test(cost);
+            Ok(())
+        })
+        .await
+        .expect("owner");
+    }
+
     /// Run one owner tick now, as a host does after input.
     #[cfg(test)]
     pub(crate) async fn tick_for_test(&self) {
@@ -2202,6 +2540,8 @@ impl ServerRuntimeHandle {
     }
 
     fn dispatch(&self, job: Job) -> Result<(), String> {
+        #[cfg(test)]
+        self.inner.store.inner.host_waits.job_sent();
         self.inner.store.send(Work::Owner(job))
     }
 
