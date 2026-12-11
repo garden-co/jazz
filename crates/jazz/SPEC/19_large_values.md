@@ -483,7 +483,11 @@ that the receiver holds, named by its seq.
   stays unreadable. A relay judges "current" by its own store, which may
   lag its upstream: a version superseded upstream but not yet at the relay
   is current there, and the upstream judges again when the relay forwards
-  the pull.
+  the pull. This is the omitted history rule; a table that declares
+  `readHistory` (ch. 7.6, `INV-RLS-27`) has its superseded versions' chunks
+  pulled under that rule instead, so a version's chunks are readable exactly
+  when `history.<table>` lists it. The current version is always read under
+  `read` alone.
 - **Concurrent writes over a version read later.** The same rule governs a
   writer's delta bases and access proofs. A writer granted access after the
   row's last write bases its edit on the version it holds; when another
@@ -493,7 +497,10 @@ that the receiver holds, named by its seq.
   The commit's content says nothing about when it was staged: the authority
   trusts only its own history of the base and the grants, so naming a
   version superseded before the grant is refused (`WriteRejected`) as
-  before.
+  before. Naming a base is not reading history: a base is accepted when the
+  table's history rule lets the writer read it, or under the span rule
+  above whatever the history rule says (ch. 7.6). So concurrent edits
+  merge the same way under `readHistory: false`.
 - **No existence oracle.** The server never tells a client it already holds a
   node the client cannot read: an unreadable pull is answered as absent, and
   uploads are never skipped on the server's word. Deduplication is silent.
