@@ -5,6 +5,7 @@
 //! current row is unchanged.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 
@@ -576,4 +577,233 @@ fn past_rules_apply_to_a_deleted_rows_history_when_deleted_rows_are_read() {
     assert_eq!(read(alice(), deleted.clone()), ["v1", "v2"]);
     // Bob joined while v2 was current, before the delete superseded it.
     assert_eq!(read(bob(), deleted), ["v2"]);
+}
+
+// ---- subscriptions follow the rule ----
+
+/// Every delta a subscription has ready: titles added and how many rows
+/// were removed.
+fn drain(subscription: &mut jazz::db::SubscriptionStream) -> (Vec<String>, usize) {
+    let mut added = Vec::new();
+    let mut removed = 0;
+    while let Some(event) = subscription.try_next_event() {
+        if let jazz::db::SubscriptionEvent::Delta {
+            added: rows,
+            removed: gone,
+            ..
+        } = event
+        {
+            let rows: Vec<CurrentRow> = rows.iter().map(|row| (**row).clone()).collect();
+            added.extend(titles(&rows));
+            removed += gone.len();
+        }
+    }
+    (added, removed)
+}
+
+/// `readHistory: true`: Alice subscribes to the history of a note she
+/// gave Bob. His later versions reach her, though the read policy alone
+/// (owner or reviewer is Alice) would never let a change of his note wake
+/// her subscription.
+#[test]
+fn a_history_subscription_under_all_follows_rows_the_reader_cannot_read() {
+    let db = open(notes_schema(HistoryPolicy::All));
+    write_versions(&db, &[(alice(), None, "mine"), (bob(), None, "his")]);
+    let prepared = db.prepare_query(&history_of(note())).unwrap();
+    let mut subscription =
+        block_on(db.subscribe_for_identity(&prepared, ReadOpts::default(), alice())).unwrap();
+    assert_eq!(
+        drain(&mut subscription),
+        (vec!["mine".into(), "his".into()], 0)
+    );
+    block_on(db.update(
+        "notes",
+        note(),
+        cells(bob(), None, "his, again"),
+        Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(drain(&mut subscription), (vec!["his, again".into()], 0));
+}
+
+/// Losing what a rule checks of current state retracts every version from
+/// a history subscription, under a `now` rule and under the default
+/// shape alike: Bob's membership ends, and the document's history leaves
+/// his result.
+///
+/// ```text
+/// bob ──subscribe──► v1, v2
+/// revoke(bob) ─────► −v1, −v2
+/// ```
+#[test]
+fn revoking_current_access_retracts_history_under_every_rule() {
+    for rule in [
+        PolicyExpr::SelfRead,
+        member_of_doc(false),
+        HistoryPolicy::current_and_historical_access(),
+    ] {
+        let doc = Doc::new(HistoryPolicy::Rule(rule.clone()));
+        doc.grant(bob(), "editor");
+        doc.write("v1");
+        doc.write("v2");
+        let query = Query::from("history.docs")
+            .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+            .order_by("$acceptedAt", OrderDirection::Asc);
+        let prepared = doc.db.prepare_query(&query).unwrap();
+        let mut subscription = block_on(doc.db.subscribe_for_identity(
+            &prepared,
+            ReadOpts::default(),
+            bob(),
+        ))
+        .unwrap();
+        assert_eq!(
+            drain(&mut subscription),
+            (vec!["v1".into(), "v2".into()], 0),
+            "{rule:?}"
+        );
+        doc.revoke(bob());
+        assert_eq!(drain(&mut subscription), (vec![], 2), "{rule:?}");
+    }
+}
+
+/// A grant that makes a superseded version readable at the time is
+/// history: Carol, made an admin, now lists the versions she administered
+/// under `{ now: admin, past: admin }`, as they enter her subscription.
+#[test]
+fn a_history_subscription_follows_now_and_past_checks() {
+    let admin = member_of_doc(true);
+    let doc = Doc::new(HistoryPolicy::Rule(HistoryPolicy::now_past(
+        Some(admin.clone()),
+        Some(admin),
+    )));
+    doc.grant(carol(), "admin");
+    doc.write("v1");
+    doc.grant(carol(), "editor");
+    doc.write("v2");
+    let query = Query::from("history.docs")
+        .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+        .order_by("$acceptedAt", OrderDirection::Asc);
+    let prepared = doc.db.prepare_query(&query).unwrap();
+    let mut subscription = block_on(doc.db.subscribe_for_identity(
+        &prepared,
+        ReadOpts::default(),
+        carol(),
+    ))
+    .unwrap();
+    assert_eq!(drain(&mut subscription), (vec![], 0));
+    doc.grant(carol(), "admin");
+    // v1: admin at its own position. v2: current, and she is admin now.
+    assert_eq!(
+        drain(&mut subscription),
+        (vec!["v1".into(), "v2".into()], 0)
+    );
+}
+
+// ---- clients: the authority decides what a replica receives ----
+
+const SERVER_NODE: [u8; 16] = [0x01; 16];
+
+/// A server, and a client for `who` connected to it.
+fn synced(schema: JazzSchema, who: AuthorSubject) -> (Db, Db) {
+    let server = block_on(Db::open(DbConfig::new(
+        schema.clone(),
+        DbIdentity {
+            node: NodeUuid::from_bytes(SERVER_NODE),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    let client = block_on(Db::open(DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes([0x02; 16]),
+            author: who,
+        },
+    )))
+    .unwrap();
+    let (client_side, server_side) = jazz::db::duplex();
+    std::mem::forget(block_on(client.connect_upstream(client_side)));
+    server.accept_subscriber(server_side, who).unwrap();
+    block_on(client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    (server, client)
+}
+
+fn pump(server: &Db, client: &Db) {
+    for _ in 0..4 {
+        block_on(client.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    block_on(client.tick()).unwrap();
+}
+
+/// A client's remote read of `query`, ticking both while it waits.
+fn remote_read(server: &Db, client: &Db, query: &Query) -> Vec<String> {
+    use std::future::Future;
+    let bytes = postcard::to_allocvec(query).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::Remote,
+        ..Default::default()
+    };
+    let read = client.all_serialized_query(&bytes, opts, None, None, None);
+    let mut read = std::pin::pin!(read);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..50 {
+        if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            return match result.unwrap() {
+                jazz::db::SerializedReadResult::Rows(rows) => titles(&rows),
+                other => panic!("{other:?}"),
+            };
+        }
+        block_on(server.tick()).unwrap();
+        block_on(client.tick()).unwrap();
+    }
+    panic!("the read did not complete");
+}
+
+/// Alice's client reads the history of a note she gave Bob: under
+/// `readHistory: true` the server sends every version, under `false`
+/// none, under the omitted rule none (she can't read the note now).
+#[test]
+fn a_remote_history_read_gets_what_the_rule_allows() {
+    for (rule, expected) in [
+        (HistoryPolicy::All, vec!["mine", "his"]),
+        (HistoryPolicy::None, vec![]),
+        (HistoryPolicy::Omitted, vec![]),
+    ] {
+        let (server, client) = synced(notes_schema(rule.clone()), alice());
+        write_versions(&server, &[(alice(), None, "mine"), (bob(), None, "his")]);
+        pump(&server, &client);
+        assert_eq!(
+            remote_read(&server, &client, &history_of(note())),
+            expected,
+            "{rule:?}"
+        );
+    }
+}
+
+/// Bob joined a document while v2 was current. Under the default shape
+/// his client's history subscription receives v2 and v3, never v1; Alice's
+/// receives all three.
+#[test]
+fn a_local_first_history_subscription_receives_only_versions_past_allows() {
+    let schema = docs_schema(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    for (who, expected) in [(alice(), vec!["v1", "v2", "v3"]), (bob(), vec!["v2", "v3"])] {
+        let (server, client) = synced(schema.clone(), who);
+        let doc = Doc { db: server };
+        doc.grant(alice(), "editor");
+        doc.write("v1");
+        doc.write("v2");
+        doc.grant(bob(), "editor");
+        doc.write("v3");
+        let query = Query::from("history.docs")
+            .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+            .order_by("$acceptedAt", OrderDirection::Asc);
+        let prepared = client.prepare_query(&query).unwrap();
+        let mut subscription = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+        pump(&doc.db, &client);
+        let (added, _) = drain(&mut subscription);
+        assert_eq!(added, expected);
+    }
 }
