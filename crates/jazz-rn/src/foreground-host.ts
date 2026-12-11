@@ -199,6 +199,12 @@ export type NativeForegroundCommand =
   | { type: "deleteStore" }
   /** Ids of `table`'s rows with a write the server has not decided yet (append-only command). */
   | { type: "pendingUploadRows"; table: string }
+  /** Uploads of large values under way, and the few that finished last (append-only command). */
+  | { type: "transfers" }
+  /** The uploads whose progress changed since the last drain; the first starts watching (append-only). */
+  | { type: "drainTransfers" }
+  /** How much of a large value the foreground holds (append-only command). */
+  | { type: "downloadProgress"; table: string; rowId: Uint8Array; column: string }
   | { type: "encryptionOpen" }
   | { type: "takeStoreRequests" }
   | { type: "replyStore"; id: string; ok: boolean; payload: string }
@@ -325,7 +331,11 @@ export type NativeForegroundResponse =
   | { type: "storeRequests"; requests: string[] }
   | { type: "storeReply"; accepted: boolean }
   | { type: "encryptionResult"; json: string }
-  | { type: "encryptionReports"; reports: string[] };
+  | { type: "encryptionReports"; reports: string[] }
+  /** A JSON array of `{ txId, totalBytes, doneBytes, state }`. */
+  | { type: "transfers"; transfersJson: string }
+  /** `{ totalBytes, doneBytes, state }`, or `null`. */
+  | { type: "progress"; progressJson: string };
 
 export type NativeForegroundSubscriptionEvent =
   | {
@@ -517,6 +527,16 @@ export function encodeNativeForegroundCommand(command: NativeForegroundCommand):
   if (command.type === "deleteStore") return Uint8Array.of(40);
   if (command.type === "pendingUploadRows") {
     return concatForegroundBytes(Uint8Array.of(41), encodeForegroundString(command.table));
+  }
+  if (command.type === "transfers") return Uint8Array.of(48);
+  if (command.type === "drainTransfers") return Uint8Array.of(49);
+  if (command.type === "downloadProgress") {
+    return concatForegroundBytes(
+      Uint8Array.of(50),
+      encodeForegroundString(command.table),
+      encodeForegroundId(command.rowId, "row id"),
+      encodeForegroundString(command.column),
+    );
   }
   if (command.type === "encryptionOpen") return Uint8Array.of(42);
   if (command.type === "takeStoreRequests") return Uint8Array.of(43);
@@ -998,6 +1018,18 @@ export function decodeNativeForegroundResponse(bytes: Uint8Array): NativeForegro
     return {
       type: "encryptionReports",
       reports: decodeForegroundStrings(bytes, "encryption reports"),
+    };
+  }
+  if (tag === 40) {
+    return {
+      type: "transfers",
+      transfersJson: decodeForegroundString(bytes.subarray(1), "transfers"),
+    };
+  }
+  if (tag === 41) {
+    return {
+      type: "progress",
+      progressJson: decodeForegroundString(bytes.subarray(1), "progress"),
     };
   }
   if (tag === 38) {

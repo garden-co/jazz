@@ -1020,6 +1020,9 @@ struct Foreground {
     write_order: VecDeque<TransactionId>,
     uploads: BTreeMap<u64, binding_host::StreamingMutation>,
     mutation_errors: Rc<RefCell<Vec<MutationErrorReport>>>,
+    /// Upload progress changes since the host last drained them; `None`
+    /// until it first does ([`ForegroundDbCommandRequest::DrainTransfers`]).
+    transfer_changes: Option<Rc<RefCell<BTreeMap<String, jazz::db::TransferProgress>>>>,
     /// The platform callback and the host handle it is called with.
     wake: Option<(u64, Arc<ForegroundWakeState>)>,
     /// Something changed for this foreground since the drive began.
@@ -1566,6 +1569,7 @@ impl RelayWorker {
                 write_order: VecDeque::new(),
                 uploads: BTreeMap::new(),
                 mutation_errors,
+                transfer_changes: None,
                 wake: None,
                 notify: false,
                 next_handle: 0,
@@ -2515,6 +2519,38 @@ fn foreground_command(
             ))
             .expect("an upload status serializes"),
         },
+        Request::Transfers => Response::Transfers {
+            transfers_json: transfers_json(binding.transfers()),
+        },
+        Request::DrainTransfers => {
+            let changes = match &client.transfer_changes {
+                Some(changes) => std::mem::take(&mut *changes.borrow_mut()),
+                None => {
+                    // Watching starts here: what is under way is the first news.
+                    let changes = Rc::new(RefCell::new(BTreeMap::new()));
+                    let heard = Rc::clone(&changes);
+                    binding.subscribe_transfers(move |transfers| {
+                        heard.borrow_mut().extend(transfers);
+                    });
+                    client.transfer_changes = Some(changes);
+                    binding.transfers().into_iter().collect()
+                }
+            };
+            Response::Transfers {
+                transfers_json: transfers_json(changes.into_iter().collect()),
+            }
+        }
+        Request::DownloadProgress {
+            table,
+            row_id,
+            column,
+        } => {
+            let progress = block_on(binding.download_progress(table, &row_id, column)?)?;
+            Response::Progress {
+                progress_json: serde_json::to_string(&progress)
+                    .expect("a transfer's progress serializes"),
+            }
+        }
         Request::PendingUploadRows { table } => {
             let mut rows = binding.pending_upload_rows(&table)?;
             // Each store resolves the app's name itself: a store opened
@@ -2722,6 +2758,22 @@ fn foreground_command(
 /// session's id, so the two count each write once. Refusals are the
 /// foreground's own: the store reports a relayed commit's refusal to its
 /// session, not as one of its own.
+/// Uploads as `[{ txId, totalBytes, doneBytes, state }]`, as jazz-tools'
+/// `Transfer`.
+fn transfers_json(transfers: Vec<(String, jazz::db::TransferProgress)>) -> String {
+    serde_json::Value::Array(
+        transfers
+            .into_iter()
+            .map(|(tx_id, progress)| {
+                let mut transfer = serde_json::to_value(progress).expect("progress serializes");
+                transfer["txId"] = serde_json::Value::String(tx_id);
+                transfer
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
 fn foreground_upload_status(binding: &Binding, authority: &Binding) -> UploadStatus {
     let own = binding.upload_status();
     let store = authority.upload_status();

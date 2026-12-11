@@ -378,3 +378,68 @@ it("sends a branch-view partial-value update, and refuses it explicitly on an ol
     db.updateLargeValuesWithOptions("docs", rowId, Uint8Array.of(9), [], { head }),
   ).toThrow(/in branch views are not supported by this native build yet/);
 });
+
+it("reports transfers, each write's progress and drained changes after a tick", async () => {
+  const transfer = { txId: "ab".repeat(16), totalBytes: 10, doneBytes: 4, state: "transferring" };
+  const answers: Record<string, unknown> = {
+    transfers: { type: "transfers", transfersJson: JSON.stringify([transfer]) },
+    drainTransfers: { type: "transfers", transfersJson: JSON.stringify([transfer]) },
+    downloadProgress: {
+      type: "progress",
+      progressJson: JSON.stringify({ totalBytes: 10, doneBytes: 10, state: "done" }),
+    },
+  };
+  const sent: string[] = [];
+  const db = new NativeForegroundDb(
+    { execute: (command: Uint8Array) => command, tick: vi.fn(), close: () => true },
+    {
+      encodeNativeForegroundCommand(command: { type: string }) {
+        sent.push(command.type);
+        return Uint8Array.from(command.type, (char) => char.charCodeAt(0));
+      },
+      decodeNativeForegroundResponse: (bytes: Uint8Array) => answers[String.fromCharCode(...bytes)],
+    } as never,
+  );
+  expect(db.transfers()).toEqual([transfer]);
+  expect(db.transferProgress(transfer.txId)).toEqual({
+    totalBytes: 10,
+    doneBytes: 4,
+    state: "transferring",
+  });
+  expect(db.transferProgress("cd".repeat(16))).toBeNull();
+  expect(db.downloadProgress("files", new Uint8Array(16), "body")).toEqual({
+    totalBytes: 10,
+    doneBytes: 10,
+    state: "done",
+  });
+  // Ticks drain changes only while someone listens.
+  db.tick();
+  expect(sent).not.toContain("drainTransfers");
+  const heard: unknown[] = [];
+  const id = db.subscribeTransfers((transfers) => heard.push(transfers));
+  db.tick();
+  await Promise.resolve();
+  expect(heard).toEqual([[transfer]]);
+  db.unsubscribeTransfers(id);
+  sent.length = 0;
+  db.tick();
+  expect(sent).not.toContain("drainTransfers");
+});
+
+it("reports no transfers from a native build without the commands", () => {
+  const db = new NativeForegroundDb(
+    {
+      execute: () => {
+        throw new Error("Unsupported native foreground command");
+      },
+      tick: vi.fn(),
+      close: () => true,
+    },
+    {
+      encodeNativeForegroundCommand: () => Uint8Array.of(48),
+      decodeNativeForegroundResponse: () => ({ type: "rows" }),
+    } as never,
+  );
+  expect(db.transfers()).toEqual([]);
+  expect(db.downloadProgress("files", new Uint8Array(16), "body")).toBeNull();
+});
