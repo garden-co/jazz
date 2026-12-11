@@ -127,7 +127,7 @@ export function resolveVercelBlob(
 }
 
 /** The AWS region a Vercel region runs in. */
-export function awsRegionOfVercel(region: string): string | undefined {
+function awsRegionOfVercel(region: string): string | undefined {
   return VERCEL_TO_AWS[region];
 }
 

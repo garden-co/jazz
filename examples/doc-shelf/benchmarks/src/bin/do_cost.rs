@@ -2,7 +2,7 @@
 //! sync messages each way per phase, and (with `JAZZ_SQL_TRACE` and
 //! `JAZZ_SQL_TRACE_EXPANDED=1` under jazz's `sql-trace` feature) a trace of
 //! the authority's statements, marked by phase, for
-//! `dev/durable-objects/rows-written.mjs` to replay on DO SQLite and count
+//! `packages/jazz-tools/scripts/durable-objects/rows-written.mjs` to replay on DO SQLite and count
 //! rows written.
 //!
 //! A visit: a new device connects and syncs the shelf, opens a long

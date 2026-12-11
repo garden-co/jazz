@@ -4,7 +4,7 @@ import {
   type BenchmarkMetadata,
 } from "../../../dev/benchmarks/metadata/index.ts";
 import { formatTime } from "./model.ts";
-export { getBenchmarkMetadata, metadataRevision } from "../../../dev/benchmarks/metadata/index.ts";
+export { getBenchmarkMetadata } from "../../../dev/benchmarks/metadata/index.ts";
 
 /**
  * CodSpeed's de-noised runner is about this many times slower than a normal

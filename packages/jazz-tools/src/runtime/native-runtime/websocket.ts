@@ -39,7 +39,7 @@ export type WireError = {
 };
 
 /** A valid structured server error received before wire negotiation completed. */
-export class PreHelloWireError extends Error {
+class PreHelloWireError extends Error {
   readonly wireError: WireError;
 
   constructor(wireError: WireError) {
@@ -163,10 +163,6 @@ export function isLocalProtocolWireError(error: WireError): boolean {
   );
 }
 
-export function isRetryablePreHelloWireError(error: unknown): error is PreHelloWireError {
-  return error instanceof PreHelloWireError && isReconnectLaterWireError(error.wireError);
-}
-
 export type WebSocketNegotiation = {
   protocolVersion: number;
   features: number;
@@ -231,8 +227,8 @@ export const WIRE_PROTOCOL_VERSION = 6;
 export const MIN_WIRE_PROTOCOL_VERSION = WIRE_PROTOCOL_VERSION;
 export const MAX_WIRE_PROTOCOL_VERSION = WIRE_PROTOCOL_VERSION;
 export const FEATURE_PAYLOAD_ZSTD = 1 << 4;
-export const FEATURE_AUTHORIZATION_SCOPE_VIEWS = 1 << 7;
-export const FEATURE_AUXILIARY_CHUNKS = 1 << 8;
+const FEATURE_AUTHORIZATION_SCOPE_VIEWS = 1 << 7;
+const FEATURE_AUXILIARY_CHUNKS = 1 << 8;
 /**
  * `FEATURE_HEARTBEAT` in `crates/jazz/layers/protocol/src/wire.rs`: the server
  * sends a `Heartbeat` frame on its keepalive cadence (20 s). The WebSocket API
@@ -282,7 +278,7 @@ export const FEATURE_SERIALIZABLE_BRANCH_READS = 1 << 12;
  * core refuses a read or commit using them rather than send what an older
  * server cannot decode (and would drop the link over).
  */
-export const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
+const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
 /**
  * `FEATURE_ENCRYPTION_STAGE` in `crates/jazz/layers/protocol/src/wire.rs`:
  * the server tells the client its encryption stage (`encryption.classicalKeys`)
@@ -290,7 +286,7 @@ export const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
  * `"accept"`, so it never seals post-quantum only and never moves its account
  * to a post-quantum key.
  */
-export const FEATURE_ENCRYPTION_STAGE = 1 << 18;
+const FEATURE_ENCRYPTION_STAGE = 1 << 18;
 export const CLIENT_WIRE_FEATURES =
   FEATURE_PAYLOAD_ZSTD |
   FEATURE_AUTHORIZATION_SCOPE_VIEWS |
@@ -1143,7 +1139,7 @@ function canonicalAuthorSubjectPart(author: string): string | null {
   return parseCanonicalAuthorSubject(author)?.user_id ?? null;
 }
 
-export async function bytesFromWebSocketMessage(data: unknown): Promise<Uint8Array> {
+async function bytesFromWebSocketMessage(data: unknown): Promise<Uint8Array> {
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);

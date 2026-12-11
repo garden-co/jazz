@@ -173,17 +173,15 @@ type PolicyOf<A extends readonly unknown[]> = Policy<ConditionsIn<A[number]>> &
   InheritsIn<A[number]>;
 
 /** Any of the policies holds. */
-export function anyOf<const A extends readonly PolicyInput[]>(...items: A): PolicyOf<A> {
+function anyOf<const A extends readonly PolicyInput[]>(...items: A): PolicyOf<A> {
   return node({ k: "or", items }) as unknown as PolicyOf<A>;
 }
 /** All of the policies hold. */
-export function allOf<const A extends readonly PolicyInput[]>(...items: A): PolicyOf<A> {
+function allOf<const A extends readonly PolicyInput[]>(...items: A): PolicyOf<A> {
   return node({ k: "and", items }) as unknown as PolicyOf<A>;
 }
 /** The policy doesn't hold. Not of `allowedTo`, which is not supported yet. */
-export function not<const A extends PolicyInput>(
-  item: A & NotOfInherits<A>,
-): Policy<ConditionsIn<A>> {
+function not<const A extends PolicyInput>(item: A & NotOfInherits<A>): Policy<ConditionsIn<A>> {
   return node({ k: "not", item }) as unknown as Policy<ConditionsIn<A>>;
 }
 
@@ -231,34 +229,34 @@ export interface EqHelper {
   <L extends Value<any, any>>(left: L, right: ComparableWith<L>): Policy;
 }
 
-export const eq = /*#__PURE__*/ comparison("eq") as EqHelper;
-export const ne = /*#__PURE__*/ comparison("ne") as CompareHelper<"ne">;
-export const gt = /*#__PURE__*/ comparison("gt") as CompareHelper<"gt">;
-export const gte = /*#__PURE__*/ comparison("gte") as CompareHelper<"gte">;
-export const lt = /*#__PURE__*/ comparison("lt") as CompareHelper<"lt">;
-export const lte = /*#__PURE__*/ comparison("lte") as CompareHelper<"lte">;
+const eq = /*#__PURE__*/ comparison("eq") as EqHelper;
+const ne = /*#__PURE__*/ comparison("ne") as CompareHelper<"ne">;
+const gt = /*#__PURE__*/ comparison("gt") as CompareHelper<"gt">;
+const gte = /*#__PURE__*/ comparison("gte") as CompareHelper<"gte">;
+const lt = /*#__PURE__*/ comparison("lt") as CompareHelper<"lt">;
+const lte = /*#__PURE__*/ comparison("lte") as CompareHelper<"lte">;
 
 /** `{ tags: contains("x") }`: the column contains the value; `contains(a, b)` as a policy. */
-export function contains<const X>(operand: X): ContainsOp<X>;
-export function contains(left: Value<any, any>, right: Comparable): Policy;
-export function contains(...args: unknown[]): unknown {
+function contains<const X>(operand: X): ContainsOp<X>;
+function contains(left: Value<any, any>, right: Comparable): Policy;
+function contains(...args: unknown[]): unknown {
   if (args.length === 1) return op({ op: "contains", operand: args[0] });
   return node({ k: "compare", left: args[0], op: "contains", right: args[1] });
 }
 
 /** `{ teamId: isIn(session.claims.teams) }`: the column is one of a session list; `isIn(a, list)` as a policy. */
-export function isIn(list: Value<any, any>): InOp;
-export function isIn<L extends Value<any, any>>(
+function isIn(list: Value<any, any>): InOp;
+function isIn<L extends Value<any, any>>(
   left: L,
   list: Value<any, any> | readonly ComparableWith<L>[],
 ): Policy;
-export function isIn(...args: unknown[]): unknown {
+function isIn(...args: unknown[]): unknown {
   if (args.length === 1) return op({ op: "in", operand: args[0] });
   return node({ k: "compare", left: args[0], op: "in", right: args[1] });
 }
 
 /** `{ shape: is("circle", { "c.radius": gt(1) }) }`: in a relation predicate, an enum case test. */
-export function is(caseName: string, predicate: PolicyInput) {
+function is(caseName: string, predicate: PolicyInput) {
   return op({ op: "is", name: caseName, operand: predicate }) as unknown as CompareOp<never>;
 }
 
@@ -287,7 +285,7 @@ const TYPED =
   };
 
 /** Typed literals, exactly that value whatever they are compared with: `typed.int(5)`, `typed.text("5")`, … */
-export const typed = Object.freeze({
+const typed = Object.freeze({
   literal: /*#__PURE__*/ TYPED("literal") as (
     value: string | number | boolean | null,
   ) => Value<any, any>,
@@ -514,7 +512,7 @@ function userFrame(error: unknown): string | undefined {
 }
 
 /** A permissions refusal: names the JSON path (and, when known, the TS line). */
-export class PermissionsError extends Error {
+class PermissionsError extends Error {
   readonly code = "JAZZ_PERMISSIONS_DSL";
   constructor(
     readonly path: string,
@@ -548,7 +546,7 @@ function compileRule(
 }
 
 /** Compile the rules of every table to the readable tree. */
-export function compilePermissions(
+function compilePermissions(
   meta: SchemaMeta,
   rules: Record<string, unknown>,
   callSite?: string,

@@ -95,7 +95,7 @@ export const TOKEN_MIN_START_MS = 5 * 60_000;
 /** An attempt gives up (before its fence) once its token has less than this left. */
 export const TOKEN_MIN_LEFT_MS = 2 * 60_000;
 /** How often a waiting driver looks again. */
-export const WAIT_POLL_MS = 15_000;
+const WAIT_POLL_MS = 15_000;
 /** How many transitions the state file keeps. */
 const HISTORY = 60;
 

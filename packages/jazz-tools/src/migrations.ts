@@ -263,7 +263,7 @@ type DropOperationForBuilder<TBuilder extends AnyTypedColumnBuilder> = DropOp<
   DefaultValueForBuilder<TBuilder>
 >;
 
-export type MigrationTableShape<
+type MigrationTableShape<
   TFrom extends SchemaLike,
   TTo extends SchemaLike,
   TRenameTables,
@@ -589,7 +589,7 @@ type ValidateMigrationConfig<
     };
 
 /** A column step of a readable migration (SPEC §10.10). */
-export type ReadableColumnStep =
+type ReadableColumnStep =
   | { add: ReadableJson; default: ReadableJson }
   | { drop: ReadableJson; backwardsDefault: ReadableJson }
   | { renameFrom: string };

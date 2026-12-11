@@ -51,7 +51,7 @@ export function saveRelease(
 }
 
 /** The trailing digits of a catalogue number: 13 for "NFC-013". */
-export function catalogSequence(catalogNumber: string) {
+function catalogSequence(catalogNumber: string) {
   const digits = catalogNumber.match(/(\d+)$/)?.[1];
   return digits === undefined ? null : Number(digits);
 }

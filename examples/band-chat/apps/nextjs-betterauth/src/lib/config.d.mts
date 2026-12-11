@@ -7,7 +7,6 @@ export interface BandChatConfig {
   remote: { url: string; adminSecret: string | undefined } | undefined;
   dataPath: string;
 }
-export declare const LOCAL_ORIGIN: string;
 export declare const LOCAL_APP_ID: string;
 export declare function readConfig(env?: Record<string, string | undefined>): BandChatConfig;
 export declare function usesLocalDefaults(config?: BandChatConfig): boolean;

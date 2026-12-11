@@ -395,7 +395,7 @@ export async function createJazzClient(input: JazzClientConfig): Promise<Backend
 }
 
 /** How long a backend client's `close()` waits for its writes to reach the server. */
-export const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
+const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
 
 /**
  * A backend client's `close()`: its writes live only in this process (or

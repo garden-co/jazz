@@ -14,9 +14,9 @@ import type { SqlType } from "../schema.js";
 // Runtime brands
 // ============================================================================
 
-export const NODE: unique symbol = Symbol("jazz.permissions.node") as never;
+const NODE: unique symbol = Symbol("jazz.permissions.node") as never;
 export const HANDLE: unique symbol = Symbol("jazz.permissions.handle") as never;
-export const OP: unique symbol = Symbol("jazz.permissions.op") as never;
+const OP: unique symbol = Symbol("jazz.permissions.op") as never;
 
 export interface ColumnMeta {
   readonly sqlType: SqlType;
@@ -42,7 +42,7 @@ export type HandleData =
   | { readonly k: "text"; readonly text: string }
   | { readonly k: "rel"; readonly scope: Scope; readonly relation: string };
 
-export type CmpOp = "=" | "!=" | "<" | "<=" | ">" | ">=";
+type CmpOp = "=" | "!=" | "<" | "<=" | ">" | ">=";
 export type OpData =
   | { readonly op: "ne" | "gt" | "gte" | "lt" | "lte"; readonly operand: unknown }
   | { readonly op: "contains"; readonly operand: unknown }
@@ -96,7 +96,7 @@ export function op(data: OpData): { readonly [OP]: OpData } {
   return Object.freeze({ [OP]: data });
 }
 
-export function isNode(value: unknown): value is PolicyObject {
+function isNode(value: unknown): value is PolicyObject {
   return typeof value === "object" && value !== null && NODE in value;
 }
 export function handleOf(value: unknown): HandleData | undefined {
@@ -105,7 +105,7 @@ export function handleOf(value: unknown): HandleData | undefined {
   }
   return undefined;
 }
-export function opOf(value: unknown): OpData | undefined {
+function opOf(value: unknown): OpData | undefined {
   if (typeof value === "object" && value !== null && OP in value) {
     return (value as { [OP]: OpData })[OP];
   }
@@ -153,7 +153,7 @@ function negatedAllowed(input: unknown): (NodeData & { k: "allowed" }) | undefin
  * grant, never negated (and negating the other table's rule would take
  * `not exists`, which it refuses too). The loader says the same.
  */
-export function notAllowed(op: string): string {
+function notAllowed(op: string): string {
   return `\`not allowedTo.${op}(…)\` is not supported yet: write the rule without negating inheritance (\`not\` works on this row's columns and session values)`;
 }
 
@@ -162,7 +162,7 @@ export function notAllowed(op: string): string {
  * inheritance only on the row a rule is for, not on rows an `exists`
  * reaches. The loader of `jazz.permissions.json` says the same.
  */
-export function allowedInExists(op: string): string {
+function allowedInExists(op: string): string {
   return `\`allowedTo.${op}(…)\` inside \`exists\` is not supported yet: repeat the other table's ${op} rule there instead (e.g. share it as a helper function)`;
 }
 
@@ -341,7 +341,7 @@ export function tableMeta(meta: SchemaMeta, table: string): TableMeta {
 }
 
 /** Whether `column` is one a condition on `table` can name. */
-export function isConditionColumn(meta: SchemaMeta, table: string, column: string): boolean {
+function isConditionColumn(meta: SchemaMeta, table: string, column: string): boolean {
   return column === "id" || isMagicColumn(column) || tableMeta(meta, table).columns.has(column);
 }
 
@@ -374,7 +374,7 @@ function editDistance(a: string, b: string): number {
   return row[b.length]!;
 }
 
-export function unknownColumn(meta: SchemaMeta, table: string, column: string): never {
+function unknownColumn(meta: SchemaMeta, table: string, column: string): never {
   const known = [...tableMeta(meta, table).columns.keys(), "id"];
   fail(`unknown column "${column}" in ${table}${suggestion(known, column)}`);
 }
@@ -392,7 +392,7 @@ function conditionColumn(key: string): string {
 }
 
 /** A handle or literal as a value in `ctx`. */
-export function value(raw: unknown, ctx: Ctx): string {
+function value(raw: unknown, ctx: Ctx): string {
   const h = handleOf(raw);
   if (!h) {
     if (opOf(raw))
@@ -665,7 +665,7 @@ function existsText(data: NodeData & { k: "exists" }, ctx: Ctx): string {
   return parts.join("");
 }
 
-export function unknownRelation(meta: SchemaMeta, table: string, relation: string): never {
+function unknownRelation(meta: SchemaMeta, table: string, relation: string): never {
   fail(
     `unknown relation "${relation}" in ${table}${suggestion(Object.keys(tableMeta(meta, table).relations), relation)}`,
   );
@@ -823,7 +823,7 @@ function operandValue(raw: unknown, ctx: Ctx): string {
 // ============================================================================
 
 /** A value in a relation predicate: literal, session, `param.x`, `outer.c`, `frontier.c`, `id(…)`, `json('…')`. */
-export function relationValue(raw: unknown, ctx: Ctx): string {
+function relationValue(raw: unknown, ctx: Ctx): string {
   const h = handleOf(raw);
   if (h) return value(raw, ctx);
   return literal(raw);

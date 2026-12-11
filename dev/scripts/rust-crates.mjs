@@ -11,7 +11,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** The crates users install; everything they need is published with them. */
-export const ROOT_CRATES = Object.freeze([
+const ROOT_CRATES = Object.freeze([
   "jazz-app-support",
   "jazz-tools",
   "jazz-codegen",
@@ -32,7 +32,7 @@ export const INDEPENDENTLY_VERSIONED = Object.freeze({
  * Workspace crates outside the closure that are published too, after it (the
  * wasm-tracing fork jazz-wasm uses, on crates.io since before the closure).
  */
-export const PUBLISHED_OUTSIDE_CLOSURE = Object.freeze({
+const PUBLISHED_OUTSIDE_CLOSURE = Object.freeze({
   "jazz-wasm-tracing": "jazz-wasm's tracing subscriber, a fork published at its own version",
 });
 
@@ -41,7 +41,7 @@ export const PUBLISHED_OUTSIDE_CLOSURE = Object.freeze({
  * upstream tests aren't vendored, so `cargo test --workspace` can't build
  * them). `withVendoredMembers` adds them to the workspace while packaging.
  */
-export const VENDORED_CRATES = Object.freeze({ "jazz-ruzstd": "vendor/ruzstd" });
+const VENDORED_CRATES = Object.freeze({ "jazz-ruzstd": "vendor/ruzstd" });
 
 /**
  * Runs `fn` with the vendored crates as workspace members, so `cargo package`
@@ -76,7 +76,7 @@ export function cargoMetadata({ cwd = process.cwd(), noDeps = true, locked = tru
   );
 }
 
-export function isPublishable(pkg) {
+function isPublishable(pkg) {
   return pkg.publish === null || (Array.isArray(pkg.publish) && pkg.publish.includes("crates-io"));
 }
 

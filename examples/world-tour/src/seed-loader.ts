@@ -6,7 +6,7 @@ import { buildTourFixture, DEFAULT_SEED } from "./fixture.js";
  * The band an empty server's first visitor creates. A fixed id lets the server
  * accept exactly one of two concurrent first visits (see `claimDemoBand`).
  */
-export const DEMO_BAND_ID = "1917d0e0-5eed-4b0d-8a4d-000000001917";
+const DEMO_BAND_ID = "1917d0e0-5eed-4b0d-8a4d-000000001917";
 
 /** A fresh invite code. Codes are bearer secrets, so keep the full UUID's entropy. */
 export function newInviteCode(): string {

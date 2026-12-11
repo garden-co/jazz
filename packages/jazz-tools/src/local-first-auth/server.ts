@@ -1,5 +1,9 @@
-import { verifyToken, type LocalFirstIdentity, type VerifyTokenOptions } from "./identity.js";
-import { LOCAL_FIRST_ISSUER } from "./identity.js";
+import {
+  LOCAL_FIRST_ISSUER,
+  verifyToken,
+  type LocalFirstIdentity,
+  type VerifyTokenOptions,
+} from "./identity.js";
 import { base64urlDecode, fromUtf8 } from "./encoding.js";
 
 function bearerOf(request: Request | { headers: Headers }): string | null {
@@ -22,7 +26,7 @@ function issuerOf(token: string): unknown {
  * The local-first identity proven by the request's `Authorization: Bearer`
  * token. Returns null when there is no local-first bearer, so an
  * `authenticate` function can fall through to other sign-in methods. Throws
- * {@link LocalFirstTokenError} when a local-first bearer is present but invalid.
+ * `LocalFirstTokenError` when a local-first bearer is present but invalid.
  */
 export function verifyRequest(
   request: Request | { headers: Headers },
@@ -33,10 +37,4 @@ export function verifyRequest(
   return verifyToken(token, options);
 }
 
-export {
-  verifyChallenge,
-  verifyToken,
-  LocalFirstTokenError,
-  LOCAL_FIRST_ISSUER,
-} from "./identity.js";
-export type { LocalFirstIdentity, VerifyTokenOptions } from "./identity.js";
+export { verifyChallenge } from "./identity.js";

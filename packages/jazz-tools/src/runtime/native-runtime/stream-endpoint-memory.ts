@@ -68,7 +68,7 @@ const COPY_PREFIX = "jazz-stream-endpoint:";
  * again: a worker (which writes IndexedDB alone) may have learned meanwhile
  * that the endpoint serves the stream.
  */
-export const NO_STREAM_COPY_MS = 10 * 60 * 1000;
+const NO_STREAM_COPY_MS = 10 * 60 * 1000;
 
 function pageStorage(): Storage | undefined {
   if (typeof document === "undefined") return undefined;

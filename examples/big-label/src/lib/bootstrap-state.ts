@@ -1,6 +1,6 @@
-export type BootstrapPerson = { id: string; userId: string };
-export type BootstrapOrganization = { id: string; slug: string };
-export type BootstrapMembership = {
+type BootstrapPerson = { id: string; userId: string };
+type BootstrapOrganization = { id: string; slug: string };
+type BootstrapMembership = {
   id: string;
   organizationId: string;
   personId: string;

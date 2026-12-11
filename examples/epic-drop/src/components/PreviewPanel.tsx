@@ -29,9 +29,9 @@ export interface PreviewFile {
 /** Media below this size loads as soon as the preview opens. */
 const AUTO_LOAD_BYTES = 32 * 1024 * 1024;
 /** Text previews read the file one range at a time. */
-export const TEXT_PAGE_BYTES = 64 * 1024;
+const TEXT_PAGE_BYTES = 64 * 1024;
 /** Binary previews show the first bytes as hex. */
-export const HEX_PREVIEW_BYTES = 512;
+const HEX_PREVIEW_BYTES = 512;
 
 export function PreviewPanel({
   file,

@@ -5,7 +5,7 @@ import { PersistedWriteRejectedError } from "jazz-tools";
  * as "permission_denied" or "transaction_conflict", or undefined for any other
  * error.
  */
-export function writeErrorCode(error: unknown): string | undefined {
+function writeErrorCode(error: unknown): string | undefined {
   // Server routes load the native backend outside the Next bundle, so its
   // error class can be a different copy from this import: match the name too.
   if (
@@ -27,9 +27,4 @@ const retryableConflicts = new Set(["transaction_conflict", "serialization_confl
 /** Whether a serializable transaction lost to a concurrent write and can be retried. */
 export function isSerializationConflict(error: unknown) {
   return retryableConflicts.has(writeErrorCode(error) ?? "");
-}
-
-/** Whether the server refused a write because the policies don't allow it. */
-export function isPermissionDenied(error: unknown) {
-  return writeErrorCode(error) === "permission_denied";
 }

@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const ceilings = { GLIBC: "2.34", GLIBCXX: "3.4.29", CXXABI: "1.3.13" };
+const ceilings = { GLIBC: "2.34", GLIBCXX: "3.4.29", CXXABI: "1.3.13" };
 const allowedLibraries = new Set([
   "libc.so.6",
   "libm.so.6",

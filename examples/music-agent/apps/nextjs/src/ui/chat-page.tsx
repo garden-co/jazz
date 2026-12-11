@@ -40,7 +40,7 @@ export function ChatPage({ agentLabel }: { agentLabel: string }) {
   return <MusicAgentApp agentLabel={agentLabel} userName={session.user.name} />;
 }
 
-export function MusicAgentApp({ agentLabel, userName }: { agentLabel: string; userName: string }) {
+function MusicAgentApp({ agentLabel, userName }: { agentLabel: string; userName: string }) {
   const account = useJazzSession().user?.accountId;
   const { data: artists = [], db } = useAll(app.artists);
   const { data: conversations = [] } = useAll(app.conversations.orderBy("$createdAt", "desc"));

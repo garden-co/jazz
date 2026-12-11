@@ -630,8 +630,7 @@ export const ciPartitions = Object.freeze({
   ]),
   // The whole suite on native SQLite with Cloudflare Durable Object SQLite's
   // limits (100 bound parameters, 100 KB statements, expression depth 100,
-  // ...), so SQL that would fail there fails here. See
-  // dev/durable-objects/README.md.
+  // ...), so SQL that would fail there fails here.
   // This is `cargo test --workspace` in two commands. Nextest builds the
   // same targets and runs the unit, integration, bin and example tests, but
   // runs test binaries in parallel where cargo test ran them one after

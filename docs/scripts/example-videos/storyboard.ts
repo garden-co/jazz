@@ -2,9 +2,9 @@
 // See README.md. Storyboards are plain data; `walkthrough.mjs` plays them.
 
 /** A device on the stage, by the id its storyboard gives it (usually "a", "b" or "p"). */
-export type DeviceId = string;
+type DeviceId = string;
 
-export type Device = {
+type Device = {
   /** Shown in a laptop's menu bar. */
   name?: string;
   /** Shown in a laptop's browser toolbar. */
@@ -18,7 +18,7 @@ export type Device = {
 };
 
 /** A device's box on the stage, in stage pixels, frame included. */
-export type Pane = {
+type Pane = {
   id: DeviceId;
   x: number;
   y: number;
@@ -29,7 +29,7 @@ export type Pane = {
   fill?: boolean;
 };
 
-export type Beat =
+type Beat =
   /**
    * A subtitle in the band under the devices; "" hides it. Then waits `hold`
    * ms. "{name}" or "{name.0}" inserts a value an action kept in `state`.

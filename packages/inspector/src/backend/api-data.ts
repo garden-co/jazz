@@ -25,7 +25,7 @@ import type {
 import type { DynamicTableRow, GenericQueryBuilder } from "../utility/generic-query-builder.js";
 import type { InspectorCall } from "./api.js";
 
-export const REFRESH_INTERVAL_MS = 3_000;
+const REFRESH_INTERVAL_MS = 3_000;
 
 const PROVENANCE_TIMESTAMPS = new Set(["$createdAt", "$updatedAt"]);
 

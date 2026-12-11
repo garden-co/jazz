@@ -78,7 +78,7 @@ export function compilerEnvironment(env = process.env) {
   );
 }
 
-export function isCleanCheckout(root, run = spawnSync) {
+function isCleanCheckout(root, run = spawnSync) {
   const status = run(
     "git",
     ["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ...generatedPathspecs],
@@ -182,7 +182,7 @@ export function captureNativeBuild(cacheRoot, key, source) {
 }
 
 /** Move `staging` (raw compiler output) into the cache as `key`, keeping the newest entries. */
-export function storeNativeBuild(cacheRoot, key, staging) {
+function storeNativeBuild(cacheRoot, key, staging) {
   try {
     const files = receipt(staging);
     rmSync(join(cacheRoot, key), { recursive: true, force: true });

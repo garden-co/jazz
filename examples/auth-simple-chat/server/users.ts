@@ -6,7 +6,7 @@ export type User = {
 };
 
 // In-memory user store. In a real app, replace this with a database.
-export const users = new Map<string, User>([
+const users = new Map<string, User>([
   [
     "admin@example.com",
     {

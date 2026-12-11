@@ -17,14 +17,14 @@
 import { backendNative } from "./backend-native.js";
 
 /** How long a transaction request waits for the core before it is answered without it. */
-export const THIN_REQUEST_TIMEOUT_MS = 30_000;
+const THIN_REQUEST_TIMEOUT_MS = 30_000;
 
 /**
  * How long a thin socket's requests may wait on an answer, from the core or
  * the session's client, since the last one came, before the socket is
  * closed (1011): the answer is lost, and the client reconnects.
  */
-export const THIN_ANSWER_DEADLINE_MS = 60_000;
+const THIN_ANSWER_DEADLINE_MS = 60_000;
 
 /** The code of a commit whose outcome the backend could not learn: it may have applied. */
 export const COMMIT_OUTCOME_UNKNOWN = "commit_outcome_unknown";

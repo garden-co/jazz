@@ -106,7 +106,7 @@ export function rivetTestRunner({ local = false } = {}) {
  * its peer API (`port + 1`) and its metrics (`port + 10`), as
  * rivetkit-engine-process derives them.
  */
-export function enginePorts(port: number): number[] | null {
+function enginePorts(port: number): number[] | null {
   return port + 10 <= 65535 ? [port, port + 1, port + 10] : null;
 }
 
@@ -145,6 +145,6 @@ async function engineLogs(storage: string): Promise<string> {
  * Whether the engine stopped because one of its ports was taken: it exits
  * with "Address in use" (Linux) or "Address already in use".
  */
-export function enginePortTaken(logs: string): boolean {
+function enginePortTaken(logs: string): boolean {
   return /address (already )?in use/i.test(logs);
 }

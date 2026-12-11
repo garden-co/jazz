@@ -1,16 +1,7 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useMemo,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 
 // BandChat keeps its view state in the query string (`?room=…`, `?join=…`) so
-// a room link can be shared. It uses the History API rather than a framework
-// router so the same component runs in Next and in browser tests, where each
-// mounted preview gets its own in-memory store instead.
+// a room link can be shared.
 
 interface ParamStore {
   get(name: string): string | null;
@@ -41,44 +32,15 @@ function historyStore(): ParamStore {
   };
 }
 
-export function memoryStore(initial: Record<string, string> = {}): ParamStore {
-  const values = new Map(Object.entries(initial));
-  const listeners = new Set<() => void>();
-  return {
-    get: (name) => values.get(name) ?? null,
-    set(name, value) {
-      if (value) values.set(name, value);
-      else values.delete(name);
-      for (const listener of listeners) listener();
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
-}
-
-const defaultStore = historyStore();
-const ParamStoreContext = createContext<ParamStore>(defaultStore);
-
-export function ParamStoreProvider({
-  store,
-  children,
-}: {
-  store: ParamStore;
-  children: ReactNode;
-}) {
-  return <ParamStoreContext.Provider value={store}>{children}</ParamStoreContext.Provider>;
-}
+const store = historyStore();
 
 export function useSearchParam(name: string): [string | null, (value: string | null) => void] {
-  const store = useContext(ParamStoreContext);
   const value = useSyncExternalStore(
     store.subscribe,
     () => store.get(name),
     () => null,
   );
-  const update = useCallback((next: string | null) => store.set(name, next), [store, name]);
+  const update = useCallback((next: string | null) => store.set(name, next), [name]);
   return useMemo(() => [value, update], [value, update]);
 }
 
