@@ -4,7 +4,7 @@
 # _jazz_host_identity and must equal the old files, which stay as unchanged mirrors.
 . "$(dirname "$0")/lib.sh"
 body() {
-  local W=$AG/.work/fixtures; rm -rf "$W"; mkdir -p "$W"; cp -r "$AG/bed/_common" "$AG/bed/t1-migrations" "$W/"
+  local W=$AG/.work/fixtures; rm -rf "$W"; mkdir -p "$W"; cp -r "$AG/bed/t1-migrations" "$W/"
   cd "$W/t1-migrations" && use_rc_pnpm >/dev/null || echo "FAIL rc install"
   for fx in fixture-data*; do
     FX=$fx ./fixture-check.sh | grep -E "^(PASS|FAIL)" | sed "s/^PASS existing fixture store opens.*/PASS $fx opens on the RC (alice reads her task)/; s/^FAIL /FAIL $fx: /"
