@@ -807,3 +807,159 @@ fn a_local_first_history_subscription_receives_only_versions_past_allows() {
         assert_eq!(added, expected);
     }
 }
+
+// ---- deployment checks ----
+
+/// `docs` with `history` as its history rule and `read` as its read
+/// policy, checked as a deployment checks it.
+fn deploy(read: PolicyExpr, history: HistoryPolicy) -> Result<(), String> {
+    let mut schema = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("docs")
+                .column("title", ColumnType::Text)
+                .policies(
+                    TablePolicies::new()
+                        .with_select(read)
+                        .with_insert(PolicyExpr::True)
+                        .with_history(history),
+                ),
+        )
+        .table(
+            TableSchemaBuilder::new("members")
+                .fk_column("doc", "docs")
+                .column("account", ColumnType::Text)
+                .column("role", ColumnType::Text)
+                .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+        )
+        .build();
+    let _ = &mut schema;
+    jazz::schema::JazzSchema::new(&schema).map_err(|error| error.to_string())?;
+    jazz::tools::public_schema_convert::check_deployable_policies(&schema)
+        .map_err(|error| error.to_string())
+}
+
+fn past(expr: PolicyExpr) -> PolicyExpr {
+    PolicyExpr::AtVersion(Box::new(expr))
+}
+
+/// A history rule must check current state on every way it can pass
+/// (SPEC 7.6): the four refused shapes of the spec, and the four allowed.
+#[test]
+fn a_history_rule_without_a_current_check_is_refused() {
+    let admin = member_of_doc(true);
+    let has_historical = || past(PolicyExpr::SelfRead);
+    for refused in [
+        past(admin.clone()),
+        has_historical(),
+        PolicyExpr::Or(vec![PolicyExpr::SelfRead, has_historical()]),
+        PolicyExpr::And(vec![PolicyExpr::True, past(admin.clone())]),
+    ] {
+        let error = deploy(member_of_doc(false), HistoryPolicy::Rule(refused.clone()))
+            .expect_err("refused");
+        assert!(
+            error.contains("must check current access"),
+            "{refused:?}: {error}"
+        );
+        assert!(error.contains("$.docs.policies.history"), "{error}");
+    }
+    for allowed in [
+        admin.clone(),
+        HistoryPolicy::now_past(Some(admin.clone()), Some(admin.clone())),
+        HistoryPolicy::current_and_historical_access(),
+        PolicyExpr::Or(vec![
+            PolicyExpr::SelfRead,
+            HistoryPolicy::now_past(Some(admin.clone()), Some(admin.clone())),
+        ]),
+    ] {
+        deploy(member_of_doc(false), HistoryPolicy::Rule(allowed.clone()))
+            .unwrap_or_else(|error| panic!("{allowed:?}: {error}"));
+    }
+    for plain in [
+        HistoryPolicy::None,
+        HistoryPolicy::All,
+        HistoryPolicy::Omitted,
+    ] {
+        deploy(member_of_doc(false), plain).unwrap();
+    }
+}
+
+/// History is never a condition of a permission, and the history helpers
+/// belong to history rules only (SPEC 7.6, "No chaining").
+#[test]
+fn history_cannot_be_a_condition_of_a_permission() {
+    let reads_history = PolicyExpr::Exists {
+        table: "history.docs".to_owned(),
+        condition: Box::new(PolicyExpr::True),
+    };
+    for (read, history, refusal) in [
+        // A policy that reads a history table.
+        (
+            reads_history.clone(),
+            HistoryPolicy::Omitted,
+            "history.docs",
+        ),
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![PolicyExpr::SelfRead, reads_history])),
+            "history.docs",
+        ),
+        // The helpers outside a history rule.
+        (
+            PolicyExpr::SelfRead,
+            HistoryPolicy::Omitted,
+            "only allowed in a table's readHistory",
+        ),
+        (
+            past(PolicyExpr::True),
+            HistoryPolicy::Omitted,
+            "only allowed in a table's readHistory",
+        ),
+        // `past` inside `past`, and hasCurrentAccess() inside `past`.
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![
+                PolicyExpr::SelfRead,
+                past(past(PolicyExpr::SelfRead)),
+            ])),
+            "cannot hold another `past`",
+        ),
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![
+                PolicyExpr::SelfRead,
+                past(PolicyExpr::And(vec![
+                    PolicyExpr::SelfRead,
+                    member_of_doc(true),
+                ])),
+            ])),
+            "cannot hold hasCurrentAccess()",
+        ),
+        // `not` around a helper.
+        (
+            member_of_doc(false),
+            HistoryPolicy::Rule(PolicyExpr::And(vec![
+                member_of_doc(false),
+                PolicyExpr::Not(Box::new(past(PolicyExpr::SelfRead))),
+            ])),
+            "`not` cannot wrap",
+        ),
+    ] {
+        let error = deploy(read.clone(), history.clone()).expect_err("refused");
+        assert!(error.contains(refusal), "{read:?} / {history:?}: {error}");
+    }
+}
+
+/// A history rule's conditions are checked like a read policy's: a column
+/// the table doesn't have is refused where the schema compiles.
+#[test]
+fn a_history_rules_conditions_name_real_columns() {
+    let error = deploy(
+        member_of_doc(false),
+        HistoryPolicy::Rule(PolicyExpr::eq_literal(
+            "nope",
+            jazz::tools::Value::Text("x".into()),
+        )),
+    )
+    .expect_err("refused");
+    assert!(error.contains("policies.history"), "{error}");
+}

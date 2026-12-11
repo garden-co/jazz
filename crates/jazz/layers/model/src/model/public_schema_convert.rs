@@ -126,6 +126,7 @@ pub fn convert_public_schema(schema: &Schema) -> Result<JazzSchema, SchemaConver
         .collect::<Result<Vec<_>, _>>()?;
     coerce_typed_literals(schema, &mut converted);
     validate_converted_schema(&converted)?;
+    validate_history_rules(schema, &converted)?;
     Ok(JazzSchema::from_runtime(
         schema.clone(),
         RuntimeSchema { tables: converted },
@@ -203,6 +204,53 @@ pub fn check_deployable_policies(schema: &Schema) -> Result<(), SchemaConversion
             ("delete.using", table.policies.delete.using.as_ref()),
         ];
         let policy_path = |slot| format!("$.{}.policies.{slot}", name.as_str());
+        check_history_rule(name, table)?;
+        let history_rule = match &table.policies.history {
+            crate::model::public_schema::HistoryPolicy::Rule(rule) => Some(rule),
+            _ => None,
+        };
+        // History is never a condition of a permission, and the history
+        // helpers mean nothing outside a history rule (SPEC 7.6).
+        for (slot, expr) in slots
+            .iter()
+            .map(|(slot, expr)| (*slot, *expr))
+            .chain(std::iter::once(("history", history_rule)))
+        {
+            let Some(expr) = expr else {
+                continue;
+            };
+            walk_policy(
+                schema,
+                Some(table),
+                expr,
+                &policy_path(slot),
+                Placement {
+                    with_check: false,
+                    in_exists: false,
+                    negated: false,
+                },
+                &|_, expr, path, _| {
+                    match expr {
+                        PolicyExpr::Exists { table, .. }
+                            if crate::schema::history::is_history_table(table) =>
+                        {
+                            return Err(err(
+                                path,
+                                format!(
+                                    "a policy cannot read `{table}`: history is never a \
+                                     condition of a permission"
+                                ),
+                            ));
+                        }
+                        PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) if slot != "history" => {
+                            return Err(err(path, HISTORY_ONLY_NODES));
+                        }
+                        _ => {}
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
         let placement = Placement {
             with_check: false,
             in_exists: false,
@@ -313,6 +361,110 @@ pub fn check_deployable_policies(schema: &Schema) -> Result<(), SchemaConversion
     Ok(())
 }
 
+/// The refusal for a history-rule node outside a history rule.
+const HISTORY_ONLY_NODES: &str = "hasCurrentAccess(), hasHistoricalAccess(), `now` and `past` are \
+     only allowed in a table's readHistory rule";
+
+/// `rule`, a history rule, with `hasCurrentAccess()` as `true` and each
+/// `past` as the condition it wraps: what its conditions read.
+fn history_rule_conditions(rule: &PolicyExpr) -> PolicyExpr {
+    match rule {
+        PolicyExpr::SelfRead => PolicyExpr::True,
+        PolicyExpr::AtVersion(inner) => history_rule_conditions(inner),
+        PolicyExpr::And(parts) => {
+            PolicyExpr::And(parts.iter().map(history_rule_conditions).collect())
+        }
+        PolicyExpr::Or(parts) => {
+            PolicyExpr::Or(parts.iter().map(history_rule_conditions).collect())
+        }
+        PolicyExpr::Not(inner) => PolicyExpr::Not(Box::new(history_rule_conditions(inner))),
+        other => other.clone(),
+    }
+}
+
+/// Whether every way `rule` can pass checks current state (SPEC 7.6):
+/// `hasCurrentAccess()` and any condition but literal `true` do; `past`
+/// does not; `allOf` does when any part does, `anyOf` when every part does.
+pub fn history_rule_requires_now(rule: &PolicyExpr) -> bool {
+    match rule {
+        PolicyExpr::True | PolicyExpr::AtVersion(_) => false,
+        PolicyExpr::And(parts) => parts.iter().any(history_rule_requires_now),
+        PolicyExpr::Or(parts) => !parts.is_empty() && parts.iter().all(history_rule_requires_now),
+        _ => true,
+    }
+}
+
+/// Whether `expr` holds a history-rule node (`SelfRead` or `AtVersion`).
+fn has_history_node(expr: &PolicyExpr) -> bool {
+    match expr {
+        PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => true,
+        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => parts.iter().any(has_history_node),
+        PolicyExpr::Not(inner) => has_history_node(inner),
+        PolicyExpr::Exists { condition, .. } => has_history_node(condition),
+        _ => false,
+    }
+}
+
+/// The deployment checks of `table`'s history rule (SPEC 7.6): it needs a
+/// current-state check on every way it can pass, a `past` holds no other
+/// `past` and no `hasCurrentAccess()` but its own (`hasHistoricalAccess()`),
+/// and neither helper is negated or used inside an `exists`.
+fn check_history_rule(name: &TableName, table: &TableSchema) -> Result<(), SchemaConversionError> {
+    let crate::model::public_schema::HistoryPolicy::Rule(rule) = &table.policies.history else {
+        return Ok(());
+    };
+    let path = format!("$.{}.policies.history", name.as_str());
+    fn walk(expr: &PolicyExpr, path: &str, in_past: bool) -> Result<(), SchemaConversionError> {
+        match expr {
+            PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
+                let kind = if matches!(expr, PolicyExpr::And(_)) {
+                    "And"
+                } else {
+                    "Or"
+                };
+                for (index, part) in parts.iter().enumerate() {
+                    walk(part, &format!("{path}.{kind}[{index}]"), in_past)?;
+                }
+                Ok(())
+            }
+            PolicyExpr::Not(inner) if has_history_node(inner) => Err(err(
+                path,
+                "`not` cannot wrap hasCurrentAccess(), hasHistoricalAccess() or `past` in a \
+                 readHistory rule",
+            )),
+            PolicyExpr::Exists { condition, .. } if has_history_node(condition) => Err(err(
+                path,
+                "an `exists` in a readHistory rule cannot hold hasCurrentAccess(), \
+                 hasHistoricalAccess() or `past`",
+            )),
+            PolicyExpr::AtVersion(inner) if in_past => Err(err(
+                path,
+                "`past` cannot hold another `past` or hasHistoricalAccess(): it already means \
+                 the version's own time",
+            )),
+            PolicyExpr::AtVersion(inner) if **inner == PolicyExpr::SelfRead => Ok(()),
+            PolicyExpr::AtVersion(inner) => walk(inner, &format!("{path}.AtVersion"), true),
+            PolicyExpr::SelfRead if in_past => Err(err(
+                path,
+                "`past` cannot hold hasCurrentAccess(): use hasHistoricalAccess() for the read \
+                 policy at the version's time",
+            )),
+            _ => Ok(()),
+        }
+    }
+    walk(rule, &path, false)?;
+    if !history_rule_requires_now(rule) {
+        return Err(err(
+            path,
+            "a readHistory rule must check current access on every way it can pass, so losing \
+             access to a row hides its history too: add hasCurrentAccess() or a `now` \
+             condition (for example allOf(hasCurrentAccess(), hasHistoricalAccess())). To read \
+             history without current access (an audit), read it from your backend",
+        ));
+    }
+    Ok(())
+}
+
 /// Visit a policy before its children. A visitor can skip descent with
 /// `Ok(false)`. A missing table still allows checks that need only the syntax.
 fn walk_policy(
@@ -349,6 +501,14 @@ fn walk_policy(
                 )?;
             }
         }
+        PolicyExpr::AtVersion(inner) => walk_policy(
+            schema,
+            table,
+            inner,
+            &format!("{path}.AtVersion"),
+            placement,
+            visit,
+        )?,
         PolicyExpr::Not(inner) => walk_policy(
             schema,
             table,
@@ -763,6 +923,41 @@ fn validate_converted_schema(tables: &[CoreTableSchema]) -> Result<(), SchemaCon
                     )
                 })?;
         }
+    }
+    Ok(())
+}
+
+/// A history rule's conditions name columns and rows as a read policy
+/// does: each is checked the same way, with `hasCurrentAccess()` and
+/// `past` taken as the conditions they wrap (SPEC 7.6).
+fn validate_history_rules(
+    schema: &Schema,
+    tables: &[CoreTableSchema],
+) -> Result<(), SchemaConversionError> {
+    let runtime = RuntimeSchema {
+        tables: tables.to_vec(),
+    };
+    let mut version = None;
+    for (name, table) in schema {
+        let crate::model::public_schema::HistoryPolicy::Rule(rule) = &table.policies.history else {
+            continue;
+        };
+        let conditions = history_rule_conditions(rule);
+        let Some(policy) =
+            convert_optional_policy(schema, table, name, "policies.history", Some(&conditions))?
+        else {
+            continue;
+        };
+        let version = *version.get_or_insert_with(|| runtime.version_id());
+        policy
+            .validate_with_schema_version(&runtime, version)
+            .map_err(|error| {
+                refused_policy(
+                    format!("$.{}.policies.history", name.as_str()),
+                    format!("readHistory rule is invalid: {error}"),
+                    &error,
+                )
+            })?;
     }
     Ok(())
 }
@@ -3813,6 +4008,9 @@ fn convert_policy_predicate(
             "core schema policies support `InheritsFrom` only as a conjunct or disjunct, \
              not as a plain predicate (under `Not`)",
         )),
+        PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => {
+            Err(err(policy_path(table, path), HISTORY_ONLY_NODES))
+        }
         other => Err(err(
             policy_path(table, path),
             format!("core schema policies do not support {other:?} yet"),
