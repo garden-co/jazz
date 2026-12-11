@@ -285,6 +285,12 @@ pub struct Ctx<'a> {
     /// [`PolicyExpr::SelfRead`] and [`PolicyExpr::AtVersion`] are allowed
     /// only then.
     history_version: Option<String>,
+    /// Compiling a `past` condition ([`PolicyExpr::AtVersion`]): the
+    /// cut's position is this SQL expression of the version, not a bound
+    /// value (see [`Ctx::at_version`]).
+    cut_seq_sql: Option<String>,
+    /// Compiling a `past` condition: no other may nest in it.
+    in_past: bool,
     /// Pins of the root row's columns: `(column SQL, placeholder)` for each
     /// top-level `column IS literal` filter of a plain read (see
     /// [`Ctx::pinned_term`]). Recorded while `capture_pins` is set.
@@ -490,6 +496,8 @@ impl<'a> Ctx<'a> {
             namespace: None,
             in_inherits_from: false,
             history_version: None,
+            cut_seq_sql: None,
+            in_past: false,
             unknown_identities: 0,
             pins: Vec::new(),
             capture_pins: false,
@@ -545,7 +553,10 @@ impl<'a> Ctx<'a> {
         let Some(cut) = cut else {
             return name;
         };
-        let seq = self.bind(Sql::Integer(cut.seq.t()));
+        let seq = match &self.cut_seq_sql {
+            Some(seq) => seq.clone(),
+            None => self.bind(Sql::Integer(cut.seq.t())),
+        };
         let history = quote(&format!("{}__h", table.stored));
         // A named version: at its position, and for a pending one by its
         // writer too (`_writer`), in the current table or in history.
@@ -2490,6 +2501,59 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// `expr` held for the version being listed (at `history_version`)
+    /// at an end of the span it was current over (SPEC 7.6, 19.9): its
+    /// own position; the last position before the next accepted version
+    /// of its row in its branch; or, while it has none, now. At each end
+    /// the row is the version itself and every other row is read as of
+    /// that position.
+    fn at_version(
+        &mut self,
+        expr: &PolicyExpr,
+        table: &Table,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let version = self
+            .history_version
+            .clone()
+            .expect("past is compiled in a history rule");
+        let name = quote(&table.stored);
+        let history = quote(&format!("{}__h", table.stored));
+        let settled = self.bind(Sql::Integer(Pos::SETTLED.t()));
+        let later = |source: &str| {
+            format!(
+                "(SELECT MIN(n._clock) FROM {source} AS n WHERE n.id = {version}.id \
+                 AND n._branch = {version}._branch AND n._clock > {version}._clock \
+                 AND n._clock <= {settled})"
+            )
+        };
+        let (current, superseded) = (later(&name), later(&history));
+        let next = format!(
+            "MIN(COALESCE({current}, {superseded}), COALESCE({superseded}, {current}))"
+        );
+        let at = |ctx: &mut Self, seq: Option<String>| -> Result<String, Error> {
+            let cut = std::mem::replace(&mut ctx.cut, seq.as_ref().map(|_| Cut::default()));
+            let settled_only = std::mem::replace(&mut ctx.settled_only, false);
+            let cut_seq = std::mem::replace(&mut ctx.cut_seq_sql, seq);
+            ctx.in_past = true;
+            let compiled = ctx.policy_expr(expr, table, &version, outer, session, depth);
+            ctx.in_past = false;
+            ctx.cut = cut;
+            ctx.settled_only = settled_only;
+            ctx.cut_seq_sql = cut_seq;
+            compiled
+        };
+        let own = at(self, Some(format!("{version}._clock")))?;
+        let last = at(self, Some(format!("({next}) - 1")))?;
+        let now = at(self, None)?;
+        Ok(format!(
+            "(COALESCE({own}, 0) OR ({next} IS NOT NULL AND COALESCE({last}, 0)) \
+             OR ({next} IS NULL AND COALESCE({now}, 0)))"
+        ))
+    }
+
     pub fn operation_policy(
         &mut self,
         table: &Table,
@@ -2610,11 +2674,13 @@ impl<'a> Ctx<'a> {
                     Some(read) => recurse(self, read)?,
                 }
             }
-            PolicyExpr::AtVersion(_) if self.history_version.is_some() => {
-                return Err(query_error(
-                    "unsupported relation query: Reading history under a readHistory rule with \
-                     `past` or hasHistoricalAccess() is not supported in history queries yet",
-                ));
+            PolicyExpr::AtVersion(inner) if self.history_version.is_some() => {
+                if self.in_past {
+                    return Err(query_error(
+                        "a readHistory rule cannot nest past or hasHistoricalAccess() inside past",
+                    ));
+                }
+                self.at_version(inner, table, outer, session, depth)?
             }
             PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => {
                 return Err(query_error(

@@ -14,7 +14,8 @@ use jazz::query::{OrderDirection, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
-    ColumnType, HistoryPolicy, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder,
+    CmpOp, ColumnType, HistoryPolicy, PolicyExpr, PolicyValue, SchemaBuilder, TablePolicies,
+    TableSchemaBuilder,
 };
 
 use common::compile_schema;
@@ -248,4 +249,331 @@ fn the_system_identity_reads_all_history_under_every_rule() {
         let rows = block_on(db.all(&prepared, ReadOpts::default())).unwrap();
         assert_eq!(titles(&rows), ["one", "two"]);
     }
+}
+
+// ---- past: membership granted and revoked over a document's history ----
+
+fn carol() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xca; 16])
+}
+
+/// A member row of `docs` for me: `exists members where doc = this.id
+/// and account = me` (and `role = 'admin'` when `admin`).
+fn member_of_doc(admin: bool) -> PolicyExpr {
+    let mut condition = vec![
+        PolicyExpr::Cmp {
+            column: "doc".to_owned(),
+            op: CmpOp::Eq,
+            value: PolicyValue::SessionRef(vec!["__jazz_outer_row".to_owned(), "id".to_owned()]),
+        },
+        is_me("account"),
+    ];
+    if admin {
+        condition.push(PolicyExpr::eq_literal(
+            "role",
+            jazz::tools::Value::Text("admin".into()),
+        ));
+    }
+    PolicyExpr::Exists {
+        table: "members".to_owned(),
+        condition: Box::new(PolicyExpr::And(condition)),
+    }
+}
+
+/// Documents members read, and their members, readable by all.
+fn docs_schema(history: HistoryPolicy) -> JazzSchema {
+    let writable = || {
+        TablePolicies::new()
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+            .with_delete(PolicyExpr::True)
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("docs")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        writable()
+                            .with_select(member_of_doc(false))
+                            .with_history(history),
+                    ),
+            )
+            .table(
+                TableSchemaBuilder::new("members")
+                    .fk_column("doc", "docs")
+                    .column("account", ColumnType::Text)
+                    .column("role", ColumnType::Text)
+                    .policies(writable().with_select(PolicyExpr::True)),
+            )
+            .build(),
+    )
+}
+
+/// One shared document and its membership, written step by step.
+struct Doc {
+    db: Db,
+}
+
+impl Doc {
+    fn new(history: HistoryPolicy) -> Self {
+        Self {
+            db: open(docs_schema(history)),
+        }
+    }
+
+    fn write(&self, title: &str) {
+        let cells = BTreeMap::from([("title".to_owned(), Value::String(title.to_owned()))]);
+        let exists = !block_on(
+            self.db.all(
+                &self
+                    .db
+                    .prepare_query(
+                        &Query::from("docs").filter(eq(col("id"), lit(Value::Uuid(note().0)))),
+                    )
+                    .unwrap(),
+                ReadOpts::default(),
+            ),
+        )
+        .unwrap()
+        .is_empty();
+        if exists {
+            block_on(self.db.update("docs", note(), cells, Default::default())).unwrap();
+        } else {
+            block_on(self.db.insert(
+                "docs",
+                cells,
+                jazz::db::InsertOptions {
+                    row_id: Some(note()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+    }
+
+    fn member_row(who: AuthorSubject) -> RowUuid {
+        RowUuid::from_bytes([who.principal_parts().1.as_bytes()[0] ^ 0x5a; 16])
+    }
+
+    /// Make `who` a member with `role`, or change their role.
+    fn grant(&self, who: AuthorSubject, role: &str) {
+        let cells = BTreeMap::from([
+            ("doc".to_owned(), Value::Uuid(note().0)),
+            ("account".to_owned(), Value::String(subject(who))),
+            ("role".to_owned(), Value::String(role.to_owned())),
+        ]);
+        let row = Self::member_row(who);
+        if block_on(
+            self.db
+                .update("members", row, cells.clone(), Default::default()),
+        )
+        .is_ok()
+        {
+            return;
+        }
+        let inserted = block_on(self.db.insert(
+            "members",
+            cells.clone(),
+            jazz::db::InsertOptions {
+                row_id: Some(row),
+                ..Default::default()
+            },
+        ));
+        if inserted.is_err() {
+            // A member removed earlier comes back.
+            block_on(
+                self.db
+                    .restore("members", row, Some(cells), Default::default()),
+            )
+            .unwrap();
+        }
+    }
+
+    fn revoke(&self, who: AuthorSubject) {
+        block_on(
+            self.db
+                .delete("members", Self::member_row(who), Default::default()),
+        )
+        .unwrap();
+    }
+
+    fn history(&self, who: AuthorSubject) -> Vec<String> {
+        let query = Query::from("history.docs")
+            .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+            .order_by("$acceptedAt", OrderDirection::Asc);
+        let prepared = self.db.prepare_query(&query).unwrap();
+        titles(
+            &block_on(
+                self.db
+                    .all_for_identity(&prepared, ReadOpts::default(), who),
+            )
+            .unwrap(),
+        )
+    }
+}
+
+/// `allOf(hasCurrentAccess(), hasHistoricalAccess())`: Alice, a member
+/// throughout, lists every version. Bob joined while v2 was current: he
+/// lists v2 and v3 but not v1, superseded before he joined. Under
+/// `hasCurrentAccess()` alone he lists all three.
+///
+/// ```text
+/// alice joins ── v1 ── v2 ── bob joins ── v3
+///                 ✗     ✓                  ✓    (bob, current and historical)
+///                 ✓     ✓                  ✓    (bob, current only)
+/// ```
+#[test]
+fn has_historical_access_hides_versions_superseded_before_a_grant() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    doc.write("v3");
+    assert_eq!(doc.history(alice()), ["v1", "v2", "v3"]);
+    assert_eq!(doc.history(bob()), ["v2", "v3"]);
+
+    let doc = Doc::new(HistoryPolicy::Rule(PolicyExpr::SelfRead));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    doc.write("v3");
+    assert_eq!(doc.history(bob()), ["v1", "v2", "v3"]);
+}
+
+/// Losing current access hides every version, whatever was readable at
+/// the time: Alice, removed, lists nothing.
+#[test]
+fn has_historical_access_still_needs_current_access() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.grant(bob(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.revoke(alice());
+    assert!(doc.history(alice()).is_empty());
+    assert_eq!(doc.history(bob()), ["v1", "v2"]);
+}
+
+/// Only the ends of a version's span count (SPEC 19.9): Carol was a
+/// member for a while in the middle of v1's span, not at either end, so
+/// v1 stays hidden from her once she rejoins.
+///
+/// ```text
+/// v1 ── carol joins ── carol leaves ── v2 ── carol joins
+/// ✗ (neither end)                       ✓ (current)
+/// ```
+#[test]
+fn a_grant_that_came_and_went_within_a_span_is_not_seen() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.write("v1");
+    doc.grant(carol(), "editor");
+    doc.revoke(carol());
+    doc.write("v2");
+    doc.grant(carol(), "editor");
+    assert_eq!(doc.history(carol()), ["v2"]);
+}
+
+/// `{ now: admin, past: admin }`: admins who were admins at the time.
+/// Bob was an admin for v1 and v2, then demoted; Carol was promoted while
+/// v2 was current. Now Bob is promoted again: he lists v1 and v2 (admin
+/// then) and v3 (current, admin now). Carol, an editor now, lists nothing.
+#[test]
+fn now_and_past_admins_list_the_versions_they_administered() {
+    let admin = member_of_doc(true);
+    let doc = Doc::new(HistoryPolicy::Rule(HistoryPolicy::now_past(
+        Some(admin.clone()),
+        Some(admin),
+    )));
+    doc.grant(bob(), "admin");
+    doc.grant(carol(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(carol(), "admin");
+    doc.grant(bob(), "editor");
+    doc.write("v3");
+    doc.grant(bob(), "admin");
+    doc.grant(carol(), "editor");
+    assert_eq!(doc.history(bob()), ["v1", "v2", "v3"]);
+    assert!(doc.history(carol()).is_empty());
+    doc.grant(carol(), "admin");
+    // Carol was an admin at the end of v2's span, and is one now (v3).
+    assert_eq!(doc.history(carol()), ["v2", "v3"]);
+}
+
+/// `anyOf(hasCurrentAccess(), { now: admin, past: admin })`: members list
+/// every version (hasCurrentAccess), and so do admins; a rule that mixes
+/// current and past checks under `anyOf` passes either way.
+#[test]
+fn any_of_mixes_current_and_past_checks() {
+    let admin = member_of_doc(true);
+    let rule = PolicyExpr::Or(vec![
+        PolicyExpr::SelfRead,
+        HistoryPolicy::now_past(Some(admin.clone()), Some(admin)),
+    ]);
+    let doc = Doc::new(HistoryPolicy::Rule(rule));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    assert_eq!(doc.history(bob()), ["v1", "v2"]);
+    let mallory = AuthorSubject::for_test_bytes([0x66; 16]);
+    assert!(doc.history(mallory).is_empty());
+}
+
+/// A rule with `past` reads the membership table through a cut per
+/// version, by the policy's correlated keys: never a scan of every
+/// member of every document (#4298).
+#[test]
+fn past_reads_its_evidence_by_key() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    let query = Query::from("history.docs").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    let prepared = doc.db.prepare_query(&query).unwrap();
+    let (_, plan) = block_on(doc.db.explain_query_plan(&prepared, Some(alice()))).unwrap();
+    assert!(!plan.contains("SCAN members"), "{plan}");
+}
+
+/// A deleted document hides its history unless the read includes deleted
+/// rows; with them, `past` judges each version by its span as before.
+#[test]
+fn past_rules_apply_to_a_deleted_rows_history_when_deleted_rows_are_read() {
+    let doc = Doc::new(HistoryPolicy::Rule(
+        HistoryPolicy::current_and_historical_access(),
+    ));
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    block_on(doc.db.delete("docs", note(), Default::default())).unwrap();
+    let deleted = ReadOpts {
+        read_view: jazz::protocol::ReadViewSpec {
+            include_deleted: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let query = Query::from("history.docs")
+        .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+        .order_by("$acceptedAt", OrderDirection::Asc);
+    let prepared = doc.db.prepare_query(&query).unwrap();
+    let read = |who: AuthorSubject, opts: ReadOpts| {
+        titles(&block_on(doc.db.all_for_identity(&prepared, opts, who)).unwrap())
+    };
+    assert!(read(alice(), ReadOpts::default()).is_empty());
+    assert_eq!(read(alice(), deleted.clone()), ["v1", "v2"]);
+    // Bob joined while v2 was current, before the delete superseded it.
+    assert_eq!(read(bob(), deleted), ["v2"]);
 }
