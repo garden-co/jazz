@@ -1,7 +1,8 @@
 // Two backends on one Rivet store, served by the RC's jazz-rivet: a write on one is read on the other; after the
 // runner restarts (PHASE=reopen), a fresh backend reads it back from the actor's SQLite.
 // Env: JAZZ_RIVET_ENDPOINT, JAZZ_CORE_SECRET, KEY (the actor key), OWNER (a uuid), PHASE (write | reopen).
-import { createJazz, createJazzClient, rivet, type Db } from "jazz-tools/backend";
+import { createJazz, createJazzClient, type Db } from "jazz-tools/backend";
+import { rivet } from "jazz-tools/rivet";
 import { app } from "#app";
 import permissions from "#permissions" with { type: "json" };
 const { JAZZ_RIVET_ENDPOINT, JAZZ_CORE_SECRET, KEY, OWNER, PHASE } = process.env;

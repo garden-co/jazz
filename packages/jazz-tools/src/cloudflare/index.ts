@@ -2,8 +2,8 @@
  * Your app on Cloudflare: your backend and its Jazz core in one Worker.
  *
  * ```ts
- * import { createJazz, createJazzClient, durableObjects } from "jazz-tools/backend";
- * import { jazzWorker } from "jazz-tools/cloudflare";
+ * import { createJazz, createJazzClient } from "jazz-tools/backend";
+ * import { durableObjects, jazzWorker } from "jazz-tools/cloudflare";
  *
  * const worker = jazzWorker((env: Env) => {
  *   const jazz = createJazz({ app, permissions, authenticate, store: durableObjects({ binding: env.JAZZ }) });
@@ -24,15 +24,17 @@
  */
 import { createJazzCore, type JazzCoreEnv } from "jazz-wasm/durable-object";
 
-// Through the workerd entry, which installs jazz-wasm as the backend engine.
 import {
   jazzBackend,
   jazzWorkerFetch,
   type BackendNamespace,
   type JazzBackendApp,
-} from "../backend/workerd.js";
+} from "../backend/workerd-backend.js";
 
-export type { JazzBackendApp };
+export { jazzBackend, jazzWorkerFetch, type BackendNamespace, type JazzBackendApp };
+export { durableObjects } from "../backend/durable-objects-provider.js";
+export { createJazzCore, r2, routeJazzRequest, type JazzCoreEnv } from "jazz-wasm/durable-object";
+export { s3, vercelBlob } from "../backend/blobs.js";
 
 /** The bindings a `jazzWorker` Worker has: the core's, and the backend object's. */
 export interface JazzWorkerEnv extends JazzCoreEnv {

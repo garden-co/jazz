@@ -1,13 +1,6 @@
 // A Worker backend bound to a separately hosted core that supports encrypted apps.
-import {
-  acceptDeviceAccounts,
-  createJazz,
-  createJazzClient,
-  jazzBackend,
-  jazzWorkerFetch,
-  remote,
-  type JazzBackendApp,
-} from "jazz-tools/backend";
+import { acceptDeviceAccounts, createJazz, createJazzClient, remote } from "jazz-tools/backend";
+import { jazzBackend, jazzWorkerFetch, type JazzBackendApp } from "jazz-tools/cloudflare";
 import { JazzClient } from "../../src/runtime/client.js";
 import { translateQuery } from "../../src/runtime/query-adapter.js";
 import { transformRow } from "../../src/runtime/row-transformer.js";

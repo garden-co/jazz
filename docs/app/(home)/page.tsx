@@ -61,9 +61,9 @@ export const metadata: Metadata = {
 const serverCode = `import {
   createJazz,
   createJazzClient,
-  vercel,
   type BackendClientSession,
 } from "jazz-tools/backend";
+import { vercel } from "jazz-tools/vercel";
 // Generated from schema.ts by \`jazz-tools generate\`
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };

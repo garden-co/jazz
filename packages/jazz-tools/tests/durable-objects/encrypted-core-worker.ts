@@ -1,13 +1,7 @@
 // An encrypted app on Cloudflare as the docs show it: `jazzWorker`, its core
 // in a Durable Object (`durableObjects({ binding })`), and a keyless backend.
-import {
-  acceptDeviceAccounts,
-  createJazz,
-  createJazzClient,
-  durableObjects,
-} from "jazz-tools/backend";
-import { jazzWorker, type JazzWorkerEnv } from "jazz-tools/cloudflare";
-import { r2 } from "jazz-tools/durable-object";
+import { acceptDeviceAccounts, createJazz, createJazzClient } from "jazz-tools/backend";
+import { durableObjects, jazzWorker, type JazzWorkerEnv, r2 } from "jazz-tools/cloudflare";
 import { app } from "../fixtures/encrypted/jazz.generated.js";
 import permissions from "../fixtures/encrypted/jazz.permissions.json";
 

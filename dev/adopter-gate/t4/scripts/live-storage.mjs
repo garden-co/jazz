@@ -8,14 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { del, list } from "@vercel/blob";
 import { Drive, Sandbox } from "@vercel/sandbox";
-import {
-  createJazz,
-  createJazzClient,
-  files,
-  remote,
-  sqlite,
-  vercelBlob,
-} from "jazz-tools/backend";
+import { createJazz, createJazzClient, files, remote, sqlite } from "jazz-tools/backend";
+import { vercelBlob } from "jazz-tools/vercel";
 import { app } from "../jazz.generated.ts";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 

@@ -1,6 +1,6 @@
 // Expose constructor identity only in the fixture: a successful write through
 // a still-resident core cannot establish hibernation.
-import { createJazzCore, routeJazzRequest } from "jazz-tools/durable-object";
+import { createJazzCore, routeJazzRequest } from "jazz-tools/cloudflare";
 
 export class JazzCore extends createJazzCore({ blobs: "sqlite" }) {
   generation = crypto.randomUUID();

@@ -29,7 +29,8 @@ import {
   generationName,
   movedFile,
 } from "./vercel-handover.js";
-import { createJazz, createJazzClient, vercel } from "./index.js";
+import { createJazz, createJazzClient } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import { app, permissions } from "./fixtures/vercel-store.js";
 import {
   FORWARDER_VERSION_PREFIX,
@@ -74,7 +75,8 @@ db.close();
 
 /** Another function instance of the same app: writes through its own vercel() store. */
 const FOLLOWER = String.raw`
-import { createJazz, createJazzClient, vercel } from "jazz-tools/backend";
+import { createJazz, createJazzClient } from "jazz-tools/backend";
+import { vercel } from "jazz-tools/vercel";
 import { testApp } from "jazz-tools/testing";
 const app = testApp({ tables: { notes: { columns: { text: "string" } } } });
 const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
@@ -123,7 +125,8 @@ process.exit(0);
  * Writes until SIGTERM, then reads every row back and reports.
  */
 const OLD_DEPLOYMENT = String.raw`
-import { createJazz, vercel } from "jazz-tools/backend";
+import { createJazz } from "jazz-tools/backend";
+import { vercel } from "jazz-tools/vercel";
 import { testApp } from "jazz-tools/testing";
 const app = testApp({ tables: { notes: { columns: { text: "string" } } } });
 const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };

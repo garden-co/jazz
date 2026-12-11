@@ -11,14 +11,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { testApp, testPermissions } from "../testing/index.js";
 import { startLocalJazzServer } from "../dev/dev-server.js";
 import { generateSecret, signToken } from "../local-first-auth/index.js";
-import {
-  acceptDeviceAccounts,
-  createJazz,
-  createJazzClient,
-  remote,
-  vercel,
-  type Jazz,
-} from "./index.js";
+import { acceptDeviceAccounts, createJazz, createJazzClient, remote, type Jazz } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import type { SandboxHandle, SandboxSdk } from "./vercel-store.js";
 
 // Adopter finding E4 (alpha.61): on Vercel without `ws`, local-first guests

@@ -15,9 +15,9 @@ import {
   remote,
   files,
   sqlite,
-  vercel,
   type JazzStore,
 } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import type { SandboxHandle, SandboxSdk } from "./vercel-store.js";
 import { closedLoopbackPort } from "./fixtures/ports.js";
 

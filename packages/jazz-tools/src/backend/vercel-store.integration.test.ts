@@ -14,17 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startLocalJazzServer } from "../dev/dev-server.js";
 import { fetchFor } from "../runtime/in-process-transport.js";
-import {
-  createJazz,
-  createJazzClient,
-  files,
-  memory,
-  remote,
-  s3,
-  vercel,
-  vercelBlob,
-  type Jazz,
-} from "./index.js";
+import { createJazz, createJazzClient, files, memory, remote, s3, type Jazz } from "./index.js";
+import { vercel, vercelBlob } from "../vercel/index.js";
 import { HANDSHAKE_TIMEOUT_MS } from "../runtime/native-runtime/websocket.js";
 import {
   newerVersion,

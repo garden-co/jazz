@@ -2,14 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
-import {
-  createJazz,
-  createJazzClient,
-  rivet,
-  s3,
-  type BackendClientSession,
-  type Jazz,
-} from "./index.js";
+import { createJazz, createJazzClient, s3, type BackendClientSession, type Jazz } from "./index.js";
+import { rivet } from "../rivet/index.js";
 import { schema as s } from "../index.js";
 import { readablePermissions } from "../permissions/dsl.js";
 import { readableSchema } from "../schema-dsl/define-schema.js";

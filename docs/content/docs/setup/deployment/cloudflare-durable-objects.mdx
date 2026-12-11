@@ -28,11 +28,14 @@ no encryption keys. See [Encryption limits](/docs/e2ee/limits).
 
 ```ts title="src/worker.ts"
 import { Hono } from "hono";
-import { createJazz, createJazzClient, durableObjects } from "jazz-tools/backend";
-import { r2 } from "jazz-tools/durable-object";
-import { jazzWorker } from "jazz-tools/cloudflare";
+import { createJazz, createJazzClient } from "jazz-tools/backend";
+import { durableObjects, jazzWorker, r2, type JazzWorkerEnv } from "jazz-tools/cloudflare";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
+
+interface Env extends JazzWorkerEnv {
+  JAZZ_BLOBS: NonNullable<JazzWorkerEnv["JAZZ_BLOBS"]>;
+}
 
 const worker = jazzWorker(
   (env: Env) => {
@@ -115,7 +118,7 @@ backend connecting to that core uses the same destination. For S3, set
 `AWS_SESSION_TOKEN` for temporary credentials. For Vercel Blob, set
 `BLOB_READ_WRITE_TOKEN`.
 
-For S3, pass `{ blobs: () => s3({ bucket: "app-chunks", region: "us-east-1" }) }` as the second argument to `jazzWorker`. Import `s3` from `jazz-tools/durable-object`.
+For S3, pass `{ blobs: () => s3({ bucket: "app-chunks", region: "us-east-1" }) }` as the second argument to `jazzWorker`. Import `s3` from `jazz-tools/cloudflare`.
 
 Set `endpoint` for an S3-compatible service. For private Vercel Blob, import
 `vercelBlob` from the same entry and use `blobs: () => vercelBlob()`. The core

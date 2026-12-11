@@ -11,9 +11,8 @@ import { betterAuth } from "better-auth";
 import type { Db } from "jazz-tools";
 import { Hono } from "hono";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
-import { createJazz, createJazzClient, durableObjects } from "jazz-tools/backend";
-import { jazzWorker, type JazzWorkerEnv } from "jazz-tools/cloudflare";
-import { r2 } from "jazz-tools/durable-object";
+import { createJazz, createJazzClient } from "jazz-tools/backend";
+import { durableObjects, jazzWorker, type JazzWorkerEnv, r2 } from "jazz-tools/cloudflare";
 import { app } from "../jazz.generated";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 

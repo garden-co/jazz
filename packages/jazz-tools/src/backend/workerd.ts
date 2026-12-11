@@ -11,16 +11,30 @@
  */
 import * as wasm from "jazz-wasm/backend";
 import { provideBackendNative, type BackendNative } from "./backend-native.js";
+import {
+  createJazz as createJazzOnEngine,
+  createJazzClient as createJazzClientOnEngine,
+  type BackendClientSession,
+  type CreateJazzOptions,
+  type Jazz,
+  type JazzClientConfig,
+} from "./api.js";
 
-provideBackendNative(wasmBackendNative(wasm));
+const engine = wasmBackendNative(wasm);
+provideBackendNative(engine);
+
+// Keep engine installation reachable when a bundler resolves barrel re-exports directly.
+export function createJazz(options: CreateJazzOptions): Jazz {
+  provideBackendNative(engine);
+  return createJazzOnEngine(options);
+}
+
+export function createJazzClient(input: JazzClientConfig): Promise<BackendClientSession> {
+  provideBackendNative(engine);
+  return createJazzClientOnEngine(input);
+}
 
 export * from "./api.js";
-export {
-  jazzBackend,
-  jazzWorkerFetch,
-  type BackendNamespace,
-  type JazzBackendApp,
-} from "./workerd-backend.js";
 
 // The same encryption names as under Node (index.ts), so an app's backend
 // code imports `keyless`, the error classes and `unreadableRows` from

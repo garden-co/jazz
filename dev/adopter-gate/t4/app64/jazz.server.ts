@@ -4,10 +4,9 @@ import {
   acceptDeviceAccounts,
   createJazz,
   createJazzClient,
-  perBranch,
-  vercel,
   type BackendClientSession,
 } from "jazz-tools/backend";
+import { perBranch, vercel } from "jazz-tools/vercel";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "./schema";
 import permissions from "./permissions";

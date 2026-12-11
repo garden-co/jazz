@@ -7,17 +7,19 @@ import {
   acceptDeviceAccounts,
   createJazz,
   createJazzClient,
+  remote,
+  type Jazz,
+} from "jazz-tools/backend";
+import {
   durableObjects,
   jazzBackend,
   jazzWorkerFetch,
-  remote,
   type BackendNamespace,
-  type Jazz,
   type JazzBackendApp,
-} from "jazz-tools/backend";
+  createJazzCore,
+} from "jazz-tools/cloudflare";
 import { app } from "./backend-app.generated.js";
 
-import { createJazzCore } from "jazz-tools/durable-object";
 export const JazzCore = createJazzCore({ blobs: "sqlite" });
 
 interface Env {
