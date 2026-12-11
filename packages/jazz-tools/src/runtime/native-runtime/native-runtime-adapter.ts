@@ -162,6 +162,8 @@ export { encodeSchema } from "./schema-codec.js";
 const MAX_CANONICAL_SIGNED_I64_LENGTH = 20;
 const CANONICAL_SIGNED_I64_DECIMAL = /^(?:0|[1-9][0-9]*|-[1-9][0-9]*)$/;
 
+/** The initial fallback delay for an idle pending read when no work wakes it. */
+const PENDING_READ_INITIAL_IDLE_MS = 10;
 /** The longest an idle pending read sleeps between polls when no work wakes it. */
 const PENDING_READ_MAX_IDLE_MS = 50;
 const REMOTE_LINK_HINTS: Record<RemoteLinkState, string> = {
@@ -3754,7 +3756,7 @@ export class NativeRuntimeAdapter implements Runtime {
       onFrame: (frame) => {
         if (generation !== this.serverConnectionGeneration) return;
         this.pendingInboundServerFrames.push(frame);
-        this.notifyServerTransportWork();
+        this.notifyServerTransportWork(false);
         this.scheduleServerPump();
         // If the pump is already suspended in a core tick waiting for a chunk,
         // route the frame independently so the response can wake that tick.
@@ -4351,7 +4353,10 @@ export class NativeRuntimeAdapter implements Runtime {
     openTransactionId?: OpenTransactionId,
   ): NativeReadResult | Promise<NativeReadResult> {
     const author = this.nativeReadAuthor(context);
-    return this.db.all(query, opts, openTransactionId, author, this.nativeReadClaims(context));
+    const claims = this.nativeReadClaims(context);
+    return this.ownerRuntime.runReadStep(() =>
+      this.db.all(query, opts, openTransactionId, author, claims),
+    );
   }
 
   private nativeReadAuthor(context: NativeReadContext): Uint8Array | undefined {
@@ -4418,7 +4423,7 @@ export class NativeRuntimeAdapter implements Runtime {
     const onAbort = () => wake?.();
     owner.pendingNativeReadCancels.add(cancel);
     signal?.addEventListener("abort", onAbort);
-    let idleMs = 0;
+    let idleMs = PENDING_READ_INITIAL_IDLE_MS;
     try {
       for (;;) {
         if (this.closed || owner.closed)
@@ -4451,10 +4456,28 @@ export class NativeRuntimeAdapter implements Runtime {
         wake = undefined;
         clearTimeout(timer);
         transportError?.cancel();
-        idleMs = woke === "work" ? 0 : Math.min(PENDING_READ_MAX_IDLE_MS, Math.max(1, idleMs * 2));
-        // Give the host a turn before polling again, so a run of wakes can
-        // never starve socket and storage events.
-        if (woke === "work" && !this.closed && !owner.closed) await hostTurn();
+        if (woke === "work") {
+          // Poll once immediately after the tick that woke us so an answered
+          // read completes without paying an extra hostTurn().
+          if (this.closed || owner.closed)
+            throw new Error("native read was cancelled by runtime shutdown");
+          signal?.throwIfAborted();
+          if (tier) this.throwServerTransportErrorForTier(tier);
+          const ready = owner.pollPendingRead(result);
+          if (ready !== null) return ready;
+          // Still pending after a work wake: yield a host turn before looping
+          // so a run of wakes can never starve socket and storage events.
+          idleMs = Math.min(
+            PENDING_READ_MAX_IDLE_MS,
+            Math.max(PENDING_READ_INITIAL_IDLE_MS, idleMs * 2),
+          );
+          if (!this.closed && !owner.closed) await hostTurn();
+        } else {
+          idleMs = Math.min(
+            PENDING_READ_MAX_IDLE_MS,
+            Math.max(PENDING_READ_INITIAL_IDLE_MS, idleMs * 2),
+          );
+        }
       }
     } finally {
       signal?.removeEventListener("abort", onAbort);
@@ -5068,8 +5091,16 @@ export class NativeRuntimeAdapter implements Runtime {
       for (let round = 0; ; round += 1) {
         this.coreTickAgain = false;
         const owner = this.ownerRuntime;
-        const nativeWork = owner.nativeWorkSinceTick;
+        let nativeWork = owner.nativeWorkSinceTick;
         owner.nativeWorkSinceTick = false;
+        const tickedUpTo = this.db.tickRequests?.();
+        if (tickedUpTo !== undefined && tickedUpTo > owner.tickRequestsSeen) {
+          const absorbed = tickedUpTo - owner.tickRequestsSeen;
+          const own = Math.min(owner.readTickRequests, absorbed);
+          owner.tickRequestsSeen = tickedUpTo;
+          owner.readTickRequests -= own;
+          if (absorbed > own) nativeWork = true;
+        }
         try {
           await this.db.tick();
         } catch (error) {
@@ -5288,26 +5319,25 @@ export class NativeRuntimeAdapter implements Runtime {
     }
     this.serverPumpRunning = true;
     try {
-      let processedInbound =
-        this.pendingInboundServerFrames.length > 0
-          ? await this.routePendingInboundServerFrames()
-          : false;
-      processedInbound ||= this.serverInboundProcessed;
-      this.serverInboundProcessed = false;
+      let processedInbound = false;
       for (let round = 0; round < 32; round += 1) {
+        if (this.pendingInboundServerFrames.length > 0) {
+          processedInbound ||= await this.routePendingInboundServerFrames();
+        }
+        const inboundBeforeTick = processedInbound || this.serverInboundProcessed;
+        processedInbound = false;
+        this.serverInboundProcessed = false;
         await this.runCoreTick();
         this.flushAuxiliaryOutbound(transport, carrier, generation);
-        if (processedInbound || this.serverInboundProcessed) {
+        if (inboundBeforeTick) {
           // Frame arrival wakes waiters promptly, but the observable write or
           // coverage state changes only after the evaluator consumes it.
           // Publish that second edge so waiters re-read settled state.
-          processedInbound = false;
-          this.serverInboundProcessed = false;
           this.notifyServerTransportWork();
           // A frame can be routed by the auxiliary path while the waiter is
           // still consuming the arrival edge. Publish once more after those
           // promise continuations have had a chance to re-arm.
-          queueMicrotask(() => this.notifyServerTransportWork());
+          queueMicrotask(() => this.notifyServerTransportWork(false));
         }
         if (
           this.closed ||
@@ -5324,6 +5354,9 @@ export class NativeRuntimeAdapter implements Runtime {
         }
         this.pumpSubscriptions();
         if (frames.length === 0) {
+          if (this.pendingInboundServerFrames.length > 0 || this.serverInboundProcessed) {
+            continue;
+          }
           return;
         }
       }
@@ -5761,10 +5794,10 @@ export class NativeRuntimeAdapter implements Runtime {
     };
   }
 
-  private notifyServerTransportWork(): void {
+  private notifyServerTransportWork(wakeReads = true): void {
     this.serverTransportWorkEpoch += 1;
     this.resolveServerTransportWorkWaiters();
-    this.wakePendingReads();
+    if (wakeReads) this.wakePendingReads();
   }
 
   /** The core asked for a tick: is it news for the pending reads? */
@@ -5779,6 +5812,7 @@ export class NativeRuntimeAdapter implements Runtime {
       this.nativeWorkSinceTick = true;
       return;
     }
+    if (counted <= this.tickRequestsSeen) return;
     // A later-turn callback (napi) covers every request since the last one.
     const fresh = counted - this.tickRequestsSeen;
     const own = Math.min(this.readTickRequests, fresh);
@@ -5787,12 +5821,12 @@ export class NativeRuntimeAdapter implements Runtime {
     if (fresh > own) this.nativeWorkSinceTick = true;
   }
 
-  /** Poll a pending read, keeping the ticks it asks for apart from news. */
-  private pollPendingRead(result: PendingNativeRead): Uint8Array | null {
+  /** Run a read's own native call, keeping the ticks it asks for apart from news. */
+  private runReadStep<T>(call: () => T): T {
     const before = this.db.tickRequests?.();
     this.pollingRead = true;
     try {
-      return result.poll();
+      return call();
     } finally {
       this.pollingRead = false;
       if (before !== undefined) {
@@ -5800,6 +5834,11 @@ export class NativeRuntimeAdapter implements Runtime {
         this.readTickRequests += Math.max(0, after - Math.max(before, this.tickRequestsSeen));
       }
     }
+  }
+
+  /** Poll a pending read, keeping the ticks it asks for apart from news. */
+  private pollPendingRead(result: PendingNativeRead): Uint8Array | null {
+    return this.runReadStep(() => result.poll());
   }
 
   private wakePendingReads(): void {
