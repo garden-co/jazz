@@ -1,7 +1,8 @@
 /**
  * The permissions DSL's tools, which `s.defineSchema` hands out bound to
  * its tables: `definePermissions`, `exists`, `allowedTo`, `session`,
- * `anyOf`/`allOf`/`not`, the comparison helpers and the relation IR.
+ * `anyOf`/`allOf`/`not`, `hasCurrentAccess`/`hasHistoricalAccess`, the
+ * comparison helpers and the relation IR.
  */
 import {
   handle,
@@ -62,6 +63,8 @@ import {
   type NestedPolicy,
   type PermissionError,
   type IsMember,
+  type HistoryOnly,
+  type HistoryIn,
 } from "./types.js";
 
 // ============================================================================
@@ -170,7 +173,8 @@ function makeSession(): Session<AnyClaims> {
 // ============================================================================
 
 type PolicyOf<A extends readonly unknown[]> = Policy<ConditionsIn<A[number]>> &
-  InheritsIn<A[number]>;
+  InheritsIn<A[number]> &
+  HistoryIn<A[number]>;
 
 /** Any of the policies holds. */
 export function anyOf<const A extends readonly PolicyInput[]>(...items: A): PolicyOf<A> {
@@ -187,11 +191,42 @@ export function not<const A extends PolicyInput>(
   return node({ k: "not", item }) as unknown as Policy<ConditionsIn<A>>;
 }
 
-/** A refusal for `not` of a policy that inherits with `allowedTo`, else `unknown`. */
+/** A refusal for `not` of a policy that inherits with `allowedTo` or uses a history helper, else `unknown`. */
 type NotOfInherits<A> =
   InheritsIn<A> extends Inherits
     ? PermissionError<"`not allowedTo…` is not supported yet: write the rule without negating inheritance">
-    : unknown;
+    : HistoryIn<A> extends HistoryOnly
+      ? PermissionError<"`not` around hasCurrentAccess() / hasHistoricalAccess() is not supported: write the rule without negating access">
+      : unknown;
+
+/**
+ * In `readHistory`: the session can read the row now, by the table's own
+ * `read` rule. Only `readHistory` takes it (with `allOf` / `anyOf`).
+ *
+ * ```ts
+ * readHistory: hasCurrentAccess()   // whoever can read the row now sees all its history
+ * ```
+ */
+export function hasCurrentAccess(): HistoryPolicy {
+  return node({ k: "currentAccess" }) as unknown as HistoryPolicy;
+}
+
+/**
+ * In `readHistory`: the session could read the version at the time, by the
+ * table's own `read` rule, checked at either end of the time the version
+ * was current. Only `readHistory` takes it, alongside a check of current
+ * access (deploy refuses a rule that can pass without one).
+ *
+ * ```ts
+ * readHistory: allOf(hasCurrentAccess(), hasHistoricalAccess())
+ * ```
+ */
+export function hasHistoricalAccess(): HistoryPolicy {
+  return node({ k: "historicalAccess" }) as unknown as HistoryPolicy;
+}
+
+/** What the history helpers give: a policy only `readHistory` takes. */
+export type HistoryPolicy = Policy & HistoryOnly;
 
 type Comparable = Value<any, any> | string | number | boolean | bigint | Date | Uint8Array | null;
 
@@ -496,7 +531,15 @@ function makeIsMember(meta: SchemaMeta, spaces: ReadonlySet<string>): IsMember<a
 // definePermissions
 // ============================================================================
 
-const RULE_KEYS = ["read", "insert", "update", "updateIf", "updateTo", "delete"] as const;
+const RULE_KEYS = [
+  "read",
+  "readHistory",
+  "insert",
+  "update",
+  "updateIf",
+  "updateTo",
+  "delete",
+] as const;
 
 /** Where in the user's code an error was thrown: the first stack frame outside jazz-tools. */
 function userFrame(error: unknown): string | undefined {
@@ -531,9 +574,19 @@ function compileRule(
   table: string,
   rule: unknown,
   updateTo: boolean,
+  history = false,
 ): PolicyJson {
   const root = newScope(table);
-  const ctx: Ctx = { meta, table, scope: root, root, depth: 0, old: updateTo, row: rowHandle };
+  const ctx: Ctx = {
+    meta,
+    table,
+    scope: root,
+    root,
+    depth: 0,
+    old: updateTo,
+    row: rowHandle,
+    ...(history ? { history: "rule" as const } : {}),
+  };
   const input =
     typeof rule === "function"
       ? updateTo
@@ -544,6 +597,16 @@ function compileRule(
         : (rule as (row: unknown) => unknown)(rowHandle(meta, root))
       : rule;
   if (input === undefined) throw new PermissionsDslError("the rule returned undefined");
+  if (
+    history &&
+    typeof input === "object" &&
+    input !== null &&
+    Object.getPrototypeOf(input) === Object.prototype &&
+    Reflect.ownKeys(input).length === 0
+  )
+    throw new PermissionsDslError(
+      "readHistory: {} is ambiguous: write `true`, `false`, `{ now: … }`, `{ now: …, past: … }` or a rule",
+    );
   return json(input, ctx);
 }
 
@@ -582,7 +645,7 @@ export function compilePermissions(
         fault(
           `${path}.${key}`,
           new Error(
-            `unknown rule key "${key}": use read, insert, update, updateIf, updateTo or delete`,
+            `unknown rule key "${key}": use read, readHistory, insert, update, updateIf, updateTo or delete`,
           ),
         );
     }
@@ -597,7 +660,7 @@ export function compilePermissions(
         ),
       );
     const out: Record<string, unknown> = {};
-    for (const key of ["read", "insert", "update", "delete"] as const) {
+    for (const key of ["read", "readHistory", "insert", "update", "delete"] as const) {
       if (key === "update" && has("updateIf")) {
         let old: PolicyJson | undefined;
         let next: PolicyJson | undefined;
@@ -616,7 +679,7 @@ export function compilePermissions(
       }
       if (!has(key)) continue;
       try {
-        out[key] = compileRule(rendered, table, tableRules[key], false);
+        out[key] = compileRule(rendered, table, tableRules[key], false, key === "readHistory");
       } catch (error) {
         fault(`${path}.${key}`, error);
       }
@@ -636,7 +699,9 @@ export interface DefinePermissions<S> {
   /**
    * The app's permissions: every table of the schema, each with its rules
    * (`read`, `insert`, `update` or `updateIf` + `updateTo`, `delete`). A
-   * missing operation is denied; `{}` denies everything.
+   * missing operation is denied; `{}` denies everything. `readHistory`
+   * says who may read the table's past versions (`$history`); left out,
+   * whoever can read the row now can.
    */
   <const R extends AllTables<S>>(
     rules: PermissionsInput<S, R> & NoInfer<CheckPermissions<S, R>>,
@@ -674,6 +739,10 @@ export interface PermissionTools<S, Claims = AnyClaims> {
   anyOf: typeof anyOf;
   allOf: typeof allOf;
   not: typeof not;
+  /** In `readHistory`: the session can read the row now, by the table's `read` rule. */
+  hasCurrentAccess: typeof hasCurrentAccess;
+  /** In `readHistory`: the session could read the version at the time, by the table's `read` rule. */
+  hasHistoricalAccess: typeof hasHistoricalAccess;
   eq: typeof eq;
   ne: typeof ne;
   gt: typeof gt;
@@ -713,6 +782,8 @@ export function permissionTools<S, Claims>(
     anyOf,
     allOf,
     not,
+    hasCurrentAccess,
+    hasHistoricalAccess,
     eq,
     ne,
     gt,

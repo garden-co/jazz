@@ -199,6 +199,14 @@ pub fn read(
             }
         }
         if let HistoryPolicy::Rule(rule) = &policies.history
+            && let Err(error) = jazz_model::model::public_schema_convert::check_history_rule_expr(
+                rule,
+                &format!("{path}.readHistory"),
+            )
+        {
+            return Err(refuse(format!("{path}.readHistory"), error.message()));
+        }
+        if let HistoryPolicy::Rule(rule) = &policies.history
             && let Some(system) = super::encryption::reaches_system_table(rule)
         {
             return Err(refuse(

@@ -413,7 +413,13 @@ fn check_history_rule(name: &TableName, table: &TableSchema) -> Result<(), Schem
     let crate::model::public_schema::HistoryPolicy::Rule(rule) = &table.policies.history else {
         return Ok(());
     };
-    let path = format!("$.{}.policies.history", name.as_str());
+    check_history_rule_expr(rule, &format!("$.{}.policies.history", name.as_str()))
+}
+
+/// [`check_history_rule`] of one rule, reported at `path`. The permissions
+/// file's loader runs it too, so `jazz-tools generate` refuses what deploy
+/// would.
+pub fn check_history_rule_expr(rule: &PolicyExpr, path: &str) -> Result<(), SchemaConversionError> {
     fn walk(expr: &PolicyExpr, path: &str, in_past: bool) -> Result<(), SchemaConversionError> {
         match expr {
             PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
@@ -452,7 +458,7 @@ fn check_history_rule(name: &TableName, table: &TableSchema) -> Result<(), Schem
             _ => Ok(()),
         }
     }
-    walk(rule, &path, false)?;
+    walk(rule, path, false)?;
     if !history_rule_requires_now(rule) {
         return Err(err(
             path,

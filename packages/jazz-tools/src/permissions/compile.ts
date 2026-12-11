@@ -80,7 +80,9 @@ export type NodeData =
       readonly op: OpData["op"] | "eq";
       readonly right: unknown;
     }
-  | { readonly k: "existsQuery"; readonly query: { render(ctx: Ctx): string } };
+  | { readonly k: "existsQuery"; readonly query: { render(ctx: Ctx): string } }
+  /** `hasCurrentAccess()` / `hasHistoricalAccess()`: only in `readHistory` (SPEC 7.6). */
+  | { readonly k: "currentAccess" | "historicalAccess" };
 
 export interface PolicyObject {
   readonly [NODE]: NodeData;
@@ -148,6 +150,54 @@ function negatedAllowed(input: unknown): (NodeData & { k: "allowed" }) | undefin
   }
 }
 
+/** A history helper or `{ now, past }` under a `not`, through `anyOf` / `allOf` / `not`. */
+function negatedHistory(input: unknown, nowPast: boolean): string | undefined {
+  if (nowPast && isNowPast(input)) return "{ now, past }";
+  if (!isNode(input)) return undefined;
+  const data = input[NODE];
+  switch (data.k) {
+    case "currentAccess":
+      return "hasCurrentAccess()";
+    case "historicalAccess":
+      return "hasHistoricalAccess()";
+    case "and":
+    case "or":
+      for (const item of data.items) {
+        const found = negatedHistory(item, nowPast);
+        if (found) return found;
+      }
+      return undefined;
+    case "not":
+      return negatedHistory(data.item, nowPast);
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * `readHistory`'s `{ now, past }`: a plain object whose keys are `now` and
+ * `past` (at least one). In `readHistory` these two keys are this form, not
+ * columns.
+ */
+export function isNowPast(value: unknown): value is { now?: unknown; past?: unknown } {
+  if (!isPlainObject(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length > 0 && keys.every((key) => key === "now" || key === "past");
+}
+
+/** Why the history helpers and `{ now, past }` are refused outside `readHistory`. */
+export function historyOutsideReadHistory(what: string): string {
+  return `${what} only belongs in a table's \`readHistory\` rule`;
+}
+
+/**
+ * Why `not` around a history helper is refused: as with `not allowedTo…`,
+ * the engine checks access only as a grant. The loader says the same.
+ */
+export function notHistory(what: string): string {
+  return `\`not\` around ${what} is not supported: write the rule without negating access`;
+}
+
 /**
  * Why `not allowedTo…` is refused: the engine checks inheritance only as a
  * grant, never negated (and negating the other table's rule would take
@@ -186,6 +236,11 @@ export interface Ctx {
   readonly relation?: boolean;
   /** Builds the row handle of a scope, for `exists.t((t) => …)` callbacks. */
   readonly row: (meta: SchemaMeta, scope: Scope) => unknown;
+  /**
+   * In a `readHistory` rule: `"rule"` at its top, where `{ now, past }` and
+   * the history helpers are allowed, `"past"` inside its `past`.
+   */
+  readonly history?: "rule" | "past";
 }
 
 let nextScope = 0;
@@ -574,6 +629,8 @@ export type PolicyJson = string | { anyOf: PolicyJson[] } | { allOf: PolicyJson[
 export function text(input: unknown, ctx: Ctx): string {
   if (input === true) return "true";
   if (input === false) return "false";
+  const history = historyForm(input, ctx);
+  if (history) return history.text;
   if (isPlainObject(input)) {
     const list = conditionList(input, ctx);
     if (list.length === 0) return "true";
@@ -593,6 +650,11 @@ export function text(input: unknown, ctx: Ctx): string {
       // Inside an `exists` (or a relation), its own refusal names the problem.
       const negated = ctx.depth === 0 && !ctx.relation ? negatedAllowed(data.item) : undefined;
       if (negated) fail(notAllowed(negated.op), negated.at);
+      const helper = negatedHistory(
+        data.item,
+        ctx.history === "rule" && ctx.depth === 0 && !ctx.relation,
+      );
+      if (helper) fail(ctx.history ? notHistory(helper) : historyOutsideReadHistory(helper));
       return `not ${text(data.item, ctx)}`;
     }
     case "exists":
@@ -605,11 +667,73 @@ export function text(input: unknown, ctx: Ctx): string {
       return compareText(data, ctx);
     case "existsQuery":
       return `exists (${data.query.render({ ...ctx, relation: true })})`;
+    case "currentAccess":
+    case "historicalAccess":
+      // Reached only where `historyForm` refused nothing: never.
+      return fail("unreachable");
   }
+}
+
+/**
+ * `readHistory`'s own forms: `{ now, past }`, `hasCurrentAccess()` and
+ * `hasHistoricalAccess()`, as text (`now and past(past)`) and, for a rule's
+ * top, as JSON (`{ allOf: [now, "past(…)"] }`). `undefined` when `input` is
+ * none of them; a refusal where one is used outside `readHistory`, inside an
+ * `exists` or relation, or inside `past`.
+ */
+function historyForm(input: unknown, ctx: Ctx): { text: string; json: PolicyJson } | undefined {
+  let what: string | undefined;
+  if (isNowPast(input)) what = "{ now, past }";
+  else if (isNode(input) && input[NODE].k === "currentAccess") what = "hasCurrentAccess()";
+  else if (isNode(input) && input[NODE].k === "historicalAccess") what = "hasHistoricalAccess()";
+  if (what === undefined) return undefined;
+  // Outside a `readHistory` rule's own level, `now` and `past` are just
+  // column names, as they always were.
+  if (what === "{ now, past }" && (ctx.history !== "rule" || ctx.depth > 0 || ctx.relation)) {
+    if (ctx.history === "past" && ctx.depth === 0 && !ctx.relation)
+      fail("{ now, past } can't be inside `past`: `past` already reads the version's own time");
+    return undefined;
+  }
+  if (!ctx.history || ctx.depth > 0 || ctx.relation) fail(historyOutsideReadHistory(what));
+  if (ctx.history === "past")
+    fail(`${what} can't be inside \`past\`: \`past\` already reads the version's own time`);
+  if (what === "hasCurrentAccess()") return { text: what, json: what };
+  if (what === "hasHistoricalAccess()") return { text: what, json: what };
+  const form = input as { now?: unknown; past?: unknown };
+  const columns = tableMeta(ctx.meta, ctx.table).columns;
+  const shadowed = Object.keys(form).find((key) => columns.has(key));
+  if (shadowed)
+    fail(
+      `{ ${Object.keys(form).join(", ")} } is ambiguous on ${ctx.table}, which has a \`${shadowed}\` ` +
+        `column: in readHistory, \`now\` and \`past\` keys are the history form. Compare the ` +
+        `column with eq(row.${shadowed}, …), or nest it: { now: { ${shadowed}: … } }`,
+    );
+  const parts: PolicyJson[] = [];
+  const texts: string[] = [];
+  // `now` and `past` may be functions of the checked row, like a rule.
+  const at = (value: unknown) =>
+    typeof value === "function"
+      ? (value as (row: unknown) => unknown)(ctx.row(ctx.meta, ctx.root))
+      : value;
+  if (form.now !== undefined) {
+    const now = at(form.now);
+    parts.push(json(now, ctx));
+    texts.push(text(now, ctx));
+  }
+  if (form.past !== undefined) {
+    const inner: Ctx = { ...ctx, history: "past" };
+    const past = `past(${text(at(form.past), inner)})`;
+    parts.push(past);
+    texts.push(past);
+  }
+  if (parts.length === 1) return { text: texts[0]!, json: parts[0]! };
+  return { text: `allOf(${texts.join(", ")})`, json: { allOf: parts } };
 }
 
 /** A policy input as a `jazz.permissions.json` Policy: top-level `anyOf`/`allOf` as objects. */
 export function json(input: unknown, ctx: Ctx): PolicyJson {
+  const history = historyForm(input, ctx);
+  if (history) return history.json;
   if (isPlainObject(input) && !ctx.relation) {
     const list = conditionList(input, ctx);
     if (list.length === 0) return "true";

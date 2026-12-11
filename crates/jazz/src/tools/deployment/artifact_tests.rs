@@ -3078,6 +3078,38 @@ fn the_policy_corpus_matches_its_fixture() {
             },
         },
     }));
+    // `readHistory` (SPEC 7.6), in each form deploy accepts.
+    let both =
+        serde_json::json!({ "allOf": ["owner = session.user", "past(owner = session.user)"] });
+    for (name, history) in [
+        ("readHistory true", serde_json::json!("true")),
+        ("readHistory false", serde_json::json!("false")),
+        ("readHistory now", serde_json::json!("owner = session.user")),
+        (
+            "readHistory hasCurrentAccess()",
+            serde_json::json!("hasCurrentAccess()"),
+        ),
+        (
+            "readHistory both helpers",
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+        ),
+        ("readHistory now and past", both.clone()),
+        (
+            "readHistory anyOf a helper and now and past",
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", both.clone()] }),
+        ),
+    ] {
+        cases.push(serde_json::json!({
+            "name": name,
+            "permissions": {
+                "format": 1,
+                "tables": {
+                    "todos": { "read": "owner = session.user", "readHistory": history },
+                    "shares": { "read": "true", "update": "true" },
+                },
+            },
+        }));
+    }
     let variant = every_policy_variant();
     let mut exprs = vec![("every policy variant".to_string(), variant.clone())];
     if let PolicyExpr::And(items) | PolicyExpr::Or(items) = &variant {
@@ -3854,4 +3886,36 @@ fn history_helpers_belong_to_read_history() {
         v["tables"]["todos"]["readHistory"] = serde_json::json!("hasCurrentAccess(true)")
     });
     assert!(error.contains("takes no arguments"), "{error}");
+}
+
+/// The loader refuses a history rule that can pass without a current check,
+/// as deploy does, so `jazz-tools generate` reports it first.
+#[test]
+fn a_history_rule_without_a_current_check_is_refused_on_load() {
+    let written = write(shared_todos()).unwrap();
+    for (rule, allowed) in [
+        (serde_json::json!("hasHistoricalAccess()"), false),
+        (serde_json::json!("past(owner = session.user)"), false),
+        (
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+            false,
+        ),
+        (
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+            true,
+        ),
+    ] {
+        let mut value: serde_json::Value = serde_json::from_str(&written.permissions).unwrap();
+        value["tables"]["todos"]["readHistory"] = rule.clone();
+        let result = load(written.app.as_bytes(), value.to_string().as_bytes());
+        match result {
+            Ok(_) => assert!(allowed, "{rule} loaded"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(!allowed, "{rule}: {error}");
+                assert!(error.contains("tables.todos.readHistory"), "{error}");
+                assert!(error.contains("must check current access"), "{error}");
+            }
+        }
+    }
 }
