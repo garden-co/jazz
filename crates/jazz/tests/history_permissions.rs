@@ -196,15 +196,12 @@ fn a_now_rule_shows_all_history_to_whoever_passes_it_now() {
     assert_eq!(history(&db, alice()).unwrap(), Vec::<String>::new());
 }
 
-/// `readHistory: hasCurrentAccess()` lists what an omitted rule lists
-/// today: every version to whoever reads the note now (Bob, given it
-/// last), none to whoever doesn't (Alice, its first owner).
+/// `readHistory: hasCurrentAccess()`, the opt-out from the default:
+/// every version to whoever reads the note now (Bob, given it last), none
+/// to whoever doesn't (Alice, its first owner).
 #[test]
 fn has_current_access_follows_the_current_rows_read_policy() {
-    for history_rule in [
-        HistoryPolicy::Omitted,
-        HistoryPolicy::Rule(PolicyExpr::SelfRead),
-    ] {
+    for history_rule in [HistoryPolicy::Rule(PolicyExpr::SelfRead)] {
         let db = open(notes_schema(history_rule.clone()));
         write_versions(&db, &[(alice(), None, "hers"), (bob(), None, "his")]);
         assert_eq!(
@@ -426,6 +423,16 @@ impl Doc {
 /// ```
 #[test]
 fn has_historical_access_hides_versions_superseded_before_a_grant() {
+    // The omitted rule is `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
+    let doc = Doc::new(HistoryPolicy::Omitted);
+    doc.grant(alice(), "editor");
+    doc.write("v1");
+    doc.write("v2");
+    doc.grant(bob(), "editor");
+    doc.write("v3");
+    assert_eq!(doc.history(alice()), ["v1", "v2", "v3"]);
+    assert_eq!(doc.history(bob()), ["v2", "v3"]);
+
     let doc = Doc::new(HistoryPolicy::Rule(
         HistoryPolicy::current_and_historical_access(),
     ));

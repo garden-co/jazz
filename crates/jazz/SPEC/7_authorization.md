@@ -632,8 +632,9 @@ it governs only read/view shipping.
 
 Historical/as-of reads served for a link evaluate read policy **at the requested
 cut**. An ownership change across cuts therefore changes visibility at those
-cuts (`INV-RLS-13`, ch. 5, ch. 11). A table with a history rule (§7.6,
-`INV-RLS-27`) gates its superseded versions by that rule instead.
+cuts (`INV-RLS-13`, ch. 5, ch. 11). A table's history rule (§7.6,
+`INV-RLS-27`; omitted, `allOf(hasCurrentAccess(), hasHistoricalAccess())`)
+gates its superseded versions.
 
 ### 7.6 History access (`readHistory`)
 
@@ -665,10 +666,9 @@ A history rule is one of:
 
 The default is `allOf(hasCurrentAccess(), hasHistoricalAccess())`: a reader
 sees a version when it may read the row now and could read it while that
-version was current. Chunk pulls already follow it (ch. 19.9). `history.<table>`
-rows still follow `hasCurrentAccess()` alone when the rule is omitted, until
-the default changes for them too; a table that declares a rule gets it for
-rows and chunks alike.
+version was current, for `history.<table>` rows and their chunks alike (ch.
+19.9). `readHistory: hasCurrentAccess()` keeps the earlier default, under
+which whoever may read the row now sees all of its history.
 
 Every way a history rule can pass must include a check of current state, so
 losing read access to a row takes effect at once for its history too. A

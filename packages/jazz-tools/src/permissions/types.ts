@@ -358,7 +358,7 @@ export interface RulesShape<S, T extends keyof S> {
    * `{ now, past }` (conditions over current state and at the version's
    * own time), or a rule with `hasCurrentAccess()` / `hasHistoricalAccess()`
    * and `allOf` / `anyOf`. Every way it can pass must check current access.
-   * Left out, whoever can read the row now can.
+   * Left out, `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
    */
   readHistory?: RuleInput<S, T> | NowPast<Conditions<S, T>>;
 }

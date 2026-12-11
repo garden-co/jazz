@@ -97,6 +97,31 @@ once the new deployment has woken it, promoting the old deployment again doesn't
 To try an upgrade first, deploy it to a preview branch: with the per-branch setup, that preview gets
 a core of its own, separate from production's (a dry run with its own data, not a copy).
 
+## Upgrading from beta.9
+
+History is narrower by default. A table without a `readHistory` rule now shows a past version to a
+reader who can read the row now and could read it while that version was current. Before, anyone
+who could read the row now saw all of its history, including versions written before they had
+access. Large values of past versions already followed the new rule, so rows and their chunks now
+agree.
+
+If your app relies on the old behaviour, for example an activity view that shows a document's full
+history to members who joined later, keep it per table with one line:
+
+```ts
+definePermissions({
+  documents: {
+    read: { teamId: isIn(session.claims.teams) },
+    readHistory: hasCurrentAccess(),
+  },
+});
+```
+
+See [History access](/docs/schemas/policies#history-access-readhistory).
+
+Rolling a server back past this release widens history again for every table without a
+`readHistory` rule, as well as for tables that set one.
+
 ## Upgrading from beta.2 to beta.3
 
 No code changes. A backend never follows a redirect from a remote core: if the URL you give

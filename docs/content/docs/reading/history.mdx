@@ -76,15 +76,14 @@ Neither tier exposes pending versions in history.
 ## Permissions
 
 A table's `readHistory` rule decides who can read its past versions. Leave it out
-and history follows the current row's read policy: if you can read the current row,
-you can read its previous values, even if those values would not satisfy the policy
-themselves.
+and a reader sees a past version when they can read the row now and could read it
+while that version was current: `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
+Granting read access to a row then shows its history from the time of the grant, not
+the versions written before it.
 
-<Callout type="warn" title="Without readHistory, history follows current access">
-  Anyone who can read the current row can also read its previous versions, including versions
-  written while they were denied access. Granting read access to a row therefore grants access to
-  its history, not just to changes made after permission was granted. Set `readHistory` to change
-  that.
+<Callout type="info" title="All history to current readers">
+  To let anyone who can read the row now read all of its history, including versions written before
+  they had access, set `readHistory: hasCurrentAccess()`. That was the earlier default.
 </Callout>
 
 `readHistory` takes these forms:
@@ -188,10 +187,11 @@ lands in `main` as one new version, so readers of `main` see it without the draf
 intermediate versions, and readers who can't read the draft branch get no draft
 history at all.
 
-<Callout type="warn" title="Draft history follows current access">
-  Without a `readHistory` rule, history access within a branch follows current read access. If you
-  later make a draft branch readable, for example by changing its status, its readers can read that
-  branch's whole history, including versions written while they had no access.
+<Callout type="info" title="Draft history stays private">
+  Within a branch, history follows the table's `readHistory` rule. Under the default, if you later
+  make a draft branch readable, for example by changing its status, its readers see only the
+  versions written while they could read it, not the private ones before. With `readHistory:
+  hasCurrentAccess()` they would see the branch's whole history.
 </Callout>
 
 ## Schema changes

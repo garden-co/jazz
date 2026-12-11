@@ -2470,8 +2470,8 @@ impl<'a> Ctx<'a> {
 
     /// The history rule of `table` (SPEC 7.6) for the version at
     /// `version`, whose current row is at `alias`, as `session`: `1` when
-    /// every version passes. An omitted rule is the read policy of the
-    /// current row (`hasCurrentAccess()`).
+    /// every version passes. An omitted rule is
+    /// `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
     pub fn history_policy(
         &mut self,
         table: &Table,
@@ -2483,14 +2483,16 @@ impl<'a> Ctx<'a> {
             return Ok("1".to_owned());
         }
         self.under_policy_schema(table, |ctx, table| match &table.policies.history {
-            HistoryPolicy::Omitted => match table.policy(Operation::Select) {
-                None => Ok("0".to_owned()),
-                Some(policy) => {
-                    ctx.policy_expr(policy, table, alias, None, session, DEFAULT_INHERITS_DEPTH)
-                }
-            },
             HistoryPolicy::None => Ok("0".to_owned()),
             HistoryPolicy::All => Ok("1".to_owned()),
+            HistoryPolicy::Omitted => {
+                let rule = HistoryPolicy::current_and_historical_access();
+                let outer = ctx.history_version.replace(version.to_owned());
+                let compiled =
+                    ctx.policy_expr(&rule, table, alias, None, session, DEFAULT_INHERITS_DEPTH);
+                ctx.history_version = outer;
+                compiled
+            }
             HistoryPolicy::Rule(rule) => {
                 let outer = ctx.history_version.replace(version.to_owned());
                 let compiled =
