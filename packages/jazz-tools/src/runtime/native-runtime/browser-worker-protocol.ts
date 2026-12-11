@@ -421,6 +421,28 @@ export interface BrowserSharedWorkerConnectRequest {
   tabId: string;
   fingerprint: string;
   options: BrowserWorkerInitOptions;
+  /**
+   * The tab connects before its own runtime exists: the worker admits it,
+   * opens the store and dials the server as for any connect, answers
+   * `runtime-prepared`, and holds the admission until the tab sends
+   * `attach-runtime` (or cancels, or its page goes away).
+   */
+  attachWhenAsked?: true;
+}
+
+/** The tab's runtime exists: attach it to the admission the worker holds for it. */
+export interface BrowserSharedWorkerAttachRequest {
+  type: "attach-runtime";
+}
+
+/**
+ * The Web Lock a tab connecting before its runtime exists holds for as long
+ * as its page lives: the worker drops the admission it holds for the tab
+ * once it is granted the lock (the page went away).
+ */
+export interface BrowserSharedWorkerBootstrapLivenessRequest {
+  type: "bootstrap-liveness-lock";
+  name: string;
 }
 
 /** Cancel only this port's runtime admission, never shared initialization. */
@@ -526,6 +548,8 @@ export type BrowserDeleteStoreResponse =
 export type BrowserSharedWorkerConnectResponse =
   | { type: "worker-alive" }
   | { type: "runtime-ready" }
+  /** Admitted, store open, server dialled: waiting for `attach-runtime`. */
+  | { type: "runtime-prepared" }
   /** The admission is fenced; the client may release its retained port. */
   | { type: "runtime-bootstrap-cancelled" }
   | { type: "runtime-error"; error: BrowserRelayError }

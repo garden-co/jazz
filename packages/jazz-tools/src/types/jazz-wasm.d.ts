@@ -58,6 +58,8 @@ declare module "jazz-wasm" {
     setStoreWake(callback: ((wake: string) => void) | null): void;
     takeStoreRequests(): string[];
     replyStore(id: string, ok: boolean, payload: string): boolean;
+    takeStoreRequestsWithBytes(): (string | Uint8Array | null)[];
+    replyStoreWithBytes(id: string, ok: boolean, payload: string, bytes: Uint8Array[]): boolean;
   }
 
   export class PendingNativeRead {

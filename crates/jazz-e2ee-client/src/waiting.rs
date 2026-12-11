@@ -21,7 +21,7 @@ use jazz::ids::RowUuid;
 use web_time::Instant;
 
 use crate::client::E2eeClient;
-use crate::state::Missing;
+use crate::state::{Missing, Shared};
 
 /// What a waiting read's run left out that waiting may still bring, by
 /// kind: each kind is gathered from the rows the run left out by their
@@ -156,6 +156,39 @@ impl Lacking {
     }
 }
 
+/// A waiting read in flight, counted in `Shared::waiting_reads` while it
+/// lives: the session's background pass yields to it, so its key fetch
+/// and its runs do not queue behind a step's reads, nor fetch a space a
+/// step is fetching too. The last one to end asks the host for a tick, so
+/// a step held back runs at the next turn.
+struct InFlight {
+    shared: Rc<Shared>,
+    wake: Option<Rc<dyn Fn()>>,
+}
+
+impl InFlight {
+    fn start(client: &E2eeClient, wake: Option<Rc<dyn Fn()>>) -> Self {
+        let count = &client.shared.waiting_reads;
+        count.set(count.get() + 1);
+        Self {
+            shared: Rc::clone(&client.shared),
+            wake,
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let count = &self.shared.waiting_reads;
+        count.set(count.get() - 1);
+        if count.get() == 0
+            && let Some(wake) = &self.wake
+        {
+            wake();
+        }
+    }
+}
+
 /// The runtime's [`WaitingReader`] (see [`E2eeClient::waiting_reader`]).
 struct WaitingReads {
     client: Weak<E2eeClient>,
@@ -206,6 +239,10 @@ impl WaitingReader for WaitingReads {
         run: &'a WaitingRun<'a>,
     ) -> LocalBoxFuture<'a, Result<WaitingAnswer, Error>> {
         Box::pin(async move {
+            let _in_flight = self
+                .client
+                .upgrade()
+                .map(|client| InFlight::start(&client, self.wake.clone()));
             let mut answer = run(false).await?;
             let Some((client, db)) = self.upgrade() else {
                 return Ok(answer);
@@ -270,7 +307,12 @@ struct Hold {
 
 enum HoldState {
     Unstarted,
-    Establishing(Rc<Db>, LocalBoxFuture<'static, bool>),
+    Establishing {
+        db: Rc<Db>,
+        establish: LocalBoxFuture<'static, bool>,
+        /// Held while it establishes, so the background pass yields.
+        _in_flight: InFlight,
+    },
     Over,
 }
 
@@ -288,7 +330,7 @@ impl OpeningHold for Hold {
             }
         }
         loop {
-            let HoldState::Establishing(db, establish) = &mut self.state else {
+            let HoldState::Establishing { db, establish, .. } = &mut self.state else {
                 return false;
             };
             // Polled each time the host tries the stream (after every tick),
@@ -339,8 +381,13 @@ impl Hold {
             return false;
         }
         let on = Rc::clone(&db);
+        let in_flight = InFlight::start(&client, self.reads.wake.clone());
         let establish = Box::pin(async move { lacking.establish(&client, &on).await });
-        self.state = HoldState::Establishing(db, establish);
+        self.state = HoldState::Establishing {
+            db,
+            establish,
+            _in_flight: in_flight,
+        };
         true
     }
 }

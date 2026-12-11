@@ -30,6 +30,7 @@
 //! memory for the call only and are never stored.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use jazz::db::Db;
 use jazz::query::{Query, col, eq, lit};
@@ -1156,7 +1157,7 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<AccountStatus, ClientError> {
-        self.restore_device(db, secret, false)
+        self.restore_device(db, secret, false, None)
             .await
             .map(|status| status.expect("explicit recovery requires evidence"))
     }
@@ -1166,12 +1167,30 @@ impl E2eeClient {
     /// still needs to recover. A retired root ends the wait: the device
     /// stays awaiting approval (`Some`). Evidence that is present but
     /// refused still fails the operation.
+    ///
+    /// `verified` is the read the verification just before this call found
+    /// this device awaiting approval in ([`Self::take_awaiting_read`]), if
+    /// nothing else ran since: the first attempt runs on it rather than
+    /// reading again. That attempt's read is never committed (the recovery
+    /// publishes in a transaction of its own), so a read made right after
+    /// the verification, with nothing in between, is one the attempt could
+    /// have made itself. It makes the same checks on it, the floor check
+    /// first.
     pub(crate) async fn recover_device_when_available(
         &self,
         db: &Db,
         secret: &RecoverySecret,
+        verified: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, ClientError> {
-        self.restore_device(db, secret, true).await
+        self.restore_device(db, secret, true, verified).await
+    }
+
+    /// The read the last verification found this device awaiting approval
+    /// in, taken: for the recovery its caller runs right after that
+    /// verification, before anything else runs
+    /// ([`Self::recover_device_when_available`]).
+    pub(crate) fn take_awaiting_read(&self) -> Option<Rc<AccountRead>> {
+        self.awaiting_read.borrow_mut().take()
     }
 
     async fn restore_device(
@@ -1179,11 +1198,16 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
         automatic: bool,
+        mut verified: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, ClientError> {
         let attempt = self
             .serializable(db, async |tx| {
-                let read = self.read_account(db, tx).await?;
-                let (replay, state, mut device) = self.account_state_and_device(&read).await?;
+                let read = match verified.take() {
+                    Some(read) => read,
+                    None => Rc::new(self.read_account(db, tx).await?),
+                };
+                let read = &*read;
+                let (replay, state, mut device) = self.account_state_and_device(read).await?;
                 if device.approval_nonce.is_none() {
                     // Spent: a device that is active, or whose proof the
                     // authority shows, recovered already; any other never

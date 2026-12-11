@@ -23,7 +23,9 @@ use jazz::tools::deployment::artifact::encryption::equality_column;
 use jazz_e2ee::Zeroizing;
 use jazz_e2ee::agility::StreamWriter;
 use jazz_e2ee::primitives::hash::sha256;
-use jazz_e2ee::protocol::content::cells::{CellInput, Opened, begin_stream, open_cell, seal_cells};
+use jazz_e2ee::protocol::content::cells::{
+    CellInput, KeyLookups, Opened, begin_stream, open_cell_with, seal_cells,
+};
 use jazz_e2ee::protocol::content::equality::{
     QueryPlan as EqualityPlan, TableTarget, plan_equality,
 };
@@ -31,7 +33,7 @@ use jazz_e2ee::protocol::content::{
     ContentError, DataError, EncryptedColumn, KeyMark, RowTarget, WriteChoice, WriteKey,
 };
 use jazz_e2ee::protocol::records::space::SpaceAddress;
-use jazz_e2ee::records::{EqualityValue, RecordKind, StoredRecord, read_stored_record};
+use jazz_e2ee::records::{EqualityValue, RecordKind, read_stored_record};
 
 use crate::account::rows::{Row, SPACE_ROOTS, unwrap_optional};
 use crate::merges::{Deriver, Effective, Notice};
@@ -300,16 +302,6 @@ impl Hooks {
         }
         Ok(())
     }
-}
-
-/// Whether a stored cell, read as `record`, names an epoch whose key this
-/// device holds only as the key of a refused or lost creation of `address`.
-fn under_refused_key(keys: &KeyState, address: &SpaceAddress, record: &StoredRecord<'_>) -> bool {
-    keys.held.roots_of(address).into_iter().any(|space| {
-        space
-            .depth_of(record.epoch_id)
-            .is_some_and(|depth| space.mark(depth) == Some(&KeyMark::Refused))
-    })
 }
 
 /// The key a write to `address` seals under, or the reason it cannot yet
@@ -670,6 +662,9 @@ impl E2eeHooks for Hooks {
             self.shared.report(Report::Unreadable(unreadable.clone()));
             outcome.unreadable.push(unreadable);
         };
+        // The held keys are borrowed for the whole read, so each epoch's
+        // keys are looked up once for all its cells.
+        let mut lookups = KeyLookups::new(&keys.held);
         let mut kept = Vec::with_capacity(rows.len());
         for mut row in rows.drain(..) {
             let row_uuid: RowUuid = row.row_uuid();
@@ -809,10 +804,14 @@ impl E2eeHooks for Hooks {
                     (None, Ok(Some(_))) if codec.merge_unsupported => {
                         Opened::Unreadable(DataError::UnsupportedFormat)
                     }
-                    (None, Ok(Some(stored))) => {
-                        open_cell(&self.shared.registry, &keys.held, &target, &column, stored)
-                            .map_err(failed)?
-                    }
+                    (None, Ok(Some(stored))) => open_cell_with(
+                        &mut lookups,
+                        &self.shared.registry,
+                        &target,
+                        &column,
+                        stored,
+                    )
+                    .map_err(failed)?,
                 };
                 let stored = stored.ok().flatten();
                 // The stored value's record, read once for what follows.
@@ -901,7 +900,7 @@ impl E2eeHooks for Hooks {
                 // A cell that opened under the key of a refused or lost
                 // creation is for the repair to rewrite (protocol §3.2).
                 if let Some(record) = &record
-                    && under_refused_key(&keys, &address, record)
+                    && lookups.under_refused_key(&address, record.epoch_id)
                 {
                     self.shared
                         .note_repairable(site.table, row_uuid, &address, name);

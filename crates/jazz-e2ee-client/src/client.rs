@@ -114,6 +114,11 @@ pub struct E2eeClient {
     /// account's: what a check that writes nothing may run on instead of a
     /// read of its own (`as_verified` in the account module).
     pub(crate) verified_read: RefCell<Option<Rc<crate::account::AccountRead>>>,
+    /// The read the last verification found this device awaiting approval
+    /// in, until the next verification: what the automatic recovery that
+    /// follows that verification may run on instead of a read of its own
+    /// ([`Self::take_awaiting_read`]).
+    pub(crate) awaiting_read: RefCell<Option<Rc<crate::account::AccountRead>>>,
     /// Whether this run reconciled the creations it found stored.
     pub(crate) reconciled: Cell<bool>,
     /// Whether the core refused this device's post-quantum keys or a
@@ -302,6 +307,7 @@ impl E2eeClient {
             account_secret_root_id,
             account: RefCell::new(None),
             verified_read: RefCell::new(None),
+            awaiting_read: RefCell::new(None),
             reconciled: Cell::new(false),
             post_quantum_refused: Cell::new(false),
             documents: Mutex::new(Documents::default()),
@@ -1277,6 +1283,7 @@ impl E2eeClient {
         self.device_account.borrow_mut().take();
         self.account.borrow_mut().take();
         self.verified_read.borrow_mut().take();
+        self.awaiting_read.borrow_mut().take();
         // Refused creations belong to this run's device and account.
         self.shared.creations.borrow_mut().refused.clear();
         ClientError::Closed
@@ -1585,6 +1592,14 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Whether the store holds a floor record of `account_id`, whether or
+    /// not it was read: one that was damaged, failed its checks or is of a
+    /// format this runtime does not read was still written by a
+    /// verification, which [`Self::floor`] leaves out.
+    pub async fn has_floor_record(&self, account_id: &str) -> bool {
+        self.documents.lock().await.floors.contains_key(account_id)
+    }
+
     /// The newest state of `account_id` this device verified, if any
     /// (§2.4, "Floors").
     pub async fn floor(&self, account_id: &str) -> Option<AccountFloor> {
@@ -1687,6 +1702,7 @@ impl E2eeClient {
         self.reconciled.set(false);
         *self.account.borrow_mut() = None;
         *self.verified_read.borrow_mut() = None;
+        *self.awaiting_read.borrow_mut() = None;
         *documents = Documents::default();
         // Once the old incarnation is deleted, the runtime has no device
         // until the new one is stored: any failure from here closes it, so

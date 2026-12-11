@@ -22,6 +22,7 @@ import {
   isAuthorityChangedError,
 } from "../runtime/authority-changed-error.js";
 import {
+  BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN,
   deserializeBrowserRelayError,
   type BrowserRelayError,
 } from "../runtime/native-runtime/browser-worker-protocol.js";
@@ -331,6 +332,11 @@ class TestPort {
     if (message.type === "foreground-node-lease-test-allocated") {
       throw new Error(`Unexpected lease bootstrap response: ${message.type}`);
     }
+    // Test ports never connect with `attachWhenAsked`; those tests use
+    // `connectRuntimeChannel` instead.
+    if (message.type === "runtime-prepared") {
+      throw new Error(`Unexpected runtime bootstrap response: ${message.type}`);
+    }
     const waiterIndex = this.eventWaiters.findIndex(({ predicate }) => predicate(message));
     if (waiterIndex >= 0) {
       this.eventWaiters.splice(waiterIndex, 1)[0]!.resolve(message);
@@ -565,7 +571,13 @@ async function connect(
   return { outcome: await outcome, port };
 }
 
-function connectRuntimeChannel(initOptions: BrowserWorkerInitOptions, tabId: string) {
+function connectRuntimeChannel(
+  initOptions: BrowserWorkerInitOptions,
+  tabId: string,
+  request: Pick<BrowserSharedWorkerConnectRequest, "attachWhenAsked" | "fingerprint"> = {
+    fingerprint: "shared-fingerprint",
+  },
+) {
   const channel = new MessageChannel();
   const messages: Array<BrowserSharedWorkerConnectResponse | BrowserFollowerPortEvent> = [];
   const waiters = new Set<() => void>();
@@ -580,8 +592,8 @@ function connectRuntimeChannel(initOptions: BrowserWorkerInitOptions, tabId: str
   channel.port1.postMessage({
     type: "connect-runtime",
     tabId,
-    fingerprint: "shared-fingerprint",
     options: initOptions,
+    ...request,
   } satisfies BrowserSharedWorkerConnectRequest);
   return {
     port: channel.port1,
@@ -2468,6 +2480,146 @@ describe("broker worker context initialization", () => {
     expect(mocks.fromDb.mock.calls[0]?.[2]).toEqual(mocks.pageStores[0]?.canonicalReplicaNode);
     expect(mocks.fromDb.mock.calls[1]?.[2]).toEqual(mocks.pageStores[1]?.canonicalReplicaNode);
     expect(mocks.fromDb.mock.calls[0]?.[2]).not.toEqual(mocks.fromDb.mock.calls[1]?.[2]);
+  });
+
+  it("opens the store and dials for a tab connecting before its runtime, and attaches it only once asked", async () => {
+    const initOptions = {
+      ...options("attach-when-asked"),
+      serverUrl: "ws://server.test",
+      authJson: '{"jwt_token":"early"}',
+    };
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: "shared-fingerprint",
+      attachWhenAsked: true,
+    });
+    try {
+      await early.waitFor("runtime-prepared");
+      const runtime = mocks.runtimes[0]!;
+      expect(mocks.openBrowser).toHaveBeenCalledOnce();
+      expect(runtime.connect).toHaveBeenCalledWith("ws://server.test", '{"jwt_token":"early"}');
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+
+      early.port.postMessage({ type: "attach-runtime" });
+      await early.waitFor("runtime-ready");
+      early.port.postMessage({ type: "init", id: 1, sessionClaims: {} });
+      expect(await early.waitFor("result", 1)).not.toHaveProperty("error");
+      expect(runtime.connect).toHaveBeenCalledOnce();
+    } finally {
+      early.dispose();
+    }
+  });
+
+  it("holds a tab's admission until it attaches, as a connect in flight, and lets go when it cancels", async () => {
+    const initOptions = options("held-until-attached");
+    const fingerprint = (authClass: string) =>
+      JSON.stringify({ authClass, schemaHash: "same", dbName: "held-until-attached" });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: fingerprint("alice"),
+      attachWhenAsked: true,
+    });
+    const other = () =>
+      connectRuntimeChannel(initOptions, "other-tab", { fingerprint: fingerprint("bob") });
+    let refused: ReturnType<typeof other> | undefined;
+    let admitted: ReturnType<typeof other> | undefined;
+    try {
+      await early.waitFor("runtime-prepared");
+      // Another sign-in waits, as it would for an attached tab: the context
+      // is neither released nor shared.
+      refused = other();
+      expect(await refused.waitFor("runtime-error")).toMatchObject({
+        error: { message: BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN },
+      });
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+
+      early.port.postMessage({ type: "cancel-runtime-bootstrap" });
+      await early.waitFor("runtime-bootstrap-cancelled");
+      await vi.waitFor(() => expect(mocks.runtimes[0]?.discard).toHaveBeenCalledOnce());
+      admitted = other();
+      await admitted.waitFor("runtime-ready");
+      expect(early.messages.map((message) => message.type)).not.toContain("runtime-ready");
+    } finally {
+      early.dispose();
+      refused?.dispose();
+      admitted?.dispose();
+    }
+  });
+
+  it("lets go of a held admission whose page never sends its liveness lock, and admits another sign-in", async () => {
+    const initOptions = options("hold-expires");
+    const fingerprint = (authClass: string) =>
+      JSON.stringify({ authClass, schemaHash: "same", dbName: "hold-expires" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: fingerprint("alice"),
+      attachWhenAsked: true,
+    });
+    let admitted: ReturnType<typeof connectRuntimeChannel> | undefined;
+    try {
+      await early.waitFor("runtime-prepared");
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await early.waitFor("runtime-error")).toMatchObject({
+        error: { message: expect.stringContaining("did not attach to its prepared runtime") },
+      });
+      await vi.waitFor(() => expect(mocks.runtimes[0]?.discard).toHaveBeenCalledOnce());
+      vi.useRealTimers();
+      admitted = connectRuntimeChannel(initOptions, "other-tab", {
+        fingerprint: fingerprint("bob"),
+      });
+      await admitted.waitFor("runtime-ready");
+    } finally {
+      vi.useRealTimers();
+      early.dispose();
+      admitted?.dispose();
+    }
+  });
+
+  it("keeps holding an admission once its page's liveness lock is watched", async () => {
+    const initOptions = options("hold-watched");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: "shared-fingerprint",
+      attachWhenAsked: true,
+    });
+    // The page holds its liveness lock for as long as it lives.
+    let leavePage = () => {};
+    const pageLock = new Promise<void>((held) => {
+      void globalThis.navigator?.locks?.request(
+        "early-tab-page",
+        () =>
+          new Promise<void>((leave) => {
+            leavePage = leave;
+            held();
+          }),
+      );
+      if (!globalThis.navigator?.locks) held();
+    });
+    try {
+      await pageLock;
+      await early.waitFor("runtime-prepared");
+      early.port.postMessage({ type: "bootstrap-liveness-lock", name: "early-tab-page" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+      vi.useRealTimers();
+      early.port.postMessage({ type: "attach-runtime" });
+      await early.waitFor("runtime-ready");
+    } finally {
+      vi.useRealTimers();
+      leavePage();
+      early.dispose();
+    }
   });
 
   it("shares one successful initialization between concurrent connections for the same key", async () => {

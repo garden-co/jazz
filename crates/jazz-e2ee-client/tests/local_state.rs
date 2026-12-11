@@ -345,6 +345,51 @@ fn floors_only_move_forward_and_survive_a_restart() {
     assert_eq!(block_on(client.floor(BOB)), None);
 }
 
+/// Contract: a floor record that was skipped at open (here, one whose
+/// signed cut was changed, and one that is not a floor record at all) is
+/// not a floor, but it still shows that a verification ran on this store;
+/// an account with no record shows none.
+#[test]
+fn a_skipped_floor_record_still_counts_as_a_record() {
+    const BOB: &str = "b0b00000-0000-5000-8000-00000000b0b0";
+    const MALLORY: &str = "aaaaaaaa-0000-5000-8000-000000000001";
+    const ALICE: &str = "a11ce000-0000-5000-8000-00000000a11c";
+    let store = MemoryStore::new();
+    let client = open_client(Rc::new(store.clone()));
+    let keys = {
+        let device = client.device().unwrap();
+        KeyColumns::new(&device.sealing.public, &device.signing.public)
+    };
+    block_on(client.advance_floor(BOB, &floor(9, 0, keys.clone()))).unwrap();
+    assert!(block_on(client.has_floor_record(BOB)));
+    assert!(!block_on(client.has_floor_record(MALLORY)));
+    drop(client);
+    let changed = format!("floor-{BOB}");
+    let stored = String::from_utf8(
+        block_on(store.load(&scope(), &changed))
+            .unwrap()
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    store.overwrite(
+        &scope(),
+        &changed,
+        stored
+            .replace(r#""through":"9""#, r#""through":"1""#)
+            .into_bytes(),
+    );
+    let undecodable = format!("floor-{MALLORY}");
+    store.overwrite(&scope(), &undecodable, b"not a floor".to_vec());
+
+    let client = open_client(Rc::new(store));
+    assert_eq!(block_on(client.floor(BOB)), None);
+    assert!(block_on(client.has_floor_record(BOB)));
+    assert_eq!(block_on(client.floor(MALLORY)), None);
+    assert!(block_on(client.has_floor_record(MALLORY)));
+    assert!(!block_on(client.has_floor_record(ALICE)));
+}
+
 /// Alice reopens the same store with individual reads and with a snapshot.
 /// Both retain Bob's authentic floor and the held keys, and report Mallory's
 /// floor whose signed cut was changed. The snapshot preserves the revision.
