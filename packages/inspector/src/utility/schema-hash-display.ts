@@ -21,11 +21,11 @@ export function normalizeSchemaHashInfos(
     });
 }
 
-export function shortSchemaHash(hash: string): string {
+function shortSchemaHash(hash: string): string {
   return hash.slice(0, 12);
 }
 
-export function formatSchemaPublishedAt(publishedAt: number | null): string | null {
+function formatSchemaPublishedAt(publishedAt: number | null): string | null {
   if (publishedAt === null || !Number.isFinite(publishedAt)) {
     return null;
   }

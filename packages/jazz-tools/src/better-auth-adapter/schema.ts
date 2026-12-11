@@ -202,7 +202,7 @@ const DEFAULT_SCHEMA_FILE_PATH = "./schema-better-auth/schema.ts";
 const APP_FILE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** A column of `jazz.app.json`, in its readable form (SPEC §10.10). */
-export type AppFileColumn = string | Record<string, unknown>;
+type AppFileColumn = string | Record<string, unknown>;
 
 /** A table of `jazz.app.json`. */
 export interface AppFileTable {
@@ -415,14 +415,6 @@ export function buildBetterAuthSchemaSource(args: {
     "} as const;",
     "",
   ].join("\n");
-}
-
-export function buildBetterAuthSchemaSourceFromTables(args: {
-  tables: BetterAuthDBSchema;
-  usePlural?: boolean;
-}): string {
-  const resolvers = createSchemaNameResolvers({ tables: args.tables, usePlural: args.usePlural });
-  return buildBetterAuthSchemaSource({ tables: args.tables, ...resolvers });
 }
 
 /**

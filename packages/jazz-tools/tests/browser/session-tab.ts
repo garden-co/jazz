@@ -24,7 +24,7 @@ declare module "vitest/browser" {
   }
 }
 
-export interface SessionTabState {
+interface SessionTabState {
   status: string;
   account?: string;
   subject?: string;

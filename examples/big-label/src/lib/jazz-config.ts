@@ -1,5 +1,5 @@
 /** The Jazz app id a local run uses when none is set. */
-export const LOCAL_APP_ID = "00000000-0000-0000-0000-000000000301";
+const LOCAL_APP_ID = "00000000-0000-0000-0000-000000000301";
 
 /**
  * BigLabel's Jazz configuration. Development uses a local app id and keeps

@@ -27,7 +27,6 @@ import {
   type AppJson,
   type PermissionsJson,
   type PolicyJson,
-  type TableJson,
   type TablePoliciesJson,
 } from "./app-json.js";
 import {
@@ -1414,5 +1413,3 @@ function safeParse(text: string): Ast | undefined {
     return undefined;
   }
 }
-
-export type { TableJson };

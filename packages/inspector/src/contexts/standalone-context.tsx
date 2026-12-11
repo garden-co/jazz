@@ -1,7 +1,7 @@
 import { createContext, useContext, type PropsWithChildren } from "react";
 import type { SchemaHashInfo } from "../utility/schema-hash-display.js";
 
-export interface StandaloneConnectionConfig {
+interface StandaloneConnectionConfig {
   serverUrl: string;
   appId: string;
   adminSecret: string;

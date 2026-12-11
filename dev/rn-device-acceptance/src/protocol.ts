@@ -1,9 +1,9 @@
-export const RESULT_PREFIX = "JAZZ_DEVICE_RESULT ";
+const RESULT_PREFIX = "JAZZ_DEVICE_RESULT ";
 
-export type ScenarioState = "passed" | "failed" | "todo" | "blocked";
+type ScenarioState = "passed" | "failed" | "todo" | "blocked";
 export type Platform = "android" | "ios";
 
-export interface DeviceReceipt {
+interface DeviceReceipt {
   platform: Platform;
   /** Stable host identifier selected by the driver, never a display name. */
   deviceIdentifier: string;
@@ -27,7 +27,7 @@ export interface ScenarioResult {
 }
 
 /** Scenarios whose pass is only evidence together with these measurements. */
-export const REQUIRED_METRICS: Readonly<Record<string, readonly string[]>> = {
+const REQUIRED_METRICS: Readonly<Record<string, readonly string[]>> = {
   "typing-composer": [
     "keystrokes",
     "burst",

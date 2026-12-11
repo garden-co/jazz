@@ -68,7 +68,7 @@ export async function workerFaultBundleUrl(): Promise<string> {
   return url;
 }
 
-export let nextInspectorRequestId = 1;
+let nextInspectorRequestId = 1;
 
 export async function listWorkerContexts(port: MessagePort): Promise<BrowserInspectorContext[]> {
   const id = nextInspectorRequestId++;
@@ -98,10 +98,7 @@ export async function listWorkerLifecycle(
   });
 }
 
-export async function waitForWorkerContextRelease(
-  port: MessagePort,
-  dbName: string,
-): Promise<void> {
+async function waitForWorkerContextRelease(port: MessagePort, dbName: string): Promise<void> {
   await waitForCondition(
     async () => !(await listWorkerContexts(port)).some((context) => context.dbName === dbName),
     5000,
@@ -109,7 +106,7 @@ export async function waitForWorkerContextRelease(
   );
 }
 
-export async function terminateWorker(port: MessagePort): Promise<void> {
+async function terminateWorker(port: MessagePort): Promise<void> {
   const id = nextInspectorRequestId++;
   await new Promise<void>((resolve, reject) => {
     const onMessage = (event: MessageEvent<BrowserInspectorControlEvent>) => {
@@ -154,7 +151,7 @@ export const transactionIdentityPermissions: TestPermissionsFile =
   transactionIdentityPermissionsFile;
 
 /** Every operation on projects and todos is allowed. */
-export const openPermissions: TestPermissionsFile = openPermissionsFile;
+const openPermissions: TestPermissionsFile = openPermissionsFile;
 
 export const readOnlyPermissions: TestPermissionsFile = readOnlyPermissionsFile;
 
@@ -182,10 +179,10 @@ export const catalogueAppV1 = catalogueAppV1File;
 export const catalogueAppV2 = catalogueAppV2File;
 export const { todos: catalogueTodos } = catalogueAppV2;
 export type { CatalogueTodo };
-export const allCatalogueTodos: QueryBuilder<CatalogueTodo> = catalogueAppV2.todos;
+const allCatalogueTodos: QueryBuilder<CatalogueTodo> = catalogueAppV2.todos;
 
-export const cataloguePermissionsV1: TestPermissionsFile = cataloguePermissionsV1File;
-export const cataloguePermissionsV2: TestPermissionsFile = cataloguePermissionsV2File;
+const cataloguePermissionsV1: TestPermissionsFile = cataloguePermissionsV1File;
+const cataloguePermissionsV2: TestPermissionsFile = cataloguePermissionsV2File;
 
 /**
  * Structurally valid JWT with a deliberately invalid signature: parses fine on
@@ -393,14 +390,14 @@ export async function rawStorageRecords(name: string): Promise<Record<string, un
   return records;
 }
 
-export function requestResult<T>(request: IDBRequest<T>): Promise<T> {
+function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
   });
 }
 
-export function transactionDone(transaction: IDBTransaction): Promise<void> {
+function transactionDone(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     transaction.oncomplete = () => resolve();
     transaction.onerror = () =>

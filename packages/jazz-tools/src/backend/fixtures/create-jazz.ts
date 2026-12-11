@@ -165,10 +165,10 @@ export async function userSession(appId: string, origin: string, userId: string)
 export const randomBytesBase64 = () => randomBytes(16).toString("base64");
 
 // Hono's `serve()` returns any of these, and `attach()` takes each.
-export type AttachesHonoServers = [Server | Http2Server | Http2SecureServer] extends [
+type AttachesHonoServers = [Server | Http2Server | Http2SecureServer] extends [
   Parameters<Jazz["attach"]>[0],
 ]
   ? true
   : never;
-export const attachesHonoServers: AttachesHonoServers = true;
+const attachesHonoServers: AttachesHonoServers = true;
 void attachesHonoServers;

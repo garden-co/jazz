@@ -11,35 +11,11 @@ import type { AppContext } from "../context.js";
 export { JazzClient, type Runtime };
 export type { AppContext };
 
-export const schemaWithTodos = {
-  todos: {
-    columns: [
-      {
-        name: "done",
-        column_type: { type: "Boolean" as const },
-        nullable: false,
-      },
-    ],
-  },
-} as AppContext["schema"];
-
-export function toBase64Url(value: unknown): string {
-  const encoded = Buffer.from(JSON.stringify(value), "utf8").toString("base64");
-  return encoded.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-export function makeJwt(payload: Record<string, unknown>): string {
-  const header = { alg: "HS256", typ: "JWT" };
-  return `${toBase64Url(header)}.${toBase64Url(payload)}.signature`;
-}
-
 export async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
 export const testTxId = (value: string): TxId => value as TxId;
-export const testOpenTransactionId = (value: string): OpenTransactionId =>
-  value as OpenTransactionId;
 
 const committed = (value: string): MutationResult => ({
   kind: "committed",

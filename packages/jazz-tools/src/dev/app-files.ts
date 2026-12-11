@@ -31,20 +31,15 @@ const relative = (from: string, to: string): string => nodePath().relative(from,
 
 export const APP_FILE = "jazz.app.json";
 export const PERMISSIONS_FILE = "jazz.permissions.json";
-export const GENERATED_FILE = "jazz.generated.ts";
-export const COMPUTED_FILE = "jazz.computed.ts";
-
+const GENERATED_FILE = "jazz.generated.ts";
 /** Where the docs explain the files and their expression grammar. */
 export const APP_FILES_DOCS = "https://jazz.tools/docs/reference/app-files";
 
-/** The code jazz-napi gives a refusal that only says the format can't express something yet. */
-export const APP_FILES_UNSUPPORTED = "JAZZ_APP_FILES_UNSUPPORTED";
-
 /** Where a project keeps its files, as the CLI looks for them: the root, ./src, ./src/lib. */
-export const APP_ROOTS = [".", "src", "src/lib"];
+const APP_ROOTS = [".", "src", "src/lib"];
 
 /** The directory holding `jazz.app.json` in the project at `cwd`, if any. */
-export function findAppDir(cwd: string): string | null {
+function findAppDir(cwd: string): string | null {
   const found = APP_ROOTS.map((root) => join(cwd, root)).filter((dir) =>
     existsSync(join(dir, APP_FILE)),
   );

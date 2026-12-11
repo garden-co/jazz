@@ -31,7 +31,7 @@ export {
   PrivateStoreConflictError,
   PrivateStoreWipedError,
 } from "./private-store.js";
-export type { PrivateStore, StoredDocument, StoreTarget } from "./private-store.js";
+export type { PrivateStore, StoredDocument } from "./private-store.js";
 export { unreadableRows } from "./unreadable.js";
 export type { UnreadableCode, UnreadableRow } from "./unreadable.js";
 
@@ -104,7 +104,7 @@ export interface RemovalOutcome {
 }
 
 /** A reported space carries its stable scope ID and, when known in this schema, its table name. */
-export interface ReportSpace {
+interface ReportSpace {
   scopeId: string;
   id: string;
   table?: string;
@@ -998,7 +998,7 @@ export interface SpaceRef {
 }
 
 /** A generated table whose rows are encryption spaces. */
-export interface EncryptionSpaceTable {
+interface EncryptionSpaceTable {
   readonly _encryptionSpace: true;
   readonly _table: string;
   readonly _schema: WasmSchema;

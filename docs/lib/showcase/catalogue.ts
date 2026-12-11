@@ -12,7 +12,7 @@ import worldTourWalkthrough from "../../scripts/example-videos/walkthroughs/worl
 /** Looks up another benchmark's headline seconds, for metrics that compare two cases. */
 export type Lookup = (benchmarkName: string) => number | null;
 
-export type HeroMetric = {
+type HeroMetric = {
   /** Exact CodSpeed benchmark name; its reviewed definition lives in dev/benchmarks/metadata. */
   benchmark: string;
   label: string;
@@ -25,7 +25,7 @@ export type HeroMetric = {
   interpret: (seconds: number, lookup: Lookup) => string;
 };
 
-export type HeroVideo = {
+type HeroVideo = {
   /**
    * An H.264 MP4 under docs/public, at most MAX_BYTES (scripts/example-videos/encode.mjs).
    * Rendered by `pnpm render:walkthroughs <id>` from scripts/example-videos/walkthroughs/.
@@ -596,6 +596,6 @@ export function groupBenchmarks<E extends { bench: { id: string; name: string } 
   return grouped;
 }
 
-export const heroBenchmarkNames = new Set(
+const heroBenchmarkNames = new Set(
   heroExamples.flatMap((example) => example.metrics.map((metric) => metric.benchmark)),
 );

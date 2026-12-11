@@ -11,8 +11,7 @@ import { printTables } from "./schema.js";
 export type { AppJson, PermissionsJson } from "./app-json.js";
 export type { Unsupported } from "./permissions.js";
 export { printPermissions } from "./permissions.js";
-export { printTables } from "./schema.js";
-export { formatTs, layout, loadPrettier } from "./format.js";
+export { formatTs, layout } from "./format.js";
 
 export interface PrintOptions {
   /** Comment lines at the top of `schema.ts`. */

@@ -27,7 +27,6 @@ catalogs:
   default:
     "@sveltejs/vite-plugin-svelte": 7.3.1
     "@types/node": "^22.0.0"
-    "@vitest/browser": 5.1.0
     "@vitest/browser-playwright": 5.1.0
     "@vitejs/plugin-react": 6.3.0
     "@vitejs/plugin-vue": 6.0.11

@@ -15,25 +15,25 @@ export type ValueType = {
   enumSchema?: EnumSchema;
 };
 export type DescriptorField = { name?: string; valueType: ValueType };
-export type EnumSchema = {
+type EnumSchema = {
   registryId?: number;
   name: string;
   variants?: string[];
   cases?: { name: string; payload: DescriptorField[] }[];
 };
-export type NativeRow = { rowId: Uint8Array; deleted: boolean; raw: Uint8Array };
-export type NativeStoredColumnDescriptorField = {
+type NativeRow = { rowId: Uint8Array; deleted: boolean; raw: Uint8Array };
+type NativeStoredColumnDescriptorField = {
   id: number;
   outputName: string;
   valueType: ValueType;
   kind: "stored-column";
 };
-export type NativeResultFieldDescriptorField = {
+type NativeResultFieldDescriptorField = {
   name: string;
   valueType: ValueType;
   kind: "result-field";
 };
-export type NativeHiddenMetadataDescriptorField = {
+type NativeHiddenMetadataDescriptorField = {
   name: string;
   valueType: ValueType;
   kind: "hidden-metadata";
@@ -57,7 +57,7 @@ export type NativeRowBatch = {
   descriptor: NativeRowDescriptorField[];
   rows: NativeRow[];
 };
-export type NativeRemovedRow = { table: string; rowId: Uint8Array };
+type NativeRemovedRow = { table: string; rowId: Uint8Array };
 export type NativeSubscriptionDelta = {
   added: NativeRowBatch[];
   updated: NativeRowBatch[];
@@ -275,7 +275,7 @@ function assertReaderDone(reader: PostcardReaderLike, payload: string): void {
   if (!reader.done()) throw new Error(`${payload} has trailing postcard bytes`);
 }
 
-export function readNativeRemovedRow(reader: PostcardReaderLike): NativeRemovedRow {
+function readNativeRemovedRow(reader: PostcardReaderLike): NativeRemovedRow {
   return {
     table: reader.string(),
     rowId: reader.bytes(),
@@ -348,7 +348,7 @@ export function writeValueType(writer: PostcardWriterLike, valueType: ValueType)
   }
 }
 
-export function readValueType(reader: PostcardReaderLike): ValueType {
+function readValueType(reader: PostcardReaderLike): ValueType {
   const tag = reader.u64();
   if (tag === 10) {
     const internalTag = reader.u64();
@@ -821,7 +821,7 @@ function encodeNativeArrayValue(elementType: ColumnType, values: readonly Value[
   return concatBytes([encodeU32Le(values.length), offsets, ...encoded]);
 }
 
-export function encodeU32Le(value: number): Uint8Array {
+function encodeU32Le(value: number): Uint8Array {
   const bytes = new Uint8Array(4);
   new DataView(bytes.buffer).setUint32(0, value, true);
   return bytes;
@@ -991,7 +991,7 @@ function decodeArrayElements<T>(
   return values;
 }
 
-export function decodeNativeTimestamp(bytes: Uint8Array, _columnName?: string): number {
+function decodeNativeTimestamp(bytes: Uint8Array, _columnName?: string): number {
   const raw = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, true);
   // All public timestamps use Unix milliseconds. Packed HLCs stay in internal
   // version and transaction-ordering state and never cross this boundary.

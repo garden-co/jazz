@@ -1,14 +1,14 @@
-export type TopologyKind = "core" | "browser" | "native" | "fixture";
+type TopologyKind = "core" | "browser" | "native" | "fixture";
 
-export type TopologyFaultKind = "disconnect" | "reconnect" | "restart" | "failure";
+type TopologyFaultKind = "disconnect" | "reconnect" | "restart" | "failure";
 
-export interface TopologyCleanupContext {
+interface TopologyCleanupContext {
   signal: AbortSignal;
 }
 
-export type TopologyCompensation = (context: TopologyCleanupContext) => Promise<void>;
+type TopologyCompensation = (context: TopologyCleanupContext) => Promise<void>;
 
-export interface TopologyOperationContext {
+interface TopologyOperationContext {
   signal: AbortSignal;
   /**
    * Register a named, idempotent inverse for external state acquired by this
@@ -26,18 +26,18 @@ export interface TopologyFaultTarget {
   failure?: (context: TopologyOperationContext) => Promise<void>;
 }
 
-export interface TopologyFault {
+interface TopologyFault {
   kind: TopologyFaultKind;
   target: string;
   timeoutMs?: number;
 }
 
-export interface TopologyPhaseContext extends TopologyOperationContext {
+interface TopologyPhaseContext extends TopologyOperationContext {
   seed: number;
   random: () => number;
 }
 
-export interface TopologyPhase {
+interface TopologyPhase {
   name: string;
   run: (context: TopologyPhaseContext) => Promise<void>;
   faultsAfter?: readonly TopologyFault[];
@@ -63,7 +63,7 @@ export interface TopologyScenario {
   cleanupTimeoutMs?: number;
 }
 
-export type TopologyActivityStatus = "attempted" | "completed" | "failed";
+type TopologyActivityStatus = "attempted" | "completed" | "failed";
 
 export interface TopologyActivityReceipt {
   status: TopologyActivityStatus;
@@ -282,7 +282,7 @@ export interface TopologyTransportEnvelope {
   readonly label?: string;
 }
 
-export interface TopologyEnvelopeDeliveryContext {
+interface TopologyEnvelopeDeliveryContext {
   envelopeId: number;
   attempt: number;
   tick: number;
@@ -913,7 +913,7 @@ export function deterministicRandom(seed: number): () => number {
   };
 }
 
-export async function withTopologyTimeout<T>(
+async function withTopologyTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
   label: string,

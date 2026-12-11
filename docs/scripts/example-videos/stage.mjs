@@ -211,7 +211,7 @@ async function fontFaces() {
 }
 
 /** Heights of the drawn device frame above each pane's page. */
-export const FRAME = { menuBar: 28, toolbar: 32 };
+const FRAME = { menuBar: 28, toolbar: 32 };
 
 const WIFI_ON = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2.5 8.8a14 14 0 0 1 19 0"/><path d="M5.8 12.4a9.2 9.2 0 0 1 12.4 0"/><path d="M9.1 15.9a4.4 4.4 0 0 1 5.8 0"/><circle cx="12" cy="19.2" r="1.3" fill="currentColor" stroke="none"/></svg>`;
 const WIFI_OFF = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2.5 8.8a14 14 0 0 1 19 0" opacity=".35"/><path d="M5.8 12.4a9.2 9.2 0 0 1 12.4 0" opacity=".35"/><path d="M9.1 15.9a4.4 4.4 0 0 1 5.8 0" opacity=".35"/><circle cx="12" cy="19.2" r="1.3" fill="currentColor" stroke="none" opacity=".35"/><path d="M4 3.5 20.5 20"/></svg>`;

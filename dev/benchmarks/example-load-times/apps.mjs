@@ -18,7 +18,7 @@ const next = (dir, port) => ({ kind: "next", dir, port });
 const vite = (dir, port) => ({ kind: "vite", dir, port });
 
 // The local sync server options of each app, in the docs page's order.
-export const apps = {
+const apps = {
   "band-book": next("examples/band-book/apps/nextjs-betterauth", 3461),
   "band-chat": next("examples/band-chat/apps/nextjs-betterauth", 3465),
   "big-label": next("examples/big-label", 3462),

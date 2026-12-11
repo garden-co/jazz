@@ -20,7 +20,7 @@ import {
   startDeviceAuthorization,
 } from "./session.js";
 
-export const CLOUD_COMMANDS = ["login", "logout", "whoami", "teams", "apps"] as const;
+const CLOUD_COMMANDS = ["login", "logout", "whoami", "teams", "apps"] as const;
 
 export function isCloudCommand(command: string): boolean {
   return (CLOUD_COMMANDS as readonly string[]).includes(command);
