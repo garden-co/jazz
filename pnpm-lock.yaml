@@ -1219,18 +1219,12 @@ importers:
         specifier: workspace:*
         version: link:../../../packages/jazz-tools
     devDependencies:
-      '@hono/node-server':
-        specifier: ^1.19.11
-        version: 1.19.12(hono@4.12.9)
       '@types/express':
         specifier: ^4.17.21
         version: 4.17.25
       '@types/node':
         specifier: catalog:default
         version: 22.19.13
-      hono:
-        specifier: ^4.12.9
-        version: 4.12.9
       tsx:
         specifier: ^4.0.0
         version: 4.21.0
