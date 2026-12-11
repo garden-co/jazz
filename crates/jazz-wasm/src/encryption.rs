@@ -117,6 +117,46 @@ impl WasmEncryptionRuntime {
         self.builder.drive(settle_promises);
         accepted
     }
+
+    /// `takeStoreRequests` with each request's bytes beside its text: the
+    /// text, then the bytes or `null`, for each request. A request that
+    /// carries bytes names their field in `attached` and leaves it out.
+    #[wasm_bindgen(
+        js_name = takeStoreRequestsWithBytes,
+        unchecked_return_type = "(string | Uint8Array | null)[]"
+    )]
+    pub fn take_store_requests_with_bytes(&self) -> js_sys::Array {
+        let requests = self.builder.take_requests_with_bytes();
+        self.builder.drive(settle_promises);
+        let taken = js_sys::Array::new();
+        for (text, bytes) in requests {
+            taken.push(&JsValue::from_str(&text));
+            taken.push(&match bytes {
+                Some(bytes) => js_sys::Uint8Array::from(&bytes[..]).into(),
+                None => JsValue::NULL,
+            });
+        }
+        taken
+    }
+
+    /// `replyStore` with byte arrays beside the payload: a number in the
+    /// payload where bytes belong is an index into `bytes`.
+    #[wasm_bindgen(js_name = replyStoreWithBytes)]
+    pub fn reply_store_with_bytes(
+        &self,
+        id: String,
+        ok: bool,
+        payload: String,
+        bytes: Vec<js_sys::Uint8Array>,
+    ) -> bool {
+        let attached = bytes
+            .iter()
+            .map(|bytes| jazz_e2ee_client::host::Zeroizing::new(bytes.to_vec()))
+            .collect();
+        let accepted = self.builder.reply_with_bytes(&id, ok, &payload, attached);
+        self.builder.drive(settle_promises);
+        accepted
+    }
 }
 
 /// Bind the app's encryption declarations to this deployment.

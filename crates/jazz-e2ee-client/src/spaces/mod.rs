@@ -255,7 +255,12 @@ impl E2eeClient {
         ))?;
         let account = account_id_cell(&own)?;
         let (roots, through) = self
-            .read_rows(db, tx, &skipped, space_query(rows::SPACE_ROOTS, address)?)
+            .read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(
+                db,
+                tx,
+                &skipped,
+                space_query(rows::SPACE_ROOTS, address)?,
+            )
             .await?;
         let mut members_query = space_query(rows::SPACE_MEMBERS, address)?;
         let rotating = matches!(
@@ -269,16 +274,43 @@ impl E2eeClient {
         if !all_members {
             members_query = members_query.filter(eq(col("accountId"), lit(account.clone())));
         }
-        // The root read pins the cut for both of these reads.
-        let ((successors, _), (members, _)) = futures::try_join!(
-            self.read_rows(
-                db,
-                tx,
-                &skipped,
-                space_query(rows::SPACE_SUCCESSORS, address)?
-            ),
+        // A read that names only this account, the roots' creators and the
+        // successors' authors reads the first two with the successors and
+        // members, at the cut the root read pinned; only authors beyond
+        // them need a read after. (One that names every member reads them
+        // all in one read after, as that read waits for the members
+        // anyway.) A failure is returned in the order of the reads one
+        // after the other: successors, members, then accounts.
+        let early: BTreeSet<String> = if all_members {
+            BTreeSet::new()
+        } else {
+            std::iter::once(own.clone())
+                .chain(roots.iter().map(|row| row.row.creator_account_id.clone()))
+                .collect()
+        };
+        let early_ids: Vec<_> = early.iter().cloned().collect();
+        let account_skipped = Cell::new(0);
+        let (successors, members, early_accounts) = futures::join!(
+            async {
+                self.read_rows(
+                    db,
+                    tx,
+                    &skipped,
+                    space_query(rows::SPACE_SUCCESSORS, address)?,
+                )
+                .await
+            },
             self.read_rows(db, tx, &skipped, members_query),
-        )?;
+            async {
+                if early_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                self.read_public_many(db, tx, &account_skipped, &early_ids)
+                    .await
+            },
+        );
+        let ((successors, _), (members, _)) = (successors?, members?);
+        let early_accounts = early_accounts?;
         let mut ledger = if all_members {
             SpaceLedger::whole_space(address.clone(), Position(through))
         } else {
@@ -313,11 +345,20 @@ impl E2eeClient {
         } else if all_members {
             named.extend(ledger.member_accounts());
         }
-        let named_ids: Vec<_> = named.iter().cloned().collect();
-        let account_skipped = Cell::new(0);
-        let mut accounts = self
-            .read_public_many(db, tx, &account_skipped, &named_ids)
-            .await?;
+        let later: Vec<_> = named.difference(&early).cloned().collect();
+        let mut by_id: BTreeMap<String, PublicAccountLedger> =
+            early_ids.into_iter().zip(early_accounts).collect();
+        if !later.is_empty() {
+            let read = self
+                .read_public_many(db, tx, &account_skipped, &later)
+                .await?;
+            by_id.extend(later.into_iter().zip(read));
+        }
+        // In the order of `named`, as one read of them all gives them.
+        let mut accounts: Vec<PublicAccountLedger> = named
+            .iter()
+            .map(|id| by_id.remove(id).expect("every named account was read"))
+            .collect();
         self.observe_stage(db);
         let directory = AccountDirectory::new(
             &accounts,
@@ -1300,6 +1341,12 @@ impl E2eeClient {
             self.shared.report(report);
         }
         self.shared.flush(Vec::new());
+    }
+
+    /// Whether one of the app's reads that wait for the server is in flight
+    /// ([`crate::waiting`]).
+    pub(crate) fn waiting_reads_in_flight(&self) -> bool {
+        self.shared.waiting_reads.get() > 0
     }
 
     /// Whether a read that left rows out is due to be settled: online, and

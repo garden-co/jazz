@@ -16,6 +16,8 @@
 //! reported `stale-space`. A provider failure is always an error, never an
 //! unreadable cell, and no other candidate key is tried after it.
 
+use std::collections::BTreeMap;
+
 use zeroize::Zeroizing;
 
 use crate::agility::StreamWriter;
@@ -29,7 +31,7 @@ use crate::registry::{Registry, Suite};
 
 use super::super::error::ProtocolError;
 use super::super::records::space::SpaceAddress;
-use super::held::{HeldKeys, HeldSpace, WriteKey};
+use super::held::{HeldKeys, HeldSpace, KeyMark, WriteKey};
 use super::{ContentError, ContentResult, DataError, EncryptedColumn, RowTarget};
 
 /// The length of the shortest stored cell record (header plus 47 payload
@@ -256,15 +258,15 @@ type Attempt = Result<(Zeroizing<Vec<u8>>, usize), DataError>;
 /// Tries each candidate key in turn: the first that authenticates wins; an
 /// unrouted mechanism is the same for every key and ends the search.
 /// `None` when there is no candidate.
-fn try_keys(
+fn try_keys<'k>(
     registry: &Registry,
-    candidates: &[(&HeldSpace, &[u8; 32])],
+    candidates: impl IntoIterator<Item = (&'k HeldSpace, &'k [u8; 32])>,
     row: &RowTarget<'_>,
     column: &EncryptedColumn<'_>,
     record: &StoredRecord<'_>,
 ) -> ContentResult<Option<Attempt>> {
     let mut outcome = None;
-    for (index, (space, key)) in candidates.iter().enumerate() {
+    for (index, (space, key)) in candidates.into_iter().enumerate() {
         let target = row.in_space(space.address());
         match decrypt_with(registry, key, &target, column, record)? {
             Ok(value) => return Ok(Some(Ok((value, index)))),
@@ -309,6 +311,75 @@ pub fn open_cell(
     column: &EncryptedColumn<'_>,
     stored: &[u8],
 ) -> ContentResult<Opened> {
+    open_cell_with(&mut KeyLookups::new(held), registry, row, column, stored)
+}
+
+/// The held keys of each epoch and address a read has looked up
+/// ([`HeldKeys::keys_of`]), so that the cells of one read do not search the
+/// held keys again for every cell. It borrows the held keys, which cannot
+/// change while it lives, so a remembered lookup is what a new one would
+/// return.
+pub struct KeyLookups<'k> {
+    held: &'k HeldKeys,
+    found: BTreeMap<SpaceAddress, BTreeMap<String, Lookup<'k>>>,
+}
+
+/// What one address and epoch's lookup found.
+struct Lookup<'k> {
+    /// The held keys of the epoch, each with whether it decides a cell.
+    own: Vec<(&'k HeldSpace, &'k [u8; 32], bool)>,
+    /// Whether a root of the address holds the epoch's key marked refused.
+    refused: bool,
+}
+
+impl<'k> KeyLookups<'k> {
+    pub fn new(held: &'k HeldKeys) -> Self {
+        Self {
+            held,
+            found: BTreeMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, address: &SpaceAddress, epoch_id: &str) -> &Lookup<'k> {
+        let held = self.held;
+        if !self
+            .found
+            .get(address)
+            .is_some_and(|epochs| epochs.contains_key(epoch_id))
+        {
+            let lookup = Lookup {
+                own: held.keys_of(address, epoch_id),
+                refused: held.roots_of(address).into_iter().any(|space| {
+                    space
+                        .depth_of(epoch_id)
+                        .is_some_and(|depth| space.mark(depth) == Some(&KeyMark::Refused))
+                }),
+            };
+            self.found
+                .entry(address.clone())
+                .or_default()
+                .insert(epoch_id.to_owned(), lookup);
+        }
+        &self.found[address][epoch_id]
+    }
+
+    /// Whether a root of `address` holds the key of `epoch_id` marked
+    /// refused: a cell that opened under it is one this device sealed under
+    /// a creation that lost.
+    pub fn under_refused_key(&mut self, address: &SpaceAddress, epoch_id: &str) -> bool {
+        self.lookup(address, epoch_id).refused
+    }
+}
+
+/// [`open_cell`], with the held keys' lookups of earlier cells of the same
+/// read.
+pub fn open_cell_with(
+    lookups: &mut KeyLookups<'_>,
+    registry: &Registry,
+    row: &RowTarget<'_>,
+    column: &EncryptedColumn<'_>,
+    stored: &[u8],
+) -> ContentResult<Opened> {
     if let Some(opened) = classify_short(stored) {
         return Ok(opened);
     }
@@ -319,10 +390,11 @@ pub fn open_cell(
     if record.kind == RecordKind::Stream && !column.may_stream() {
         return Ok(Opened::Unreadable(DataError::UnsupportedFormat));
     }
+    let held = lookups.held;
     let epoch_id = record.epoch_id;
-    let own = held.keys_of(row.space, epoch_id);
-    let candidates: Vec<_> = own.iter().map(|(space, key, _)| (*space, *key)).collect();
-    match try_keys(registry, &candidates, row, column, &record)? {
+    let own = &lookups.lookup(row.space, epoch_id).own;
+    let candidates = own.iter().map(|(space, key, _)| (*space, *key));
+    match try_keys(registry, candidates, row, column, &record)? {
         Some(Ok((value, _))) => return Ok(Opened::Value(value)),
         Some(Err(code))
             if code == DataError::UnsupportedFormat || own.iter().any(|(_, _, own)| *own) =>
@@ -334,7 +406,7 @@ pub fn open_cell(
         Some(Err(_)) | None => {}
     }
     let elsewhere = held.keys_elsewhere(row.space, epoch_id);
-    if let Some(opened) = try_keys(registry, &elsewhere, row, column, &record)? {
+    if let Some(opened) = try_keys(registry, elsewhere.iter().copied(), row, column, &record)? {
         match opened {
             Ok((value, index)) => {
                 let space = elsewhere[index].0.address().clone();

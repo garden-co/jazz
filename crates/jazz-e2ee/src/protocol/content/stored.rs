@@ -527,7 +527,10 @@ impl LineageRecord {
         let mut reader = Reader::new(bytes);
         let record = Self::read(&mut reader).ok()?;
         let length = reader.position();
-        (record.encode().ok()? == bytes[..length]).then_some((record, length))
+        record
+            .borrowed(true)
+            .encodes_as(&bytes[..length])
+            .then_some((record, length))
     }
 
     /// The fields of a record, from the start of `reader`'s bytes.
@@ -771,6 +774,28 @@ pub(super) fn encode_verified_document(
 
 pub(super) type DocumentVerification = (u64, [u8; 32]);
 
+/// A stored document's bytes, matched from the start against the pieces of
+/// its canonical form.
+struct Envelope<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Envelope<'_> {
+    /// The next bytes are `piece`: a piece cut from these very bytes at
+    /// this position is them without comparing.
+    fn expect(&mut self, piece: &[u8]) -> Result<(), UnrecognisedDocument> {
+        let rest = &self.bytes[self.at..];
+        if !(std::ptr::eq(rest.as_ptr(), piece.as_ptr()) && piece.len() <= rest.len()
+            || rest.starts_with(piece))
+        {
+            return Err(UnrecognisedDocument);
+        }
+        self.at += piece.len();
+        Ok(())
+    }
+}
+
 /// Returns the canonical body without its final brace, the bytes covered by
 /// the device authenticator together with the verified depth.
 pub(super) fn decode_stored_document(
@@ -821,35 +846,29 @@ fn decode_stored_document_with(
     }
     let revision = revision.as_number().map_err(|_| UnrecognisedDocument)?;
     let keys = canonical::parse_array_parts(keys).map_err(|_| UnrecognisedDocument)?;
-    // The envelope as the store writes it, around the records as stored.
-    let mut envelope = Vec::with_capacity(bytes.len());
-    envelope.extend_from_slice(b"{\"format\":");
-    envelope.extend(
-        Value::string(DOCUMENT_FORMAT)
-            .encode()
-            .map_err(|_| UnrecognisedDocument)?,
-    );
-    envelope.extend_from_slice(b",\"keys\":[");
+    // The bytes must be the envelope as the store writes it, around the
+    // records as stored: checked in place, piece by piece.
+    let mut envelope = Envelope { bytes, at: 0 };
+    let encoded = |value: Value| value.encode().map_err(|_| UnrecognisedDocument);
+    envelope.expect(b"{\"format\":")?;
+    envelope.expect(&encoded(Value::string(DOCUMENT_FORMAT))?)?;
+    envelope.expect(b",\"keys\":[")?;
     for (index, key) in keys.iter().enumerate() {
         if index > 0 {
-            envelope.push(b',');
+            envelope.expect(b",")?;
         }
-        envelope.extend_from_slice(key);
+        envelope.expect(key)?;
     }
-    envelope.extend_from_slice(b"],\"lineage\":");
-    envelope.extend_from_slice(lineage);
-    envelope.extend_from_slice(b",\"revision\":");
-    envelope.extend(
-        Value::Number(revision)
-            .encode()
-            .map_err(|_| UnrecognisedDocument)?,
-    );
-    let body_len = envelope.len();
+    envelope.expect(b"],\"lineage\":")?;
+    envelope.expect(lineage)?;
+    envelope.expect(b",\"revision\":")?;
+    envelope.expect(&encoded(Value::Number(revision))?)?;
+    let body_len = envelope.at;
     let verification = match rest {
         [] => None,
         [(name, Some(value), raw)] if name == "verification" => {
-            envelope.extend_from_slice(b",\"verification\":");
-            envelope.extend_from_slice(raw);
+            envelope.expect(b",\"verification\":")?;
+            envelope.expect(raw)?;
             (value.encode().ok().as_deref() == Some(*raw))
                 .then_some(value)
                 .and_then(|value| {
@@ -864,8 +883,8 @@ fn decode_stored_document_with(
         }
         _ => return Err(UnrecognisedDocument),
     };
-    envelope.push(b'}');
-    if envelope != bytes {
+    envelope.expect(b"}")?;
+    if envelope.at != bytes.len() {
         return Err(UnrecognisedDocument);
     }
     Ok((

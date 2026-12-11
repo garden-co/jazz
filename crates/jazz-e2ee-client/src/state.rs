@@ -1094,6 +1094,10 @@ pub(crate) struct Shared {
     /// that holds it), until each settle ends: a waiting read whose rows
     /// they are waits for them rather than fetch again.
     pub(crate) settling: RefCell<Vec<Missing>>,
+    /// The app's reads that wait for the server, in flight now
+    /// ([`crate::waiting`]): the session's background pass yields to them
+    /// as it does to the reads the runtime settles.
+    pub(crate) waiting_reads: std::cell::Cell<usize>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1175,6 +1179,7 @@ impl Shared {
             creations: Default::default(),
             missing: Default::default(),
             settling: Default::default(),
+            waiting_reads: Default::default(),
             settle_backoff: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),

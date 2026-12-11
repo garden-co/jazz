@@ -640,6 +640,7 @@ impl E2eeClient {
     ///
     /// Needs the authority: every read is a ledger read.
     pub async fn ensure_account(&self, db: &Db) -> Result<AccountStatus, ClientError> {
+        self.awaiting_read.borrow_mut().take();
         let mut reenrolled = false;
         for _ in 0..ATTEMPTS {
             self.ensure_open()?;
@@ -741,6 +742,8 @@ impl E2eeClient {
         let floor = state.floor(through, Some(&device.id));
         if !state.is_active(&device.id) {
             self.advance_floor(&self.shared.account_id, &floor).await?;
+            drop(replay);
+            *self.awaiting_read.borrow_mut() = Some(Rc::new(read));
             return Ok(Step::Done(AccountStatus::AwaitingApproval));
         }
         let evidence = verify_private(&replay, &state, &read.private)?;
@@ -865,10 +868,7 @@ impl E2eeClient {
     /// disconnected, nothing is written, as an account write waits for the
     /// authority in any case.
     pub(crate) fn check_stage(&self, db: &Db) -> Result<(), jazz::db::Error> {
-        if db.encryption_stages().is_none()
-            && !db.is_authority()
-            && db.upstream_sends_encryption_stage() != Some(false)
-        {
+        if self.stage_awaited(db) {
             return Err(jazz::db::Error::new(
                 ErrorCode::NotObserved,
                 "the core's encryption stage has not arrived yet",
@@ -882,6 +882,24 @@ impl E2eeClient {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a write would be refused now for want of the core's
+    /// encryption stage, which the link may still send: the `not-observed`
+    /// case of [`Self::check_stage`].
+    pub(crate) fn stage_awaited(&self, db: &Db) -> bool {
+        db.encryption_stages().is_none()
+            && !db.is_authority()
+            && db.upstream_sends_encryption_stage() != Some(false)
+    }
+
+    /// Whether this device ever verified its account on this store (it
+    /// stores a floor when it does): one that never did writes its request
+    /// in its first verification. A floor record that was skipped (damaged,
+    /// failing its checks, or of a format this runtime does not read) still
+    /// shows a verification ran, so it counts.
+    pub(crate) async fn verified_before(&self) -> bool {
+        self.has_floor_record(&self.shared.account_id).await
     }
 
     /// The stricter stages the core lowered [`Self::classical_keys`] from.
@@ -1184,6 +1202,7 @@ impl E2eeClient {
         ) {
             *self.account.borrow_mut() = None;
             *self.verified_read.borrow_mut() = None;
+            *self.awaiting_read.borrow_mut() = None;
         }
         error
     }

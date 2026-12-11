@@ -2750,6 +2750,367 @@ fn a_recovery_handed_over_before_the_first_verification_runs_on_it() {
     });
 }
 
+/// Contract: the recovery handed over at start runs on the read its
+/// verification found the device awaiting approval in, rather than reading
+/// the account again: the same checks on the read a read of its own made
+/// right after would return. Lena's new device starts with her account
+/// secret, and the account's history is read once per verification pass
+/// (request, awaiting approval, active after the recovery's write).
+///
+/// ```text
+/// loop ──read──► no request ──publish request──►
+/// loop ──read──► awaiting-approval ──recover on that read──► publish recovery
+/// loop ──read──► active
+/// ```
+#[test]
+fn a_recovery_at_start_runs_on_the_read_its_verification_made() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, client, db, _link) = unstarted_runtime(second);
+        client.take_public_account_reads();
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(
+            client.take_public_account_reads(),
+            3,
+            "one read per verification, none of the recovery's own"
+        );
+    });
+}
+
+/// Contract: a new device's first verification waits, a little while, for
+/// the core's encryption stage its link may still send, so the stage does
+/// not arrive during the account read the request is written on (the write
+/// would be a conflict and the account read again). Lena's new device has
+/// the catalogue and the account's identities already, and is now behind a
+/// worker, on a link that negotiated the stage; the worker links to the
+/// core, and so gets the stage, a few turns into the loop. Her device's
+/// account is read once per verification pass, as when the stage was there
+/// from the start.
+///
+/// ```text
+/// lena's new device ──link (stage negotiated)──► worker (not linked yet)
+/// loop ──waits──► worker ──link──► core ──► stage reaches the device
+/// loop ──read──► no request ──publish request──►
+/// loop ──read──► awaiting-approval ──recover on that read──► publish recovery
+/// loop ──read──► active
+/// ```
+#[test]
+fn a_new_devices_first_verification_waits_for_the_stage_its_link_will_send() {
+    use jazz_e2ee_client::host::{RecoverySecret, bridge::JsStore, runtime};
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4e; 32]);
+        let (first, _) = lena_device(&server, 0x4e, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (lena, identity) = device_account(0x4e);
+        let client = Rc::new(open_account(
+            memory(),
+            lena,
+            EncryptionSettings::default(),
+            Some(identity),
+        ));
+        // A worker between the device and the core, as in a browser, not
+        // linked to the core yet: it has no stage to pass on.
+        let settings = EncryptionSettings::default();
+        let worker = block_on(Db::open(
+            jazz::db::DbConfig::new(
+                secure_schema_with(&settings),
+                jazz::db::DbIdentity {
+                    node: jazz::ids::NodeUuid::from_bytes([7; 16]),
+                    author: lena,
+                },
+            )
+            .with_e2ee(jazz_e2ee_client::KeylessHooks::hooks(declarations_with(
+                settings.clone(),
+            ))),
+        ))
+        .unwrap();
+        let db = Rc::new(
+            block_on(Db::open(
+                jazz::db::DbConfig::new(
+                    secure_schema_with(&settings),
+                    jazz::db::DbIdentity {
+                        node: jazz::ids::NodeUuid::from_bytes([2; 16]),
+                        author: lena,
+                    },
+                )
+                .with_e2ee(client.hooks()),
+            ))
+            .unwrap(),
+        );
+        // What the device read before, as a page that synced the catalogue
+        // and the account's identities already has.
+        {
+            let _earlier = link_as(&db, &server, lena);
+            pump(&server, &db);
+            assert!(
+                block_on(client.prepare(&db)).unwrap(),
+                "identities after one sync"
+            );
+        }
+        let (_link, _) = link_with_features(
+            &db,
+            &worker,
+            lena,
+            None,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        );
+        pump(&worker, &db);
+        assert_eq!(db.upstream_sends_encryption_stage(), Some(true));
+        assert_eq!(db.encryption_stage(), None);
+        let runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            Rc::clone(&db),
+        );
+        client.take_public_account_reads();
+        let mut call = runtime.call(
+            "recoveryAtStart".to_owned(),
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        );
+        let mut turns = 0;
+        let mut worker_link = None;
+        let answer = drive(
+            &server,
+            &[&db, &worker, &first.db],
+            std::future::poll_fn(|context| {
+                turns += 1;
+                if turns == 4 {
+                    worker_link = Some(link_with_features(
+                        &worker,
+                        &server,
+                        lena,
+                        None,
+                        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+                    ));
+                }
+                let answer = call.as_mut().poll(context);
+                runtime.drive();
+                answer
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(
+            client.take_public_account_reads(),
+            3,
+            "one read per verification: none lost to the stage arriving during it"
+        );
+    });
+}
+
+/// Lena's new device, behind a worker that has no stage to pass on yet (its
+/// link negotiated the stage), with `floor_record` in its store as its own
+/// account's floor, starts verifying. Returns whether the loop, over a
+/// bounded number of turns, was ever at its wait for the stage, and the
+/// public account reads it made. Turns, not time: the stage never comes.
+fn first_verification_stage_wait(seed: u8, floor_record: Option<&[u8]>) -> (bool, usize) {
+    use jazz_e2ee_client::host::{RecoverySecret, bridge::JsStore, runtime};
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let secret = RecoverySecret::from_bytes([seed; 32]);
+    let (first, _) = lena_device(&server, seed, 1);
+    drive(
+        &server,
+        &[&first.db],
+        first.client.start_device_account(&first.db, &secret),
+    )
+    .unwrap();
+    let (lena, identity) = device_account(seed);
+    let store = MemoryStore::new();
+    if let Some(bytes) = floor_record {
+        let scope = format!(
+            r#"["{}","{ENVIRONMENT}","{}"]"#,
+            app_id().as_object_id().uuid(),
+            account_id(lena)
+        );
+        store.overwrite(
+            &scope,
+            &format!("floor-{}", account_id(lena)),
+            bytes.to_vec(),
+        );
+    }
+    let client = Rc::new(open_account(
+        Rc::new(store),
+        lena,
+        EncryptionSettings::default(),
+        Some(identity),
+    ));
+    assert_eq!(block_on(client.floor(&account_id(lena))), None);
+    assert_eq!(
+        block_on(client.has_floor_record(&account_id(lena))),
+        floor_record.is_some(),
+        "the record is in the store's scope, and skipped"
+    );
+    let settings = EncryptionSettings::default();
+    let worker = block_on(Db::open(
+        jazz::db::DbConfig::new(
+            secure_schema_with(&settings),
+            jazz::db::DbIdentity {
+                node: jazz::ids::NodeUuid::from_bytes([7; 16]),
+                author: lena,
+            },
+        )
+        .with_e2ee(jazz_e2ee_client::KeylessHooks::hooks(declarations_with(
+            settings.clone(),
+        ))),
+    ))
+    .unwrap();
+    let db = Rc::new(
+        block_on(Db::open(
+            jazz::db::DbConfig::new(
+                secure_schema_with(&settings),
+                jazz::db::DbIdentity {
+                    node: jazz::ids::NodeUuid::from_bytes([2; 16]),
+                    author: lena,
+                },
+            )
+            .with_e2ee(client.hooks()),
+        ))
+        .unwrap(),
+    );
+    {
+        let _earlier = link_as(&db, &server, lena);
+        pump(&server, &db);
+        assert!(block_on(client.prepare(&db)).unwrap());
+    }
+    let (_link, _) = link_with_features(
+        &db,
+        &worker,
+        lena,
+        None,
+        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&worker, &db);
+    assert_eq!(db.encryption_stage(), None);
+    let runtime = runtime::Encryption::new(
+        runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        Rc::clone(&db),
+    );
+    client.take_public_account_reads();
+    let mut call = runtime.call(
+        "recoveryAtStart".to_owned(),
+        serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+    );
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut waited = false;
+    for _ in 0..20 {
+        let _ = call.as_mut().poll(&mut context);
+        runtime.drive();
+        waited |= runtime.state()["stage"] == "waiting for the core's encryption stage";
+        for node in [&*db, &worker, &first.db, &server] {
+            block_on(node.tick()).unwrap();
+        }
+    }
+    (waited, client.take_public_account_reads())
+}
+
+/// Contract: a store with a floor record of the device's own account, even
+/// one skipped at open (here one that is not a floor record at all), was
+/// verified on before, so its first verification does not wait for the
+/// stage: it reads the account at once. A store without one waits.
+#[test]
+fn a_skipped_floor_record_spares_the_first_verification_its_wait_for_the_stage() {
+    within(|| {
+        let (waited, reads) = first_verification_stage_wait(0x5a, Some(b"not a floor"));
+        assert!(
+            !waited,
+            "a store verified on before does not wait for the stage"
+        );
+        assert!(reads > 0, "it reads the account at once");
+        let (waited, _) = first_verification_stage_wait(0x5b, None);
+        assert!(waited, "a store never verified on waits for the stage");
+    });
+}
+
+/// Contract: only the recovery that runs right after a verification takes
+/// that verification's read. Lena's new device verifies awaiting approval;
+/// her first device then approves it; an explicit recovery afterwards reads
+/// the account again, finds the device's proof published and answers
+/// `ApprovalAnswered`, as before, rather than recovering on the read from
+/// before the approval (which shows no proof, and would enrol the device
+/// again).
+///
+/// ```text
+/// lena's new device ──start──► awaiting-approval
+/// lena's first device ──challenge──► new device ──proof──► approval
+/// lena's new device ──recover (secret)──► reads again ──► approval answered
+/// ```
+#[test]
+fn a_recovery_after_an_approval_elsewhere_reads_the_account_again() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        assert_eq!(
+            drive(
+                &server,
+                &[&second.db, &first.db],
+                second.client.start_device_account(&second.db, &secret),
+            )
+            .unwrap(),
+            AccountStatus::AwaitingApproval
+        );
+        let enrolled = second.id();
+        approve(&server, &first, &second);
+        let outcome = drive(
+            &server,
+            &[&second.db, &first.db],
+            second.client.recover_device(&second.db, &secret),
+        );
+        assert!(
+            matches!(outcome, Err(ClientError::ApprovalAnswered)),
+            "{outcome:?}"
+        );
+        assert_eq!(second.id(), enrolled, "not enrolled again");
+    });
+}
+
 /// Contract: a recovery handed over and then withdrawn before the loop
 /// verified (`recoveryWithdraw`, as a caller whose deadline passed does)
 /// never runs: the device stays awaiting approval, and the handed call
@@ -4790,13 +5151,13 @@ fn first_load(
 }
 
 /// Alice's approved second device fetches all account and space evidence
-/// in eight authority round trips before opening the first note.
+/// in seven authority round trips before opening the first note.
 #[test]
-fn approved_device_first_load_takes_eight_authority_waves() {
+fn approved_device_first_load_takes_seven_authority_waves() {
     approved_reader_test(|server, second, space, wire, _| {
         let waves = first_load(server, second, space, wire);
         let widths: Vec<_> = waves.iter().map(Vec::len).collect();
-        assert_eq!(widths, [1, 14, 1, 1, 2, 7, 1, 1]);
+        assert_eq!(widths, [1, 14, 1, 1, 9, 1, 1]);
     });
 }
 

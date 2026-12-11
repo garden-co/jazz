@@ -137,6 +137,27 @@ export interface BrowserWorkerConnectionContext<RuntimeConfig extends DbConfig =
   onNewerBuild?: () => void;
 }
 
+/**
+ * A connection to the browser worker started before the page's runtime
+ * existed: the worker admitted the tab and opens the store and its link
+ * meanwhile. The connection manager adopts it for its client, or shuts it
+ * down.
+ */
+export interface EarlyBrowserWorkerConnection<RuntimeConfig extends DbConfig = DbConfig> {
+  /** The runtime schema it connected for (`getRuntimeSchemaCacheKey`). */
+  readonly schemaKey: string;
+  /**
+   * The connection, for `context`'s client, when that client would connect
+   * with exactly the request this one sent; otherwise `undefined`, and this
+   * one is shut down. Adopted or refused once.
+   */
+  adopt(
+    context: BrowserWorkerConnectionContext<RuntimeConfig>,
+  ): BrowserWorkerConnection | undefined;
+  /** Shut it down, unless adopted. */
+  shutdown(): Promise<void>;
+}
+
 export interface BrowserFollowerConnectionContext<RuntimeConfig extends DbConfig = DbConfig> {
   config: RuntimeConfig;
   client: JazzClient;
@@ -243,6 +264,17 @@ export abstract class RuntimeSource<RuntimeConfig extends DbConfig = DbConfig> {
     _context: BrowserWorkerConnectionContext<RuntimeConfig>,
   ): BrowserWorkerConnection {
     throw new Error("Db runtime source does not support browser worker connections");
+  }
+
+  /**
+   * Connect to the browser worker for `schema` before this page's runtime
+   * exists, if this source can (see {@link EarlyBrowserWorkerConnection}).
+   */
+  startBrowserWorkerConnection(
+    _config: RuntimeConfig,
+    _schema: WasmSchema,
+  ): EarlyBrowserWorkerConnection<RuntimeConfig> | undefined {
+    return undefined;
   }
 
   createBrowserFollowerConnection(
