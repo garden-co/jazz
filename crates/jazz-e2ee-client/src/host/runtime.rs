@@ -1620,6 +1620,7 @@ async fn main_loop(this: Rc<Encryption>) {
     // A verification that failed for a reason that may pass (the server is
     // out of reach, the store failed) is tried again, later each time. A
     // protocol refusal is reported and waits for the account to change.
+    // On the runtime clock, which a test may hold and step.
     let mut backoff = RETRY_FIRST;
     let mut retry_at: Option<web_time::Instant> = None;
     // A completion of another device's removal request that failed is tried
@@ -1689,7 +1690,7 @@ async fn main_loop(this: Rc<Encryption>) {
         if reconnect && let Some(queue) = background.as_mut() {
             queue.connected();
         }
-        if retry_at.is_some_and(|at| web_time::Instant::now() >= at) {
+        if retry_at.is_some_and(|at| client.shared.now() >= at) {
             retry_at = None;
             verify = true;
         }
@@ -1837,7 +1838,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         if retried.is_empty() {
                             removal_backoff = RETRY_FIRST;
                         } else {
-                            let at = web_time::Instant::now() + removal_backoff;
+                            let at = client.shared.now() + removal_backoff;
                             retry_at = Some(retry_at.map_or(at, |due| due.min(at)));
                             removal_backoff = (removal_backoff * 2).min(RETRY_LAST);
                         }
@@ -1846,7 +1847,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 Ok(None) => {
                     let native = this.native.as_ref().expect("only native recovery can wait");
                     *native.result.borrow_mut() = Verification::AwaitingRecovery;
-                    retry_at = Some(web_time::Instant::now() + backoff);
+                    retry_at = Some(client.shared.now() + backoff);
                     backoff = (backoff * 2).min(RETRY_LAST);
                 }
                 Err(error) => {
@@ -1862,7 +1863,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         may_pass_later(&error)
                     };
                     if retry {
-                        retry_at = Some(web_time::Instant::now() + backoff);
+                        retry_at = Some(client.shared.now() + backoff);
                         backoff = (backoff * 2).min(RETRY_LAST);
                     } else if this.native.is_some() {
                         retry_at = None;
