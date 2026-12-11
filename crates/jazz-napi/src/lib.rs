@@ -3581,6 +3581,67 @@ impl NapiDb {
         Ok(())
     }
 
+    /// Keep `columns` of every row `query` (a postcard client query, as for
+    /// `subscribe`) matches offline; the keep's id. Only this store is
+    /// written: the fetching happens on later ticks.
+    #[napi(js_name = "keepOfflineQuery")]
+    pub fn keep_offline_query(&self, query: Uint8Array, columns: Vec<String>) -> js::Result<i64> {
+        let id = block_on(
+            self.binding()?
+                .keep_offline_query(&query, columns)
+                .map_err(host_error)?,
+        )
+        .map_err(host_error)?;
+        Ok(id)
+    }
+
+    /// Keep `columns` of row `row` (its id's 16 bytes) offline; the keep's
+    /// id.
+    #[napi(js_name = "keepOffline")]
+    pub fn keep_offline(
+        &self,
+        table: String,
+        row: Uint8Array,
+        columns: Vec<String>,
+    ) -> js::Result<i64> {
+        let id = block_on(
+            self.binding()?
+                .keep_offline(table, &row, columns)
+                .map_err(host_error)?,
+        )
+        .map_err(host_error)?;
+        Ok(id)
+    }
+
+    /// Stop keeping `id` offline.
+    #[napi(js_name = "releaseOffline")]
+    pub fn release_offline(&self, id: i64) -> js::Result<()> {
+        block_on(self.binding()?.release_offline(id)).map_err(host_error)?;
+        Ok(())
+    }
+
+    /// How much of keep `id`'s values this replica holds:
+    /// `{ totalBytes, doneBytes, state }`, or `null` when it is not kept.
+    #[napi(js_name = "keptProgress")]
+    pub fn kept_progress(&self, id: i64) -> js::Result<JsonValue> {
+        let progress = block_on(self.binding()?.kept_progress(id)).map_err(host_error)?;
+        serde_json::to_value(progress)
+            .map_err(|error| napi::Error::from_reason(error.to_string()).into())
+    }
+
+    /// What is kept offline: `[{ id, table, columns }]`.
+    #[napi(js_name = "keptOffline")]
+    pub fn kept_offline(&self) -> js::Result<JsonValue> {
+        let kept = block_on(self.binding()?.kept_offline()).map_err(host_error)?;
+        Ok(JsonValue::Array(
+            kept.into_iter()
+                .map(|(id, table, columns)| {
+                    serde_json::json!({ "id": id, "table": table, "columns": columns })
+                })
+                .collect(),
+        ))
+    }
+
     /// Ids of `table`'s rows with a write the server has neither accepted
     /// nor refused yet (recovered ones included), sorted.
     #[napi(js_name = "pendingUploadRows")]

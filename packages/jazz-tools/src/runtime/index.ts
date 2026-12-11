@@ -72,6 +72,7 @@ export {
   type UpdateEditOptions,
   type DeleteOptions,
   type TableProxy,
+  type KeptOffline,
 } from "./db.js";
 export type { AccountDbConfig as DbConfig } from "../accounts/context.js";
 export type { ClientMigrations } from "./client-migrations.js";

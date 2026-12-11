@@ -235,6 +235,15 @@ export interface Runtime {
    */
   watchDownload?(table: string, id: string, column: string): () => void;
   /**
+   * @internal Keep `columns` of every row the query (JSON, as for
+   * `createSubscription`) matches offline; resolves to the keep's id.
+   */
+  keepOffline?(queryJson: string, columns: string[]): Promise<number>;
+  /** @internal Stop keeping `id` offline. */
+  releaseOffline?(id: number): Promise<void>;
+  /** @internal How much of keep `id`'s values this replica holds; `null` when not kept. */
+  keptProgress?(id: number): Promise<TransferProgress | null>;
+  /**
    * @internal Ids of `table`'s rows with a write the server has not decided
    * yet, sorted; `null` when this runtime cannot tell.
    */
@@ -2808,6 +2817,24 @@ export class JazzClient {
   /** @internal Connection managers use this to attach native peer transports. */
   getRuntime(): Runtime {
     return this.runtime;
+  }
+
+  /** @internal Keep `columns` of every row `query` matches offline; see {@link Db.keepOffline}. */
+  async keepOffline(query: string, columns: readonly string[]): Promise<number> {
+    if (!this.runtime.keepOffline) {
+      throw new Error("this runtime cannot keep values offline");
+    }
+    return this.runtime.keepOffline(query, [...columns]);
+  }
+
+  /** @internal Stop keeping `id` offline. */
+  async releaseOffline(id: number): Promise<void> {
+    await this.runtime.releaseOffline?.(id);
+  }
+
+  /** @internal How much of keep `id`'s values this replica holds. */
+  async keptProgress(id: number): Promise<TransferProgress | null> {
+    return (await this.runtime.keptProgress?.(id)) ?? null;
   }
 
   /** @internal How far a write's upload of large values has got. */

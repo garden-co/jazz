@@ -312,6 +312,26 @@ export declare class NapiDb {
   watchDownload(table: string, row: Uint8Array, column: string): number | null
   unwatchDownload(watch: number): void
   /**
+   * Keep `columns` of every row `query` (a postcard client query, as for
+   * `subscribe`) matches offline; the keep's id. Only this store is
+   * written: the fetching happens on later ticks.
+   */
+  keepOfflineQuery(query: Uint8Array, columns: Array<string>): number
+  /**
+   * Keep `columns` of row `row` (its id's 16 bytes) offline; the keep's
+   * id.
+   */
+  keepOffline(table: string, row: Uint8Array, columns: Array<string>): number
+  /** Stop keeping `id` offline. */
+  releaseOffline(id: number): void
+  /**
+   * How much of keep `id`'s values this replica holds:
+   * `{ totalBytes, doneBytes, state }`, or `null` when it is not kept.
+   */
+  keptProgress(id: number): JsonValue
+  /** What is kept offline: `[{ id, table, columns }]`. */
+  keptOffline(): JsonValue
+  /**
    * Ids of `table`'s rows with a write the server has neither accepted
    * nor refused yet (recovered ones included), sorted.
    */
