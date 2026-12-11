@@ -1,5 +1,5 @@
 //! Caller-free, deterministic authorization-support hydration state.
-#![allow(dead_code, missing_docs)]
+#![allow(missing_docs)]
 
 use crate::protocol::{AuthorizationScopeReceipt, AuthorizationSupportScopeKey, SubscriptionKey};
 use crate::query::{BindingId, ShapeId};

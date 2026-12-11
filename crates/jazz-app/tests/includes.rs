@@ -4,7 +4,6 @@
 #[path = "bindings/todos.rs"]
 mod bindings;
 
-#[allow(dead_code)]
 #[path = "bindings/tasks.rs"]
 mod task_bindings;
 

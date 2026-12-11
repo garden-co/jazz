@@ -64,7 +64,6 @@ fn main() {
     run(&config, true);
 }
 
-#[allow(dead_code)]
 pub fn smoke() {
     run(
         &Config {
