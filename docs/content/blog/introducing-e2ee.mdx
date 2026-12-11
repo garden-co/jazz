@@ -1,0 +1,195 @@
+---
+title: Jazz 2.0 - E2EE and Post Quantum readiness
+description: Post-quantum end-to-end encryption in Jazz 2.0, from device accounts to encrypted columns
+author: Joe Innes
+date: "2026-12-09"
+---
+
+This blog post introduces post-quantum device accounts and end-to-end encryption for Jazz 2.0. We're happy to answer questions on our [Discord](https://discord.gg/RN9UKh52be)!
+
+We shipped end-to-end encryption in Jazz 2.0 on 30 November as part of 2.0.0-beta.6. Two days later, a group of the largest technology companies published a [joint statement on the transition to post-quantum cryptography](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography), backing government guidance to move to NIST's post-quantum standards, and to move faster.
+
+We've been hard at work since then to make Jazz post-quantum by default. As of Jazz 2.0.0-beta.9, it is: a new app is post-quantum from its very first user. Existing apps have smooth upgrade paths; read on for more.
+
+This update is important even if you never enabled E2EE in beta.6 or later, as it impacts both end-to-end encryption _and_ device accounts of any age. We have introduced some changes to how device accounts work in order for us to be able to release a version of Jazz which is ready for the post-quantum world.
+
+# Device accounts, now post-quantum
+
+## How device accounts work
+
+A device account is a Jazz account whose key lives on the device. It works offline, and doesn't need a separate identity provider, which makes it the local-first way to allow guests to use your Jazz app: someone can use the app before they sign up, and keep everything they made when they do. Apps can also run on device accounts alone, without ever needing an external authentication method.
+
+In order to create a device account, each device generates a 256-bit secret. We use this to derive a key pair, and when the device first connects, it registers its public key with the Jazz server. Every time the device connects, it proves it holds the key, so the server knows that the connection is coming from someone who knows the original secret.
+
+## What we changed
+
+We worked hard to make sure that for most apps, _you don't have to do anything except update_. When you update, as your users sign in, their clients will automatically publish a post-quantum key, and your server will also use that to validate that your users are who they say they are.
+
+For a little more detail: until now, the proof your user was who they said they were was an Ed25519 signature. There is growing speculation that [OpenAI and Anthropic's brief statement about weaknesses](https://openai.com/index/joint-statement-recent-advances-cryptography/) they found in some of the cryptography that protects the internet refers to elliptic curve cryptography. Regardless of whether this speculation is accurate, the official guidance, from the NSA and CISA among others, is to move to post-quantum cryptography and to do it as soon as possible.
+
+So, from beta.9, the same secret your device uses to generate the Ed25519 key pair also derives a post-quantum signing key. We pair ML-DSA-65 with Ed25519, and a post-quantum signature only counts if both halves verify. The first time an updated client signs in, it publishes that key through your backend, and from then on it signs in with it. Every device associated with the account derives the same key from the same secret, so a second device, or one restoring the key, publishes the same key again and carries on. Browser, Node, React Native, Expo, Swift, Kotlin and Go clients all do this, and nothing changes in your app code.
+
+A new app doesn't need to set anything: its device accounts are post-quantum from the very first one. As an attack on Ed25519 is, for now, theoretical, any app that already has device accounts will continue to accept Ed25519-only signatures, and will use them to vouch for each account's post-quantum key as its clients upgrade automatically. `jazz.deviceAccounts.keyCounts()`, and the Inspector's Sessions page, tell you how many accounts have published PQ keys so far.
+
+## What's still to do
+
+For now, we're prioritising a smooth path for apps whose users already hold Ed25519 keys. That does leave a potential attack vector open. An existing app starts out accepting Ed25519-only sign-ins from every account, so your accounts are only as safe as Ed25519. This allows devices running older versions of Jazz to continue signing in while you update.
+
+In a future update, we'll stop accepting Ed25519-only sign-ins in phases. To begin with (`"unpublished-only"`), we will refuse Ed25519-only sign-ins from accounts which have already published a PQ key. This will mean that a device still running a version of Jazz before beta.9 can't sign in to an account that has already published from another device until it updates.
+
+The second stage (`"refuse"`) will be to refuse all Ed25519-only sign-ins. For accounts which have not published a PQ key yet, this will be a breaking change: nothing will be left to prove the key is theirs, so it can't sign in again from any client, updated or not. Its user will have to start a new device account, or sign in with your app's own sign-in, if they had linked their device account to it.
+
+We don't have a timeline for this yet, but upgrading to beta.9 today means more of your users will have published a post-quantum key by the time this happens. If a plausible break of Ed25519 is disclosed, we'll bring our plans forward. You'll still be able to opt out of the tighter default if you need to, and if you need to accelerate your own PQ deployment, the options are in [the docs](/docs/setup/auth/device-accounts#post-quantum-sign-in).
+
+# How E2EE works in Jazz 2.0
+
+## Jazz permissions govern access to ciphertext
+
+Controlling reads and writes of encrypted data is handled through Jazz's normal permissions model. E2EE layers on top of that, rather than replacing it.
+
+Encryption in Jazz 2.0 is organised around _spaces_. A space is a group of rows that share an encryption key, which means the same group of people can read all of them. For example, a space might hold all the `tasks` in a `project`. The `project` is the space. Every member of the project gets the project's key.
+
+Space members decrypt values using their own copy of the space's key. Each copy is sealed to the member's account, so only that account can unlock it, and any device the account has approved can use it.
+
+<E2eeKeyHierarchyDiagram />
+
+A device unseals its account key, the account unseals each space key, and the space key encrypts and decrypts the columns. The server only ever holds sealed keys and ciphertext.
+
+Jazz determines who can decrypt an encrypted row from the membership of its space. You can still write more complex permission rules (e.g. only the creator can read a `task` if its `status` is `draft`), but bear in mind that the space alone is the cryptographic boundary. If you need more control over who can decrypt a piece of data, create more spaces. Jazz warns you when a table's read rule is narrower than its space, so you can decide whether you're comfortable relying on permissions, or would rather move that data into a space of its own.
+
+When someone leaves or is removed, the space switches to a new key (known as _rotation_), either straight away if you call `rotate`, or before the next write by someone who can update the space. Content written after the switch is encrypted with the new key, so they can't read it.
+
+## Post-quantum from the first user
+
+Every key that crosses the network is protected with post-quantum cryptography:
+
+- Keys are sealed to devices and accounts with HPKE (RFC 9180) using X-Wing, which combines ML-KEM-768 with X25519. An attacker has to break both.
+- Signatures (approving devices, changing keys, creating and rotating spaces) use ML-DSA-65 paired with Ed25519, and only count if both halves verify.
+- Values are encrypted with XChaCha20-Poly1305, with a streaming construction (STREAM) for large ones such as files.
+- Hashing uses BLAKE2 and SHA-2.
+
+This matters most for "harvest now, decrypt later": someone who records today's traffic, or copies the server's data, and waits for a quantum computer or other vulnerability to open it. Because keys are delivered under X-Wing, the recording doesn't help them.
+
+Like device accounts, a new encrypted app is post-quantum from its first user: once its core accepts the first encrypted account, it seals new keys only to post-quantum keys and only accepts post-quantum signatures. An existing app keeps serving older clients until its setting is raised (see the upgrade guide below).
+
+## No homegrown cryptography
+
+Every building block above is standard, widely reviewed, and taken from well-established open-source Rust libraries. The protocol that puts them together (how keys are created, delivered, rotated and recovered) is our own. It's [written down in full](https://github.com/garden-co/jazz/blob/main/crates/jazz/SPEC/E2EE_PROTOCOL.md) in the Jazz repository, next to the code, so anyone can review it.
+
+## Built for crypto-agility
+
+Post-quantum support didn't need a new format, because E2EE in Jazz 2.0 was built to change algorithms from the start. Every encrypted value and every published key records which algorithm, and which version, produced it. Each role (encrypting content, wrapping and sealing keys, signing, equality tokens, large values) sits behind its own small interface, so a new algorithm arrives alongside the old one, and data written under either stays readable.
+
+X-Wing and ML-DSA-65 came in exactly that way, and the next algorithm will too. If you need one we don't ship, adding it takes a custom build, and there's [an example of how you could do this](https://github.com/garden-co/jazz/blob/main/crates/jazz-e2ee/examples/custom_mechanism.rs) to get you (or your agent) going.
+
+## Per-column opt-in
+
+You choose which columns to encrypt in your schema, so plaintext and encrypted data can sit side by side in the same table. Where users have access, Jazz encrypts and decrypts automatically, with no extra code.
+
+Plain columns keep everything Jazz 2.0 can do with them: indexes, ordering, ranges, and backend reads and writes. You can also choose to store an equality token next to an encrypted column, which allows exact-match filtering within a space at a small cost to privacy: the server can see which rows share the same value. As the server can't read what's in the column, any other operation on an encrypted column (ordering, ranges, aggregates) returns an error.
+
+## Performance by design
+
+The key lesson from classic Jazz was that the cryptography itself was always fast. What hurt was work that kept growing as history piled up. So, in Jazz 2.0, reads never replay signed history. The server checks permissions with its ordinary indexes. A device checks a space's key history once, when it first opens the space, and from then on decrypts each value with a key it already holds.
+
+We measured these costs carefully as we built, both in a native client and in the browser.
+
+Most of the cost of encryption is paid once: when an account first opens the app on a new device, and when that device first opens a space. For day-to-day use, encrypted data is nearly as fast as plaintext.
+
+Setting up new keys on a fresh device is the most expensive operation. It adds about 70 ms in a native client and about 0.5 s in the browser.
+
+After that, each new space the device loads has a small cost, paid once when the device first opens the space. This cost grows with the number of key changes, not with the amount of data. If a space's key has changed 10 times, this adds about 25 ms natively and about 105 ms in the browser. Each further key change adds about 0.4 ms natively and 0.8 ms in the browser.
+
+Everyday costs are small:
+
+- Reopening the app adds about 12 ms natively, and makes no noticeable difference in the browser (because loading keys runs in parallel with set up that a plaintext app would be doing anyway).
+- Under 0.5 ms for a query returning a single row. Additional rows add a tiny amount: a query that returns 200 rows costs about 1 ms more natively and 2 ms more in the browser.
+- Writes cost fractions of a millisecond more, between 0.02 and 0.3 ms.
+
+## Recovery and new devices
+
+Keys live only on your users' devices, so nobody else holds a copy of an account's keys: not us, and not your server. A new device starts out waiting for approval. The user approves it from a device they already use, after checking that both show the same six-digit code, or restores it with a recovery phrase or passkey (in the browser, for now). Until then, it can see plain data but not encrypted data. Device accounts need no separate recovery set-up: their secret is the recovery secret.
+
+Someone who loses every device and has no recovery key can't get their keys back. If your app allows it, they can reset the account, and other members' devices send the new device the keys of the spaces it still belongs to. Anything only they could read is gone for good.
+
+## Your backend
+
+Your backend can always read plain columns. Encrypted columns are client-only: your backend holds no keys. Its reads come back without encrypted columns, and it refuses writes to them. If your server needs to compute on some data, that data has to stay plain.
+
+## Limitations
+
+Because a key belongs to a space, the space is also the smallest thing encryption can protect: any member holding a space key can decrypt every value in it. Your read rules can still limit which rows each member is sent, and the server enforces them, but that's a permission check, not encryption.
+
+If you remove someone's access to a space, the server stops sending them that space's ciphertext. But if they still have a copy (cached on their device, for example), they may still be able to read it with keys they already hold. This is true of all end-to-end encryption, not just Jazz.
+
+Reading an encrypted table through a relation, joins and history reads of encrypted tables aren't supported yet, and encrypted columns are last-writer-wins only: a column with a merge strategy, such as collaborative text, can't be encrypted yet.
+
+## Getting started
+
+Encryption is opt-in per column, so you can start with one sensitive field. Here's a table with one encrypted column, `title`:
+
+```ts
+import { schema as s } from "jazz-tools";
+
+export const schema = s.defineSchema({
+  projects: s.table({
+    name: s.string(),
+    ownerId: s.uuid(),
+  }),
+  tasks: s.table(
+    {
+      projectId: s.uuid(),
+      title: s.string().encrypted(),
+    },
+    { project: s.rel("projects", "projectId") },
+    { space: "project" },
+  ),
+});
+```
+
+We also need to make sure that the user has the appropriate permissions using the `isMember` helper:
+
+```ts
+const { definePermissions, isMember, session } = schema;
+
+export const permissions = definePermissions({
+  projects: {
+    read: (project) => isMember("projects", project.id),
+    insert: { "$createdBy.account": session.user },
+    update: { ownerId: session.user },
+  },
+  tasks: {
+    read: (task) => isMember("projects", task.projectId),
+    insert: (task) => isMember("projects", task.projectId),
+  },
+});
+```
+
+Reading and writing look exactly as they would for a plain column:
+
+```ts
+await db.insert(app.tasks, { projectId, title: "Call the venue" });
+
+const latest = await db.all(app.tasks.where({ projectId }).orderBy("$createdAt", "desc").limit(10));
+```
+
+The full guide is in our docs: [Getting started with encryption](/docs/e2ee/getting-started).
+
+# Upgrading to beta.9
+
+For most apps, all you need to do is update your backends and clients (in that order: updated clients send post-quantum proofs, which only an updated backend can check).
+
+Your existing users keep working, including those still on older clients, and updated clients publish their post-quantum keys on their own. Future versions of Jazz will tighten the defaults for both device-account sign-ins and encryption keys, in phases like those described above, so you don't need to change any settings yourself.
+
+A few apps need one more step:
+
+- **If you pass an explicit list of allowed encryption mechanisms,** add `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1.
+- **If any clients connect straight to a core with a device account,** route them through `createJazz` or a Rust `Endpoint`, which publish their keys.
+
+If you'd rather not wait for the defaults, you can tighten the settings yourself, and rotate your spaces' keys so they're delivered under post-quantum keys too. [Devices and recovery](/docs/e2ee/devices-and-recovery#post-quantum-keys) and [Device accounts](/docs/setup/auth/device-accounts#post-quantum-sign-in) explain how, and the [changelog](/docs/changelog) lists everything else that changed since beta.6.
+
+# What's next
+
+Our next priority is encrypting collaborative text, so that columns with a merge strategy can be encrypted too.
+
+We'd love to hear what you build with it, and what you'd like to see next. Come and tell us on our [Discord](https://discord.gg/RN9UKh52be).
