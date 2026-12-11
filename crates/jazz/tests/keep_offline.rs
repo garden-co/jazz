@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, OfflineStatus, SyncMessage,
-    Transport, TransportError, UpdateOptions, block_on,
+    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, SyncMessage, TransferProgress,
+    TransferState, Transport, TransportError, UpdateOptions, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
@@ -141,8 +141,18 @@ fn insert(db: &Db, n: u8, bytes: Vec<u8>) {
     .unwrap();
 }
 
-fn status(db: &Db, n: u8) -> Option<OfflineStatus> {
-    block_on(db.offline_status("docs", row(n), "blob")).unwrap()
+/// The download progress of row `n`'s blob; `None` while the row is not
+/// held here.
+fn status(db: &Db, n: u8) -> Option<TransferProgress> {
+    match block_on(db.download_progress("docs", row(n), "blob")) {
+        Ok(progress) => progress,
+        Err(error) if error.code == ErrorCode::NotObserved => None,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+fn complete(progress: TransferProgress) -> bool {
+    progress.state == TransferState::Done && progress.done_bytes == progress.total_bytes
 }
 
 /// Read the whole value without ticking: it succeeds only if every node
@@ -163,7 +173,7 @@ fn a_kept_value_is_fetched_whole_without_a_read() {
     pump(&server, &alice);
 
     let got = status(&alice, 1).expect("the row arrived with the kept read");
-    assert!(got.complete(), "{got:?}");
+    assert!(complete(got), "{got:?}");
     assert_eq!(got.total_bytes, BIG as u64);
     let (held, _) = alice.large_value_nodes_for_test().unwrap();
     let (total, _) = server.large_value_nodes_for_test().unwrap();
@@ -192,7 +202,7 @@ fn a_new_version_of_a_kept_value_is_fetched_too() {
     insert(&server, 1, blob(1, BIG));
     block_on(alice.keep_offline("docs", row(1), &["blob"])).unwrap();
     pump(&server, &alice);
-    assert!(status(&alice, 1).unwrap().complete());
+    assert!(complete(status(&alice, 1).unwrap()));
 
     let next = blob(2, BIG + 4096);
     block_on(server.update(
@@ -206,7 +216,7 @@ fn a_new_version_of_a_kept_value_is_fetched_too() {
 
     let got = status(&alice, 1).unwrap();
     assert_eq!(got.total_bytes, next.len() as u64);
-    assert!(got.complete(), "{got:?}");
+    assert!(complete(got), "{got:?}");
     assert_eq!(read_whole(&alice, 1, next.len()).unwrap(), next);
 }
 
@@ -228,7 +238,7 @@ fn releasing_stops_fetching_and_keeps_what_was_fetched() {
     assert_eq!(kept[0].id, one);
     assert_eq!(kept[0].columns, vec!["blob".to_owned()]);
     assert!(!alice.kept_attached_for_test(two));
-    assert!(status(&alice, 1).unwrap().complete());
+    assert!(complete(status(&alice, 1).unwrap()));
     // Row 2 was released before any tick: nothing of it was asked for.
     assert_eq!(status(&alice, 2), None);
 
@@ -237,7 +247,7 @@ fn releasing_stops_fetching_and_keeps_what_was_fetched() {
     block_on(alice.release_offline(one)).unwrap();
     assert!(!alice.kept_attached_for_test(one));
     assert!(block_on(alice.kept_offline()).unwrap().is_empty());
-    assert!(status(&alice, 1).unwrap().complete());
+    assert!(complete(status(&alice, 1).unwrap()));
 }
 
 #[test]
@@ -251,17 +261,17 @@ fn a_kept_query_fetches_its_rows_and_rows_that_join_it() {
     let kept = block_on(alice.keep_offline_query(&alice.prepare_query(&query).unwrap(), &["blob"]))
         .unwrap();
     pump(&server, &alice);
-    assert!(status(&alice, 1).unwrap().complete());
-    assert!(status(&alice, 2).unwrap().complete());
-    let sum = block_on(alice.kept_status(kept)).unwrap().unwrap();
+    assert!(complete(status(&alice, 1).unwrap()));
+    assert!(complete(status(&alice, 2).unwrap()));
+    let sum = block_on(alice.kept_progress(kept)).unwrap().unwrap();
     assert_eq!(sum.total_bytes, (BIG + BIG / 2) as u64);
-    assert!(sum.complete(), "{sum:?}");
+    assert!(complete(sum), "{sum:?}");
 
     // A row that joins the query later is fetched too.
     let three = blob(3, BIG);
     insert(&server, 3, three.clone());
     pump(&server, &alice);
-    assert!(status(&alice, 3).unwrap().complete());
+    assert!(complete(status(&alice, 3).unwrap()));
     assert_eq!(read_whole(&alice, 3, BIG).unwrap(), three);
 
     // Once everything is here, ticks ask for nothing.
@@ -282,7 +292,7 @@ fn keeping_needs_at_least_one_column() {
 }
 
 #[test]
-fn offline_status_reports_partial_values() {
+fn download_progress_reports_partly_held_values() {
     let server = open(0, AuthorSubject::SYSTEM);
     let alice = open(1, user(1));
     let _log = connect(&server, &alice, user(1));
@@ -300,12 +310,12 @@ fn offline_status_reports_partial_values() {
     pump(&server, &alice);
     while stream.try_next_event().is_some() {}
     let none = status(&alice, 1).unwrap();
-    assert_eq!(none.local_bytes, 0, "{none:?}");
+    assert_eq!(none.done_bytes, 0, "{none:?}");
     let _ = block_on(alice.read_value_range("docs", row(1), "blob", 0..100));
     pump(&server, &alice);
     let some = status(&alice, 1).unwrap();
     assert!(
-        some.local_bytes > 0 && !some.complete(),
+        some.done_bytes > 0 && !complete(some),
         "a range read holds part of the value: {some:?}"
     );
 }
@@ -352,5 +362,5 @@ fn a_pin_survives_a_restart_and_resumes_fetching() {
     let _log = connect(&server, &alice, user(1));
     pump(&server, &alice);
     assert!(alice.kept_attached_for_test(kept[0].id));
-    assert!(status(&alice, 1).unwrap().complete());
+    assert!(complete(status(&alice, 1).unwrap()));
 }

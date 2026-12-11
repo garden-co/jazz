@@ -57,7 +57,7 @@ pub use fanout::{
 };
 #[path = "keep_offline.rs"]
 mod keep_offline;
-pub use keep_offline::{KeepId, Kept, OfflineStatus};
+pub use keep_offline::{KeepId, Kept};
 #[path = "large_ops.rs"]
 mod large_ops;
 pub(crate) use large_ops::byte_splices;

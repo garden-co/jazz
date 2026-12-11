@@ -2551,29 +2551,21 @@ pub(crate) async fn admit<Driver: SqlConnection + Send>(
 }
 
 /// The nodes of `value`'s tree this store lacks, found by walking down
-/// from its root through the nodes it holds, and how many of the tree's
-/// logical bytes lie under them (`None` when the root itself is absent:
-/// none of it is held). A node whose bytes moved to the chunk store is
-/// held, and only leaves move there, so the walk never reads one. Absent
-/// nodes under an absent node are found once it arrives.
+/// from its root through the nodes it holds. A node whose bytes moved to
+/// the chunk store is held, and only leaves move there, so the walk never
+/// reads one. Absent nodes under an absent node are found once it arrives.
 pub(crate) async fn absent_nodes<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     value: &LargeValueRef,
-) -> Result<(Vec<ChunkRequest>, Option<u64>), Error> {
-    let root = request_of(&value.root);
+) -> Result<Vec<ChunkRequest>, Error> {
     let mut absent = Vec::new();
-    let mut missing = 0u64;
-    let mut stack = vec![(root, None)];
+    let mut stack = vec![request_of(&value.root)];
     let mut seen = BTreeSet::new();
-    while let Some((request, length)) = stack.pop() {
+    while let Some(request) = stack.pop() {
         if !seen.insert(request.object_hash) {
             continue;
         }
         let Some(bytes) = node(conn, &request.object_hash).await? else {
-            match length {
-                None => return Ok((vec![request], None)),
-                Some(length) => missing = missing.saturating_add(length),
-            }
             absent.push(request);
             continue;
         };
@@ -2584,14 +2576,10 @@ pub(crate) async fn absent_nodes<Driver: SqlConnection + Send>(
         if let ChunkNode::Branch { children, .. } =
             lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
         {
-            stack.extend(
-                children
-                    .iter()
-                    .map(|child| (request_of(&child.node_ref), Some(child.metrics.byte_length))),
-            );
+            stack.extend(children.iter().map(|child| request_of(&child.node_ref)));
         }
     }
-    Ok((absent, Some(missing)))
+    Ok(absent)
 }
 
 /// Whether the root `value` names is stored here.

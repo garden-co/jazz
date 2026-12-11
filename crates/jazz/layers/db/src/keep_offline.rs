@@ -16,22 +16,6 @@ use crate::large::Logical;
 use crate::storage::SqlConnection;
 use jazz_types::large_values::chunks::ChunkRequest;
 
-/// How much of a large-value cell this store holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OfflineStatus {
-    /// Logical bytes of the value whose chunks are held here.
-    pub local_bytes: u64,
-    /// The value's logical length.
-    pub total_bytes: u64,
-}
-
-impl OfflineStatus {
-    /// Whether the whole value is held: a full read needs no pulls.
-    pub fn complete(&self) -> bool {
-        self.local_bytes >= self.total_bytes
-    }
-}
-
 /// Names one kept query ([`Db::keep_offline_query`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeepId(pub i64);
@@ -136,48 +120,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
-    /// How much of `cell`'s value is held here, with the absent nodes to
-    /// pull and the root they hang from. A root already found complete is
-    /// not walked again.
-    async fn cell_status(
-        &self,
-        cell: &Sql,
-    ) -> Result<(OfflineStatus, Option<([u8; 32], Vec<ChunkRequest>)>), Error> {
-        let value = match self.chunks.logical(cell.as_ref()).await? {
-            Logical::Inline(bytes) => {
-                let len = bytes.len() as u64;
-                return Ok((
-                    OfflineStatus {
-                        local_bytes: len,
-                        total_bytes: len,
-                    },
-                    None,
-                ));
-            }
-            Logical::Chunked(value) => value,
+    /// The absent nodes of `cell`'s value, with the root they hang from;
+    /// `None` when it is inline or wholly held. A root already found
+    /// complete is not walked again.
+    async fn absent_of(&self, cell: &Sql) -> Result<Option<([u8; 32], Vec<ChunkRequest>)>, Error> {
+        let Logical::Chunked(value) = self.chunks.logical(cell.as_ref()).await? else {
+            return Ok(None);
         };
-        let total = value.byte_length;
         let root = *value.root.object_hash.as_bytes();
-        let full = OfflineStatus {
-            local_bytes: total,
-            total_bytes: total,
-        };
         if self.keep.borrow().complete.contains(&root) {
-            return Ok((full, None));
+            return Ok(None);
         }
-        let (absent, missing) = crate::large::absent_nodes(&self.conn, &value).await?;
+        let absent = crate::large::absent_nodes(&self.conn, &value).await?;
         if absent.is_empty() {
             self.keep.borrow_mut().complete.insert(root);
-            return Ok((full, None));
+            return Ok(None);
         }
-        let local = missing.map_or(0, |missing| total.saturating_sub(missing));
-        Ok((
-            OfflineStatus {
-                local_bytes: local.min(total),
-                total_bytes: total,
-            },
-            Some((root, absent)),
-        ))
+        Ok(Some((root, absent)))
     }
 
     /// The ids of the rows `prepared` holds here, read locally.
@@ -344,54 +303,41 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .collect())
     }
 
-    /// How much of `column`'s value in `row` this store holds, kept
-    /// offline or not; `None` when the row is not held here. A null cell
-    /// holds 0 of 0 bytes.
-    pub async fn offline_status(
-        &self,
-        table: &str,
-        row: RowUuid,
-        column: &str,
-    ) -> Result<Option<OfflineStatus>, Error> {
-        let schema = self.operation_schema();
-        let inner = self.inner.without_overlay();
-        let Some(cell) = inner.held_cell(schema, table, row, column).await? else {
-            return Ok(None);
-        };
-        if matches!(cell, Sql::Null) {
-            return Ok(Some(OfflineStatus::default()));
-        }
-        Ok(Some(inner.cell_status(&cell).await?.0))
-    }
-
-    /// How much of a kept query's values this store holds: the sum, over
-    /// the rows of the query held here, of every kept column. `None` when
-    /// `id` is not kept.
-    pub async fn kept_status(&self, id: KeepId) -> Result<Option<OfflineStatus>, Error> {
+    /// A kept query's download progress: [`Self::download_progress`]
+    /// summed over the rows of the query held here and every kept column.
+    /// `None` when `id` is not kept.
+    pub async fn kept_progress(&self, id: KeepId) -> Result<Option<TransferProgress>, Error> {
         let inner = self.inner.without_overlay();
         let Some((query, binding, columns)) = inner.kept_specs().await?.remove(&id) else {
             return Ok(None);
         };
         let prepared = self.prepare_query_bound(&query, binding)?;
-        let schema = self.operation_schema();
-        let mut sum = OfflineStatus::default();
+        let (mut total, mut done) = (0u64, 0u64);
         for row in inner.kept_rows(&prepared).await? {
             for column in &columns {
-                let Some(cell) = inner
-                    .held_cell(schema.clone(), &query.table, row, column)
-                    .await?
-                else {
-                    continue;
-                };
-                if matches!(cell, Sql::Null) {
-                    continue;
+                match self.download_progress(&query.table, row, column).await {
+                    Ok(Some(progress)) => {
+                        total += progress.total_bytes;
+                        done += progress.done_bytes;
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.code == ErrorCode::NotObserved => {}
+                    Err(error) => return Err(error),
                 }
-                let (status, _) = inner.cell_status(&cell).await?;
-                sum.local_bytes += status.local_bytes;
-                sum.total_bytes += status.total_bytes;
             }
         }
-        Ok(Some(sum))
+        let state = if done >= total {
+            TransferState::Done
+        } else if !self.connected_upstream() {
+            TransferState::Waiting
+        } else {
+            TransferState::Transferring
+        };
+        Ok(Some(TransferProgress {
+            total_bytes: total,
+            done_bytes: done.min(total),
+            state,
+        }))
     }
 
     /// The client tick's keep-offline pass, ahead of its send: attach the
@@ -457,7 +403,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     };
                     // The span is in base-tree bytes, which an edit tail
                     // may make longer or shorter than the value: all of it.
-                    if let (_, Some((root, absent))) = inner.cell_status(&cell).await? {
+                    if let Some((root, absent)) = inner.absent_of(&cell).await? {
                         inner.chunks.add_demand(absent, Some((root, 0..u64::MAX)));
                         complete = false;
                     }
