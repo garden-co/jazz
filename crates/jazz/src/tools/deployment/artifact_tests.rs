@@ -8,8 +8,8 @@ use crate::query::{
 use crate::tools::deployment::{DeploymentCatalogue, prepare_deployment};
 use crate::tools::public_schema::Value;
 use crate::tools::public_schema::{
-    CmpOp, ColumnDescriptor, ColumnType, HistoryRetention, Operation, OperationPolicy, PolicyExpr,
-    PolicyValue, RowDescriptor, SchemaBuilder, TableName,
+    CmpOp, ColumnDescriptor, ColumnType, HistoryPolicy, HistoryRetention, Operation,
+    OperationPolicy, PolicyExpr, PolicyValue, RowDescriptor, SchemaBuilder, TableName,
 };
 use std::collections::BTreeSet;
 
@@ -3757,4 +3757,101 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
         );
         assert_eq!(unchanged, current());
     }
+}
+
+/// A table's history rule (`readHistory`, SPEC 7.6) round-trips through
+/// jazz.permissions.json in each of its forms, as strings in the policy
+/// grammar: `"true"`, `"false"`, and rules over `hasCurrentAccess()`,
+/// `hasHistoricalAccess()` and `past(…)`.
+#[test]
+fn history_rules_round_trip_through_the_permissions_file() {
+    let input = shared_todos();
+    let current = loaded(shared_todos()).current_schema().clone();
+    let relations = input.codegen.relations();
+    let owner = PolicyExpr::eq_session("owner", vec!["user".into()]);
+    let both =
+        serde_json::json!({ "allOf": ["owner = session.user", "past(owner = session.user)"] });
+    for (history, expected) in [
+        (HistoryPolicy::All, serde_json::json!("true")),
+        (HistoryPolicy::None, serde_json::json!("false")),
+        (
+            HistoryPolicy::Rule(PolicyExpr::SelfRead),
+            serde_json::json!("hasCurrentAccess()"),
+        ),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::current_and_historical_access()),
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+        ),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::now_past(
+                Some(owner.clone()),
+                Some(owner.clone()),
+            )),
+            both.clone(),
+        ),
+        (
+            HistoryPolicy::Rule(PolicyExpr::Or(vec![
+                PolicyExpr::SelfRead,
+                HistoryPolicy::now_past(Some(owner.clone()), Some(owner.clone())),
+            ])),
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", both.clone()] }),
+        ),
+    ] {
+        let policies = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_history(history.clone());
+        let permissions =
+            crate::catalogue::Permissions::from([(TableName::from("todos"), policies.clone())]);
+        let file = permissions_file::write(&permissions, &current, &relations).unwrap();
+        let printed = json::print(&file);
+        let value: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(
+            value["tables"]["todos"]["readHistory"], expected,
+            "{printed}"
+        );
+        let reread = json::parse(printed.as_bytes()).unwrap();
+        let read = permissions_file::read(&reread, &current, &relations, &Default::default())
+            .unwrap_or_else(|e| panic!("{e:?}\n{printed}"));
+        assert_eq!(read[&TableName::from("todos")], policies, "{printed}");
+    }
+}
+
+/// `readHistory: true` while `read` isn't `true` loads with a warning:
+/// the table's history is public.
+#[test]
+fn a_public_history_over_a_private_table_warns() {
+    let written = write(shared_todos()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&written.permissions).unwrap();
+    value["tables"]["todos"]["readHistory"] = serde_json::json!("true");
+    let app = load(written.app.as_bytes(), value.to_string().as_bytes()).unwrap();
+    assert!(
+        app.warnings()
+            .iter()
+            .any(|w| w.contains("tables.todos.readHistory") && w.contains("public")),
+        "{:?}",
+        app.warnings()
+    );
+    value["tables"]["todos"]["readHistory"] = serde_json::json!("hasCurrentAccess()");
+    let app = load(written.app.as_bytes(), value.to_string().as_bytes()).unwrap();
+    assert!(!app.warnings().iter().any(|w| w.contains("readHistory")));
+}
+
+/// A history helper outside readHistory, or a misspelt key, is refused
+/// where the file is read or the schema compiles.
+#[test]
+fn history_helpers_belong_to_read_history() {
+    let error =
+        edited_permissions(|v| v["tables"]["todos"]["readHistroy"] = serde_json::json!("true"));
+    assert!(error.contains("did you mean `readHistory`?"), "{error}");
+    let error = edited_permissions(|v| {
+        v["tables"]["todos"]["read"] = serde_json::json!("hasCurrentAccess()")
+    });
+    assert!(
+        error.contains("only allowed in a table's readHistory rule"),
+        "{error}"
+    );
+    let error = edited_permissions(|v| {
+        v["tables"]["todos"]["readHistory"] = serde_json::json!("hasCurrentAccess(true)")
+    });
+    assert!(error.contains("takes no arguments"), "{error}");
 }

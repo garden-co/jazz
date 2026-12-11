@@ -1444,7 +1444,7 @@ pub fn reaches_system_table(expr: &PolicyExpr) -> Option<String> {
         PolicyExpr::And(items) | PolicyExpr::Or(items) => {
             items.iter().find_map(reaches_system_table)
         }
-        PolicyExpr::Not(inner) => reaches_system_table(inner),
+        PolicyExpr::Not(inner) | PolicyExpr::AtVersion(inner) => reaches_system_table(inner),
         _ => None,
     }
 }

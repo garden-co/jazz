@@ -1971,6 +1971,9 @@ fn compute_bundle(
 /// `read`, `update.new`, `read.withCheck`, as [`permissions_file::read`]
 /// reads them.
 fn rule_path(policies: &TablePolicies, slot: &str) -> Option<String> {
+    if slot == "history" {
+        return Some("readHistory".to_string());
+    }
     let (operation, side) = slot.split_once('.')?;
     let two_sided = |policy: &OperationPolicy, usual_using: bool| {
         if usual_using {

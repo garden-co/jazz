@@ -342,6 +342,12 @@ pub enum Ast {
     },
     /// `exists ( from … )`: any relation, as the engine holds it.
     ExistsRel(RelationExpr),
+    /// `hasCurrentAccess()`: the table's read policy (a `readHistory`
+    /// rule only, SPEC 7.6).
+    HasCurrentAccess,
+    /// `past(…)`: a condition at the version's span (a `readHistory` rule
+    /// only); `hasHistoricalAccess()` is `past(hasCurrentAccess())`.
+    Past(Box<Ast>),
     Allowed {
         op: Operation,
         target: AllowedTarget,
@@ -708,6 +714,35 @@ impl Parser<'_> {
                 let items =
                     self.deeper(|p| p.expr_list("anyOf(isPublic = true, userId = session.user)"))?;
                 Ok(if any { Ast::Or(items) } else { Ast::And(items) })
+            }
+            Tok::Ident(word)
+                if (word == "hasCurrentAccess" || word == "hasHistoricalAccess")
+                    && self.is_call_of(word) =>
+            {
+                let current = word == "hasCurrentAccess";
+                self.at += 1;
+                let args = self.expr_list("allOf(hasCurrentAccess(), hasHistoricalAccess())")?;
+                if !args.is_empty() {
+                    return Err(ExprError::new(
+                        token.span,
+                        format!("`{word}()` takes no arguments"),
+                    ));
+                }
+                Ok(if current {
+                    Ast::HasCurrentAccess
+                } else {
+                    Ast::Past(Box::new(Ast::HasCurrentAccess))
+                })
+            }
+            Tok::Ident(word) if word == "past" && self.is_call_of(word) => {
+                self.at += 1;
+                let mut args =
+                    self.deeper(|p| p.expr_list("allOf(hasCurrentAccess(), past(role = 'admin'))"))?;
+                if args.len() != 1 {
+                    return Err(ExprError::new(token.span, "`past(…)` takes one condition")
+                        .example("past(role = 'admin')"));
+                }
+                Ok(Ast::Past(Box::new(args.pop().expect("one"))))
             }
             Tok::Ident(word) if word == "exists" => self.exists(),
             Tok::Ident(word) if word == "allowedTo" && self.peek_at(1) == Some(&Tok::Dot) => {
@@ -1938,6 +1973,12 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
     match ast {
         Ast::Bool(true) => Ok(PolicyExpr::True),
         Ast::Bool(false) => Ok(PolicyExpr::False),
+        // Where they may stand (a `readHistory` rule) is the deployment's
+        // check (`check_deployable_policies`).
+        Ast::HasCurrentAccess => Ok(PolicyExpr::SelfRead),
+        Ast::Past(inner) => Ok(PolicyExpr::AtVersion(Box::new(compile_in(
+            inner, context, scope,
+        )?))),
         Ast::Or(items) => Ok(PolicyExpr::Or(compile_all(items, context, scope)?)),
         Ast::And(items) => Ok(PolicyExpr::And(compile_all(items, context, scope)?)),
         Ast::Not(inner) => {
@@ -2735,6 +2776,13 @@ fn relation_predicate(
             return Err(ExprError::new(
                 (0, 0),
                 "a hop's conditions are comparisons; write this one as `exists (from …)`",
+            ));
+        }
+        Ast::HasCurrentAccess | Ast::Past(_) => {
+            return Err(ExprError::new(
+                (0, 0),
+                "hasCurrentAccess(), hasHistoricalAccess() and past(…) are only allowed in a \
+                 readHistory rule, outside any `exists`",
             ));
         }
     })
