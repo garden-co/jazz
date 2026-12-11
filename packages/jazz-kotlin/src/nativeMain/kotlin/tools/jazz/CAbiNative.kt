@@ -184,6 +184,8 @@ public class CAbiNative private constructor(
     override fun sessionState(): String? = nullable(call("session"))
     override fun syncStatus(): String = call("syncStatus")
     override fun transfers(): String = call("transfers")
+    override fun transferProgress(transaction: String): String? =
+        nullable(call("transferProgress", buildJsonObject { put("transaction", transaction) }))
     override fun downloadProgress(table: String, id: String, column: String): String? =
         nullable(
             call(
@@ -247,7 +249,13 @@ public class CAbiNative private constructor(
             override fun push(bytes: ByteArray) {
                 call("uploadPush", buildJsonObject { put("upload", upload); put("bytes", Base64.encode(bytes)) })
             }
-            override fun finish(): String = call("uploadFinish", buildJsonObject { put("upload", upload) })
+            private var transaction: String? = null
+            override fun finish(): String {
+                val finished = callJson("uploadFinish", buildJsonObject { put("upload", upload); put("handle", true) }) as JsonObject
+                transaction = (finished["transaction"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
+                return finished["row"].toString()
+            }
+            override fun transaction(): String? = transaction
             override fun abort() {
                 call("uploadAbort", buildJsonObject { put("upload", upload) })
             }

@@ -269,7 +269,8 @@ you try. They return `true`, `false`, or `nil` when there's nothing to ask, such
 - `jazz.upsert(id, newRow)` writes a row with a given id.
 - `jazz.upload(newRow, column:, from: chunks)` streams a large text or bytes value in from an
   `AsyncSequence<Data>`, and `select(parts: column.part(0..<4096, in: .bytes))` reads it back in
-  pages.
+  pages. It returns a `Write`: the row is its `value`, and `progress()` / `progressChanges` follow
+  the value's upload to the server.
 
 ## Not supported yet
 

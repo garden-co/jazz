@@ -50,7 +50,7 @@ final class QueryShapesTests: XCTestCase {
             continuation.finish()
         }
         let uploaded = try await app.jazz.upload(JazzApp.Task.self, id: load.id, column: "notes", from: chunks)
-        XCTAssertEqual(uploaded.notes, "Bring gaffer tape.")
+        XCTAssertEqual(uploaded.value.notes, "Bring gaffer tape.")
         let head = try await app.jazz.all(
             tasks.query().where(tasks.id.eq(load.id)).select(parts: tasks.notes.part(0..<5, in: .utf16)),
             as: NotesHead.self)

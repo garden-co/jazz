@@ -112,6 +112,17 @@ impl Jazz {
         })
     }
 
+    /// How far the upload of one write's large values has got; `None` for
+    /// a write without large values, or one finished long enough ago to be
+    /// forgotten (the last 64 finished are kept).
+    pub async fn transfer_progress(
+        &self,
+        transaction: TransactionId,
+    ) -> Result<Option<TransferProgress>> {
+        self.with_client(move |client| async move { Ok(client.transfer_progress(transaction)?) })
+            .await
+    }
+
     /// How much of the large value in `column` of row `id` this client
     /// holds, as a download's progress; `None` for a value held inline (or
     /// no value).

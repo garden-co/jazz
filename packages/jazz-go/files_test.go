@@ -26,7 +26,7 @@ func TestStreamingFiles(t *testing.T) {
 	defer db.Close()
 	// Three chunks and a bit, so the appends meet at chunk boundaries.
 	content := bytes.Repeat([]byte("0123456789abcdef"), (3*StreamChunk+100)/16)
-	row, err := InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "big.bin"}, "content", bytes.NewReader(content))
+	row, _, err := InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "big.bin"}, "content", bytes.NewReader(content))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,12 +38,12 @@ func TestStreamingFiles(t *testing.T) {
 	if !bytes.Equal(got, content) {
 		t.Fatalf("read %d bytes, wrote %d", len(got), len(content))
 	}
-	if err := UpdateStreaming(ctx, db, "files", row.ID, "content", bytes.NewReader([]byte("small"))); err != nil {
+	if _, err := UpdateStreaming(ctx, db, "files", row.ID, "content", bytes.NewReader([]byte("small"))); err != nil {
 		t.Fatal(err)
 	}
 	// A reader that fails part-way writes nothing.
 	before, _ := NewQuery[fileRow]("files").All(ctx, db)
-	_, err = InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "broken"}, "content",
+	_, _, err = InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "broken"}, "content",
 		io.MultiReader(bytes.NewReader(content[:StreamChunk+1]), errReader{}))
 	if err == nil {
 		t.Fatal("a failing reader inserted")
@@ -66,7 +66,7 @@ func TestFilesReadAPageAtATime(t *testing.T) {
 	}
 	defer db.Close()
 	content := bytes.Repeat([]byte("abcdefghij"), (2*StreamChunk+7)/10)
-	row, err := InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "f"}, "content", bytes.NewReader(content))
+	row, _, err := InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "f"}, "content", bytes.NewReader(content))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,9 +98,23 @@ func TestFilesReportProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := bytes.Repeat([]byte("0123456789abcdef"), (3*StreamChunk)/16)
-	row, err := InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "big.bin"}, "content", bytes.NewReader(content))
+	row, w, err := InsertStreaming[map[string]any, fileRow](ctx, db, "files", map[string]any{"name": "big.bin"}, "content", bytes.NewReader(content))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if w.Transaction == "" {
+		t.Fatal("the write names no transaction")
+	}
+	// Without a server nothing uploads: no progress, and the stream closes.
+	if p, err := w.Progress(ctx); err != nil || p != nil {
+		t.Fatalf("progress: %+v %v", p, err)
+	}
+	progress, err := w.OnProgress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p := range progress {
+		t.Fatalf("progress without a server: %+v", p)
 	}
 	held, err := db.DownloadProgress(ctx, "files", row.ID, "content")
 	if err != nil {

@@ -132,7 +132,7 @@ func TestACancelledUploadBeginAborts(t *testing.T) {
 	defer db.Close()
 	entered, release, got := holdCall(t, "uploadBegin", true)
 	ctx := cancelOnEntry(entered)
-	_, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), nil)
+	_, _, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("upload: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestAnUploadCancelledBeforeFinishAborts(t *testing.T) {
 	close(release)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := upload(ctx, db, uploadBegin(), cancelAtEnd{cancel}, nil)
+	_, _, err := upload(ctx, db, uploadBegin(), cancelAtEnd{cancel}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("upload: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestARefusedUploadFinishAborts(t *testing.T) {
 	defer db.Close()
 	_, release, got := holdCall(t, "uploadBegin", true)
 	close(release)
-	_, err := upload(context.Background(), db, uploadBegin(), strings.NewReader("x"), []WriteOption{WaitFor(WriteGlobal)})
+	_, _, err := upload(context.Background(), db, uploadBegin(), strings.NewReader("x"), []WriteOption{WaitFor(WriteGlobal)})
 	if err == nil || !strings.Contains(err.Error(), "global durability is unreachable") {
 		t.Fatalf("upload: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestAnUploadCancelledAsFinishIsPreparedAborts(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Cancel after the read-to-end check but before starting the finish call.
-	_, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), []WriteOption{func(map[string]any) { cancel() }})
+	_, _, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), []WriteOption{func(map[string]any) { cancel() }})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("upload: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestAnUploadCancelledWhileFinishing(t *testing.T) {
 			}()
 			ctx := cancelOnEntry(entered)
 			err := returnsWithin(t, "cancelled upload finish", closeBudget, func() error {
-				_, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), []WriteOption{WaitFor(tc.tier)})
+				_, _, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), []WriteOption{WaitFor(tc.tier)})
 				return err
 			})
 			if !errors.Is(err, context.Canceled) {

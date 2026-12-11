@@ -244,6 +244,11 @@ another thread.
   `jazz_watch(h, "transfers", …)` reports the uploads whose progress
   changed: each change of state at once, progress within a state at most
   every 100 ms.
+- One write's upload: `Upload.transaction()` after `finish()` (C:
+  `"uploadFinish"` with `"handle": true` returns `{"row", "transaction"}`)
+  names it, and `transfer_progress(transaction)` / `"transferProgress"`
+  reports its `{"totalBytes", "doneBytes", "state"}`, or `null` once
+  forgotten (the last 64 finished are kept) or for a value held inline.
 - `download_progress(table, id, column)` / `"downloadProgress"`: how much
   of a large value this app holds, `{"totalBytes", "doneBytes", "state"}`,
   or `null` for a value held inline.

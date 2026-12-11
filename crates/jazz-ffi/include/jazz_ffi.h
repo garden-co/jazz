@@ -133,6 +133,9 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *   "uploadBegin"  {"table", "column", "kind"?, "id"?, "row"?} -> {"upload"}
  *   "uploadPush"   {"upload", "bytes": base64}                -> null
  *   "uploadFinish" {"upload", "tier"?}                        -> the row
+ *              (with "handle": true -> {"row", "transaction"}: the
+ *              transaction its value uploads under, for "transferProgress";
+ *              null when it wrote none)
  *   "uploadAbort"  {"upload"}                                 -> null
  *   "session"  {}  -> {"status": "signedIn"|"expired"|"signedOut", "user"?}
  *                     | null (a local app)
@@ -141,6 +144,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *              (uploads of large values under way and the few that
  *              finished last; state "staging"|"waiting"|"transferring"|
  *              "done"|"failed"; transaction as "mutationErrors" names it)
+ *   "transferProgress" {"transaction"}
+ *              -> {"totalBytes", "doneBytes", "state"} | null (one write's
+ *              upload; null for a write without large values, or one
+ *              finished long enough ago to be forgotten)
  *   "downloadProgress" {"table", "id", "column"}
  *              -> {"totalBytes", "doneBytes", "state"} | null (how much of
  *              a large value this app holds; null for a value held inline)

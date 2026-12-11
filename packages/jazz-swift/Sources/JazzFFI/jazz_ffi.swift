@@ -992,6 +992,14 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     func syncStatus() throws  -> String
     
     /**
+     * How far the upload of one write's large values (`transaction`, as an
+     * `Upload` or `transfers` names it) has got, as JSON:
+     * `{"totalBytes", "doneBytes", "state"}`, or `null` for a write without
+     * large values, or one finished long enough ago to be forgotten.
+     */
+    func transferProgress(transaction: String) throws  -> String
+    
+    /**
      * Every upload of large values under way, and the few that finished
      * last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
      * "state"}, ...]`, state `"staging"`, `"waiting"`, `"transferring"`,
@@ -1712,6 +1720,22 @@ open func syncStatus()throws  -> String  {
         uniffiCallStatus in
     uniffi_jazz_ffi_fn_method_jazzhandle_sync_status(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * How far the upload of one write's large values (`transaction`, as an
+     * `Upload` or `transfers` names it) has got, as JSON:
+     * `{"totalBytes", "doneBytes", "state"}`, or `null` for a write without
+     * large values, or one finished long enough ago to be forgotten.
+     */
+open func transferProgress(transaction: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_transfer_progress(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(transaction),uniffiCallStatus
     )
 })
 }
@@ -3854,11 +3878,18 @@ public protocol UploadProtocol: AnyObject, Sendable {
     func abort() throws 
     
     /**
-     * Commits the row with its value; returns the row.
+     * Commits the row with its value; returns the row. Then
+     * [`Upload::transaction`] names the write, for its progress.
      */
     func finish() throws  -> String
     
     func push(bytes: Data) throws 
+    
+    /**
+     * Once finished, the transaction the value uploads under: pass it to
+     * `JazzHandle.transfer_progress`, or find it in `transfers`.
+     */
+    func transaction()  -> String?
     
 }
 /**
@@ -3927,7 +3958,8 @@ open func abort()throws   {try rustCallWithError(FfiConverterTypeJazzError_lift)
 }
     
     /**
-     * Commits the row with its value; returns the row.
+     * Commits the row with its value; returns the row. Then
+     * [`Upload::transaction`] names the write, for its progress.
      */
 open func finish()throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
@@ -3945,6 +3977,19 @@ open func push(bytes: Data)throws   {try rustCallWithError(FfiConverterTypeJazzE
         FfiConverterData.lower(bytes),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Once finished, the transaction the value uploads under: pass it to
+     * `JazzHandle.transfer_progress`, or find it in `transfers`.
+     */
+open func transaction() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_upload_transaction(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
 
@@ -4933,6 +4978,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_sync_status() != 19594) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_transfer_progress() != 54143) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_transfers() != 65466) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5053,10 +5101,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_upload_abort() != 59976) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_jazz_ffi_checksum_method_upload_finish() != 46722) {
+    if (uniffi_jazz_ffi_checksum_method_upload_finish() != 49691) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_upload_push() != 61787) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_upload_transaction() != 21155) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_watch_cancel() != 64151) {

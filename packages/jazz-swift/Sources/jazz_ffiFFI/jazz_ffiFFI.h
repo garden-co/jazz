@@ -601,6 +601,11 @@ uint64_t uniffi_jazz_ffi_fn_method_jazzhandle_subscribe_at(uint64_t ptr, RustBuf
 RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_sync_status(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_TRANSFER_PROGRESS
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_TRANSFER_PROGRESS
+RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_transfer_progress(uint64_t ptr, RustBuffer transaction, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_TRANSFERS
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_TRANSFERS
 RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_transfers(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -899,6 +904,11 @@ RustBuffer uniffi_jazz_ffi_fn_method_upload_finish(uint64_t ptr, RustCallStatus 
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_PUSH
 void uniffi_jazz_ffi_fn_method_upload_push(uint64_t ptr, RustBuffer bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_TRANSACTION
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_TRANSACTION
+RustBuffer uniffi_jazz_ffi_fn_method_upload_transaction(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_CLONE_WATCH
@@ -1482,6 +1492,12 @@ uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_sync_status(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_TRANSFER_PROGRESS
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_TRANSFER_PROGRESS
+uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_transfer_progress(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_TRANSFERS
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_TRANSFERS
 uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_transfers(void
@@ -1731,6 +1747,12 @@ uint16_t uniffi_jazz_ffi_checksum_method_upload_finish(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_PUSH
 uint16_t uniffi_jazz_ffi_checksum_method_upload_push(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_TRANSACTION
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_TRANSACTION
+uint16_t uniffi_jazz_ffi_checksum_method_upload_transaction(void
     
 );
 #endif

@@ -1,5 +1,8 @@
 package tools.jazz
 
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -45,3 +48,43 @@ public data class Transfer(
             }
     }
 }
+
+/**
+ * A finished streamed write ([Jazz.insertStreaming] and the rest): the row
+ * it wrote, and its value's upload to the server, as TS's write handle.
+ */
+public class Write<Row : Any> internal constructor(
+    /** The row as written. */
+    public val value: Row,
+    /** The write's id, as [Transfer] and [MutationError] name it; `null` when it wrote nothing. */
+    public val transaction: String?,
+    private val jazz: Jazz,
+) {
+    /**
+     * How far the upload has got; `null` for a write without large values
+     * (a value held inline), or one finished long enough ago to be
+     * forgotten (the last 64 finished are kept).
+     */
+    public suspend fun progress(): TransferProgress? = transaction?.let { jazz.transferProgress(it) }
+
+    /**
+     * The upload's progress, the current one first, then each change, until
+     * it is done or failed. A write without large values emits nothing.
+     */
+    public val progressChanges: Flow<TransferProgress>
+        get() = flow {
+            val transaction = transaction ?: return@flow
+            val current = jazz.transferProgress(transaction) ?: return@flow
+            emit(current)
+            if (current.finished) return@flow
+            jazz.transferChanges.collect { transfers ->
+                transfers.filter { it.transaction == transaction }.forEach { emit(it.progress) }
+            }
+        }.transformWhile { progress ->
+            emit(progress)
+            !progress.finished
+        }
+}
+
+private val TransferProgress.finished: Boolean
+    get() = state == TransferState.Done || state == TransferState.Failed

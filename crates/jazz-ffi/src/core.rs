@@ -1244,7 +1244,9 @@ impl Core {
 
     /// Finishes an upload, committing the row with its value; returns the
     /// row.
-    pub fn upload_finish(&self, upload: u64, opts: &Opts) -> Result<String> {
+    /// Commits an upload's row; returns it, and the transaction its value
+    /// uploads under (for [`Self::transfer_progress`]), if it wrote one.
+    pub fn upload_finish(&self, upload: u64, opts: &Opts) -> Result<(String, Option<String>)> {
         self.own(upload, "upload")?;
         self.reachable(opts.write_tier)?;
         let tier = opts.write_tier;
@@ -1260,9 +1262,10 @@ impl Core {
                 .finish_streaming_upload(entry.upload, entry.kind, Some(entry.id))
                 .await?;
             settle(&client, committed, tier).await?;
-            read_back(&client, &entry.table, &entry.name, id).await
+            let row = read_back(&client, &entry.table, &entry.name, id).await?;
+            Ok((row, committed.map(|transaction| transaction.to_string())))
         }))?;
-        Ok(row.to_string())
+        Ok((row.0.to_string(), row.1))
     }
 
     /// Abandons an upload: nothing is written.
@@ -1440,6 +1443,16 @@ impl Core {
     pub fn transfers(&self) -> Result<String> {
         let transfers = self.wait(self.open_jazz()?.transfers())?;
         Ok(serde_json::to_string(&transfers).unwrap_or_default())
+    }
+
+    /// How far the upload of transaction `transaction`'s large values has
+    /// got, as JSON: `{"totalBytes", "doneBytes", "state"}`, or `null`.
+    pub fn transfer_progress(&self, transaction: &str) -> Result<String> {
+        let transaction = transaction
+            .parse()
+            .map_err(|_| refused("the transaction is not a transaction id"))?;
+        let progress = self.wait(self.open_jazz()?.transfer_progress(transaction))?;
+        Ok(serde_json::to_string(&progress).unwrap_or_default())
     }
 
     /// How much of the large value in `column` of row `id` this client

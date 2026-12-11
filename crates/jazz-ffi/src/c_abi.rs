@@ -295,6 +295,7 @@ pub unsafe extern "C" fn jazz_call(
             "session" => core.session_state()?.unwrap_or_else(|| "null".into()),
             "syncStatus" => core.sync_status()?,
             "transfers" => core.transfers()?,
+            "transferProgress" => core.transfer_progress(&string("transaction")?)?,
             "downloadProgress" => {
                 core.download_progress(&string("table")?, &string("id")?, &string("column")?)?
             }
@@ -374,7 +375,14 @@ pub unsafe extern "C" fn jazz_call(
                         "streaming uploads inside a transaction",
                     ));
                 }
-                core.upload_finish(parse_tx(&string("upload")?)?, &opts(false)?)?
+                let (row, transaction) =
+                    core.upload_finish(parse_tx(&string("upload")?)?, &opts(false)?)?;
+                if args.get("handle").and_then(Json::as_bool) == Some(true) {
+                    let row: Json = serde_json::from_str(&row).unwrap_or(Json::Null);
+                    json!({ "row": row, "transaction": transaction }).to_string()
+                } else {
+                    row
+                }
             }
             "uploadAbort" => {
                 core.upload_abort(parse_tx(&string("upload")?)?)?;

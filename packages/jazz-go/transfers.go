@@ -60,3 +60,80 @@ func (db *DB) DownloadProgress(ctx context.Context, table, id, column string) (*
 	err := db.call(ctx, "downloadProgress", map[string]any{"table": table, "id": id, "column": column}, &p)
 	return p, err
 }
+
+// Write is a finished streaming write, for following its value's upload
+// to the server (as TS's write handle).
+type Write struct {
+	// Transaction is the write's id, as Transfer and MutationError name
+	// it; empty when it wrote nothing.
+	Transaction string
+	db          *DB
+}
+
+// Progress is how far the write's upload has got, or nil for a write
+// without large values (a value held inline), or one finished long enough
+// ago to be forgotten (the last 64 finished are kept).
+func (w *Write) Progress(ctx context.Context) (*TransferProgress, error) {
+	if w == nil || w.Transaction == "" || w.db == nil {
+		return nil, nil
+	}
+	var p *TransferProgress
+	err := w.db.call(ctx, "transferProgress", map[string]any{"transaction": w.Transaction}, &p)
+	return p, err
+}
+
+// OnProgress is the write's upload progress, the current one first, then
+// each change, until it is done or failed or ctx is done. A write without
+// large values sends nothing and closes.
+func (w *Write) OnProgress(ctx context.Context) (<-chan TransferProgress, error) {
+	out := make(chan TransferProgress, 16)
+	if w == nil || w.Transaction == "" || w.db == nil {
+		close(out)
+		return out, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	changes, err := w.db.OnTransfers(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	current, err := w.Progress(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	go func() {
+		defer cancel()
+		defer close(out)
+		finished := func(p TransferProgress) bool {
+			return p.State == TransferDone || p.State == TransferFailed
+		}
+		if current == nil {
+			return
+		}
+		select {
+		case out <- *current:
+		case <-ctx.Done():
+			return
+		}
+		if finished(*current) {
+			return
+		}
+		for transfers := range changes {
+			for _, t := range transfers {
+				if t.Transaction != w.Transaction {
+					continue
+				}
+				select {
+				case out <- t.TransferProgress:
+				case <-ctx.Done():
+					return
+				}
+				if finished(t.TransferProgress) {
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}

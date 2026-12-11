@@ -81,6 +81,9 @@ public interface Native : AutoCloseable {
     /** Calls [onChange] with the uploads whose progress changed (JSON); returns a cancel. */
     public fun watchTransfers(onChange: (String) -> Unit): () -> Unit = {}
 
+    /** How far one write's upload ([transaction]) has got, as JSON, or `null`. */
+    public fun transferProgress(transaction: String): String? = null
+
     /** How much of [column]'s large value in row [id] this app holds, as JSON, or `null` (held inline). */
     public fun downloadProgress(table: String, id: String, column: String): String? = null
 
@@ -173,6 +176,9 @@ public interface NativeUpload {
     public fun push(bytes: ByteArray)
     public fun finish(): String
     public fun abort()
+
+    /** Once finished: the transaction the value uploads under, for [Native.transferProgress]. */
+    public fun transaction(): String? = null
 }
 
 /** One call that can be cut short: see [Native.newCall]. */

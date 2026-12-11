@@ -57,3 +57,64 @@ extension Client {
         }
     }
 }
+
+/// A finished streamed write (`Client.upload`): the row it wrote, and its
+/// value's upload to the server, as TS's write handle.
+public struct Write<Value: Sendable>: Sendable {
+    /// The row as written.
+    public let value: Value
+    /// The write's id, as `Transfer` and `MutationError` name it; nil when
+    /// it wrote nothing.
+    public let transaction: String?
+    let client: Client
+
+    /// How far the upload has got; nil for a write without large values
+    /// (a value held inline), or one finished long enough ago to be
+    /// forgotten (the last 64 finished are kept).
+    public func progress() async throws -> TransferProgress? {
+        guard let transaction else { return nil }
+        let client = self.client
+        return try await Client.typed {
+            let json = try await client.controlled { handle in
+                try handle.transferProgress(transaction: transaction)
+            }
+            return json == "null" ? nil : try Coding.decode(TransferProgress.self, json)
+        }
+    }
+
+    /// The upload's progress, the current one first, then each change,
+    /// until it is done or failed. A write without large values yields
+    /// nothing.
+    public var progressChanges: AsyncThrowingStream<TransferProgress, any Error> {
+        let (stream, continuation) = AsyncThrowingStream<TransferProgress, any Error>.makeStream()
+        let changes = client.transferChanges
+        let write = self
+        let task = Task {
+            do {
+                guard let current = try await write.progress() else {
+                    continuation.finish()
+                    return
+                }
+                continuation.yield(current)
+                if current.state == .done || current.state == .failed {
+                    continuation.finish()
+                    return
+                }
+                for try await transfers in changes {
+                    for transfer in transfers where transfer.transaction == write.transaction {
+                        continuation.yield(transfer.progress)
+                        if transfer.state == .done || transfer.state == .failed {
+                            continuation.finish()
+                            return
+                        }
+                    }
+                }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        continuation.onTermination = { _ in task.cancel() }
+        return stream
+    }
+}

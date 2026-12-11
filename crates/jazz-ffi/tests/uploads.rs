@@ -187,6 +187,22 @@ fn uploads_refuse_what_would_escape_and_work_through_the_c_abi() {
     let stored = call("uploadFinish", json!({ "upload": upload, "tier": "local" })).unwrap();
     assert_eq!(stored["blob"], "AQID");
     assert!(call("uploadPush", json!({ "upload": upload, "bytes": "AQID" })).is_err());
+    // With "handle", the row comes with the transaction to follow its
+    // upload by; a value held inline has none to follow.
+    let handled = call(
+        "uploadBegin",
+        json!({ "table": "things", "column": "blob", "row": row }),
+    )
+    .unwrap()["upload"]
+        .clone();
+    call("uploadPush", json!({ "upload": handled, "bytes": "AQID" })).unwrap();
+    let finished = call("uploadFinish", json!({ "upload": handled, "handle": true })).unwrap();
+    assert_eq!(finished["row"]["blob"], "AQID", "{finished}");
+    let transaction = finished["transaction"].as_str().expect("a transaction");
+    assert_eq!(
+        call("transferProgress", json!({ "transaction": transaction })).unwrap(),
+        json!(null)
+    );
     let aborted = call(
         "uploadBegin",
         json!({ "table": "things", "column": "blob", "row": row }),
@@ -208,7 +224,7 @@ fn uploads_refuse_what_would_escape_and_work_through_the_c_abi() {
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
     unsafe { jazz_close(h) };
 }
@@ -268,13 +284,14 @@ async fn an_uploads_progress_is_reported_until_done() {
             upload.push(piece.to_vec()).unwrap();
         }
         upload.finish().unwrap();
+        let transaction = upload.transaction().expect("the upload's transaction");
         jazz.wait_for_sync("global".into()).unwrap();
 
         // The watch reports the upload until it is done.
         let mut last = None;
         while let Ok(reported) = changes.recv_timeout(Duration::from_secs(10)) {
             let transfer = reported.as_array().unwrap()[0].clone();
-            assert!(transfer["transaction"].is_string(), "{transfer}");
+            assert_eq!(transfer["transaction"], transaction, "{transfer}");
             // In the value's bytes, however its leaves are stored.
             assert_eq!(transfer["totalBytes"], bytes.len(), "{transfer}");
             let done = transfer["state"] == "done";
@@ -285,6 +302,14 @@ async fn an_uploads_progress_is_reported_until_done() {
         }
         let last = last.expect("a report");
         assert_eq!(last["doneBytes"], last["totalBytes"], "{last}");
+        assert_eq!(
+            parse(&jazz.transfer_progress(transaction.clone()).unwrap()),
+            {
+                let mut progress = last.clone();
+                progress.as_object_mut().unwrap().remove("transaction");
+                progress
+            }
+        );
         let listed = parse(&jazz.transfers().unwrap());
         assert_eq!(listed.as_array().unwrap().last(), Some(&last), "{listed}");
 

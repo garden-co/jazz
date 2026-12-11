@@ -237,6 +237,10 @@ public class Jazz internal constructor(
         awaitClose { cancel() }
     }.buffer(Channel.UNLIMITED)
 
+    /** How far one write's upload ([transaction], as a [Write] or [Transfer] names it) has got; `null` if unknown. */
+    internal suspend fun transferProgress(transaction: String): TransferProgress? =
+        io { native.transferProgress(transaction)?.let(TransferProgress::parse) }
+
     /** How much of [column]'s large value in row [id] this app holds; `null` for a value held inline. */
     public suspend fun downloadProgress(table: BaseTable<*, *>, id: String, column: Column<*>): TransferProgress? =
         io { native.downloadProgress(table.tableName, id, column.name)?.let(TransferProgress::parse) }
@@ -296,21 +300,22 @@ public class Jazz internal constructor(
      * Inserts [row] with [column]'s value streamed from [data] (e.g. a file:
      * `jazz.insertStreaming(Files, NewFile(name = "a.mov"), Files.content, file.inputStream().chunks())`).
      * Nothing is written if [data] fails or the call is cancelled before [data]
-     * completes; a cancellation after that may still write it.
+     * completes; a cancellation after that may still write it. The [Write]
+     * holds the row ([Write.value]) and follows its value's upload.
      */
     public suspend fun <Row : Any, Insert : Any> insertStreaming(
         table: BaseTable<Row, Insert>,
         row: Insert,
         column: Column<*>,
         data: Flow<ByteArray>,
-    ): Row = stream(table, column, "insert", null, insertJson(table, row), data)
+    ): Write<Row> = stream(table, column, "insert", null, insertJson(table, row), data)
 
     /**
      * Replaces [column] of row [id] with a value streamed from [data].
      * Nothing is written if [data] fails or the call is cancelled before [data]
      * completes; a cancellation after that may still write it.
      */
-    public suspend fun <Row : Any> updateStreaming(table: Table<Row, *, *>, id: String, column: Column<*>, data: Flow<ByteArray>): Row =
+    public suspend fun <Row : Any> updateStreaming(table: Table<Row, *, *>, id: String, column: Column<*>, data: Flow<ByteArray>): Write<Row> =
         stream(table, column, "update", id, null, data)
 
     /**
@@ -324,7 +329,7 @@ public class Jazz internal constructor(
         row: Insert,
         column: Column<*>,
         data: Flow<ByteArray>,
-    ): Row = stream(table, column, "upsert", id, insertJson(table, row), data)
+    ): Write<Row> = stream(table, column, "upsert", id, insertJson(table, row), data)
 
     private suspend fun <Row : Any> stream(
         table: BaseTable<Row, *>,
@@ -333,11 +338,12 @@ public class Jazz internal constructor(
         id: String?,
         row: String?,
         data: Flow<ByteArray>,
-    ): Row {
+    ): Write<Row> {
         val upload = startHandle(dispatcher, giveBack = { it.abort() }) { checkOpen(); native.beginUpload(table.tableName, column.name, kind, id, row) }
         try {
             data.collect { chunk -> io { upload.push(chunk) } }
-            return decodeStored(table, io { upload.finish() })
+            val stored = decodeStored(table, io { upload.finish() })
+            return Write(stored, upload.transaction(), this)
         } catch (e: Throwable) {
             // Even once the app is closed: aborting gives the upload back.
             withContext(NonCancellable) { ioAlways { runCatching { upload.abort() } } }
