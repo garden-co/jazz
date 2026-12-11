@@ -1,6 +1,6 @@
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import { CodeBlock, Pre, type CodeBlockProps } from "fumadocs-ui/components/codeblock";
-import * as TabsComponents from "./components/mdx/tabs";
+import { Tab, Tabs } from "./components/mdx/tabs";
 import type { MDXComponents } from "mdx/types";
 import type { ReactNode } from "react";
 import { ExperimentalBadge } from "./components/mdx/experimental-badge";
@@ -50,7 +50,8 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
   return {
     ...defaultMdxComponents,
     pre: CodeBlockPre,
-    ...TabsComponents,
+    Tab,
+    Tabs,
     ExperimentalBadge,
     LensDiagram,
     TierSyncDiagram,
