@@ -77,26 +77,6 @@ pub fn exists(table: &str, conditions: Vec<PolicyExpr>) -> PolicyExpr {
     }
 }
 
-/// Give each admitted fixture scope a distinct ordinary usage handle.
-pub fn direct_subscription(
-    schema: &JazzSchema,
-    table: &str,
-    identity: jazz::ids::AuthorSubject,
-) -> jazz::protocol::SubscriptionKey {
-    let shape = jazz::query::Query::from(table).validate(schema).unwrap();
-    jazz::protocol::SubscriptionKey {
-        shape_id: shape.shape_id(),
-        // Fixture handles are distinct for the upstream SYSTEM subscription
-        // and the downstream user's subscription, even with identical queries.
-        // These fixtures have one immutable claims snapshot per identity.
-        binding_id: jazz::query::BindingId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_OID,
-            identity.canonical().as_bytes(),
-        )),
-        read_view: Default::default(),
-    }
-}
-
 /// The authority rejected a serializable commit because a read it made
 /// no longer holds.
 #[track_caller]

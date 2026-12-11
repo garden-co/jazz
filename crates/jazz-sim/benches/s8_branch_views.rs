@@ -30,7 +30,6 @@ fn main() {
     run(env_usize("JAZZ_S8_ROWS", 1_000).max(4), true);
 }
 
-#[allow(dead_code)]
 pub fn smoke() {
     run(64, false);
 }

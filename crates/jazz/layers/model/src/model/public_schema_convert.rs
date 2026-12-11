@@ -3867,7 +3867,7 @@ fn author_session_column<'a>(
 /// `Ok(Some(column))` names the column it compares by instead, `Ok(None)`
 /// keeps it, and `Err` names the forms that compare. `eq_or_ne` is whether
 /// the comparison is Eq or Ne; `op` names it otherwise.
-pub fn author_column_for_session(
+fn author_column_for_session(
     column: &str,
     eq_or_ne: bool,
     session: &[String],
@@ -3902,7 +3902,7 @@ pub fn author_column_for_session(
 /// Rewrite every author record compared with a session path inside a
 /// relation by [`author_column_for_session`], as plain policy comparisons
 /// are, so `{ $createdBy: session.user }` reads the same inside a relation.
-pub fn normalize_author_relation(rel: &mut RelationExpr) -> Result<(), String> {
+fn normalize_author_relation(rel: &mut RelationExpr) -> Result<(), String> {
     match rel {
         RelationExpr::TableScan { .. } => Ok(()),
         RelationExpr::Filter { input, predicate } => {
@@ -3929,9 +3929,7 @@ pub fn normalize_author_relation(rel: &mut RelationExpr) -> Result<(), String> {
 }
 
 /// [`normalize_author_relation`] for one predicate.
-pub fn normalize_author_relation_predicate(
-    predicate: &mut RelationPredicate,
-) -> Result<(), String> {
+fn normalize_author_relation_predicate(predicate: &mut RelationPredicate) -> Result<(), String> {
     match predicate {
         RelationPredicate::Cmp {
             left,

@@ -108,12 +108,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anes"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
-
-[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -427,10 +421,8 @@ name = "backend-client-docs"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "jazz-app-support",
  "serde_json",
  "todo-server-docs",
- "tokio",
 ]
 
 [[package]]
@@ -807,7 +799,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fd05482a95823ffe421e8a9ba24fa22a6a30d594e2c60455cbb43a41bf2d8fa"
 dependencies = [
  "divan-macros",
- "itertools 0.14.0",
+ "itertools",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -859,17 +851,6 @@ name = "condtype"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baf0a07a401f374238ab8e2f11a104d2851bf9ce711ec69804834de8af45c7af"
-
-[[package]]
-name = "console"
-version = "0.16.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d64e8af5551369d19cf50138de61f1c42074ab970f74e99be916646777f8fc87"
-dependencies = [
- "encode_unicode",
- "libc",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "console_error_panic_hook"
@@ -983,42 +964,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "criterion"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2b12d017a929603d80db1831cd3a24082f8137ce19c69e6447f54f5fc8d692f"
-dependencies = [
- "anes",
- "cast",
- "ciborium",
- "clap",
- "criterion-plot",
- "is-terminal",
- "itertools 0.10.5",
- "num-traits",
- "once_cell",
- "oorandom",
- "plotters",
- "rayon",
- "regex",
- "serde",
- "serde_derive",
- "serde_json",
- "tinytemplate",
- "walkdir",
-]
-
-[[package]]
-name = "criterion-plot"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b50826342786a51a89e2da3a28f1c32b06e387201bc2d19791f622c673706b1"
-dependencies = [
- "cast",
- "itertools 0.10.5",
-]
-
-[[package]]
 name = "critical-section"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1038,25 +983,6 @@ name = "crossbeam-channel"
 version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-deque"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dd111b7b7f7d55b72c0a6ae361660ee5853c9af73f70c3c2ef6858b950e2e51"
-dependencies = [
- "crossbeam-epoch",
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1413,12 +1339,6 @@ name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
-
-[[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "encoding_rs"
@@ -2430,18 +2350,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "insta"
-version = "1.47.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4a6248eb93a4401ed2f37dfe8ea592d3cf05b7cf4f8efa867b6895af7e094e"
-dependencies = [
- "console",
- "once_cell",
- "similar",
- "tempfile",
-]
-
-[[package]]
 name = "internment"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2483,15 +2391,6 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
-name = "itertools"
-version = "0.10.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
-dependencies = [
- "either",
-]
 
 [[package]]
 name = "itertools"
@@ -2560,34 +2459,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "jazz-compression"
-version = "2.0.0-beta.9"
-dependencies = [
- "jazz-ruzstd",
- "lz4_flex",
- "zstd",
-]
-
-[[package]]
 name = "jazz-core"
 version = "2.0.0-beta.9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "codspeed-divan-compat",
- "criterion",
- "ed25519-dalek 2.2.0",
  "flate2",
  "futures",
  "futures-channel",
- "futures-core",
- "futures-util",
- "hdrhistogram",
  "hex",
- "insta",
- "internment",
  "jazz-benchmark-guard",
- "jazz-compression",
  "jazz-core",
  "jazz-db",
  "jazz-model",
@@ -2595,24 +2476,16 @@ dependencies = [
  "jazz-text",
  "jazz-types",
  "jsonschema",
- "jsonwebtoken",
- "libc",
  "postcard",
  "rand 0.8.5",
- "rcgen",
  "rusqlite",
- "rustc-hash",
  "serde",
- "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
- "smallvec",
- "stacker",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
- "tower 0.5.3",
  "tracing",
  "uuid",
  "web-time",
@@ -2810,7 +2683,6 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
- "uuid",
 ]
 
 [[package]]
@@ -2910,12 +2782,10 @@ dependencies = [
  "jazz-server",
  "jazz-testkit",
  "jazz-text",
- "libc",
  "postcard",
  "rusqlite",
  "serde",
  "serde_json",
- "stacker",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -2931,7 +2801,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
- "hex",
  "jazz-benchmark-guard",
  "jazz-core",
  "jazz-server",
@@ -2958,19 +2827,15 @@ dependencies = [
  "jazz-core",
  "jazz-server",
  "jazz-testkit",
- "jsonwebtoken",
  "opentelemetry 0.31.0",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp 0.31.1",
  "opentelemetry-stdout",
  "opentelemetry_sdk 0.31.0",
- "serde",
- "serde_json",
  "tokio",
  "tracing",
  "tracing-opentelemetry 0.32.1",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -2978,18 +2843,14 @@ name = "jazz-protocol"
 version = "2.0.0-beta.9"
 dependencies = [
  "hex",
- "jazz-compression",
  "jazz-model",
  "jazz-types",
  "postcard",
  "rand 0.8.5",
- "rustc-hash",
  "serde",
  "serde_bytes",
  "serde_json",
- "thiserror 2.0.18",
  "uuid",
- "web-time",
 ]
 
 [[package]]
@@ -3007,10 +2868,6 @@ dependencies = [
  "tokio-util",
  "tracing-subscriber",
 ]
-
-[[package]]
-name = "jazz-ruzstd"
-version = "0.8.3"
 
 [[package]]
 name = "jazz-server"
@@ -3066,7 +2923,6 @@ dependencies = [
  "jazz-e2ee",
  "jazz-e2ee-client",
  "jazz-text",
- "libc",
  "postcard",
  "pprof",
  "rusqlite",
@@ -3116,11 +2972,8 @@ dependencies = [
 name = "jazz-tools"
 version = "2.0.0-beta.9"
 dependencies = [
- "axum 0.8.9",
- "base64 0.22.1",
  "clap",
  "flate2",
- "futures-util",
  "jazz-codegen",
  "jazz-core",
  "jazz-native-transport",
@@ -3133,7 +2986,6 @@ dependencies = [
  "mimalloc",
  "opentelemetry 0.31.0",
  "opentelemetry_sdk 0.31.0",
- "postcard",
  "prost 0.14.4",
  "reqwest 0.13.5",
  "rustc-demangle",
@@ -3144,7 +2996,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "tungstenite 0.29.0",
  "uuid",
 ]
 
@@ -3161,7 +3012,6 @@ dependencies = [
  "ml-dsa",
  "paste",
  "postcard",
- "rustc-hash",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -3176,12 +3026,10 @@ dependencies = [
 name = "jazz-wasm"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "bytes",
  "console_error_panic_hook",
  "ed25519-dalek 2.2.0",
- "futures-channel",
  "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -3523,15 +3371,6 @@ name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
-
-[[package]]
-name = "lz4_flex"
-version = "0.11.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "373f5eceeeab7925e0c1098212f2fbc4d416adec9d35051a6ab251e824c1854a"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "macroific"
@@ -4497,34 +4336,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "plotters"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5aeb6f403d7a4911efb1e33402027fc44f29b5bf6def3effcc22d7bb75f2b747"
-dependencies = [
- "num-traits",
- "plotters-backend",
- "plotters-svg",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "plotters-backend"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df42e13c12958a16b3f7f4386b9ab1f3e7933914ecea48da7139435263a4172a"
-
-[[package]]
-name = "plotters-svg"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51bae2ac328883f7acdfea3d66a7c35751187f870bc81f94563733a154d7a670"
-dependencies = [
- "plotters-backend",
-]
-
-[[package]]
 name = "poly1305"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4725,7 +4536,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -4738,7 +4549,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -4941,26 +4752,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rayon"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "368f01d005bf8fd9b1206fb6fa653e6c4a81ceb1466406b81792d87c5677a58f"
-dependencies = [
- "either",
- "rayon-core",
-]
-
-[[package]]
-name = "rayon-core"
-version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
-dependencies = [
- "crossbeam-deque",
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -6053,12 +5844,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
-
-[[package]]
 name = "simple_asn1"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6487,16 +6272,6 @@ checksum = "c8323304221c2a851516f22236c5722a72eaa19749016521d6dff0824447d96d"
 dependencies = [
  "displaydoc",
  "zerovec",
-]
-
-[[package]]
-name = "tinytemplate"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be4d6b5f19ff7664e8c98d03e2139cb510db9b0a60b55f8e8709b689d939b6bc"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -7023,12 +6798,6 @@ dependencies = [
  "keccak 0.2.2",
  "sponge-cursor",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
 
 [[package]]
 name = "typed-path"

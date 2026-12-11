@@ -1,26 +1,10 @@
 //! Public-schema helpers shared by simulation fixtures and benchmark scenarios.
 
-use jazz::schema::JazzSchema;
 use jazz::tools::public_schema::{
     PolicyExpr, RecursionBound, RelationCmpOp, RelationColumnRef, RelationExpr,
     RelationJoinCondition, RelationJoinKind, RelationKeyRef, RelationPredicate,
-    RelationProjectColumn, RelationProjectExpr, RelationRowIdRef, RelationValueRef, Schema,
-    TablePolicies, Value,
+    RelationProjectColumn, RelationProjectExpr, RelationRowIdRef, RelationValueRef, Value,
 };
-
-/// Compile a developer-authored schema while retaining its persistable source.
-pub fn compile_public_schema(source: Schema) -> JazzSchema {
-    jazz::schema::JazzSchema::new(&source).expect("simulation public schema compiles")
-}
-
-/// Apply the same policy expression to every table operation.
-pub fn all_operation_policies(policy: PolicyExpr) -> TablePolicies {
-    TablePolicies::new()
-        .with_select(policy.clone())
-        .with_insert(policy.clone())
-        .with_update(Some(policy.clone()), policy.clone())
-        .with_delete(policy)
-}
 
 fn column(scope: &str, column: &str) -> RelationColumnRef {
     RelationColumnRef {

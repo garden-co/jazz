@@ -21,7 +21,7 @@ pub(crate) struct RelationGatherSeed<'a> {
     /// hop or projection follows.
     pub(crate) team_column: String,
     /// The table a seed hop joins to, which is the table the walk visits.
-    pub(crate) hop_table: Option<&'a str>,
+    hop_table: Option<&'a str>,
 }
 
 /// One recursive hop: from a frontier row, along an edge row, to its parent.

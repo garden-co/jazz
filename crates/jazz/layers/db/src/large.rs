@@ -507,7 +507,7 @@ pub(crate) fn chunked_sql(cell: &str) -> String {
 }
 
 /// SQL: a chunked cell's epoch; NULL for any other cell.
-pub(crate) fn epoch_sql(cell: &str) -> String {
+fn epoch_sql(cell: &str) -> String {
     format!("(CASE WHEN {} THEN {cell} / {SPAN} END)", chunked_sql(cell))
 }
 
@@ -793,7 +793,7 @@ impl Chunks {
     /// prefix that, with `value`'s tail base, was the whole tail of a
     /// descriptor noted valid here ([`Self::note_validated_tail`]). 0 when
     /// there is none. Digests are computed outside the cache's lock.
-    pub(crate) fn validated_prefix(&self, value: &LargeValueRef) -> usize {
+    fn validated_prefix(&self, value: &LargeValueRef) -> usize {
         let Ok((base, _)) = lv::edit_tail_digests(value, |_, _| false) else {
             return 0;
         };
@@ -822,7 +822,7 @@ impl Chunks {
     /// Note that `value` is valid: its tail replayed here over its
     /// authenticated tree. Only the authority asks
     /// [`Self::validated_prefix`].
-    pub(crate) fn note_validated_tail(&self, value: &LargeValueRef) {
+    fn note_validated_tail(&self, value: &LargeValueRef) {
         let length = value.edit_tail.len();
         if length == 0 {
             return;
@@ -892,7 +892,7 @@ impl Chunks {
     }
 
     /// Cache a node the open transaction wrote.
-    pub(crate) fn put(&self, request: &ChunkRequest, bytes: Bytes) {
+    fn put(&self, request: &ChunkRequest, bytes: Bytes) {
         let mut state = self.state.lock().expect("chunk cache");
         state.clock += 1;
         let used = state.clock;
@@ -1117,7 +1117,7 @@ impl Chunks {
 
     /// Forget a reclaimed node, and the epochs over it (which were
     /// deleted before it could be).
-    pub(crate) fn forget(&self, hash: &[u8; 32]) {
+    fn forget(&self, hash: &[u8; 32]) {
         let mut state = self.state.lock().expect("chunk cache");
         if let Some(old) = state.nodes.remove(hash)
             && !old.pinned
@@ -1242,7 +1242,7 @@ impl Chunks {
     }
 
     /// Whether the cache is the store's only readable copy of its nodes.
-    pub(crate) fn in_memory(&self) -> bool {
+    fn in_memory(&self) -> bool {
         self.state.lock().expect("chunk cache").budget.is_none()
     }
 
@@ -1969,7 +1969,7 @@ fn authenticate(request: &ChunkRequest, bytes: &[u8]) -> Result<ChunkNode, Error
 /// there; `None` if this store does not hold the node. A node the chunk
 /// store answers only asynchronously is demand for the next fetch, and
 /// fails the caller as missing.
-pub(crate) async fn stored_bytes<Driver: SqlConnection + Send>(
+async fn stored_bytes<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
     request: &ChunkRequest,

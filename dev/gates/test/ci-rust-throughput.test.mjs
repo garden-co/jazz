@@ -133,7 +133,6 @@ const rnNativeArtifactPushPaths = [
   "Cargo.lock",
   "Cargo.toml",
   "crates/jazz/**",
-  "crates/jazz-compression/**",
   "crates/jazz-e2ee/**",
   "crates/jazz-e2ee-client/**",
   "crates/jazz-native-relay/**",

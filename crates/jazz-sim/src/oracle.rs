@@ -37,7 +37,7 @@ pub fn read(db: &Db, query: &Query, opts: ReadOpts) -> Rows {
     read_prepared(db, &prepared, opts)
 }
 
-pub fn read_prepared(db: &Db, prepared: &PreparedQuery, opts: ReadOpts) -> Rows {
+fn read_prepared(db: &Db, prepared: &PreparedQuery, opts: ReadOpts) -> Rows {
     block_on(db.all(prepared, opts))
         .expect("oracle read")
         .iter()
@@ -71,7 +71,7 @@ impl Live {
         Self::subscribe_prepared(db, &prepared, opts)
     }
 
-    pub fn subscribe_prepared(db: &Db, prepared: &PreparedQuery, opts: ReadOpts) -> Self {
+    fn subscribe_prepared(db: &Db, prepared: &PreparedQuery, opts: ReadOpts) -> Self {
         let stream = block_on(db.subscribe(prepared, opts)).expect("subscribe");
         Self::from_stream(stream)
     }

@@ -252,16 +252,16 @@ one_field_payload!(exprs_payload, exprs: Vec<PolicyExpr>);
 one_field_payload!(expr_payload, expr: Box<PolicyExpr>);
 
 /// `session.authMode` for a device account.
-pub const DEVICE_ACCOUNT_AUTH_MODE: &str = "device-account";
+const DEVICE_ACCOUNT_AUTH_MODE: &str = "device-account";
 
 /// What `session.authMode` was for device accounts before they were renamed
 /// from local-first auth. No session has it any more, so a policy comparing
 /// with it is refused instead of silently never matching (which would turn a
 /// guard like `session.authMode != 'local-first'` into an allow).
-pub const REMOVED_LOCAL_FIRST_AUTH_MODE: &str = "local-first";
+const REMOVED_LOCAL_FIRST_AUTH_MODE: &str = "local-first";
 
 /// Whether `path` is `session.authMode` (or its `auth_mode` spelling).
-pub fn is_auth_mode_session_path(path: &[String]) -> bool {
+fn is_auth_mode_session_path(path: &[String]) -> bool {
     matches!(path, [segment] if segment == "authMode" || segment == "auth_mode")
 }
 
@@ -385,7 +385,7 @@ impl PolicyExpr {
 
     /// The refusal for a policy that compares `session.authMode` with the
     /// removed `"local-first"` value anywhere in it, if it does.
-    pub fn removed_auth_mode_error(&self) -> Option<String> {
+    pub(crate) fn removed_auth_mode_error(&self) -> Option<String> {
         match self {
             PolicyExpr::SessionCmp { path, value, .. }
             | PolicyExpr::SessionContains { path, value } => removed_auth_mode_literal(path, value),

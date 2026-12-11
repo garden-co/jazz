@@ -61,7 +61,7 @@ impl HostTable {
     }
 
     /// The SQLite table's name.
-    pub fn sql_name(self) -> String {
+    pub(crate) fn sql_name(self) -> String {
         format!("_jazz_host_{}", self.0)
     }
 }

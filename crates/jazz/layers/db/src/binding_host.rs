@@ -627,17 +627,7 @@ fn untrusted_author(config: &OpenConfig) -> Result<(), AuthorSubjectError> {
     AuthorSubject::from_untrusted_canonical(config.identity.author.canonical()).map(|_| ())
 }
 
-/// Verify a Jazz self-signed client identity against the browser-safe
-/// clock (`std::time` panics on wasm32).
-pub fn verify_self_signed(
-    token: &str,
-    app_id: &str,
-    claimed_author: &str,
-) -> HostResult<AuthorSubject> {
-    verify_self_signed_founded(token, app_id, None, claimed_author)
-}
-
-/// [`verify_self_signed`] for a device account founded in `founding` (see
+/// Verify a self-signed proof for a device account founded in `founding` (see
 /// [`OpenAs::SelfSigned`]).
 pub fn verify_self_signed_founded(
     token: &str,
@@ -656,7 +646,7 @@ fn now_seconds() -> HostResult<u64> {
         .as_secs())
 }
 
-/// [`verify_self_signed`], with the proof's `exp` in Unix seconds.
+/// Verify the proof and return its expiration in Unix seconds.
 fn verify_self_signed_until(
     token: &str,
     app_id: &str,
@@ -807,7 +797,7 @@ pub async fn open_file(
 /// wakers; its waits complete when a later tick or write changes their
 /// state, so every tick and every local write wakes all of them.
 ///
-/// Closing the runtime closes its progress ([`Progress::close`]): a host
+/// Closing the runtime closes its progress (`Progress::close`): a host
 /// keeps a parked future until it settles (Node's queue of pending
 /// promises, the browser's executor), so a wait nothing will complete any
 /// more must end at close, not when the host's queue goes at thread exit.
@@ -822,7 +812,7 @@ struct ProgressState {
 
 impl Progress {
     /// Wake `context`'s task on the next progress.
-    pub fn park(&self, context: &Context<'_>) {
+    fn park(&self, context: &Context<'_>) {
         let mut wakers = self.0.wakers.borrow_mut();
         if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
             wakers.push(context.waker().clone());
@@ -840,18 +830,18 @@ impl Progress {
     /// The runtime closed: every parked future still pending fails
     /// "database is closed" at its next poll, dropping what it holds (the
     /// database among it), and every parked task is woken to poll.
-    pub fn close(&self) {
+    fn close(&self) {
         self.0.closed.set(true);
         self.wake_all();
     }
 
     /// Whether [`Self::close`] ran.
-    pub fn is_closed(&self) -> bool {
+    fn is_closed(&self) -> bool {
         self.0.closed.get()
     }
 
     /// `future`, parking its waker here whenever it is pending.
-    pub fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
+    fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
         Parked {
             future: Some(Box::pin(future)),
             progress: self.clone(),
@@ -866,7 +856,7 @@ fn closed_error() -> HostError {
 }
 
 /// A future that parks on [`Progress`] while pending, and fails once its
-/// progress closed (see [`Progress::close`]).
+/// progress closed (see `Progress::close`).
 pub struct Parked<F: Future> {
     /// `None` once it failed for a close.
     future: Option<Pin<Box<F>>>,
@@ -934,14 +924,14 @@ pub struct Hooks {
 
 impl Hooks {
     /// Ask the host for a tick.
-    pub fn schedule_tick(&self) {
+    fn schedule_tick(&self) {
         if let Some(schedule) = self.schedule_tick.borrow().as_ref() {
             schedule();
         }
     }
 
     /// Ask the host for a tick after `ms` milliseconds.
-    pub fn schedule_tick_after(&self, ms: u64) {
+    fn schedule_tick_after(&self, ms: u64) {
         if let Some(schedule) = self.schedule_tick_after.borrow().as_ref() {
             schedule(ms);
         }
@@ -949,7 +939,7 @@ impl Hooks {
 
     /// After a local write: subscriptions have new events, and the write
     /// has to go upstream.
-    pub fn after_write(&self) {
+    fn after_write(&self) {
         self.progress.wake_all();
         self.schedule_tick();
     }
@@ -1305,18 +1295,8 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         self.author
     }
 
-    /// Whether this is an explicit backend runtime.
-    pub fn trusted_backend(&self) -> bool {
-        self.trusted_backend
-    }
-
-    /// A typed schema view backed by the same runtime.
-    pub fn register_schema(&self, schema: &[u8]) -> HostResult<Self> {
-        self.register_schema_shipping(schema, crate::db::Migrations::default())
-    }
-
     /// A typed schema view of an app that ships `migrations` (see
-    /// [`crate::db::Db::add_migrations`]), backed by the same runtime.
+    /// `crate::db::Db::add_migrations`), backed by the same runtime.
     pub fn register_schema_shipping(
         &self,
         schema: &[u8],
@@ -2421,7 +2401,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     /// Close the database (a schema view leaves its owner open). A
     /// runtime's close also ends every wait still parked on it: each fails
     /// "database is closed" and lets go of the database (see
-    /// [`Progress::close`]). The close's last tick settles what it can
+    /// `Progress::close`). The close's last tick settles what it can
     /// first.
     pub async fn close(&self) -> HostResult<()> {
         let closed = self.db.close().await;

@@ -42,7 +42,7 @@ use crate::values::{Column, Schema, Sql, StoredNames, TagRegistry, storage, to_s
 ///   by versions that do not name them, one row per (stored table, stored
 ///   column, lens target version): `src` names the column a copy follows,
 ///   else `dflt` is a dropped column's backwards default.
-pub(crate) const DDL: &str = "\
+const DDL: &str = "\
     CREATE TABLE IF NOT EXISTS _jazz_versions (n INTEGER PRIMARY KEY, version BLOB NOT NULL UNIQUE, \
      confirmed BLOB);\
     CREATE TABLE IF NOT EXISTS _jazz_names (n INTEGER NOT NULL, tbl TEXT NOT NULL, col TEXT NOT NULL, \
@@ -106,13 +106,13 @@ pub(crate) enum LensCellRule {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LensEffects {
     /// Defaults for added columns, by (target table, column).
-    pub defaults: BTreeMap<(String, String), Value>,
+    pub(crate) defaults: BTreeMap<(String, String), Value>,
     /// Renamed tables: target name -> source name.
-    pub tables: BTreeMap<String, String>,
+    tables: BTreeMap<String, String>,
     /// Renamed columns: (target table, target name) -> source name.
-    pub columns: BTreeMap<(String, String), String>,
+    columns: BTreeMap<(String, String), String>,
     /// Copied columns: (target table, copy) -> source column.
-    pub copies: BTreeMap<(String, String), String>,
+    pub(crate) copies: BTreeMap<(String, String), String>,
 }
 
 impl LensEffects {
@@ -205,14 +205,14 @@ pub(crate) fn identity(namespace: [u8; 16], table: &str, column: Option<&str>) -
 /// without asking (SPEC 10.7). A column keeps its stored column across
 /// renames and later versions; only a new lineage (a column added or
 /// retyped) starts one.
-pub(crate) fn stored_column(version: &SchemaVersionId, name: &str) -> String {
+fn stored_column(version: &SchemaVersionId, name: &str) -> String {
     stored_name(b"column", version, name)
 }
 
 /// The stored table a table named `name` starts in when `version`, not
 /// the store's first, introduces it: as [`stored_column`]. The first
 /// version's tables keep their own names.
-pub(crate) fn stored_table(version: &SchemaVersionId, name: &str) -> String {
+fn stored_table(version: &SchemaVersionId, name: &str) -> String {
     stored_name(b"table", version, name)
 }
 

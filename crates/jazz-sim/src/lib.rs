@@ -9,8 +9,6 @@
 //! measurements around it.
 
 pub mod distributions;
-pub mod fixture;
-pub mod mem;
 pub mod net;
 pub mod oracle;
 #[cfg(feature = "cold-settle-attribution")]
@@ -87,7 +85,7 @@ pub enum BenchProfile {
 
 impl BenchProfile {
     /// Read the current benchmark profile from the environment.
-    pub fn from_env() -> Self {
+    fn from_env() -> Self {
         match std::env::var("JAZZ_BENCH_PROFILE").as_deref() {
             Ok("fast" | "FAST" | "interactive" | "INTERACTIVE") => Self::Fast,
             Ok("profile" | "PROFILE" | "profiling" | "PROFILING") => Self::Profile,
@@ -127,7 +125,7 @@ pub fn env_usize(name: &str, default: usize) -> usize {
 }
 
 /// Build the shared benchmark metadata fields (`INV-BENCH-4`).
-pub fn metadata_fields(
+fn metadata_fields(
     scenario: impl Into<String>,
     driver: impl Into<String>,
     seed: u64,
@@ -152,7 +150,7 @@ pub fn emit_summary(scenario: &str, driver: &str, seed: u64, profile: &str, extr
 }
 
 /// Print a JSONL line and optionally retain it under `benchmarks/results/jazz`.
-pub fn emit_json_line(scenario: &str, line: &str) {
+fn emit_json_line(scenario: &str, line: &str) {
     println!("{line}");
     if retain_enabled() {
         // Anchor at the workspace root: cargo bench sets the CWD to the
@@ -169,14 +167,6 @@ pub fn emit_json_line(scenario: &str, line: &str) {
             .expect("open retained jazz result");
         writeln!(file, "{line}").expect("append retained jazz result");
     }
-}
-
-/// Process metadata for the benchmark-metadata regression tests.
-#[doc(hidden)]
-pub fn process_metadata_for_test() -> Map<String, Value> {
-    let mut fields = Map::new();
-    insert_process_metadata(&mut fields);
-    fields
 }
 
 fn git_output<const N: usize>(args: [&str; N]) -> Option<String> {

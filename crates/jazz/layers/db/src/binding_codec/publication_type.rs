@@ -10,7 +10,7 @@ pub(super) fn serialize<S: Serializer>(
     NativeValueType(value).serialize(serializer)
 }
 
-pub(super) struct NativeValueType<'a>(pub(super) &'a ValueType);
+struct NativeValueType<'a>(&'a ValueType);
 
 impl Serialize for NativeValueType<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

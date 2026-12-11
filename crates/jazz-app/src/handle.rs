@@ -1518,7 +1518,6 @@ async fn open_offline(
     ))
 }
 
-#[allow(dead_code)]
 fn _assert_send_clone()
 where
     Jazz: Send + Sync + Clone,

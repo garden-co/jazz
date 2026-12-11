@@ -4,18 +4,16 @@
 //! The types flow from facade writes through protocol records down into
 //! storage keys.
 
-use crate::ids::NodeUuid;
-
 /// The packed HLC has 46 physical Unix-millisecond bits and 18 logical bits.
 /// This reaches year 4200 while allowing 262,144 causally ordered ticks in one
 /// millisecond on one node.
-pub const HLC_PHYSICAL_BITS: u64 = 46;
+const HLC_PHYSICAL_BITS: u64 = 46;
 /// Number of logical-counter bits in a packed HLC.
-pub const HLC_COUNTER_BITS: u64 = 64 - HLC_PHYSICAL_BITS;
+const HLC_COUNTER_BITS: u64 = 64 - HLC_PHYSICAL_BITS;
 /// Maximum physical Unix millisecond representable by a packed HLC.
 pub const HLC_MAX_PHYSICAL_MS: u64 = (1 << HLC_PHYSICAL_BITS) - 1;
 /// Maximum logical counter representable by a packed HLC.
-pub const HLC_MAX_LOGICAL_COUNTER: u32 = (1 << HLC_COUNTER_BITS) - 1;
+const HLC_MAX_LOGICAL_COUNTER: u32 = (1 << HLC_COUNTER_BITS) - 1;
 
 /// The packed HLC exhausted both its physical and logical components.
 ///
@@ -26,7 +24,7 @@ pub const HLC_MAX_LOGICAL_COUNTER: u32 = (1 << HLC_COUNTER_BITS) - 1;
 #[error("packed HLC exhausted at physical millisecond {physical_ms}")]
 pub struct HlcOverflow {
     /// The final representable physical Unix millisecond.
-    pub physical_ms: u64,
+    physical_ms: u64,
 }
 
 /// A public Unix-millisecond value that cannot be represented by the packed
@@ -39,9 +37,9 @@ pub struct HlcOverflow {
 #[error("physical millisecond {physical_ms} exceeds the packed HLC maximum {max_physical_ms}")]
 pub struct HlcPhysicalMsOutOfRange {
     /// The unrepresentable public Unix-millisecond value.
-    pub physical_ms: u64,
+    physical_ms: u64,
     /// The greatest physical value representable by the packed HLC.
-    pub max_physical_ms: u64,
+    max_physical_ms: u64,
 }
 
 /// Core-assigned hybrid logical timestamp for globally accepted transactions.
@@ -77,25 +75,17 @@ impl GlobalTime {
     }
 
     /// Return the logical-counter component.
-    pub fn counter(self) -> u32 {
+    #[cfg(test)]
+    fn counter(self) -> u32 {
         (self.0 & u64::from(HLC_MAX_LOGICAL_COUNTER)) as u32
     }
 
     /// Mint a timestamp strictly after `register` using the supplied wall time.
-    pub fn tick(register: Self, now_ms: u64) -> Result<Self, HlcOverflow> {
+    #[cfg(test)]
+    fn tick(register: Self, now_ms: u64) -> Result<Self, HlcOverflow> {
         tick_packed(register.physical_ms(), register.counter(), now_ms).map(
             |(physical_ms, counter)| Self((physical_ms << HLC_COUNTER_BITS) | u64::from(counter)),
         )
-    }
-
-    /// The authority clock reading: `now_ms`, or `fallback_ms` when `now_ms`
-    /// is past the largest representable physical time.
-    pub fn authority_now_ms(now_ms: u64, fallback_ms: u64) -> u64 {
-        if now_ms <= HLC_MAX_PHYSICAL_MS {
-            now_ms
-        } else {
-            fallback_ms.min(HLC_MAX_PHYSICAL_MS)
-        }
     }
 }
 
@@ -117,7 +107,8 @@ pub struct TxTime(pub u64);
 
 impl TxTime {
     /// Construct a hybrid logical clock value.
-    pub fn new(physical_ms: u64, counter: u32) -> Self {
+    #[cfg(test)]
+    fn new(physical_ms: u64, counter: u32) -> Self {
         assert!(
             physical_ms <= HLC_MAX_PHYSICAL_MS,
             "HLC physical component exceeds 46-bit packed range"
@@ -135,7 +126,7 @@ impl TxTime {
     /// reconstructed timestamp always has counter zero.  This is fallible at
     /// the 46-bit physical horizon; callers handling peer input must reject
     /// rather than panic or truncate it.
-    pub fn from_physical_ms(physical_ms: u64) -> Result<Self, HlcPhysicalMsOutOfRange> {
+    fn from_physical_ms(physical_ms: u64) -> Result<Self, HlcPhysicalMsOutOfRange> {
         (physical_ms <= HLC_MAX_PHYSICAL_MS)
             .then_some(Self(physical_ms << HLC_COUNTER_BITS))
             .ok_or(HlcPhysicalMsOutOfRange {
@@ -145,17 +136,18 @@ impl TxTime {
     }
 
     /// Physical milliseconds component.
-    pub fn physical_ms(self) -> u64 {
+    fn physical_ms(self) -> u64 {
         self.0 >> HLC_COUNTER_BITS
     }
 
     /// Logical counter component.
-    pub fn counter(self) -> u32 {
+    fn counter(self) -> u32 {
         (self.0 & u64::from(HLC_MAX_LOGICAL_COUNTER)) as u32
     }
 
     /// Return a clock value immediately after this one.
-    pub fn tick_after(self) -> Result<Self, HlcOverflow> {
+    #[cfg(test)]
+    fn tick_after(self) -> Result<Self, HlcOverflow> {
         tick_packed(self.physical_ms(), self.counter(), self.physical_ms()).map(
             |(physical_ms, counter)| Self((physical_ms << HLC_COUNTER_BITS) | u64::from(counter)),
         )
@@ -166,11 +158,6 @@ impl TxTime {
         tick_packed(register.physical_ms(), register.counter(), now_ms).map(
             |(physical_ms, counter)| Self((physical_ms << HLC_COUNTER_BITS) | u64::from(counter)),
         )
-    }
-
-    /// Return a total ordering key using the node as tie-breaker.
-    pub fn sort_key(self, node: NodeUuid) -> TxTimeSortKey {
-        TxTimeSortKey { time: self, node }
     }
 }
 
@@ -206,15 +193,6 @@ fn tick_packed(
         });
     }
     Ok((physical_ms, 0))
-}
-
-/// Total-order comparison key for domination's HLC-LWW tie break.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TxTimeSortKey {
-    /// Packed HLC time.
-    pub time: TxTime,
-    /// Node tie-breaker.
-    pub node: NodeUuid,
 }
 
 #[cfg(test)]

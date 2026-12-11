@@ -259,7 +259,7 @@ impl ShardState {
 
     /// Whether a commit `by` writing `rows` waits: another part holds one
     /// of them.
-    pub(crate) fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
+    fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
         !self.rows.is_empty()
             && rows
                 .iter()
@@ -307,7 +307,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// While a reopened shard waits out its offset bound: the clock reading
     /// (ms) it waits to pass.
-    pub(crate) fn waits_out(&self) -> Option<u64> {
+    fn waits_out(&self) -> Option<u64> {
         let clock = &self.clock;
         self.resumes_after.get().filter(|&after| clock() <= after)
     }
@@ -591,7 +591,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// `commit`'s recorded fate here, as a decision.
-    pub(crate) async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
+    async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
         let Some(fate) = self.applied_fate(commit.node, commit.tx).await? else {
             return Ok(None);
         };

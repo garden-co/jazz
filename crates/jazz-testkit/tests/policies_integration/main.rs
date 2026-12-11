@@ -6,8 +6,8 @@ pub use jazz::query::{Query, col, eq, lit};
 pub use jazz::row_input;
 pub use jazz::tools::metadata::SYSTEM_PRINCIPAL_ID;
 pub use jazz::tools::{
-    AppContext, ColumnType, JazzClient, JazzError, ObjectId, OrderedRowDelta, Schema,
-    SchemaBuilder, SubscriptionStream, TableSchema, Value,
+    ColumnType, JazzClient, JazzError, ObjectId, Schema, SchemaBuilder, SubscriptionStream,
+    TableSchema, Value,
 };
 use jazz::tools::{Operation, Session, WriteContext};
 use jazz::tools::{permissions, policy_expr as pe};

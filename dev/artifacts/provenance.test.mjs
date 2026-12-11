@@ -39,7 +39,7 @@ function fixture(parent = tmpdir()) {
     "crates/jazz-server/src",
     "crates/jazz-native-transport/src",
     "crates/jazz-otel/src",
-    "crates/jazz-compression/src",
+    "crates/jazz-text/src",
     "crates/benchmark-guard/src",
     "crates/idb-tree/src",
   ])
@@ -57,14 +57,14 @@ function fixture(parent = tmpdir()) {
   const dependencies = {
     "jazz-wasm": ["jazz", "wasm-tracing", "idb-tree"],
     "jazz-napi": ["jazz", "jazz-server", "jazz-native-transport", "jazz-otel"],
-    jazz: ["jazz-compression", "benchmark-guard"],
+    jazz: ["jazz-text", "benchmark-guard"],
   };
   for (const name of [
     "jazz-napi",
     "jazz-server",
     "jazz-native-transport",
     "jazz-otel",
-    "jazz-compression",
+    "jazz-text",
     "benchmark-guard",
     "idb-tree",
     "jazz",
@@ -466,7 +466,7 @@ test("NAPI provenance covers every reachable local Cargo dependency", () => {
     "jazz-server",
     "jazz-native-transport",
     "jazz-otel",
-    "jazz-compression",
+    "jazz-text",
     "benchmark-guard",
   ]) {
     const path = join(root, `crates/${crate}/src/lib.rs`);
@@ -484,7 +484,7 @@ test("WASM provenance derives transitive workspace inputs and ignores local task
   writeFileSync(join(root, "crates/jazz-wasm/.turbo/build.log"), "lane-local noise\n");
   assert.equal(verifyManifest(root, "wasm", "fast"), null);
 
-  writeFileSync(join(root, "crates/jazz-compression/src/lib.rs"), "// planted transitive change\n");
+  writeFileSync(join(root, "crates/jazz-text/src/lib.rs"), "// planted transitive change\n");
   assert.match(verifyManifest(root, "wasm", "fast"), /packageInputs differs/);
 });
 
@@ -881,7 +881,7 @@ test("excluded vendored path dependencies remain source-bound", () => {
       '[package]\nname = "fixture-codec"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n',
     );
     writeFileSync(join(root, vendor, "src/lib.rs"), "pub fn codec() {}\n");
-    const manifest = join(root, "crates/jazz-compression/Cargo.toml");
+    const manifest = join(root, "crates/jazz-text/Cargo.toml");
     writeFileSync(
       manifest,
       readFileSync(manifest, "utf8").replace(

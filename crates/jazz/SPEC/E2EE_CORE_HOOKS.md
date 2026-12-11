@@ -95,7 +95,7 @@ A call the hooks refuse for want of a key (`NeedsKey`, `SpacePending`, here and 
 
 ### H4. Equality-filter rewriting
 
-- **Call site (exists).** `Db::prepare_query_bound`, before query validation. The prepared query is the physical one, so the remote shape and the query a subscription sends upstream are rewritten too: the server only ever sees tags. The epoch set is folded into the shape hash (`PreparedQuery::e2ee_epochs`, `e2ee_incomplete`); the residual applies after `open_rows`, and a live result of a rewritten query always re-runs in full.
+- **Call site (exists).** `Db::prepare_query_bound`, before query validation. The prepared query is the physical one, so the remote shape and the query a subscription sends upstream are rewritten too: the server only ever sees tags. The epoch set is folded into the shape hash (`PreparedQuery::e2ee_epochs`); the residual applies after `open_rows`, and a live result of a rewritten query always re-runs in full.
 - **Data crossing.**
   - Input: `&Query`.
   - Output:

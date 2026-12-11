@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::{TestingClient, enroll_test_context};
 
 /// The store file a persistent server opens in its data directory.
-pub const SERVER_STORE_FILE: &str = "jazz.sqlite";
+const SERVER_STORE_FILE: &str = "jazz.sqlite";
 
 /// A request a client thread runs against its client.
 pub type ClientFuture<T> = Pin<Box<dyn Future<Output = T>>>;
