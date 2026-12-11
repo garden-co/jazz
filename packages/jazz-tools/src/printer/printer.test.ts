@@ -143,6 +143,20 @@ describe("the permissions printer", () => {
     expect(out.code).toMatch(/hasCurrentAccess,\s*hasHistoricalAccess/);
   });
 
+  it("prints a condition on a `now` / `past` column in readHistory so it compiles back", () => {
+    const docs = app({
+      notes: { columns: { now: "boolean", past: "boolean" } },
+      tasks: { columns: { past: "boolean" } },
+    });
+    const out = print(docs, {
+      notes: { read: "true", readHistory: { allOf: ["hasCurrentAccess()", "now = true"] } },
+      tasks: { read: "true", readHistory: { allOf: ["past = true", "past(past = false)"] } },
+    });
+    expect(out.unsupported).toEqual([]);
+    expect(out.code).toContain("readHistory: allOf(hasCurrentAccess(), { now: { now: true } }),");
+    expect(out.code).toContain("readHistory: { now: { past: true }, past: { past: false } },");
+  });
+
   it("factors any repeated check into one helper, literals that differ as parameters", () => {
     const shows = app({
       crew: { columns: { showId: "uuid", userId: "uuid", role: "string" } },

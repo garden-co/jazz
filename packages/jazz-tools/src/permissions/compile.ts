@@ -238,9 +238,11 @@ export interface Ctx {
   readonly row: (meta: SchemaMeta, scope: Scope) => unknown;
   /**
    * In a `readHistory` rule: `"rule"` at its top, where `{ now, past }` and
-   * the history helpers are allowed, `"past"` inside its `past`.
+   * the history helpers are allowed, `"now"` inside its `now` and `"past"`
+   * inside its `past`. Inside `now` and `past`, an object whose keys are all
+   * columns named `now` / `past` is a plain condition on them.
    */
-  readonly history?: "rule" | "past";
+  readonly history?: "rule" | "now" | "past";
 }
 
 let nextScope = 0;
@@ -690,8 +692,18 @@ function historyForm(input: unknown, ctx: Ctx): { text: string; json: PolicyJson
   // Outside a `readHistory` rule's own level, `now` and `past` are just
   // column names, as they always were.
   if (what === "{ now, past }" && (ctx.history !== "rule" || ctx.depth > 0 || ctx.relation)) {
-    if (ctx.history === "past" && ctx.depth === 0 && !ctx.relation)
-      fail("{ now, past } can't be inside `past`: `past` already reads the version's own time");
+    const nested =
+      (ctx.history === "now" || ctx.history === "past") && ctx.depth === 0 && !ctx.relation;
+    if (nested) {
+      // `{ now: { past: true } }` on a table with a `past` column: a condition on it.
+      const columns = tableMeta(ctx.meta, ctx.table).columns;
+      if (Object.keys(input as object).every((key) => columns.has(key))) return undefined;
+      fail(
+        ctx.history === "past"
+          ? "{ now, past } can't be inside `past`: `past` already reads the version's own time"
+          : "{ now, past } can't be inside `now`: write the rule's `now` and `past` side by side",
+      );
+    }
     return undefined;
   }
   if (!ctx.history || ctx.depth > 0 || ctx.relation) fail(historyOutsideReadHistory(what));
@@ -701,11 +713,16 @@ function historyForm(input: unknown, ctx: Ctx): { text: string; json: PolicyJson
   const form = input as { now?: unknown; past?: unknown };
   const columns = tableMeta(ctx.meta, ctx.table).columns;
   const shadowed = Object.keys(form).find((key) => columns.has(key));
-  if (shadowed)
+  // Only rules (condition objects, functions of the row, policy nodes) make
+  // it the form there: `{ now: true }` could compare the column.
+  const rules = Object.values(form).every(
+    (value) => isPlainObject(value) || typeof value === "function" || isNode(value),
+  );
+  if (shadowed && !rules)
     fail(
       `{ ${Object.keys(form).join(", ")} } is ambiguous on ${ctx.table}, which has a \`${shadowed}\` ` +
         `column: in readHistory, \`now\` and \`past\` keys are the history form. Compare the ` +
-        `column with eq(row.${shadowed}, …), or nest it: { now: { ${shadowed}: … } }`,
+        `column with eq(row.${shadowed}, …), or give \`now\` / \`past\` a condition object: { now: { ${shadowed}: … } }`,
     );
   const parts: PolicyJson[] = [];
   const texts: string[] = [];
@@ -716,8 +733,9 @@ function historyForm(input: unknown, ctx: Ctx): { text: string; json: PolicyJson
       : value;
   if (form.now !== undefined) {
     const now = at(form.now);
-    parts.push(json(now, ctx));
-    texts.push(text(now, ctx));
+    const inner: Ctx = { ...ctx, history: "now" };
+    parts.push(json(now, inner));
+    texts.push(text(now, inner));
   }
   if (form.past !== undefined) {
     const inner: Ctx = { ...ctx, history: "past" };

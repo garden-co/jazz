@@ -212,6 +212,13 @@ definePermissions({
   // @ts-expect-error hasHistoricalAccess() inside anyOf in delete
   members: { delete: anyOf({ userId: session.user }, hasHistoricalAccess()) },
 });
+// @ts-expect-error hasCurrentAccess() returned by a function-form read
+definePermissions({ chats: { read: () => hasCurrentAccess() }, members: {} });
+definePermissions({
+  chats: {},
+  // @ts-expect-error hasHistoricalAccess() inside allOf, returned by a function-form update
+  members: { update: (m) => allOf({ userId: m.userId }, hasHistoricalAccess()) },
+});
 // @ts-expect-error a history helper inside exists
 exists.members(hasCurrentAccess());
 

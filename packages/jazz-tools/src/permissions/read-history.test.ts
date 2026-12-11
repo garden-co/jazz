@@ -164,4 +164,35 @@ describe("readHistory", () => {
       definePermissions({ docs: {}, notes: { read: true, readHistory: { now: true } } }),
     ).toThrow(/ambiguous on notes, which has a `now` column/);
   });
+
+  it("reads a `now` / `past` column inside the form's `now` or `past`", () => {
+    const permissions = definePermissions({
+      docs: {},
+      notes: { read: true, readHistory: { now: { now: true }, past: { now: false } } },
+    });
+    expect(readablePermissions(permissions)!.tables.notes!.readHistory).toEqual({
+      allOf: ["now = true", "past(now = false)"],
+    });
+    // As the printer writes a lone condition on the column next to a helper.
+    const printed = definePermissions({
+      docs: {},
+      notes: { read: true, readHistory: allOf(hasCurrentAccess(), { now: { now: true } }) },
+    });
+    expect(readablePermissions(printed)!.tables.notes!.readHistory).toEqual({
+      allOf: ["hasCurrentAccess()", "now = true"],
+    });
+    // Keys that are not all columns are still a nested form, and refused.
+    expect(() =>
+      definePermissions({
+        docs: {},
+        notes: { read: true, readHistory: { now: { now: true, past: true } } as never },
+      }),
+    ).toThrow(/can't be inside `now`/);
+    expect(() =>
+      definePermissions({
+        docs: {},
+        notes: { read: true, readHistory: { now: {}, past: { past: true } } as never },
+      }),
+    ).toThrow(/can't be inside `past`/);
+  });
 });

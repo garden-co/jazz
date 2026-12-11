@@ -456,9 +456,12 @@ type CheckHistoryRule<
   E = IsNowPast<X> extends true ? NowPastErrors<S, T, X> : HistoryErrors<S, T, ConditionsIn<X>>,
 > = [E] extends [never] ? unknown : E;
 
-/** Any other rule's checks: its conditions, and no history helper. */
+/** What a rule gives: itself, or what it returns when it is a function of the row. */
+type RuleResult<X> = X extends (...args: any[]) => infer R ? R : X;
+
+/** Any other rule's checks: its conditions, and no history helper (in either form). */
 type CheckPlainRule<S, T extends keyof S, X, WithOld extends boolean> =
-  HistoryIn<X> extends HistoryOnly
+  HistoryIn<RuleResult<X>> extends HistoryOnly
     ? PermissionError<HistoryHelperMessage>
     : CheckRule<S, T, X, WithOld>;
 
