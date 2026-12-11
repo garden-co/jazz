@@ -75,16 +75,87 @@ Neither tier exposes pending versions in history.
 
 ## Permissions
 
-Access to history follows the current row's read policy. If you can read
-the current row, you can read its previous values, even if those values would not
-satisfy the policy themselves.
+A table's `readHistory` rule decides who can read its past versions. Leave it out
+and history follows the current row's read policy: if you can read the current row,
+you can read its previous values, even if those values would not satisfy the policy
+themselves.
 
-<Callout type="warn" title="History access is automatic">
-  History is exposed for every table, with no opt-in. Anyone who can read the current row can also
-  read its previous versions, including versions written while they were denied access. Granting
-  read access to a row therefore grants access to its history, not just changes made after
-  permission was granted.
+<Callout type="warn" title="Without readHistory, history follows current access">
+  Anyone who can read the current row can also read its previous versions, including versions
+  written while they were denied access. Granting read access to a row therefore grants access to
+  its history, not just to changes made after permission was granted. Set `readHistory` to change
+  that.
 </Callout>
+
+`readHistory` takes these forms:
+
+```ts
+definePermissions({
+  documents: {
+    read: { teamId: isIn(session.claims.teams) },
+
+    // Only what readers could read at the time, and only while they still can.
+    readHistory: allOf(hasCurrentAccess(), hasHistoricalAccess()),
+
+    // Or: whoever can read the row now sees all of its history.
+    // readHistory: hasCurrentAccess(),
+
+    // Or: current admins see all history; others none.
+    // readHistory: { now: { role: "admin" } },
+
+    // Or: admins see what they could see while they were admins.
+    // readHistory: { now: { role: "admin" }, past: { role: "admin" } },
+
+    // Or: no history for anyone, or (with a warning) for everyone.
+    // readHistory: false,
+    // readHistory: true,
+  },
+});
+```
+
+- `now` is checked against current state, `past` against the version itself: it
+  passes if it holds at either end of the time the version was current.
+- `hasCurrentAccess()` is the table's own `read` rule now, and
+  `hasHistoricalAccess()` is the same rule at the version's time. If `read` changes,
+  history follows.
+- Every way a `readHistory` rule can pass must check current access, so losing
+  access to a row hides its history too. See
+  [the rule's reference](/docs/schemas/policies#history-access-readhistory) for
+  what deploy accepts.
+
+Large values follow the same rule: a past version's chunked text or bytes are
+readable exactly when its row is listed in history.
+
+<Callout type="info" title="History without current access">
+  For an audit log, a compliance export, or a former member's own records, read history from your
+  backend with backend authority rather than through a client's permissions, and expose only what
+  that user should see through your own endpoint. See [Main
+  Backend](/docs/setup/deployment/own-server) and [Policy enforcement and request
+  context](/docs/schemas/policies#policy-enforcement-and-request-context).
+</Callout>
+
+```ts title="audit.ts"
+import type { Jazz } from "jazz-tools/backend";
+import { app } from "./jazz.generated.js";
+
+declare const jazz: Jazz;
+// Your own check of who may see this record's history.
+declare function canAudit(request: Request, documentId: string): Promise<boolean>;
+
+export async function documentHistory(request: Request, documentId: string) {
+  if (!(await canAudit(request, documentId))) {
+    return new Response("Forbidden", { status: 403 });
+  }
+  // `jazz.db` reads with backend authority: readHistory doesn't apply.
+  const versions = await jazz.db.all(
+    app.$history.documents
+      .where({ id: documentId })
+      .orderBy("$acceptedAt", "desc")
+      .select("title", "$acceptedAt", "$updatedBy"),
+  );
+  return Response.json(versions);
+}
+```
 
 ## Deleted rows
 
@@ -118,9 +189,9 @@ intermediate versions, and readers who can't read the draft branch get no draft
 history at all.
 
 <Callout type="warn" title="Draft history follows current access">
-  Within a branch, history access follows current read access. If you later make a draft branch
-  readable, for example by changing its status, its readers can read that branch's whole history,
-  including versions written while they had no access.
+  Without a `readHistory` rule, history access within a branch follows current read access. If you
+  later make a draft branch readable, for example by changing its status, its readers can read that
+  branch's whole history, including versions written while they had no access.
 </Callout>
 
 ## Schema changes
