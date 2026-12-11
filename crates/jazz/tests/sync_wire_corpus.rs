@@ -1544,3 +1544,32 @@ fn chunk_acks_follow_the_encryption_stage() {
     ));
     assert_eq!(jazz::wire::FEATURE_CHUNK_ACKS, 1 << 20);
 }
+
+/// Pin `HeldChunks` (tag 26) and `Held` (tag 27): sent only over a link
+/// that negotiated `FEATURE_CHUNK_RESUME`.
+#[test]
+fn resume_messages_follow_the_chunk_acks() {
+    let ask = SyncMessage::HeldChunks {
+        id: 2,
+        hashes: vec![[0xab; 32]],
+    };
+    let frame = encode_frames(ask).unwrap().remove(0);
+    assert_eq!(frame, [&[0x1a, 0x02, 0x01][..], &[0xab; 32]].concat());
+    assert!(matches!(
+        jazz::db::decode_message(&frame),
+        Ok(SyncMessage::HeldChunks { id: 2, hashes }) if hashes == vec![[0xab; 32]]
+    ));
+    let answer = SyncMessage::Held {
+        id: 2,
+        held: vec![0b101],
+    };
+    let frame = encode_frames(answer).unwrap().remove(0);
+    assert_eq!(frame, [0x1b, 0x02, 0x01, 0x05]);
+    assert!(matches!(
+        jazz::db::decode_message(&frame),
+        Ok(SyncMessage::Held { id: 2, held }) if held == vec![0b101]
+    ));
+    assert_eq!(jazz::wire::FEATURE_CHUNK_RESUME, 1 << 21);
+    // A tag past the last this build reads is refused, not misread.
+    assert!(jazz::db::decode_message(&[0x1c, 0x00]).is_err());
+}

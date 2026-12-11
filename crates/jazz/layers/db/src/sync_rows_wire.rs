@@ -16,6 +16,10 @@ const ENCRYPTION_STAGE_TAG: u32 = 24;
 /// (the legacy `MergeRows` holds 23 on the wire only), so each is written
 /// and read at its own tag here.
 const CHUNKS_STORED_TAG: u32 = 25;
+const HELD_CHUNKS_TAG: u32 = 26;
+const HELD_TAG: u32 = 27;
+/// The highest tag this build reads.
+const LAST_TAG: u32 = HELD_TAG;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -65,6 +69,27 @@ impl Serialize for ForPeer<'_> {
                 "ChunksStored",
                 through,
             );
+        }
+        if !serializer.is_human_readable() {
+            match self.message {
+                SyncMessage::HeldChunks { id, hashes } => {
+                    return serializer.serialize_newtype_variant(
+                        "SyncMessage",
+                        HELD_CHUNKS_TAG,
+                        "HeldChunks",
+                        &(id, hashes),
+                    );
+                }
+                SyncMessage::Held { id, held } => {
+                    return serializer.serialize_newtype_variant(
+                        "SyncMessage",
+                        HELD_TAG,
+                        "Held",
+                        &(id, held),
+                    );
+                }
+                _ => {}
+            }
         }
         let SyncMessage::Rows {
             images,
@@ -151,8 +176,14 @@ impl<'de> Visitor<'de> for MessageVisitor {
             CHUNKS_STORED_TAG => body
                 .newtype_variant()
                 .map(|through| SyncMessage::ChunksStored { through }),
+            HELD_CHUNKS_TAG => body
+                .newtype_variant::<(u64, Vec<[u8; 32]>)>()
+                .map(|(id, hashes)| SyncMessage::HeldChunks { id, hashes }),
+            HELD_TAG => body
+                .newtype_variant::<(u64, Vec<u8>)>()
+                .map(|(id, held)| SyncMessage::Held { id, held }),
             // Derived positions past `EncryptionStage` are not wire tags.
-            tag if tag > CHUNKS_STORED_TAG => Err(serde::de::Error::custom(format!(
+            tag if tag > LAST_TAG => Err(serde::de::Error::custom(format!(
                 "unknown sync message tag {tag}"
             ))),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),

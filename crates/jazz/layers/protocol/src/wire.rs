@@ -123,6 +123,15 @@ pub const FEATURE_ROWS_V1: WireFeatures = 1 << 19;
 /// upload reach the server.
 pub const FEATURE_CHUNK_ACKS: WireFeatures = 1 << 20;
 
+/// The peer resumes interrupted large-value pushes: a client sends
+/// `HeldChunks` (sync message tag 26) before pushing again the nodes of a
+/// commit whose push started on an earlier link, and the server answers
+/// `Held` (tag 27), naming those it holds under that session's own
+/// unexpired receipts. A session that negotiated this also gets the
+/// staging policy's longer resumable receipt age, within its author's
+/// quota. Without it, a client pushes every node again.
+pub const FEATURE_CHUNK_RESUME: WireFeatures = 1 << 21;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -1026,6 +1035,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_ENCRYPTION_STAGE
         | FEATURE_ROWS_V1
         | FEATURE_CHUNK_ACKS
+        | FEATURE_CHUNK_RESUME
         | encrypted_text_merge_feature()
         | runtime_transport_compression_features()
 }

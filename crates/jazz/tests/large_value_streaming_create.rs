@@ -152,6 +152,7 @@ fn streaming_create_validation_failure_publishes_no_row() {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 0,
+        ..LargeValueStagingPolicy::default()
     });
     std::thread::sleep(std::time::Duration::from_millis(2));
     assert_eq!(
@@ -254,6 +255,7 @@ fn failed_streaming_publication_evicts_the_finalized_staged_root() {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 0,
+        ..LargeValueStagingPolicy::default()
     });
     std::thread::sleep(std::time::Duration::from_millis(2));
     assert_eq!(
@@ -270,6 +272,7 @@ fn push_streaming_stops_at_the_ingress_limit_and_closes_the_upload() {
         incoming_bytes_per_window: 1,
         window_ms: 60_000,
         max_age_ms: 10 * 60 * 1_000,
+        ..LargeValueStagingPolicy::default()
     });
     let cells = BTreeMap::from([("done".to_owned(), Value::Bool(false))]);
     let mut upload = db
@@ -315,6 +318,7 @@ fn maintenance_evicted_local_stream_handles_cannot_recreate_pending_uploads() {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 0,
+        ..LargeValueStagingPolicy::default()
     });
     std::thread::sleep(std::time::Duration::from_millis(2));
     assert_eq!(
@@ -360,6 +364,7 @@ fn native_reader_streaming_uses_the_managed_ingress_and_cleanup_path() {
         // Keep this test isolated to ingress admission; expiry behavior is
         // exercised independently below.
         max_age_ms: 10 * 60 * 1_000,
+        ..LargeValueStagingPolicy::default()
     });
 
     let result = jazz::block_on(db.insert_streaming_value(
@@ -399,6 +404,7 @@ fn native_reader_failure_releases_its_pending_upload() {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 0,
+        ..LargeValueStagingPolicy::default()
     });
     std::thread::sleep(std::time::Duration::from_millis(2));
     assert_eq!(
@@ -423,6 +429,7 @@ fn explicit_streaming_abort_releases_the_pending_upload_immediately() {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 0,
+        ..LargeValueStagingPolicy::default()
     });
     std::thread::sleep(std::time::Duration::from_millis(2));
     assert_eq!(

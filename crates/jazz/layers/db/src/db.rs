@@ -2319,6 +2319,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
                 transfer_listeners: sync::TransferListeners::default(),
+                resumable_grants: RefCell::default(),
                 unit_inserts: RefCell::default(),
                 account_registry: RefCell::default(),
                 #[cfg(feature = "e2ee-client")]
@@ -12318,6 +12319,11 @@ struct Store<
     /// Callbacks told of uploads' progress ([`Db::subscribe_transfers`]),
     /// by id, and the next id.
     pub(crate) transfer_listeners: sync::TransferListeners,
+    /// Per receipt author: when its resumable-age window started (ms)
+    /// and the node bytes granted that age in it
+    /// ([`LargeValueStagingPolicy::resumable_quota_bytes`]). In memory: a
+    /// restart starts every window afresh.
+    pub(crate) resumable_grants: RefCell<HashMap<Vec<u8>, (i64, u64)>>,
     /// Dropped uploads queue cleanup without recursively borrowing the owner.
     upload_cleanup: Rc<RefCell<Vec<[u8; 32]>>>,
     /// `conn.total_changes()` after the last large-value reclaim pass that

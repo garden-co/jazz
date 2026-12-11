@@ -2283,6 +2283,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                 incoming_bytes_per_window,
                 window_ms,
                 max_age_ms,
+                ..LargeValueStagingPolicy::default()
             });
         Ok(())
     }

@@ -1547,7 +1547,16 @@ struct PushJob {
     /// A batch read but refused by a full queue: it goes first, before
     /// more is read.
     ready: Option<ReadyBatch>,
+    /// For a push that started on an earlier link: `HeldChunks` asks
+    /// still to send, by id, and those sent and not yet answered. The push
+    /// waits for every answer, then skips what the server holds.
+    asks: VecDeque<(u64, Vec<[u8; 32]>)>,
+    asked: HashMap<u64, Vec<[u8; 32]>>,
 }
+
+/// The most hashes one `HeldChunks` names (1 MiB of them): a larger
+/// push asks in several.
+const HELD_CHUNKS_HASHES: usize = 32 * 1024;
 
 /// A `PushChunks` batch, with what its nodes count for.
 struct ReadyBatch {
@@ -1559,6 +1568,8 @@ struct ReadyBatch {
 /// A `PushChunks` sent on the current link and not yet acknowledged
 /// (`ChunksStored`), oldest first.
 struct UnackedPush {
+    /// For a `HeldChunks`: its id, until its answer says what it counts.
+    ask: Option<u64>,
     tx: Option<u64>,
     bytes: u64,
     hashes: Vec<[u8; 32]>,
@@ -2068,6 +2079,26 @@ pub enum SyncMessage {
     ChunksStored {
         through: u64,
     },
+    /// Client → server (tag 26), only with
+    /// [`crate::wire::FEATURE_CHUNK_RESUME`]: before pushing again the
+    /// nodes of a commit whose push started on an earlier link, which of
+    /// `hashes` the server holds under this session's own receipts. Counts
+    /// as a push for `ChunksStored`: acknowledged once those held nodes are
+    /// stored end to end.
+    HeldChunks {
+        id: u64,
+        hashes: Vec<[u8; 32]>,
+    },
+    /// Server → client (tag 27): the answer to `HeldChunks` `id`, a bit
+    /// per hash in order (least significant bit first), set where an
+    /// unexpired receipt of this session's author holds it. Only the
+    /// session's own receipts count (SPEC 19.8): nothing says whether
+    /// anyone else holds a node. Answering extends those receipts so they
+    /// last until the commit.
+    Held {
+        id: u64,
+        held: Vec<u8>,
+    },
 }
 
 fn strip_history_floors(message: &mut SyncMessage) {
@@ -2298,6 +2329,8 @@ impl SyncMessage {
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::EncryptionStage(_) => "EncryptionStage",
             Self::ChunksStored { .. } => "ChunksStored",
+            Self::HeldChunks { .. } => "HeldChunks",
+            Self::Held { .. } => "Held",
         }
     }
 }
@@ -2365,6 +2398,8 @@ fn log_message(hop: &'static str, message: &SyncMessage) {
         SyncMessage::ConnectionSettled { through } => format!("through={through}"),
         SyncMessage::EncryptionStage(stages) => format!("stage={stages:?}"),
         SyncMessage::ChunksStored { through } => format!("through={through}"),
+        SyncMessage::HeldChunks { id, hashes } => format!("id={id} hashes={}", hashes.len()),
+        SyncMessage::Held { id, held } => format!("id={id} bytes={}", held.len()),
         _ => String::new(),
     };
     tracing::debug!(target: "jazz::sync", hop, kind = message.kind(), bytes, "{detail}");
@@ -3189,6 +3224,12 @@ pub(crate) struct Client {
     /// ([`Store::push_ahead`]). The commit waits in the outbox behind
     /// its push; a new link plans it again.
     pushing: HashMap<TxId, PushJob>,
+    /// Commits whose push started on some link (or before a restart):
+    /// pushed again, they first ask what the server still holds.
+    attempted: HashSet<TxId>,
+    /// `HeldChunks` asked and not yet answered, by id: whose push.
+    asks: HashMap<u64, TxId>,
+    next_ask: u64,
     /// This store's own commits with large values, by local seq: how far
     /// their uploads got.
     uploads: BTreeMap<u64, UploadState>,
@@ -8563,6 +8604,37 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
+    /// When a node `author` pushes now is released if its commit never
+    /// comes: the staging policy's maximum age, or for a session that
+    /// resumes (`resumes`) its longer resumable age while the author's
+    /// pushes in the current window stay within its quota (`bytes` more
+    /// counted against it).
+    fn receipt_expiry(&self, author: &[u8], resumes: bool, bytes: u64) -> i64 {
+        let policy = self.staging_policy.get();
+        let now = now_ms();
+        let short = i64::try_from(policy.max_age_ms).unwrap_or(i64::MAX);
+        let long =
+            i64::try_from(policy.resumable_max_age_ms.max(policy.max_age_ms)).unwrap_or(i64::MAX);
+        if !resumes || long <= short {
+            return now.saturating_add(short);
+        }
+        let mut grants = self.resumable_grants.borrow_mut();
+        // Windows that ended hold nothing: forget them as the map grows.
+        if grants.len() > 1024 {
+            grants.retain(|_, (start, _)| now.saturating_sub(*start) < long);
+        }
+        let grant = grants.entry(author.to_vec()).or_insert((now, 0));
+        if now.saturating_sub(grant.0) >= long {
+            *grant = (now, 0);
+        }
+        if grant.1.saturating_add(bytes) <= policy.resumable_quota_bytes {
+            grant.1 += bytes;
+            now.saturating_add(long)
+        } else {
+            now.saturating_add(short)
+        }
+    }
+
     /// The wire features session `index`'s link negotiated.
     fn session_link_features(&self, index: usize) -> crate::wire::WireFeatures {
         let subscriber = SubscriberId {
@@ -8593,6 +8665,61 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 through: session.pushes_acked,
             });
         }
+    }
+
+    /// The upstream's answer to `HeldChunks` `ask`: the push it was for
+    /// skips what the server holds, which counts as uploaded once
+    /// acknowledged (at once over a link that does not acknowledge).
+    fn held_answer(&self, ask: u64, held: &[u8]) {
+        let settled = {
+            let Some(mut client) = self.client_mut() else {
+                return;
+            };
+            let client = &mut *client;
+            let Some(id) = client.asks.remove(&ask) else {
+                return;
+            };
+            let Some(job) = client.pushing.get_mut(&id) else {
+                return;
+            };
+            let Some(hashes) = job.asked.remove(&ask) else {
+                return;
+            };
+            let held: HashSet<[u8; 32]> = hashes
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    held.get(index / 8)
+                        .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+                })
+                .map(|(_, hash)| *hash)
+                .collect();
+            let mut bytes = 0;
+            job.nodes.retain(|node| {
+                let keep = !held.contains(&node.request.object_hash);
+                if !keep {
+                    bytes += node.size;
+                }
+                keep
+            });
+            let tx = job.tx;
+            let held: Vec<[u8; 32]> = held.into_iter().collect();
+            if let Some(entry) = client
+                .unacked
+                .iter_mut()
+                .find(|entry| entry.ask == Some(ask))
+            {
+                entry.bytes = bytes;
+                entry.hashes = held;
+                Vec::new()
+            } else {
+                if let Some(tx) = tx {
+                    client.credit_upload(tx, bytes);
+                }
+                held
+            }
+        };
+        self.stored_upstream(settled);
     }
 
     /// The upstream stored this link's first `through` pushes.
@@ -8797,6 +8924,43 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let Some(mut job) = self.client_mut().expect("client").pushing.remove(id) else {
                 return Ok(true);
             };
+            // A resumed push asks first, and waits for every answer.
+            while let Some((ask, hashes)) = job.asks.pop_front() {
+                let message = SyncMessage::HeldChunks {
+                    id: ask,
+                    hashes: hashes.clone(),
+                };
+                let sent = transport.borrow_mut().send(message.clone());
+                match sent {
+                    Ok(()) => {
+                        log_message("client→upstream", &message);
+                        let acks =
+                            transport.borrow().features() & crate::wire::FEATURE_CHUNK_ACKS != 0;
+                        if acks {
+                            self.client_mut()
+                                .expect("client")
+                                .unacked
+                                .push_back(UnackedPush {
+                                    ask: Some(ask),
+                                    tx: job.tx,
+                                    bytes: 0,
+                                    hashes: Vec::new(),
+                                });
+                        }
+                        job.asked.insert(ask, hashes);
+                    }
+                    Err(TransportError::Backpressure) => {
+                        job.asks.push_front((ask, hashes));
+                        self.client_mut().expect("client").pushing.insert(*id, job);
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
+                }
+            }
+            if !job.asked.is_empty() {
+                self.client_mut().expect("client").pushing.insert(*id, job);
+                return Ok(false);
+            }
             let batch = match job.ready.take() {
                 Some(batch) => batch,
                 None => {
@@ -8853,11 +9017,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     let tx = job.tx;
                     let handed = {
                         let client = &mut *self.client_mut().expect("client");
+                        client.attempted.insert(*id);
                         if !done {
                             client.pushing.insert(*id, job);
                         }
                         if acks {
-                            client.unacked.push_back(UnackedPush { tx, bytes, hashes });
+                            client.unacked.push_back(UnackedPush {
+                                ask: None,
+                                tx,
+                                bytes,
+                                hashes,
+                            });
                             Vec::new()
                         } else {
                             if let Some(tx) = tx {
@@ -10745,6 +10915,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
             let expected = Some(self.expected_rows(tx, &ops, &rows, &over).await?);
+            // It may have pushed some of its nodes before the restart.
+            if large_estimate(&commit).is_some() {
+                client.attempted.insert(id);
+            }
             if *id.node.as_bytes() == client.node
                 && let Some(estimate) = large_estimate(&commit)
             {
@@ -11040,6 +11214,9 @@ impl Client {
             parked_advice: HashMap::new(),
             pushed: HashMap::new(),
             pushing: HashMap::new(),
+            attempted: HashSet::new(),
+            asks: HashMap::new(),
+            next_ask: 0,
             uploads: BTreeMap::new(),
             uploads_changed: BTreeSet::new(),
             uploads_reported: HashMap::new(),
@@ -11189,6 +11366,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // Commits, their chunk pushes and chunk requests a full queue held
             // back are sent again below from what is still owed.
             client.pushing.clear();
+            client.asks.clear();
             client.reset_push_acks();
             client.port.queues.outbox.borrow_mut().retain(|m| {
                 !matches!(
@@ -11200,6 +11378,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         | SyncMessage::ResendWhole { .. }
                         | SyncMessage::Commit { .. }
                         | SyncMessage::PushChunks { .. }
+                        | SyncMessage::HeldChunks { .. }
                         | SyncMessage::ChunkRequests { .. }
                 )
             });
@@ -13338,6 +13517,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         inner.receive_chunks(nodes, missing).await?;
                     }
                     SyncMessage::ChunksStored { through } => inner.chunks_stored(through),
+                    SyncMessage::Held { id, held } => inner.held_answer(id, &held),
                     other => queue.push_back(other),
                 }
             }
@@ -13953,6 +14133,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.pending.borrow_mut().settled_upstream += 1;
                             }
                             let node = client.node;
+                            client.attempted.remove(&id);
                             (node, client.pushed.remove(&tx))
                         };
                         if let Some(hashes) = &hashes {
@@ -14464,12 +14645,30 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     client.uploads_changed.insert(tx);
                 }
                 if !nodes.is_empty() {
+                    // Started on an earlier link: ask what the server
+                    // still holds before pushing it again.
+                    let mut asks = VecDeque::new();
+                    if client.attempted.contains(id)
+                        && features & crate::wire::FEATURE_CHUNK_RESUME != 0
+                    {
+                        for part in nodes.chunks(HELD_CHUNKS_HASHES) {
+                            let ask = client.next_ask;
+                            client.next_ask += 1;
+                            client.asks.insert(ask, *id);
+                            asks.push_back((
+                                ask,
+                                part.iter().map(|node| node.request.object_hash).collect(),
+                            ));
+                        }
+                    }
                     client.pushing.insert(
                         *id,
                         PushJob {
                             tx: own,
                             nodes: nodes.into(),
                             ready: None,
+                            asks,
+                            asked: HashMap::new(),
                         },
                     );
                 }
@@ -16462,7 +16661,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Record what a message held for session `index` may change.
     fn note_held(&self, barrier: &mut HeldWrites, message: &SyncMessage) {
         match message {
-            SyncMessage::PushChunks { .. } | SyncMessage::ChunkRequests { .. } => {}
+            SyncMessage::PushChunks { .. }
+            | SyncMessage::HeldChunks { .. }
+            | SyncMessage::ChunkRequests { .. } => {}
             SyncMessage::Read { id, .. } => {
                 barrier.reads.insert(*id);
             }
@@ -19765,13 +19966,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             SyncMessage::PushChunks { nodes } => {
                 let inner = self.inner.without_overlay();
-                let max_age =
-                    i64::try_from(self.inner.staging_policy.get().max_age_ms).unwrap_or(i64::MAX);
-                let expires = now_ms().saturating_add(max_age);
+                let author = receipt_author(&inner.sessions.borrow()[index].identity);
+                let resumes = self.session_features(index) & crate::wire::FEATURE_CHUNK_RESUME != 0;
+                let bytes: u64 = nodes.iter().map(|node| node.bytes.len() as u64).sum();
+                let expires = inner.receipt_expiry(&author, resumes, bytes);
                 // A relay pushes what its sessions push on to its upstream,
                 // ahead of the commits that name it.
                 let relay = inner.client().is_some();
-                let author = receipt_author(&inner.sessions.borrow()[index].identity);
                 // What a relay's upstream must still store before the
                 // session's push is acknowledged (end to end).
                 let mut pending = HashSet::new();
@@ -19819,6 +20020,42 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     })
                     .await?;
                 inner.sessions.borrow_mut()[index].pushes.push_back(pending);
+                inner.flush_push_acks(index);
+            }
+            SyncMessage::HeldChunks { id, hashes } => {
+                let inner = self.inner.without_overlay();
+                let author = receipt_author(&inner.sessions.borrow()[index].identity);
+                let now = now_ms();
+                let max_age =
+                    i64::try_from(self.inner.staging_policy.get().max_age_ms).unwrap_or(i64::MAX);
+                let held = crate::large::held_receipts(
+                    &inner.conn,
+                    &hashes,
+                    &author,
+                    now,
+                    now.saturating_add(max_age),
+                )
+                .await?;
+                // Held counts as a push: a relay acknowledges it once its
+                // upstream stored the held nodes too.
+                let mut pending = HashSet::new();
+                if let Some(stored_upstream) =
+                    inner.client().map(|client| client.stored_upstream.clone())
+                {
+                    for (index, hash) in hashes.iter().enumerate() {
+                        if held[index / 8] & (1 << (index % 8)) != 0
+                            && !stored_upstream.contains(hash)
+                            && !crate::large::settled_here(&inner.conn, hash).await?
+                        {
+                            pending.insert(*hash);
+                        }
+                    }
+                }
+                {
+                    let session = &mut inner.sessions.borrow_mut()[index];
+                    session.outbox.push(SyncMessage::Held { id, held });
+                    session.pushes.push_back(pending);
+                }
                 inner.flush_push_acks(index);
             }
             other => return Err(unsupported(format!("server received {other:?}"))),

@@ -1904,6 +1904,16 @@ pub struct LargeValueStagingPolicy {
     /// How long an untouched upload (or pushed node awaiting its commit)
     /// is held before maintenance releases it.
     pub max_age_ms: u64,
+    /// How long a pushed node awaiting its commit is held for a session
+    /// that resumes interrupted pushes
+    /// ([`crate::wire::FEATURE_CHUNK_RESUME`]): long enough for a phone
+    /// that went offline mid-upload to pick up where it stopped. Never
+    /// shorter than `max_age_ms`.
+    pub resumable_max_age_ms: u64,
+    /// The node bytes one author's sessions may push under the resumable
+    /// age per `resumable_max_age_ms`: past it, their pushes are held for
+    /// `max_age_ms`. Bounds what one author holds on the server unclaimed.
+    pub resumable_quota_bytes: u64,
 }
 
 impl Default for LargeValueStagingPolicy {
@@ -1913,6 +1923,8 @@ impl Default for LargeValueStagingPolicy {
             incoming_bytes_per_window: 256 * 1024 * 1024,
             window_ms: 1_000,
             max_age_ms: 10 * 60 * 1_000,
+            resumable_max_age_ms: 24 * 60 * 60 * 1_000,
+            resumable_quota_bytes: 1 << 30,
         }
     }
 }

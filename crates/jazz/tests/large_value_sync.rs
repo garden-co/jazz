@@ -31,7 +31,7 @@ use common::{allow_all_policies, compile_schema, exists, outer_eq, session_eq};
 
 const LARGE: usize = 300 * 1024;
 
-fn open(node: u8, author: AuthorSubject) -> Db {
+fn config(node: u8, author: AuthorSubject) -> DbConfig {
     let docs = TableSchemaBuilder::new("docs")
         .column("body", ColumnType::Text)
         .column("blob", ColumnType::Bytea)
@@ -114,14 +114,17 @@ fn open(node: u8, author: AuthorSubject) -> Db {
     {
         *column = column.clone().merge_strategy(ColumnMergeStrategy::Text);
     }
-    let config = DbConfig::new(
+    DbConfig::new(
         compile_schema(&schema),
         DbIdentity {
             node: NodeUuid::from_bytes([node; 16]),
             author,
         },
-    );
-    block_on(Db::open(config)).unwrap()
+    )
+}
+
+fn open(node: u8, author: AuthorSubject) -> Db {
+    block_on(Db::open(config(node, author))).unwrap()
 }
 
 fn user(n: u8) -> AuthorSubject {
@@ -1930,6 +1933,7 @@ fn held_upload() -> (Db, Db, (Log, Wire, Wire)) {
         incoming_bytes_per_window: LARGE as u64,
         window_ms: 60_000,
         max_age_ms: 10 * 60 * 1_000,
+        ..jazz::db::LargeValueStagingPolicy::default()
     });
     insert(
         &server,
@@ -2041,6 +2045,7 @@ fn reads_wait_for_commits_held_by_the_ingress_limit() {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 10 * 60 * 1_000,
+        ..jazz::db::LargeValueStagingPolicy::default()
     });
     pump(&server, &[&alice]);
     assert!(local_cell(&server, "docs", 2, "body").unwrap().is_some());
@@ -2087,6 +2092,7 @@ fn reads_reaching_a_held_table_through_policies_or_includes_wait() {
             incoming_bytes_per_window: u64::MAX,
             window_ms: 60_000,
             max_age_ms: 10 * 60 * 1_000,
+            ..jazz::db::LargeValueStagingPolicy::default()
         });
         pump(&server, &[&alice]);
         assert!(
@@ -2150,6 +2156,7 @@ fn a_snapshot_read_naming_a_held_commit_waits_for_it() {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 10 * 60 * 1_000,
+        ..jazz::db::LargeValueStagingPolicy::default()
     });
     for _ in 0..3 {
         block_on(server.tick()).unwrap();
@@ -4857,4 +4864,293 @@ fn download_progress_counts_the_bytes_held_here() {
     assert_eq!(after.state, TransferState::Done);
     assert_eq!(after.done_bytes, after.total_bytes);
     assert_eq!(progress(&server).state, TransferState::Done);
+}
+
+/// What one tick of the client sent up: (kind, node bytes for a push).
+fn drain_up(up: &Wire) -> Vec<(&'static str, usize)> {
+    up.borrow()
+        .iter()
+        .map(|message| {
+            let bytes = match message {
+                SyncMessage::PushChunks { nodes } => nodes.iter().map(|n| n.bytes.len()).sum(),
+                _ => 0,
+            };
+            (message.kind(), bytes)
+        })
+        .collect()
+}
+
+/// Tick `client` and `server` `ticks` times, recording what went up.
+fn run(client: &Db, server: &Db, up: &Wire, ticks: usize) -> Vec<(&'static str, usize)> {
+    let mut sent = Vec::new();
+    for _ in 0..ticks {
+        block_on(client.tick()).unwrap();
+        sent.extend(drain_up(up));
+        block_on(server.tick()).unwrap();
+    }
+    block_on(client.tick()).unwrap();
+    sent
+}
+
+fn pushed_bytes(sent: &[(&'static str, usize)]) -> usize {
+    sent.iter().map(|(_, bytes)| bytes).sum()
+}
+
+const RESUME: jazz::wire::WireFeatures =
+    jazz::wire::FEATURE_CHUNK_ACKS | jazz::wire::FEATURE_CHUNK_RESUME;
+
+/// A push cut off part-way resumes on the next link: the client asks what
+/// the server holds under its receipts and pushes only the rest.
+#[test]
+fn an_interrupted_push_resumes_where_it_stopped() {
+    use jazz::db::TransferState;
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (up, _down, link) = connect_bounded_handle(&server, &alice, user(1), 1, RESUME);
+    let blob = text(21, 8 << 20).into_bytes();
+    insert_blob(&alice, 1, &blob);
+    let first = run(&alice, &server, &up, 4);
+    let before = pushed_bytes(&first);
+    assert!(
+        before > 0 && before < blob.len() * 3 / 4,
+        "part of it went up: {before}"
+    );
+    let progress = alice.transfers()[0].progress;
+    assert!(progress.done_bytes > 0, "{progress:?}");
+    // The link drops; the next one picks up where it stopped.
+    alice.detach_connection(&link);
+    let (up, _down) = connect_bounded(&server, &alice, user(1), 1, RESUME);
+    let second = run(&alice, &server, &up, 32);
+    assert!(second.iter().any(|(kind, _)| *kind == "HeldChunks"));
+    let after = pushed_bytes(&second);
+    assert!(
+        after + before < blob.len() + blob.len() / 8,
+        "the second link pushed only the rest: {before} then {after} of {}",
+        blob.len()
+    );
+    assert_eq!(
+        local_cell(&server, "docs", 1, "blob").unwrap(),
+        Some(Value::Bytes(blob))
+    );
+    let progress = alice.transfers()[0].progress;
+    assert_eq!(progress.state, TransferState::Done);
+}
+
+/// Over a link without resume (an older server), a push starts over.
+#[test]
+fn without_resume_an_interrupted_push_starts_over() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (up, _down, link) =
+        connect_bounded_handle(&server, &alice, user(1), 1, jazz::wire::FEATURE_CHUNK_ACKS);
+    let blob = text(22, 4 << 20).into_bytes();
+    insert_blob(&alice, 1, &blob);
+    let before = pushed_bytes(&run(&alice, &server, &up, 2));
+    assert!(before > 0);
+    alice.detach_connection(&link);
+    let (up, _down) = connect_bounded(&server, &alice, user(1), 1, jazz::wire::FEATURE_CHUNK_ACKS);
+    let second = run(&alice, &server, &up, 32);
+    assert!(!second.iter().any(|(kind, _)| *kind == "HeldChunks"));
+    assert!(pushed_bytes(&second) >= blob.len());
+    assert_eq!(
+        local_cell(&server, "docs", 1, "blob").unwrap(),
+        Some(Value::Bytes(blob))
+    );
+}
+
+/// Push `len` bytes as alice over a resuming link until `batches` pushes
+/// went up (with `policy` on the server), drop the link, and ask the
+/// server as `asker` which of those nodes it holds: (held, asked).
+fn held_after_push(
+    policy: Option<jazz::db::LargeValueStagingPolicy>,
+    len: usize,
+    batches: usize,
+    asker: u8,
+) -> (usize, usize) {
+    let server = open(0, AuthorSubject::SYSTEM);
+    if let Some(policy) = policy {
+        server.set_large_value_staging_policy(policy);
+    }
+    let alice = open(1, user(1));
+    let (up, _down, link) = connect_bounded_handle(&server, &alice, user(1), 1, RESUME);
+    insert_blob(&alice, 1, &text(23, len).into_bytes());
+    let mut hashes: Vec<[u8; 32]> = Vec::new();
+    let mut pushes = 0;
+    for _ in 0..32 {
+        block_on(alice.tick()).unwrap();
+        for message in up.borrow().iter() {
+            if let SyncMessage::PushChunks { nodes } = message {
+                pushes += 1;
+                hashes.extend(nodes.iter().map(|n| n.hash));
+            }
+        }
+        block_on(server.tick()).unwrap();
+        if pushes >= batches {
+            break;
+        }
+    }
+    assert!(pushes >= batches, "{pushes} pushes");
+    alice.detach_connection(&link);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let (up, down) = (Wire::default(), Wire::default());
+    server
+        .accept_subscriber(
+            Box::new(Bounded {
+                out: down.clone(),
+                inbound: up.clone(),
+                cap: usize::MAX,
+                features: RESUME,
+            }),
+            user(asker),
+        )
+        .unwrap();
+    up.borrow_mut().push_back(SyncMessage::HeldChunks {
+        id: 7,
+        hashes: hashes.clone(),
+    });
+    block_on(server.tick()).unwrap();
+    let held = down
+        .borrow()
+        .iter()
+        .find_map(|message| match message {
+            SyncMessage::Held { id: 7, held } => Some(held.clone()),
+            _ => None,
+        })
+        .expect("an answer");
+    let count = (0..hashes.len())
+        .filter(|index| held[index / 8] & (1 << (index % 8)) != 0)
+        .count();
+    (count, hashes.len())
+}
+
+/// `Held` counts only the asking session's author's own unexpired
+/// receipts: another identity asking about the same nodes learns nothing,
+/// and an expired receipt is not held.
+#[test]
+fn held_answers_only_for_the_askers_own_unexpired_receipts() {
+    let (count, all) = held_after_push(None, 3 << 20, 1, 1);
+    assert_eq!(count, all, "alice holds what she pushed");
+    assert_eq!(
+        held_after_push(None, 3 << 20, 1, 2).0,
+        0,
+        "bob learns nothing"
+    );
+    let expiring = jazz::db::LargeValueStagingPolicy {
+        max_age_ms: 0,
+        resumable_max_age_ms: 0,
+        ..jazz::db::LargeValueStagingPolicy::default()
+    };
+    assert_eq!(
+        held_after_push(Some(expiring), 3 << 20, 1, 1).0,
+        0,
+        "an expired receipt is not held"
+    );
+}
+
+/// A resuming session's pushes get the longer resumable age only within
+/// its author's quota: past it they get the staging policy's maximum age.
+#[test]
+fn resumable_receipts_are_bounded_by_the_authors_quota() {
+    let policy = jazz::db::LargeValueStagingPolicy {
+        max_age_ms: 0,
+        resumable_max_age_ms: 60 * 60 * 1_000,
+        resumable_quota_bytes: 3 << 19,
+        ..jazz::db::LargeValueStagingPolicy::default()
+    };
+    let (count, all) = held_after_push(Some(policy), 4 << 20, 3, 1);
+    // A batch is a little over 1 MiB: the first fits the 1.5 MiB quota,
+    // the rest lapse at once.
+    assert!(count > 0 && count < all / 2, "{count} of {all} held");
+}
+
+/// A push cut off part-way resumes after the client restarts too: its
+/// pending commit reloads, asks what the server holds, and pushes the rest.
+#[test]
+fn an_interrupted_push_resumes_after_a_restart() {
+    let dir = std::env::temp_dir().join(format!("jazz-resume-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("alice.sqlite");
+    let open_alice = || {
+        block_on(Db::open_at(
+            config(1, user(1)),
+            &path,
+            jazz::db::FileOptions::default(),
+        ))
+        .unwrap()
+    };
+    let server = open(0, AuthorSubject::SYSTEM);
+    let blob = text(24, 8 << 20).into_bytes();
+    let before = {
+        let alice = open_alice();
+        let (up, _down) = connect_bounded(&server, &alice, user(1), 1, RESUME);
+        insert_blob(&alice, 1, &blob);
+        pushed_bytes(&run(&alice, &server, &up, 4))
+    };
+    assert!(before > 0 && before < blob.len() * 3 / 4, "{before}");
+    let alice = open_alice();
+    let (up, _down) = connect_bounded(&server, &alice, user(1), 1, RESUME);
+    let second = run(&alice, &server, &up, 32);
+    assert!(second.iter().any(|(kind, _)| *kind == "HeldChunks"));
+    let after = pushed_bytes(&second);
+    assert!(
+        after + before < blob.len() + blob.len() / 8,
+        "only the rest went up after the restart: {before} then {after}"
+    );
+    assert_eq!(
+        local_cell(&server, "docs", 1, "blob").unwrap(),
+        Some(Value::Bytes(blob))
+    );
+    drop(alice);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Through a relay, each hop resumes on its own: the relay's upstream
+/// link drops mid-push and the relay picks up where it stopped, and the
+/// tab's upload still finishes once the server holds it all.
+#[test]
+fn a_relay_resumes_its_own_interrupted_push() {
+    use jazz::db::TransferState;
+    let core = open(0, AuthorSubject::SYSTEM);
+    let relay = open(5, user(5));
+    let tab = open(6, user(5));
+    let (relay_up, _relay_down, relay_link) =
+        connect_bounded_handle(&core, &relay, user(5), 1, RESUME);
+    let (_tab_up, _tab_down) = connect_bounded(&relay, &tab, user(5), usize::MAX, RESUME);
+    let blob = text(25, 8 << 20).into_bytes();
+    insert_blob(&tab, 1, &blob);
+    let mut first = Vec::new();
+    for _ in 0..4 {
+        block_on(tab.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+        first.extend(drain_up(&relay_up));
+        block_on(core.tick()).unwrap();
+    }
+    let before = pushed_bytes(&first);
+    assert!(before > 0 && before < blob.len() * 3 / 4, "{before}");
+    relay.detach_connection(&relay_link);
+    let (relay_up, _relay_down) = connect_bounded(&core, &relay, user(5), 1, RESUME);
+    let mut second = Vec::new();
+    for _ in 0..48 {
+        block_on(tab.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+        second.extend(drain_up(&relay_up));
+        block_on(core.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+        block_on(tab.tick()).unwrap();
+        if tab.transfers()[0].progress.state == TransferState::Done {
+            break;
+        }
+    }
+    assert!(second.iter().any(|(kind, _)| *kind == "HeldChunks"));
+    let after = pushed_bytes(&second);
+    assert!(
+        after + before < blob.len() + blob.len() / 8,
+        "the relay pushed only the rest: {before} then {after}"
+    );
+    assert_eq!(tab.transfers()[0].progress.state, TransferState::Done);
+    assert_eq!(
+        local_cell(&core, "docs", 1, "blob").unwrap(),
+        Some(Value::Bytes(blob))
+    );
 }

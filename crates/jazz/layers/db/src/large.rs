@@ -2237,6 +2237,46 @@ pub(crate) async fn settled_here<Driver: SqlConnection + Send>(
     .map_err(storage)
 }
 
+/// Which of `hashes` `author` holds under a receipt unexpired at `now`,
+/// a bit per hash in order (least significant first). Those it holds are
+/// kept until `extend_to` at least, so they last until the commit.
+pub(crate) async fn held_receipts<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hashes: &[[u8; 32]],
+    author: &[u8],
+    now: i64,
+    extend_to: i64,
+) -> Result<Vec<u8>, Error> {
+    let mut bits = vec![0u8; hashes.len().div_ceil(8)];
+    for (index, hash) in hashes.iter().enumerate() {
+        let held: bool = conn
+            .cached_row(
+                "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt \
+                 WHERE hash = ?1 AND author = ?2 AND expires > ?3)",
+                crate::storage::params![hash.as_slice(), author, now],
+                |r| r.get(0),
+            )
+            .await
+            .map_err(storage)?;
+        if held {
+            bits[index / 8] |= 1 << (index % 8);
+            (async {
+                let mut statement = conn.prepare(
+                    "UPDATE _jazz_lv_receipt SET expires = MAX(expires, ?3) \
+                     WHERE hash = ?1 AND author = ?2",
+                    true,
+                )?;
+                statement
+                    .execute(crate::storage::params![hash.as_slice(), author, extend_to])
+                    .await
+            })
+            .await
+            .map_err(storage)?;
+        }
+    }
+    Ok(bits)
+}
+
 /// Store a node a session (`author`) pushed ahead of its commit, held by
 /// the session's receipt until `expires`.
 pub(crate) async fn receive_pushed<Driver: SqlConnection + Send>(
