@@ -115,6 +115,8 @@ mod frozen_reference_column;
 mod gather_policy_double_ref;
 #[path = "../held_rows.rs"]
 mod held_rows;
+#[path = "../history_permissions.rs"]
+mod history_permissions;
 #[path = "../history_policy_encoding.rs"]
 mod history_policy_encoding;
 #[path = "../history_reads.rs"]

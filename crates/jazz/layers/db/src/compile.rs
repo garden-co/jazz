@@ -16,7 +16,7 @@ use crate::query::{
     RelationKeyRef, RelationPredicate, RelationProjectExpr, RelationRowIdRef, RelationValueRef,
 };
 use crate::records::{Value, ValueType};
-use crate::tools::{CmpOp, Operation, PolicyExpr, PolicyValue};
+use crate::tools::{CmpOp, HistoryPolicy, Operation, PolicyExpr, PolicyValue};
 
 use crate::values::{
     STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, claim_as, claims_as,
@@ -281,6 +281,10 @@ pub struct Ctx<'a> {
     /// refused rather than followed (it could recurse without end). A
     /// deployment refuses such a policy first (`check_deployable_policies`).
     in_inherits_from: bool,
+    /// Compiling a history rule (SPEC 7.6) for the version at this alias:
+    /// [`PolicyExpr::SelfRead`] and [`PolicyExpr::AtVersion`] are allowed
+    /// only then.
+    history_version: Option<String>,
     /// Pins of the root row's columns: `(column SQL, placeholder)` for each
     /// top-level `column IS literal` filter of a plain read (see
     /// [`Ctx::pinned_term`]). Recorded while `capture_pins` is set.
@@ -485,6 +489,7 @@ impl<'a> Ctx<'a> {
             next_alias: 0,
             namespace: None,
             in_inherits_from: false,
+            history_version: None,
             unknown_identities: 0,
             pins: Vec::new(),
             capture_pins: false,
@@ -2452,6 +2457,39 @@ impl<'a> Ctx<'a> {
         self.operation_policy(table, Operation::Select, alias, session)
     }
 
+    /// The history rule of `table` (SPEC 7.6) for the version at
+    /// `version`, whose current row is at `alias`, as `session`: `1` when
+    /// every version passes. An omitted rule is the read policy of the
+    /// current row (`hasCurrentAccess()`).
+    pub fn history_policy(
+        &mut self,
+        table: &Table,
+        alias: &str,
+        version: &str,
+        session: &Session,
+    ) -> Result<String, Error> {
+        if session.system {
+            return Ok("1".to_owned());
+        }
+        self.under_policy_schema(table, |ctx, table| match &table.policies.history {
+            HistoryPolicy::Omitted => match table.policy(Operation::Select) {
+                None => Ok("0".to_owned()),
+                Some(policy) => {
+                    ctx.policy_expr(policy, table, alias, None, session, DEFAULT_INHERITS_DEPTH)
+                }
+            },
+            HistoryPolicy::None => Ok("0".to_owned()),
+            HistoryPolicy::All => Ok("1".to_owned()),
+            HistoryPolicy::Rule(rule) => {
+                let outer = ctx.history_version.replace(version.to_owned());
+                let compiled =
+                    ctx.policy_expr(rule, table, alias, None, session, DEFAULT_INHERITS_DEPTH);
+                ctx.history_version = outer;
+                compiled
+            }
+        })
+    }
+
     pub fn operation_policy(
         &mut self,
         table: &Table,
@@ -2564,6 +2602,20 @@ impl<'a> Ctx<'a> {
         Ok(match policy {
             PolicyExpr::True => "1".to_owned(),
             PolicyExpr::False => "0".to_owned(),
+            // `hasCurrentAccess()`: this table's read policy, on the row
+            // the rule is evaluated on.
+            PolicyExpr::SelfRead if self.history_version.is_some() => {
+                match table.policy(Operation::Select) {
+                    None => "0".to_owned(),
+                    Some(read) => recurse(self, read)?,
+                }
+            }
+            PolicyExpr::AtVersion(_) if self.history_version.is_some() => {
+                return Err(query_error(
+                    "unsupported relation query: Reading history under a readHistory rule with \
+                     `past` or hasHistoricalAccess() is not supported in history queries yet",
+                ));
+            }
             PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => {
                 return Err(query_error(
                     "hasCurrentAccess(), hasHistoricalAccess(), now and past are only \
