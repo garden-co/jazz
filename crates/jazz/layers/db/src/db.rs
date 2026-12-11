@@ -55,6 +55,9 @@ pub use fanout::{
     fail_session_fanout_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
     set_policy_pins_for_test,
 };
+#[path = "keep_offline.rs"]
+mod keep_offline;
+pub use keep_offline::{KeepId, Kept, OfflineStatus};
 #[path = "large_ops.rs"]
 mod large_ops;
 pub(crate) use large_ops::byte_splices;
@@ -2617,6 +2620,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 published_versions: RefCell::default(),
                 validated_shapes: RefCell::default(),
                 upload_cleanup: Rc::default(),
+                keep: RefCell::default(),
                 reclaimed_at: Cell::default(),
                 ingress: Cell::default(),
                 #[cfg(any(test, feature = "testing"))]
@@ -13535,6 +13539,8 @@ struct Store<
     pub(crate) resumable_grants: RefCell<HashMap<Vec<u8>, (i64, u64)>>,
     /// Dropped uploads queue cleanup without recursively borrowing the owner.
     upload_cleanup: Rc<RefCell<Vec<[u8; 32]>>>,
+    /// Cells kept offline ([`Db::keep_offline`]).
+    keep: RefCell<keep_offline::KeepState>,
     /// `conn.total_changes()` after the last large-value reclaim pass that
     /// committed and left nothing queued: until a row changes again (a
     /// trigger's change counts), a pass would find nothing. `None` runs the

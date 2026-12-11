@@ -11018,6 +11018,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         client.port.queues.unavailable.borrow_mut().insert(request);
     }
 
+    /// Whether this replica's upstream link is up.
+    pub(super) fn upstream_connected(&self) -> bool {
+        self.client().is_some_and(|client| client.port.connected())
+    }
+
     /// Unavailable nodes may be supplied now (a new link, or a version that
     /// may hold them): they are asked for again. Clears both halves of the
     /// set [`Self::mark_unavailable`] fills.
@@ -17464,6 +17469,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             self.inner.without_overlay().retry_awaiting().await;
         }
         self.flush_settled();
+        // Kept-offline values ask for what they lack before the send.
+        if let Err(error) = self.keep_offline_pass().await {
+            tracing::warn!(target: "jazz::sync", "keeping values offline: {}", error.message);
+        }
         self.client_send().await?;
         let downloads = self.due_downloads().await;
         self.report_transfers(downloads);
