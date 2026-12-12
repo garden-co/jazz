@@ -275,6 +275,9 @@ struct Current {
     /// that user (issuer, subject), never linked again.
     refused_link: Option<(Option<AccountId>, String, String)>,
     last_failed: Option<Op>,
+    /// What an operation that went through still has to report: the
+    /// snapshot's error once it is done.
+    outcome: Option<SessionError>,
 }
 
 struct Inner {
@@ -481,7 +484,11 @@ impl JazzSession {
     /// client hasn't uploaded once it closes, so linking first waits up to
     /// 10 seconds for those writes to reach the server, and is
     /// [`Error::Refused`] if they haven't: nothing is linked, and the device
-    /// account stays signed in with its client and its writes. A persistent
+    /// account stays signed in with its client and its writes. Writes made
+    /// while the link request runs are waited for as long after it; the
+    /// link stands by then, so if some still haven't reached the server
+    /// they are lost with the device's client, and the session's snapshot
+    /// says so (`error` of kind `unsynced`, with how many). A persistent
     /// store keeps them for the linked user's client to upload.
     pub async fn link_device_account(&self) -> Result<()> {
         self.run(Op::LinkDevice).await
@@ -708,13 +715,18 @@ impl JazzSession {
             }
             match &result {
                 Ok(()) => {
-                    this.lock().last_failed = None;
+                    let outcome = {
+                        let mut current = this.lock();
+                        current.last_failed = None;
+                        current.outcome.take()
+                    };
                     this.set(|snapshot| {
-                        snapshot.error = None;
+                        snapshot.error = outcome;
                         snapshot.recovery = None;
                     });
                 }
                 Err(error) => {
+                    this.lock().outcome = None;
                     // A link that went through but whose reopen failed is
                     // retried by following the backend (the device account
                     // is the user's now), not by linking again.
@@ -977,15 +989,22 @@ impl JazzSession {
             self.upload_before_link(&jazz).await?;
         }
         self.unless_closing(session.link_account(token)).await??;
-        if in_memory {
-            // Written while the link was asked for: the link stands either
-            // way, so this waits as long, but refuses nothing.
-            let _ = self.upload_before_link(&jazz).await;
-        }
+        // Written while the link was asked for: the link stands either way,
+        // so this waits as long, and refuses nothing. What still hasn't
+        // reached the server is lost with the device's client: the session
+        // says so (`unsynced`) rather than nothing.
+        let lost = match in_memory && self.upload_before_link(&jazz).await.is_err() {
+            true => jazz.sync_status().pending_uploads,
+            false => 0,
+        };
         drop(jazz);
         self.transition();
         let config = self.user_config().user(Auth::Bearer(bearer.clone()));
-        self.switch_to(config, None).await
+        self.switch_to(config, None).await?;
+        if lost > 0 {
+            self.lock().outcome = Some(SessionError::from(&Error::Unsynced { pending: lost }));
+        }
+        Ok(())
     }
 
     /// Waits, up to [`UPLOAD_BEFORE_LINK`], until what `jazz` wrote reached

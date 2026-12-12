@@ -73,6 +73,9 @@ pub struct Links {
     pub revoke: bool,
     /// Links attempted so far.
     pub attempts: usize,
+    /// How long a link waits, once counted, before it is answered: a slow
+    /// backend, for what a client does meanwhile.
+    pub answer_delay: std::time::Duration,
     /// Users whose next `backend-sign-in` fails (`503`), once each.
     pub fail_sign_in: std::collections::HashSet<String>,
     /// Users `backend-sign-in` names no one for (`401`).
@@ -600,15 +603,17 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
         "issuer": jazz_app_support::jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
         "subject": subject,
     });
-    let (refused, appears, revoke) = {
+    let (refused, appears, revoke, delay) = {
         let mut links = backend.links.lock().unwrap();
         links.attempts += 1;
         (
             links.refused.contains(user),
             links.appear.contains(user),
             links.revoke,
+            links.answer_delay,
         )
     };
+    tokio::time::sleep(delay).await;
     if appears {
         account_of(backend, user).await;
     }

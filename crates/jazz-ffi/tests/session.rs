@@ -498,6 +498,60 @@ async fn a_sessions_link_is_refused_while_its_writes_cant_upload() {
     app.backend.shutdown().await.unwrap();
 }
 
+/// A write made while a session's link request runs, in memory, that
+/// can't reach the server in time: the link stands, the device's client
+/// closes, and the session says it lost the write (`unsynced`), not
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_link_reports_writes_lost_while_it_ran() {
+    let app = App::start().await;
+    let config = app.config(json!({ "auth": { "bearer": true }, "initial": "device",
+        "linkGuest": false, "storage": "memory" }));
+    let (slow_uplink, links) = (app.relay.upload_delay(), app.relay.links.clone());
+    tokio::task::spawn_blocking(move || {
+        let bearer = Arc::new(Bearer(Mutex::new(None)));
+        let session = Arc::new(Session::open(config, Some(bearer.clone())).unwrap());
+        snapshot_until(&session, |s| s["status"] == "ready");
+        let as_guest = session.jazz().unwrap();
+        let account = as_guest.account().unwrap().unwrap();
+        connected(&as_guest);
+        // Longer than a link waits for uploads (10 s); the link's answer
+        // waits until the write below is made.
+        slow_uplink(Duration::from_secs(13));
+        links.lock().unwrap().answer_delay = Duration::from_millis(500);
+
+        *bearer.0.lock().unwrap() = Some("token-carol-later".into());
+        let linking = std::thread::spawn({
+            let session = session.clone();
+            move || session.link_device_account()
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while links.lock().unwrap().attempts == 0 {
+            assert!(Instant::now() < deadline, "no link request");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        as_guest.insert("shows".into(), show(&account)).unwrap();
+        linking.join().unwrap().unwrap();
+        slow_uplink(Duration::ZERO);
+
+        let linked = parse(&session.snapshot().unwrap());
+        assert_eq!(linked["status"], "ready", "{linked}");
+        assert_eq!(linked["user"]["kind"], "backend", "{linked}");
+        assert_eq!(linked["error"]["kind"], "unsynced", "{linked}");
+        assert!(
+            linked["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 write(s) the server never got"),
+            "{linked}"
+        );
+        session.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.backend.shutdown().await.unwrap();
+}
+
 // --- The C ABI ---
 
 use jazz_ffi::c_abi::{
