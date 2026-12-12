@@ -540,7 +540,10 @@ impl Session {
     /// data carry over to their provider sign-in: opening with
     /// [`crate::Auth::bearer`] for that user reaches the same account. The
     /// session is then that user's ([`UserKind::Backend`]); this client
-    /// keeps syncing on the device key, unless the backend revokes it on
+    /// keeps syncing on the device key, and its writes keep the device's
+    /// login (`$createdBy.identity`; the account is the same) until the app
+    /// reopens with the bearer ([`crate::JazzSession::link_device_account`]
+    /// goes on as the linked login at once), unless the backend revokes it on
     /// linking (`guestKeyAfterLink: "revoke"`), when the session expires and
     /// the app reopens with the bearer.
     ///

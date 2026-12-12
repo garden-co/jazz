@@ -243,6 +243,11 @@ public class Jazz internal constructor(
     /**
      * Links this device account to the user's account with your app's own
      * sign-in ([bearer]): the session becomes that user's. Returns them.
+     *
+     * Writes on this open app are still stamped with the device's login
+     * until the app reopens with the bearer: `$createdBy.account` is the
+     * same, `$createdBy.identity` is the device's. To write as the linked
+     * login, close this app and open it again with the bearer.
      */
     public suspend fun link(bearer: String): JazzUser = io {
         (SessionState.parse("""{"status":"signedIn","user":${native.link(bearer)}}""") as SessionState.SignedIn).user

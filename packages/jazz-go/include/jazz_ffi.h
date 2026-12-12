@@ -139,7 +139,13 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *   "syncStatus" {} -> {"link": ...}
  *   "refresh"  {}  -> null (asks the token callback for a fresh token)
  *   "link"     {"bearer"} -> the user (links a device account to the app's
- *                            own sign-in; the session becomes that user's)
+ *                            own sign-in; the session becomes that user's).
+ *                            Writes on this open app are still stamped with
+ *                            the device's login until the app reopens with
+ *                            the bearer ($createdBy.account is the same;
+ *                            $createdBy.identity is the device's). To write
+ *                            as the linked login at once, link with
+ *                            jazz_session_call's "linkDeviceAccount".
  *   "signOut"  {}  -> null (signs out and closes the app)
  *                     On a jazz_session_jazz handle "link" and "signOut"
  *                     fail with notSupported, and it stays open: use

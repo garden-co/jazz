@@ -228,6 +228,11 @@ extension Client {
 
     /// Links this device account to the app's sign-in (`bearer` is its
     /// token), returning the user it now acts as.
+    ///
+    /// Writes on this open app are still stamped with the device's login
+    /// until the app reopens with the bearer: `$createdBy.account` is the
+    /// same, `$createdBy.identity` is the device's. To write as the linked
+    /// login at once, link with `JazzSession.linkDeviceAccount()`.
     public func link(bearer: String) async throws -> User {
         try await Self.typed {
             let json = try await self.controlled { handle in try handle.link(bearer: bearer) }
