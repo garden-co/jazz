@@ -86,11 +86,24 @@ func History[R any](q *Query[R]) *Query[HistoryRow[R]] {
 	return h
 }
 
-// Magic columns Jazz keeps for every row, to filter, order and select by.
+// Magic columns Jazz keeps for every row. CreatedAt and UpdatedAt filter,
+// order and select (Select reads them in milliseconds, as Timestamp).
+// CreatedBy and UpdatedBy only select, as a RowAuthor: filtering and
+// ordering by them isn't supported yet.
 func CreatedAt[R any]() Column[R, Timestamp] { return Column[R, Timestamp]{name: "$createdAt"} }
 func UpdatedAt[R any]() Column[R, Timestamp] { return Column[R, Timestamp]{name: "$updatedAt"} }
-func CreatedBy[R any]() Column[R, string]    { return Column[R, string]{name: "$createdBy"} }
-func UpdatedBy[R any]() Column[R, string]    { return Column[R, string]{name: "$updatedBy"} }
+func CreatedBy[R any]() Column[R, RowAuthor] { return Column[R, RowAuthor]{name: "$createdBy"} }
+func UpdatedBy[R any]() Column[R, RowAuthor] { return Column[R, RowAuthor]{name: "$updatedBy"} }
+
+// RowAuthor is who wrote a row (CreatedBy, UpdatedBy), as TS's RowAuthor:
+// the account, and the identity it signed in with.
+type RowAuthor struct {
+	Account  string `json:"account"`
+	Identity struct {
+		Issuer  string `json:"issuer"`
+		Subject string `json:"subject"`
+	} `json:"identity"`
+}
 
 // Advice is what the app's permissions say an action would get: Allowed,
 // Denied, or Unknown when Jazz can't tell yet. It is advice: the
