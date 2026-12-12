@@ -34,8 +34,11 @@ import kotlinx.serialization.json.jsonPrimitive
  * ```
  *
  * A client kept past a change of user fails with [JazzException.Replaced],
- * and never recovers: take the new one from [clients]. Close the session,
- * not its clients, when done ([close]).
+ * and never recovers: take the new one from [clients]. The session doesn't
+ * close replaced clients (their calls would then say `Closed`, not
+ * `Replaced`): drop them, and their native handles are freed when collected,
+ * or `close()` them yourself. Close the session, not its current client,
+ * when done ([close]).
  */
 public class JazzSession private constructor(
     private val native: NativeSession,
