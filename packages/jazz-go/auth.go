@@ -346,6 +346,11 @@ func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 // from your auth provider) signs in as, and returns that user. On a DB
 // from a Session it is ErrNotSupported: use the Session's
 // LinkDeviceAccount. On a DB ForUser returned it is ErrNotSupported.
+//
+// After db.Link, writes carry the device's login until the app reopens
+// ($createdBy.account is the same; $createdBy.identity is the device's).
+// To write as the linked login right away, open with jazz.OpenSession and
+// call LinkDeviceAccount, then use Session.DB.
 func (db *DB) Link(ctx context.Context, bearer string) (*User, error) {
 	var u *User
 	err := db.call(ctx, "link", map[string]any{"bearer": bearer}, &u)
