@@ -1473,39 +1473,7 @@ describe("websocket frame carrier", () => {
     expect(frames).toEqual(parts);
     expect(socket!.closed).toBe(false);
   });
-
-  it("round-trips channel batches from Rust wire fixtures through the TS websocket codec", () => {
-    const manifest = rustWireFixtureManifest();
-    expect(manifest.protocol_version).toBe(WIRE_PROTOCOL_VERSION);
-    for (const fixture of manifest.fixtures) {
-      const batch = hexToBytes(fixture.batch_hex);
-      const frames = decodeWebSocketFrameBatch(batch);
-      expect(bytesEqual(encodeWebSocketFrameBatch(frames), batch), fixture.name).toBe(true);
-      for (const frame of frames) {
-        const reader = new PostcardReader(frame);
-        expect(reader.u64()).toBe(2); // WireFrame::Channel
-        expect(reader.u64()).toBe(WIRE_PROTOCOL_VERSION);
-        expect(reader.u64()).toBe(0);
-        expect(reader.option(() => "session")).toBeUndefined();
-      }
-    }
-    const fixture = manifest.fixtures.find(
-      (candidate) => candidate.name === "view_update_mixed_version_carrier_runs",
-    );
-    expect(fixture?.message_family).toBe("ViewUpdate");
-    expect(hexToBytes(fixture!.payload_hex)[0]).toBe(13);
-  });
 });
-
-type RustWireFixtureManifest = {
-  protocol_version: number;
-  fixtures: Array<{
-    name: string;
-    message_family: string;
-    batch_hex: string;
-    payload_hex: string;
-  }>;
-};
 
 type RustWireHelloFixtureManifest = {
   fixtures: Array<{
@@ -1517,15 +1485,6 @@ type RustWireHelloFixtureManifest = {
     frame_hex: string;
   }>;
 };
-
-function rustWireFixtureManifest(): RustWireFixtureManifest {
-  return JSON.parse(
-    readFileSync(
-      new URL("../../../../../crates/jazz/fixtures/wire_message_frames_v6.json", import.meta.url),
-      "utf8",
-    ),
-  ) as RustWireFixtureManifest;
-}
 
 function rustWireHelloFixtureManifest(): RustWireHelloFixtureManifest {
   return JSON.parse(

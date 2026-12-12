@@ -1131,28 +1131,12 @@ fn client_declarations(
     })
 }
 
-/// The relations `jazz.app.json` declares, resolved against its current
-/// schema ([`relations::resolve_relations`]), and nothing else checked: what
-/// a client that follows relations itself (the FFI) needs at open.
-pub fn load_relations(json: &[u8]) -> Result<relations::Relations, ArtifactError> {
-    Ok(load_query_metadata(json)?.0)
-}
-
 /// Relation targets and column declarations used by language bindings to lower queries.
 pub fn load_query_metadata(json: &[u8]) -> Result<(relations::Relations, Codegen), ArtifactError> {
     let app_file = read_app(json)?;
     let relations = relations::resolve_relations(&app_file.codegen, &app_file.current)
         .map_err(|(path, message)| ArtifactError::at(APP_FILE, (path, message)))?;
     Ok((relations, app_file.codegen))
-}
-
-/// The current schema of `jazz.app.json`, read as the file states it and
-/// nothing else checked: no lens is checked against its endpoints. What
-/// `migrations create` diffs against, since an edit of `tables` can leave
-/// an earlier migration (one without `to`) aimed at the edited version
-/// until the tool names its target.
-pub fn read_current_schema(json: &[u8]) -> Result<Schema, ArtifactError> {
-    Ok(read_app(json)?.current)
 }
 
 /// The edited schema with its recorded fragment, for deciding whether a

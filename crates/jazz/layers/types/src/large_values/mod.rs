@@ -103,35 +103,35 @@ pub const TEXT_MERGE_INLINE_MAX_BYTES: usize = 4 * 1024;
 /// Frozen V1 content-defined leaf profile. These values, masks, and the gear
 /// mixer below are format data: changing any of them requires a new immutable
 /// format, not a tuning-only release.
-pub const V1_FASTCDC_LEAF_MIN_BYTES: usize = 16 * 1024;
-pub const V1_FASTCDC_LEAF_TARGET_BYTES: usize = 64 * 1024;
-pub const V1_FASTCDC_LEAF_MAX_BYTES: usize = 256 * 1024;
-pub const V1_FASTCDC_LEAF_SHORT_MASK: u64 = 0x0000_0000_0001_ffff;
-pub const V1_FASTCDC_LEAF_LONG_MASK: u64 = 0x0000_0000_0000_7fff;
+const V1_FASTCDC_LEAF_MIN_BYTES: usize = 16 * 1024;
+const V1_FASTCDC_LEAF_TARGET_BYTES: usize = 64 * 1024;
+const V1_FASTCDC_LEAF_MAX_BYTES: usize = 256 * 1024;
+const V1_FASTCDC_LEAF_SHORT_MASK: u64 = 0x0000_0000_0001_ffff;
+const V1_FASTCDC_LEAF_LONG_MASK: u64 = 0x0000_0000_0000_7fff;
 /// Compatibility aliases for callers that need only the active writer
 /// profile. Persisted descriptors always select the versioned constants.
 pub const LEAF_MIN_BYTES: usize = V1_FASTCDC_LEAF_MIN_BYTES;
-pub const LEAF_TARGET_BYTES: usize = V1_FASTCDC_LEAF_TARGET_BYTES;
+const LEAF_TARGET_BYTES: usize = V1_FASTCDC_LEAF_TARGET_BYTES;
 pub const LEAF_MAX_BYTES: usize = V1_FASTCDC_LEAF_MAX_BYTES;
 /// Hard allocation/CPU boundary for one encoded immutable node. Leaves dominate
 /// the format; the additional envelope allowance is comfortably larger than a
 /// maximum-fanout branch.
 pub const MAX_ENCODED_NODE_BYTES: usize = LEAF_MAX_BYTES + 16 * 1024;
-pub const V1_GROUPING_BRANCH_MIN_CHILDREN: usize = 4;
-pub const V1_GROUPING_BRANCH_TARGET_CHILDREN: usize = 16;
-pub const V1_GROUPING_BRANCH_MAX_CHILDREN: usize = 64;
-pub const V1_GROUPING_BRANCH_SHORT_MASK: u64 = 0x0000_0000_0000_001f;
-pub const V1_GROUPING_BRANCH_LONG_MASK: u64 = 0x0000_0000_0000_0007;
-pub const BRANCH_MIN_CHILDREN: usize = V1_GROUPING_BRANCH_MIN_CHILDREN;
-pub const BRANCH_TARGET_CHILDREN: usize = V1_GROUPING_BRANCH_TARGET_CHILDREN;
-pub const BRANCH_MAX_CHILDREN: usize = V1_GROUPING_BRANCH_MAX_CHILDREN;
-pub const MAX_TREE_DEPTH: usize = 32;
+const V1_GROUPING_BRANCH_MIN_CHILDREN: usize = 4;
+const V1_GROUPING_BRANCH_TARGET_CHILDREN: usize = 16;
+const V1_GROUPING_BRANCH_MAX_CHILDREN: usize = 64;
+const V1_GROUPING_BRANCH_SHORT_MASK: u64 = 0x0000_0000_0000_001f;
+const V1_GROUPING_BRANCH_LONG_MASK: u64 = 0x0000_0000_0000_0007;
+const BRANCH_MIN_CHILDREN: usize = V1_GROUPING_BRANCH_MIN_CHILDREN;
+const BRANCH_TARGET_CHILDREN: usize = V1_GROUPING_BRANCH_TARGET_CHILDREN;
+const BRANCH_MAX_CHILDREN: usize = V1_GROUPING_BRANCH_MAX_CHILDREN;
+pub(crate) const MAX_TREE_DEPTH: usize = 32;
 /// Maximum number of logical tree-edge occurrences one synchronous scalar
 /// operation may expand. Physical graph walks deduplicate shared nodes, but a
 /// shared node can occur at many logical positions. This bound prevents a
 /// small authenticated shared DAG from turning one attempt into
 /// disproportionate repeated traversal.
-pub const MAX_LOGICAL_TRAVERSAL_STEPS: usize = 128 * 1024;
+const MAX_LOGICAL_TRAVERSAL_STEPS: usize = 128 * 1024;
 /// Maximum number of distinct immutable nodes a graph-oriented operation may
 /// retain while authenticating one descriptor. This matches the logical-work
 /// budget while still admitting multi-gigabyte canonical values: even at the
@@ -140,15 +140,15 @@ pub const MAX_LOGICAL_TRAVERSAL_STEPS: usize = 128 * 1024;
 /// Physical traversals must remember every discovered node to deduplicate DAG
 /// edges and validate repeated references consistently, so this is also their
 /// memory boundary.
-pub const MAX_PHYSICAL_TRAVERSAL_NODES: usize = MAX_LOGICAL_TRAVERSAL_STEPS;
+const MAX_PHYSICAL_TRAVERSAL_NODES: usize = MAX_LOGICAL_TRAVERSAL_STEPS;
 /// JSON syntax validation retains one frame per open array/object. Keep this
 /// separate from the immutable-tree bound: a small logical value can otherwise
 /// use arbitrarily deep JSON nesting to grow validator memory.
 /// This is a safe memory ceiling, not a promise to admit every depth below it:
 /// the default serde_json::Value parser admits only 127 simultaneous containers.
-pub const MAX_JSON_NESTING_DEPTH: usize = 128;
+const MAX_JSON_NESTING_DEPTH: usize = 128;
 /// The most edits a descriptor's tail holds: an epoch's (SPEC §19.3).
-pub const MAX_EDIT_COUNT: usize = epoch::EPOCH_MAX_EDITS;
+const MAX_EDIT_COUNT: usize = epoch::EPOCH_MAX_EDITS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ContentHash(pub [u8; 32]);
 
@@ -183,7 +183,7 @@ pub struct NodeRef {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeMetrics {
     pub byte_length: u64,
-    pub utf16_length: Option<u64>,
+    utf16_length: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +191,7 @@ pub struct BranchChild {
     pub node_ref: NodeRef,
     pub metrics: NodeMetrics,
     /// The subtree's structural hash over its logical content.
-    pub logical_hash: ContentHash,
+    logical_hash: ContentHash,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,7 +219,7 @@ pub struct ReplaceEdit {
     pub utf16_offset: u64,
     pub delete_utf16_length: u64,
     /// Derived from insert_bytes on decode; not stored in the edit record.
-    pub insert_utf16_length: u64,
+    insert_utf16_length: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,205 +254,12 @@ pub struct PreparedLargeValue {
     pub staged_chunks: Vec<StagedChunk>,
 }
 
-/// Opaque identity for a persisted staging root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct StagedLargeValueId(pub [u8; 16]);
-
-/// Incoming-upload accounting returned to Jazz for rate and eviction policy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StagedLargeValueAccounting {
-    pub encoded_bytes: u64,
-    pub node_count: u64,
-}
-
-/// Opaque staged root plus the descriptor a later authorized row write may
-/// publish. Jazz never receives or manages the underlying chunk set.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StagedLargeValue {
-    pub id: StagedLargeValueId,
-    pub value_ref: LargeValueRef,
-    pub accounting: StagedLargeValueAccounting,
-    /// Persisted mechanical creation time used by host staging policy.
-    pub created_at_ms: u64,
-}
-
-/// Persisted metadata for a push upload that has not yet produced a root
-/// receipt. Chunk identities stay storage-owned and are used only for safe
-/// expiry/reclamation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingLargeValueUpload {
-    pub id: StagedLargeValueId,
-    /// The exact descriptor that this upload has been admitted to finalize.
-    /// A failed or interrupted finalization may be retried only with this
-    /// descriptor; chunk accounting is never a transferable publication
-    /// capability.
-    #[serde(default)]
-    pub descriptor: Option<LargeValueRef>,
-    /// Idempotency key for the receipt after finalization has been admitted.
-    /// Kept with the descriptor so a crash between receipt registration and
-    /// pending-upload release cannot double-count root references on retry.
-    #[serde(default)]
-    pub receipt_id: Option<StagedLargeValueId>,
-    pub accounting: StagedLargeValueAccounting,
-    pub created_at_ms: u64,
-    pub chunks: Vec<NodeRef>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LargeValueUploadProgress {
-    Missing(Vec<NodeRef>),
-    Staged(StagedLargeValue),
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamingPrepareStats {
-    pub input_bytes: u64,
-    pub peak_leaf_buffer_bytes: usize,
-    pub peak_frontier_nodes: usize,
-    pub staged_chunk_count: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct LargeValueCursor {
-    value: LargeValueRef,
-    offset: u64,
-    window_bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StreamingExecutionStats {
-    pub logical_bytes_consumed: u64,
-    pub windows_consumed: u64,
-    pub cooperative_yields: u64,
-}
-
-/// Resumable fixed-memory state for the reference streaming operator.
-///
-/// The state owns the exact source descriptor, so resuming it against a
-/// replacement value is impossible. A caller may publish `finish()` only after
-/// every logical window has been consumed.
-#[derive(Clone, Debug)]
-pub struct StreamingChecksum {
-    cursor: LargeValueCursor,
-    hasher: crate::sha256::Hasher,
-    max_bytes_per_turn: usize,
-    bytes_this_turn: usize,
-    stats: StreamingExecutionStats,
-}
-
-impl StreamingChecksum {
-    pub fn new(
-        value: LargeValueRef,
-        window_bytes: usize,
-        max_bytes_per_turn: usize,
-    ) -> Result<Self, Error> {
-        if max_bytes_per_turn == 0 {
-            return Err(Error::MalformedScalar);
-        }
-        Ok(Self {
-            cursor: LargeValueCursor::new(value, window_bytes.min(max_bytes_per_turn))?,
-            hasher: crate::sha256::Hasher::new(),
-            max_bytes_per_turn,
-            bytes_this_turn: 0,
-            stats: StreamingExecutionStats::default(),
-        })
-    }
-
-    pub fn cursor(&self) -> &LargeValueCursor {
-        &self.cursor
-    }
-
-    pub fn stats(&self) -> StreamingExecutionStats {
-        self.stats
-    }
-
-    /// Commit one complete cursor window to private operator state. Returns
-    /// `true` when the caller must cooperatively yield before consuming more.
-    pub fn consume_window(&mut self, bytes: &[u8]) -> Result<bool, Error> {
-        let Some(range) = self.cursor.next_range() else {
-            return Err(Error::MalformedScalar);
-        };
-        if u64::try_from(bytes.len()).map_err(|_| Error::MetricOverflow)? != range.end - range.start
-        {
-            return Err(Error::MalformedScalar);
-        }
-        self.hasher.update(bytes);
-        self.cursor.advance_to(range.end);
-        self.stats.logical_bytes_consumed = self
-            .stats
-            .logical_bytes_consumed
-            .checked_add(u64::try_from(bytes.len()).map_err(|_| Error::MetricOverflow)?)
-            .ok_or(Error::MetricOverflow)?;
-        self.stats.windows_consumed = self
-            .stats
-            .windows_consumed
-            .checked_add(1)
-            .ok_or(Error::MetricOverflow)?;
-        self.bytes_this_turn = self
-            .bytes_this_turn
-            .checked_add(bytes.len())
-            .ok_or(Error::MetricOverflow)?;
-        Ok(self.bytes_this_turn >= self.max_bytes_per_turn && self.cursor.remaining_bytes() != 0)
-    }
-
-    pub fn record_yield(&mut self) -> Result<(), Error> {
-        self.stats.cooperative_yields = self
-            .stats
-            .cooperative_yields
-            .checked_add(1)
-            .ok_or(Error::MetricOverflow)?;
-        self.bytes_this_turn = 0;
-        Ok(())
-    }
-
-    pub fn finish(self) -> Result<(ContentHash, StreamingExecutionStats), Error> {
-        if self.cursor.remaining_bytes() != 0 {
-            return Err(Error::RequiresEvaluation);
-        }
-        Ok((ContentHash(*self.hasher.finalize().as_bytes()), self.stats))
-    }
-}
-
-impl LargeValueCursor {
-    pub fn new(value: LargeValueRef, window_bytes: usize) -> Result<Self, Error> {
-        validate_descriptor(&value)?;
-        let window_bytes = u64::try_from(window_bytes).map_err(|_| Error::MetricOverflow)?;
-        if window_bytes == 0 {
-            return Err(Error::MalformedScalar);
-        }
-        Ok(Self {
-            value,
-            offset: 0,
-            window_bytes,
-        })
-    }
-
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-    pub fn remaining_bytes(&self) -> u64 {
-        self.value.byte_length - self.offset
-    }
-    pub fn value(&self) -> &LargeValueRef {
-        &self.value
-    }
-
-    pub fn next_range(&self) -> Option<std::ops::Range<u64>> {
-        if self.offset == self.value.byte_length {
-            return None;
-        }
-        Some(
-            self.offset
-                ..self
-                    .offset
-                    .saturating_add(self.window_bytes)
-                    .min(self.value.byte_length),
-        )
-    }
-
-    pub fn advance_to(&mut self, offset: u64) {
-        self.offset = offset;
-    }
+    input_bytes: u64,
+    peak_leaf_buffer_bytes: usize,
+    peak_frontier_nodes: usize,
+    staged_chunk_count: u64,
 }
 
 /// Incremental write-admission validation for an already-chunked logical
@@ -463,22 +270,6 @@ pub struct LogicalValueValidator {
     utf8_tail: Vec<u8>,
     utf16_length: u64,
     json: Option<StreamingJsonValidator>,
-}
-
-/// Validate every supplied immutable node before an upload batch reaches a
-/// durable chunk backend. Upload batches are protocol-bounded, so retaining
-/// these small identity sets does not change the streaming memory bound.
-pub fn validate_staged_chunk_batch(
-    kind: LargeValueKind,
-    chunks: &[StagedChunk],
-) -> Result<(), Error> {
-    for chunk in chunks {
-        // `decode_node` also checks the encoded-size and object-hash bounds.
-        // Validate the full semantic envelope here, rather than discovering a
-        // malformed later member after an earlier one is already durable.
-        decode_node(kind, chunk.node_ref.object_hash, &chunk.encoded)?;
-    }
-    Ok(())
 }
 
 impl LogicalValueValidator {
@@ -551,31 +342,6 @@ impl LogicalValueValidator {
         }
         Ok(())
     }
-}
-
-/// Construct the canonical tree from a reader without retaining the logical
-/// value or emitted chunks. `stage` receives immutable nodes as soon as their
-/// content boundary is final. This is a pure construction adapter: if `stage`
-/// persists anything, its caller owns rollback or expiring retention. Database
-/// APIs use the persisted pending-upload lifecycle instead of this callback.
-/// A failed text/JSON validation never returns a publishable descriptor.
-pub fn prepare_streaming<R: std::io::Read>(
-    kind: LargeValueKind,
-    mut reader: R,
-    stage: impl FnMut(StagedChunk) -> Result<(), Error>,
-) -> Result<(LargeValueRef, StreamingPrepareStats), Error> {
-    let mut builder = PushStreamingPreparation::new(kind, stage);
-    let mut read_buffer = vec![0_u8; LEAF_MIN_BYTES];
-    loop {
-        let count = reader
-            .read(&mut read_buffer)
-            .map_err(|_| Error::MalformedScalar)?;
-        if count == 0 {
-            break;
-        }
-        builder.push(&read_buffer[..count])?;
-    }
-    builder.finish()
 }
 
 /// Resumable, bounded-memory construction of a canonical large-value tree.
@@ -954,7 +720,7 @@ pub fn tail_base_lengths(value: &LargeValueRef) -> Result<(u64, Option<u64>), Er
 }
 
 /// Whether `value`'s tail fits one epoch.
-pub fn tail_fits_epoch(value: &LargeValueRef) -> Result<bool, Error> {
+fn tail_fits_epoch(value: &LargeValueRef) -> Result<bool, Error> {
     let (length, utf16_length) = tail_base_lengths(value)?;
     epoch::fits_epoch(value.kind, length, utf16_length, &value.edit_tail)
 }
@@ -1125,7 +891,7 @@ fn replace_tail_with_bounds_attempt(
 /// Consolidate an append-only tail by walking only the old tree's right
 /// spine. At each level the final content-defined group is rebuilt; sibling
 /// subtrees outside that group retain their exact authenticated `NodeRef`.
-pub fn consolidate_appends_attempt(
+fn consolidate_appends_attempt(
     value: &LargeValueRef,
     inputs: &mut ChunkInputs,
 ) -> Result<PreparedLargeValue, AttemptError> {
@@ -1182,7 +948,7 @@ pub fn consolidate_appends_attempt(
 /// boundaries resynchronize, and rebuilds only the zipper between those two
 /// leaves. This is the general middle-of-tree locality primitive; batching
 /// several tail entries applies the same splice from right to left.
-pub fn consolidate_single_edit_attempt(
+fn consolidate_single_edit_attempt(
     value: &LargeValueRef,
     inputs: &mut ChunkInputs,
 ) -> Result<PreparedLargeValue, AttemptError> {
@@ -1460,53 +1226,6 @@ impl PhysicalTraversal {
         Ok(())
     }
 
-    /// The logical hash and metrics every discovered edge into `node_ref`
-    /// agrees on (see [`Self::discover_child`]).
-    fn edge_claim(&self, node_ref: &NodeRef) -> Result<(ContentHash, NodeMetrics), Error> {
-        let state = self.nodes.get(node_ref).ok_or(Error::InvalidTree)?;
-        Ok((
-            state.expected_logical_hash,
-            state.expected_metrics.ok_or(Error::InvalidTree)?,
-        ))
-    }
-
-    /// Treat a node proven elsewhere (see [`validate_derived_upload`]) as a
-    /// terminal of this traversal: neither it nor its descendants are read.
-    fn seal_reused(&mut self, node_ref: &NodeRef) {
-        self.edges.insert(node_ref.clone(), Vec::new());
-    }
-
-    /// The longest root path to every node of the validated graph. Call only
-    /// after [`Self::finish`] succeeded: the graph is then acyclic and at most
-    /// `MAX_TREE_DEPTH` deep, which also bounds this recursion.
-    fn max_depths(&self) -> BTreeMap<NodeRef, usize> {
-        fn post_order<'a>(
-            node_ref: &'a NodeRef,
-            edges: &'a BTreeMap<NodeRef, Vec<NodeRef>>,
-            seen: &mut BTreeSet<&'a NodeRef>,
-            order: &mut Vec<&'a NodeRef>,
-        ) {
-            if !seen.insert(node_ref) {
-                return;
-            }
-            for child in edges.get(node_ref).into_iter().flatten() {
-                post_order(child, edges, seen, order);
-            }
-            order.push(node_ref);
-        }
-        let mut order = Vec::new();
-        post_order(&self.root, &self.edges, &mut BTreeSet::new(), &mut order);
-        let mut depths = BTreeMap::from([(self.root.clone(), 0_usize)]);
-        for node_ref in order.into_iter().rev() {
-            let depth = depths.get(node_ref).copied().unwrap_or_default();
-            for child in self.edges.get(node_ref).into_iter().flatten() {
-                let entry = depths.entry(child.clone()).or_default();
-                *entry = (*entry).max(depth + 1);
-            }
-        }
-        depths
-    }
-
     /// Verify the complete authenticated physical graph without enumerating
     /// its potentially exponential logical paths. Memoized height evaluation
     /// rejects both cycles and paths beyond the depth ceiling in O(V + E).
@@ -1590,28 +1309,6 @@ impl PhysicalTraversal {
         Ok(())
     }
 
-    /// Authenticate `encoded` as `entry`'s node of `value`, then queue the
-    /// node's children for discovery.
-    fn admit_encoded(
-        &mut self,
-        value: &LargeValueRef,
-        entry: &PhysicalTraversalEntry,
-        encoded: &[u8],
-    ) -> Result<(), Error> {
-        let node_ref = &entry.node_ref;
-        let node = decode_node_for_format(
-            value.format_version,
-            value.kind,
-            node_ref.object_hash,
-            encoded,
-        )?;
-        self.validate_node(value.kind, node_ref, &node)?;
-        if let ChunkNode::Branch { children, .. } = node {
-            self.discover_children(entry, children)?;
-        }
-        Ok(())
-    }
-
     fn discover_children(
         &mut self,
         parent: &PhysicalTraversalEntry,
@@ -1636,7 +1333,7 @@ impl Default for PhysicalTraversalNodeBudget {
 }
 
 impl PhysicalTraversalNodeBudget {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::with_limit(MAX_PHYSICAL_TRAVERSAL_NODES)
     }
 
@@ -1644,18 +1341,10 @@ impl PhysicalTraversalNodeBudget {
         Self { remaining: limit }
     }
 
-    pub fn consume(&mut self) -> Result<(), Error> {
+    fn consume(&mut self) -> Result<(), Error> {
         self.remaining = self
             .remaining
             .checked_sub(1)
-            .ok_or(Error::PhysicalTraversalNodeLimitExceeded)?;
-        Ok(())
-    }
-
-    pub fn consume_many(&mut self, count: usize) -> Result<(), Error> {
-        self.remaining = self
-            .remaining
-            .checked_sub(count)
             .ok_or(Error::PhysicalTraversalNodeLimitExceeded)?;
         Ok(())
     }
@@ -1805,252 +1494,6 @@ pub async fn visit_reachable_chunks(
     Ok(visited)
 }
 
-/// Authenticate the locally present prefix of a descriptor's tree and return
-/// its current missing frontier. Children are discovered only from verified
-/// branch nodes, so an empty result is a proof of graph closure.
-pub async fn missing_upload_frontier(
-    value: &LargeValueRef,
-    reader: &dyn crate::large_values::chunks::ChunkReader,
-    limit: usize,
-) -> Result<Vec<NodeRef>, ReachabilityError> {
-    check_format(value.format_version)?;
-    let mut traversal = PhysicalTraversal::for_value(value);
-    let mut missing = Vec::new();
-    while let Some(entry) = traversal.pop() {
-        let node_ref = &entry.node_ref;
-        let encoded = match reader.get(node_ref.object_hash).await {
-            Ok(encoded) => encoded,
-            Err(crate::large_values::chunks::ChunkStorageError::Unavailable) => {
-                missing.push(entry.node_ref);
-                if missing.len() >= limit.max(1) {
-                    break;
-                }
-                continue;
-            }
-            Err(error) => return Err(crate::large_values::chunks::ChunkError::from(error).into()),
-        };
-        traversal.admit_encoded(value, &entry, &encoded)?;
-    }
-    if missing.is_empty() {
-        traversal.finish()?;
-    }
-    Ok(missing)
-}
-
-/// Verify the complete local tree of an upload immediately before issuing its
-/// staging receipt.  In addition to authenticating every reachable node, this
-/// proves that every node belongs to this particular pending-upload journal.
-/// That ownership check prevents one upload's accounting from being used to
-/// publish a descriptor assembled from unrelated already-present chunks.
-pub async fn validate_finalized_upload(
-    value: &LargeValueRef,
-    reader: &dyn crate::large_values::chunks::ChunkReader,
-    uploaded_chunks: &std::collections::BTreeSet<NodeRef>,
-    descriptor_was_bound_before_completion: bool,
-) -> Result<(), ReachabilityError> {
-    validate_descriptor(value)?;
-    let mut traversal = PhysicalTraversal::for_value(value);
-    while let Some(entry) = traversal.pop() {
-        let node_ref = &entry.node_ref;
-        // Descriptor-keyed peer uploads may legitimately discover that an
-        // identical descriptor was completed by another connection. Once its
-        // pending record was bound to that exact descriptor at `begin`, local
-        // immutable nodes are safe to reuse. Unbound/raw uploads, in contrast,
-        // must prove every reachable node was journaled by this upload.
-        if !descriptor_was_bound_before_completion && !uploaded_chunks.contains(node_ref) {
-            return Err(Error::DescriptorMismatch.into());
-        }
-        let encoded = read_for_validation(reader, node_ref).await?;
-        traversal.admit_encoded(value, &entry, &encoded)?;
-    }
-    traversal.finish()?;
-    Ok(())
-}
-
-/// Validate a descriptor that storage itself derived from `base` by a local
-/// append, splice or consolidation, before its staging receipt is issued.
-///
-/// Precondition: `base` is a published descriptor, and therefore (by the
-/// publication invariant) a fully valid value. A derivation stages its new
-/// nodes in `staged_chunks` and reuses base nodes unchanged, so re-walking the
-/// reused part would make every local edit O(value). Instead:
-///
-/// 1. every newly staged node reachable from `value` is authenticated and
-///    checked exactly as [`validate_finalized_upload`] does;
-/// 2. descent stops at each reachable node that was not staged by this
-///    derivation, recording the edge claim (logical hash and metrics) its
-///    parent makes for it, without fetching it;
-/// 3. every recorded claim must equal an edge of the base tree, found by
-///    walking only base branches that were not themselves reused, and
-///    stopping as soon as every claim is proven.
-///
-/// Step 3 proves each reused node is a member of the base tree with its true
-/// metrics, at a base depth no shallower than its deepest derived position,
-/// so its whole subtree, including the depth bound, is covered by the base's
-/// validity. Unlike
-/// the raw-upload validator the root's metrics are checked even while an
-/// edit tail is present. The tail itself is validated separately by replaying
-/// it (see [`validate_edit_tail_attempt`]).
-///
-/// Returns `Ok(false)` when reuse cannot be proven within the traversal
-/// budget; the caller must then fall back to full validation.
-pub async fn validate_derived_upload(
-    value: &LargeValueRef,
-    base: &LargeValueRef,
-    reader: &dyn crate::large_values::chunks::ChunkReader,
-    staged_chunks: &std::collections::BTreeSet<NodeRef>,
-) -> Result<bool, ReachabilityError> {
-    let tree = tail_base_descriptor(value)?;
-    let base_tree = tail_base_descriptor(base)?;
-    if value.kind != base.kind || value.format_version != base.format_version {
-        return Err(Error::DescriptorMismatch.into());
-    }
-    let tree_metrics = |tree: &LargeValueRef| NodeMetrics {
-        byte_length: tree.byte_length,
-        utf16_length: tree.utf16_length,
-    };
-    // The caller's `base` descriptor is only an unauthenticated edge into a
-    // retained root: that root was validated for some descriptor, not
-    // necessarily this one. Authenticate the edge against the root node
-    // itself (one node read), so every base claim below derives from content-
-    // addressed nodes and a forged base length, hash or kind fails closed.
-    let encoded_base_root = read_for_validation(reader, &base.root).await?;
-    let base_root = decode_node_for_format(
-        base.format_version,
-        base.kind,
-        base.root.object_hash,
-        &encoded_base_root,
-    )?;
-    if node_logical_hash(&base_root) != base_tree.logical_hash
-        || node_metrics(base.kind, &base_root)? != tree_metrics(&base_tree)
-    {
-        return Err(Error::DescriptorMismatch.into());
-    }
-    let mut traversal = PhysicalTraversal::new(
-        value.root.clone(),
-        Some(tree_metrics(&tree)),
-        value.logical_hash,
-    );
-    let mut claims = BTreeMap::new();
-    while let Some(entry) = traversal.pop() {
-        let node_ref = &entry.node_ref;
-        if !staged_chunks.contains(node_ref) {
-            let claim = traversal.edge_claim(node_ref)?;
-            claims.insert(node_ref.clone(), claim);
-            traversal.seal_reused(node_ref);
-            continue;
-        }
-        let encoded = read_for_validation(reader, node_ref).await?;
-        traversal.admit_encoded(value, &entry, &encoded)?;
-    }
-    traversal.finish()?;
-    let depths = traversal.max_depths();
-
-    // The base descriptor is the edge into the base root, at depth zero.
-    let mut pending = Vec::new();
-    match prove_reused_edge(
-        &mut claims,
-        &depths,
-        &base.root,
-        (base.logical_hash, tree_metrics(&base_tree)),
-        0,
-    )? {
-        ReuseProof::Proven => {}
-        ReuseProof::NotReused => pending.push((base.root.clone(), 0)),
-        ReuseProof::Unprovable => return Ok(false),
-    }
-    let mut visited = BTreeSet::new();
-    while !claims.is_empty() {
-        let Some((node_ref, depth)) = pending.pop() else {
-            return Ok(false);
-        };
-        if !visited.insert(node_ref.clone()) {
-            continue;
-        }
-        if visited.len() > MAX_PHYSICAL_TRAVERSAL_NODES {
-            return Ok(false);
-        }
-        let encoded = read_for_validation(reader, &node_ref).await?;
-        let node = decode_node_for_format(
-            base.format_version,
-            base.kind,
-            node_ref.object_hash,
-            &encoded,
-        )?;
-        if let ChunkNode::Branch { children, .. } = node {
-            for child in children.into_iter().rev() {
-                // A proven child is reused intact, so its subtree needs no
-                // descent. Any other child was replaced or dropped by the
-                // derivation; its edges may prove deeper reused nodes. A
-                // reused node reachable only below a reused one (a reshaped
-                // tree) stays unproven and forces full validation.
-                match prove_reused_edge(
-                    &mut claims,
-                    &depths,
-                    &child.node_ref,
-                    (child.logical_hash, child.metrics),
-                    depth + 1,
-                )? {
-                    ReuseProof::Proven => {}
-                    ReuseProof::NotReused => pending.push((child.node_ref, depth + 1)),
-                    ReuseProof::Unprovable => return Ok(false),
-                }
-            }
-        }
-    }
-    Ok(true)
-}
-
-enum ReuseProof {
-    /// The base edge matches a reused node's claim.
-    Proven,
-    /// The base edge leads to a node the derived value does not reuse here.
-    NotReused,
-    /// The node is reused deeper than the base proves its subtree can be.
-    Unprovable,
-}
-
-/// Match one authenticated base edge at `base_depth` against the claims the
-/// derived graph makes for its reused nodes. Base validity bounds a reused
-/// subtree's height by `MAX_TREE_DEPTH - base_depth`, so the node must sit no
-/// deeper in the derived graph for the derived depth check to remain exact.
-fn prove_reused_edge(
-    claims: &mut BTreeMap<NodeRef, (ContentHash, NodeMetrics)>,
-    derived_depths: &BTreeMap<NodeRef, usize>,
-    node_ref: &NodeRef,
-    base_claim: (ContentHash, NodeMetrics),
-    base_depth: usize,
-) -> Result<ReuseProof, Error> {
-    let Some(expected) = claims.get(node_ref) else {
-        return Ok(ReuseProof::NotReused);
-    };
-    if *expected != base_claim {
-        return Err(Error::DescriptorMismatch);
-    }
-    if derived_depths
-        .get(node_ref)
-        .is_none_or(|depth| *depth > base_depth)
-    {
-        return Ok(ReuseProof::Unprovable);
-    }
-    claims.remove(node_ref);
-    Ok(ReuseProof::Proven)
-}
-
-/// Read one node back from local storage while validating an upload before
-/// its staging receipt is issued.
-async fn read_for_validation(
-    reader: &dyn crate::large_values::chunks::ChunkReader,
-    node_ref: &NodeRef,
-) -> Result<bytes::Bytes, ReachabilityError> {
-    let encoded = reader
-        .get(node_ref.object_hash)
-        .await
-        .map_err(crate::large_values::chunks::ChunkError::from)?;
-    record_finalize_validation_bytes(encoded.len());
-    Ok(encoded)
-}
-
 // Scale-independence receipt for staging-receipt validation: the encoded node
 // and logical bytes that finalization reads back. Test-only, per thread, so
 // parallel tests cannot observe one another.
@@ -2194,16 +1637,13 @@ pub fn encode_stored_scalar(kind: LargeValueKind, value: &StoredScalar) -> Resul
 /// field is the complete record payload, so only ordinary variant framing is
 /// needed; no Value, field map, or intermediate record is required.
 #[cfg(test)]
-pub fn encode_primitive_stored_scalar(
-    kind: LargeValueKind,
-    bytes: &[u8],
-) -> Result<Vec<u8>, Error> {
+fn encode_primitive_stored_scalar(kind: LargeValueKind, bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
     encode_primitive_stored_scalar_into(kind, bytes, &mut output)?;
     Ok(output)
 }
 
-pub fn encode_primitive_stored_scalar_into(
+pub(crate) fn encode_primitive_stored_scalar_into(
     kind: LargeValueKind,
     bytes: &[u8],
     output: &mut Vec<u8>,
@@ -2269,7 +1709,10 @@ std::thread_local! {
 /// declared kind is supplied by the containing schema. Primitive payloads are
 /// interpreted directly through that schema; indirect values authenticate the
 /// expected kind when their content-addressed nodes are decoded.
-pub fn decode_stored_scalar(kind: LargeValueKind, encoded: &[u8]) -> Result<StoredScalar, Error> {
+pub(crate) fn decode_stored_scalar(
+    kind: LargeValueKind,
+    encoded: &[u8],
+) -> Result<StoredScalar, Error> {
     #[cfg(test)]
     STORED_SCALAR_DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let (tag, payload) =
@@ -2298,7 +1741,7 @@ pub fn decode_stored_scalar(kind: LargeValueKind, encoded: &[u8]) -> Result<Stor
     Ok(decoded)
 }
 
-pub fn inline_scalar_bytes(kind: LargeValueKind, encoded: &[u8]) -> Result<&[u8], Error> {
+pub(crate) fn inline_scalar_bytes(kind: LargeValueKind, encoded: &[u8]) -> Result<&[u8], Error> {
     let (tag, payload) =
         crate::records::split_variant_record(encoded).map_err(|_| Error::MalformedScalar)?;
     match tag {
@@ -2355,7 +1798,7 @@ fn stored_scalar_value_type(kind: LargeValueKind) -> &'static ValueType {
     value_type.get_or_init(|| ValueType::Enum(Box::new(stored_scalar_schema(kind).clone())))
 }
 
-pub fn node_ref_descriptor() -> RecordDescriptor {
+fn node_ref_descriptor() -> RecordDescriptor {
     node_ref_record_schema().descriptor
 }
 
@@ -2370,7 +1813,7 @@ fn node_ref_record_schema() -> &'static DurableLargeValueRecordSchema {
     })
 }
 
-pub fn node_ref_value(node_ref: &NodeRef) -> Value {
+fn node_ref_value(node_ref: &NodeRef) -> Value {
     let descriptor = node_ref_descriptor();
     Value::Record(crate::records::OwnedRecord::new(
         encode_node_ref(node_ref).expect("NodeRef fields always match their physical descriptor"),
@@ -2378,7 +1821,7 @@ pub fn node_ref_value(node_ref: &NodeRef) -> Value {
     ))
 }
 
-pub fn node_ref_from_value(value: &Value) -> Result<NodeRef, Error> {
+fn node_ref_from_value(value: &Value) -> Result<NodeRef, Error> {
     let Value::Record(record) = value else {
         return Err(Error::MalformedScalar);
     };
@@ -2398,7 +1841,7 @@ fn node_ref_from_values(values: &[Value]) -> Result<NodeRef, Error> {
 ///
 /// This is an engine-format primitive for storage compatibility receipts and
 /// engine-owned metadata keys, not an application value encoding.
-pub fn encode_node_ref(node_ref: &NodeRef) -> Result<Vec<u8>, Error> {
+fn encode_node_ref(node_ref: &NodeRef) -> Result<Vec<u8>, Error> {
     let values = node_ref_record_schema().ordered_values([(
         NODE_REF_OBJECT_HASH_FIELD,
         Value::Bytes(node_ref.object_hash.0.to_vec()),
@@ -2406,20 +1849,6 @@ pub fn encode_node_ref(node_ref: &NodeRef) -> Result<Vec<u8>, Error> {
     node_ref_descriptor()
         .create(&values)
         .map_err(|_| Error::MalformedScalar)
-}
-
-/// Decode and canonically validate a physical chunk identity.
-pub fn decode_node_ref(encoded: &[u8]) -> Result<NodeRef, Error> {
-    let descriptor = node_ref_descriptor();
-    let values = descriptor
-        .bind(encoded)
-        .to_values()
-        .map_err(|_| Error::MalformedScalar)?;
-    let node_ref = node_ref_from_values(&values)?;
-    if encode_node_ref(&node_ref)? != encoded {
-        return Err(Error::MalformedScalar);
-    }
-    Ok(node_ref)
 }
 
 fn build_stored_scalar_schema(kind: LargeValueKind) -> EnumSchema {
@@ -3153,19 +2582,9 @@ pub fn edit_tail_digests(
     Ok((base, prefixes))
 }
 
-/// Reconstruct and replay an untrusted descriptor's tail against its immutable
-/// base tree. Shape validation alone cannot prove that text UTF-16 coordinates
-/// describe the same byte splice, or that a JSON edit is a whole-value replace.
-pub fn validate_edit_tail_attempt(
-    value: &LargeValueRef,
-    inputs: &mut ChunkInputs,
-) -> Result<(), AttemptError> {
-    validate_edit_tail_from_attempt(value, 0, inputs)
-}
-
-/// [`validate_edit_tail_attempt`] for a descriptor whose tail base and
+/// Replay an untrusted descriptor’s tail. When its base and
 /// first `from` tail edits are those of a descriptor whose tail already
-/// replayed (matched by [`edit_tail_digests`]): the replay starts after
+/// replayed (matched by [`edit_tail_digests`]), the replay starts after
 /// them, from the state the full replay reaches there. Each replay step is
 /// a function of the descriptor it extends and the authenticated tree
 /// alone, so the outcome is the full replay's.
@@ -3516,13 +2935,6 @@ fn decode_object_verified_node_for_format(
     Ok(node)
 }
 
-pub fn decode_authenticated_node(
-    expected_hash: ContentHash,
-    encoded: &[u8],
-) -> Result<ChunkNode, Error> {
-    decode_node_untyped_authenticated(expected_hash, encoded)
-}
-
 /// Authenticate and canonically decode an immutable-node envelope before a
 /// referencing descriptor is available. Descriptor-bound reads additionally
 /// apply [`decode_node`]'s kind check.
@@ -3558,7 +2970,7 @@ pub fn decode_node_untyped_verified(encoded: &[u8]) -> Result<ChunkNode, Error> 
 }
 
 /// Encode a chunk node using the ordinary canonical enum/record algebra.
-pub fn encode_node(node: &ChunkNode) -> Result<Vec<u8>, Error> {
+fn encode_node(node: &ChunkNode) -> Result<Vec<u8>, Error> {
     LargeValueFormat::from_version(node_format(node))?.encode_node(node)
 }
 
@@ -3780,14 +3192,6 @@ fn decode_canonical_node_v1(encoded: &[u8]) -> Result<ChunkNode, Error> {
     }
     validate_untyped_node_structure(&node)?;
     Ok(node)
-}
-
-/// Decode a self-describing canonical node for internal metadata observers.
-/// Descriptor-guided reads use [`decode_node_for_format`] instead, so their
-/// persisted descriptor selects the codec before node interpretation.
-#[cfg(test)]
-pub fn decode_canonical_node(encoded: &[u8]) -> Result<ChunkNode, Error> {
-    preflight_node_format(encoded)?.decode_node(encoded)
 }
 
 fn preflight_node_bounds(encoded: &[u8], schema: &EnumSchema) -> Result<(), Error> {
@@ -4212,92 +3616,6 @@ fn read_pieces(
     Ok(())
 }
 
-/// Resolve a final logical UTF-16 boundary to its final logical byte offset
-/// without materializing the preceding text.  Prefix lengths are computed from
-/// authenticated branch metrics, with only the logarithmically many boundary
-/// leaves requested.  The binary search is over UTF-8 code-point boundaries so
-/// a position inside a surrogate pair fails rather than being rounded.
-pub fn utf16_offset_to_byte_attempt(
-    value: &LargeValueRef,
-    offset: u64,
-    inputs: &mut ChunkInputs,
-) -> Result<u64, AttemptError> {
-    let total = value.utf16_length.ok_or(Error::MalformedScalar)?;
-    if offset > total {
-        return Err(Error::MalformedScalar.into());
-    }
-    if offset == 0 {
-        return Ok(0);
-    }
-    if offset == total {
-        return Ok(value.byte_length);
-    }
-
-    let mut low = 0_u64;
-    let mut high = value.byte_length;
-    while low < high {
-        let midpoint = low + (high - low) / 2;
-        let boundary = utf8_boundary_at_or_before_attempt(value, midpoint, inputs)?;
-        let units = utf16_length_for_byte_range_attempt(value, 0..boundary, inputs)?;
-        if units < offset {
-            low = utf8_next_boundary_attempt(value, boundary, inputs)?;
-        } else {
-            high = boundary;
-        }
-    }
-    let units = utf16_length_for_byte_range_attempt(value, 0..low, inputs)?;
-    if units != offset {
-        return Err(Error::MalformedScalar.into());
-    }
-    Ok(low)
-}
-
-fn utf8_boundary_at_or_before_attempt(
-    value: &LargeValueRef,
-    offset: u64,
-    inputs: &mut ChunkInputs,
-) -> Result<u64, AttemptError> {
-    if offset == 0 || offset == value.byte_length {
-        return Ok(offset);
-    }
-    let start = offset.saturating_sub(3);
-    let bytes = byte_range_attempt(value, start..offset.saturating_add(1), inputs)?;
-    let mut index = bytes.len().checked_sub(1).ok_or(Error::MalformedScalar)?;
-    while bytes[index] & 0b1100_0000 == 0b1000_0000 {
-        index = index.checked_sub(1).ok_or(Error::MalformedScalar)?;
-    }
-    start
-        .checked_add(u64::try_from(index).map_err(|_| Error::MetricOverflow)?)
-        .ok_or(Error::MetricOverflow.into())
-}
-
-fn utf8_next_boundary_attempt(
-    value: &LargeValueRef,
-    boundary: u64,
-    inputs: &mut ChunkInputs,
-) -> Result<u64, AttemptError> {
-    if boundary >= value.byte_length {
-        return Ok(value.byte_length);
-    }
-    let end = boundary.saturating_add(4).min(value.byte_length);
-    let bytes = byte_range_attempt(value, boundary..end, inputs)?;
-    let first = *bytes.first().ok_or(Error::MalformedScalar)?;
-    let width = match first {
-        0x00..=0x7f => 1,
-        0xc2..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf4 => 4,
-        _ => return Err(Error::InvalidUtf8.into()),
-    };
-    let next = boundary.checked_add(width).ok_or(Error::MetricOverflow)?;
-    if next > value.byte_length
-        || usize::try_from(width).map_err(|_| Error::MetricOverflow)? > bytes.len()
-    {
-        return Err(Error::InvalidUtf8.into());
-    }
-    Ok(next)
-}
-
 fn slice_utf16(bytes: &[u8], range: std::ops::Range<u64>) -> Result<Vec<u8>, Error> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
     let mut units = 0_u64;
@@ -4429,38 +3747,6 @@ fn base_utf16_length_for_byte_range_attempt(
     let mut count = Utf16Count(range, 0);
     walk_logical(value, root, &mut count, inputs)?;
     Ok(count.1)
-}
-
-/// Compare an indirect logical scalar to inline source bytes, requesting one
-/// bounded window at a time and stopping at the first decisive mismatch.
-pub fn compare_inline_attempt(
-    value: &LargeValueRef,
-    inline: &[u8],
-    inputs: &mut ChunkInputs,
-) -> Result<std::cmp::Ordering, AttemptError> {
-    validate_descriptor(value)?;
-    if matches!(value.kind, LargeValueKind::String | LargeValueKind::Json) {
-        std::str::from_utf8(inline).map_err(|_| Error::InvalidUtf8)?;
-    }
-    let common = value
-        .byte_length
-        .min(u64::try_from(inline.len()).map_err(|_| Error::MetricOverflow)?);
-    let mut offset = 0_u64;
-    while offset < common {
-        let end = offset
-            .saturating_add(u64::try_from(LEAF_MIN_BYTES).expect("leaf minimum fits u64"))
-            .min(common);
-        let indirect = byte_range_attempt(value, offset..end, inputs)?;
-        let start = usize::try_from(offset).map_err(|_| Error::MetricOverflow)?;
-        let end_usize = usize::try_from(end).map_err(|_| Error::MetricOverflow)?;
-        match indirect.as_slice().cmp(&inline[start..end_usize]) {
-            std::cmp::Ordering::Equal => offset = end,
-            ordering => return Ok(ordering),
-        }
-    }
-    Ok(value
-        .byte_length
-        .cmp(&u64::try_from(inline.len()).map_err(|_| Error::MetricOverflow)?))
 }
 
 #[derive(Debug)]
@@ -4880,36 +4166,8 @@ fn stage_unvalidated_fixture_node(
     }
 }
 
-/// Authenticated JSON bytes without preparation-time JSON validation. Remote
-/// admission tests must not depend on the validator they are trying to bypass.
 #[cfg(test)]
-pub fn unvalidated_json_leaf_fixture(bytes: &[u8]) -> PreparedLargeValue {
-    assert!(bytes.len() <= LEAF_MAX_BYTES);
-    let mut staged_chunks = Vec::new();
-    let leaf = stage_unvalidated_fixture_node(
-        ChunkNode::Leaf {
-            format: FORMAT_VERSION,
-            kind: LargeValueKind::Json,
-            bytes: bytes.to_vec(),
-        },
-        &mut staged_chunks,
-    );
-    PreparedLargeValue {
-        value_ref: LargeValueRef {
-            kind: LargeValueKind::Json,
-            format_version: FORMAT_VERSION,
-            logical_hash: leaf.structural_hash,
-            root: leaf.node_ref,
-            byte_length: leaf.metrics.byte_length,
-            utf16_length: leaf.metrics.utf16_length,
-            edit_tail: Vec::new(),
-        },
-        staged_chunks,
-    }
-}
-
-#[cfg(test)]
-pub fn json_admission_corpus() -> Vec<(&'static str, String)> {
+fn json_admission_corpus() -> Vec<(&'static str, String)> {
     let mut cases = vec![
         ("overflow", "1e400".to_owned()),
         ("negative overflow", "-1e400".to_owned()),
@@ -5054,7 +4312,7 @@ pub fn json_admission_corpus() -> Vec<(&'static str, String)> {
 /// zero-metric child. This fixture deliberately bypasses canonical staging so
 /// authenticated historical/wire nodes can exercise fail-closed admission.
 #[cfg(test)]
-pub fn zero_metric_repeated_child_dag_fixture(depth: usize, fanout: usize) -> PreparedLargeValue {
+fn zero_metric_repeated_child_dag_fixture(depth: usize, fanout: usize) -> PreparedLargeValue {
     assert!(depth <= MAX_TREE_DEPTH);
     assert!((1..=BRANCH_MAX_CHILDREN).contains(&fanout));
     let mut staged_chunks = Vec::new();
@@ -5101,7 +4359,7 @@ pub fn zero_metric_repeated_child_dag_fixture(depth: usize, fanout: usize) -> Pr
 /// Build a shallow valid DAG whose every branch repeats one positive-byte
 /// child. Callers must keep the chosen depth and fanout within `u64` metrics.
 #[cfg(test)]
-pub fn positive_repeated_child_dag_fixture(depth: usize, fanout: usize) -> PreparedLargeValue {
+fn positive_repeated_child_dag_fixture(depth: usize, fanout: usize) -> PreparedLargeValue {
     assert!(depth <= MAX_TREE_DEPTH);
     assert!((1..=BRANCH_MAX_CHILDREN).contains(&fanout));
     let mut staged_chunks = Vec::new();
@@ -5150,69 +4408,28 @@ pub fn positive_repeated_child_dag_fixture(depth: usize, fanout: usize) -> Prepa
     }
 }
 
-/// Build a diamond in which one branch is reached twice and both reach one
-/// leaf, exercising ownership of a shared node.
-#[cfg(test)]
-pub fn shared_child_dag_fixture() -> PreparedLargeValue {
-    let mut staged_chunks = Vec::new();
-    let mut stage = |node: ChunkNode| {
-        stage_node(
-            node.clone(),
-            node_metrics(LargeValueKind::Bytes, &node).unwrap(),
-            &mut staged_chunks,
-        )
-        .unwrap()
-    };
-    let leaf = stage(ChunkNode::Leaf {
-        format: FORMAT_VERSION,
-        kind: LargeValueKind::Bytes,
-        bytes: vec![0x7d],
-    });
-    let branch_node = ChunkNode::Branch {
-        format: FORMAT_VERSION,
-        kind: LargeValueKind::Bytes,
-        children: vec![BranchChild {
-            node_ref: leaf.node_ref.clone(),
-            metrics: leaf.metrics,
-            logical_hash: leaf.structural_hash,
-        }],
-    };
-    let left = stage(branch_node.clone());
-    let right = stage(branch_node);
-    let root_node = ChunkNode::Branch {
-        format: FORMAT_VERSION,
-        kind: LargeValueKind::Bytes,
-        children: vec![
-            BranchChild {
-                node_ref: left.node_ref,
-                metrics: left.metrics,
-                logical_hash: left.structural_hash,
-            },
-            BranchChild {
-                node_ref: right.node_ref,
-                metrics: right.metrics,
-                logical_hash: right.structural_hash,
-            },
-        ],
-    };
-    let root = stage(root_node);
-    PreparedLargeValue {
-        value_ref: LargeValueRef {
-            kind: LargeValueKind::Bytes,
-            format_version: FORMAT_VERSION,
-            logical_hash: root.structural_hash,
-            root: root.node_ref,
-            byte_length: root.metrics.byte_length,
-            utf16_length: None,
-            edit_tail: Vec::new(),
-        },
-        staged_chunks,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare_streaming<R: std::io::Read>(
+        kind: LargeValueKind,
+        mut reader: R,
+        stage: impl FnMut(StagedChunk) -> Result<(), Error>,
+    ) -> Result<(LargeValueRef, StreamingPrepareStats), Error> {
+        let mut builder = PushStreamingPreparation::new(kind, stage);
+        let mut read_buffer = vec![0_u8; LEAF_MIN_BYTES];
+        loop {
+            let count = reader
+                .read(&mut read_buffer)
+                .map_err(|_| Error::MalformedScalar)?;
+            if count == 0 {
+                break;
+            }
+            builder.push(&read_buffer[..count])?;
+        }
+        builder.finish()
+    }
 
     #[test]
     fn node_ref_codec_reuses_the_stored_scalar_root_record() {
@@ -5220,8 +4437,6 @@ mod tests {
             object_hash: ContentHash([7; 32]),
         };
         let encoded = encode_node_ref(&node_ref).unwrap();
-
-        assert_eq!(decode_node_ref(&encoded).unwrap(), node_ref);
 
         let value_ref = LargeValueRef {
             kind: LargeValueKind::Bytes,
@@ -5232,15 +4447,24 @@ mod tests {
             utf16_length: None,
             edit_tail: Vec::new(),
         };
-        let Value::Record(stored_root) = &chunked_values(&value_ref)[2] else {
+        let root_value = &chunked_values(&value_ref)[2];
+        let Value::Record(stored_root) = root_value else {
             panic!("stored scalar root must be a record");
         };
         assert_eq!(stored_root.raw(), encoded);
 
+        assert_eq!(node_ref_from_value(root_value).unwrap(), value_ref.root);
+
         let malformed = node_ref_descriptor()
             .create(&[Value::Bytes(vec![0; 31])])
             .unwrap();
-        assert_eq!(decode_node_ref(&malformed), Err(Error::MalformedScalar));
+        assert_eq!(
+            node_ref_from_value(&Value::Record(crate::records::OwnedRecord::new(
+                malformed,
+                node_ref_descriptor()
+            ))),
+            Err(Error::MalformedScalar)
+        );
     }
 
     // This is intentionally an internal physical-codec receipt. Public rows
@@ -5891,7 +5115,7 @@ mod tests {
             Err(Error::MalformedNode)
         );
         assert_eq!(
-            decode_authenticated_node(root.node_ref.object_hash, &root.encoded),
+            decode_node_untyped_authenticated(root.node_ref.object_hash, &root.encoded),
             Err(Error::MalformedNode)
         );
 
@@ -7512,10 +6736,13 @@ mod tests {
                 ],
             ];
             assert_eq!(hash.0, expected_hashes[usize::from(kind_tag)]);
-            assert_eq!(decode_authenticated_node(hash, &expected).unwrap(), node);
+            assert_eq!(
+                decode_node_untyped_authenticated(hash, &expected).unwrap(),
+                node
+            );
             for length in 0..expected.len() {
                 assert!(
-                    decode_authenticated_node(
+                    decode_node_untyped_authenticated(
                         object_hash(&expected[..length]),
                         &expected[..length]
                     )
@@ -7559,7 +6786,7 @@ mod tests {
             Err(Error::MalformedNode)
         );
         assert_eq!(
-            decode_authenticated_node(object_hash(&encoded), &encoded),
+            decode_node_untyped_authenticated(object_hash(&encoded), &encoded),
             Err(Error::MalformedNode)
         );
     }
@@ -7594,27 +6821,20 @@ mod tests {
             Err(Error::UnsupportedFormat(FORMAT_VERSION + 1)),
             "descriptor-led admission must not bind a future branch as V1"
         );
-        assert_eq!(
-            validate_staged_chunk_batch(
-                LargeValueKind::Bytes,
-                &[StagedChunk {
-                    node_ref: NodeRef { object_hash: hash },
-                    encoded,
-                }],
-            ),
-            Err(Error::UnsupportedFormat(FORMAT_VERSION + 1)),
-            "upload preflight must select the node format before V1 decoding"
-        );
     }
 
     #[test]
-    fn staged_batch_rejects_malformed_standard_enum_nodes_before_publication() {
+    fn node_decoder_rejects_malformed_standard_enum_nodes() {
         let prepared = prepare(LargeValueKind::Bytes, b"canonical").unwrap();
         let mut chunk = prepared.staged_chunks[0].clone();
         chunk.encoded[0] = u8::MAX;
         chunk.node_ref.object_hash = object_hash(&chunk.encoded);
         assert_eq!(
-            validate_staged_chunk_batch(LargeValueKind::Bytes, &[chunk]),
+            decode_node(
+                LargeValueKind::Bytes,
+                chunk.node_ref.object_hash,
+                &chunk.encoded
+            ),
             Err(Error::MalformedNode)
         );
     }
@@ -8607,7 +7827,7 @@ mod resumed_replay_tests {
                 tail_base_descriptor(&altered).ok() == tail_base_descriptor(&value).ok();
             let checked = if same_base { at } else { 0 };
             for (candidate, valid_prefix) in [(&value, n), (&altered, checked)] {
-                let full = tree.run(|inputs| validate_edit_tail_attempt(candidate, inputs));
+                let full = tree.run(|inputs| validate_edit_tail_from_attempt(candidate, 0, inputs));
                 for from in 0..=valid_prefix {
                     let resumed =
                         tree.run(|inputs| validate_edit_tail_from_attempt(candidate, from, inputs));
@@ -8619,7 +7839,7 @@ mod resumed_replay_tests {
                 }
             }
             assert!(
-                tree.run(|inputs| validate_edit_tail_attempt(&value, inputs))
+                tree.run(|inputs| validate_edit_tail_from_attempt(&value, 0, inputs))
                     .is_ok()
             );
         }
@@ -8877,7 +8097,7 @@ mod review_tail_resume_equivalence {
                             }
                         }
                     }
-                    let full = run(&prepared, |i| validate_edit_tail_attempt(&w, i));
+                    let full = run(&prepared, |i| validate_edit_tail_from_attempt(&w, 0, i));
                     let from = noted.prefix(&w);
                     let part = run(&prepared, |i| validate_edit_tail_from_attempt(&w, from, i));
                     assert_eq!(
@@ -8960,7 +8180,7 @@ mod logical_hash_tests {
         }
         let mut inputs = ChunkInputs::default();
         run(&prepared, &mut inputs, |inputs| {
-            validate_edit_tail_attempt(&value, inputs)
+            validate_edit_tail_from_attempt(&value, 0, inputs)
         })
         .unwrap();
         let hashed = inputs.take_fresh_logical_hashes();
@@ -9152,8 +8372,10 @@ mod review_logical_cache_equivalence {
                 let a = run(&all, None, |i| materialize_attempt(w, i));
                 let b = run(&all, Some(&mut cache), |i| materialize_attempt(w, i));
                 assert_eq!(a, b, "materialize round {round}");
-                let a = run(&all, None, |i| validate_edit_tail_attempt(w, i));
-                let b = run(&all, Some(&mut cache), |i| validate_edit_tail_attempt(w, i));
+                let a = run(&all, None, |i| validate_edit_tail_from_attempt(w, 0, i));
+                let b = run(&all, Some(&mut cache), |i| {
+                    validate_edit_tail_from_attempt(w, 0, i)
+                });
                 assert_eq!(a, b, "validate round {round}");
                 let end = rng.below(w.byte_length.max(1));
                 let a = run(&all, None, |i| byte_range_attempt(w, 0..end, i));
