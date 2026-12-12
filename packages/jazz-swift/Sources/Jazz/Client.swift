@@ -193,6 +193,8 @@ struct RawDelta: Decodable {
     var added: [[String: JSONValue]]
     var updated: [[String: JSONValue]]
     var removed: [String]
+    /// The removed results' keys, beside `removed`.
+    var removedKeys: [String]?
     var reset: Bool
     var coalesced: Bool?
 }
@@ -440,28 +442,9 @@ public final class Client: Sendable {
     public func watch<R>(_ query: Query<R>, tier: ReadTier? = nil)
         -> AsyncThrowingStream<[R], any Error>
     {
-        let implementations = implementations
-        let upstream = raw(query, tier: tier)
-        return AsyncThrowingStream { continuation in
-            let task = _Concurrency.Task {
-                var rows: [String: [String: JSONValue]] = [:]
-                let userInfo = Self.userInfo(implementations)
-                do {
-                    for try await delta in upstream {
-                        if delta.reset { rows = [:] }
-                        for row in delta.added + delta.updated {
-                            if case .string(let id)? = row["id"] { rows[id] = row }
-                        }
-                        for id in delta.removed { rows[id] = nil }
-                        continuation.yield(
-                            try query.sort(Array(rows.values)).map { try Self.row($0, userInfo) })
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: JazzError.wrap(error))
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
+        let userInfo = userInfo
+        return watchRows(raw(query, tier: tier), key: "id") { rows in
+            try query.sort(rows).map { try Self.row($0, userInfo) }
         }
     }
 
@@ -482,10 +465,15 @@ public final class Client: Sendable {
     }
 
     func raw<R>(_ query: Query<R>, tier: ReadTier? = nil) -> AsyncThrowingStream<RawDelta, any Error> {
+        let userInfo = userInfo
+        return raw(json: { try query.json(userInfo) }, tier: tier)
+    }
+
+    func raw(json: () throws -> String, tier: ReadTier?) -> AsyncThrowingStream<RawDelta, any Error> {
         AsyncThrowingStream { continuation in
             let listener = Listener(continuation: continuation)
             do {
-                let json = try query.json(userInfo)
+                let json = try json()
                 let subscription =
                     if let tier {
                         try handle.subscribeAt(queryJson: json, tier: tier.rawValue, listener: listener)
