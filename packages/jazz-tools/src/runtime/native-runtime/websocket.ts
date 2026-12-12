@@ -264,6 +264,36 @@ export const HANDSHAKE_TIMEOUT_MS = 10_000;
 /** A silence past the limit is confirmed after this long, so that messages
  * a frozen page or a long task held back are delivered before it counts. */
 const HEARTBEAT_CONFIRM_MS = 1_000;
+/**
+ * A timer that fires this much later than it was due saw this process
+ * suspended, not the server: a serverless function frozen between requests
+ * (Vercel, Lambda), a laptop asleep. Time a process spends suspended says
+ * nothing about the server, so the carrier's deadlines don't count it.
+ */
+const SUSPEND_TOLERANCE_MS = 500;
+
+/**
+ * Whether this timer fired late because the process was suspended. A hidden
+ * browser tab's timers are throttled, by up to a minute: lateness there says
+ * nothing, and the carrier keeps its ordinary deadlines.
+ */
+function lateFromSuspension(lateMs: number): boolean {
+  if (lateMs <= SUSPEND_TOLERANCE_MS) return false;
+  const page = (globalThis as { document?: { visibilityState?: string } }).document;
+  return page?.visibilityState !== "hidden";
+}
+/**
+ * How long a heartbeat link may have been silent across a suspension. The
+ * server sends a heartbeat every 20 s, and the operating system keeps
+ * receiving them while the process is suspended, so a live link has one
+ * waiting when the process resumes. Past this, and with nothing arriving in
+ * the confirmation window, the link died while the process was suspended
+ * (a proxy or NAT dropped it without a close) and is given up at once,
+ * instead of after the full {@link HEARTBEAT_SILENCE_MS}.
+ */
+export const SUSPENDED_SILENCE_MS = 30_000;
+/** How often a heartbeat link checks for a suspension, at most. */
+const SILENCE_CHECK_MS = 10_000;
 const WIRE_FRAME_HEARTBEAT = 7;
 /**
  * `FEATURE_SERIALIZABLE_BRANCH_READS` in `crates/jazz/layers/protocol/src/wire.rs`:
@@ -470,6 +500,14 @@ export class WebSocketCarrier {
   private afterMessages: Array<() => void> = [];
   private silenceTimer: ReturnType<typeof setTimeout> | undefined;
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Whether the socket opened (DNS, TCP, TLS and the upgrade done). */
+  private socketOpened = false;
+  /** When the current handshake window started. */
+  private handshakeStartedAt = 0;
+  /** How long this process was suspended during the current handshake window. */
+  private handshakeSuspendedMs = 0;
+  /** Whether the silence watch saw a suspension the link hasn't been heard from since. */
+  private silenceAfterSuspend = false;
   /** Where to renew this session in place, when it rides on the app's cookie. */
   private readonly renewalUrl: string | null;
   private renewalTimer: ReturnType<typeof setTimeout> | undefined;
@@ -500,6 +538,7 @@ export class WebSocketCarrier {
     });
     void waitForOpen(this.socket).then(
       () => {
+        this.socketOpened = true;
         if (this.closing) return;
         this.socket.send(
           encodeWebSocketPrelude(
@@ -528,6 +567,7 @@ export class WebSocketCarrier {
     };
     this.socket.addEventListener("message", (event) => {
       this.lastInbound = performance.now();
+      this.silenceAfterSuspend = false;
       this.handlingMessages += 1;
       void this.handleMessage(event.data)
         .catch((error) => {
@@ -685,17 +725,70 @@ export class WebSocketCarrier {
   private watchHandshake(timeoutMs: number): void {
     clearTimeout(this.handshakeTimer);
     if (this.negotiated || this.terminated) return;
-    this.handshakeTimer = setTimeout(() => {
-      this.handshakeTimer = setTimeout(() => {
+    this.handshakeStartedAt = performance.now();
+    this.handshakeSuspendedMs = 0;
+    this.awakeTimer(
+      timeoutMs,
+      (timer) => (this.handshakeTimer = timer),
+      (suspendedMs) => (this.handshakeSuspendedMs += suspendedMs),
+      () => {
         if (this.negotiated || this.terminated) return;
         this.reportTerminal({
           code: "websocket_silent",
           retry: "later",
-          message: `the server did not answer the connection within ${Math.round(timeoutMs / 1000)} s`,
+          message: this.handshakeTimeoutMessage(timeoutMs),
         });
         this.close();
-      }, HEARTBEAT_CONFIRM_MS);
-    }, timeoutMs);
+      },
+    );
+  }
+
+  /**
+   * Run `fire` once `ms` have passed and then a confirmation window of
+   * {@link HEARTBEAT_CONFIRM_MS} the process was awake for throughout. A
+   * timer that fires late saw the process suspended: it waits for another
+   * confirmation, so that the socket events the suspension held back (an
+   * `open`, the server's hello, a close) are delivered first. A Node process
+   * runs expired timers before it reads its sockets, so a confirmation armed
+   * just before a suspension would otherwise fire first on resume, and give
+   * up a connection whose answer is already waiting (a serverless function
+   * frozen between short requests).
+   */
+  private awakeTimer(
+    ms: number,
+    keep: (timer: ReturnType<typeof setTimeout>) => void,
+    onSuspended: (suspendedMs: number) => void,
+    fire: () => void,
+  ): void {
+    let due = performance.now() + ms;
+    let confirming = false;
+    const check = () => {
+      const now = performance.now();
+      const late = now - due;
+      const suspended = lateFromSuspension(late);
+      if (suspended) onSuspended(late);
+      if (!confirming || suspended) {
+        confirming = true;
+        due = now + HEARTBEAT_CONFIRM_MS;
+        keep(setTimeout(check, HEARTBEAT_CONFIRM_MS));
+        return;
+      }
+      fire();
+    };
+    keep(setTimeout(check, ms));
+  }
+
+  /** Why an attempt timed out: the step it was stuck in, and any suspension. */
+  private handshakeTimeoutMessage(timeoutMs: number): string {
+    const step = this.socketOpened
+      ? "the socket opened, but the server sent no hello"
+      : "the socket never opened: DNS, TCP, TLS or the upgrade didn't finish";
+    const elapsed = performance.now() - this.handshakeStartedAt;
+    const suspended =
+      this.handshakeSuspendedMs >= 1_000
+        ? `; this process was suspended for ${Math.round(this.handshakeSuspendedMs / 1000)} s of ${Math.round(elapsed / 1000)} s`
+        : "";
+    return `the server did not answer the connection within ${Math.round(timeoutMs / 1000)} s (${step}${suspended})`;
   }
 
   /**
@@ -729,15 +822,24 @@ export class WebSocketCarrier {
    * of the last message, so a timer the browser throttled judges the
    * silence it actually saw; a silence past the limit is confirmed a moment
    * later, after any messages a frozen page held back were delivered. */
-  private watchSilence(confirming = false): void {
+  private watchSilence(confirming = false, due = performance.now()): void {
     clearTimeout(this.silenceTimer);
     if (this.closing || this.terminated) return;
-    const silentFor = performance.now() - this.lastInbound;
-    if (silentFor >= HEARTBEAT_SILENCE_MS && !confirming) {
-      this.silenceTimer = setTimeout(() => this.watchSilence(true), HEARTBEAT_CONFIRM_MS);
+    const now = performance.now();
+    // A check that comes late saw this process suspended. A live link has a
+    // heartbeat waiting by then, so a shorter silence gives it away.
+    const suspended = lateFromSuspension(now - due);
+    if (suspended) this.silenceAfterSuspend = true;
+    const limit = this.silenceAfterSuspend ? SUSPENDED_SILENCE_MS : HEARTBEAT_SILENCE_MS;
+    const silentFor = now - this.lastInbound;
+    if (silentFor >= limit && (!confirming || suspended)) {
+      this.silenceTimer = setTimeout(
+        () => this.watchSilence(true, now + HEARTBEAT_CONFIRM_MS),
+        HEARTBEAT_CONFIRM_MS,
+      );
       return;
     }
-    if (silentFor >= HEARTBEAT_SILENCE_MS) {
+    if (silentFor >= limit) {
       this.reportTerminal({
         code: "websocket_silent",
         retry: "later",
@@ -746,7 +848,8 @@ export class WebSocketCarrier {
       this.close();
       return;
     }
-    this.silenceTimer = setTimeout(() => this.watchSilence(), HEARTBEAT_SILENCE_MS - silentFor);
+    const wait = Math.min(SILENCE_CHECK_MS, limit - silentFor);
+    this.silenceTimer = setTimeout(() => this.watchSilence(false, now + wait), wait);
   }
 
   private async handleMessage(data: unknown): Promise<void> {
