@@ -33,6 +33,9 @@ struct Backend {
     challenges: Arc<Mutex<std::collections::HashMap<String, String>>>,
     links: Arc<Mutex<Links>>,
     events: Events,
+    /// How long, in milliseconds, what a client sends waits before it is
+    /// passed on ([`Relay::delay_uploads`]).
+    upload_delay: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// What the relay saw, with the time since it started: for a test to show
@@ -101,6 +104,7 @@ pub struct Relay {
     unreachable: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
     events: Events,
+    upload_delay: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Relay {
@@ -136,6 +140,21 @@ impl Relay {
         }
     }
 
+    /// Sets how long what clients send waits before it is passed on (a
+    /// slow uplink), from any thread: a socket that ends before its delay
+    /// passed has sent nothing, as a client that closes before its upload
+    /// went out. `ZERO` passes things on at once again.
+    #[allow(dead_code)]
+    pub fn upload_delay(&self) -> impl Fn(std::time::Duration) + Send + 'static {
+        let delay = self.upload_delay.clone();
+        move |to: std::time::Duration| {
+            delay.store(
+                u64::try_from(to.as_millis()).unwrap(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+
     pub fn refuse(&self, bearer: &str, message: &str) {
         self.refusing
             .lock()
@@ -168,9 +187,11 @@ pub async fn start(
         challenges: Arc::default(),
         links: Arc::default(),
         events: Events::new(),
+        upload_delay: Arc::default(),
     };
     let events = backend.events.clone();
     let links = backend.links.clone();
+    let upload_delay = backend.upload_delay.clone();
     let admitted = Arc::new(Mutex::new(Vec::new()));
     let refusing = Arc::new(Mutex::new(HashMap::new()));
     let connections = Arc::new(Mutex::new(Vec::new()));
@@ -209,6 +230,7 @@ pub async fn start(
         unreachable,
         task,
         events,
+        upload_delay,
     }
 }
 
@@ -761,14 +783,41 @@ async fn relay_socket(
     let (mut to_client, mut from_client) = client.split();
     let (mut to_core, mut from_core) = core.split();
     let up = async {
-        while let Some(Ok(message)) = from_client.next().await {
-            // An aborted task runs on until it next waits: it passes
-            // nothing on meanwhile.
-            if unreachable.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
+        'socket: while let Some(Ok(message)) = from_client.next().await {
+            let mut held = vec![message];
+            let delay = backend
+                .upload_delay
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                // What arrives meanwhile waits too; a socket that ends
+                // before the delay passes has sent nothing.
+                let passed = tokio::time::sleep(std::time::Duration::from_millis(delay));
+                tokio::pin!(passed);
+                loop {
+                    tokio::select! {
+                        () = &mut passed => break,
+                        next = from_client.next() => match next {
+                            Some(Ok(message)) if !message.is_close() => held.push(message),
+                            _ => {
+                                backend.events.log(format_args!(
+                                    "socket ended with {} delayed message(s), dropped",
+                                    held.len()
+                                ));
+                                break 'socket;
+                            }
+                        },
+                    }
+                }
             }
-            if to_core.send(message).await.is_err() {
-                break;
+            for message in held {
+                // An aborted task runs on until it next waits: it passes
+                // nothing on meanwhile.
+                if unreachable.load(std::sync::atomic::Ordering::SeqCst) {
+                    break 'socket;
+                }
+                if to_core.send(message).await.is_err() {
+                    break 'socket;
+                }
             }
         }
         let _ = to_core.close().await;

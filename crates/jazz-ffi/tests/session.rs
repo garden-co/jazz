@@ -87,6 +87,19 @@ impl StateListener for States {
     }
 }
 
+/// Once `jazz`'s link to the server is up (its handshake done).
+fn connected(jazz: &jazz_ffi::JazzHandle) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = parse(&jazz.sync_status().unwrap());
+        if status["link"]["state"] == "connected" {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The session's snapshot once `done` holds.
 fn snapshot_until(session: &Session, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -373,6 +386,115 @@ async fn a_guest_is_linked_when_its_user_signs_in() {
         .await
         .unwrap();
     }
+    app.backend.shutdown().await.unwrap();
+}
+
+/// A session's link in memory keeps what the device wrote just before:
+/// the device's client uploads it before it closes (TypeScript's
+/// `waitForSync` on the way out), so the linked user's client finds it on
+/// the server. The relay holds uploads for a while, so the write is still
+/// unsent when the link answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_link_keeps_the_writes_just_before_it() {
+    let app = App::start().await;
+    let config = app.config(json!({ "auth": { "bearer": true }, "initial": "device",
+        "linkGuest": false, "storage": "memory" }));
+    let (slow_uplink, relay_log) = (app.relay.upload_delay(), app.relay.event_log());
+    tokio::task::spawn_blocking(move || {
+        let bearer = Arc::new(Bearer(Mutex::new(None)));
+        let session = Session::open(config, Some(bearer.clone())).unwrap();
+        snapshot_until(&session, |s| s["status"] == "ready");
+        let as_guest = session.jazz().unwrap();
+        let account = as_guest.account().unwrap().unwrap();
+        // Slowed once connected: a handshake held as long would time out.
+        connected(&as_guest);
+        slow_uplink(Duration::from_secs(2));
+        as_guest.insert("shows".into(), show(&account)).unwrap();
+
+        *bearer.0.lock().unwrap() = Some("token-carol-later".into());
+        session
+            .link_device_account()
+            .unwrap_or_else(|error| panic!("{error:?}\nrelay: {:#?}", relay_log()));
+        slow_uplink(Duration::ZERO);
+        snapshot_until(&session, |s| {
+            s["status"] == "ready" && s["user"]["kind"] == "backend"
+        });
+        let as_carol = session.jazz().unwrap();
+        let shows = parse(
+            &as_carol
+                .all_at(json!({ "table": "shows" }).to_string(), "remote".into())
+                .unwrap(),
+        );
+        assert_eq!(
+            shows.as_array().unwrap().len(),
+            1,
+            "{shows}\nrelay: {:#?}",
+            relay_log()
+        );
+        session.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.backend.shutdown().await.unwrap();
+}
+
+/// A session's link in memory whose device writes can't reach the server
+/// in time is refused, not lost: the device account stays signed in with
+/// its client open, and links once they have synced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_link_is_refused_while_its_writes_cant_upload() {
+    let app = App::start().await;
+    let config = app.config(json!({ "auth": { "bearer": true }, "initial": "device",
+        "linkGuest": false, "storage": "memory" }));
+    let (slow_uplink, relay_log) = (app.relay.upload_delay(), app.relay.event_log());
+    tokio::task::spawn_blocking(move || {
+        let bearer = Arc::new(Bearer(Mutex::new(None)));
+        let session = Session::open(config, Some(bearer.clone())).unwrap();
+        let guest = snapshot_until(&session, |s| s["status"] == "ready");
+        let as_guest = session.jazz().unwrap();
+        let account = as_guest.account().unwrap().unwrap();
+        connected(&as_guest);
+        // Longer than a link waits for uploads (10 s).
+        slow_uplink(Duration::from_secs(13));
+        as_guest.insert("shows".into(), show(&account)).unwrap();
+
+        *bearer.0.lock().unwrap() = Some("token-carol-later".into());
+        match session.link_device_account() {
+            Err(JazzError::Refused { reason }) => assert!(
+                reason.contains("not linked: 1 write(s) of the device account"),
+                "{reason}"
+            ),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        slow_uplink(Duration::ZERO);
+        let still = parse(&session.snapshot().unwrap());
+        assert_eq!(still["status"], "ready", "{still}");
+        assert_eq!(still["user"], guest["user"], "{still}");
+        assert_eq!(still["clientEpoch"], guest["clientEpoch"], "{still}");
+        assert_eq!(as_guest.account().unwrap(), Some(account));
+
+        // The write goes up once the uplink lets it: then the link goes on.
+        session.link_device_account().unwrap();
+        snapshot_until(&session, |s| {
+            s["status"] == "ready" && s["user"]["kind"] == "backend"
+        });
+        let shows = parse(
+            &session
+                .jazz()
+                .unwrap()
+                .all_at(json!({ "table": "shows" }).to_string(), "remote".into())
+                .unwrap(),
+        );
+        assert_eq!(
+            shows.as_array().unwrap().len(),
+            1,
+            "{shows}\nrelay: {:#?}",
+            relay_log()
+        );
+        session.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
     app.backend.shutdown().await.unwrap();
 }
 

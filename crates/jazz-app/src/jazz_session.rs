@@ -35,6 +35,10 @@ use crate::session::{SessionState, User};
 /// The file a device account's key is kept in, in the session's directory.
 const DEVICE_KEY_FILE: &str = "device.key";
 
+/// How long a link waits for the device account's writes to reach the
+/// server before its in-memory client closes (nothing else keeps them).
+const UPLOAD_BEFORE_LINK: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What a session is doing, as TypeScript's `JazzSessionSnapshot.status`
 /// (and spelled as it: `signed-out`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -469,7 +473,16 @@ impl JazzSession {
 
     /// Keeps the signed-in device account and its data when its user signs
     /// up: the backend links it to the user the bearer names now, and the
-    /// session continues as that user, with the same [`Jazz`].
+    /// session continues as that user (same account, same store), with a
+    /// client of theirs: the device's handles fail with
+    /// [`Error::Replaced`], and new writes carry the linked login.
+    ///
+    /// In memory ([`Storage::Memory`]) nothing keeps what the device's
+    /// client hasn't uploaded once it closes, so linking first waits up to
+    /// 10 seconds for those writes to reach the server, and is
+    /// [`Error::Refused`] if they haven't: nothing is linked, and the device
+    /// account stays signed in with its client and its writes. A persistent
+    /// store keeps them for the linked user's client to upload.
     pub async fn link_device_account(&self) -> Result<()> {
         self.run(Op::LinkDevice).await
     }
@@ -955,11 +968,50 @@ impl JazzSession {
         let session = jazz
             .session()
             .ok_or_else(|| Error::Config("the device account's client has no session".into()))?;
+        // The device's client closes once linked. In memory, what it wrote
+        // and hasn't uploaded would go with it: upload first (TS's
+        // `waitForSync` on the way out), or don't link. A persistent store
+        // keeps such writes for the linked user's client to upload.
+        let in_memory = matches!(self.inner.config.storage, Storage::Memory);
+        if in_memory {
+            self.upload_before_link(&jazz).await?;
+        }
         self.unless_closing(session.link_account(token)).await??;
+        if in_memory {
+            // Written while the link was asked for: the link stands either
+            // way, so this waits as long, but refuses nothing.
+            let _ = self.upload_before_link(&jazz).await;
+        }
         drop(jazz);
         self.transition();
         let config = self.user_config().user(Auth::Bearer(bearer.clone()));
         self.switch_to(config, None).await
+    }
+
+    /// Waits, up to [`UPLOAD_BEFORE_LINK`], until what `jazz` wrote reached
+    /// the server (or the server refused it: nothing is left to send).
+    /// Refused if it hasn't: the device account stays signed in, its
+    /// client open, its writes queued.
+    async fn upload_before_link(&self, jazz: &Jazz) -> Result<()> {
+        match self
+            .unless_closing(tokio::time::timeout(
+                UPLOAD_BEFORE_LINK,
+                jazz.wait_for_sync(),
+            ))
+            .await?
+        {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                let pending = jazz.sync_status().pending_uploads;
+                Err(Error::Refused(format!(
+                    "not linked: {pending} write(s) of the device account haven't reached \
+                     the server after {}s, and its in-memory client would lose them on \
+                     linking; the device account stays signed in. Link again once they \
+                     have synced",
+                    UPLOAD_BEFORE_LINK.as_secs()
+                )))
+            }
+        }
     }
 
     fn transition(&self) {

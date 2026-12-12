@@ -381,6 +381,10 @@ JazzSession *jazz_session_open(const char *config_json, JazzTokenCallback token_
  *   "createDeviceAccount" {} | "reopenDeviceAccount" {}
  *   | "restoreDeviceAccount" {"deviceKey"} | "linkDeviceAccount" {}
  *   | "signOut" {} (the session stays, signed out) | "retry" {} -> null
+ *                     With "storage": "memory", "linkDeviceAccount" first
+ *                     waits up to 10 s for the device account's writes to
+ *                     reach the server; it is refused if they haven't
+ *                     (nothing linked, the device account stays signed in).
  *   "exportDeviceKey" {} -> "jazz-auth-v1:..."
  *   "close" {} -> null (closes without freeing: see the top). May run
  *              beside any other call, and on a closed session; closing
