@@ -231,6 +231,8 @@ public class JazzSession private constructor(
      * bearer names now, and the session goes on as that user, with a new
      * client whose writes carry the linked login. The device account's
      * client is replaced ([JazzException.Replaced]).
+     *
+     * With memory storage, writes made while the link runs may be lost; the session then reports `unsynced`.
      */
     public suspend fun linkDeviceAccount(): Unit = io { native.linkDeviceAccount() }
 
