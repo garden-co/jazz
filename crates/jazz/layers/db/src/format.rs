@@ -8,7 +8,7 @@
 //! byte-for-byte as it was:
 //!
 //! - a file without Jazz metadata is new, even if it holds unrelated tables;
-//! - a file stamped with [`STORAGE_FORMAT`] opens;
+//! - a file stamped with `STORAGE_FORMAT` opens;
 //! - any other stamp, unstamped Jazz metadata, or a recognized legacy Groove
 //!   store is refused with
 //!   [`ErrorCode::UnsupportedStorageCodecs`].
@@ -19,7 +19,7 @@
 //!
 //! The pinned corpus in `crates/jazz/tests/storage_corpus.rs` holds a file
 //! of each released format; a change to the layout that an older file would
-//! not read bumps [`STORAGE_FORMAT`] and adds its corpus.
+//! not read bumps `STORAGE_FORMAT` and adds its corpus.
 
 use crate::storage::OptionalExtension;
 use crate::storage::{SqlConnection, Storage};
@@ -29,7 +29,7 @@ use crate::options::{Error, ErrorCode};
 use crate::values::storage;
 
 /// The storage format this build writes and reads.
-pub const STORAGE_FORMAT: i64 = 1;
+const STORAGE_FORMAT: i64 = 1;
 
 const STAMP_TABLE: &str = "_jazz_format";
 

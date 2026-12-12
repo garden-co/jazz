@@ -22,7 +22,7 @@ impl<'de> serde::Deserialize<'de> for RemovedVariant {
 }
 
 /// Namespace used for query shape and binding UUIDv5 ids.
-pub const QUERY_NAMESPACE: uuid::Uuid = uuid::uuid!("5d39e9ed-88f3-5b58-b8db-8786b02f5d2f");
+const QUERY_NAMESPACE: uuid::Uuid = uuid::uuid!("5d39e9ed-88f3-5b58-b8db-8786b02f5d2f");
 
 /// Query AST shared by bindings, replicas and the SQL compiler.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -192,7 +192,7 @@ pub mod relation_query_wire {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[doc(hidden)]
-    pub fn serialize<S>(value: &Option<RelationQuery>, serializer: S) -> Result<S::Ok, S::Error>
+    pub(crate) fn serialize<S>(value: &Option<RelationQuery>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -208,7 +208,7 @@ pub mod relation_query_wire {
     }
 
     #[doc(hidden)]
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<RelationQuery>, D::Error>
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<RelationQuery>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -398,7 +398,7 @@ impl RelationPredicate {
     /// Whether this predicate, or any predicate nested in it, is a
     /// `StartsWith`/`EndsWith`, which only peers that negotiated
     /// `FEATURE_TEXT_AFFIX_PREDICATES` can decode.
-    pub fn uses_text_affix(&self) -> bool {
+    pub(crate) fn uses_text_affix(&self) -> bool {
         match self {
             Self::StartsWith { .. } | Self::EndsWith { .. } => true,
             Self::And(parts) | Self::Or(parts) => parts.iter().any(Self::uses_text_affix),

@@ -47,26 +47,26 @@ fn refuse_removed_auth_mode(path: &[String], values: &[crate::tools::Value]) -> 
 #[derive(Clone, Debug, Default)]
 pub struct Session {
     /// The internal authority capability: no policies apply.
-    pub system: bool,
-    pub issuer: Option<String>,
-    pub subject: Option<String>,
-    pub account: Option<uuid::Uuid>,
+    pub(crate) system: bool,
+    pub(crate) issuer: Option<String>,
+    pub(crate) subject: Option<String>,
+    pub(crate) account: Option<uuid::Uuid>,
     /// Post-admission claims, keyed as `Db::set_identity_claims` receives them.
-    pub claims: BTreeMap<String, Value>,
+    pub(crate) claims: BTreeMap<String, Value>,
     /// Set when compilation read any session value: the SQL is then
     /// specific to this identity and cannot be shared across identities.
-    pub used: std::cell::Cell<bool>,
+    pub(crate) used: std::cell::Cell<bool>,
 }
 
 impl Session {
-    pub fn system() -> Self {
+    pub(crate) fn system() -> Self {
         Self {
             system: true,
             ..Self::default()
         }
     }
 
-    pub fn for_author(author: AuthorSubject, claims: BTreeMap<String, Value>) -> Self {
+    pub(crate) fn for_author(author: AuthorSubject, claims: BTreeMap<String, Value>) -> Self {
         if author == AuthorSubject::SYSTEM {
             return Self {
                 claims,
@@ -86,7 +86,7 @@ impl Session {
 
     /// `session.<path>` as a value, or `None` when the session has none
     /// (or holds an explicit null there).
-    pub fn resolve(&self, path: &[String]) -> Option<Value> {
+    pub(crate) fn resolve(&self, path: &[String]) -> Option<Value> {
         self.resolve_raw(path).and_then(unwrap_nullable)
     }
 
@@ -122,7 +122,7 @@ impl Session {
     /// `session.<path> IS NULL`: an explicit null. A missing claim path is
     /// not null (it is absent); a missing user part is. `session.identity`
     /// is null exactly when the session has no login.
-    pub fn is_null(&self, path: &[String]) -> bool {
+    fn is_null(&self, path: &[String]) -> bool {
         if let [identity] = path
             && identity == "identity"
         {
@@ -137,7 +137,7 @@ impl Session {
 
     /// `session.<path> IS NOT NULL`: present and not null. `session.identity`
     /// is set exactly when the session has a login.
-    pub fn is_not_null(&self, path: &[String]) -> bool {
+    fn is_not_null(&self, path: &[String]) -> bool {
         if let [identity] = path
             && identity == "identity"
         {
@@ -147,7 +147,7 @@ impl Session {
         self.resolve(path).is_some()
     }
 
-    pub fn claim(&self, key: &str) -> Option<Value> {
+    fn claim(&self, key: &str) -> Option<Value> {
         self.used.set(true);
         unwrap_nullable(self.claims.get(key)?.clone())
     }
@@ -235,35 +235,35 @@ struct LargeColumn {
 }
 
 /// SQL text plus its positional parameters.
-pub struct Ctx<'a> {
-    pub schema: &'a Schema,
+pub(crate) struct Ctx<'a> {
+    schema: &'a Schema,
     /// `Some` applies read policies as this session (unless it is system).
-    pub policy: Option<&'a Session>,
+    policy: Option<&'a Session>,
     /// Supplies `Operand::Claim` values.
-    pub claims: &'a Session,
-    pub binding: &'a BTreeMap<String, Value>,
-    pub params: Vec<Sql>,
+    claims: &'a Session,
+    binding: &'a BTreeMap<String, Value>,
+    pub(crate) params: Vec<Sql>,
     /// Every table the compiled SQL reads: the invalidation dependencies.
-    pub tables: BTreeSet<String>,
+    pub(crate) tables: BTreeSet<String>,
     /// Whether `_jazz_withheld` exists: a branch view over a base masks
     /// base rows its markers name too.
-    pub withheld: bool,
+    withheld: bool,
     /// The branch view every branched table is read through.
-    pub view: Option<View>,
+    view: Option<View>,
     /// An as-of cut every table is read through.
-    pub cut: Option<Cut>,
+    cut: Option<Cut>,
     /// The cut is a replica's last server seq: the read leaves out its
     /// pending local versions (which history reads do anyway).
-    pub settled_only: bool,
+    settled_only: bool,
     /// The authority's node, whose own commits history reads name by their
     /// seq; `None` on a replica, which lists only versions whose
     /// transaction it knows.
-    pub history_origin: Option<[u8; 16]>,
+    history_origin: Option<[u8; 16]>,
     /// How many of a write check's grounded rows (see [`Cut::overlay`])
     /// the compiled SQL reads, summed over every table reference.
-    pub overlaid_rows: usize,
+    pub(crate) overlaid_rows: usize,
     /// The stored tables a write check reads through its cut's overlay.
-    pub overlay_tables: BTreeSet<String>,
+    pub(crate) overlay_tables: BTreeSet<String>,
     /// A relation policy keyed only by the row id runs once for the whole
     /// statement, as an `IN` list (`exists_rel`): set for reads not
     /// narrowed to listed rows. A per-row `EXISTS` costs every row its own
@@ -290,7 +290,7 @@ pub struct Ctx<'a> {
     pinning: bool,
     /// Whether a plain read pins its root policy at all (off for the
     /// differential tests' reference compile).
-    pub hoist_pins: bool,
+    hoist_pins: bool,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -301,20 +301,20 @@ pub struct Ctx<'a> {
 /// writers' pending versions can share a position.
 #[derive(Clone, Debug, Default)]
 pub struct Cut {
-    pub seq: Pos,
-    pub own: Rank,
-    pub extra: Vec<Rank>,
+    pub(crate) seq: Pos,
+    pub(crate) own: Rank,
+    pub(crate) extra: Vec<Rank>,
     /// Every unsettled version is in the cut too: a live query reading as
     /// of its subscription's settled position still shows this replica's
     /// own pending writes, which no server position covers.
-    pub unsettled: bool,
+    pub(crate) unsettled: bool,
     /// A write check's evidence (SPEC 7, WITH CHECK): which of the
     /// versions at `own` are overlaid. `None` overlays them all.
-    pub overlay: Option<Overlay>,
+    pub(crate) overlay: Option<Overlay>,
     /// A write check's unit's fresh inserts, by stored table: the rows
     /// [`PolicyExpr::InsertedByThisTransaction`] holds for. Empty outside a
     /// write check.
-    pub inserted: std::sync::Arc<UnitInserts>,
+    pub(crate) inserted: std::sync::Arc<UnitInserts>,
 }
 
 /// A write check's unit's fresh inserts: those its batch staged before it,
@@ -323,13 +323,13 @@ pub struct Cut {
 /// Outside a write check both are empty, and `staged` allocates nothing.
 #[derive(Clone, Debug, Default)]
 pub struct UnitInserts {
-    pub staged: Option<std::sync::Arc<InsertedRows>>,
-    pub own: InsertedRows,
+    pub(crate) staged: Option<std::sync::Arc<InsertedRows>>,
+    pub(crate) own: InsertedRows,
 }
 
 impl UnitInserts {
     /// The unit's fresh inserts into stored table `stored`.
-    pub fn rows(&self, stored: &str) -> BTreeSet<&([u8; 16], Vec<u8>)> {
+    fn rows(&self, stored: &str) -> BTreeSet<&([u8; 16], Vec<u8>)> {
         self.staged
             .as_ref()
             .and_then(|staged| staged.get(stored))
@@ -360,7 +360,7 @@ pub enum Overlay {
 }
 
 impl Cut {
-    pub fn at(seq: Pos) -> Self {
+    pub(crate) fn at(seq: Pos) -> Self {
         Self {
             seq,
             ..Self::default()
@@ -369,7 +369,7 @@ impl Cut {
 
     /// Whether version `at` is in the cut. A version whose writer is not
     /// known matches a named one by position alone.
-    pub fn sees(&self, at: Rank) -> bool {
+    pub(crate) fn sees(&self, at: Rank) -> bool {
         let named = |v: &Rank| v.0 == at.0 && (v.1.is_none() || at.1.is_none() || v.1 == at.1);
         at.0 <= self.seq
             || named(&self.own)
@@ -382,25 +382,25 @@ impl Cut {
 /// frozen at `base_cut`.
 #[derive(Clone, Debug)]
 pub struct View {
-    pub head: crate::protocol::BranchSelector,
-    pub base: Option<crate::protocol::BranchSelector>,
-    pub base_cut: Option<Cut>,
+    pub(crate) head: crate::protocol::BranchSelector,
+    pub(crate) base: Option<crate::protocol::BranchSelector>,
+    pub(crate) base_cut: Option<Cut>,
 }
 
-/// How to read one cell of one row ([`Ctx::compile_cell`]).
+/// How to read one cell of one row.
 #[derive(Clone, Debug)]
 pub struct CellRead {
-    pub sql: String,
-    pub params: Vec<Sql>,
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Sql>,
     /// The parameter holding the row's id.
-    pub id_param: usize,
-    pub ty: ValueType,
-    pub tags: Option<crate::values::ColumnTags>,
+    pub(crate) id_param: usize,
+    pub(crate) ty: ValueType,
+    pub(crate) tags: Option<crate::values::ColumnTags>,
 }
 
 /// The most columns a batched relation statement returns: Durable Object
 /// SQLite's `SQLITE_LIMIT_COLUMN` (see `durable_object_limits.rs`).
-pub(crate) const BATCH_COLUMNS_MAX: usize = 100;
+const BATCH_COLUMNS_MAX: usize = 100;
 
 /// Whose children [`Ctx::children`] reads: one parent's, or a batch's.
 enum Parents<'p> {
@@ -411,29 +411,29 @@ enum Parents<'p> {
 /// A compiled root query.
 #[derive(Clone)]
 pub struct Compiled {
-    pub sql: String,
-    pub params: Vec<Sql>,
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Sql>,
     /// Each projected cell: its name, its type and, for an enum column, the
     /// tags it holds.
-    pub projection: Vec<Projected>,
-    pub tables: BTreeSet<String>,
+    pub(crate) projection: Vec<Projected>,
+    pub(crate) tables: BTreeSet<String>,
     /// Rows are aggregate groups: column 0 is the group key, hashed to an id.
-    pub aggregate: bool,
+    pub(crate) aggregate: bool,
     /// Joined source row ids each row carries after its root's id, seq and
     /// deletion flag (a flat join's occurrence; 0 otherwise).
-    pub joined: usize,
+    pub(crate) joined: usize,
     /// Each row carries its root's version (a history read's
     /// `$transactionId`) after its id, seq and deletion flag, as a flat
     /// join does: a history row's occurrence is its version.
-    pub versioned: bool,
+    pub(crate) versioned: bool,
     /// Rows are union rows: column 3 is the arm's label.
-    pub union: bool,
+    pub(crate) union: bool,
     /// Each row carries its version's writer (`_writer`) after its projected
     /// cells: two writers' pending versions of a row can share a position.
-    pub writer: bool,
+    pub(crate) writer: bool,
     /// The part each projected column is read in, if only a part
     /// (SPEC 19.12); empty when none is.
-    pub partial: Vec<Option<crate::query::Part>>,
+    pub(crate) partial: Vec<Option<crate::query::Part>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -461,7 +461,7 @@ fn hoist_pins() -> bool {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(
+    pub(crate) fn new(
         schema: &'a Schema,
         policy: Option<&'a Session>,
         claims: &'a Session,
@@ -493,29 +493,29 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    pub fn with_namespace(mut self, namespace: Option<[u8; 16]>) -> Self {
+    pub(crate) fn with_namespace(mut self, namespace: Option<[u8; 16]>) -> Self {
         self.namespace = namespace;
         self
     }
 
-    pub fn with_history_origin(mut self, origin: Option<[u8; 16]>) -> Self {
+    pub(crate) fn with_history_origin(mut self, origin: Option<[u8; 16]>) -> Self {
         self.history_origin = origin;
         self
     }
 
-    pub fn with_view(mut self, view: Option<View>) -> Self {
+    pub(crate) fn with_view(mut self, view: Option<View>) -> Self {
         self.view = view;
         self
     }
 
-    pub fn with_withheld(mut self, withheld: bool) -> Self {
+    pub(crate) fn with_withheld(mut self, withheld: bool) -> Self {
         self.withheld = withheld;
         self
     }
 
     /// Read as of `cut`. Without one, `settled_only` leaves out a replica's
     /// pending local versions, reading as of its last server seq.
-    pub fn with_cut(mut self, cut: Option<Cut>, settled_only: bool) -> Self {
+    pub(crate) fn with_cut(mut self, cut: Option<Cut>, settled_only: bool) -> Self {
         match cut {
             Some(cut) => self.cut = Some(cut),
             None if settled_only => {
@@ -972,7 +972,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    pub fn compile_query(
+    pub(crate) fn compile_query(
         mut self,
         query: &Query,
         include_deleted: bool,
@@ -1665,7 +1665,7 @@ impl<'a> Ctx<'a> {
     /// filters and order, its joins (hop seeds) and their nested joins, every
     /// union arm and the union's order, history reads (against their source
     /// table), and every relation.
-    pub fn validate_prepared(mut self, query: &Query) -> Result<(), Error> {
+    pub(crate) fn validate_prepared(mut self, query: &Query) -> Result<(), Error> {
         self.validate_rules(query)
     }
 
@@ -1772,7 +1772,7 @@ impl<'a> Ctx<'a> {
     /// reads as SQL `NULL`). Only that parameter depends on `parent`, so
     /// another parent of the same shape (scalar, or an array of references)
     /// reuses the SQL with it rebound.
-    pub fn compile_children(
+    pub(crate) fn compile_children(
         self,
         array: &ArraySubquery,
         parent: &Value,
@@ -1803,7 +1803,7 @@ impl<'a> Ctx<'a> {
     /// branch view or a cut: the per-parent statement reaches each
     /// parent's page through the view, where the batched one would read
     /// the view whole for every parent.
-    pub fn compile_children_batch(
+    pub(crate) fn compile_children_batch(
         self,
         array: &ArraySubquery,
         elements: bool,
@@ -2006,7 +2006,7 @@ impl<'a> Ctx<'a> {
     /// reads one: through the same view and cut, with no policy or
     /// deletion filter. Each row is (id, cell). Returns the index of the
     /// parameter holding `ids`, the only one that depends on them.
-    pub fn compile_cells(
+    pub(crate) fn compile_cells(
         mut self,
         table: &str,
         column: &str,
@@ -2038,7 +2038,7 @@ impl<'a> Ctx<'a> {
     /// One cell of row `id` of `table`, read through the same view and cut
     /// as the rows it came from: a relation's parent value. Only the bound
     /// `id` (at [`CellRead::id_param`]) depends on the row.
-    pub fn compile_cell(
+    pub(crate) fn compile_cell(
         mut self,
         table: &str,
         column: &str,
@@ -2281,7 +2281,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    pub fn predicate(
+    fn predicate(
         &mut self,
         predicate: &Predicate,
         table: &Table,
@@ -2443,7 +2443,7 @@ impl<'a> Ctx<'a> {
     // ---- policies -------------------------------------------------------
 
     /// The SELECT policy of `table` at `alias`, as `session`.
-    pub fn read_policy(
+    fn read_policy(
         &mut self,
         table: &Table,
         alias: &str,
@@ -2452,7 +2452,7 @@ impl<'a> Ctx<'a> {
         self.operation_policy(table, Operation::Select, alias, session)
     }
 
-    pub fn operation_policy(
+    pub(crate) fn operation_policy(
         &mut self,
         table: &Table,
         operation: Operation,
@@ -2491,7 +2491,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// A specific policy clause (e.g. UPDATE's WITH CHECK) at `alias`.
-    pub fn policy_clause(
+    pub(crate) fn policy_clause(
         &mut self,
         policy: Option<&PolicyExpr>,
         table: &Table,
@@ -4145,7 +4145,7 @@ fn chain(parts: &[String], op: &str) -> String {
 /// Lists longer than this bind as one JSON array read by `json_each`, not
 /// a parameter per value: Durable Object SQLite caps a statement at 100
 /// bound parameters.
-pub(crate) const BOUND_LIST_MAX: usize = 16;
+const BOUND_LIST_MAX: usize = 16;
 
 /// A `SELECT` of `values` from the JSON array bound at `mark`, and that
 /// array; `None` when the values have no exact shared JSON form (reals, or
@@ -4796,7 +4796,7 @@ impl OrderTerm<'_> {
     }
 }
 
-pub(crate) enum RowSource {
+enum RowSource {
     Current,
     History,
 }
@@ -4809,7 +4809,7 @@ fn explicit_order(order: &[OrderBy]) -> impl Iterator<Item = (OrderKey<'_>, Orde
 
 /// Keep the first explicit ID.
 /// All implicit keys follow the last requested direction (ascending by default).
-pub(crate) fn row_order<'q>(
+fn row_order<'q>(
     table: &Table,
     order: &'q [OrderBy],
     source: RowSource,
@@ -4907,7 +4907,7 @@ fn whole_key(table: &Table, alias: &str, sql: String) -> String {
 }
 
 /// A public schema value (policy literals, defaults) as a storage value.
-pub(crate) fn public_value(value: &crate::tools::Value) -> Result<Value, Error> {
+fn public_value(value: &crate::tools::Value) -> Result<Value, Error> {
     use crate::tools::Value as P;
     Ok(match value {
         P::Integer(v) => Value::I32(*v),

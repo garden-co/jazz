@@ -665,7 +665,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// without the annotation): the cell ships annotated `Unknown`, and the
     /// row must be asked for again upstream and shipped once it is known.
     /// `views`: the branch views the reader reads `image` through.
-    pub(crate) async fn image_extras(
+    async fn image_extras(
         &self,
         image: &Image,
         reader: Reader<'_>,
@@ -1119,7 +1119,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// What a merge row names: its target cell (stored table and column),
     /// row, branch key, seq and role. `None` for a row that names no
     /// encrypted text cell this store knows.
-    pub(crate) async fn merge_row_of(&self, merge: &Image) -> Result<Option<MergeRowOf>, Error> {
+    async fn merge_row_of(&self, merge: &Image) -> Result<Option<MergeRowOf>, Error> {
         let Ok(merges) = self.merge_table() else {
             return Ok(None);
         };
@@ -1185,15 +1185,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 }
 
 /// What a merge row names ([`Store::merge_row_of`]).
-pub(crate) struct MergeRowOf {
+struct MergeRowOf {
     /// The target's stored table and column.
-    pub(crate) table: String,
-    pub(crate) column: String,
-    pub(crate) row: RowUuid,
+    table: String,
+    column: String,
+    row: RowUuid,
     /// The target's branch key.
-    pub(crate) key: Vec<u8>,
-    pub(crate) at: u64,
-    pub(crate) role: String,
+    key: Vec<u8>,
+    at: u64,
+    role: String,
 }
 
 /// A small cell of a merge row's `image` (an identity, `branch`, `role`,
@@ -1202,7 +1202,7 @@ pub(crate) struct MergeRowOf {
 /// chunked cell as its descriptor, which `Sql::from` reads as NULL. They
 /// are read whole through `Store::merge_value` (jazz#6589; the class:
 /// jazz#6591). A chunked cell here is a corrupt row: absent, never NULL.
-pub(crate) fn small_merge_cell(merges: &Table, image: &Image, name: &str) -> Option<Sql> {
+fn small_merge_cell(merges: &Table, image: &Image, name: &str) -> Option<Sql> {
     debug_assert!(
         !matches!(name, "value" | "chain"),
         "`{name}` may be chunked: read it through `Store::merge_value`"
@@ -1320,6 +1320,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// `column` of `table`'s row `row` on branch key `key` (SPEC 8 §8.4,
     /// `FetchMergeInputs`); they arrive as rows. `false` when there is no
     /// upstream link that negotiated encrypted text merges.
+    #[cfg(any(test, feature = "testing"))]
     pub fn fetch_merge_inputs(
         &self,
         table: &str,
@@ -1390,10 +1391,5 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     #[cfg(any(test, feature = "testing"))]
     pub fn views_awaiting_chunks_for_test(&self, on: bool) {
         self.inner.without_overlay().views_awaiting_for_test.set(on);
-    }
-
-    /// How many cell origins this store keeps in memory.
-    pub fn origin_cache_len_for_test(&self) -> usize {
-        self.inner.without_overlay().origins.borrow().len()
     }
 }
