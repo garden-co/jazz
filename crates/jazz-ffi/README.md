@@ -269,6 +269,15 @@ columns (`merge: "text"`) take plain string writes.
   null"), `isNotNull`; `eq`/`ne` with `null` test for null. They mean what
   TS's `where` means (`jazz::query::where_condition`). Columns also include
   `id`, `$createdAt` and `$updatedAt`.
+- **Authors:** `$createdBy.account` and `$updatedBy.account` (and
+  `$deletedBy.account` with `includeDeleted`) are the author's account id,
+  a UUID string. They take `eq`, `ne`, `in`, `notIn` and null tests, and sort.
+  `$createdBy.identity` (and the others) is the exact login, an
+  `{"issuer", "subject"}` object. It takes `eq`, `ne` and null tests, and
+  doesn't sort. A row written before a device linked to the app's sign-in
+  has the same account as one written after, but a different identity.
+  Conditions on a whole author (`$createdBy`) aren't supported yet, and a
+  whole author doesn't sort.
 - **Include:** `"include": [{ "relation": "<name>", "required"?: bool,
   "query"?: { "where", "orderBy", "limit", "select", "include" } }]`, at the
   root or nested in an include's `query`, which has no `table` and no

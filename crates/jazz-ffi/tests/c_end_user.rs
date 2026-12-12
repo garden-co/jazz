@@ -505,3 +505,165 @@ async fn close_from_a_token_callback_waits_for_the_other_fetches() {
     app.stop().await;
     result.unwrap();
 }
+
+/// Through the C ABI: rows filter and sort by their author. A device
+/// writes a show and links to Alice's sign-in; Alice, signed in with a
+/// bearer (same account, another login), writes another. `.account` matches
+/// both, `.identity` only each login's. A whole author, range ops, `in` on a
+/// login and ordering by a login are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c_hosts_filter_and_sort_rows_by_author() {
+    let app = app().await;
+    let device = (app.config)(json!({ "deviceKey": "PLACEHOLDER" }));
+    let bearer = (app.config)(json!({ "bearer": true }));
+    let result = tokio::task::spawn_blocking(move || unsafe {
+        let mut err = ptr::null_mut();
+        let key = jazz_generate_device_key(&mut err);
+        let key_text = CStr::from_ptr(key).to_str().unwrap().to_owned();
+        jazz_string_free(key);
+        let phone = jazz_open(
+            c(&device.replace("PLACEHOLDER", &key_text)).as_ptr(),
+            &mut err,
+        );
+        assert!(!phone.is_null());
+        let as_device = call(phone, "session", json!({})).unwrap()["user"].clone();
+        let account = as_device["account"].as_str().unwrap().to_owned();
+        let insert = |handle, name: &str| {
+            let mut row = parse(&show(&account));
+            row["name"] = json!(name);
+            call(
+                handle,
+                "insert",
+                json!({ "table": "shows", "row": row, "tier": "global" }),
+            )
+            .unwrap();
+        };
+        insert(phone, "Before");
+        let as_alice = call(phone, "link", json!({ "bearer": "token-alice" })).unwrap();
+        assert_eq!(as_alice["account"], account.as_str(), "{as_alice}");
+        jazz_close(phone);
+
+        let host = Host::new(None, Duration::ZERO);
+        let alice = jazz_open_user(
+            c(&bearer).as_ptr(),
+            Some(token_cb),
+            &*host as *const Host as *mut c_void,
+            &mut err,
+        );
+        assert!(
+            !alice.is_null(),
+            "{}",
+            CStr::from_ptr(err).to_str().unwrap()
+        );
+        insert(alice, "After");
+
+        let names = |query: Value| -> Vec<String> {
+            let rows = call(alice, "all", json!({ "query": query, "tier": "remote" })).unwrap();
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let by = |column: &str, op: &str, value: Value| {
+            json!({
+                "table": "shows",
+                "where": [{ "column": column, "op": op, "value": value }],
+                "orderBy": [{ "column": "name", "direction": "desc" }],
+            })
+        };
+        let login = |user: &Value| json!({ "issuer": user["issuer"], "subject": user["subject"] });
+        let other = nil_uuid();
+
+        // The account wrote both; each login one.
+        assert_eq!(
+            names(by("$createdBy.account", "eq", json!(account))),
+            ["Before", "After"]
+        );
+        assert_eq!(
+            names(by("$updatedBy.account", "in", json!([other, account]))),
+            ["Before", "After"]
+        );
+        assert!(names(by("$createdBy.account", "ne", json!(account))).is_empty());
+        assert!(names(by("$createdBy.account", "notIn", json!([account]))).is_empty());
+        assert_eq!(
+            names(by("$createdBy.identity", "eq", login(&as_alice))),
+            ["After"]
+        );
+        assert_eq!(
+            names(by("$createdBy.identity", "eq", login(&as_device))),
+            ["Before"]
+        );
+        assert_eq!(
+            names(by("$updatedBy.identity", "ne", login(&as_alice))),
+            ["Before"]
+        );
+        // An author is never null.
+        assert!(
+            names(json!({
+                "table": "shows",
+                "where": [{ "column": "$createdBy.account", "op": "isNull" }],
+            }))
+            .is_empty()
+        );
+        // Sorting by the account, then the name.
+        assert_eq!(
+            names(json!({
+                "table": "shows",
+                "orderBy": [
+                    { "column": "$createdBy.account", "direction": "asc" },
+                    { "column": "name", "direction": "asc" },
+                ],
+            })),
+            ["After", "Before"]
+        );
+
+        let refusal = |query: Value| {
+            let error = call(alice, "all", json!({ "query": query })).unwrap_err();
+            (
+                error["kind"].as_str().unwrap().to_owned(),
+                error["message"].as_str().unwrap().to_owned(),
+            )
+        };
+        let (kind, message) = refusal(by("$createdBy", "eq", json!(account)));
+        assert_eq!(kind, "notSupported", "{message}");
+        assert!(
+            message.contains("whole $createdBy")
+                && message.contains("$createdBy.account or $createdBy.identity"),
+            "{message}"
+        );
+        let (kind, message) = refusal(by("$createdBy.account", "gt", json!(account)));
+        assert_eq!(kind, "refused", "{message}");
+        assert!(
+            message.contains("\"gt\" doesn't apply to $createdBy.account"),
+            "{message}"
+        );
+        let (kind, message) = refusal(by("$updatedBy.identity", "in", json!([login(&as_alice)])));
+        assert_eq!(kind, "refused", "{message}");
+        assert!(
+            message.contains("\"in\" doesn't apply to $updatedBy.identity"),
+            "{message}"
+        );
+        let (kind, message) = refusal(by("$createdBy.identity", "eq", json!(account)));
+        assert_eq!(kind, "refused", "{message}");
+        assert!(message.contains("must be an identity"), "{message}");
+        let (kind, message) = refusal(by("$createdBy.account", "eq", json!("not-a-uuid")));
+        assert_eq!(kind, "refused", "{message}");
+        for column in ["$createdBy", "$updatedBy.identity"] {
+            let (kind, message) = refusal(json!({
+                "table": "shows",
+                "orderBy": [{ "column": column, "direction": "asc" }],
+            }));
+            assert_eq!(kind, "refused", "{message}");
+            assert!(
+                message.contains(&format!("{column} can't be ordered by")),
+                "{message}"
+            );
+        }
+        jazz_close(alice);
+        drop(host);
+    })
+    .await;
+    app.stop().await;
+    result.unwrap();
+}
