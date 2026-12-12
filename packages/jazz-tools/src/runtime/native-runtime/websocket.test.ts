@@ -1435,7 +1435,8 @@ describe("websocket frame carrier", () => {
       const clock = suspendableClock();
       vi.stubGlobal("document", { visibilityState: "hidden" });
       try {
-        const { terminals } = heartbeatCarrier();
+        const { carrier, terminals } = heartbeatCarrier();
+        const ready = carrier.ready().catch((error: unknown) => error);
         await vi.advanceTimersByTimeAsync(0);
         // Every timer fires a throttled minute late.
         suspendFor(60_000, clock);
@@ -1445,6 +1446,9 @@ describe("websocket frame carrier", () => {
         expect(terminals).toEqual([
           expect.objectContaining({ code: "websocket_silent", retry: "later" }),
         ]);
+        await expect(ready).resolves.toMatchObject({
+          message: expect.stringContaining("the server did not answer the connection within 10 s"),
+        });
       } finally {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
