@@ -1636,7 +1636,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let bytes = canonical_binding_bytes_for_values(&values).unwrap();
+        let bytes = canonical_binding_bytes(&values).unwrap();
         assert_eq!(binding_values_from_canonical_bytes(&bytes).unwrap(), values);
 
         let mut trailing = bytes.clone();
@@ -1651,7 +1651,7 @@ mod tests {
             descriptor,
         ));
         let record_bytes =
-            canonical_binding_bytes_for_values(&BTreeMap::from([("r".to_owned(), record)]))
+            canonical_binding_bytes(&BTreeMap::from([("r".to_owned(), record)]))
                 .unwrap();
         assert!(binding_values_from_canonical_bytes(&record_bytes).is_err());
     }
