@@ -18,6 +18,8 @@ const TEST_RULES = [
   ["store.reopen-after-failed-open", "contract"],
   ["store.delete-reopen", "contract"],
   ["offline.bearer-open", "brief"], // a beta.1 rule (Anselm, 23:09 UTC)
+  // Its negative cases (an opaque bearer, a user never signed in on the device), from jazz#6694.
+  ["offline.bearer-open-needs-sign-in", "brief"],
 ];
 const NOT_ON_ANDROID = ["store.no-two-writers", "store.per-account"];
 

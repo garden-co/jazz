@@ -1,5 +1,5 @@
 {
-  "sha": "c74f5905b64b3cd1d0468a98ade0e958805624b5",
+  "sha": "56968be3983eedb396fec4e158b0792398d24d72",
   "owner": "jazz#6246 (#kotlin-beta-gaps); move this pin when the test changes on main, don't edit the test here",
-  "review": "merged (jazz#6246, 2026-11-23 01:22 UTC; test unchanged from the 0b7e30f3 pin)"
+  "review": "unreviewed PR head (jazz#6694, branch ci/kotlin-android-smoke-jwt, one commit on main 596c7bec): the smoke app signs in with an unsigned idp.test JWT; offline.bearer-open scored, offline.bearer-open-needs-sign-in added"
 }
