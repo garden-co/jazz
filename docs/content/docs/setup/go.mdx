@@ -76,6 +76,14 @@ of a text column that would split one.
 
 ## Open the app as an end user
 
+Set `AppID` to your backend's app id: the `appId` you give `remote({ url, appId })`, or `jazz.appId`
+(after `await jazz.ready()`) for a store that keeps its own, as `sqlite()` and `vercel()` do
+(across restarts and deployments). A `memory()` store gets a new id on every start, so native
+clients can't use it. Unlike a browser, a native client doesn't learn the id from the
+endpoint yet ([#6692](https://github.com/garden-co/jazz/issues/6692)), so an id derived from the
+endpoint URL doesn't match a TypeScript backend: its device accounts' post-quantum key publish and
+links are refused.
+
 Sign in with a token from your auth provider. Jazz asks your function for a fresh one whenever it
 needs it:
 

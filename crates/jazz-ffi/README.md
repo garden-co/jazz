@@ -116,6 +116,14 @@ rejected, lastError, synced}`). Anonymous users are not supported (as in TS).
 Without `auth`, it opens as a local client. `appId` is required for
 `"persistent"` storage.
 
+`appId` is your backend's app id: the `appId` given to `remote()`, or
+`jazz.appId` for a store that keeps its own (`sqlite()`, `vercel()`); a
+`memory()` store's id changes on every start, so native clients can't use
+it. A native client doesn't learn it from the endpoint as a browser does
+([#6692](https://github.com/garden-co/jazz/issues/6692)), so an id derived
+from the endpoint URL doesn't match a TypeScript backend: device accounts'
+key publish and links are refused.
+
 ## Sessions (TS's `JazzSession`)
 
 A session follows who is signed in, and hands out a client for that user,
