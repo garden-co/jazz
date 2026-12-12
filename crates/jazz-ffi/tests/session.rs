@@ -376,6 +376,60 @@ async fn a_guest_is_linked_when_its_user_signs_in() {
     app.backend.shutdown().await.unwrap();
 }
 
+/// A session's link (`linkDeviceAccount`) goes on with a client for the
+/// linked login, as TypeScript's does: what the device wrote keeps the
+/// device's login, what the new client writes carries the linked one, and
+/// both are the account's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_after_a_sessions_link_carry_the_linked_login() {
+    let app = App::start().await;
+    let config = app.config(json!({ "auth": { "bearer": true }, "initial": "device",
+        "linkGuest": false }));
+    tokio::task::spawn_blocking(move || {
+        let bearer = Arc::new(Bearer(Mutex::new(None)));
+        let session = Session::open(config, Some(bearer.clone())).unwrap();
+        let guest = snapshot_until(&session, |s| s["status"] == "ready");
+        let as_guest = session.jazz().unwrap();
+        let account = as_guest.account().unwrap().unwrap();
+        let insert = |jazz: &jazz_ffi::JazzHandle, name: &str| {
+            let mut row = parse(&show(&account));
+            row["name"] = json!(name);
+            jazz.insert_at("shows".into(), row.to_string(), "global".into())
+                .unwrap();
+        };
+        insert(&as_guest, "Before");
+
+        *bearer.0.lock().unwrap() = Some("token-carol-later".into());
+        session.link_device_account().unwrap();
+        let linked = snapshot_until(&session, |s| {
+            s["status"] == "ready" && s["user"]["kind"] == "backend"
+        });
+        let as_carol = session.jazz().unwrap();
+        assert_eq!(as_carol.account().unwrap(), Some(account.clone()));
+        insert(&as_carol, "After");
+
+        let names = |login: &Value| -> Vec<String> {
+            let query = json!({
+                "table": "shows",
+                "where": [{ "column": "$createdBy.identity", "op": "eq", "value": login }],
+            });
+            parse(&as_carol.all_at(query.to_string(), "remote".into()).unwrap())
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let login = |user: &Value| json!({ "issuer": user["issuer"], "subject": user["subject"] });
+        assert_eq!(names(&login(&linked["user"])), ["After"], "{linked}");
+        assert_eq!(names(&login(&guest["user"])), ["Before"], "{guest}");
+        session.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.backend.shutdown().await.unwrap();
+}
+
 // --- The C ABI ---
 
 use jazz_ffi::c_abi::{
