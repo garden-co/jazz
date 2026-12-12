@@ -232,6 +232,19 @@ test("the verdict fails closed", () => {
   assert.equal(incomplete.status, 1);
   assert.match(incomplete.stdout, /VERDICT c INCOMPLETE/);
 
+  // An Android control holds only if the test ran the rule and it failed: not if the app didn't build.
+  const androidFail = (why) => (results) => {
+    const r = results.get("android").results.find((x) => x.id === "android.offline.bearer-open");
+    Object.assign(r, { status: "FAIL", observed: "FAIL", why });
+  };
+  const ran = verdict(androidFail("FAIL: opened offline without a sign-in"), ["android.offline.bearer-open"]);
+  assert.match(ran.stdout, /CONTROL_OK c android android\.offline\.bearer-open/);
+  for (const why of ["not reported (exit 1, no rules summary)", "BLOCKED: write failed first", "the emulator test didn't test the candidate's AAR"]) {
+    const hollow = verdict(androidFail(why), ["android.offline.bearer-open"]);
+    assert.match(hollow.stdout, /CONTROL_BROKEN c android android\.offline\.bearer-open is FAIL without running/, why);
+    assert.equal(hollow.status, 1);
+  }
+
   const control = verdict(() => {}, ["store.second-open"]);
   assert.equal(control.status, 1);
   assert.match(control.stdout, /CONTROL_BROKEN c rust store\.second-open /);

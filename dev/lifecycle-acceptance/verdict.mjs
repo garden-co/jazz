@@ -110,9 +110,14 @@ for (const { name, sha, run, mustFail = [] } of candidates) {
       .map((lang) => [id, lang, status[`${id} ${lang}`], byLang[lang]]),
   );
   for (const [id, lang, is, result] of controls) {
-    if (is === "FAIL" && result) console.log(`CONTROL_OK ${name} ${lang} ${id} fails, as it must`);
+    // A control holds only if the rule ran and failed: a rule never reported (the test didn't
+    // build, or stopped first) or BLOCKED shows nothing about the rule.
+    const got = result?.results?.find((r) => r.id === id);
+    const ran = got && !/^(not reported|BLOCKED:|the emulator test didn't test)/.test(got.why ?? "");
+    if (is === "FAIL" && result && ran) console.log(`CONTROL_OK ${name} ${lang} ${id} fails, as it must`);
     else {
-      console.log(`CONTROL_BROKEN ${name} ${lang} ${id} is ${result ? is : "without a result"}, it must FAIL`);
+      const how = !result ? "without a result" : is === "FAIL" ? `FAIL without running (${got?.why ?? "no result"})` : is;
+      console.log(`CONTROL_BROKEN ${name} ${lang} ${id} is ${how}, it must FAIL`);
       reasons.unshift(`- **control broken:** \`${id}\` ${lang} must FAIL on this candidate`);
       totals.FAIL++;
       blocking.unshift(`control ${id} ${lang}`);
