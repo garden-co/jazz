@@ -10017,7 +10017,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let prior = if moved {
             let read = ReadSpec {
-                cut: Some(Cut::at(Pos::at(since))),
+                cut: Some(Cut {
+                    prior_result: true,
+                    ..Cut::at(Pos::at(since))
+                }),
                 ..read.clone()
             };
             let prepared = then.map_or(prepared, |then| &then.prepared);

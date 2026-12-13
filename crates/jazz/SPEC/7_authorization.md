@@ -702,7 +702,9 @@ the read policy at the cut. The version no later write superseded needs only
 the read policy. A read through a frozen branch base of such a table is
 refused for now, since the base's rows are read as the head's and their
 versions cannot be told apart there. An omitted rule leaves these reads as
-they were.
+they were. A resumed read that rebuilds its prior result as of the position
+it was served at is not a read of the past: those versions were current then
+and read live, so no history rule gates the rebuild.
 
 **Reading versus naming a base.** A history rule governs reading. A writer's
 delta base, access proof or inherited merge base (ch. 19.4, ch. 19.9) names a
