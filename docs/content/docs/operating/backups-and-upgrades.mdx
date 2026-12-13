@@ -79,10 +79,10 @@ can't talk to a newer backend.
 Back up before you upgrade. Releases don't migrate a data directory back to an older format, so
 rolling back means restoring the backup.
 
-A server from before [`readHistory`](/docs/schemas/policies#history-access-readhistory) ignores the
-rule rather than refusing it, and shows a row's history to anyone who can read the row now. That is
-wider than `readHistory: false` or a stricter rule, so don't roll a server back past the release that
-added `readHistory` while your deployed permissions set it.
+A server or relay from before [`readHistory`](/docs/schemas/policies#history-access-readhistory)
+ignores the rule rather than refusing it, and shows a row's history to anyone who can read the row
+now. That is wider than the default and than `readHistory: false`, so don't roll a server or relay back
+past the release that added it.
 
 From `2.0.0-beta.0` on, we try not to break the parts that [What beta means](#what-beta-means)
 lists as stable. When a beta release must, it gets an "Upgrading from …" section below, and where
@@ -103,7 +103,8 @@ History is narrower by default. A table without a `readHistory` rule now shows a
 reader who can read the row now and could read it while that version was current. Before, anyone
 who could read the row now saw all of its history, including versions written before they had
 access. Large values of past versions already followed the new rule, so rows and their chunks now
-agree.
+agree. Reads as of a past snapshot, and reads through a branch view frozen at a snapshot, follow it
+too: a reader who has lost access to a row no longer reads its old versions that way.
 
 If your app relies on the old behaviour, for example an activity view that shows a document's full
 history to members who joined later, keep it per table with one line:

@@ -692,18 +692,19 @@ History is never a condition of a permission. A deployment refuses:
 So a history rule is evaluated over current state and, for `past`, the
 version's own span; no evaluation recurses into another version's history.
 
-**Reads of the past.** A read as of a snapshot or a pinned position reaches
-the version of each row current at that cut. When a later accepted write has
-superseded it, that version is history: on a table that declares a history
-rule, it is shown only when the rule passes for it as it would in
+**Reads of the past.** A read as of a snapshot or a pinned position, or
+through a frozen branch base, reaches the version of each row current at that
+cut. When a later accepted write has superseded it, that version is history:
+it is shown only when the table's history rule passes for it as it would in
 `history.<table>` (`now` over current state, `past` at its span), on top of
-the read policy at the cut. The version no later write superseded needs only
-the read policy. A read through a frozen branch base of such a table is
-refused for now, since the base's rows are read as the head's and their
-versions cannot be told apart there. An omitted rule leaves these reads as
-they were. A resumed read that rebuilds its prior result as of the position
-it was served at is not a read of the past: those versions were current then
-and read live, so no history rule gates the rebuild.
+the read policy at the cut. With the rule omitted, that is the default,
+`allOf(hasCurrentAccess(), hasHistoricalAccess())`: a reader who has since lost
+access to a row reads none of its old versions this way either. The version no
+later write superseded needs only the read policy. A frozen base's versions
+are judged by the base's own branch. A resumed read that rebuilds its prior
+result as of the position it was served at is not a read of the past: those
+versions were current then and read live, so no history rule gates the
+rebuild; a read through a frozen base opens afresh instead of resuming.
 
 **Reading versus naming a base.** A history rule governs reading. A writer's
 delta base, access proof or inherited merge base (ch. 19.4, ch. 19.9) names a

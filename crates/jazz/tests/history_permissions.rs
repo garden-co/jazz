@@ -201,20 +201,19 @@ fn a_now_rule_shows_all_history_to_whoever_passes_it_now() {
 /// to whoever doesn't (Alice, its first owner).
 #[test]
 fn has_current_access_follows_the_current_rows_read_policy() {
-    for history_rule in [HistoryPolicy::Rule(PolicyExpr::SelfRead)] {
-        let db = open(notes_schema(history_rule.clone()));
-        write_versions(&db, &[(alice(), None, "hers"), (bob(), None, "his")]);
-        assert_eq!(
-            history(&db, bob()).unwrap(),
-            ["hers", "his"],
-            "{history_rule:?}"
-        );
-        assert_eq!(
-            history(&db, alice()).unwrap(),
-            Vec::<String>::new(),
-            "{history_rule:?}"
-        );
-    }
+    let history_rule = HistoryPolicy::Rule(PolicyExpr::SelfRead);
+    let db = open(notes_schema(history_rule.clone()));
+    write_versions(&db, &[(alice(), None, "hers"), (bob(), None, "his")]);
+    assert_eq!(
+        history(&db, bob()).unwrap(),
+        ["hers", "his"],
+        "{history_rule:?}"
+    );
+    assert_eq!(
+        history(&db, alice()).unwrap(),
+        Vec::<String>::new(),
+        "{history_rule:?}"
+    );
 }
 
 /// Current-state checks compose: `allOf(hasCurrentAccess(), anyOf({
@@ -1300,7 +1299,7 @@ fn notes_as_of(db: &Db, snapshot: &jazz::protocol::SnapshotRef, who: AuthorSubje
 /// gates it as `history.notes` does, on top of the read policy at the
 /// snapshot. Alice owned "draft"; "final" adds Bob as reviewer. Under each
 /// rule, Alice's read as of the snapshot shows "draft" exactly when her
-/// history lists it. Without a rule it is shown as before.
+/// history lists it.
 #[test]
 fn a_snapshot_read_of_a_superseded_version_follows_the_history_rule() {
     for (rule, shown) in [
@@ -1328,9 +1327,7 @@ fn a_snapshot_read_of_a_superseded_version_follows_the_history_rule() {
         let listed = history(&db, alice()).unwrap().contains(&"draft".to_owned());
         let expected: &[&str] = if shown { &["draft"] } else { &[] };
         assert_eq!(notes_as_of(&db, &snapshot, alice()), expected, "{rule:?}");
-        if !matches!(rule, HistoryPolicy::Omitted) {
-            assert_eq!(listed, shown, "rows and history agree under {rule:?}");
-        }
+        assert_eq!(listed, shown, "rows and history agree under {rule:?}");
     }
 }
 
@@ -1346,41 +1343,98 @@ fn a_snapshot_read_of_the_current_version_needs_only_the_read_policy() {
     }
 }
 
-/// A frozen branch base reads the base's rows as the head's, so which
-/// version of the base each one is cannot be told: a table with a declared
-/// rule refuses such a read rather than show superseded base versions.
+/// Under the default, a reader who has since lost access to a row does not
+/// read its old version as of a snapshot: Bob reviewed "draft", and "final"
+/// drops him. His `history.notes` lists nothing, and his read as of the
+/// snapshot shows nothing either, though the read policy held for him there.
 #[test]
-fn a_frozen_branch_base_of_a_table_with_a_history_rule_is_refused() {
-    let db = open(branched_schema(HistoryPolicy::Rule(PolicyExpr::SelfRead)));
-    let fields = BTreeMap::from([
-        ("visibility".to_owned(), Value::String("shared".to_owned())),
-        ("title".to_owned(), Value::String("main".to_owned())),
-    ]);
-    block_on(db.insert(
+fn under_the_default_a_snapshot_read_needs_current_access_too() {
+    let db = open(notes_schema(HistoryPolicy::Omitted));
+    write_versions(&db, &[(alice(), Some(bob()), "draft")]);
+    let snapshot = block_on(db.capture_snapshot()).unwrap();
+    block_on(db.update(
         "notes",
-        fields,
-        jazz::db::InsertOptions {
-            row_id: Some(note()),
-            target: jazz::db::ExactWriteTarget::Branch(branch(1)),
-            ..Default::default()
-        },
+        note(),
+        cells(alice(), None, "final"),
+        Default::default(),
     ))
     .unwrap();
-    let snapshot = block_on(db.capture_snapshot()).unwrap();
-    let prepared = db
-        .prepare_query(&Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0)))))
+    assert!(history(&db, bob()).unwrap().is_empty());
+    assert!(notes_as_of(&db, &snapshot, bob()).is_empty());
+    assert_eq!(notes_as_of(&db, &snapshot, alice()), ["draft"]);
+}
+
+/// A draft (branch 2) over `main` (branch 1) frozen at a snapshot reads
+/// `main`'s row as it was then. Once `main` writes again, that base version
+/// is history: it is shown through the frozen view only when the history
+/// rule passes for it. The note is shared on `main`, then made private
+/// there: Bob, who reads shared notes, can't read it now, so the frozen
+/// view shows him nothing under the default, and the snapshot's version
+/// under `readHistory: true`.
+#[test]
+fn a_frozen_branch_base_follows_the_history_rule() {
+    for (rule, expected) in [
+        (HistoryPolicy::Omitted, &[][..]),
+        (HistoryPolicy::Rule(PolicyExpr::SelfRead), &[][..]),
+        (HistoryPolicy::All, &["main"][..]),
+    ] {
+        let db = open(branched_schema(rule.clone()));
+        let fields = |visibility: &str| {
+            BTreeMap::from([
+                (
+                    "visibility".to_owned(),
+                    Value::String(visibility.to_owned()),
+                ),
+                ("title".to_owned(), Value::String("main".to_owned())),
+            ])
+        };
+        block_on(db.insert(
+            "notes",
+            fields("shared"),
+            jazz::db::InsertOptions {
+                row_id: Some(note()),
+                target: jazz::db::ExactWriteTarget::Branch(branch(1)),
+                ..Default::default()
+            },
+        ))
         .unwrap();
-    let error = block_on(db.all_for_identity(
-        &prepared,
-        ReadOpts::default().branch_view(
-            branch(2),
-            Some(jazz::protocol::BranchViewBase::Snapshot {
-                branch: branch(1),
-                snapshot,
-            }),
-        ),
-        bob(),
-    ))
-    .expect_err("refused");
-    assert!(error.to_string().contains("frozen branch base"), "{error}");
+        let snapshot = block_on(db.capture_snapshot()).unwrap();
+        let read = |db: &Db| {
+            let prepared = db
+                .prepare_query(
+                    &Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0)))),
+                )
+                .unwrap();
+            titles(
+                &block_on(db.all_for_identity(
+                    &prepared,
+                    ReadOpts::default().branch_view(
+                        branch(2),
+                        Some(jazz::protocol::BranchViewBase::Snapshot {
+                            branch: branch(1),
+                            snapshot: snapshot.clone(),
+                        }),
+                    ),
+                    bob(),
+                ))
+                .unwrap(),
+            )
+        };
+        // Current on `main` still: only the read policy applies.
+        assert_eq!(read(&db), ["main"], "{rule:?}");
+        block_on(db.update(
+            "notes",
+            note(),
+            fields("private"),
+            jazz::db::UpdateOptions {
+                target: jazz::db::WriteTarget::BranchView {
+                    head: branch(1),
+                    base: None,
+                },
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(read(&db), expected, "{rule:?}");
+    }
 }
