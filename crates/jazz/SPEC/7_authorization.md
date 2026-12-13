@@ -714,6 +714,14 @@ edits of large values working under every history rule: two writers editing
 the same version, one of whom lands first, still merge without a retry. A
 pull of that version's chunks by anyone else is a read, and follows the rule.
 
+The merge inputs of an encrypted text merge (`FetchMergeInputs`, ch. 8 §8.4)
+are bases in the same sense: the versions a mark's refs name, which the
+replica merging that mark needs to resolve it. They ship to a reader that may
+read each such version at its own position (`read` over that version), under
+every history rule, so concurrent encrypted-text edits merge the same whatever
+`readHistory` says. They are not a way to list history: only the versions a
+mark the reader receives names are sent, never a row's other versions.
+
 The authority checks history rules from its own store. A relay judges by its
 own store and its upstream judges again when the relay forwards the read, as
 for any read (ch. 19.9); the rule travels in the permissions bundle relays

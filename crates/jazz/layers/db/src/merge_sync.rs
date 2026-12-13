@@ -735,6 +735,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Ship version `seq` of the row on `key` if the reader may read it
     /// there (its read policy over that version); with its annotations.
+    /// A merge input is a base, not history: the table's history rule does
+    /// not apply (SPEC 7.6, "Reading versus naming a base").
     async fn input_version(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),
