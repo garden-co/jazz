@@ -238,7 +238,7 @@ impl PreparedCell {
     /// deletion hides the row, so the edit fails rather than reading the
     /// base beneath it. A branched table needs a branch view: at the root a
     /// row id alone does not name one branch-local row's value.
-    pub(super) fn for_write(
+    fn for_write(
         schema: Rc<Schema>,
         table: &str,
         row: RowUuid,
@@ -577,7 +577,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// else bytes), reading only the chunks it covers. With `clamp`, a range
     /// past the value's end reads the part the value covers (a query's
     /// partial selection, SPEC 19.12); otherwise it fails.
-    pub(crate) async fn cell_range(
+    async fn cell_range(
         &self,
         cell: ValueRef<'_>,
         range: std::ops::Range<u64>,
@@ -721,7 +721,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// The subtree at JSON pointer `pointer` of a JSON cell, reading the
     /// document only as far as the pointer needs when it can.
-    pub(crate) async fn cell_pointer(
+    async fn cell_pointer(
         &self,
         cell: ValueRef<'_>,
         pointer: &str,
@@ -826,7 +826,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The value `edit` makes of the current cell. A chunked value gains a
     /// tail entry, or is consolidated when its tail is full; the nodes a
     /// consolidation writes are stored with the row update.
-    pub(crate) async fn edited(
+    async fn edited(
         &self,
         table: &str,
         column: &crate::values::Column,
@@ -1920,7 +1920,7 @@ impl<Driver: SqlConnection + Send> StreamingValueUpload<Driver> {
     /// Set the streamed insert's [`InsertOptions::add_creator_as_member`]
     /// (`Some(false)` creates a space without its creator's membership row).
     /// An update or upsert ignores it, as a plain one does.
-    pub fn set_add_creator_as_member(&mut self, add: Option<bool>) {
+    pub(crate) fn set_add_creator_as_member(&mut self, add: Option<bool>) {
         self.add_creator_as_member = add;
     }
 }
@@ -2308,7 +2308,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Lower partial large-value updates into `patch` against the row as
     /// this store sees it now (inside a batch: with its staged writes).
     /// What the edits build is left in `derived` and `pending_nodes`.
-    pub(crate) async fn lower_large_mutations(
+    async fn lower_large_mutations(
         &self,
         patch: &mut BTreeMap<String, Value>,
         mutations: Vec<(PreparedCell, LargeValueUpdate)>,

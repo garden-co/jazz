@@ -11,7 +11,7 @@ import { app } from "../jazz.generated";
  */
 
 /** Deterministic RFC 4122-shaped UUID for a seed row name (FNV-1a based). */
-export function seedId(name: string): string {
+function seedId(name: string): string {
   const words = [0x811c9dc5, 0x01000193, 0x050c5d1f, 0x1b873593].map((offset) => {
     let hash = offset >>> 0;
     for (const char of `jamazon-seed:${name}`) {
@@ -31,9 +31,9 @@ export function seedId(name: string): string {
  * Seed rows are owned by this placeholder manager account. No one signs in as
  * it; operators get their authority from `warehouse_operators` rows.
  */
-export const SEED_MANAGER = seedId("manager");
+const SEED_MANAGER = seedId("manager");
 
-export const SEED_WAREHOUSES = [
+const SEED_WAREHOUSES = [
   { id: seedId("warehouse:east"), name: "East instruments", region: "east" },
   { id: seedId("warehouse:west"), name: "West instruments", region: "west" },
 ] as const;
@@ -54,7 +54,7 @@ const CUSTOMER_NAMES = [
   "Luca Romano",
 ] as const;
 
-export const SEED_ITEMS = [
+const SEED_ITEMS = [
   { sku: "JAM-001", name: "Electric guitar strings, 10–46", unit_price_cents: 899 },
   { sku: "JAM-002", name: "Drumsticks 5A, pair", unit_price_cents: 1_299 },
   { sku: "JAM-003", name: "Guitar picks, pack of 12", unit_price_cents: 499 },
@@ -74,11 +74,11 @@ export const SEED_ITEMS = [
 ].map((item) => ({ ...item, id: seedId(`item:${item.sku}`) }));
 
 /** The last item is scarce on purpose: two operators ordering 4 each contend for 5 units. */
-export const CONTENDED_SKU = "JAM-016";
+const CONTENDED_SKU = "JAM-016";
 
 const FIRST_ORDER_NUMBER = 3001;
 
-export function seedDistrictId(warehouseIndex: number, districtIndex: number) {
+function seedDistrictId(warehouseIndex: number, districtIndex: number) {
   return seedId(`district:${warehouseIndex}:${districtIndex}`);
 }
 

@@ -85,16 +85,11 @@ import {
   MissingComputedDependency,
   computedColumnValues,
   computedColumns,
-  type ColumnTransform,
   type ColumnTransformMap,
   type ColumnTransformRegistry,
 } from "./column-transforms.js";
 
-export type {
-  ColumnTransform,
-  ColumnTransformMap,
-  ColumnTransformRegistry,
-} from "./column-transforms.js";
+export type { ColumnTransformMap, ColumnTransformRegistry } from "./column-transforms.js";
 import { toValue, toWriteRecord } from "./value-converter.js";
 import {
   RowChangeKind,
@@ -129,11 +124,9 @@ import {
   setDbInternalSession,
   setTrustedReservedSession,
 } from "./db-internal-session.js";
-import { notifyLocalWrite } from "./local-write-observer.js";
 import { analyzeRelations } from "../codegen/relation-analyzer.js";
 import {
   normalizeBuiltQuery,
-  type BuiltRelation,
   type NormalizedBuiltQuery,
   type NormalizedIncludeSpec,
 } from "./query-builder-shape.js";
@@ -3090,11 +3083,6 @@ export class Db {
     this.assertOpen();
   }
 
-  private wrapWriteWait<THandle extends WriteHandle<unknown, unknown>>(handle: THandle): THandle {
-    notifyLocalWrite(this);
-    return this.readied(handle);
-  }
-
   /** `result`, a write's handle, waits for this Db to be ready (see `setWriteWaitReadiness`). */
   private readied<T>(result: T): T {
     if (!(result instanceof WriteHandle)) return result;
@@ -4028,7 +4016,7 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
+    return this.readied(
       inserted instanceof Promise
         ? this.heldBack(
             new WriteResult(
@@ -4064,7 +4052,6 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const id = options?.id;
     return this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
@@ -4106,7 +4093,6 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
     return this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
@@ -4139,7 +4125,6 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
     return this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
@@ -4201,7 +4186,7 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
+    return this.readied(
       restored instanceof Promise
         ? this.heldBack(
             new WriteResult(
@@ -4296,7 +4281,7 @@ export class Db {
         });
       }
     }
-    return this.wrapWriteWait(
+    return this.readied(
       result instanceof Promise
         ? this.heldBack(
             new WriteHandle(
@@ -4382,7 +4367,7 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
+    return this.readied(
       result instanceof Promise
         ? this.heldBack(
             new WriteHandle(
@@ -4446,7 +4431,6 @@ export class Db {
     prerequisite?: TransactionAdmission,
   ): Transaction<TKind> {
     this.assertOpen();
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
     const ownerClient = this.getCurrentClient();
     if (kind === "serializable" && !ownerClient) {
@@ -6016,7 +6000,7 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
 }
 
 /** Keep server-only admission credentials out of every client runtime factory. */
-export function assertNoClientBackendSecret(config: object): void {
+function assertNoClientBackendSecret(config: object): void {
   if (Object.hasOwn(config, "backendSecret")) {
     throw new Error(
       "DbConfig does not accept backendSecret. Run Jazz in your backend with createJazz() from jazz-tools/backend instead.",

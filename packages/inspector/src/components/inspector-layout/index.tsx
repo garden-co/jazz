@@ -258,7 +258,7 @@ interface SchemaHashesSelectProps {
   isSwitchingSchema: boolean;
 }
 
-export function SchemaHashesSelect({
+function SchemaHashesSelect({
   schemaHashes,
   selectedSchemaHash,
   onSelectSchema,

@@ -6,8 +6,6 @@
  */
 import { app } from "../apps/basic/jazz.generated.js";
 
-export { app };
-
 export const todosWithIncludes = app.todos
   .include({ project: true, assignees: true, owner: true })
   .requireIncludes();

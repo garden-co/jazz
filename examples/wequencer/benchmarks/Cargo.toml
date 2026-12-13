@@ -7,9 +7,9 @@ publish = false
 [dependencies]
 jazz = { workspace = true, features = ["testing"] }
 tempfile = "3.27.0"
-jazz-benchmark-guard = { path = "../../../crates/benchmark-guard" }
 
 [dev-dependencies]
+jazz-benchmark-guard = { path = "../../../crates/benchmark-guard" }
 divan = { workspace = true }
 
 [[bench]]

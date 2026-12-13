@@ -10,7 +10,7 @@ import {
   type NativeRelayProbe,
 } from "jazz-rn/foreground-host";
 
-export const UNAVAILABLE =
+const UNAVAILABLE =
   "Jazz native relay is unavailable: add jazz-nitro-ui to the app's dependencies, run `nitro-ui prepare` and rebuild the native app.";
 
 /** `JazzRelay` as this entry uses it: its ABI plus the raw JSI method its C++ class adds. */

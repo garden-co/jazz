@@ -1281,3 +1281,106 @@ fn past_through_a_branch_base_is_refused_until_it_reads_the_base_as_of_the_snaps
         assert!(error.contains("history with a branch base"), "{error}");
     }
 }
+
+// ---- reads of the past (snapshots, pinned positions, frozen bases) ----
+
+/// Reads `notes` as `who` as of `snapshot`.
+fn notes_as_of(db: &Db, snapshot: &jazz::protocol::SnapshotRef, who: AuthorSubject) -> Vec<String> {
+    let query = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    let prepared = db.prepare_query(&query).unwrap();
+    let mut opts = ReadOpts::default();
+    opts.read_view.source = jazz::protocol::ReadViewSourceSpec::Snapshot {
+        snapshot: snapshot.clone(),
+    };
+    titles(&block_on(db.all_for_identity(&prepared, opts, who)).unwrap())
+}
+
+/// A read as of a snapshot reaches the version current then. Once a later
+/// write supersedes it, that version is history: a table's history rule
+/// gates it as `history.notes` does, on top of the read policy at the
+/// snapshot. Alice owned "draft"; "final" adds Bob as reviewer. Under each
+/// rule, Alice's read as of the snapshot shows "draft" exactly when her
+/// history lists it. Without a rule it is shown as before.
+#[test]
+fn a_snapshot_read_of_a_superseded_version_follows_the_history_rule() {
+    for (rule, shown) in [
+        (HistoryPolicy::Omitted, true),
+        (HistoryPolicy::None, false),
+        (HistoryPolicy::All, true),
+        (HistoryPolicy::Rule(PolicyExpr::SelfRead), true),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::current_and_historical_access()),
+            true,
+        ),
+        // Only current reviewers read history: Alice is not one.
+        (HistoryPolicy::Rule(is_me("reviewer")), false),
+    ] {
+        let db = open(notes_schema(rule.clone()));
+        write_versions(&db, &[(alice(), None, "draft")]);
+        let snapshot = block_on(db.capture_snapshot()).unwrap();
+        block_on(db.update(
+            "notes",
+            note(),
+            cells(alice(), Some(bob()), "final"),
+            Default::default(),
+        ))
+        .unwrap();
+        let listed = history(&db, alice()).unwrap().contains(&"draft".to_owned());
+        let expected: &[&str] = if shown { &["draft"] } else { &[] };
+        assert_eq!(notes_as_of(&db, &snapshot, alice()), expected, "{rule:?}");
+        if !matches!(rule, HistoryPolicy::Omitted) {
+            assert_eq!(listed, shown, "rows and history agree under {rule:?}");
+        }
+    }
+}
+
+/// The version current at the snapshot that no later write superseded is
+/// not history: a snapshot read shows it under every rule.
+#[test]
+fn a_snapshot_read_of_the_current_version_needs_only_the_read_policy() {
+    for rule in [HistoryPolicy::None, HistoryPolicy::Rule(is_me("reviewer"))] {
+        let db = open(notes_schema(rule.clone()));
+        write_versions(&db, &[(alice(), None, "draft"), (alice(), None, "final")]);
+        let snapshot = block_on(db.capture_snapshot()).unwrap();
+        assert_eq!(notes_as_of(&db, &snapshot, alice()), ["final"], "{rule:?}");
+    }
+}
+
+/// A frozen branch base reads the base's rows as the head's, so which
+/// version of the base each one is cannot be told: a table with a declared
+/// rule refuses such a read rather than show superseded base versions.
+#[test]
+fn a_frozen_branch_base_of_a_table_with_a_history_rule_is_refused() {
+    let db = open(branched_schema(HistoryPolicy::Rule(PolicyExpr::SelfRead)));
+    let fields = BTreeMap::from([
+        ("visibility".to_owned(), Value::String("shared".to_owned())),
+        ("title".to_owned(), Value::String("main".to_owned())),
+    ]);
+    block_on(db.insert(
+        "notes",
+        fields,
+        jazz::db::InsertOptions {
+            row_id: Some(note()),
+            target: jazz::db::ExactWriteTarget::Branch(branch(1)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let snapshot = block_on(db.capture_snapshot()).unwrap();
+    let prepared = db
+        .prepare_query(&Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0)))))
+        .unwrap();
+    let error = block_on(db.all_for_identity(
+        &prepared,
+        ReadOpts::default().branch_view(
+            branch(2),
+            Some(jazz::protocol::BranchViewBase::Snapshot {
+                branch: branch(1),
+                snapshot,
+            }),
+        ),
+        bob(),
+    ))
+    .expect_err("refused");
+    assert!(error.to_string().contains("frozen branch base"), "{error}");
+}

@@ -8,12 +8,12 @@ Status: draft for review by the jazz-core owners, for a table's history rule
 
 ## 1. What is stored or sent
 
-| Encoding                         | Where it lives                                                                                          | Change                          |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| `TablePolicies` (serde JSON)     | Permissions bundles (`jazz-bundle-v1`); the public schema JSON a stored schema version keeps policies in | One additive field, `history`   |
-| `HistoryPolicy` (serde JSON)     | Inside `TablePolicies.history`                                                                          | New type                        |
-| `PolicyExpr` (serde JSON)        | Inside a history rule only                                                                              | Two additive variants           |
-| `jazz.permissions.json`          | The app's permissions file (SPEC §10.10)                                                                | One additive key, `readHistory` |
+| Encoding                     | Where it lives                                                                                           | Change                          |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `TablePolicies` (serde JSON) | Permissions bundles (`jazz-bundle-v1`); the public schema JSON a stored schema version keeps policies in | One additive field, `history`   |
+| `HistoryPolicy` (serde JSON) | Inside `TablePolicies.history`                                                                           | New type                        |
+| `PolicyExpr` (serde JSON)    | Inside a history rule only                                                                               | Two additive variants           |
+| `jazz.permissions.json`      | The app's permissions file (SPEC §10.10)                                                                 | One additive key, `readHistory` |
 
 ## 2. The variants, named and versioned
 
@@ -47,11 +47,11 @@ deployment checks and by the policy compiler.
   permissions, so no peer decodes a history rule from the wire.
 - **Row storage.** Unchanged: a history rule is policy, not data.
 - **Stored permissions, downgrade.** `TablePolicies` does not deny unknown
-  fields, so a server binary that predates `history` decodes a bundle that
-  declares one and ignores the rule: its tables read history under the
-  omitted rule. That is wider than `readHistory: false` or a stricter
-  condition, so don't roll a server back past this version while a bundle
-  declares a history rule. Bundles without one decode as before either way.
+  fields, so a server or relay binary that predates `history` decodes a
+  bundle that declares one and ignores the rule: its tables read history
+  under the omitted rule. That is wider than `readHistory: false` or a
+  stricter condition, so don't roll a server or relay back past this
+  version while a bundle declares a history rule. Bundles without one decode as before either way.
 - **Activation digest.** Unchanged: it hashes the lowered read policies,
   and a history rule is not one.
 - **Clients.** A client evaluates read policies for its local reads from

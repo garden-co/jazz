@@ -8,7 +8,7 @@ export interface WarehouseScope {
   districtId: string;
 }
 
-export interface PurchaseLine {
+interface PurchaseLine {
   itemId: string;
   quantity: number;
 }
@@ -20,7 +20,7 @@ export interface PurchaseRequest extends WarehouseScope {
   idempotencyKey: string;
 }
 
-export interface ReceiptLine {
+interface ReceiptLine {
   lineNumber: number;
   itemId: string;
   quantity: number;

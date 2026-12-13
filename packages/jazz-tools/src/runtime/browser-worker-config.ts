@@ -61,7 +61,7 @@ const VITE_PREBUNDLED_MODULE_PATH =
 const VITE_WORKER_ENTRY_QUERY = "worker_file&type=module";
 
 /** The package export the Vite dev server resolves to the broker worker entry. */
-export const BROKER_WORKER_EXPORT = "jazz-tools/_worker/broker";
+const BROKER_WORKER_EXPORT = "jazz-tools/_worker/broker";
 
 /**
  * Where the Vite dev server serves the broker worker when Jazz runs from its

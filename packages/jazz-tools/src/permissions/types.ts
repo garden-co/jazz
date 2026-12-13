@@ -6,7 +6,6 @@
  * and relations, values of the column's type).
  */
 import type {
-  AnyColumnDefinition,
   AnyTypedColumnBuilder,
   ColumnBuilderOptional,
   ColumnBuilderSqlType,
@@ -332,37 +331,6 @@ export type PolicyInput = Policy<any> | boolean | { readonly [column: string]: u
 export type ConditionsIn<I> =
   I extends Policy<infer X> ? X : I extends boolean ? never : I extends object ? I : never;
 
-type RuleInput<S, T extends keyof S> =
-  | boolean
-  | Policy<any>
-  | Conditions<S, T>
-  | ((row: Row<S, T>) => PolicyInput);
-
-/** What `definePermissions` takes for one table. Every missing operation is denied. */
-export interface RulesShape<S, T extends keyof S> {
-  read?: RuleInput<S, T>;
-  insert?: RuleInput<S, T>;
-  /** The same check before and after an update. Not with `updateIf`/`updateTo`. */
-  update?: RuleInput<S, T>;
-  /** Which rows may be updated (checked on the row before the update). Needs `updateTo`. */
-  updateIf?: RuleInput<S, T>;
-  /** What a row may be updated to; `old` is the row before, for direct comparisons. Needs `updateIf`. */
-  updateTo?:
-    | boolean
-    | Policy<any>
-    | Conditions<S, T>
-    | ((row: Row<S, T>, old: OldRow<S, T>) => PolicyInput);
-  delete?: RuleInput<S, T>;
-  /**
-   * Who may read the table's past versions (`$history`): `true`, `false`,
-   * `{ now, past }` (conditions over current state and at the version's
-   * own time), or a rule with `hasCurrentAccess()` / `hasHistoricalAccess()`
-   * and `allOf` / `anyOf`. Every way it can pass must check current access.
-   * Left out, `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
-   */
-  readHistory?: RuleInput<S, T> | NowPast<Conditions<S, T>>;
-}
-
 /**
  * `readHistory`'s `{ now, past }`: `now` holds over current state, `past`
  * at the version's own time (either end of the span it was current). With
@@ -375,9 +343,6 @@ export type NowPast<C = any> =
 type HistoryInput<C> = boolean | Policy<any> | C;
 type PastInput<C> = boolean | NestedPolicyOrConditions<C>;
 type NestedPolicyOrConditions<C> = (Policy<any> & { readonly [historyBrand]?: never }) | C;
-
-/** What `definePermissions` takes: every table of the schema. */
-export type PermissionsShape<S> = { [T in keyof S]: RulesShape<S, T> };
 
 /** A refusal `definePermissions`' types report. */
 export interface PermissionError<Message extends string> {
@@ -580,5 +545,3 @@ export interface Session<Claims = AnyClaims> {
   /** The provider's claims, `session.claims.<path>`. */
   readonly claims: Claims;
 }
-
-export type { AnyColumnDefinition };
