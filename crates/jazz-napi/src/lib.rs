@@ -1499,6 +1499,8 @@ pub struct PendingNativeRead {
     done: RefCell<Option<Vec<u8>>>,
     /// The rows the read left out, as JSON, once it is done.
     unreadable: Rc<RefCell<Option<String>>>,
+    /// The position a read of the past was answered at, once it is done.
+    answered: Rc<Cell<Option<u64>>>,
 }
 
 impl PendingNativeRead {
@@ -1507,6 +1509,7 @@ impl PendingNativeRead {
             future: RefCell::new(Some(future)),
             done: RefCell::default(),
             unreadable: Rc::default(),
+            answered: Rc::default(),
         }
     }
 
@@ -1550,6 +1553,13 @@ impl PendingNativeRead {
     pub fn unreadable(&self) -> Option<String> {
         self.unreadable.borrow().clone()
     }
+
+    /// Once a read with `as_of_ms` is done: the authority position it was
+    /// answered at (a hybrid-clock timestamp); `null` for other reads.
+    #[napi(js_name = "answeredAt")]
+    pub fn answered_at(&self) -> Option<f64> {
+        self.answered.get().map(|at| at as f64)
+    }
 }
 
 fn read_or_pending(future: ReadFuture) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
@@ -1565,19 +1575,25 @@ fn read_or_pending(future: ReadFuture) -> js::Result<Either<Uint8Array, PendingN
 /// rows reach JS with it.
 fn reporting_read_or_pending(
     env: &Env,
-    future: HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>)>,
+    future: HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>)>,
 ) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
     let unreadable = Rc::<RefCell<Option<String>>>::default();
-    let future = binding_host::reporting_read(future, Rc::clone(&unreadable));
+    let answered = Rc::<Cell<Option<u64>>>::default();
+    let future = binding_host::reporting_read(future, Rc::clone(&unreadable), Rc::clone(&answered));
     let pending = PendingNativeRead {
         unreadable,
+        answered,
         ..PendingNativeRead::new(future)
     };
     match pending
         .poll_once()
         .map_err(|err| sync_host_error(env, err))?
     {
-        Some(bytes) if pending.unreadable.borrow().is_none() => Ok(Either::A(bytes)),
+        Some(bytes)
+            if pending.unreadable.borrow().is_none() && pending.answered.get().is_none() =>
+        {
+            Ok(Either::A(bytes))
+        }
         Some(bytes) => {
             *pending.done.borrow_mut() = Some(bytes.to_vec());
             Ok(Either::B(pending))

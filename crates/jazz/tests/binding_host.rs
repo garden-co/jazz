@@ -176,6 +176,24 @@ fn options_objects_decode_as_the_typescript_runtime_sends_them() {
         binding_host::read_opts(&none()).unwrap(),
         ReadOpts::default()
     );
+    // A read of the past names a time in Unix ms, or (internally) a position.
+    assert_eq!(
+        binding_host::read_opts(&json!({ "as_of_ms": 1_793_523_600_000u64 }))
+            .unwrap()
+            .as_of,
+        Some(jazz::db::AsOf::Time(1_793_523_600_000))
+    );
+    assert_eq!(
+        binding_host::read_opts(&json!({ "as_of_position": 300 }))
+            .unwrap()
+            .as_of,
+        Some(jazz::db::AsOf::Position(300))
+    );
+    for bad in [json!(-1), json!(1.5), json!("1")] {
+        assert!(
+            argument(binding_host::read_opts(&json!({ "as_of_ms": bad }))).contains("as_of_ms")
+        );
+    }
 }
 
 #[test]
