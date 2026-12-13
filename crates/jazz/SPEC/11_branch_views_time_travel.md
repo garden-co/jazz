@@ -31,7 +31,7 @@ traverse or validate an application branch graph.
 Invariant digest:
 
 - `INV-TIME-1`: A historical read at `GlobalTime` position MUST consider only globally settled transactions with `global_time <= position` and MUST choose row/layer winners using the ordinary current-state rules over that subset.
-- `INV-TIME-2`: A historical read MUST evaluate read policy over the historical state at the requested cut, not over current state.
+- `INV-TIME-2`: A historical read MUST evaluate read policy over the historical state at the requested cut; a version a later accepted write superseded MUST also pass the table's history rule (ch. 7 §7.6), whose `now` checks read current state.
 - `INV-TIME-3`: `at_time(time)` MUST resolve to the latest settled global position whose transaction time is `<= time`, returning `GlobalTime(0)` when none exists.
 - `INV-TIME-4`: A local historical read MUST refuse to answer from incomplete local history.
 - `INV-TIME-5`: A history-complete node at a sufficient watermark MUST answer an exact-position historical read locally.
@@ -69,12 +69,42 @@ A historical read exposes globally settled state at a `GlobalTime` cut. It
 includes only transactions with `global_time <= position`, chooses independent
 content and deletion winners over that subset, derives visibility, and evaluates
 the complete query and read policy against that historical state
-(`INV-TIME-1`, `INV-TIME-2`).
+(`INV-TIME-1`, `INV-TIME-2`). A version current at the cut that a later
+accepted write superseded is history: it is returned only when the table's
+history rule also passes for it, as `history.<table>` lists it (ch. 7 §7.6,
+"Reads of the past"). With the rule omitted, a reader must be able to read the
+row both at the cut and now. The same holds for related rows (relations,
+includes) the read returns; rows a policy reads as evidence are taken as of
+the cut.
 
 `at_time(time)` is a convenience that resolves the latest settled position whose
 transaction time is `<= time`, or `GlobalTime(0)` if no transaction qualifies.
 Clock skew means this is a best-effort lookup, not wall-clock truth
-(`INV-TIME-3`).
+(`INV-TIME-3`). Authority positions are hybrid-clock timestamps (`INV-SHARD-16`), so it
+needs no index: the cut is the last position of the millisecond `time` names,
+capped at what the authority has settled. A cut past that reads the latest
+settled state, and the answer names the position it was read at, so a reader
+can show the time it actually saw; a time before positions begin reads
+nothing.
+
+**`as_of` reads.** A one-shot read can name a past moment (`ReadOpts::as_of`,
+`asOf` in TypeScript). It is answered by the authority: a client asks the
+server for a Remote read pinned at the position and then reads the rows the
+answer listed, as of the position the server answered at; a `LocalOnly` one
+fails with `historical_read_requires_server` (`INV-TIME-4`). An authority, or a
+backend with full history, answers it from its own store (`INV-TIME-5`). The
+answer ships each row's current version beside its past one, so the reader's
+store keeps the row's present state and its live reads are unchanged. In this
+version an `as_of` read is refused inside a transaction, on `history.<table>`
+queries, through a snapshot or a frozen branch base (already reads of the
+past, which keep their own semantics), in a subscription, and, on a client,
+for a flat join.
+
+An `as_of` read reads, in every table it touches (relations, includes and the
+tables its policies read), the current rows plus the past version of each row
+changed since the cut. Its cost grows with the rows changed since then, not
+with the distance in time: a read far into the past of a busy table approaches
+a scan of it.
 
 A node may answer locally only when it can prove history completeness for the
 requested shape and cut. Otherwise it returns a historical-read capability
