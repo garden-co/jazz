@@ -8,7 +8,7 @@ import uniffi.jazz_ffi.StoredDocument as FfiDocument
 import uniffi.jazz_ffi.JazzException as FfiException
 
 /** [Native] over the Kotlin bindings uniffi-bindgen generates for jazz-ffi. */
-public class UniffiNative private constructor(private val root: JazzHandle) : Native {
+public class UniffiNative internal constructor(private val root: JazzHandle) : Native {
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** The view a [NativeCall] runs this thread's calls through. */
@@ -69,7 +69,7 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
             return UniffiNative(call { JazzHandle.openWithTokens(configJson, tokenProvider(tokens)) })
         }
 
-        private fun tokenProvider(tokens: (String) -> String?): uniffi.jazz_ffi.TokenProvider =
+        internal fun tokenProvider(tokens: (String) -> String?): uniffi.jazz_ffi.TokenProvider =
             object : uniffi.jazz_ffi.TokenProvider {
                 override fun token(reason: String): String? = try {
                     tokens(reason)
@@ -134,7 +134,7 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
         @JvmStatic
         public fun generateDeviceKey(): String = call { uniffi.jazz_ffi.generateDeviceKey() }
 
-        private inline fun <T> call(block: () -> T): T = try {
+        internal inline fun <T> call(block: () -> T): T = try {
             block()
         } catch (e: FfiException) {
             throw when (e) {
@@ -146,6 +146,8 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
                 is FfiException.Permission -> JazzException.Permission(e.reason)
                 is FfiException.NotSupported -> JazzException.NotSupported(e.reason)
                 is FfiException.Conflict -> JazzException.Conflict(e.reason)
+                is FfiException.Replaced -> JazzException.Replaced(e.reason)
+                is FfiException.NoUser -> JazzException.NoUser(e.status, e.reason)
                 // Cut short by its call's control, which only a cancelled coroutine
                 // cancels: the caller gets its own cancellation instead, unless a
                 // write was committed locally.
