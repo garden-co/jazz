@@ -14,6 +14,7 @@ const app = testApp({
   tables: {
     todos: { columns: { title: "string", owner: "uuid" } },
     topics: { columns: { title: "string" } },
+    memos: { columns: { title: "string" } },
   },
 });
 const permissions = {
@@ -21,6 +22,7 @@ const permissions = {
   tables: {
     todos: { read: "owner = session.user", insert: "owner = session.user" },
     topics: { read: "session.claims.role = 'editor'", insert: "session.claims.role = 'editor'" },
+    memos: { read: "session.claims.org.role = 'admin'", insert: "true" },
   },
 };
 
@@ -168,6 +170,14 @@ describe("jazz.forUser", () => {
     const copied = await jazz.forUser("alice", { claims });
     claims.role = "editor";
     expect(await copied.all(app.topics)).toEqual([]);
+    // Nested claims reach the policy, and are copied too.
+    const memo = await jazz.db.insert(app.memos, { title: "board" }).wait({ tier: "global" });
+    const admin = await jazz.forUser("alice", { claims: { org: { role: "admin" } } });
+    expect((await admin.all(app.memos)).map((row) => row.id)).toEqual([memo.id]);
+    const nested = { org: { role: "member" } };
+    const member = await jazz.forUser("alice", { claims: nested });
+    nested.org.role = "admin";
+    expect(await member.all(app.memos)).toEqual([]);
   }, 60_000);
 
   it("never creates an account, and says which user has none", async () => {
@@ -196,6 +206,10 @@ describe("jazz.forUser", () => {
     await expect(jazz.forUser("")).rejects.toThrow(/pass the user's id/);
     await expect(jazz.forUser(undefined as unknown as string)).rejects.toThrow(
       /pass the user's id/,
+    );
+    // Data structuredClone can't copy is refused, not dropped.
+    await expect(jazz.forUser("alice", { claims: { check: () => true } })).rejects.toThrow(
+      /claims must hold plain data/,
     );
     for (const claims of [null, [], "editor", 1, new Map()]) {
       await expect(

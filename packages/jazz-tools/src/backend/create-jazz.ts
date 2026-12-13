@@ -4360,9 +4360,18 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (claims !== undefined && !isPlainClaims(claims))
         throw new TypeError("forUser: claims must be a plain object (what authenticate returns)");
       // `authenticate` is not asked: the caller vouches for `userId` and its
-      // claims (see the interface). Copy them, so a later change by the
-      // caller doesn't change what the session's policies see.
-      const who = await sessionFor({ userId, claims: { ...claims } }, "forUser");
+      // claims (see the interface). Copy them deeply, so a later change by
+      // the caller (nested values included) doesn't change what the
+      // session's policies see.
+      let copied: Record<string, unknown>;
+      try {
+        copied = structuredClone(claims ?? {});
+      } catch {
+        throw new TypeError(
+          "forUser: claims must hold plain data (what authenticate returns), not functions or symbols",
+        );
+      }
+      const who = await sessionFor({ userId, claims: copied }, "forUser");
       return backendDbForSession(backend, who);
     },
     async withAttribution(request, options) {
