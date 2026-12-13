@@ -20,6 +20,14 @@ internal actual fun platformOpener(): Native.Opener = object : Native.Opener {
 
     override fun openWithStore(configJson: String, store: PrivateStore, tokens: ((String) -> String?)?): Native =
         openReflectively("tools.jazz.UniffiNative", configJson, tokens, store)
+
+    override fun openSession(configJson: String, tokens: ((String) -> String?)?): NativeSession =
+        try {
+            Class.forName("tools.jazz.UniffiSession").getMethod("open", String::class.java, Function1::class.java)
+                .invoke(null, configJson, tokens) as NativeSession
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.targetException
+        }
 }
 
 /**
