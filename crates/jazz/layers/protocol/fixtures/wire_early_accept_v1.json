@@ -1,6 +1,6 @@
 {
   "encoding": "wire-early-accept-v1",
-  "feature": { "name": "FEATURE_EARLY_ACCEPT", "bit": 18, "value": 262144 },
+  "feature": { "name": "FEATURE_EARLY_ACCEPT", "bit": 20, "value": 1048576 },
   "note": "Sent only to a client whose Hello offered the feature, between reading its Hello and sending the server's own. Append-only; a stage tag a reader doesn't know is read as busy.",
   "cases": [
     { "name": "accepted", "frame": "Accepted", "hex": "08" },

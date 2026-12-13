@@ -50,10 +50,19 @@ async function written(handWritten: string, files: { app: string; permissions: s
   return (await writeAppFiles(handWritten, files.permissions, { generated: { by } })).app;
 }
 
-/** Whether the jazz-napi under test takes encrypted text columns (the `e2ee-text-merge` gate). */
+/**
+ * Whether the jazz-napi under test takes encrypted text columns (the
+ * `e2ee-text-merge` gate). CI's gate-on job sets JAZZ_E2EE_TEXT_MERGE=1, where
+ * a gate-off binding is a failure, not a reason to test `main`'s refusal.
+ */
 async function textMergeGate(): Promise<boolean> {
   const napi = (await loadNapiModule()) as { __testE2eeTextMerge?: () => boolean };
-  return napi.__testE2eeTextMerge?.() === true;
+  const gated = napi.__testE2eeTextMerge?.() === true;
+  if (process.env.JAZZ_E2EE_TEXT_MERGE === "1" && !gated)
+    throw new Error(
+      "JAZZ_E2EE_TEXT_MERGE=1, but the jazz-napi under test is built without the gate",
+    );
+  return gated;
 }
 
 function withoutMarker(text: string): unknown {
@@ -303,6 +312,77 @@ describe("later versions of an encrypted app", () => {
     expect(
       Object.values(app.history).map((version) => version.tables.messages!.encryption),
     ).toEqual([TEXT_ENTRY]);
+  });
+
+  // The migration's witnesses spell an encrypted text column as it is
+  // stored, `s.bytes().merge("markdown")`: loading them must not refuse it.
+  it("generates a second version that adds a table with an encrypted text column", async () => {
+    if (!(await textMergeGate())) return;
+    const root = await firstVersion();
+    const files = await secondVersion(
+      root,
+      chat()
+        .replace(
+          "});\n\nconst { definePermissions",
+          `  pages: s.table(
+    { roomId: s.uuid(), body: s.string().merge("markdown").encrypted() },
+    { room: s.rel("rooms", "roomId") },
+    { space: "room" },
+  ),
+});
+
+const { definePermissions`,
+        )
+        .replace(
+          '  messages: { read: (message) => isMember("rooms", message.roomId) },',
+          `  messages: { read: (message) => isMember("rooms", message.roomId) },
+  pages: { read: (page) => isMember("rooms", page.roomId) },`,
+        ),
+    );
+    const [stub] = (await readdir(join(root, "migrations"))).filter((file) => file.endsWith(".ts"));
+    expect(await readFile(join(root, "migrations", stub!), "utf8")).toContain(
+      '"body": s.bytes().merge("markdown"),',
+    );
+    const app = JSON.parse(files.app) as {
+      tables: Record<string, { columns: Record<string, unknown>; encryption?: unknown }>;
+    };
+    expect(app.tables.pages!.columns.body).toEqual({ type: "bytes", merge: "markdown" });
+    expect(app.tables.pages!.encryption).toEqual({
+      space: "roomId",
+      scope: "rooms",
+      columns: { body: "string" },
+    });
+  });
+
+  // A witness may spell a text strategy on `bytes` only for an encrypted
+  // text column: on a plain one, the version it describes has no such
+  // column, and generate refuses it.
+  it("refuses a migration witness with a text strategy on a plain bytes column", async () => {
+    if (!(await textMergeGate())) return;
+    const root = await firstVersion();
+    await secondVersion(
+      root,
+      chat()
+        .replace(
+          "});\n\nconst { definePermissions",
+          `  files: s.table({ blob: s.bytes() }),
+});
+
+const { definePermissions`,
+        )
+        .replace(
+          "export const permissions = definePermissions({",
+          "export const permissions = definePermissions({\n  files: {},",
+        ),
+    );
+    const [stub] = (await readdir(join(root, "migrations"))).filter((file) => file.endsWith(".ts"));
+    const path = join(root, "migrations", stub!);
+    const text = await readFile(path, "utf8");
+    expect(text).toContain('"blob": s.bytes(),');
+    await writeFile(path, text.replace('"blob": s.bytes(),', '"blob": s.bytes().merge("text"),'));
+    await expect(generateApp({ cwd: root })).rejects.toThrow(
+      /to\.files\.blob: a text merge strategy on a `bytes` column is only for an encrypted text column; declare the column encrypted as a string/,
+    );
   });
 
   it("fills a new encrypted column with a declared default without asking", async () => {
@@ -578,6 +658,19 @@ ${tables}
 
   const ROOMS = "rooms: s.table({ name: s.string() }),";
 
+  // As Rust refuses it: a text strategy on `bytes` is only the stored
+  // column of an encrypted text column, which schema.ts never spells.
+  it("a text strategy on a plain bytes column", async () => {
+    for (const strategy of ["text", "markdown", "html"])
+      expect(await refusal(`files: s.table({ blob: s.bytes().merge("${strategy}") }),`)).toMatch(
+        /files\.blob: a text merge strategy on a `bytes` column is only for an encrypted text column; declare the column encrypted as a string/,
+      );
+    // Optional, it isn't even that column's stored shape.
+    expect(await refusal(`files: s.table({ blob: s.bytes().optional().merge("text") }),`)).toMatch(
+      /text merge strategy is only supported on TEXT columns/,
+    );
+  });
+
   it("a space that names no relation of the table", async () => {
     expect(
       await refusal(`${ROOMS}
@@ -661,11 +754,18 @@ messages: s.table(
         );
         continue;
       }
+      // A space table's read rule must come from its members table.
       const root = await project(`
 import { schema as s } from "jazz-tools";
 
 export const schema = s.defineSchema({
 ${tables}
+});
+
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  rooms: { read: (room) => isMember("rooms", room.id) },
+  messages: { read: (message) => isMember("rooms", message.roomId) },
 });
 `);
       const app = JSON.parse((await generated(root)).app) as {

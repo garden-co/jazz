@@ -174,7 +174,11 @@ pub struct PublicDeviceApproval {
 
 super::string_enum!(
     /// An account successor's `action`.
-    AccountAction { RemoveDevice => "remove-device", RetireRecoveryRoot => "retire-recovery-root" }
+    AccountAction {
+        RemoveDevice => "remove-device",
+        RetireRecoveryRoot => "retire-recovery-root",
+        RotateKeys => "rotate-keys",
+    }
 );
 
 /// The columns signed by both successor records.
@@ -582,6 +586,8 @@ fn successor_target(
             let root = roots.into_iter().next().expect("one root");
             Ok((root, Vec::new()))
         }
+        // No target: the target ID is empty and no root is retired.
+        (AccountAction::RotateKeys, None) if roots.is_empty() => Ok((String::new(), Vec::new())),
         _ => Err(super::super::error::ProtocolError::InvalidRecord(
             "successor target does not match its action",
         )),

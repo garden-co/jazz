@@ -1,6 +1,6 @@
 import type { ColumnType } from "./drivers/types.js";
 
-export const RESERVED_MAGIC_COLUMN_PREFIX = "$";
+const RESERVED_MAGIC_COLUMN_PREFIX = "$";
 
 /** Reserved provenance account; never an account that a user can register or link. */
 export const SYSTEM_ACCOUNT_ID = "00000000-0000-0000-0000-000000000000";
@@ -48,13 +48,9 @@ export const PROVENANCE_MAGIC_COLUMNS = [
   "$updatedBy.identity.issuer",
   "$updatedBy.identity.subject",
 ] as const;
-export const PROVENANCE_MAGIC_TIMESTAMP_COLUMNS = ["$createdAt", "$updatedAt"] as const;
-
 type RejectedPermissionIntrospectionColumn =
   (typeof REJECTED_PERMISSION_INTROSPECTION_COLUMNS)[number];
 export type ProvenanceMagicColumn = (typeof PROVENANCE_MAGIC_COLUMNS)[number];
-export type ProvenanceMagicTimestampColumn = (typeof PROVENANCE_MAGIC_TIMESTAMP_COLUMNS)[number];
-
 export function isPermissionIntrospectionColumn(
   column: string,
 ): column is RejectedPermissionIntrospectionColumn {
@@ -67,13 +63,7 @@ export function isProvenanceMagicColumn(column: string): column is ProvenanceMag
   return PROVENANCE_MAGIC_COLUMNS.includes(column as ProvenanceMagicColumn);
 }
 
-export function isProvenanceMagicTimestampColumn(
-  column: string,
-): column is ProvenanceMagicTimestampColumn {
-  return PROVENANCE_MAGIC_TIMESTAMP_COLUMNS.includes(column as ProvenanceMagicTimestampColumn);
-}
-
-export function isReservedMagicColumnName(column: string): boolean {
+function isReservedMagicColumnName(column: string): boolean {
   return column.startsWith(RESERVED_MAGIC_COLUMN_PREFIX);
 }
 
@@ -85,7 +75,7 @@ export type NoExplicitIdColumn = { readonly id?: never };
  * copy of Rust's `RESERVED_ROW_COLUMNS` (`public_schema_convert.rs`), which
  * refuses them when the schema compiles.
  */
-export const RESERVED_ROW_COLUMNS: readonly string[] = [
+const RESERVED_ROW_COLUMNS: readonly string[] = [
   "id",
   "rid",
   "_branch",

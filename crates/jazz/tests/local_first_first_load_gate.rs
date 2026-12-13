@@ -13,9 +13,8 @@
 //! race.
 
 // Shared with jazz-testkit by path so Jazz needs no testkit dev-dependency.
+use crate::common::duplex_transport;
 use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::pin;
@@ -1816,9 +1815,12 @@ fn cold_mergeable_localfirst_refuses_abandonment_and_handle_reuse() {
     ));
 }
 
+/// The tier and wait of each read sent.
+type ReadRequests = std::rc::Rc<std::cell::RefCell<Vec<(jazz::db::ReadTier, Option<u64>)>>>;
+
 struct ColdMergeableReadPolicy {
     inner: Box<dyn jazz::db::Transport>,
-    requests: std::rc::Rc<std::cell::RefCell<Vec<(jazz::db::ReadTier, Option<u64>)>>>,
+    requests: ReadRequests,
 }
 impl jazz::db::Transport for ColdMergeableReadPolicy {
     fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {

@@ -304,6 +304,20 @@ test("CI-equivalent workspace check compiles every target class with the require
       : item,
   );
   assert.throws(() => assertFullWorkspaceCoverage(missingFeature), /required CI feature selection/);
+
+  // Test, bench and example targets are linted, not only compiled (#5590).
+  const warningsAllowed = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: item.args.filter((arg) => arg !== "-D" && arg !== "warnings") }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(warningsAllowed), /deny every Clippy warning/);
+  const checkOnly = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: ["check", ...item.args.slice(1)] }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(checkOnly), /omits the workspace target-class/);
 });
 
 test("CI-equivalent partitions cannot silently substitute their Rust or TypeScript runners", () => {
@@ -373,6 +387,32 @@ test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
     assert.ok(tests.length > 0, `${file} has SLH-DSA vectors`);
     assert.equal(wasm.length, tests.length, `every vector in ${file} runs on wasm32`);
     assert.doesNotMatch(source, /^\s*#\[test\]/m, `${file} has no native-only test`);
+  }
+});
+
+test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
+  const rust = planFor({ partition: "rust-workspace" });
+  for (const [label, target] of [
+    ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
+    ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],
+  ]) {
+    const vectors = rust.find((item) => item.label === label);
+    assert.ok(vectors, `the partition must run ${label}`);
+    assert.equal(vectors.executable, "bash");
+    assert.match(
+      vectors.args.join(" "),
+      new RegExp(`unset RUSTC_WRAPPER;.*dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test ${target}$`),
+    );
+    // The runner only runs #[wasm_bindgen_test] functions.
+    const source = fs.readFileSync(path.join(root, `crates/jazz-e2ee/tests/${target}.rs`), "utf8");
+    const tests = source.match(/#\[cfg_attr\(not\(target_arch = "wasm32"\), test\)\]/g) ?? [];
+    const wasm =
+      source.match(
+        /#\[cfg_attr\(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test\)\]/g,
+      ) ?? [];
+    assert.ok(tests.length > 0, `${target} has vectors`);
+    assert.equal(wasm.length, tests.length, `every test in ${target} runs on wasm32`);
+    assert.doesNotMatch(source, /^\s*#\[test\]/m, `${target} has no native-only test`);
   }
 });
 
@@ -639,4 +679,26 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
     runPlan(lint, executeValidator),
     /unresolved question lacks a GitHub issue link/,
   );
+});
+
+test("the nightly gate-on Clippy covers the lint and e2ee-text-merge gate features", () => {
+  const nightly = parse(
+    fs.readFileSync(path.join(root, ".github/workflows/nightly-tests.yml"), "utf8"),
+  );
+  const job = nightly.jobs["e2ee-text-merge-clippy"];
+  assert.ok(job, "nightly-tests.yml runs Clippy with the e2ee-text-merge gate on");
+  assert.ok(
+    nightly.jobs.report.needs.includes("e2ee-text-merge-clippy"),
+    "its failure is reported",
+  );
+  const run = job.steps.at(-1).run.trim().split(/\s+/);
+  assert.deepEqual(run.slice(0, 4), ["cargo", "clippy", "--workspace", "--all-targets"]);
+  assert.deepEqual(run.slice(-3), ["--", "-D", "warnings"]);
+  const features = new Set(run[run.indexOf("--features") + 1].split(","));
+  const gate = Object.values(ciPartitions)
+    .flat()
+    .find(({ label }) => label === "encrypted text merges with the e2ee-text-merge gate");
+  const gateFeatures = gate.args[gate.args.indexOf("--features") + 1].split(",");
+  for (const feature of [...RUST_CI_FEATURES.split(","), ...gateFeatures])
+    assert.ok(features.has(feature), `nightly gate-on Clippy omits ${feature}`);
 });

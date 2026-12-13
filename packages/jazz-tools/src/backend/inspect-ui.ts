@@ -39,7 +39,7 @@ const TYPES: Record<string, string> = {
  * ship that whole build, both wasm binaries included, in every server
  * function that imports `jazz-tools/backend`, beside the modules.
  */
-export function resolveInspectorUiDir(): string | null {
+function resolveInspectorUiDir(): string | null {
   const here = dirname(fileURLToPath(import.meta.url)); // .../jazz-tools/{src,dist}/backend
   const dir = join(here, "../../../inspector/dist-embedded");
   return existsSync(join(dir, PAGE)) ? dir : null;
@@ -66,7 +66,7 @@ const OVERLAY_HEADERS = {
  * Vite builds it with relative URLs (`./assets/...`), which there would
  * resolve beside `inspect` rather than below it, so point them below it.
  */
-export function pageWithoutTrailingSlash(html: string): string {
+function pageWithoutTrailingSlash(html: string): string {
   return html.replaceAll('="./', '="inspect/');
 }
 

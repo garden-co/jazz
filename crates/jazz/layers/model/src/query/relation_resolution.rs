@@ -168,113 +168,6 @@ pub fn relation_output_projection_if_present(
     }
     relation_output_projection(relation).map(|(_, columns)| Some(columns))
 }
-/// Return the projection for every leaf of a retained relation UNION.
-///
-/// Labels use the same length-prefixed path encoding as executable UNION
-/// lowering, so a maintained member can select its exact arm projection.
-pub fn relation_union_leaf_projections(
-    relation: &RelationQuery,
-) -> Result<BTreeMap<String, Vec<RelationProjectColumn>>, QueryError> {
-    let mut projections = BTreeMap::new();
-    collect_relation_union_leaf_projections(&relation.rel, None, None, &mut projections)?;
-    Ok(projections)
-}
-
-fn collect_relation_union_leaf_projections(
-    expr: &RelationExpr,
-    label: Option<&str>,
-    inherited: Option<Vec<RelationProjectColumn>>,
-    projections: &mut BTreeMap<String, Vec<RelationProjectColumn>>,
-) -> Result<(), QueryError> {
-    match expr {
-        RelationExpr::Union { inputs } => {
-            for arm in inputs {
-                let arm_label = label.map_or_else(
-                    || arm.label.clone(),
-                    |prefix| compose_union_arm_path(prefix, &arm.label),
-                );
-                collect_relation_union_leaf_projections(
-                    &arm.input,
-                    Some(&arm_label),
-                    inherited.clone(),
-                    projections,
-                )?;
-            }
-        }
-        RelationExpr::Project { input, columns } if relation_expr_contains_union(input) => {
-            collect_relation_union_leaf_projections(
-                input,
-                label,
-                inherited.or_else(|| Some(columns.clone())),
-                projections,
-            )?;
-        }
-        RelationExpr::Filter { input, .. }
-        | RelationExpr::OrderBy { input, .. }
-        | RelationExpr::Offset { input, .. }
-        | RelationExpr::Limit { input, .. } => {
-            collect_relation_union_leaf_projections(input, label, inherited, projections)?;
-        }
-        RelationExpr::Project { columns, .. } => {
-            let label = label.ok_or_else(|| {
-                relation_unification_error("UNION leaf projection has no arm label")
-            })?;
-            if projections.insert(
-                label.to_owned(),
-                inherited.unwrap_or_else(|| columns.clone()),
-            ).is_some() {
-                return Err(relation_unification_error(
-                    "UNION leaf projection labels must be unique",
-                ));
-            }
-        }
-        RelationExpr::TableScan { .. }
-        | RelationExpr::Join { .. }
-        | RelationExpr::Gather { .. }
-        | RelationExpr::Distinct { .. } => {
-            let label = label.ok_or_else(|| {
-                relation_unification_error("UNION leaf has no output projection")
-            })?;
-            let columns = if let Some(columns) = inherited {
-                columns
-            } else {
-                relation_projection_from_expr(expr)?
-                    .map(|(_, columns)| columns)
-                    .ok_or_else(|| relation_unification_error("UNION leaf has no output projection"))?
-            };
-            if projections.insert(label.to_owned(), columns).is_some() {
-                return Err(relation_unification_error(
-                    "UNION leaf projection labels must be unique",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn relation_expr_contains_union(expr: &RelationExpr) -> bool {
-    match expr {
-        RelationExpr::Union { .. } => true,
-        RelationExpr::Project { input, .. }
-        | RelationExpr::Filter { input, .. }
-        | RelationExpr::OrderBy { input, .. }
-        | RelationExpr::Offset { input, .. }
-        | RelationExpr::Limit { input, .. } => relation_expr_contains_union(input),
-        RelationExpr::Join { left, right, .. } => {
-            relation_expr_contains_union(left) || relation_expr_contains_union(right)
-        }
-        RelationExpr::TableScan { .. }
-        | RelationExpr::Gather { .. }
-        | RelationExpr::Distinct { .. } => false,
-    }
-}
-
-/// Encode a nested semantic UNION arm path without relying on a user label
-/// separator.
-pub fn compose_union_arm_path(prefix: &str, label: &str) -> String {
-    format!("{}:{prefix}{}:{label}", prefix.len(), label.len())
-}
-
 fn relation_projection_from_expr(
     expr: &RelationExpr,
 ) -> Result<Option<(String, Vec<RelationProjectColumn>)>, QueryError> {
@@ -325,7 +218,7 @@ const RESERVED_RELATION_ALIAS_PREFIXES: &[&str] = &[
 ];
 
 /// Structural alias rules shared by every relation projection.
-pub fn validate_relation_projection_aliases(
+fn validate_relation_projection_aliases(
     columns: &[RelationProjectColumn],
 ) -> Result<(), QueryError> {
     let mut aliases = BTreeSet::new();
@@ -342,7 +235,7 @@ pub fn validate_relation_projection_aliases(
 
 /// Reject aliases of a retained projection that would replace an engine
 /// carrier.
-pub fn reject_reserved_relation_aliases(
+fn reject_reserved_relation_aliases(
     columns: &[RelationProjectColumn],
 ) -> Result<(), QueryError> {
     for column in columns {
@@ -360,23 +253,6 @@ pub fn reject_reserved_relation_aliases(
         }
     }
     Ok(())
-}
-
-/// The order used when materializing a retained public UNION ALL result set.
-/// The row-set compiler owns terminal pagination; callers use this only to
-/// restore the ordered Vec after identity-keyed result storage.
-pub fn relation_union_presentation_order(relation: &RelationQuery) -> Option<Vec<OrderBy>> {
-    relation_union_parts(&relation.rel).and_then(|parts| {
-        parts.order_by.map(|terms| {
-            terms
-                .into_iter()
-                .map(|term| OrderBy {
-                    column: term.column.column,
-                    direction: term.direction,
-                })
-                .collect()
-        })
-    })
 }
 
 /// A retained `UNION ALL` and the terminal operators which must execute over
@@ -903,7 +779,7 @@ fn collect_relation_facade(
 }
 
 #[doc(hidden)]
-pub fn relation_scope(column: &RelationColumnRef) -> Result<String, QueryError> {
+fn relation_scope(column: &RelationColumnRef) -> Result<String, QueryError> {
     column.scope.clone().ok_or_else(|| {
         relation_unification_error("relation column refs must be scoped for unified lowering")
     })

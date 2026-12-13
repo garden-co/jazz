@@ -8,8 +8,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -1333,7 +1332,8 @@ impl Net {
 /// another backend changes its value conflicts.
 #[test]
 fn every_aggregate_kind_conflicts_when_its_value_changed() {
-    let kinds: [(&str, fn(Query) -> Query); 6] = [
+    type Aggregate = fn(Query) -> Query;
+    let kinds: [(&str, Aggregate); 6] = [
         ("count", |q| q.count()),
         ("sum int", |q| q.sum("points")),
         ("sum float", |q| q.sum("weight")),

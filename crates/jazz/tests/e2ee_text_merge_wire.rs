@@ -55,11 +55,6 @@ fn seal(text: &str) -> Vec<u8> {
         .collect()
 }
 
-fn unseal(bytes: &[u8]) -> String {
-    assert_eq!(bytes.first(), Some(&b'S'), "not a sealed cell: {bytes:?}");
-    String::from_utf8(bytes[1..].iter().map(|b| b ^ 0x5a).collect()).unwrap()
-}
-
 /// `docs.body` is an encrypted text column, readable by the doc's team;
 /// `__e2ee_merge_resolutions` reads as its target row (R19). `sealed`:
 /// whether `body` is encrypted at all.
@@ -396,7 +391,7 @@ fn annotations(log: &Log) -> Vec<MergeAnnotation> {
     log.borrow()
         .iter()
         .flat_map(|message| match message {
-            SyncMessage::MergeRows { merges, .. } => merges.clone(),
+            SyncMessage::Rows { merges, .. } => merges.clone(),
             _ => Vec::new(),
         })
         .collect()
@@ -407,7 +402,7 @@ fn shipped(log: &Log, table: &str) -> Vec<([u8; 16], u64)> {
     log.borrow()
         .iter()
         .flat_map(|message| match message {
-            SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. } => images
+            SyncMessage::Rows { images, .. } => images
                 .iter()
                 .filter(|image| image.table == table)
                 .map(|image| (image.id, image.at.seq))
@@ -475,7 +470,7 @@ fn the_authority_refuses_an_encrypted_text_write_from_a_link_without_the_feature
         .iter()
         .filter_map(|message| match message {
             SyncMessage::Fate { outcome, .. } => Some(outcome.clone()),
-            SyncMessage::MergeRows { fates, .. } => fates.first().map(|f| f.1.clone()),
+            SyncMessage::Rows { fates, .. } => fates.first().map(|f| f.1.clone()),
             _ => None,
         })
         .collect();
@@ -674,7 +669,7 @@ fn marks_and_annotations_ship_with_their_target_row() {
     assert_eq!(origin, CellOrigin::Pending(MAIN.to_vec(), at));
     // One message carries the row at `at`, its mark and the annotation.
     let carried = net.peers[reader].received.borrow().iter().any(|message| {
-        let SyncMessage::MergeRows { images, merges, .. } = message else {
+        let SyncMessage::Rows { images, merges, .. } = message else {
             return false;
         };
         images
@@ -770,7 +765,7 @@ fn rows_without_marks_ship_plain_and_cost_one_lookup_per_cell() {
             peer.received
                 .borrow()
                 .iter()
-                .all(|message| !matches!(message, SyncMessage::MergeRows { .. }))
+                .all(|message| !matches!(message, SyncMessage::Rows { merges, fates, .. } if !merges.is_empty() || !fates.is_empty()))
         );
     }
 }
@@ -869,7 +864,7 @@ fn the_writer_gets_its_mark_and_eager_inputs_with_its_fate() {
         .borrow()
         .iter()
         .find_map(|message| match message {
-            SyncMessage::MergeRows { images, fates, .. } if !fates.is_empty() => {
+            SyncMessage::Rows { images, fates, .. } if !fates.is_empty() => {
                 Some((images.clone(), fates.clone()))
             }
             _ => None,
@@ -1150,12 +1145,7 @@ fn docs_annotations(log: &Log, docs: &str, at: u64) -> Vec<Option<CellOrigin>> {
     log.borrow()
         .iter()
         .flat_map(|message| match message {
-            SyncMessage::Rows { images, .. } => images
-                .iter()
-                .filter(|image| image.table == docs && image.at.seq == at)
-                .map(|_| None)
-                .collect::<Vec<_>>(),
-            SyncMessage::MergeRows { images, merges, .. } => images
+            SyncMessage::Rows { images, merges, .. } => images
                 .iter()
                 .filter(|image| image.table == docs && image.at.seq == at)
                 .map(|image| {
@@ -1275,17 +1265,12 @@ fn a_relay_without_an_annotation_ships_the_cell_unknown_never_bare() {
         docs_annotations(&tab_received, &docs, at)
             .contains(&Some(CellOrigin::Pending(MAIN.to_vec(), at)))
     );
-    // Never once bare.
-    for message in tab_received.borrow().iter() {
-        if let SyncMessage::Rows { images, .. } = message {
-            assert!(
-                !images
-                    .iter()
-                    .any(|image| image.table == docs && image.at.seq == at),
-                "the marked image shipped bare"
-            );
-        }
-    }
+    assert!(
+        docs_annotations(&tab_received, &docs, at)
+            .iter()
+            .all(Option::is_some),
+        "the marked image shipped bare"
+    );
 }
 
 /// A session of team red, which may update the doc, inserts a resolution
@@ -1439,7 +1424,7 @@ fn a_writer_behind_a_relay_gets_its_mark_with_its_fate() {
         .borrow()
         .iter()
         .find_map(|message| match message {
-            SyncMessage::MergeRows { images, fates, .. } if !fates.is_empty() => {
+            SyncMessage::Rows { images, fates, .. } if !fates.is_empty() => {
                 Some((images.clone(), fates.clone()))
             }
             _ => None,
@@ -1483,7 +1468,7 @@ fn a_link_without_the_feature_gets_no_merge_rows() {
     assert!(
         received
             .iter()
-            .all(|m| !matches!(m, SyncMessage::MergeRows { .. }))
+            .all(|m| !matches!(m, SyncMessage::Rows { merges, fates, .. } if !merges.is_empty() || !fates.is_empty()))
     );
     assert!(
         !shipped(&net.peers[plain].received, &docs).is_empty(),
@@ -1794,7 +1779,7 @@ fn a_relay_away_for_an_edit_answers_an_effective_input_with_the_version_it_names
         .borrow()
         .iter()
         .filter_map(|message| match message {
-            SyncMessage::MergeRows { images, .. } => Some(
+            SyncMessage::Rows { images, merges, .. } if !merges.is_empty() => Some(
                 images
                     .iter()
                     .filter(|image| image.table == docs)
@@ -1992,9 +1977,20 @@ fn join_with_claims(
     claims: BTreeMap<String, Value>,
     view: Option<ReadOpts>,
 ) -> (Db, Log) {
+    join_as(core, node, author(node), claims, view)
+}
+
+/// [`join_with_claims`] as `who` (a relay's tab shares its identity).
+fn join_as(
+    core: &Db,
+    node: u8,
+    who: AuthorSubject,
+    claims: BTreeMap<String, Value>,
+    view: Option<ReadOpts>,
+) -> (Db, Log) {
     let all = current_wire_features();
-    let db = open_branched(node, author(node));
-    block_on(db.set_identity_claims(author(node), claims.clone()));
+    let db = open_branched(node, who);
+    block_on(db.set_identity_claims(who, claims.clone()));
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let received: Log = Rc::default();
@@ -2011,11 +2007,11 @@ fn join_with_claims(
             log: Rc::clone(&received),
             features: all,
         }),
-        author(node),
+        who,
         Some(claims.clone()),
     )
     .unwrap();
-    block_on(core.set_identity_claims(author(node), claims));
+    block_on(core.set_identity_claims(who, claims));
     if let Some(view) = view {
         subscribe_doc_through(&db, view);
     }
@@ -2276,7 +2272,7 @@ fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
         .borrow()
         .iter()
         .filter(|message| {
-            matches!(message, SyncMessage::MergeRows { images, .. } | SyncMessage::Rows { images, .. }
+            matches!(message, SyncMessage::Rows { images, .. }
                 if images.iter().any(|image| image.table == docs && image.key == main_key))
         })
         .cloned()
@@ -2632,5 +2628,98 @@ fn a_resolution_refused_while_a_view_waits_ships_once_it_runs() {
     assert!(
         got(resolution[0]),
         "the resolution ships once the view runs"
+    );
+}
+
+/// SPEC 8 §8.13 with SPEC 11: a relay that lost a row's annotation asks its
+/// upstream for the row whole (`ResendWhole`). For a relayed draft-only
+/// reader that reads main's doc through the draft view (not copied into
+/// the draft), the upstream must answer as that view reads it, never as a
+/// direct read of main, which the reader may not make: the row stays, with
+/// its annotation, and is never evicted.
+///
+/// ```text
+///   alice, bob (main) ── concurrent bodies ──► M (doc not copied)
+///   relay (as the reader, draft view over main) ── main's image with M
+///   relay loses its annotations ── ResendWhole(main's row) ──► authority
+///   reader (through the relay, draft view) ── keeps the doc, annotated M
+/// ```
+#[test]
+fn a_relay_re_asking_a_row_its_reader_sees_through_a_view_keeps_it() {
+    let core = branched_core();
+    let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
+    let (alice, _) = join_branched(&core, 0x51, 0x10, Some(on_main.clone()));
+    let (bob, _) = join_branched(&core, 0x52, 0x10, Some(on_main));
+    let (relay, _) = join_branched(&core, 0x60, 0x20, Some(draft_over_main()));
+    let peers = [&alice, &bob, &relay];
+    pump_branched(&core, &peers);
+    let at = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
+    let main_key = jazz::db::branch_key_for_test(&branch_of(0x10));
+    assert_eq!(
+        relay
+            .received_origin_for_test("docs", doc(), &main_key, "body", at)
+            .unwrap(),
+        Some(CellOrigin::Pending(main_key.clone(), at)),
+        "the relay holds main's doc through the view, annotated"
+    );
+    // The relay loses its annotations; the reader joins through it.
+    relay.forget_origins_for_test();
+    let (reader, received) = join_as(
+        &relay,
+        0x61,
+        author(0x60),
+        branch_claims(0x20),
+        Some(draft_over_main()),
+    );
+    for _ in 0..6 {
+        pump_branched(&core, &[&alice, &bob, &relay, &reader]);
+    }
+    let (docs, _) = stored_docs(&core);
+    let evicted = received.borrow().iter().any(|message| {
+        matches!(message, SyncMessage::AccessLost { table, id, key, .. }
+            if *table == docs && *id == *doc().0.as_bytes() && *key == main_key)
+    });
+    assert!(
+        !evicted,
+        "the reader lost the doc it reads through the view"
+    );
+    let held = block_on(
+        reader.all(
+            &reader
+                .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+                .unwrap(),
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                ..draft_over_main()
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(held.len(), 1, "the reader reads the doc through the view");
+    assert_eq!(
+        reader
+            .received_origin_for_test("docs", doc(), &main_key, "body", at)
+            .unwrap(),
+        Some(CellOrigin::Pending(main_key.clone(), at)),
+        "annotated again once the relay's upstream answered"
+    );
+    // It holds main's mark, so the cell reads derived or `merge-pending`,
+    // never as sent; and main's resolution reaches it through the relay,
+    // so it reads the merged value.
+    let merges = stored_table(&core, MERGE_RESOLUTIONS);
+    let got = |id: [u8; 16]| shipped(&received, &merges).iter().any(|(i, _)| *i == id);
+    assert!(
+        main_merge_ids(&core, "mark", at).into_iter().all(got),
+        "the reader holds main's mark"
+    );
+    resolve_on_main(&core, at);
+    for _ in 0..6 {
+        pump_branched(&core, &[&alice, &bob, &relay, &reader]);
+    }
+    let resolution = main_merge_ids(&core, "resolution", at);
+    assert_eq!(resolution.len(), 1);
+    assert!(
+        got(resolution[0]),
+        "main's resolution reaches the reader through the relay"
     );
 }

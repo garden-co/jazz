@@ -637,7 +637,7 @@ pub const MAX_THIN_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The most bytes of a thin frame sent whole: a wire frame, less room for
 /// the carrier batch's count and length prefixes.
-pub const MAX_WHOLE_THIN_FRAME_BYTES: usize = crate::protocol_limits::MAX_WIRE_FRAME_BYTES - 16;
+const MAX_WHOLE_THIN_FRAME_BYTES: usize = crate::protocol_limits::MAX_WIRE_FRAME_BYTES - 16;
 
 /// Bytes of the split frame each [`ThinPart`] carries, leaving room for
 /// the part's own tag, flag and length.
@@ -653,10 +653,10 @@ const THIN_PART_BYTES: usize = MAX_WHOLE_THIN_FRAME_BYTES - 16;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinPart {
     /// The length of the whole frame the parts carry.
-    pub total: u64,
+    total: u64,
     /// The next bytes of the frame.
     #[serde(with = "serde_bytes")]
-    pub bytes: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 impl ThinPart {

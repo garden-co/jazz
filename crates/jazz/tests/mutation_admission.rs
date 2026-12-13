@@ -69,7 +69,7 @@ fn closing<T>(result: Result<T, Error>) {
     let Err(error) = result else {
         panic!("mutation was admitted after the shutdown fence");
     };
-    assert_eq!(error.code, ErrorCode::Storage);
+    assert_eq!(error.code, ErrorCode::Closed);
     assert!(error.message.contains("closing or closed"));
 }
 

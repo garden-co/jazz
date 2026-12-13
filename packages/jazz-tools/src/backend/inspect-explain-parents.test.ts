@@ -1,25 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { definePermissions } from "../permissions/index.js";
-import { schema as s } from "../schema-namespace.js";
+import { testApp, testPermissions } from "../testing/index.js";
 import { createInspector, type InspectorDeps } from "./inspect.js";
 
 // explain through an inherited clause ("the row projectId points to allows
 // read"): each row names its parent and that parent's own verdict, one level.
 
-const app = s.defineApp(
-  {
-    projects: s.table({ owner: s.uuid() }, {}),
-    tasks: s.table(
-      { title: s.string(), projectId: s.uuid().optional() },
-      { project: s.rel("projects", "projectId") },
-    ),
+const app = testApp({
+  tables: {
+    projects: { columns: { owner: "uuid" } },
+    tasks: {
+      columns: { title: "string", projectId: "uuid?" },
+      relations: { project: { rel: "projects", column: "projectId" } },
+    },
   },
-  { migrations: "none" },
-);
-const permissions = definePermissions(app, ({ policy, anyOf, session, allowedTo }) => {
-  policy.projects.allowRead.where({ owner: session.user });
-  policy.tasks.allowRead.where(anyOf([allowedTo.read("project"), { title: "public" }]));
 });
+const permissionsFile = {
+  format: 1,
+  tables: {
+    projects: { read: "owner = session.user" },
+    tasks: { read: { anyOf: ["allowedTo.read(project)", "title = 'public'"] } },
+  },
+};
+const permissions = testPermissions(app, permissionsFile);
 
 const MINE = "11111111-1111-4111-8111-111111111111";
 const THEIRS = "22222222-2222-4222-8222-222222222222";
@@ -137,9 +139,12 @@ describe("explain through an inherited clause", () => {
   });
 
   it("asks once for two clauses through the same column", async () => {
-    const twice = definePermissions(app, ({ policy, anyOf, session, allowedTo }) => {
-      policy.projects.allowRead.where({ owner: session.user });
-      policy.tasks.allowRead.where(anyOf([allowedTo.read("project"), allowedTo.read("project")]));
+    const twice = testPermissions(app, {
+      format: 1,
+      tables: {
+        projects: { read: "owner = session.user" },
+        tasks: { read: { anyOf: ["allowedTo.read(project)", "allowedTo.read(project)"] } },
+      },
     });
     const { call, asked } = inspector({ permissions: twice });
     const answer = await call({ op: "explain", query: { table: "tasks" }, as: "alice" });

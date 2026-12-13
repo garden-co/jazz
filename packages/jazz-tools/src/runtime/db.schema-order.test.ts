@@ -260,6 +260,7 @@ describe("Db runtime schema order", () => {
     const client = {
       getSchema: () => new Map(Object.entries(runtimeSchema)),
       queryInternal: query,
+      readingFromServer: () => () => undefined,
     } as unknown as JazzClient;
     const db = new TestDb(client);
     const builder = {
@@ -318,6 +319,7 @@ describe("Db runtime schema order", () => {
     const client = {
       getSchema: () => new Map(Object.entries(generatedSchema)),
       queryInternal: query,
+      readingFromServer: () => () => undefined,
     } as unknown as JazzClient;
     const db = new TestDb(client, DbAccessContext.forSession(session));
     const builder = {
@@ -683,6 +685,7 @@ describe("Db runtime schema order", () => {
     const client = {
       getSchema: () => new Map(),
       queryInternal: query,
+      readingFromServer: () => () => undefined,
     } as unknown as JazzClient;
     const db = new TestDb(client);
     const builder = {

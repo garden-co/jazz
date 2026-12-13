@@ -5,7 +5,7 @@ export type DynamicTableRow = { id: string } & Record<string, unknown>;
 /**
  * Where condition value: either a scalar (implies eq) or an object of op -> value.
  */
-export type GenericWhereValue = unknown | { [op: string]: unknown };
+type GenericWhereValue = unknown | { [op: string]: unknown };
 
 /**
  * Conditions object for where(): keys are column names, values are GenericWhereValue.

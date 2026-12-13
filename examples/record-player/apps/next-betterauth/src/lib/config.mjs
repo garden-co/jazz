@@ -2,7 +2,7 @@
 // backend. It fails closed: local defaults apply only outside production.
 
 /** The Jazz app id a local run uses when none is set. */
-export const LOCAL_APP_ID = "00000000-0000-0000-0000-00000000a1b0";
+const LOCAL_APP_ID = "00000000-0000-0000-0000-00000000a1b0";
 
 /** @param {Record<string, string | undefined>} env */
 export function readConfig(env = process.env) {

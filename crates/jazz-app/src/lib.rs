@@ -81,6 +81,7 @@ mod jazz_session;
 mod large;
 mod lifecycle;
 mod members;
+mod metadata;
 mod query;
 mod read;
 mod relation;
@@ -100,12 +101,14 @@ pub use backend_client::{BackendClientKind, CLOSE_TIMEOUT};
 pub use branch::{Branch, BranchView, OnBranch, Snapshot};
 pub use config::{Backend, Config, Storage};
 pub use control::{CallControl, Interruption};
+#[doc(hidden)]
+pub use edit::row_not_observed;
 pub use edit::{Edits, TextColumn};
-pub use encryption::Encryption;
 #[cfg(feature = "e2ee-client")]
 pub use encryption::EncryptionConfig;
 #[doc(hidden)]
 pub use encryption::with_key_wait;
+pub use encryption::{Encryption, MergeResolutionMetrics};
 #[cfg(feature = "unstable-endpoint")]
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};
@@ -128,6 +131,9 @@ pub use lifecycle::MutationErrors;
 #[doc(hidden)]
 pub use lifecycle::before_client_stops;
 pub use members::{NewSpaceMember, SpaceMember};
+pub use metadata::{
+    AuthorColumn, AuthorIdentity, Metadata, RowAuthor, WithMetadata, created_by, updated_by,
+};
 pub use query::{
     Column, Condition, Many, NotNull, Nullable, One, Order, Query, Refs, ValuePart, created_at,
     deleted_at, id, updated_at,

@@ -34,7 +34,7 @@ export type BackendSchemaSource = WasmSchemaSource;
 export type BackendQuerySchemaSource = QuerySchemaSource;
 export type BackendSchemaInput = SchemaSourceInput;
 
-export type BackendDriver =
+type BackendDriver =
   | {
       type: "persistent";
       /** Directory of the server runtime's SQLite store. */
@@ -198,9 +198,15 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     };
   }
 
-  /** Whether the app holds a subscription or an open transaction on this source's client. */
-  holdsLiveWork(): boolean {
-    return this.client?.holdsLiveWork() ?? false;
+  /** Whether work on this source's client needs the server now (see `JazzClient.needsServer`). */
+  needsServer(): boolean {
+    return this.client?.needsServer() ?? false;
+  }
+
+  /** Call `listener` whenever work starts on this source's client that needs the server. */
+  onServerDemand(listener: () => void): () => void {
+    if (!this.client) throw new Error("onServerDemand: the context has no client yet");
+    return this.client.onServerDemand(listener);
   }
 
   get currentRuntime(): FlushableRuntime | undefined {
@@ -222,7 +228,12 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     if (proof.appId !== this.config.appId || !(this.runtime instanceof NativeRuntimeAdapter)) {
       throw new Error("Device account request proof does not match the backend runtime");
     }
-    this.runtime.admitLocalFirstSession(session, proof.token, proof.audience ?? this.config.appId);
+    this.runtime.admitLocalFirstSession(
+      session,
+      proof.token,
+      proof.audience ?? this.config.appId,
+      proof.publishedKey,
+    );
   }
 
   override createClient({
@@ -419,7 +430,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     try {
       if (signal?.aborted) throw new Error("Graceful shutdown cancelled");
       if (this.runtime instanceof NativeRuntimeAdapter) {
-        await this.runtime.waitForPendingWrites("global");
+        await this.runtime.waitForPendingWrites("global", { signal });
       }
       // Success keeps the fence until shutdown; failure restores the live source.
     } catch (error) {
@@ -911,11 +922,20 @@ export class JazzContext {
   }
 
   /**
-   * Whether the app holds a subscription or an open transaction on any `Db`
-   * of this context (its own, or one scoped to a session).
+   * Whether work on any `Db` of this context needs the server now: a live
+   * subscription, an open transaction, a read at the remote tier, or a
+   * write the server hasn't decided yet.
    */
-  holdsLiveWork(): boolean {
-    return this.coreSource.holdsLiveWork();
+  needsServer(): boolean {
+    return this.coreSource.needsServer();
+  }
+
+  /**
+   * Call `listener`, synchronously, whenever work starts on a `Db` of this
+   * context that needs the server, before it waits for the connection.
+   */
+  onServerDemand(listener: () => void): () => void {
+    return this.coreSource.onServerDemand(listener);
   }
 
   /**

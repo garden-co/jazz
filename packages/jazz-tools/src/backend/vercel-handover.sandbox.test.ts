@@ -39,6 +39,11 @@ import {
   type SandboxSdk,
 } from "./vercel-store.js";
 import type { JazzCore } from "./core-provider.js";
+import { bundleHandoverDriver } from "../../scripts/bundle-handover-driver.mjs";
+
+/** The handover driver every core here starts: this source's, bundled as a build bundles it. */
+let bundled: Promise<{ source: string; id: string }> | undefined;
+const handoverDriver = () => (bundled ??= bundleHandoverDriver());
 
 const env = process.env;
 const enabled = !!(
@@ -203,9 +208,10 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           const sbx = await sdk.Sandbox.get({ name, ...credentials }).catch(() => null);
           await sbx?.stop().catch(() => {});
           await sbx?.delete?.().catch(() => {});
-          const drive = await sdk.Drive.get({ name: driveName(name), ...credentials }).catch(
-            () => null,
-          );
+          const drive = await sdk.Drive.get({
+            name: driveName(name),
+            ...credentials,
+          }).catch(() => null);
           await drive?.delete?.().catch(() => {});
         }
       });
@@ -228,6 +234,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           openRemote: ({ url }) => ({ serverUrl: url, close: async () => {} }) as never,
           version: env.JAZZ_E2E_CORE_VERSION ?? "2.0.0-beta.6",
           env: { VERCEL_PROJECT_ID: credentials.projectId },
+          handoverDriver: await handoverDriver(),
         });
         // Requests, as a busy app sends them: a handover starts from one.
         const opened_ = opened;
@@ -281,7 +288,11 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         expect(check).toBe("ok");
 
         // The source: its core moved, and its writer's count of acknowledged commits.
-        const old = await sdk.Sandbox.get({ name: base, resume: true, ...credentials });
+        const old = await sdk.Sandbox.get({
+          name: base,
+          resume: true,
+          ...credentials,
+        });
         expect((await old.readFileToBuffer({ path: MOVED_FILE }))?.toString()).toBe(
           movedFile(successor, base),
         );
@@ -326,9 +337,10 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           await sbx?.stop().catch(() => {});
           await sbx?.delete?.().catch(() => {});
           for (let i = 0; i < 20; i++) {
-            const drive = await sdk.Drive.get({ name: driveName(name), ...credentials }).catch(
-              () => null,
-            );
+            const drive = await sdk.Drive.get({
+              name: driveName(name),
+              ...credentials,
+            }).catch(() => null);
             if (
               !drive ||
               (await drive.delete?.().then(
@@ -383,7 +395,11 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
       // another function instance that only follows.
       // (A process opens one vercel() store, so the other instance is a
       // process of its own, as it is on Vercel.)
-      const rotating = await createJazz({ app, permissions, store: store(1) }).ready();
+      const rotating = await createJazz({
+        app,
+        permissions,
+        store: store(1),
+      }).ready();
       const follower = spawn(process.execPath, ["--input-type=module", "-e", FOLLOWER], {
         cwd: process.cwd(),
         env: {
@@ -499,9 +515,10 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           await sbx?.stop().catch(() => {});
           await sbx?.delete?.().catch(() => {});
           for (let i = 0; i < 20; i++) {
-            const drive = await sdk.Drive.get({ name: driveName(name), ...credentials }).catch(
-              () => null,
-            );
+            const drive = await sdk.Drive.get({
+              name: driveName(name),
+              ...credentials,
+            }).catch(() => null);
             if (
               !drive ||
               (await drive.delete?.().then(
@@ -533,7 +550,11 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           VERCEL: "1",
           VERCEL_ENV: "preview",
           VERCEL_PROJECT_ID: credentials.projectId,
-          OLD_CONFIG: JSON.stringify({ namespace: ns, credentials, oidc: env.JAZZ_E2E_OIDC_TOKEN }),
+          OLD_CONFIG: JSON.stringify({
+            namespace: ns,
+            credentials,
+            oidc: env.JAZZ_E2E_OIDC_TOKEN,
+          }),
         },
         stdio: ["ignore", "pipe", "inherit"],
       });
@@ -560,6 +581,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           openRemote: ({ url }) => ({ serverUrl: url, close: async () => {} }) as never,
           version: "2.0.0-beta.7-e2e",
           env: { VERCEL_PROJECT_ID: credentials.projectId },
+          handoverDriver: await handoverDriver(),
         });
         // Requests, as a busy app sends them: a handover starts from one.
         const current_ = current;

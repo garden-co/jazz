@@ -1,6 +1,6 @@
 /** The Jazz app id and origin a local run uses when none is set. */
-export const LOCAL_APP_ID = "00000000-0000-0000-0000-00000005a6e2";
-export const LOCAL_ORIGIN = "http://127.0.0.1:3000";
+const LOCAL_APP_ID = "00000000-0000-0000-0000-00000005a6e2";
+const LOCAL_ORIGIN = "http://127.0.0.1:3000";
 
 /**
  * StagePlan's server configuration. It fails closed: the local defaults apply

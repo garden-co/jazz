@@ -38,6 +38,10 @@ async function serve() {
     permissions,
     store: memory(),
     authenticate: acceptDeviceAccounts,
+    // Under jsdom a device's key publish can't go through (jsdom's
+    // AbortSignal isn't Node fetch's), so it signs in with Ed25519: keep
+    // accepting that, as this test is about the session upgrade.
+    deviceAccounts: { classicalKeys: "accept" },
   }).ready();
   cleanups.push(() => jazz.close());
   const server: Server = createServer((req, res) =>

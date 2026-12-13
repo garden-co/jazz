@@ -902,6 +902,30 @@ pub async fn extract_session(
     app_id: AppId,
     config: &AuthConfig,
 ) -> Result<Option<Session>, UnauthenticatedResponse> {
+    extract_session_with_key(headers, app_id, config, None).await
+}
+
+/// The subject a composite bearer token on this request claims, for looking
+/// up the key [`extract_session_with_key`] verifies it against.
+pub fn bearer_composite_subject(headers: &HeaderMap) -> Option<String> {
+    let token = headers
+        .get(AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?
+        .trim();
+    crate::portable::guest::composite_subject(token)
+}
+
+/// [`extract_session`] that also takes a composite bearer token, verified
+/// against `published_key`, the key its subject published
+/// ([`bearer_composite_subject`]); refused as an unknown key without one.
+pub async fn extract_session_with_key(
+    headers: &HeaderMap,
+    app_id: AppId,
+    config: &AuthConfig,
+    published_key: Option<&[u8]>,
+) -> Result<Option<Session>, UnauthenticatedResponse> {
     // Priority 1: Backend impersonation
     if let Some(session_b64) = headers.get("X-Jazz-Session").and_then(|v| v.to_str().ok()) {
         let backend_secret = headers
@@ -963,11 +987,12 @@ pub async fn extract_session(
         // sockets its backend opens.
         if let Some(issuer) = crate::portable::guest::self_signed_issuer(token) {
             let audience = device_account_audience(headers, app_id, config)?;
-            return crate::portable::guest::self_signed_session(
+            return crate::portable::guest::self_signed_session_with_key(
                 token,
                 issuer,
                 &audience,
                 config.clock.now_seconds(),
+                published_key,
             )
             .map(Some);
         }
@@ -1255,6 +1280,34 @@ mod tests {
         assert_jwks_late_waiter_completion(false, true).await;
     }
 
+    /// Wait until `waiters` callers have joined the cache's in-flight refresh.
+    ///
+    /// Releasing a gated fetch before every caller has joined would let a late
+    /// caller observe the published result instead of the flight, which says
+    /// nothing about singleflight and (with a short TTL) can legitimately start
+    /// another fetch.
+    async fn wait_for_refresh_waiters(cache: &JwksCache, waiters: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let flight = cache.lock_refresh_flight().clone();
+                if flight.is_some_and(|flight| flight.result.receiver_count() == waiters) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every concurrent caller must join the in-flight JWKS refresh");
+    }
+
+    /// Age the cached keyset past its TTL without depending on wall-clock sleeps.
+    async fn expire_cached_jwks(cache: &JwksCache) {
+        let ttl_us = cache.ttl.as_micros() as u64;
+        let mut guard = cache.cached.write().await;
+        let entry = guard.as_mut().expect("JWKS cache must be populated");
+        entry.fetched_at_us = entry.fetched_at_us.saturating_sub(ttl_us + 1);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn jwks_refreshes_are_singleflight_and_failed_forced_refreshes_are_cooldown_bound() {
         let old_secret = "old-jwks-secret";
@@ -1264,7 +1317,9 @@ mod tests {
         let cache = std::sync::Arc::new(JwksCache::new(
             probe.endpoint(),
             client.clone(),
-            Duration::from_millis(1),
+            // Long enough that a fetched keyset never expires on its own during
+            // the test; expiry is simulated explicitly with `expire_cached_jwks`.
+            Duration::from_secs(60),
             Duration::from_secs(60),
         ));
 
@@ -1276,9 +1331,7 @@ mod tests {
             cold_tasks.push(tokio::spawn(async move { cache.load(false).await }));
         }
         cold_gate.entered.notified().await;
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_refresh_waiters(&cache, cold_callers - 1).await;
         cold_gate
             .released
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1294,7 +1347,7 @@ mod tests {
             "concurrent cold loads must share one JWKS fetch"
         );
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        expire_cached_jwks(&cache).await;
         let expired_gate = probe.gate_next_cohort().await;
         let mut expired_tasks = Vec::with_capacity(cold_callers);
         for _ in 0..cold_callers {
@@ -1302,9 +1355,7 @@ mod tests {
             expired_tasks.push(tokio::spawn(async move { cache.load(false).await }));
         }
         expired_gate.entered.notified().await;
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_refresh_waiters(&cache, cold_callers - 1).await;
         expired_gate
             .released
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1320,7 +1371,7 @@ mod tests {
             "concurrent expired loads must share one JWKS fetch"
         );
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        expire_cached_jwks(&cache).await;
         probe.set_body(None).await;
         let first_failed_forced = cache
             .load(true)
@@ -1410,9 +1461,7 @@ mod tests {
             }));
         }
         forced_gate.entered.notified().await;
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_refresh_waiters(&rotated_cache, cold_callers - 1).await;
         forced_gate
             .released
             .store(true, std::sync::atomic::Ordering::Release);

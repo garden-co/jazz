@@ -590,13 +590,32 @@ export function expectedManifest(root, kind, profile, targetOverride, options = 
  * post-build circular fingerprint.
  */
 export function artifactFeatures(kind) {
-  const enabled = process.env.JAZZ_RN_TEST_BRIDGE;
-  if (enabled !== undefined && enabled !== "0" && enabled !== "1")
-    throw new Error("JAZZ_RN_TEST_BRIDGE must be 0 or 1");
+  const enabled = switchEnabled("JAZZ_RN_TEST_BRIDGE");
   if (kind === "wasm-plain")
     // dev/artifacts/build.mjs `wasmBuilds`: no default features, so no `e2ee-client`.
     return "console_error_panic_hook,transport-compression-ruzstd";
-  return kind === "napi" && enabled === "1" ? "default,rn-test-bridge" : "default";
+  if (kind !== "napi") return "default";
+  // Encrypted text merges, until they ship: the gate-on TypeScript job
+  // (dev/gates/local-ci-equivalent.mjs `e2ee-text-merge-napi`) builds
+  // jazz-napi with `e2ee-text-merge`, under its own fingerprint.
+  return [
+    "default",
+    ...(switchEnabled("JAZZ_E2EE_TEXT_MERGE") ? ["e2ee-text-merge"] : []),
+    ...(enabled ? ["rn-test-bridge"] : []),
+  ].join(",");
+}
+
+/** The cargo features `artifactFeatures(kind)` adds to the crate's defaults. */
+export function artifactExtraFeatures(kind) {
+  const [first, ...rest] = artifactFeatures(kind).split(",");
+  return first === "default" ? rest : [];
+}
+
+function switchEnabled(name) {
+  const value = process.env[name];
+  if (value !== undefined && value !== "0" && value !== "1")
+    throw new Error(`${name} must be 0 or 1`);
+  return value === "1";
 }
 
 export function nativeArtifactFingerprint(root, kind, profile, targetOverride) {

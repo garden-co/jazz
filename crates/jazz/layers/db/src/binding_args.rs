@@ -16,7 +16,7 @@ use jazz_model::model::policy_claims::{
 };
 
 /// Parse a 16-byte row id.
-pub fn row_uuid(bytes: &[u8]) -> Result<RowUuid, String> {
+pub(crate) fn row_uuid(bytes: &[u8]) -> Result<RowUuid, String> {
     let bytes: [u8; 16] = bytes
         .try_into()
         .map_err(|_| "row id must be 16 bytes".to_string())?;
@@ -33,7 +33,7 @@ pub fn safe_u64(value: f64) -> Option<u64> {
 }
 
 /// [`safe_u64`], naming the argument `name` in the error.
-pub fn checked_u64(value: f64, name: &str) -> Result<u64, String> {
+pub(crate) fn checked_u64(value: f64, name: &str) -> Result<u64, String> {
     safe_u64(value).ok_or_else(|| format!("{name} must be a nonnegative safe integer"))
 }
 
@@ -56,7 +56,7 @@ pub fn durability_tier(tier: &str) -> Result<DurabilityTier, String> {
 
 /// Read-only binding lowering. Write waits keep [`durability_tier`], so a
 /// product read choice can never change write-settlement semantics.
-pub fn read_tier(tier: &str) -> Result<ReadTier, String> {
+pub(crate) fn read_tier(tier: &str) -> Result<ReadTier, String> {
     match tier {
         "local-first" | "LocalFirst" => Ok(ReadTier::LocalFirst),
         "remote" | "Remote" => Ok(ReadTier::Remote),

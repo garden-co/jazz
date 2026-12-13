@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::time::{Duration, Instant};
 
 use jazz::tools::{PolicyExpr, Schema, SchemaHash, TableName, TablePolicies};

@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  artifactExtraFeatures,
+  artifactFeatures,
   expectedManifest,
   manifestPath,
   nativeArtifactFingerprint,
@@ -37,7 +39,7 @@ function fixture(parent = tmpdir()) {
     "crates/jazz-server/src",
     "crates/jazz-native-transport/src",
     "crates/jazz-otel/src",
-    "crates/jazz-compression/src",
+    "crates/jazz-text/src",
     "crates/benchmark-guard/src",
     "crates/idb-tree/src",
   ])
@@ -55,14 +57,14 @@ function fixture(parent = tmpdir()) {
   const dependencies = {
     "jazz-wasm": ["jazz", "wasm-tracing", "idb-tree"],
     "jazz-napi": ["jazz", "jazz-server", "jazz-native-transport", "jazz-otel"],
-    jazz: ["jazz-compression", "benchmark-guard"],
+    jazz: ["jazz-text", "benchmark-guard"],
   };
   for (const name of [
     "jazz-napi",
     "jazz-server",
     "jazz-native-transport",
     "jazz-otel",
-    "jazz-compression",
+    "jazz-text",
     "benchmark-guard",
     "idb-tree",
     "jazz",
@@ -464,7 +466,7 @@ test("NAPI provenance covers every reachable local Cargo dependency", () => {
     "jazz-server",
     "jazz-native-transport",
     "jazz-otel",
-    "jazz-compression",
+    "jazz-text",
     "benchmark-guard",
   ]) {
     const path = join(root, `crates/${crate}/src/lib.rs`);
@@ -482,7 +484,7 @@ test("WASM provenance derives transitive workspace inputs and ignores local task
   writeFileSync(join(root, "crates/jazz-wasm/.turbo/build.log"), "lane-local noise\n");
   assert.equal(verifyManifest(root, "wasm", "fast"), null);
 
-  writeFileSync(join(root, "crates/jazz-compression/src/lib.rs"), "// planted transitive change\n");
+  writeFileSync(join(root, "crates/jazz-text/src/lib.rs"), "// planted transitive change\n");
   assert.match(verifyManifest(root, "wasm", "fast"), /packageInputs differs/);
 });
 
@@ -825,6 +827,42 @@ test("RN test bridge recipe changes NAPI provenance and fingerprint only", () =>
   }
 });
 
+test("the encrypted text merge gate changes NAPI provenance and fingerprint only", () => {
+  const root = fixture();
+  const previous = {
+    gate: process.env.JAZZ_E2EE_TEXT_MERGE,
+    bridge: process.env.JAZZ_RN_TEST_BRIDGE,
+  };
+  try {
+    delete process.env.JAZZ_E2EE_TEXT_MERGE;
+    delete process.env.JAZZ_RN_TEST_BRIDGE;
+    const normal = nativeArtifactFingerprint(root, "napi", "release");
+    const wasm = nativeArtifactFingerprint(root, "wasm", "fast");
+    process.env.JAZZ_E2EE_TEXT_MERGE = "1";
+    assert.notEqual(nativeArtifactFingerprint(root, "napi", "release"), normal);
+    assert.equal(nativeArtifactFingerprint(root, "wasm", "fast"), wasm);
+    assert.equal(expectedManifest(root, "napi", "release").features, "default,e2ee-text-merge");
+    assert.deepEqual(artifactExtraFeatures("napi"), ["e2ee-text-merge"]);
+    process.env.JAZZ_RN_TEST_BRIDGE = "1";
+    assert.deepEqual(artifactExtraFeatures("napi"), ["e2ee-text-merge", "rn-test-bridge"]);
+    delete process.env.JAZZ_RN_TEST_BRIDGE;
+    writeManifest(root, "napi", "release");
+    process.env.JAZZ_E2EE_TEXT_MERGE = "0";
+    assert.match(verifyManifest(root, "napi", "release"), /features|Fingerprint/);
+    process.env.JAZZ_E2EE_TEXT_MERGE = "yes";
+    assert.throws(() => artifactFeatures("napi"), /JAZZ_E2EE_TEXT_MERGE must be 0 or 1/);
+  } finally {
+    for (const [name, value] of [
+      ["JAZZ_E2EE_TEXT_MERGE", previous.gate],
+      ["JAZZ_RN_TEST_BRIDGE", previous.bridge],
+    ]) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("excluded vendored path dependencies remain source-bound", () => {
   const root = fixture();
   try {
@@ -843,7 +881,7 @@ test("excluded vendored path dependencies remain source-bound", () => {
       '[package]\nname = "fixture-codec"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n',
     );
     writeFileSync(join(root, vendor, "src/lib.rs"), "pub fn codec() {}\n");
-    const manifest = join(root, "crates/jazz-compression/Cargo.toml");
+    const manifest = join(root, "crates/jazz-text/Cargo.toml");
     writeFileSync(
       manifest,
       readFileSync(manifest, "utf8").replace(

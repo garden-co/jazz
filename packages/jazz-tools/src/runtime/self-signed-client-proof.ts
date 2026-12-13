@@ -12,6 +12,7 @@ import {
 } from "./client-session.js";
 import type { DbConfig } from "./db.js";
 import type { NativeSelfSignedClientProof } from "./native-runtime/native-codec.js";
+import { authorTokenFor } from "./local-first-sign-in.js";
 
 export function selfSignedClientProofFromConfig(
   config: DbConfig,
@@ -25,7 +26,8 @@ export function selfSignedClientProofFromConfig(
     return undefined;
   }
   return {
-    token: config.jwtToken,
+    // Always Ed25519: this runtime has no registry to find a published key in.
+    token: authorTokenFor(config.jwtToken),
     appId: clientScope(config),
     claimedAuthor: canonicalAuthorSubject(session.issuer, session.user_id, session.account_id),
     ...(config.localFirstFounding ? { founding: config.localFirstFounding } : {}),

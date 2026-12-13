@@ -242,6 +242,17 @@ or as a user your backend signs in, with their bearer token:
   ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#auth-session-kotlin
 </include>
 
+An app whose user changes while it runs (a guest who signs up, a sign-out and a sign-in as
+someone else) opens a `JazzSession` instead, as TypeScript's: it follows who is signed in and hands
+out a `Jazz` client for that user. `session.linkDeviceAccount()` keeps a guest's device account and
+data when they sign up, and goes on as them at once, with a new client whose writes carry their
+login. A client kept past a change of user fails with `JazzException.Replaced` and never recovers:
+collect `session.clients` for the current one.
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#auth-jazz-session-kotlin
+</include>
+
 `Jazz` is safe to use from any coroutine: its calls are main-safe `suspend` functions, and the
 native core syncs on a thread of its own. Call `jazz.close()` (it's `AutoCloseable`) when you're
 done; closing ends open `watch`es and subscriptions with `JazzException.Closed`.

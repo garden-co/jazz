@@ -16,7 +16,8 @@ use jazz_e2ee::envelope::{self, Mechanism};
 use jazz_e2ee::mechanisms::{cell, equality};
 use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::content::cells::{
-    CellInput, Opened, begin_stream, min_cell_record_len, open_cell, seal_cells,
+    CellInput, KeyLookups, Opened, begin_stream, min_cell_record_len, open_cell, open_cell_with,
+    seal_cells,
 };
 use jazz_e2ee::protocol::content::{
     ContentError, CreationFate, DataError, EncryptedColumn, HeldKeys, HeldSpace, KeyMark,
@@ -25,7 +26,7 @@ use jazz_e2ee::protocol::content::{
 use jazz_e2ee::protocol::domain::{AppDomain, SharedDomain};
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::protocol::space::build::{self, Author, RootRecords};
-use jazz_e2ee::records::{CELL_RECORD, EqualityValue};
+use jazz_e2ee::records::{CELL_RECORD, EqualityValue, read_stored_record};
 use jazz_e2ee::registry::Registry;
 use jazz_e2ee::{Error, Zeroizing};
 
@@ -737,6 +738,94 @@ fn a_refused_roots_key_never_decides_the_spaces_cells() {
         open(&device, &damaged),
         Opened::Unreadable(DataError::InvalidCiphertext)
     );
+}
+
+/// One read's cells, opened with shared lookups, open as each does alone,
+/// in any order: two roots of one address naming one epoch (one refused),
+/// a damaged cell, a cell sealed under another held space, and an epoch
+/// this device does not hold.
+#[test]
+fn a_reads_shared_key_lookups_open_each_cell_as_alone() {
+    let mut world = world(26);
+    world.add_member_of(OTHER_ROW, ALICE);
+    world.create_of(OTHER_ROW, ALICE);
+    let address = space(ROW);
+    let other = space(OTHER_ROW);
+    let epoch = chain_of(&world, ROW).root.row.epoch_id.clone();
+    let lost = root_from(&world, ROW, root_random_with_epoch(7, 8, &epoch));
+    let unheld = root_from(&world, ROW, root_random(5, 6, 3));
+    let domain = shared(&world);
+    let target = row(&domain, &address, ROW_1);
+    let real = held_of(&world, ALICE, ROW);
+    let (theirs, _) = seal_title(&world, &write_key(&real, &address), &target, "theirs");
+    let mut damaged = theirs.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let mut device = HeldKeys::new();
+    device.hold(creation(&world, &lost, "tx-lost")).unwrap();
+    let (mine, _) = seal_title(&world, &write_key(&device, &address), &target, "mine");
+    let mut settled = device.space(&lost.root.id).unwrap().clone();
+    settled.settle(CreationFate::NotAccepted, None);
+    device.hold(settled).unwrap();
+    let elsewhere = held_of(&world, ALICE, OTHER_ROW);
+    let other_target = row(&domain, &other, ROW_1);
+    let (moved, _) = seal_title(
+        &world,
+        &write_key(&elsewhere, &other),
+        &other_target,
+        "moved",
+    );
+    let mut writer = HeldKeys::new();
+    writer.hold(creation(&world, &unheld, "tx-unheld")).unwrap();
+    let (missing, _) = seal_title(&world, &write_key(&writer, &address), &target, "missing");
+    device.hold(acquire_held(&world, ALICE, ROW)).unwrap();
+    device.hold(acquire_held(&world, ALICE, OTHER_ROW)).unwrap();
+    let registry = &world.shared.registry;
+    let cells: [&[u8]; 6] = [&mine, &theirs, &damaged, &moved, &missing, &[]];
+    let alone: Vec<_> = cells
+        .iter()
+        .map(|stored| open_cell(registry, &device, &target, &title(), stored).unwrap())
+        .collect();
+    assert_eq!(value(alone[0].clone()), b"mine");
+    assert_eq!(value(alone[1].clone()), b"theirs");
+    assert_eq!(alone[2], Opened::Unreadable(DataError::InvalidCiphertext));
+    assert_eq!(alone[3].report(), Some(DataError::StaleSpace));
+    assert!(matches!(alone[4], Opened::Missing { .. }));
+    assert_eq!(alone[5], Opened::Empty);
+    // Whether a cell's epoch key is held only under a refused root, as the
+    // read decided it before it kept lookups.
+    let refused_in = |held: &HeldKeys, stored: &[u8]| {
+        let epoch = read_stored_record(stored).unwrap().epoch_id;
+        held.roots_of(&address).into_iter().any(|space| {
+            space
+                .depth_of(epoch)
+                .is_some_and(|depth| space.mark(depth) == Some(&KeyMark::Refused))
+        })
+    };
+    let refused = |stored: &[u8]| refused_in(&device, stored);
+    assert!(refused(&mine));
+    assert!(!refused(&missing));
+    // A device holding the space's key and no refused root.
+    let epoch = read_stored_record(&theirs).unwrap().epoch_id;
+    assert!(!refused_in(&real, &theirs));
+    assert!(!KeyLookups::new(&real).under_refused_key(&address, epoch));
+    for order in [[0, 1, 2, 3, 4, 5], [4, 3, 2, 1, 0, 5], [2, 0, 4, 1, 3, 5]] {
+        let mut lookups = KeyLookups::new(&device);
+        for _ in 0..2 {
+            for &at in &order {
+                let opened =
+                    open_cell_with(&mut lookups, registry, &target, &title(), cells[at]).unwrap();
+                assert_eq!(opened, alone[at], "cell {at}");
+                if !cells[at].is_empty() {
+                    let epoch = read_stored_record(cells[at]).unwrap().epoch_id;
+                    assert_eq!(
+                        lookups.under_refused_key(&address, epoch),
+                        refused(cells[at]),
+                        "cell {at}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

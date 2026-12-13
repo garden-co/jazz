@@ -397,8 +397,7 @@ fn a_lens_may_not_key_rows_by_another_branch_default() {
         let db = open_at(v1());
         write(&db, space("a"), "before");
         let error = block_on(db.admit_schema_with_lenses(v2(), &[add_region("us")]))
-            .err()
-            .expect("a lens keying rows by us");
+            .expect_err("a lens keying rows by us");
         assert!(error.to_string().contains("not supported"), "{error}");
 
         // Planted positive: a lens with the declared default.
@@ -411,8 +410,7 @@ fn a_lens_may_not_key_rows_by_another_branch_default() {
     );
 }
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 /// Mixed versions agree on the branch: a client still on v1 writes to
 /// space `a`, and a server that admitted v2 holds it in `(a, eu)`.

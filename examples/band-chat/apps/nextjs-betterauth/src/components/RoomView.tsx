@@ -113,7 +113,7 @@ export function mergeHistoryPages(...pages: ShownMessage[][]) {
   return [...byId.values()].reverse();
 }
 
-export const roomMembersQuery = (roomId: string) => app.roomMembers.where({ roomId });
+const roomMembersQuery = (roomId: string) => app.roomMembers.where({ roomId });
 
 /**
  * Opens a room's queries before its view mounts. Queries are shared by key,
@@ -564,7 +564,7 @@ function ReadMark({ isRead }: { isRead: boolean }) {
 }
 
 /** How often, at most, this reader's marker is written while a room is open. */
-export const MARK_READ_INTERVAL_MS = 5_000;
+const MARK_READ_INTERVAL_MS = 5_000;
 
 /**
  * Moves this reader's marker to the room's newest message while the room is

@@ -240,8 +240,8 @@ Physical size is checked before postcard decode. Exact decode rejects trailing
 bytes, unknown tags and malformed encodings. Endpoint admission additionally
 validates declared decoded sizes, slot/class consistency, session metadata,
 generation and sequence before codec state or semantic dispatch. Byte contracts
-are pinned by the channel and credit fixture tests in `wire::channels::tests`
-and `wire::channel_credit::tests`.
+are pinned by `wire::tests::channel_frame_matches_the_wire_fixture` and
+`wire::tests::channel_credit_frame_matches_the_wire_fixture`.
 
 ## Open Questions
 

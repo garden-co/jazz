@@ -3,7 +3,6 @@ import type {
   SubscriptionsOrchestrator,
   UseAllState,
 } from "./subscriptions-orchestrator.js";
-import type { QueryBuilder, QueryOptions } from "./runtime/db.js";
 
 export type SubscriptionStore = Pick<
   SubscriptionsOrchestrator,
@@ -37,4 +36,4 @@ export function getSubscriptionStore(client: object): SubscriptionStore {
   return store;
 }
 
-export type { CacheEntryHandle, QueryBuilder, QueryOptions, UseAllState };
+export type { CacheEntryHandle, UseAllState };
