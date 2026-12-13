@@ -2867,6 +2867,12 @@ impl ActiveRead {
 }
 
 /// The snapshot reference a read view is frozen at, if any.
+/// Whether `source` reads a frozen state: a snapshot, or a branch view over
+/// a frozen base.
+pub(crate) fn frozen_view(source: &ReadViewSourceSpec) -> bool {
+    frozen_at(source).is_some()
+}
+
 fn frozen_at(source: &ReadViewSourceSpec) -> Option<&SnapshotRef> {
     match source {
         ReadViewSourceSpec::BranchView {
@@ -5729,6 +5735,42 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let currents = self.current_images(source, &current).await?;
         images.extend(current.iter().filter_map(|key| currents.get(key).cloned()));
+        Ok(())
+    }
+
+    /// Beside the images of a read of the past, its rows' current images,
+    /// as a history read ships them: a replica that held no newer version
+    /// of a row would take its past one for its present state. Those
+    /// `images` already holds are not shipped twice, and a relay's
+    /// unsettled versions not at all: its sessions have them, or are sent
+    /// them, as they are written.
+    async fn ship_present(
+        &self,
+        table: &str,
+        versions: &[(RowUuid, Pos)],
+        images: &mut Vec<Image>,
+    ) -> Result<(), Error> {
+        let rows: HashSet<RowUuid> = versions.iter().map(|(row, _)| *row).collect();
+        let keys: BTreeSet<(RowUuid, Vec<u8>)> = images
+            .iter()
+            .filter(|image| image.table == table)
+            .map(|image| (RowUuid::from_bytes(image.id), image.key.clone()))
+            .filter(|(row, _)| rows.contains(row))
+            .collect();
+        let shipped: HashSet<(RowUuid, Vec<u8>, Pos)> = images
+            .iter()
+            .filter(|image| image.table == table)
+            .map(|image| (RowUuid::from_bytes(image.id), image.key.clone(), image.at))
+            .collect();
+        let currents = self.current_images(table, &keys).await?;
+        images.extend(keys.iter().filter_map(|key| {
+            currents
+                .get(key)
+                .filter(|image| {
+                    image.at.accepted() && !shipped.contains(&(key.0, image.key.clone(), image.at))
+                })
+                .cloned()
+        }));
         Ok(())
     }
 
@@ -14336,9 +14378,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let answer = client.answers.remove(&fetch.upstream).flatten();
             client.owed.remove(&fetch.upstream);
-            let SyncMessage::Read { id, .. } = &fetch.message else {
+            let SyncMessage::Read { id, .. } = fetch.message else {
                 continue;
             };
+            let id = &id;
             match answer {
                 Some(Err(error)) => refused.push(SyncMessage::Refused {
                     id: *id,
@@ -14346,6 +14389,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     message: error.message,
                 }),
                 Some(Ok((through, listed))) => {
+                    // A read pinned past what the upstream had settled was
+                    // answered as of what it had: so is the session's.
+                    let mut message = fetch.message;
+                    if let SyncMessage::Read {
+                        span: ReadSpan::Once { at: Some(at) },
+                        ..
+                    } = &mut message
+                    {
+                        *at = (*at).min(through.seq);
+                    }
                     if let SyncMessage::Read {
                         query,
                         binding,
@@ -14368,7 +14421,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             ));
                         }
                     }
-                    ready.push((*id, fetch.message));
+                    ready.push((*id, message));
                 }
                 None => ready.push((*id, fetch.message)),
             }
@@ -18236,6 +18289,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 since,
                 span: ReadSpan::Once { at },
             } => {
+                // An authority answers a read as of a later position than it
+                // has settled as of the latest it has (INV-TIME-3); the
+                // answer's `through` names it.
+                let at = match at {
+                    Some(at) if self.inner.without_overlay().client().is_none() => {
+                        Some(at.min(self.inner.without_overlay().served_through()))
+                    }
+                    at => at,
+                };
                 // The position the read is as of, counted at this store:
                 // refused before anything is asked or served.
                 let pinned = at.map(Pos::at);
@@ -18545,6 +18607,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     let found = inner.version_images(&table, &versions).await?;
                     for version in &versions {
                         images.extend(found[version].iter().cloned());
+                    }
+                    if at.is_some() {
+                        inner.ship_present(&table, &versions, &mut images).await?;
+                        // Related rows are read as of the cut too: what the
+                        // authority nests is what the reader nests.
+                        for (relation, versions) in inner
+                            .related_versions(&prepared, policy, &read, rows.clone())
+                            .await?
+                        {
+                            let table = active_schema.stored_table(&relation)?.to_owned();
+                            let found = inner.version_images(&table, &versions).await?;
+                            for version in &versions {
+                                images.extend(found[version].iter().cloned());
+                            }
+                            inner.ship_present(&table, &versions, &mut images).await?;
+                        }
                     }
                 }
                 // Deduplicate the supporting-row walk within this answer.
@@ -20791,6 +20869,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         request_scope: Option<(AuthorSubject, BTreeMap<String, Value>)>,
         coverage: Option<&dyn Fn() -> bool>,
     ) -> Result<(SerializedReadResult, Vec<UnreadableRow>), Error> {
+        let (result, unreadable, _) = self
+            .all_serialized_query_answered(query, opts, open_tx, request_scope, coverage)
+            .await?;
+        Ok((result, unreadable))
+    }
+
+    /// [`Db::all_serialized_query_reporting`], with the authority position
+    /// a read [`ReadOpts::as_of`] a past moment was answered at: the
+    /// requested one, or the latest the server had settled when it asked
+    /// for a later one. `None` for a read of the current state.
+    pub async fn all_serialized_query_answered(
+        &self,
+        query: &[u8],
+        opts: ReadOpts,
+        open_tx: Option<OpenTransactionId>,
+        request_scope: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+        coverage: Option<&dyn Fn() -> bool>,
+    ) -> Result<(SerializedReadResult, Vec<UnreadableRow>, Option<u64>), Error> {
         let mut prepared = self.prepare_client_query(query)?;
         // An explicit identity reads what its policies let it see.
         let identity = request_scope.as_ref().map(|(author, _)| *author);
@@ -20813,20 +20909,65 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // What the last local run left out; a run that failed and is tried
         // again replaces it.
         let unreadable = std::cell::RefCell::new(Vec::new());
-        let reported = |rows: Vec<CurrentRow>| (result(rows), unreadable.take());
+        // Set once the position a read of the past is answered at is known.
+        let answered = StdCell::new(None);
+        let reported = |rows: Vec<CurrentRow>| (result(rows), unreadable.take(), answered.get());
         if let Some(tx) = open_tx {
             let rows = self
                 .tx_ref(tx)
                 .all_prepared_with_options(&prepared, identity, &opts, coverage)
                 .await?;
-            return Ok((result(rows), Vec::new()));
+            return Ok((result(rows), Vec::new(), None));
         }
+        crate::db::check_as_of_query(&prepared.query, &opts)?;
         // A branch view's head is current over a frozen base too: only a
         // snapshot read is wholly this store's.
         let frozen = matches!(opts.read_view.source, ReadViewSourceSpec::Snapshot { .. });
         let non_durable = self.inner.non_durable.get();
         let mut fetched = None;
-        if self.is_client()
+        let mut as_of = None;
+        if let Some(asked) = opts.as_of {
+            if !self.is_client() {
+                // An authority answers it from its own store, never past
+                // what it has settled (INV-TIME-3, INV-TIME-5).
+                let served = self.inner.without_overlay().served_through();
+                as_of = Some(Pos::at(asked.position().min(served)));
+            } else if opts.tier == ReadTier::LocalOnly {
+                return Err(crate::db::as_of_requires_server());
+            } else {
+                // A client's is the server's (INV-TIME-4): it asks for a
+                // Remote read pinned at the position, waiting for the
+                // server while offline, then reads the rows the answer
+                // listed as of the position the server answered at.
+                self.remote_shape(&prepared.query)?;
+                if prepared.query.flat_join.is_some() {
+                    // Its answer would need each joined row's past version.
+                    return Err(Error::new(
+                        ErrorCode::Query,
+                        format!(
+                            "Reading a flat join of `{}` as of a time on a client is not \
+                             supported yet",
+                            prepared.query.table
+                        ),
+                    ));
+                }
+                let answer = self
+                    .fetch(
+                        &prepared,
+                        Some(Pos::at(asked.position())),
+                        opts.read_view.include_deleted,
+                        RemoteReach::REMOTE,
+                        None,
+                        coverage,
+                        true,
+                        &opts.read_view.source,
+                    )
+                    .await?
+                    .ok_or_else(crate::db::as_of_requires_server)?;
+                as_of = Some(answer.0);
+                fetched = Some(answer);
+            }
+        } else if self.is_client()
             && let Some(reach) = remote_reach(&opts, non_durable, frozen)
             && let Some(deadline) = remote_deadline(&opts, non_durable, true)
         {
@@ -20846,6 +20987,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 )
                 .await?;
         }
+        answered.set(as_of.map(|at| at.seq));
         let opts = ReadOpts {
             first_load: FirstLoad::Deliver,
             ..opts
@@ -20859,7 +21001,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             };
             let inner = self.inner.without_overlay();
             (async {
-                let mut spec = ReadSpec::of(&opts, inner).await?;
+                let mut spec = match as_of {
+                    // As of the position it was answered at.
+                    Some(at) => ReadSpec {
+                        cut: Some(Cut::at(at)),
+                        ..ReadSpec::of(
+                            &ReadOpts {
+                                as_of: None,
+                                ..opts.clone()
+                            },
+                            inner,
+                        )
+                        .await?
+                    },
+                    None => ReadSpec::of(&opts, inner).await?,
+                };
                 {
                     // It reads as far as the answer it fetched settled.
                     if let Some((at, _)) = &fetched

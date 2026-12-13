@@ -26,7 +26,7 @@ use crate::tools::Operation;
 use crate::tx::DurabilityTier;
 
 pub use crate::options::{
-    DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
+    AsOf, DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
     Migrations, ReadOpts, ReadTier, Reason, RestoreOptions, RowIdSource, SeededRowIdSource,
     UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
 };
@@ -559,6 +559,20 @@ impl ReadSpec {
         if opts.tier == ReadTier::Remote {
             inner.check_not_stranded()?;
         }
+        if let Some(as_of) = opts.as_of {
+            check_as_of_view(opts)?;
+            // Only a store with the whole history answers a read of the past
+            // (INV-TIME-4, INV-TIME-5): a client's is what it was sent. Its
+            // one-shot read asks the server and then reads the answer at
+            // the position it names ([`Db::all_serialized_query`]).
+            if inner.client().is_some() {
+                return Err(as_of_requires_server());
+            }
+            // Never past what this store has settled (INV-TIME-3).
+            cut = Some(Cut::at(sync::Pos::at(
+                as_of.position().min(inner.served_through()),
+            )));
+        }
         Ok(Self {
             include_deleted: opts.read_view.include_deleted,
             settled_only: inner.client().is_some() && opts.tier == ReadTier::Remote,
@@ -578,6 +592,47 @@ impl ReadSpec {
     fn frozen(&self) -> bool {
         self.cut.is_some() || self.view.as_ref().is_some_and(|v| v.base_cut.is_some())
     }
+}
+
+/// Why a client's `as_of` read cannot be answered from its own store.
+pub(crate) fn as_of_requires_server() -> Error {
+    Error::new(
+        ErrorCode::HistoricalReadRequiresServer,
+        "A read as of a past time is answered by the server: a client holds only part of the \
+         history. Read it with the Remote tier, not LocalOnly",
+    )
+}
+
+/// The reads an `as_of` read is refused for in this version, by their view:
+/// one through a snapshot or a frozen branch base is already a read of the
+/// past.
+pub(crate) fn check_as_of_view(opts: &ReadOpts) -> Result<(), Error> {
+    if sync::frozen_view(&opts.read_view.source) {
+        return Err(Error::new(
+            ErrorCode::Query,
+            "Reading as of a time through a snapshot or a frozen branch base is not supported \
+             yet",
+        ));
+    }
+    Ok(())
+}
+
+/// The reads an `as_of` read is refused for in this version, by their
+/// query: `history.<table>` already lists the past.
+pub(crate) fn check_as_of_query(query: &Query, opts: &ReadOpts) -> Result<(), Error> {
+    if opts.as_of.is_none() {
+        return Ok(());
+    }
+    if crate::schema::history::history_source_table(&query.table).is_some() {
+        return Err(Error::new(
+            ErrorCode::Query,
+            format!(
+                "Reading `{}` as of a time is not supported yet: it lists every version already",
+                query.table
+            ),
+        ));
+    }
+    check_as_of_view(opts)
 }
 
 /// A live subscription. Dropping it ends the subscription.
@@ -3912,6 +3967,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             let inner = self.inner.without_overlay();
             inner
@@ -3929,6 +3985,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             let inner = self.inner.without_overlay();
             inner
@@ -3948,6 +4005,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         identity: Option<AuthorSubject>,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             // Resolved on every attempt: a chunk wait may outlive a policy
             // revision.
@@ -3998,6 +4056,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         identity: AuthorSubject,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         let _operation = self.write_operation().await;
         let prepared = self.execution_query(prepared);
         let inner = self.inner.without_overlay();
@@ -4016,6 +4075,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<ResultTree, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         let _operation = self.write_operation().await;
         let inner = self.inner.without_overlay();
         let read = ReadSpec::of(&opts, inner).await?;
@@ -4081,6 +4141,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         dormant: bool,
     ) -> Result<SubscriptionStream<Driver>, Error> {
+        if opts.as_of.is_some() {
+            return Err(Error::new(
+                ErrorCode::Query,
+                "A read as of a past time is a one-shot read: subscriptions cannot read as of \
+                 a time",
+            ));
+        }
         let _operation = self.write_operation().await;
         let read = ReadSpec::of(&opts, self.inner.without_overlay()).await?;
         let client = self.is_client();
@@ -6814,6 +6881,56 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         .into_iter()
         .map(ResultNode::into_nested_row)
         .collect()
+    }
+
+    /// The related rows `prepared`'s relations nest under `roots` as
+    /// `identity` reads them through `read`, by the table each relation
+    /// reads: each as `(row, version)`, the version `read` reaches.
+    pub(crate) async fn related_versions(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+        roots: Vec<CurrentRow>,
+    ) -> Result<BTreeMap<String, Vec<(RowUuid, sync::Pos)>>, Error> {
+        fn walk(
+            arrays: &[crate::query::ArraySubquery],
+            nodes: &[ResultNode],
+            out: &mut BTreeMap<String, Vec<(RowUuid, sync::Pos)>>,
+        ) {
+            for node in nodes {
+                for array in arrays {
+                    if let Some(ResultRelation::Array(children)) =
+                        node.relations.get(&array.column_name)
+                    {
+                        out.entry(array.table.clone())
+                            .or_default()
+                            .extend(children.iter().map(|child| (child.row.id, child.row.seq)));
+                        walk(&array.nested_arrays, children, out);
+                    }
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        if prepared.query.array_subqueries.is_empty() {
+            return Ok(out);
+        }
+        let namespace = self.read_namespace(prepared).await?;
+        let mut run = RelationRun::new(self, prepared, identity, read, namespace);
+        let nodes = self
+            .nest(
+                &mut run,
+                &prepared.query.table,
+                &prepared.query.array_subqueries,
+                roots,
+            )
+            .await?;
+        walk(&prepared.query.array_subqueries, &nodes, &mut out);
+        for versions in out.values_mut() {
+            versions.sort();
+            versions.dedup();
+        }
+        Ok(out)
     }
 
     /// The rows the first `prefix` staged writes of `batch` write, counted
@@ -14673,6 +14790,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         ledger: bool,
     ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
         let source = &opts.read_view.source;
+        if opts.as_of.is_some() {
+            return Err(Error::new(
+                ErrorCode::Query,
+                "Reading as of a past time inside a transaction is not supported: a transaction \
+                 reads its own snapshot",
+            ));
+        }
         if let ReadViewSourceSpec::Snapshot { .. } = source {
             return Err(Error::new(
                 ErrorCode::Query,
