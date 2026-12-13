@@ -46,6 +46,7 @@ import { writeRow } from "../runtime/write-row.js";
 import { bytesToHex, formatUuid } from "../runtime/hex.js";
 import { RuntimeClosedError } from "../runtime/runtime-closed-error.js";
 import { canonicalAuthorSubject } from "../runtime/author-id.js";
+import { withAnsweredAt } from "../runtime/as-of.js";
 import type { Session } from "../runtime/context.js";
 import {
   PostcardReader,
@@ -994,11 +995,21 @@ export class ThinRuntime implements Runtime {
         transaction,
       }),
     );
-    if (body.type !== "rows") throw new Error(`unexpected answer to a query: ${body.type}`);
+    const pastRead = optionsJson != null && JSON.parse(optionsJson).as_of_ms !== undefined;
+    // A server too old to read the past answers with the present: refused.
+    if (body.type !== (pastRead ? "pastRows" : "rows")) {
+      throw new Error(
+        pastRead && body.type === "rows"
+          ? "The server did not answer this read as of a past time: it may be too old to support asOf."
+          : `unexpected answer to a query: ${body.type}`,
+      );
+    }
     const projected = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
-    return queryHasArraySubqueries(coreQueryJson) || body.relation
-      ? rowsFromRelationSnapshot(readRelationSnapshot(body.rows), this.schema, projected)
-      : rowsFromBatches(readRowBatches(body.rows), this.schema, projected);
+    const rows =
+      queryHasArraySubqueries(coreQueryJson) || body.relation
+        ? rowsFromRelationSnapshot(readRelationSnapshot(body.rows), this.schema, projected)
+        : rowsFromBatches(readRowBatches(body.rows), this.schema, projected);
+    return body.type === "pastRows" ? withAnsweredAt(rows, body.answeredAt) : rows;
   }
 
   createSubscription(

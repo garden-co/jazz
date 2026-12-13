@@ -161,6 +161,7 @@ import { pendingEncryption } from "../encryption/pending-handle.js";
 import { resolveSchemaSource } from "../schema-source.js";
 import type { BrowserEncryptionConfig } from "../encryption/browser-host.js";
 import { unreadableRows, withUnreadable } from "../encryption/unreadable.js";
+import { answeredAt, asOfMs, positionMs, withAnsweredAt } from "./as-of.js";
 
 /** `getDeviceAccountProof` hands out a session's sync proof only with this long left. */
 const SESSION_PROOF_MIN_REMAINING_SECONDS = 30;
@@ -348,10 +349,51 @@ export type QueryOptions = ReadTierOptions & {
   backlogRows?: number;
 };
 
+/**
+ * Options of a read of the database as it was at a past time (see
+ * {@link Db.allAsOf}). It reads from the server, so it takes no tier.
+ */
+export type AsOfQueryOptions = Pick<QueryOptions, "branch" | "base">;
+
+/** What a read of the past returns: its rows, and the time they were read as of. */
+export interface AsOfRows<T> {
+  rows: T[];
+  /**
+   * The time the rows were read as of: the requested time, or the time of the
+   * server's latest settled commit when the request was later than that.
+   */
+  asOf: Date;
+}
+
+/** What {@link Db.oneAsOf} returns. */
+export interface AsOfRow<T> {
+  row: T | null;
+  /** As {@link AsOfRows.asOf}. */
+  asOf: Date;
+}
+
 type InternalDbQueryOptions = Omit<QueryOptions, "tier"> & {
   tier?: InternalQueryExecutionOptions["tier"];
   visibility?: InternalQueryExecutionOptions["visibility"];
+  asOfMs?: number;
 };
+
+/** The rows of a read as of `requestedMs`, with the time they were answered at. */
+function asOfResult<T>(rows: T[], requestedMs: number): AsOfRows<T> {
+  const position = answeredAt(rows);
+  if (position === undefined) {
+    throw new Error(
+      "The server did not answer this read as of a past time: it may be too old to support asOf.",
+    );
+  }
+  const result: AsOfRows<T> = {
+    rows,
+    asOf: new Date(Math.min(requestedMs, positionMs(position))),
+  };
+  // The exact position, for debugging; not part of the result's shape.
+  Object.defineProperty(result, "position", { value: position });
+  return result;
+}
 /**
  * Callbacks for a public live query subscription.
  *
@@ -428,6 +470,10 @@ function lowerPublicDbQueryOptions(options?: QueryOptions): InternalDbQueryOptio
   if (backlogRows !== undefined) {
     assertBacklogRows(backlogRows, "backlogRows");
     lowered.backlogRows = backlogRows;
+  }
+  // Not an option: a read of the past returns its time too, so it has its own methods.
+  if ((candidate as { asOf?: unknown }).asOf !== undefined) {
+    throw new Error("asOf is not a query option: read the past with db.allAsOf or db.oneAsOf.");
   }
   if (isInspectorLocalQueryOptions(options)) lowered.tier = "local-only";
   return lowered;
@@ -520,6 +566,8 @@ const FORWARDED_TO_SUCCESSOR = [
   "all",
   "allInternal",
   "one",
+  "allAsOf",
+  "oneAsOf",
   "subscribe",
   "subscribeDelta",
 ] as const;
@@ -1439,7 +1487,9 @@ async function finishRead<T>(
   read: (physical: NormalizedBuiltQuery) => Promise<WasmRow[]>,
 ): Promise<T[]> {
   const unreadable = unreadableRows(rows);
-  if (!prepared.computedState) return withUnreadable(rows.map(prepared.transform), unreadable);
+  const answered = answeredAt(rows);
+  if (!prepared.computedState)
+    return withAnsweredAt(withUnreadable(rows.map(prepared.transform), unreadable), answered);
   for (;;) {
     const results: T[] = [];
     let missing: MissingComputedDependency | undefined;
@@ -1452,7 +1502,7 @@ async function finishRead<T>(
         missing = error;
       }
     }
-    if (!missing) return withUnreadable(results, unreadable);
+    if (!missing) return withAnsweredAt(withUnreadable(results, unreadable), answered);
     if (!prepared.computedState || prepared.computedState.version === prepared.version)
       throw missing;
     prepared = prepareTransformRead(query, built, outputTable, prepared.computedState);
@@ -4621,16 +4671,53 @@ export class Db {
    * @returns Array of typed objects matching the query
    */
   async all<T>(query: QueryBuilder<T>, options?: QueryOptions): Promise<T[]> {
-    return this.#readOnce(query, options, Date.now() + LOCAL_FIRST_WAIT_MS);
+    return this.#readOnce(
+      query,
+      lowerPublicDbQueryOptions(options),
+      Date.now() + LOCAL_FIRST_WAIT_MS,
+    );
+  }
+
+  /**
+   * Read the rows a query matched at a past time, once, from the server, with
+   * the time they were read as of. A time after the server's latest settled
+   * commit reads as of that commit. A row shows only if you could read it
+   * then, and the table's `readHistory` lets you read its past now.
+   *
+   * @param asOf A `Date`, or Unix milliseconds.
+   */
+  async allAsOf<T>(
+    query: QueryBuilder<T>,
+    asOf: Date | number,
+    options?: AsOfQueryOptions,
+  ): Promise<AsOfRows<T>> {
+    const requestedMs = asOfMs(asOf);
+    const lowered: InternalDbQueryOptions = {
+      ...lowerPublicDbQueryOptions(options),
+      tier: "remote",
+      asOfMs: requestedMs,
+    };
+    const rows = await this.#readOnce(query, lowered, Date.now() + LOCAL_FIRST_WAIT_MS);
+    return asOfResult(rows, requestedMs);
+  }
+
+  /** {@link Db.allAsOf} for the first matching row, or null. */
+  async oneAsOf<T>(
+    query: QueryBuilder<T>,
+    asOf: Date | number,
+    options?: AsOfQueryOptions,
+  ): Promise<AsOfRow<T>> {
+    const { rows, asOf: answered } = await this.allAsOf(limitQueryToOne(query), asOf, options);
+    return { row: rows[0] ?? null, asOf: answered };
   }
 
   async #readOnce<T>(
     query: QueryBuilder<T>,
-    options: QueryOptions | undefined,
+    options: InternalDbQueryOptions | undefined,
     deadline: number,
   ): Promise<T[]> {
     try {
-      return await this.allInternal(query, lowerPublicDbQueryOptions(options), deadline);
+      return await this.allInternal(query, options, deadline);
     } catch (error) {
       // On the successor, which may not have synced yet.
       const answer = () =>

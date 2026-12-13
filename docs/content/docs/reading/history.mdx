@@ -5,7 +5,8 @@ description: "Learn how to query and subscribe to earlier versions of your data.
 
 Every table has a read-only history table, available as `app.$history.tableName`.
 It contains all accepted versions of each row, including the current version.
-Pending writes do not appear until the server accepts them.
+Pending writes do not appear until the server accepts them. To read a whole query as it
+was at a past time, see [Time Travel](/docs/reading/time-travel).
 
 ## Querying history
 

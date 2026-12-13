@@ -1,0 +1,80 @@
+---
+title: Time Travel
+description: "Read your data as it was at a past time."
+---
+
+`db.allAsOf()` reads a query's rows as they were at a past time, once, from the server:
+
+```ts
+const { rows, asOf } = await db.allAsOf(
+  app.tasks.where({ projectId }).include({ assignee: true }),
+  new Date("2026-11-01T09:00:00Z"),
+);
+```
+
+It takes a `Date` or Unix milliseconds, and returns the rows with the time they were read as
+of. `db.oneAsOf()` returns the first matching row, or `null`:
+
+```ts
+const { row } = await db.oneAsOf(app.tasks.where({ id: taskId }), version.$acceptedAt);
+```
+
+Passing a version's `$acceptedAt` from [history](/docs/reading/history) reads the state just
+after that version was accepted.
+
+The whole query is read at that time: filters, sorting, includes and relations see the
+rows as they were, including rows changed or deleted since. Rows created later don't
+show.
+
+## What it returns
+
+`asOf` is the requested time, or the time of the server's latest accepted commit when you
+ask for a later time. Show it in your UI ("as of 10:42:07") rather than the time you asked
+for.
+
+A read of the past is one-off. Subscriptions, [transactions](/docs/writing/transactions)
+and `db.all()` don't take an `asOf` option, and refuse it if you pass one. Branches work as
+usual: pass `branch` (and a live `base`) in the third argument.
+
+```ts
+const { rows } = await db.allAsOf(app.documents, lastWeek, { branch: "draft" });
+```
+
+## It needs the server
+
+The server answers every read of the past, whatever the client holds: a client keeps
+the versions it has seen, not the complete history, and its cache is left as it was. So
+`db.allAsOf()` waits for the server, as a [`"remote"` read](/docs/reading/loading-tiers) does.
+
+## Permissions
+
+A row shows only if two rules pass:
+
+- the table's `read` rule, as it was at that time, and
+- the table's [`readHistory`](/docs/reading/history#permissions) rule, today.
+
+So a past read can show at most what you could read then, and only while you may still
+read the past now. Under the default `readHistory`, a user who loses access to a project
+also loses its past.
+
+## Truncated and erased rows
+
+[Truncating a row's history](/docs/writing/truncate-and-erase) removes its older versions,
+so a read of the past answers from what the row still holds: a read before its oldest
+kept version omits the row. An erased row is gone from every read of the past.
+
+## Cost
+
+<Callout type="warn" title="Reading far back reads a lot">
+  A read of the past reads the current rows plus the past version of every row changed since that
+  time, in every table it touches: the queried table, its includes and relations, and the tables its
+  permissions read. The further back it goes on a busy table, the closer it gets to a full scan.
+  That costs latency, and money on platforms that bill per row read, such as [Cloudflare Durable
+  Objects](/docs/setup/deployment/cloudflare-durable-objects).
+</Callout>
+
+For example, a table of 100,000 rows that gets 5,000 edits a day, read 30 days back, reads
+about every row: 150,000 edits touch most of the table, whatever the query filters on.
+Reading one hour back reads a few hundred extra rows.
+
+Keep reads of the past close to the present where you can.
