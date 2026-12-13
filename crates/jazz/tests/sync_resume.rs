@@ -30,7 +30,7 @@ const ME: [&str; 2] = ["identity", "subject"];
 thread_local! {
     /// The history rule `messages` declares in this thread's tests.
     static MESSAGES_HISTORY: RefCell<jazz::tools::HistoryPolicy> =
-        RefCell::new(jazz::tools::HistoryPolicy::Omitted);
+        const { RefCell::new(jazz::tools::HistoryPolicy::Omitted) };
 }
 
 fn schema() -> JazzSchema {
