@@ -514,8 +514,8 @@ test("CI uses the correctness artifact path while package builds keep release WA
   ];
   assert.deepEqual(
     turbo.tasks["jazz-napi#build"].passThroughEnv,
-    [...expectedRustSettings, "JAZZ_RN_TEST_BRIDGE", ...expectedLease],
-    "jazz-napi#build must preserve RN bridge feature selection and the aggregate parent's artifact lease and sealed test surface",
+    [...expectedRustSettings, "JAZZ_RN_TEST_BRIDGE", "JAZZ_E2EE_TEXT_MERGE", ...expectedLease],
+    "jazz-napi#build must preserve RN bridge and text merge gate feature selection and the aggregate parent's artifact lease and sealed test surface",
   );
   for (const task of ["jazz-wasm#build", "jazz-wasm#build:fast"])
     assert.deepEqual(
@@ -540,6 +540,7 @@ test("CI uses the correctness artifact path while package builds keep release WA
     "JAZZ_TEST_SEALED_TOOLS_DIST",
     "JAZZ_CORRECTNESS_ARTIFACT_RUN",
     "JAZZ_RN_TEST_BRIDGE",
+    "JAZZ_E2EE_TEXT_MERGE",
     "JAZZ_CORRECTNESS_WASM_PACKAGE",
     "JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE",
     "JAZZ_CORRECTNESS_NAPI_BINDING",

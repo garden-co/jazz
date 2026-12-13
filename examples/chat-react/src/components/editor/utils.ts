@@ -3,7 +3,7 @@ import { nodes as basicNodes, marks as basicMarks } from "prosemirror-schema-bas
 import { addListNodes } from "prosemirror-schema-list";
 import { keymap } from "prosemirror-keymap";
 import { baseKeymap, toggleMark } from "prosemirror-commands";
-import { history, undo, redo } from "prosemirror-history";
+import { undo, redo } from "prosemirror-history";
 import type { MarkType } from "prosemirror-model";
 import type { EditorState, Command } from "prosemirror-state";
 
@@ -36,10 +36,6 @@ export function editorKeymap(onSend: () => void) {
     },
     "Shift-Enter": baseKeymap.Enter,
   });
-}
-
-export function historyPlugins() {
-  return [history(), keymap({ "Mod-z": undo, "Mod-y": redo })];
 }
 
 export function isMarkActive(state: EditorState, markType: MarkType): boolean {

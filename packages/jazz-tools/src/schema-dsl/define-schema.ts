@@ -35,7 +35,7 @@ import { readableApp, type ReadableApp } from "./readable-app.js";
 import { isDefinedTable, type DefinedTable } from "./table.js";
 import { assertSchemaNameAllowed } from "../schema-name.js";
 
-export const SCHEMA_BRAND: unique symbol = Symbol.for("jazz.schema") as never;
+const SCHEMA_BRAND: unique symbol = Symbol.for("jazz.schema") as never;
 
 /** What `s.defineSchema` returns. */
 export type Schema<S extends SchemaTables = SchemaTables, Claims = AnyClaims> = PermissionTools<

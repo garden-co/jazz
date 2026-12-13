@@ -20,6 +20,14 @@ internal actual fun platformOpener(): Native.Opener = object : Native.Opener {
 
     override fun openWithStore(configJson: String, store: PrivateStore, tokens: ((String) -> String?)?): Native =
         openReflectively("tools.jazz.UniffiNative", configJson, tokens, store)
+
+    override fun openSession(configJson: String, tokens: ((String) -> String?)?): NativeSession =
+        try {
+            Class.forName("tools.jazz.UniffiSession").getMethod("open", String::class.java, Function1::class.java)
+                .invoke(null, configJson, tokens) as NativeSession
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.targetException
+        }
 }
 
 /**
@@ -63,6 +71,10 @@ internal actual fun canonicalPath(path: String): String = java.io.File(path).can
 internal actual fun <T> blockOn(block: suspend () -> T): T = runBlocking { block() }
 
 internal actual fun <E> SendChannel<E>.trySendBlockingCompat(element: E): ChannelResult<Unit> = trySendBlocking(element)
+
+internal actual fun Throwable.initCauseCompat(cause: Throwable) {
+    initCause(cause)
+}
 
 internal actual fun startThread(name: String, block: () -> Unit) {
     Thread(block, name).apply { isDaemon = false }.start()

@@ -97,7 +97,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // Boxed: a read's future stays small, and a table without encrypted
         // text columns pays nothing.
         let merges = if cfg!(feature = "e2ee-text-merge") && self.reads_sealed_text(prepared) {
-            Box::pin(self.merge_cells(prepared, rows, read.view.as_ref(), !read.local_only)).await?
+            Box::pin(self.merge_cells(
+                prepared,
+                rows,
+                read.view.as_ref(),
+                read.cut.as_ref(),
+                !read.local_only,
+            ))
+            .await?
         } else {
             Default::default()
         };
@@ -115,6 +122,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // built them: their runtime delivers them. Core reads the outcome
         // to fail a strict read and to tell a reader which rows it left out.
         let outcome = hooks.open_rows(&site, rows)?;
+        // Resolutions this read found do not open: their marks' inputs are
+        // fetched, so the hooks can derive them (E2EE §5.7).
+        let unopened = hooks.take_unopened_merges();
+        if !unopened.is_empty() && !read.local_only {
+            self.fetch_unopened_merge_inputs(prepared, unopened).await?;
+        }
         if strict && outcome.leaves_rows_out() {
             if let Some((space, _)) = outcome.missing_epochs.first() {
                 return Err(E2eeRefusal::NeedsKey {

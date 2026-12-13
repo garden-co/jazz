@@ -13,6 +13,7 @@
 #[cfg(feature = "sqlite")]
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
+use jazz_types::identity::SelfSignedCheck;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -617,6 +618,8 @@ pub enum OpenAs<'a> {
         founding: Option<&'a str>,
         /// The author it claims.
         claimed_author: &'a str,
+        /// The account's published composite key, for a composite token.
+        published_key: Option<&'a [u8]>,
     },
 }
 
@@ -624,17 +627,7 @@ fn untrusted_author(config: &OpenConfig) -> Result<(), AuthorSubjectError> {
     AuthorSubject::from_untrusted_canonical(config.identity.author.canonical()).map(|_| ())
 }
 
-/// Verify a Jazz self-signed client identity against the browser-safe
-/// clock (`std::time` panics on wasm32).
-pub fn verify_self_signed(
-    token: &str,
-    app_id: &str,
-    claimed_author: &str,
-) -> HostResult<AuthorSubject> {
-    verify_self_signed_founded(token, app_id, None, claimed_author)
-}
-
-/// [`verify_self_signed`] for a device account founded in `founding` (see
+/// Verify a self-signed proof for a device account founded in `founding` (see
 /// [`OpenAs::SelfSigned`]).
 pub fn verify_self_signed_founded(
     token: &str,
@@ -642,7 +635,8 @@ pub fn verify_self_signed_founded(
     founding: Option<&str>,
     claimed_author: &str,
 ) -> HostResult<AuthorSubject> {
-    verify_self_signed_until(token, app_id, founding, claimed_author).map(|(author, _)| author)
+    verify_self_signed_until(token, app_id, founding, claimed_author, None)
+        .map(|(author, _)| author)
 }
 
 fn now_seconds() -> HostResult<u64> {
@@ -652,20 +646,20 @@ fn now_seconds() -> HostResult<u64> {
         .as_secs())
 }
 
-/// [`verify_self_signed`], with the proof's `exp` in Unix seconds.
+/// Verify the proof and return its expiration in Unix seconds.
 fn verify_self_signed_until(
     token: &str,
     app_id: &str,
     founding: Option<&str>,
     claimed_author: &str,
+    published_key: Option<&[u8]>,
 ) -> HostResult<(AuthorSubject, u64)> {
     Ok(
-        jazz_types::identity::verify_client_runtime_author_founded_until_at(
+        jazz_types::identity::verify_client_runtime_author_founded_with_key_until_at(
             token,
-            app_id,
             founding,
             claimed_author,
-            now_seconds()?,
+            &SelfSignedCheck::at(app_id, now_seconds()?).with_key(published_key),
         )?,
     )
 }
@@ -676,12 +670,14 @@ fn verify_device_account(
     proof: &SelfSignedProof,
     claimed_author: &str,
 ) -> HostResult<(AuthorSubject, u64)> {
-    let (author, expires_at) = verify_self_signed_until(
-        &proof.token,
-        &proof.app_id,
-        proof.founding.as_deref(),
-        claimed_author,
-    )?;
+    let (author, expires_at) =
+        jazz_types::identity::verify_client_runtime_author_founded_with_key_until_at(
+            &proof.token,
+            proof.founding.as_deref(),
+            claimed_author,
+            &SelfSignedCheck::at(&proof.app_id, now_seconds()?)
+                .with_key(proof.published_key.as_deref()),
+        )?;
     if author.principal_parts().0 != AuthorSubject::DEVICE_ACCOUNT_ISSUER
         || author.account_id().is_none()
     {
@@ -715,9 +711,10 @@ pub fn open_identity(config: &mut OpenConfig, how: OpenAs<'_>) -> HostResult<(Db
             app_id,
             founding,
             claimed_author,
+            published_key,
         } => {
             config.identity.author =
-                verify_self_signed_founded(token, app_id, founding, claimed_author)?;
+                verify_self_signed_until(token, app_id, founding, claimed_author, published_key)?.0;
             Ok((config.identity.into(), false))
         }
     }
@@ -799,13 +796,24 @@ pub async fn open_file(
 /// fate, a subscription's next event. The database does not register
 /// wakers; its waits complete when a later tick or write changes their
 /// state, so every tick and every local write wakes all of them.
+///
+/// Closing the runtime closes its progress (`Progress::close`): a host
+/// keeps a parked future until it settles (Node's queue of pending
+/// promises, the browser's executor), so a wait nothing will complete any
+/// more must end at close, not when the host's queue goes at thread exit.
 #[derive(Clone, Default)]
-pub struct Progress(Rc<RefCell<Vec<Waker>>>);
+pub struct Progress(Rc<ProgressState>);
+
+#[derive(Default)]
+struct ProgressState {
+    wakers: RefCell<Vec<Waker>>,
+    closed: Cell<bool>,
+}
 
 impl Progress {
     /// Wake `context`'s task on the next progress.
-    pub fn park(&self, context: &Context<'_>) {
-        let mut wakers = self.0.borrow_mut();
+    fn park(&self, context: &Context<'_>) {
+        let mut wakers = self.0.wakers.borrow_mut();
         if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
             wakers.push(context.waker().clone());
         }
@@ -813,25 +821,45 @@ impl Progress {
 
     /// Something may have progressed: every parked task polls again.
     pub fn wake_all(&self) {
-        let wakers = std::mem::take(&mut *self.0.borrow_mut());
+        let wakers = std::mem::take(&mut *self.0.wakers.borrow_mut());
         for waker in wakers {
             waker.wake();
         }
     }
 
+    /// The runtime closed: every parked future still pending fails
+    /// "database is closed" at its next poll, dropping what it holds (the
+    /// database among it), and every parked task is woken to poll.
+    fn close(&self) {
+        self.0.closed.set(true);
+        self.wake_all();
+    }
+
+    /// Whether [`Self::close`] ran.
+    fn is_closed(&self) -> bool {
+        self.0.closed.get()
+    }
+
     /// `future`, parking its waker here whenever it is pending.
-    pub fn parked<F: Future>(&self, future: F) -> Parked<F> {
+    fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
         Parked {
-            future: Box::pin(future),
+            future: Some(Box::pin(future)),
             progress: self.clone(),
             kick: None,
         }
     }
 }
 
-/// A future that parks on [`Progress`] while pending.
+/// The error a parked future fails with once its runtime closed.
+fn closed_error() -> HostError {
+    HostError::Engine(Error::new(ErrorCode::Closed, "database is closed"))
+}
+
+/// A future that parks on [`Progress`] while pending, and fails once its
+/// progress closed (see `Progress::close`).
 pub struct Parked<F: Future> {
-    future: Pin<Box<F>>,
+    /// `None` once it failed for a close.
+    future: Option<Pin<Box<F>>>,
     progress: Progress,
     /// Asked for a tick after the future's first poll: what it queued for
     /// the upstream (a remote read, or a local-first read's refresh) goes
@@ -839,12 +867,21 @@ pub struct Parked<F: Future> {
     kick: Option<Rc<Hooks>>,
 }
 
-impl<F: Future> Future for Parked<F> {
-    type Output = F::Output;
+impl<T, F: Future<Output = HostResult<T>>> Future for Parked<F> {
+    type Output = HostResult<T>;
 
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
-        let poll = self.future.as_mut().poll(context);
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<HostResult<T>> {
+        let Some(future) = self.future.as_mut() else {
+            return Poll::Ready(Err(closed_error()));
+        };
+        // A wait the close's last tick completed still resolves.
+        let poll = future.as_mut().poll(context);
         if poll.is_pending() {
+            if self.progress.is_closed() {
+                self.future = None;
+                self.kick = None;
+                return Poll::Ready(Err(closed_error()));
+            }
             self.progress.park(context);
         }
         if let Some(hooks) = self.kick.take() {
@@ -887,14 +924,14 @@ pub struct Hooks {
 
 impl Hooks {
     /// Ask the host for a tick.
-    pub fn schedule_tick(&self) {
+    fn schedule_tick(&self) {
         if let Some(schedule) = self.schedule_tick.borrow().as_ref() {
             schedule();
         }
     }
 
     /// Ask the host for a tick after `ms` milliseconds.
-    pub fn schedule_tick_after(&self, ms: u64) {
+    fn schedule_tick_after(&self, ms: u64) {
         if let Some(schedule) = self.schedule_tick_after.borrow().as_ref() {
             schedule(ms);
         }
@@ -902,7 +939,7 @@ impl Hooks {
 
     /// After a local write: subscriptions have new events, and the write
     /// has to go upstream.
-    pub fn after_write(&self) {
+    fn after_write(&self) {
         self.progress.wake_all();
         self.schedule_tick();
     }
@@ -1054,6 +1091,9 @@ pub struct Binding<
     /// What a read that waits for the server runs through: the encryption
     /// runtime's, once registered ([`Binding::set_waiting_reader`]).
     waiting: Rc<RefCell<Option<Rc<dyn crate::db::WaitingReader>>>>,
+    /// A schema view ([`Binding::register_schema`]): it shares its owner's
+    /// hooks, and closing it leaves the owner's waits parked.
+    view: bool,
 }
 
 impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
@@ -1069,6 +1109,7 @@ impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
             admitted: self.admitted.clone(),
             requeue: self.requeue.clone(),
             waiting: self.waiting.clone(),
+            view: self.view,
         }
     }
 }
@@ -1079,6 +1120,8 @@ struct SelfSignedProof {
     app_id: String,
     /// The namespace the account was founded in, when not `app_id`.
     founding: Option<String>,
+    /// The account's published composite key, for a composite token.
+    published_key: Option<Vec<u8>>,
     /// The proof's `exp` (Unix seconds), once verified: admission lapses then.
     expires_at: u64,
 }
@@ -1120,6 +1163,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             admitted: Rc::default(),
             requeue: Rc::new(Cell::new(true)),
             waiting: Rc::default(),
+            view: false,
         }
     }
 
@@ -1144,7 +1188,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
 
     /// `future`, parked on this binding's progress, asking for a tick
     /// after its first poll (it may have queued a request upstream).
-    fn parked<F: Future>(&self, future: F) -> Parked<F> {
+    fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
         Parked {
             kick: Some(Rc::clone(&self.hooks)),
             ..self.hooks.progress.parked(future)
@@ -1175,11 +1219,32 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         founding: Option<&str>,
         claimed_author: &str,
     ) -> HostResult<()> {
+        self.admit_founded_device_account_session_with_key(
+            token,
+            app_id,
+            founding,
+            claimed_author,
+            None,
+        )
+    }
+
+    /// [`Self::admit_founded_device_account_session`] for a composite sign-in
+    /// token too, checked against `published_key`: the account's published
+    /// composite key, which the backend fetched from the core.
+    pub fn admit_founded_device_account_session_with_key(
+        &self,
+        token: &str,
+        app_id: &str,
+        founding: Option<&str>,
+        claimed_author: &str,
+        published_key: Option<&[u8]>,
+    ) -> HostResult<()> {
         self.require_trusted_backend()?;
         let mut proof = SelfSignedProof {
             token: token.to_owned(),
             app_id: app_id.to_owned(),
             founding: founding.map(str::to_owned),
+            published_key: published_key.map(<[u8]>::to_vec),
             expires_at: 0,
         };
         (_, proof.expires_at) = verify_device_account(&proof, claimed_author)?;
@@ -1230,18 +1295,8 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         self.author
     }
 
-    /// Whether this is an explicit backend runtime.
-    pub fn trusted_backend(&self) -> bool {
-        self.trusted_backend
-    }
-
-    /// A typed schema view backed by the same runtime.
-    pub fn register_schema(&self, schema: &[u8]) -> HostResult<Self> {
-        self.register_schema_shipping(schema, crate::db::Migrations::default())
-    }
-
     /// A typed schema view of an app that ships `migrations` (see
-    /// [`crate::db::Db::add_migrations`]), backed by the same runtime.
+    /// `crate::db::Db::add_migrations`), backed by the same runtime.
     pub fn register_schema_shipping(
         &self,
         schema: &[u8],
@@ -1252,6 +1307,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let view = block_on(self.db.register_schema_view(schema))?;
         Ok(Self {
             db: Rc::new(view),
+            view: true,
             ..self.clone()
         })
     }
@@ -1864,9 +1920,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let opts = read_opts(opts)?;
         let explicit = author.is_some();
         let author = self.read_author(author)?;
-        let query: Query = jazz_model::query::decode_client_query_postcard(query)
-            .map_err(|error| HostError::Argument(format!("undecodable query: {error}")))?;
-        let mut prepared = self.db.prepare_query(&query)?;
+        let mut prepared = self.db.prepare_client_query(query)?;
         let waiting = self.waiting_reader(&opts);
         let stream = match author {
             Some(author) => {
@@ -1950,10 +2004,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         self.hooks.after_write();
         let db = self.db.clone();
         let progress = self.hooks.progress.clone();
-        let future =
-            Box::pin(
-                async move { Ok(advice_str(progress.parked(db.permission_advice(id)).await)) },
-            );
+        let future = Box::pin(
+            progress.parked(async move { Ok(advice_str(db.permission_advice(id).await)) }),
+        );
         Ok((id, future))
     }
 
@@ -2345,9 +2398,17 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         })
     }
 
-    /// Close the database (a schema view leaves its owner open).
+    /// Close the database (a schema view leaves its owner open). A
+    /// runtime's close also ends every wait still parked on it: each fails
+    /// "database is closed" and lets go of the database (see
+    /// `Progress::close`). The close's last tick settles what it can
+    /// first.
     pub async fn close(&self) -> HostResult<()> {
-        Ok(self.db.close().await?)
+        let closed = self.db.close().await;
+        if !self.view {
+            self.hooks.progress.close();
+        }
+        Ok(closed?)
     }
 }
 
@@ -2662,6 +2723,9 @@ pub struct WireQueues {
     /// The optional features the host negotiated with the peer
     /// ([`Link::set_features`]).
     features: Rc<std::cell::Cell<crate::wire::WireFeatures>>,
+    /// Whether the host reported them ([`Link::set_features`]): until it
+    /// does, the link's features are unknown, not absent.
+    features_known: Rc<std::cell::Cell<bool>>,
 }
 
 struct QueueTransport {
@@ -2683,6 +2747,10 @@ impl WireTransport for QueueTransport {
 
     fn features(&self) -> crate::wire::WireFeatures {
         self.queues.features.get()
+    }
+
+    fn features_known(&self) -> bool {
+        self.queues.features_known.get()
     }
 }
 
@@ -2715,8 +2783,13 @@ impl<Driver: SqlConnection + Send> Link<Driver> {
     /// its `Hello`. An upstream link uses them to decide what it may send:
     /// a serializable commit that read through a branch view goes only to
     /// a peer with [`crate::wire::FEATURE_SERIALIZABLE_BRANCH_READS`].
+    ///
+    /// Until the host calls it, the link's features are unknown: an
+    /// upstream link is not read as one that predates a feature
+    /// ([`crate::wire::WireTransport::features_known`]).
     pub fn set_features(&self, features: crate::wire::WireFeatures) {
         self.queues.features.set(features);
+        self.queues.features_known.set(true);
         self.binding.hooks.schedule_tick();
     }
 

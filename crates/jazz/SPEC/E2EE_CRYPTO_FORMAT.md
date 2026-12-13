@@ -225,6 +225,52 @@ protocol's account sealing keys). The
 public key is the 32-byte X25519 public key; implementations may store the
 secret key clamped.
 
+## Hybrid key sealing (HPKE with X-Wing), version 1
+
+`jazz.wrap.hpke-xwing` v1 seals a 32-byte key using HPKE Base, single-shot,
+with X-Wing (ML-KEM-768 and X25519, KEM `0x647a`), HKDF-SHA256
+(`0x0001`) and ChaCha20Poly1305 (`0x0003`). The KEM and raw key encodings
+follow [X-Wing draft 11, §5](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#section-5).
+For device or account input keying material of at least 32 bytes, the private
+seed is the first 32 output bytes of SHAKE256(IKM), per §5.6. The 1,216-byte
+public key is the 1,184-byte ML-KEM encapsulation key followed by the 32-byte
+X25519 public key. Readers validate the exact length and ML-KEM encapsulation
+key encoding before selecting a recipient. Public key advertisements use the
+common envelope.
+
+The 30-byte header `H` is
+`4a45324501146a617a7a2e777261702e68706b652d7877696e6700000001`.
+HPKE uses `info = H`, the operation context as AAD and sequence number zero.
+Each seal draws 64 fresh bytes for X-Wing's derandomized encapsulation (§5.4.1).
+The envelope is exactly 1,198 bytes: `H ‖ enc ‖ ciphertextWithTag`. The
+1,120-byte `enc` is the 1,088-byte ML-KEM ciphertext followed by the
+32-byte ephemeral X25519 public key. The last 48 bytes encrypt the 32-byte
+key and include the 16-byte tag. A reader that recognises the header rejects
+a wrong payload length or failed authentication as invalid ciphertext.
+
+The [byte fixtures](fixtures/e2ee-xwing-v1.txt) use all three
+[draft vectors](https://www.ietf.org/archive/id/draft-connolly-cfrg-xwing-kem-11.html#appendix-C).
+Each group gives the raw private seed, public key, 64-byte encapsulation input,
+encapsulated key, shared secret and independently calculated HPKE ciphertext
+with tag. The plaintext is the ascending bytes `00` through `1f`, and AAD
+is UTF-8 `Jazz X-Wing v1`. Concatenate the header, `ct` and `ciphertext` to
+reproduce the full envelope. The ciphertexts come from
+[`fixtures/e2ee-xwing-v1.py`](fixtures/e2ee-xwing-v1.py), a standard-library
+Python implementation of the RFC 9180 key schedule and RFC 8439
+ChaCha20Poly1305 that takes each draft vector's `ct` and `ss` as `enc` and
+the shared secret. `python3 crates/jazz/SPEC/fixtures/e2ee-xwing-v1.py`
+compares its output with the committed fixture and exits non-zero on a
+difference; with `--write`, it rewrites the `ciphertext` lines instead.
+For a derivation fixture, 32 bytes of `2a` as IKM give the seed `5a04d37a8c83d373ba07da5cf96806002e3635ad8add42ce6ee9902dfc9a1f27`.
+
+The default reader allows both sealing mechanisms. The configured writer
+still selects `jazz.wrap.hpke-x25519` v1; the account protocol seals to a
+recipient's published X-Wing key per recipient (`E2EE_PROTOCOL.md`,
+"Post-quantum keys").
+A reader with only the classical mechanism returns `unsupported-format` for
+the new header. Existing records, device IDs and account epochs keep their
+original formats.
+
 ## Fixtures
 
 `fixtures/e2ee-vectors.c` independently constructs the framing and derivation
@@ -268,13 +314,71 @@ malformed input, and `Err(CryptoFailure)` only for a provider failure; signing
 rejects malformed keys. This mechanism authenticates bytes, not signer
 eligibility or accepted membership.
 
+## Hybrid device signatures, version 1
+
+`jazz.sign.mldsa65-ed25519` v1 uses the composite algorithm
+`id-MLDSA65-Ed25519-SHA512` (OID 1.3.6.1.5.5.7.6.48).
+Follow [RFC 10073 §§3–4, 6](https://www.rfc-editor.org/rfc/rfc10073.html)
+with the canonical record bytes as the message and the entire Jazz envelope
+header H as the application context. Both components sign the concatenation
+of the ASCII strings `CompositeAlgorithmSignatures2025` and
+`COMPSIG-MLDSA65-Ed25519-SHA512`, a single byte containing the length of H,
+H itself, and SHA-512(record). ML-DSA-65 additionally uses the second ASCII
+string as its FIPS 204 context. The writer uses deterministic ML-DSA signing
+(all-zero 32-byte signing randomness) and single-part Ed25519. Verification
+requires both signatures, with the strict Ed25519 checks of the built-in
+device signer.
+
+The public key payload is the 1952-byte ML-DSA key followed by the 32-byte
+Ed25519 key. The signature payload is the 3309-byte ML-DSA signature followed
+by the 64-byte Ed25519 signature. Both use the common envelope. Readers
+require the exact lengths. The local private key is the concatenation of
+two 32-byte component seeds in the same order. From a fresh 32-byte master
+seed, derive each using BLAKE2b-256 keyed by the master seed over the ASCII
+label `jazz.sign.mldsa65-ed25519.v1/mldsa65` or
+`jazz.sign.mldsa65-ed25519.v1/ed25519`, respectively, followed by one zero
+byte. Only these component seeds are stored. A component key is used
+exclusively for this composite.
+
+**Compatibility.** Upgraded clients allow both device signature mechanisms
+by default. New devices still use `jazz.sodium.sign` v1 as their device
+signing key and publish a composite key beside it (`E2EE_PROTOCOL.md`,
+"Post-quantum keys"). An older client, or a reader with an explicit
+Ed25519-only allow-list, returns unsupported-format for a hybrid public
+key. An allowed, correctly labelled signature with an invalid component
+fails verification. Existing keys, signatures and membership rules retain
+their original encodings.
+
+**Byte fixtures.** The master seed is the byte sequence 00 through 1f
+inclusive. The record is the ASCII string `account/epoch/membership revision`.
+The two resulting secret seeds, concatenated in hex, are
+`9b2e2883210d4de00e30ed54fba9e50dfb7a2dce2c599ce6dd0f33c3437c9b72d2cf1ba06392b23ad304c3dbb1ba24cb95b2a73450018ae2c9781538b960219e`.
+The [advertised public key](fixtures/mldsa65-ed25519-v1-public.bin) and
+[signature envelope](fixtures/mldsa65-ed25519-v1-signature.bin) contain
+the complete bytes, independently generated with Python hashlib,
+dilithium-py 1.4.0 and cryptography 41.0.7 by
+[`fixtures/mldsa65-ed25519-v1.py`](fixtures/mldsa65-ed25519-v1.py). With
+those packages installed, `python3 crates/jazz/SPEC/fixtures/mldsa65-ed25519-v1.py`
+compares its output with the committed fixtures and exits non-zero on a
+difference; given a directory, it writes the two files there instead.
+
+**RFC vector.** [`fixtures/rfc10073-mldsa65-ed25519.txt`](fixtures/rfc10073-mldsa65-ed25519.txt)
+holds the `id-MLDSA65-Ed25519-SHA512` test case of RFC 10073 Appendix E in
+hex: `pk`, `sk`, and the signatures `s` (empty context) and `sWithContext`
+(context `The lethargic, colorless dog sat beneath the energetic, stationary
+fox.`) over `The quick brown fox jumps over the lazy dog.`. The test
+`rfc10073_mldsa65_ed25519_vector` runs Jazz's construction with those
+contexts in place of H: `sk` must yield `pk`, both signatures must verify,
+and Jazz's own signatures must verify and match the RFC's deterministic
+Ed25519 components byte for byte.
+
 ## Mechanism agility
 
 Each cryptographic role is a small synchronous trait in `jazz-e2ee`
 (`jazz_e2ee::agility`): `CellCipher`, `KeyWrapper`, `KeySealer` (the KEM
 role, shaped after HPKE so a hybrid KEM such as X-Wing is a drop-in),
 `Signer`, `EqualityTagger` and `StreamCipher`. The built-in mechanisms above
-are the default implementations.
+are registered by default. Each role has one default writer.
 
 - **IDs and versions.** Every envelope names its mechanism ID and version in
   the common header. Built-in IDs live in the reserved `jazz.` namespace;

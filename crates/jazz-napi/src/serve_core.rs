@@ -295,6 +295,13 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
 /// retired Drive only if this says 1 or more, since any other core would
 /// open the stale store there.
 #[napi(js_name = "forwardSupported")]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "a JS export: napi registers it only outside test builds"
+    )
+)]
 pub fn forward_supported() -> u32 {
     jazz_server::forward::FORWARD_FORMAT
 }

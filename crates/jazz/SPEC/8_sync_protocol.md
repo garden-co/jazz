@@ -71,6 +71,7 @@ source of truth and names each invariant's tests):
 - `INV-SYNC-53`: The authority MUST NOT name a writer's own row as written (instead of shipping it) unless the commit applied unmerged over the very version the writer built on and that version is still current (§8.3); every other row ships, and a writer whose image differs from the digest asks for the row whole. A pending mark on an encrypted text column (E2EE §5.7) leaves the commit unmerged; its mark rows MUST travel in the same message as the fate.
 - `INV-SYNC-54`: An authority MUST mint its namespace when it is opened as the authority and keep it in its store. A replica that keeps another namespace than its upstream's MUST refuse that link with `AuthorityChanged`, upload nothing to it, fail its remote reads and its `Global` waits on writes still pending with that error, and keep its local rows and pending writes; only a new link tries again (§8.10).
 - `INV-SYNC-55`: A store whose file writes complete after its commits return MUST NOT tell a session a commit is in the store (`Stored`, or its own acceptance) until a persist covering that commit succeeded.
+- `INV-SYNC-56`: A relay MUST NOT pass a session an accepted `Global` fate until the position it knows its upstream through (`known`) covers where the commit landed, so a session's `Global` means a read through its relay sees the write; it passes held fates on once no later position can come (no server, stranded, another authority), and asks a link that sends none for its position, again while it lags them.
 - `INV-TX-2`, `INV-TX-11`, `INV-TX-23`: commit, seq and relay rules (ch. 3).
 - `INV-WIRE-1`, `INV-WIRE-2`: exact postcard frames and Hello version negotiation (§8.1.1).
 
@@ -159,8 +160,9 @@ Messages, with their postcard variant tags:
 | 19  | `ConnectionSettled`  | server → client | The position the whole connection is settled through (§8.4)                                                                      |
 | 20  | `Holds`              | server → client | Rows a live read holds: all with its opening, then changes (§8.4)                                                                |
 | 21  | `ReplaceHolds`       | server → client | A reopened live read's whole held set on its surviving socket, only with `FEATURE_REPLACE_HOLDS`                                 |
-| 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by `MergeRows` |
-| 23  | `MergeRows`          | server → client | `Rows` with merge annotations, and the fates they settle (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                |
+| 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by a row batch |
+| 23  | `MergeRows`          | server → client | Legacy row batch with merge annotations and fates (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                       |
+| 24  | `EncryptionStage`    | server → client | The encryption stage the authority holds, after `Welcome` and on each change (§8.1.1), only with `FEATURE_ENCRYPTION_STAGE`      |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
@@ -200,6 +202,32 @@ sent, so 120 s also bounds the slowest link a whole 2 MiB message survives
 it on every link and drops the frame before the runtime sees it. The native
 Rust transport (NAPI `remote()`, React Native) does not ask yet and has no
 silence timeout of its own.
+
+##### Rows v1
+
+Peers that negotiate `FEATURE_ROWS_V1` (`1 << 19`) can exchange a
+versioned encoding of `Rows` (postcard tag 8). Legacy `Rows` starts with
+the image count. Rows v1 starts with the reserved count `2^32 - 1`, which
+no message can reach within the wire size limit. Then come version byte
+1 and the postcard vectors for images, transaction names, merge
+annotations, fates, and history floors, in that order. A floor entry
+carries an image's zero-based index, its floor as an encoded position,
+and a boolean for a purged tombstone. The SQLite sync wire corpus pins
+the floor shape as `Rows/v1/history-floor`. A batch without merge
+annotations, fates, or floors keeps the original `Rows` encoding.
+
+A marked image carries the oldest accepted version the sender still holds
+in history for that row and branch, bounded by the image's own position.
+A purged tombstone carries its own position and discards the row's entire
+history. The receiver applies the image and floor together before settling
+accompanying fates or acknowledging progress. A relay stores the row state
+and supplies the floor when serving the row downstream.
+
+On a link missing the feature, the sender uses legacy `Rows` for ordinary
+batches and legacy `MergeRows` (tag 23) for merge annotations and fates
+when the link supports encrypted text merges. Both preserve their existing
+bytes. A truncation on a link without Rows v1 leaves the replica's
+previously cached versions intact.
 
 ##### Typed error reasons
 
@@ -247,15 +275,66 @@ In-process links (a worker and its tab, tests) carry `SyncMessage` values
 directly (`sync::duplex`); a byte link frames them with postcard
 (`WireTransportAdapter`).
 
+##### Encryption stage
+
+What an encrypting app's core accepts of classical (non-post-quantum)
+device keys travels as `EncryptionStage` (tag 24), with payload
+`jazz::protocol::EncryptionStages`, encoding `encryption-stage-v1`: the
+stage in force (`EncryptionStage`: `Accept`, `UnpublishedOnly { from }`,
+`Refuse { unpublished_from, from }`, each position an authority seq), then
+the stricter stages it was lowered from, oldest first, each with the
+newest position the authority had accepted when it lowered it
+(`through`). A row accepted at position `p` is judged under the first
+lowered stage whose `through` is at least `p`, and otherwise under the
+stage in force, so rows accepted under a stricter stage keep its rules
+after it is lowered (E2EE §2.13). It is sent behind a negotiated feature,
+`FEATURE_ENCRYPTION_STAGE` (`1 << 18`), which every build advertises: the
+rules that act on the stage live in the shared Rust E2EE client
+(`jazz-e2ee`, `jazz-e2ee-client`), which every binding that writes
+encrypted records links, and a build without it writes none. The
+authority sends it to a session whose link negotiated the feature right
+after that session's `Welcome`, and again on the first tick after its host
+changes it (the app's backend sets it through the core's
+`encryption-settings` command, which only raises it unless told to lower
+it); a relay keeps its upstream's and passes it on to its own sessions the
+same way. A host with no stored stage stores the one its backend configured
+for a core it opened in its own process, or else, for an app that has
+Jazz's E2EE system tables, stores `Accept` when it opens holding E2EE
+rows, or locks in `Refuse` on the tick that accepts its first E2EE row,
+with both cuts after that row (E2EE §2.13 "Default stage"). An authority whose host set none tells
+`Accept` (what a stage never set means), so a negotiated link always
+receives one after its `Welcome`. A relay sends what its upstream sent;
+holding none, it tells `Accept` once its upstream link was welcomed
+without the feature (an upstream that will send none, which its clients
+would read as `Accept`), and nothing before that `Welcome`. A link without the feature is never sent one and sees no new tag;
+a client never told one reads its core as `Accept`. Under `UnpublishedOnly` and `Refuse`, and under `Accept` once a
+stricter stage was stored (its host keeps the cuts), a core does not open a sync
+session over a link without the feature, and ends one already open on the
+first tick after the stage tightens, with `AuthFailed`, never retried,
+reason `PostQuantumRequired` (tag 6) and a message starting
+`post_quantum_required` (E2EE §2.13 "Older clients"). Relays serve only
+runtimes of their own build, and thin links are not sync sessions, so
+neither is affected. A replica keeps the latest it received
+(`Db::encryption_stage` for the stage in force, `Db::encryption_stages`
+with the lowered ones, and `Db::encryption_stage_version` counting changes)
+and stores it in `_jazz_meta` under `encryption_stages.v1` (the postcard
+bytes of `encryption-stage-v1`), so a replica reopened without a
+connection still writes under the stage its core last sent; a stored value
+it cannot decode reads as `Refuse` with its cuts at `u64::MAX`. A
+replica with no stage held tells one on its way from a core that predates
+it with `Db::upstream_sends_encryption_stage`: `None` before its
+connection's `Welcome`, then whether the link negotiated the feature. A client never sends one: a server refuses it as
+it does any server-sent message.
+
 ##### Encrypted text merges
 
 The frames and fields of encrypted text merges (E2EE §5.7; §8.3, §8.4) are
 behind a negotiated feature, `FEATURE_ENCRYPTED_TEXT_MERGE` (`1 << 17`). Both
 sides advertise it, and only a link that negotiated it carries them: rows of
-`__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22) and `MergeRows`
-(tag 23). Every other message keeps its bytes: `Rows` and `Image` are
-unchanged on every link, the annotations travel in `MergeRows` beside the
-images they describe, and a link without the feature sees no new tag. A
+`__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22), and row batches
+with merge metadata. Annotations and fates travel with their images in
+Rows v1, or the legacy `MergeRows` encoding (tag 23) as
+negotiated. A
 build without encrypted text merges (the gate off, as every build before
 them) never admits a schema version with an encrypted text column: its
 loaders refuse the app, and a catalogue holding such a version fails to
@@ -469,7 +548,7 @@ only if all of these hold:
    and the row stays `as_written`. An `as_written` row does not ship, so
    the commit's mark rows (and the writer's eager merge inputs, §8.4)
    travel in the same message as the fate and are installed with it, whole
-   (`INV-SYNC-10`): a `MergeRows` that carries the fate after its rows and
+   (`INV-SYNC-10`): a row batch that carries the fate after its rows and
    annotations, in the fate's place among the session's messages, applied
    as its rows and then its fates: the writer never shows or builds on the value as sent
    of a cell its own commit left pending (`INV-E2EE-MERGE-3`), and needs no
@@ -685,10 +764,10 @@ current connection's `Settled`. A node with no upstream settles locally
   same message, installed atomically with the row (§8.4.2), each as far as
   the reader may read it (R19; an inherited origin's through the head
   image, E2EE R19), and the cell's own newest mark or copy row
-  on the image's key always (admitted with the image, E2EE R19). The message is a `MergeRows`: the images,
-  and per such cell a transient annotation (§8.4.1), the derived origin. It
+  on the image's key always (admitted with the image, E2EE R19). The batch
+  carries the images and, per such cell, a transient annotation (§8.4.1), the derived origin. It
   is sync metadata only: never stored as history, never part of the version
-  digest. Rows with no marks carry nothing extra and ship as `Rows`.
+  digest. Rows without marks need no merge annotations.
   Mark and resolution rows are watched, fanned out and resumed through
   their target row's watch, as supporting rows are: a read of the target
   table carries them though it does not name `__e2ee_merge_resolutions`.
@@ -703,12 +782,19 @@ current connection's `Settled`. A node with no upstream settles locally
   themselves, bounded by the cell's unresolved marks.
 - **Merge inputs, lazy for everyone else.** A replica that lacks an input
   sends `FetchMergeInputs { table, branch, row, column, at }` (stored names,
-  the target's branch key). The server answers in a `MergeRows` message with
+  the target's branch key). The server answers with a row batch carrying
   the referenced versions and their annotations, and their mark and
   resolution rows, recursively through unresolved marks, each version under
   the row's read policy as of that version: a read of history the replica
   could already ask for, scoped to what the merge needs. A resolved mark
   needs nothing more, and a session that may read none of it gets nothing.
+  The one exception is the mark asked for: when it is resolved, its own
+  inputs ship as well (with the recursion still only through unresolved
+  marks). A replica asks for a resolved mark only when its resolution does
+  not open there, and it derives the mark instead (E2EE §5.7, "The stored
+  resolution wins"), or when a chunked resolution's chunks have not
+  arrived yet (the row is then `merge-pending` until they or the inputs
+  do).
   A mark whose cell a copy of the row on another branch key inherits, which
   the session may read (or the base row it reads through a branch view),
   is answered with its mark and resolution rows (E2EE R19, read through
@@ -731,9 +817,8 @@ client reads a new server's rows through the same lenses the server would use.
 knows its `$transactionId`. It is empty for current rows.
 
 On a link with `FEATURE_ENCRYPTED_TEXT_MERGE`, a message whose images
-have cells of an encrypted text column whose origin has a mark or a copy is
-a `MergeRows { images, merges, tx_ids, fates }`: the `Rows` fields, then
-one `MergeAnnotation { table, id, key, at, column, origin }` per such cell,
+have cells of an encrypted text column whose origin has a mark or copy
+carries one `MergeAnnotation { table, id, key, at, column, origin }` per such cell,
 naming the image by (stored table, row, branch key, seq) and the cell by
 stored column, with its origin: `Pending(key, at)` or `Resolved(key, at)`,
 the mark the cell takes its value from, or `Stored(key, at)`, the stored
@@ -1196,7 +1281,22 @@ it answers the session's reads. A baseline under the session's own pending
 writes stays until they settle. A session names a
 relay's unsettled version it built on by the commit that wrote it
 (`BuiltOn::Commit { node, tx }`). A relay stores a session's commit as its own pending
-commit, answers `Stored`, and relays the authority's `Fate` (§8.3). A relay
+commit, answers `Stored`, and relays the authority's `Fate` (§8.3). It relays
+an accepted `Global` fate only once its `known` covers the position the commit
+landed at (`INV-SYNC-56`): its sessions read through it, and it answers them at
+that position, so a session told `Global` earlier could read at a cut without
+its own write. The fate waits, with the rows that ship with it, for the
+`ConnectionSettled` that follows (normally in the same batch), and so does the
+answer to a resend of a commit it settled before a restart. Held fates outlive
+a detach. A link that delivers nothing sends no position, so a relay still
+holding fates after its tick asks the link for one, with an empty one-shot
+read, and asks again after a wait (doubling from 100 ms to 5 s, and to a
+minute once it has held them a minute, when it also logs it once) while the
+answer still lags the fates it holds (a sharded gateway's position, a
+cross-shard hold). An ask the link refuses (it cannot read that table, as with
+schema skew) carries no position: the relay asks with another table at once,
+and once the link refused every table it asks that link nothing more. A relay whose host says it has no server, that is stranded or
+whose upstream serves another authority history passes held fates on. A relay
 whose host says it has no server never numbers accepted positions: its
 sessions' commits stay pending (it answers `Stored`, and the `Fate` comes
 once a server is added and decides them), a serializable commit waits for

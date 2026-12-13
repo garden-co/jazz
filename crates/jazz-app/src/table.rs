@@ -258,6 +258,17 @@ impl<'a> Fields<'a> {
         })
     }
 
+    /// Takes the column `name`'s value as it is (a record, such as an
+    /// author).
+    pub(crate) fn take_value(&mut self, name: &str) -> Result<Value> {
+        let at = self
+            .fields
+            .iter()
+            .position(|field| field.name == name)
+            .ok_or_else(|| self.error(format!("no column {name}")))?;
+        Ok(std::mem::replace(&mut self.fields[at].value, Value::Null))
+    }
+
     /// Takes the field `name`'s value as it is: an include's rows.
     pub(crate) fn take_raw(&mut self, name: &str) -> Result<Value> {
         let field = self

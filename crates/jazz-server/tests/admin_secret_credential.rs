@@ -163,3 +163,52 @@ async fn derives_the_backend_signing_key_from_the_admin_secret() {
         assert!(!body.contains("\"key\""), "{body}");
     }
 }
+
+/// `jazz.truncateHistory`'s and `jazz.eraseRows`'s routes delete data:
+/// only the admin secret reaches them. Without it, or with the backend
+/// secret, they are refused before the request is read.
+#[tokio::test]
+async fn history_truncation_and_row_erasure_take_the_admin_secret() {
+    let server = JazzServer::builder().start().await.expect("server starts");
+    for path in ["admin/history/truncate", "admin/rows/erase"] {
+        removal_takes_the_admin_secret(&server, path).await;
+    }
+}
+
+async fn removal_takes_the_admin_secret(server: &JazzServer, path: &str) {
+    let http = jazz_server::http_client();
+    let route = format!("{}/apps/{}/{path}", server.base_url(), server.app_id());
+    let body = r#"{"table":"todos","ids":[]}"#;
+    let post = |header: Option<(&'static str, String)>| {
+        let mut request = http
+            .post(&route)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        async move { request.send().await.unwrap().status() }
+    };
+
+    assert_eq!(post(None).await, 401);
+    assert_eq!(
+        post(Some(("X-Jazz-Admin-Secret", "not-the-secret".to_owned()))).await,
+        401
+    );
+    assert_eq!(
+        post(Some((
+            "X-Jazz-Admin-Secret",
+            server.backend_secret().to_owned()
+        )))
+        .await,
+        401
+    );
+    assert_ne!(
+        post(Some((
+            "X-Jazz-Admin-Secret",
+            server.admin_secret().to_owned()
+        )))
+        .await,
+        401
+    );
+}

@@ -95,7 +95,7 @@ fn policy(case: &Case) -> PolicyExpr {
                     scope: Some("members".to_owned()),
                     column: case.column.to_owned(),
                 },
-                op: case.op.clone(),
+                op: case.op,
                 right: RelationValueRef::Literal(case.literal.clone()),
             },
         },

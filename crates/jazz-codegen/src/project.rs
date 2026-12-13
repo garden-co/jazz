@@ -509,7 +509,14 @@ mod tests {
         let enum_columns = |variants: &[&str]| json!({"detail": sealed(variants)});
         // `Ok(())`: accepted. `Err(reason)`: refused, naming notes.detail
         // and `reason` when there is one.
-        let cases: [(_, _, &[&str], &[&str], Result<(), Option<&str>>); 7] = [
+        type Case<'a> = (
+            serde_json::Value,
+            serde_json::Value,
+            &'a [&'a str],
+            &'a [&'a str],
+            Result<(), Option<&'a str>>,
+        );
+        let cases: [Case; 7] = [
             (
                 string.clone(),
                 empty.clone(),

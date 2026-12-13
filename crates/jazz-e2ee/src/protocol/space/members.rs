@@ -795,6 +795,19 @@ pub fn rotation_recipients(
     mechanism: Mechanism<'_>,
     rng: &mut dyn RandomSource,
 ) -> ProtocolResult<RotationRecipients> {
+    rotation_recipients_preferring(chain, ledger, accounts, rotator, &[mechanism], rng)
+}
+
+/// [`rotation_recipients`] sealing to each member account's first valid
+/// record of the first mechanism of `preference` it has (§2.13).
+pub fn rotation_recipients_preferring(
+    chain: &SpaceChain,
+    ledger: &SpaceLedger,
+    accounts: &AccountDirectory<'_>,
+    rotator: &str,
+    preference: &[Mechanism<'_>],
+    rng: &mut dyn RandomSource,
+) -> ProtocolResult<RotationRecipients> {
     chain.check_read(ledger, Some(accounts))?;
     let depth = chain.current_depth()?;
     let held = holders(chain, ledger, depth)?;
@@ -808,7 +821,7 @@ pub fn rotation_recipients(
             continue;
         }
         match evaluate(accounts, &account, || {
-            accounts.recipient(&account, mechanism)
+            accounts.preferred_recipient(&account, preference)
         })? {
             Err(Skipped::Unsupported(member)) => unsupported.push(member),
             Err(Skipped::Broken(member)) => broken.push(member),

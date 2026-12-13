@@ -46,6 +46,8 @@ e2ee-text-merge = ["jazz/e2ee-text-merge"]
 [dependencies]
 async-trait = "0.1"
 jazz = { workspace = true, default-features = false }
+# Verifies the post-quantum key rows `encryption-key-counts` counts.
+jazz-e2ee = { workspace = true, default-features = false }
 jazz-otel = { workspace = true, optional = true }
 axum = { optional = true, version = "0.8.9", default-features = false, features = [
   "http1",

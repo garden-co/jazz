@@ -21,7 +21,7 @@ use jazz_e2ee::protocol::error::RefusalCode;
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::protocol::space::build::{Author, deliver, recover_rotation, rotate};
 use jazz_e2ee::protocol::space::members::{
-    DELIVERY_BATCH, DeliveryChain, lacking_held, rotation_mark, rotation_recipients,
+    DELIVERY_BATCH, DeliveryChain, lacking_held, rotation_mark, rotation_recipients_preferring,
 };
 
 use super::{ATTEMPTS, Replayed, SpaceReadPurpose, SpaceWatch, offline, protocol_address};
@@ -270,6 +270,9 @@ impl E2eeClient {
             })
             .count();
         let suite = self.shared.registry.select(&self.shared.selected)?;
+        let preference = self
+            .classical_keys()
+            .sealing_preference(suite.key_seal.mechanism());
         let writer = self.space_writer(suite);
         let batch = self.delivery_batch();
         let mut written = 0;
@@ -285,8 +288,7 @@ impl E2eeClient {
                 continue;
             }
             // A member with no sealing key yet waits for a later pass.
-            let Some(recipient) =
-                directory.recipient(&member.account_id, suite.key_seal.mechanism())?
+            let Some(recipient) = directory.preferred_recipient(&member.account_id, &preference)?
             else {
                 self.tell_if_unsealable(
                     space,
@@ -659,13 +661,9 @@ impl E2eeClient {
                 return Err(crate::StoreError::Failed("listing failed for the test".into()).into());
             }
         }
-        let account = crate::account::rows::account_id_cell(&self.shared.account_id)?;
-        let query = jazz::query::Query::from(crate::account::rows::SPACE_DELIVERIES).filter(
-            jazz::query::eq(
-                jazz::query::col("recipientAccountId"),
-                jazz::query::lit(account),
-            ),
-        );
+        // Deliveries of settled versions are of held versions, which mark
+        // no space as newer: they are not read.
+        let query = self.own_deliveries()?;
         let stored = db
             .all(
                 &db.prepare_query(&query)?,
@@ -1416,12 +1414,14 @@ impl E2eeClient {
             return Err(ProtocolError::Refused(RefusalCode::RotationNeedsKey).into());
         };
         let suite = self.shared.registry.select(&self.shared.selected)?;
-        let recipients = rotation_recipients(
+        let recipients = rotation_recipients_preferring(
             &chain,
             &read.ledger,
             &directory,
             &self.shared.account_id,
-            suite.key_seal.mechanism(),
+            &self
+                .classical_keys()
+                .sealing_preference(suite.key_seal.mechanism()),
             &mut SharedRandom(&self.shared.random),
         )?;
         #[cfg(any(test, feature = "testing"))]
@@ -1563,7 +1563,10 @@ impl E2eeClient {
             // mechanism, or a contradiction) is skipped and reported, as the
             // pass and the rotation's own batch skip it: one such member
             // never fails the batch for the others (§3.4).
-            let recipient = match directory.recipient(account, suite.key_seal.mechanism()) {
+            let preference = self
+                .classical_keys()
+                .sealing_preference(suite.key_seal.mechanism());
+            let recipient = match directory.preferred_recipient(account, &preference) {
                 Ok(Some(recipient)) => recipient,
                 Ok(None) => {
                     self.tell_if_unsealable(

@@ -3,6 +3,32 @@
  * (protocol §4.3), kept beside the result the read returned.
  */
 
+/**
+ * Why a read left a row out (protocol §4.3). The ones a device recovers
+ * from by itself:
+ * - `key-pending`: the key is being fetched; the row comes back once it
+ *   arrives.
+ * - `space-pending`: the row's space isn't known on this device yet.
+ * - `merge-pending`: an encrypted text cell two devices edited at once,
+ *   whose earlier versions this device is fetching to merge them; the row
+ *   comes back once they arrive. A strict read, such as a serializable
+ *   transaction's, fails with this code instead.
+ *
+ * The others: `key-unavailable` (this device holds no key for it),
+ * `invalid-ciphertext`, `unsupported-format`, `empty-cell` and
+ * `stale-space`. A newer Jazz may add codes.
+ */
+export type UnreadableCode =
+  | "key-pending"
+  | "space-pending"
+  | "merge-pending"
+  | "key-unavailable"
+  | "invalid-ciphertext"
+  | "unsupported-format"
+  | "empty-cell"
+  | "stale-space"
+  | (string & {});
+
 /** A row a read left out because this device could not decrypt it. */
 export interface UnreadableRow {
   /** The table the row is of. */
@@ -11,14 +37,8 @@ export interface UnreadableRow {
   id: string;
   /** The first encrypted column that could not be opened. */
   column: string | null;
-  /**
-   * Why: `key-pending` (the key is being fetched; the row comes back once it
-   * arrives), `key-unavailable` (this device holds no key for it),
-   * `invalid-ciphertext`, `unsupported-format`, `empty-cell`, `stale-space`,
-   * `space-pending`, `merge-pending` (an encrypted text cell whose merge
-   * inputs are being fetched; the row comes back once they arrive).
-   */
-  code: string;
+  /** Why: see {@link UnreadableCode}. */
+  code: UnreadableCode;
 }
 
 // Bundlers can load more than one copy of jazz-tools in the same process.

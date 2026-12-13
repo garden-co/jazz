@@ -11,7 +11,7 @@ include = ["src/**"]
 
 [features]
 # Test-only hooks (a stepped settle clock); the crate's own tests enable it.
-testing = []
+testing = ["jazz-e2ee/testing"]
 # Encrypted text merges (protocol §5.7), until they ship: reads derive the
 # effective values of encrypted text cells from what Core gathers.
 e2ee-text-merge = ["jazz/e2ee-text-merge"]
@@ -42,5 +42,14 @@ jazz = { workspace = true, features = ["e2ee-client", "testing"] }
 # Lets tests wrap a built-in mechanism (`Registry::replace_key_sealer`).
 jazz-e2ee = { workspace = true, features = ["conformance"] }
 postcard = { version = "1.1", features = ["alloc"] }
+# The core's `encryption-key-counts`, over the rows these tests' accounts write.
+jazz-server = { workspace = true, default-features = false }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3.27.0"
+# Wall-clock benches (`benches/`).
+divan = { workspace = true }
+
+# Measured by CodSpeed (dev/benchmarks/codspeed-artifact.mjs).
+[[bench]]
+name = "reopen"
+harness = false

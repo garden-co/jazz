@@ -291,7 +291,7 @@ export const jazzBrowserServerLifecycle = {
   },
 };
 
-export async function stopJazzServer(): Promise<void> {
+async function stopJazzServer(): Promise<void> {
   for (const url of transportControls.keys()) await stopJazzServerTransportControl(url);
   const runningServers = [...jazzServerPromises.values()];
   jazzServerPromises.clear();
@@ -323,7 +323,7 @@ function transportControl(url: string): TransportControl {
  * an app backend (from `jazzAppUser`), it carries that user's sign-in, as the
  * browser behind it would.
  */
-export async function createJazzServerTransportControl(serverUrl: string): Promise<string> {
+async function createJazzServerTransportControl(serverUrl: string): Promise<string> {
   const control = await createTransportControl(serverUrl);
   transportControls.set(control.url, control);
   for (const runningServer of jazzServerPromises.values()) {
@@ -333,22 +333,22 @@ export async function createJazzServerTransportControl(serverUrl: string): Promi
   return control.url;
 }
 
-export function blockJazzServerTransport(url: string, direction: "both" | "inbound"): void {
+function blockJazzServerTransport(url: string, direction: "both" | "inbound"): void {
   const control = transportControl(url);
   if (direction === "inbound") control.blockInbound();
   else control.block();
 }
 
-export function unblockJazzServerTransport(url: string): void {
+function unblockJazzServerTransport(url: string): void {
   transportControl(url).unblock();
 }
 
-export function downJazzServerTransport(url: string): void {
+function downJazzServerTransport(url: string): void {
   transportControl(url).down();
 }
 
 /** Bring the transport back up in front of `serverUrl` (a restarted front). */
-export async function upJazzServerTransport(url: string, serverUrl?: string): Promise<void> {
+async function upJazzServerTransport(url: string, serverUrl?: string): Promise<void> {
   if (serverUrl) {
     for (const runningServer of jazzServerPromises.values()) {
       const front = (await runningServer.catch(() => undefined))?.front;
@@ -358,7 +358,7 @@ export async function upJazzServerTransport(url: string, serverUrl?: string): Pr
   transportControl(url).up(serverUrl);
 }
 
-export async function stopJazzServerTransportControl(url: string): Promise<void> {
+async function stopJazzServerTransportControl(url: string): Promise<void> {
   const control = transportControl(url);
   transportControls.delete(url);
   await control.stop();

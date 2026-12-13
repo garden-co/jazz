@@ -1,5 +1,7 @@
 package tools.jazz
 
+import kotlin.jvm.JvmOverloads
+
 /** Why a Jazz call failed. */
 public sealed class JazzException(message: String, public val encryptionCode: String? = null) : Exception(message) {
     /** Refused: invalid input, a permission denied, or not supported yet. */
@@ -37,6 +39,21 @@ public sealed class JazzException(message: String, public val encryptionCode: St
      */
     public class StillQueued(message: String) : JazzException(message)
 
+    /**
+     * This [Jazz] was a [JazzSession]'s client for a user who has since
+     * signed out or changed (TS's `DbReplacedError`). It never recovers:
+     * every later call fails with this too. Take the current client from
+     * [JazzSession.clients] (or [JazzSession.client]) instead.
+     */
+    public class Replaced(message: String) : JazzException(message)
+
+    /**
+     * A [JazzSession] has no client now: no one is signed in. [status] is
+     * the session's (`signed-out`, …). Follow [JazzSession.clients] to
+     * get one once someone signs in.
+     */
+    public class NoUser(public val status: String, message: String) : JazzException(message)
+
     public companion object {
         /** The exception for an error jazz-ffi reports by kind (a subscription's end). */
         public fun of(kind: String, message: String): JazzException = when (kind) {
@@ -46,6 +63,7 @@ public sealed class JazzException(message: String, public val encryptionCode: St
             "permission" -> Permission(message)
             "notSupported" -> NotSupported(message)
             "conflict" -> Conflict(message)
+            "replaced" -> Replaced(message)
             else -> Subscription(message)
         }
     }

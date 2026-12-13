@@ -17,8 +17,7 @@ use jazz_codegen::Lang;
 use jazz_codegen::project::{self, Selected};
 use serde_json::Value;
 
-#[path = "test_support.rs"]
-mod test_support;
+use super::test_support;
 
 fn app_id() -> AppId {
     AppId::from_name("migrations-create-deployment-tests")

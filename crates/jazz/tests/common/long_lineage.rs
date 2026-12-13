@@ -23,7 +23,7 @@ pub const RENAME_EVERY: usize = 7;
 /// nullable.
 type Columns = Vec<(String, ColumnType, bool)>;
 
-fn build(tables: &[Columns]) -> JazzSchema {
+fn source(tables: &[Columns]) -> jazz::tools::Schema {
     let mut builder = SchemaBuilder::new();
     for (t, columns) in tables.iter().enumerate() {
         let mut table = TableSchemaBuilder::new(&table_name(t));
@@ -36,16 +36,22 @@ fn build(tables: &[Columns]) -> JazzSchema {
         }
         builder = builder.table(table.policies(allow_all_policies()));
     }
-    compile_schema(&builder.build())
+    builder.build()
 }
 
 pub fn table_name(t: usize) -> String {
     format!("table_{t:02}")
 }
 
-/// Every version, oldest first (`MIGRATIONS + 1` of them), and the lens
-/// into each one after the first.
-pub fn lineage() -> (Vec<JazzSchema>, Vec<MigrationLens>) {
+/// One migration of the history: the table it changes and how.
+pub enum Change {
+    Add(String),
+    Rename { from: String, to: String },
+}
+
+/// Every version's source schema, oldest first (`MIGRATIONS + 1` of them),
+/// and the change (table, what) into each one after the first.
+pub fn history() -> (Vec<jazz::tools::Schema>, Vec<(String, Change)>) {
     let types = [
         ColumnType::Text,
         ColumnType::Integer,
@@ -61,42 +67,58 @@ pub fn lineage() -> (Vec<JazzSchema>, Vec<MigrationLens>) {
                 .collect()
         })
         .collect();
-    let mut schemas = vec![build(&tables)];
-    let mut lenses = Vec::new();
+    let mut schemas = vec![source(&tables)];
+    let mut changes = Vec::new();
     for m in 0..MIGRATIONS {
         // Spread the changes over the tables, a prime stride apart.
         let t = (m * 37) % TABLES;
-        let op = if m % RENAME_EVERY == RENAME_EVERY - 1 {
+        let change = if m % RENAME_EVERY == RENAME_EVERY - 1 {
             let column = &mut tables[t][0].0;
             let from = column.clone();
             *column = format!("{from}_r{m}");
-            LensOp::RenameColumn {
+            Change::Rename {
                 from,
                 to: column.clone(),
             }
         } else {
             let column = format!("added_{m}");
             tables[t].push((column.clone(), ColumnType::Text, true));
-            LensOp::AddColumn {
-                column,
-                default: Value::Nullable(None),
-            }
+            Change::Add(column)
         };
-        let next = build(&tables);
-        lenses.push(
+        changes.push((table_name(t), change));
+        schemas.push(source(&tables));
+    }
+    (schemas, changes)
+}
+
+/// Every version, oldest first (`MIGRATIONS + 1` of them), and the lens
+/// into each one after the first.
+pub fn lineage() -> (Vec<JazzSchema>, Vec<MigrationLens>) {
+    let (sources, changes) = history();
+    let schemas: Vec<JazzSchema> = sources.iter().map(compile_schema).collect();
+    let lenses = changes
+        .into_iter()
+        .enumerate()
+        .map(|(m, (table, change))| {
+            let op = match change {
+                Change::Add(column) => LensOp::AddColumn {
+                    column,
+                    default: Value::Nullable(None),
+                },
+                Change::Rename { from, to } => LensOp::RenameColumn { from, to },
+            };
             MigrationLens::new(
-                schemas.last().unwrap().version_id(),
-                next.version_id(),
+                schemas[m].version_id(),
+                schemas[m + 1].version_id(),
                 vec![TableLens {
-                    source_table: table_name(t),
-                    target_table: table_name(t),
+                    source_table: table.clone(),
+                    target_table: table,
                     ops: vec![op],
                 }],
             )
-            .expect("valid lens"),
-        );
-        schemas.push(next);
-    }
+            .expect("valid lens")
+        })
+        .collect();
     (schemas, lenses)
 }
 

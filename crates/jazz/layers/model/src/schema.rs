@@ -6,17 +6,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
+#[cfg(test)]
+use jazz_types::column_schema::IntegerKeyType;
 use jazz_types::column_schema::{
-    ColumnType as StorageColumnType, IndexSchema as StorageIndexSchema, IntegerKeyType, PrimaryKey,
+    ColumnType as StorageColumnType, IndexSchema as StorageIndexSchema, PrimaryKey,
     PrimaryKeyColumn, TableSchema as StorageTableSchema,
 };
 use jazz_types::records::{
-    EnumCase, EnumSchema, RecordDescriptor, ScalarEnumSchema, SystemVariantRegistry, Value,
-    ValueType,
+    RecordDescriptor, ScalarEnumSchema, SystemVariantRegistry, Value, ValueType,
 };
 
 use crate::ids::SchemaVersionId;
-use crate::model::branch::{BranchColumnValue, BranchKey, BranchSelector};
+
 pub use crate::model::public_schema::HistoryRetention;
 use crate::model::public_schema::Schema as PublicSchema;
 use crate::query::Query;
@@ -31,19 +32,8 @@ pub mod history;
 pub mod magic;
 
 /// Namespace used for schema-version UUIDv5 ids.
-pub const SCHEMA_VERSION_NAMESPACE: uuid::Uuid =
-    uuid::uuid!("61b9ef21-3195-50e8-87fc-2aa83a6f74e3");
+const SCHEMA_VERSION_NAMESPACE: uuid::Uuid = uuid::uuid!("61b9ef21-3195-50e8-87fc-2aa83a6f74e3");
 
-/// Collision-checked directory from a fixed policy-binding digest to its full
-/// authority identity. Result-store keys remain bounded without reducing the
-/// runtime policy boundary to a hash-only identity.
-pub const AUTHORITY_POLICY_BINDINGS_STORE: &str = "jazz_authority_policy_bindings";
-/// Per-subscription watermark ("Q at W") v1: the settled seq and supporting
-/// revision of a row-local view, so a reopened receiver can ask Core for only
-/// the rows that moved. The held set is rebuilt from synced local rows.
-pub const SUBSCRIPTION_WATERMARKS_STORE: &str = "jazz_subscription_watermarks_v1";
-/// Versioned local current-row availability and ordering receipts.
-pub const LOCAL_ROW_AVAILABILITY_STORE: &str = "jazz_local_row_availability_v1";
 /// The dictionary that every stored author column is interned into:
 /// transaction records' `made_by` and the row images'
 /// `created_by`/`updated_by` store a node-local code, while
@@ -56,18 +46,9 @@ pub const AUTHORS_DICTIONARY: &str = "authors";
 /// [`AUTHORS_DICTIONARY`].
 ///
 /// [`RowAuthor`]: crate::ids::RowAuthor
-pub fn interned_author_type() -> ValueType {
+fn interned_author_type() -> ValueType {
     ValueType::interned(AUTHORS_DICTIONARY, crate::ids::RowAuthor::value_type())
 }
-
-/// The fate authority's superseded-writes markers (SPEC 4 §4.6): per row
-/// (keyed by physical table id, which a table rename keeps) and writer node,
-/// the newest transaction time of that node's writes to the row that Core
-/// passed over when it decided a later write of the node chained on a
-/// predecessor it holds no decision for (unknown, or stored Pending). A write
-/// of that node at or before the time arriving afterwards is late
-/// (`INV-HIST-23`).
-pub const SUPERSEDED_WRITES_STORE: &str = "jazz_superseded_writes_v1";
 
 /// The reserved name prefix of system tables: catalogue tables whose
 /// definitions and policies come from Jazz, not from the application.
@@ -131,7 +112,7 @@ pub const ACCOUNT_ROOTS_TABLE: &str = "__e2ee_account_roots";
 pub struct JazzSchema {
     public_schema: PublicSchema,
     runtime: RuntimeSchema,
-    /// [`RuntimeSchema::version_id`] and [`RuntimeSchema::compatibility_id`]
+    /// `RuntimeSchema::version_id` and `RuntimeSchema::compatibility_id`
     /// of `runtime`, each computed once: both hash the whole schema, and
     /// walking an app's migrations asks for them over and over. Only this
     /// type's methods mutate `runtime`, and each one that can change it
@@ -161,11 +142,6 @@ impl PartialEq for JazzSchema {
 }
 
 impl JazzSchema {
-    /// Construct an empty source-backed schema.
-    pub fn empty() -> Self {
-        Self::new(&PublicSchema::new()).expect("empty public schema always compiles")
-    }
-
     /// Compile a developer-authored public schema and retain its durable source.
     pub fn new(schema: &PublicSchema) -> Result<Self, SchemaConversionError> {
         crate::model::public_schema_convert::convert_public_schema(schema)
@@ -185,53 +161,6 @@ impl JazzSchema {
         schema
     }
 
-    /// Original lineage records may retain defaults, indexes and grants that a
-    /// later deployment refreshed without changing the runtime version.
-    #[doc(hidden)]
-    pub fn has_same_lineage_structure(&self, other: &Self) -> bool {
-        let normalize = |schema: &Self| {
-            let mut runtime = schema.runtime.clone();
-            for table in &mut runtime.tables {
-                table.read_policy = None;
-                table.write_policies = Default::default();
-                table.indexed_columns.clear();
-                for column in &mut table.columns {
-                    if !table.branch_by.contains(&column.name) {
-                        column.default = None;
-                    }
-                }
-            }
-            runtime
-        };
-        normalize(self) == normalize(other)
-    }
-
-    /// Refresh non-identity metadata while retaining the selected grants.
-    pub fn with_permissions_from(&self, selected: &Self) -> Self {
-        assert_eq!(self.version_id(), selected.version_id());
-        let mut schema = self.clone();
-        schema.ids = SchemaIds::default();
-        for (name, table) in &mut schema.public_schema {
-            table.policies = selected
-                .public_schema
-                .get(name)
-                .expect("same schema tables")
-                .policies
-                .clone();
-        }
-        for table in &mut schema.runtime.tables {
-            let selected = selected
-                .runtime
-                .tables
-                .iter()
-                .find(|other| other.name == table.name)
-                .expect("same schema tables");
-            table.read_policy = selected.read_policy.clone();
-            table.write_policies = selected.write_policies.clone();
-        }
-        schema
-    }
-
     /// Return the developer-authored public schema retained for persistence.
     pub fn public_schema(&self) -> &PublicSchema {
         &self.public_schema
@@ -243,7 +172,7 @@ impl JazzSchema {
     }
 
     #[doc(hidden)]
-    pub fn from_runtime(public_schema: PublicSchema, runtime: RuntimeSchema) -> Self {
+    pub(crate) fn from_runtime(public_schema: PublicSchema, runtime: RuntimeSchema) -> Self {
         Self {
             public_schema,
             runtime,
@@ -256,12 +185,12 @@ impl JazzSchema {
         &self.runtime
     }
 
-    /// [`RuntimeSchema::version_id`], computed once per schema.
+    /// `RuntimeSchema::version_id`, computed once per schema.
     pub fn version_id(&self) -> SchemaVersionId {
         *self.ids.version.get_or_init(|| self.runtime.version_id())
     }
 
-    /// [`RuntimeSchema::compatibility_id`], computed once per schema.
+    /// `RuntimeSchema::compatibility_id`, computed once per schema.
     pub fn compatibility_id(&self) -> SchemaVersionId {
         *self
             .ids
@@ -278,14 +207,14 @@ impl JazzSchema {
 
     #[cfg(test)]
     #[doc(hidden)]
-    pub fn into_runtime(self) -> RuntimeSchema {
+    pub(crate) fn into_runtime(self) -> RuntimeSchema {
         self.runtime
     }
 
     /// Construct a compiled schema for internal engine tests whose tables
     /// already declare their branch columns.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn new_with_branch_columns(tables: impl IntoIterator<Item = TableSchema>) -> Self {
+    #[cfg(test)]
+    fn new_with_branch_columns(tables: impl IntoIterator<Item = TableSchema>) -> Self {
         Self::from_runtime(PublicSchema::new(), RuntimeSchema::new(tables))
     }
 }
@@ -314,162 +243,15 @@ impl PartialEq for RuntimeSchema {
 
 impl RuntimeSchema {
     /// Construct a compiled schema from already-lowered application tables.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn new(tables: impl IntoIterator<Item = TableSchema>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(tables: impl IntoIterator<Item = TableSchema>) -> Self {
         Self {
             tables: tables.into_iter().collect(),
         }
         .validated()
     }
 
-    /// Project a named selector onto one table and validate its exact branch key.
-    pub fn project_branch_selector(
-        &self,
-        table: &TableSchema,
-        selector: &BranchSelector,
-    ) -> Result<(BranchKey, BTreeMap<String, Value>), String> {
-        if selector.values.len() != table.branch_by.len() {
-            return Err(format!(
-                "branch selector for {} must provide exactly {} values",
-                table.name,
-                table.branch_by.len()
-            ));
-        }
-        let mut values = Vec::with_capacity(table.branch_by.len());
-        let mut cells = BTreeMap::new();
-        for column_name in &table.branch_by {
-            let column = table
-                .columns
-                .iter()
-                .find(|column| &column.name == column_name)
-                .ok_or_else(|| {
-                    format!("unknown branch column {column_name:?} on {}", table.name)
-                })?;
-            let encoded = selector
-                .values
-                .get(column_name)
-                .ok_or_else(|| format!("missing branch column {column_name}"))?;
-            let value = encoded
-                .decode()
-                .map_err(|_| format!("invalid branch column {column_name} encoding"))?;
-            RecordDescriptor::new([("value", column.column_type.clone())])
-                .create(std::slice::from_ref(&value))
-                .map_err(|_| format!("invalid branch column {column_name} value"))?;
-            let encoded = BranchColumnValue::encode_typed(&value, &column.column_type)
-                .map_err(|_| format!("invalid branch column {column_name} value"))?;
-            values.push((column_name.clone(), encoded));
-            cells.insert(column_name.clone(), value);
-        }
-        values.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok((BranchKey { values }, cells))
-    }
-
-    /// Validate a schema-wide view selector, then project it onto one table's subset.
-    pub fn project_branch_view_selector(
-        &self,
-        table: &TableSchema,
-        selector: &BranchSelector,
-    ) -> Result<(BranchKey, BTreeMap<String, Value>), String> {
-        let schema_branch_columns = self
-            .tables
-            .iter()
-            .flat_map(|table| table.branch_by.iter().cloned())
-            .collect::<BTreeSet<_>>();
-        if selector.values.keys().cloned().collect::<BTreeSet<_>>() != schema_branch_columns {
-            return Err(
-                "branch view selector must provide every schema branch column exactly once"
-                    .to_owned(),
-            );
-        }
-        let projected = BranchSelector {
-            values: table
-                .branch_by
-                .iter()
-                .map(|column| (column.clone(), selector.values[column].clone()))
-                .collect(),
-        };
-        self.project_branch_selector(table, &projected)
-    }
-
-    /// Validate an authored table-local branch key without applying migration
-    /// defaults. Wire versions must carry the exact key declared by their own
-    /// schema: accepting a short or non-canonical spelling here would let a
-    /// peer change the physical branch coordinate independently of row cells.
-    pub fn validate_authored_branch_key(
-        &self,
-        table: &TableSchema,
-        key: &BranchKey,
-    ) -> Result<BTreeMap<String, Value>, String> {
-        Self::validate_branch_key_for_table(table, key)
-    }
-
-    /// Decode one persisted branch coordinate using the table that owns it.
-    ///
-    /// The binary envelope is only self-describing enough to reject malformed
-    /// bytes. The table's branch declaration is the authority for component
-    /// names, scalar types, and stable-enum domains, so recovery must perform
-    /// this second validation before a physical coordinate can influence a
-    /// query or cache.
-    pub fn decode_persisted_branch_key(
-        table: &TableSchema,
-        bytes: &[u8],
-    ) -> Result<BranchKey, String> {
-        let key = BranchKey::from_canonical_bytes(bytes)
-            .map_err(|_| format!("invalid persisted branch key for {}", table.name))?;
-        Self::validate_branch_key_for_table(table, &key)?;
-        Ok(key)
-    }
-
-    /// Validate an exact branch coordinate against its owning table
-    /// declaration. Shared by admission and persisted-state recovery so their
-    /// type/domain rules cannot drift.
-    pub fn validate_branch_key_for_table(
-        table: &TableSchema,
-        key: &BranchKey,
-    ) -> Result<BTreeMap<String, Value>, String> {
-        let mut bindings = table.branch_by.iter().collect::<Vec<_>>();
-        bindings.sort();
-        if key.values.len() != bindings.len() {
-            return Err(format!(
-                "branch key for {} must contain exactly {} values",
-                table.name,
-                bindings.len()
-            ));
-        }
-
-        let mut cells = BTreeMap::new();
-        for (column_name, (actual_name, encoded)) in bindings.into_iter().zip(&key.values) {
-            if actual_name != column_name {
-                return Err(format!(
-                    "branch key for {} is not in canonical column order",
-                    table.name
-                ));
-            }
-            let column = table
-                .columns
-                .iter()
-                .find(|column| column.name == *column_name)
-                .ok_or_else(|| format!("unknown branch column on {}", table.name))?;
-            let value = encoded
-                .decode_as(&column.column_type)
-                .map_err(|_| format!("invalid branch column {column_name} encoding"))?;
-            if BranchColumnValue::encode_typed(&value, &column.column_type)
-                .map_err(|_| format!("invalid branch column {column_name} value"))?
-                != *encoded
-            {
-                return Err(format!(
-                    "non-canonical branch column {column_name} encoding"
-                ));
-            }
-            RecordDescriptor::new([("value", column.column_type.clone())])
-                .create(std::slice::from_ref(&value))
-                .map_err(|_| format!("invalid branch column {column_name} value"))?;
-            cells.insert(column_name.clone(), value);
-        }
-        Ok(cells)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     fn validated(self) -> Self {
         let mut branch_column_types = BTreeMap::new();
         for table in &self.tables {
@@ -588,12 +370,12 @@ impl RuntimeSchema {
     }
 
     /// Return the canonical byte encoding used to address this schema version.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
+    fn canonical_bytes(&self) -> Vec<u8> {
         canonical_schema_bytes(self)
     }
 
     /// Return the content-addressed id for this schema.
-    pub fn version_id(&self) -> SchemaVersionId {
+    pub(crate) fn version_id(&self) -> SchemaVersionId {
         #[cfg(any(test, feature = "testing"))]
         SCHEMA_HASHES.with(|count| count.set(count.get() + 1));
         SchemaVersionId(uuid::Uuid::new_v5(
@@ -607,7 +389,7 @@ impl RuntimeSchema {
     /// strategies and indexes. Deployment connects such versions with an
     /// empty lens; stored names derived from this id agree across them,
     /// whichever of them a store admits first.
-    pub fn compatibility_id(&self) -> SchemaVersionId {
+    fn compatibility_id(&self) -> SchemaVersionId {
         #[cfg(any(test, feature = "testing"))]
         SCHEMA_HASHES.with(|count| count.set(count.get() + 1));
         let mut schema = Self {
@@ -632,7 +414,7 @@ thread_local! {
 }
 
 /// Tests: how many times this thread has hashed a whole schema for its
-/// [`RuntimeSchema::version_id`] or [`RuntimeSchema::compatibility_id`].
+/// `RuntimeSchema::version_id` or `RuntimeSchema::compatibility_id`.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn schema_hashes_for_testing() -> u64 {
@@ -676,7 +458,7 @@ impl MergeStrategy {
 
 pub use jazz_text::TextFormat;
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 fn is_counter_column_type(column_type: &StorageColumnType) -> bool {
     matches!(
         column_type,
@@ -690,7 +472,7 @@ fn is_counter_column_type(column_type: &StorageColumnType) -> bool {
 }
 
 /// A string column, optional or not: a NULL merges as an empty base.
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 fn is_text_column_type(column_type: &StorageColumnType) -> bool {
     match column_type {
         StorageColumnType::Nullable(inner) => matches!(**inner, StorageColumnType::String),
@@ -698,7 +480,7 @@ fn is_text_column_type(column_type: &StorageColumnType) -> bool {
     }
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 fn is_gset_column_type(column_type: &StorageColumnType) -> bool {
     matches!(column_type, StorageColumnType::Array(_))
 }
@@ -826,30 +608,6 @@ impl ColumnSchema {
             enum_variants: None,
         }
     }
-
-    /// Attach a literal insert default to this column.
-    pub fn with_default(mut self, value: Value) -> Self {
-        self.default = Some(value);
-        self
-    }
-
-    /// Whether this is a nullable JSON column. Its published storage type is
-    /// the bare `StoredScalar(Json)`: one nullable slot records presence, and
-    /// there is no separate slot for the column's own nullability.
-    pub fn is_nullable_json(&self) -> bool {
-        self.large_value_kind == LargeValueSemanticKind::Json
-            && matches!(self.column_type, StorageColumnType::Nullable(_))
-    }
-
-    /// Lower a newly authored logical cell to its storage value without
-    /// changing the published JSON descriptor. A present nullable JSON value
-    /// is stored bare; SQL NULL is left to the caller's validation (#2733).
-    pub fn storage_value(&self, value: Value) -> Value {
-        match value {
-            Value::Nullable(Some(value)) if self.is_nullable_json() => *value,
-            value => value,
-        }
-    }
 }
 
 fn contains_internal_storage_type(column_type: &StorageColumnType) -> bool {
@@ -887,7 +645,7 @@ fn large_value_kind_for_type(column_type: &StorageColumnType) -> LargeValueSeman
 /// Storage descriptors are schema-derived. JSON remains string-shaped to
 /// callers and operators, but its internal cell codec is distinct so a large
 /// JSON descriptor cannot be mistaken for text.
-pub fn storage_column_type(column: &ColumnSchema) -> StorageColumnType {
+fn storage_column_type(column: &ColumnSchema) -> StorageColumnType {
     match column.large_value_kind {
         LargeValueSemanticKind::Json => jazz_types::large_values::physical_storage_value_type(
             jazz_types::large_values::LargeValueKind::Json,
@@ -913,21 +671,22 @@ impl From<jazz_types::column_schema::ColumnSchema> for ColumnSchema {
 pub struct WritePolicies {
     /// Policy evaluated against the inserted row.
     #[serde(default)]
-    pub insert_check: Option<Query>,
+    pub(crate) insert_check: Option<Query>,
     /// Policy evaluated against the row before an update.
     #[serde(default)]
-    pub update_using: Option<Query>,
+    pub(crate) update_using: Option<Query>,
     /// Policy evaluated against the row after an update.
     #[serde(default)]
-    pub update_check: Option<Query>,
+    pub(crate) update_check: Option<Query>,
     /// Policy evaluated against the row being deleted.
     #[serde(default)]
-    pub delete_using: Option<Query>,
+    pub(crate) delete_using: Option<Query>,
 }
 
 impl WritePolicies {
     /// Build operation-specific clauses from the legacy single write policy.
-    pub fn legacy(policy: Option<Query>) -> Self {
+    #[cfg(test)]
+    fn legacy(policy: Option<Query>) -> Self {
         Self {
             insert_check: policy.clone(),
             update_using: policy.clone(),
@@ -937,7 +696,7 @@ impl WritePolicies {
     }
 
     /// Iterate over every present operation-specific clause.
-    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &Query)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'static str, &Query)> {
         [
             ("insert_check", self.insert_check.as_ref()),
             ("update_using", self.update_using.as_ref()),
@@ -946,23 +705,6 @@ impl WritePolicies {
         ]
         .into_iter()
         .filter_map(|(label, policy)| policy.map(|policy| (label, policy)))
-    }
-
-    /// Return one representative policy for coarse subscription scoping.
-    pub fn any(&self) -> Option<Query> {
-        self.insert_check
-            .clone()
-            .or_else(|| self.update_check.clone())
-            .or_else(|| self.update_using.clone())
-            .or_else(|| self.delete_using.clone())
-    }
-
-    /// Whether this table declares any write authorization clause.
-    pub fn has_any(&self) -> bool {
-        self.insert_check.is_some()
-            || self.update_using.is_some()
-            || self.update_check.is_some()
-            || self.delete_using.is_some()
     }
 }
 
@@ -1027,21 +769,16 @@ impl TableSchema {
         }
     }
 
-    /// Whether this table declares any explicit authorization grants.
-    /// Absence is not an authorization bypass: ordinary user operations deny.
-    pub fn has_any_policy(&self) -> bool {
-        self.read_policy.is_some() || self.write_policies.has_any()
-    }
-
     /// Add an ordinary application column to this table's branch key.
-    pub fn with_branch_column(mut self, column: impl Into<String>) -> Self {
+    #[cfg(test)]
+    fn with_branch_column(mut self, column: impl Into<String>) -> Self {
         self.branch_by.push(column.into());
         self
     }
 
     /// Mark a user column as referencing another Jazz table.
     #[cfg(test)]
-    pub fn with_reference(
+    pub(crate) fn with_reference(
         mut self,
         column: impl Into<String>,
         target_table: impl Into<String>,
@@ -1051,8 +788,8 @@ impl TableSchema {
     }
 
     /// Set a user column's merge strategy.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn with_column_merge_strategy(
+    #[cfg(test)]
+    fn with_column_merge_strategy(
         mut self,
         column: impl Into<String>,
         strategy: MergeStrategy,
@@ -1062,7 +799,7 @@ impl TableSchema {
     }
 
     /// Return the merge strategy for a user column.
-    pub fn merge_strategy(&self, column: &str) -> MergeStrategy {
+    pub(crate) fn merge_strategy(&self, column: &str) -> MergeStrategy {
         self.merge_strategies
             .get(column)
             .copied()
@@ -1079,59 +816,26 @@ impl TableSchema {
     }
 
     /// Set the table read policy.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn with_read_policy(mut self, read_policy: impl Into<Option<Query>>) -> Self {
+    #[cfg(test)]
+    fn with_read_policy(mut self, read_policy: impl Into<Option<Query>>) -> Self {
         self.read_policy = read_policy.into();
         self
     }
 
     /// Set the table write policy.
     #[cfg(test)]
-    pub fn with_write_policy(mut self, write_policy: impl Into<Option<Query>>) -> Self {
+    fn with_write_policy(mut self, write_policy: impl Into<Option<Query>>) -> Self {
         self.write_policies = WritePolicies::legacy(write_policy.into());
         self
     }
 
-    /// Set operation-specific write policies.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn with_write_policies(mut self, write_policies: WritePolicies) -> Self {
-        self.write_policies = write_policies;
-        self
-    }
-
-    /// Return the storage table for rejected versions of this application table.
-    pub fn rejected_versions_storage_table(&self) -> StorageTableSchema {
-        let mut columns = vec![
-            column("tx_time", StorageColumnType::U64),
-            column("tx_node_id", StorageColumnType::U64),
-            column("row_uuid", StorageColumnType::Uuid),
-            column("_deletion", deletion_column().nullable()),
-        ];
-        columns.extend(self.columns.iter().map(|user_column| {
-            column(
-                app_storage_column_name(&user_column.name),
-                storage_column_type(user_column).nullable(),
-            )
-        }));
-        StorageTableSchema::new(format!("jazz_{}_rejected_versions", self.name), columns)
-            .with_primary_key(PrimaryKey::composite([
-                PrimaryKeyColumn::integer("tx_time", IntegerKeyType::U64),
-                PrimaryKeyColumn::integer("tx_node_id", IntegerKeyType::U64),
-                PrimaryKeyColumn::uuid("row_uuid"),
-            ]))
-    }
-
     /// Return the storage history table for this application table.
-    pub fn history_storage_table(&self) -> StorageTableSchema {
+    #[cfg(test)]
+    pub(crate) fn history_storage_table(&self) -> StorageTableSchema {
         self.history_storage_table_named(format!("jazz_{}_history", self.name))
     }
 
-    /// Alias kept at the codec boundary to make the physical interpretation
-    /// explicit at call sites.
-    pub fn authored_history_storage_table(&self) -> StorageTableSchema {
-        self.history_storage_table()
-    }
-
+    #[cfg(test)]
     fn history_storage_table_named(&self, name: String) -> StorageTableSchema {
         let mut columns = vec![
             column("branch_key", StorageColumnType::Bytes),
@@ -1250,43 +954,8 @@ impl TableSchema {
         ))
     }
 
-    /// Return the ahead-of-global candidate table (local pending rows).
-    pub fn ahead_current_storage_table(&self) -> StorageTableSchema {
-        let mut content_columns = vec![
-            column("branch_key", StorageColumnType::Bytes),
-            column("row_uuid", StorageColumnType::Uuid),
-            column("tx_time", StorageColumnType::U64),
-            column("tx_node_id", StorageColumnType::U64),
-            column("schema_version", StorageColumnType::U64),
-            column("created_by", interned_author_type()),
-            column("created_at", StorageColumnType::U64),
-            column("updated_by", interned_author_type()),
-            column("updated_at", StorageColumnType::U64),
-            column("global_time", StorageColumnType::U64.nullable()),
-            column("_deletion", deletion_column().nullable()),
-        ];
-        content_columns.extend(self.columns.iter().map(|user_column| {
-            column(
-                app_storage_column_name(&user_column.name),
-                storage_column_type(user_column).nullable(),
-            )
-        }));
-        content_columns.push(column(
-            "authored_columns",
-            StorageColumnType::U64.array_of().nullable(),
-        ));
-        StorageTableSchema::new(format!("jazz_{}_ahead_current", self.name), content_columns)
-            // One overlay row per row: the newest pending local image.
-            .with_primary_key(PrimaryKey::composite([
-                PrimaryKeyColumn::bytes("branch_key"),
-                PrimaryKeyColumn::uuid("row_uuid"),
-            ]))
-        // No transaction index: an overlay row is found through the history
-        // rows its pending transaction lists in `jazz_tx_touched_rows`.
-    }
-
     /// Columns available for constrained global-current reads.
-    pub fn global_current_indexed_columns(&self) -> BTreeSet<String> {
+    fn global_current_indexed_columns(&self) -> BTreeSet<String> {
         self.references
             .keys()
             .cloned()
@@ -1326,40 +995,16 @@ impl TableSchema {
     }
 }
 
-/// Value of a subscription watermark record v1 (format byte `1`).
-#[doc(hidden)]
-pub fn subscription_watermark_value_descriptor() -> RecordDescriptor {
-    RecordDescriptor::new([
-        ("format_v1", ValueType::U8),
-        ("settled_through", ValueType::U64),
-        ("supporting_revision", ValueType::Bytes),
-    ])
-}
-
 /// Policy-shape constructors.
 #[cfg(test)]
-pub struct Policy;
+struct Policy;
 
 #[cfg(test)]
 impl Policy {
     /// Owner-only policy equivalent to `column == claim("user")`.
-    pub fn owner_only(table: impl Into<String>, column: impl Into<String>) -> Option<Query> {
+    fn owner_only(table: impl Into<String>, column: impl Into<String>) -> Option<Query> {
         Some(Query::from(table).filter(eq(col(column), claim("user"))))
     }
-}
-
-fn storage_enum(name: &str, variants: &[&str]) -> StorageColumnType {
-    StorageColumnType::EnumTag(
-        ScalarEnumSchema::new(name, variants.iter().copied()).expect("valid enum schema"),
-    )
-}
-
-fn tx_kind_column() -> StorageColumnType {
-    storage_enum("jazz_tx_kind", &["mergeable", "exclusive"])
-}
-
-fn fate_column() -> StorageColumnType {
-    storage_enum("jazz_fate", &["pending", "accepted", "rejected"])
 }
 
 fn deletion_column() -> StorageColumnType {
@@ -1370,31 +1015,27 @@ fn deletion_column() -> StorageColumnType {
     )
 }
 
-fn rejection_reason_column() -> StorageColumnType {
-    crate::tx::RejectionReason::storage_value_type()
-}
-
-fn durability_column() -> StorageColumnType {
-    storage_enum("jazz_durability", &["none", "local", "global"])
-}
-
 /// History field holding a write's accepted seq (0 while unfated).
 #[doc(hidden)]
-pub const SEQ_FIELD: &str = "seq";
+#[cfg(test)]
+const SEQ_FIELD: &str = "seq";
 
 /// History field holding the settled seq of a write's base (SPEC 4 §4.6).
 #[doc(hidden)]
-pub const BASE_SEQ_FIELD: &str = "base_seq";
+#[cfg(test)]
+const BASE_SEQ_FIELD: &str = "base_seq";
 
 /// History field holding the pending predecessor of a write's base.
 #[doc(hidden)]
-pub const BASE_PENDING_FIELD: &str = "base_pending";
+#[cfg(test)]
+const BASE_PENDING_FIELD: &str = "base_pending";
 
 /// Physical type of the history `base_pending` field: a nullable record of the
 /// predecessor's `(time, node)`. A record is variable-width, so the common
 /// null costs a null byte and an offset instead of a reserved 25-byte tuple.
 #[doc(hidden)]
-pub fn history_base_pending_storage_type() -> StorageColumnType {
+#[cfg(test)]
+fn history_base_pending_storage_type() -> StorageColumnType {
     StorageColumnType::Record(Box::new(RecordDescriptor::new([
         ("time", StorageColumnType::U64),
         ("node", StorageColumnType::Uuid),
@@ -1406,7 +1047,8 @@ pub fn history_base_pending_storage_type() -> StorageColumnType {
 /// (least significant first) belongs to the table's `i`-th counter column in
 /// schema order. Empty when no op is negative, and on every settled image.
 #[doc(hidden)]
-pub const COUNTER_SIGNS_FIELD: &str = "counter_signs";
+#[cfg(test)]
+const COUNTER_SIGNS_FIELD: &str = "counter_signs";
 
 fn column(
     name: impl Into<String>,
@@ -1420,16 +1062,16 @@ fn column(
 pub const APP_COLUMN_PREFIX: &str = "_app_";
 
 #[doc(hidden)]
-pub fn app_storage_column_name(column: &str) -> String {
+fn app_storage_column_name(column: &str) -> String {
     format!("{APP_COLUMN_PREFIX}{column}")
 }
 
 /// Index on global current ordered by each row's latest accepted seq.
 #[doc(hidden)]
-pub const GLOBAL_CURRENT_BY_SEQ_INDEX: &str = "by_seq";
+const GLOBAL_CURRENT_BY_SEQ_INDEX: &str = "by_seq";
 
 #[doc(hidden)]
-pub fn global_current_index_name(column: &str) -> String {
+fn global_current_index_name(column: &str) -> String {
     format!("by_app_{column}")
 }
 
@@ -1440,7 +1082,7 @@ pub fn global_current_index_name(column: &str) -> String {
 /// `composite_5_owner_4_rank` would otherwise collide with the `(owner, rank)`
 /// index. `by_composite_` is a prefix no single-column name can produce, and
 /// the `<len>_<name>` segments keep distinct column lists distinct.
-pub fn global_current_composite_index_name(columns: &[String]) -> String {
+fn global_current_composite_index_name(columns: &[String]) -> String {
     format!(
         "by_composite_{}",
         columns
@@ -1449,246 +1091,6 @@ pub fn global_current_composite_index_name(columns: &[String]) -> String {
             .collect::<Vec<_>>()
             .join("_")
     )
-}
-
-/// `jazz_transactions` (`jazz.tx-record.v2`): the permanent record of one
-/// transaction, keyed `(time, node_id)`. It holds only what every node needs
-/// for as long as it keeps the transaction: its identity, kind, author,
-/// cardinality, fate, seq and durability. Everything else lives beside it
-/// (SPEC 2 §2.8):
-///
-/// - fields needed only until the transaction has a seq or a rejection
-///   (`permission_subject` and the serializable read evidence) in
-///   `jazz_pending_transactions`, deleted by the batch that settles it;
-/// - calculated-merge and branch-write provenance, which grows with the number
-///   of writes, in `jazz_tx_provenance`, so status reads never copy it;
-/// - the rejection reason in one nullable record that costs a byte on every
-///   transaction that was not rejected.
-fn transactions_table() -> StorageTableSchema {
-    StorageTableSchema::new(
-        "jazz_transactions",
-        [
-            column("time", StorageColumnType::U64),
-            column("node_id", StorageColumnType::U64),
-            column("kind", tx_kind_column()),
-            // Bit 0: `n_total_writes` is only the view-redacted cardinality.
-            // Bit 1: a `jazz_tx_provenance` record exists.
-            // Bit 2: the permission subject is the author itself. Other bits
-            // are reserved and refused on read.
-            column("flags", StorageColumnType::U8),
-            column("n_total_writes", StorageColumnType::U32),
-            column("made_by", interned_author_type()),
-            // upstream-decided: written only by fate/state application.
-            column("fate", fate_column()),
-            // upstream-decided: written only by fate/state application.
-            column("global_time", StorageColumnType::U64.nullable()),
-            // node-local-derived: updated when the node learns stronger durability.
-            column("durability", durability_column()),
-            column("user_metadata", StorageColumnType::String.nullable()),
-            // upstream-decided: set exactly when `fate` is rejected.
-            column("rejection", rejection_reason_column().nullable()),
-            // The identity the writes were authorized as when it is not the
-            // author (flag bit 2 covers that case). Replayed units carry it,
-            // so it is kept for the transaction's whole life.
-            column(
-                "permission_subject",
-                crate::ids::AuthorSubject::value_type().nullable(),
-            ),
-        ],
-    )
-    .with_primary_key(PrimaryKey::composite([
-        PrimaryKeyColumn::integer("time", IntegerKeyType::U64),
-        PrimaryKeyColumn::integer("node_id", IntegerKeyType::U64),
-    ]))
-    .with_index(StorageIndexSchema::new("by_global_time", ["global_time"]))
-}
-
-const TX_PROVENANCE_TABLE: &str = "jazz_tx_provenance";
-
-fn contribution_component_column() -> StorageColumnType {
-    StorageColumnType::Enum(Box::new(
-        EnumSchema::new(
-            "jazz_contribution_component",
-            [
-                EnumCase::new(
-                    "column",
-                    // The public/wire contribution coordinate names a logical
-                    // column.  Its durable payload is instead this node's
-                    // stable physical-column identity; names are resolved at
-                    // the storage boundary through the retained catalogue.
-                    RecordDescriptor::new([("physical_column_id", ValueType::U64)]),
-                ),
-                EnumCase::new(
-                    "operation",
-                    RecordDescriptor::new([
-                        ("physical_column_id", ValueType::U64),
-                        ("identity", ValueType::Bytes),
-                    ]),
-                ),
-                EnumCase::new(
-                    "register",
-                    RecordDescriptor::new(std::iter::empty::<(String, ValueType)>()),
-                ),
-            ],
-        )
-        .expect("valid contribution component enum"),
-    ))
-}
-
-fn contribution_coordinate_column() -> StorageColumnType {
-    StorageColumnType::Record(Box::new(RecordDescriptor::new([
-        ("branch_key", ValueType::Bytes),
-        ("physical_table_id", ValueType::U64),
-        ("row_uuid", ValueType::Uuid),
-        (
-            "layer",
-            storage_enum("jazz_contribution_layer", &["content", "deletion"]),
-        ),
-        ("component", contribution_component_column()),
-    ])))
-}
-
-fn contribution_dot_column() -> StorageColumnType {
-    StorageColumnType::Record(Box::new(RecordDescriptor::new([
-        ("tx_time", ValueType::U64),
-        ("tx_node", ValueType::Uuid),
-        ("coordinate", contribution_coordinate_column()),
-    ])))
-}
-
-fn contribution_merge_column() -> StorageColumnType {
-    StorageColumnType::Record(Box::new(RecordDescriptor::new([
-        ("source", ValueType::Bytes),
-        ("target", ValueType::Bytes),
-        (
-            "substitutions",
-            StorageColumnType::Record(Box::new(RecordDescriptor::new([
-                ("target", contribution_coordinate_column()),
-                ("sources", contribution_dot_column().array_of()),
-            ])))
-            .array_of(),
-        ),
-        // Versioned non-causal authorization evidence for a first head
-        // overlay. This is a normal record, not an opaque postcard
-        // payload: every field remains inspectable by authority admission.
-        (
-            "branch_view_copy_v1",
-            StorageColumnType::Record(Box::new(RecordDescriptor::new([
-                ("version", ValueType::U8),
-                ("head", ValueType::Bytes),
-                (
-                    "base",
-                    StorageColumnType::Enum(Box::new(
-                        EnumSchema::new(
-                            "jazz_branch_view_copy_base_v1",
-                            [
-                                EnumCase::new(
-                                    "current",
-                                    RecordDescriptor::new([("branch", ValueType::Bytes)]),
-                                ),
-                                EnumCase::new(
-                                    "snapshot",
-                                    RecordDescriptor::new([
-                                        ("branch", ValueType::Bytes),
-                                        ("owner", ValueType::Uuid),
-                                        ("global_base", ValueType::U64),
-                                        ("local_base", ValueType::U64),
-                                        (
-                                            "dots",
-                                            ValueType::Record(Box::new(RecordDescriptor::new([
-                                                ("time", ValueType::U64),
-                                                ("node", ValueType::Uuid),
-                                            ])))
-                                            .array_of(),
-                                        ),
-                                    ]),
-                                ),
-                            ],
-                        )
-                        .expect("valid branch-view copy base enum"),
-                    )),
-                ),
-                ("table", ValueType::String),
-                ("row_uuid", ValueType::Uuid),
-                ("source_time", ValueType::U64),
-                ("source_node", ValueType::Uuid),
-            ])))
-            .array_of(),
-        ),
-        // Every non-root mergeable branch write carries one canonical intent.
-        // Its table identity is physical; the authored schema disambiguates
-        // historical logical names when admission resolves it.
-        (
-            "branch_write_intent_v1",
-            StorageColumnType::Record(Box::new(RecordDescriptor::new([
-                ("version", ValueType::U8),
-                ("physical_table_id", ValueType::U64),
-                ("authored_schema", ValueType::Uuid),
-                ("row_uuid", ValueType::Uuid),
-                ("head", ValueType::Bytes),
-                (
-                    "operation",
-                    StorageColumnType::Enum(
-                        Box::new(
-                            EnumSchema::new(
-                                "jazz_branch_write_operation_v1",
-                                [
-                                    EnumCase::new(
-                                        "exact_head_insert",
-                                        RecordDescriptor::new(std::iter::empty::<(
-                                            String,
-                                            ValueType,
-                                        )>(
-                                        )),
-                                    ),
-                                    EnumCase::new(
-                                        "exact_head_update",
-                                        RecordDescriptor::new(std::iter::empty::<(
-                                            String,
-                                            ValueType,
-                                        )>(
-                                        )),
-                                    ),
-                                    EnumCase::new(
-                                        "view_update_copy",
-                                        RecordDescriptor::new([("evidence_index", ValueType::U32)]),
-                                    ),
-                                ],
-                            )
-                            .expect("valid branch write operation enum"),
-                        ),
-                    ),
-                ),
-            ])))
-            .array_of(),
-        ),
-    ])))
-}
-
-/// Bound physical type of `jazz_transactions.rejection`, with the registry
-/// paths of the real column.
-pub fn transaction_rejection_storage_type() -> StorageColumnType {
-    transactions_table()
-        .columns
-        .into_iter()
-        .find(|column| column.name == "rejection")
-        .expect("transaction rejection storage column")
-        .column_type
-}
-
-/// Bound physical type used by the transaction codec. Constructing the
-/// single-column table applies the same durable registry paths as the real
-/// `jazz_tx_provenance.contribution_merge` column.
-pub fn contribution_merge_storage_type() -> StorageColumnType {
-    StorageTableSchema::new(
-        TX_PROVENANCE_TABLE,
-        [column("contribution_merge", contribution_merge_column())],
-    )
-    .columns
-    .into_iter()
-    .next()
-    .expect("contribution merge storage column")
-    .column_type
 }
 
 /// Domain tag of the frozen schema-id encoding. Every schema without a
@@ -1943,35 +1345,6 @@ fn put_u64(bytes: &mut Vec<u8>, value: u64) {
     bytes.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Whether a stored column's physical encoding stays readable under another
-/// table schema's column: same merge strategy and a value type that only
-/// appends enum variants or cases.
-pub fn physical_column_epoch_is_compatible(
-    source_table: &TableSchema,
-    source_column_name: &str,
-    target_table: &TableSchema,
-    target_column_name: &str,
-) -> bool {
-    let Some(source_column) = source_table
-        .columns
-        .iter()
-        .find(|column| column.name == source_column_name)
-    else {
-        return false;
-    };
-    let Some(target_column) = target_table
-        .columns
-        .iter()
-        .find(|column| column.name == target_column_name)
-    else {
-        return false;
-    };
-
-    physical_value_epoch_is_compatible(&source_column.column_type, &target_column.column_type)
-        && source_table.merge_strategy(source_column_name)
-            == target_table.merge_strategy(target_column_name)
-}
-
 #[doc(hidden)]
 pub fn physical_value_epoch_is_compatible(
     source: &jazz_types::records::ValueType,
@@ -2016,23 +1389,10 @@ fn physical_record_epoch_is_compatible(
         })
 }
 
-/// Record layout of a row's local-availability receipt column.
-pub fn local_availability_record_descriptor() -> jazz_types::records::RecordDescriptor {
-    jazz_types::records::RecordDescriptor::new([
-        ("format_v1", jazz_types::records::ValueType::U8),
-        ("unavailable", jazz_types::records::ValueType::Bool),
-        ("core", jazz_types::records::ValueType::Uuid),
-        ("core_epoch", jazz_types::records::ValueType::U64),
-        ("claims_revision", jazz_types::records::ValueType::U64),
-        ("policy_epoch", jazz_types::records::ValueType::U64),
-        ("settled_through", jazz_types::records::ValueType::U64),
-        ("evaluation_seq", jazz_types::records::ValueType::U64),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::branch::BranchColumnValue;
     use jazz_types::column_schema::ColumnType;
 
     #[test]
@@ -2044,32 +1404,14 @@ mod tests {
         .with_branch_column("branch")]);
     }
 
+    /// Pin the stored branch key for Alice’s enum selection at the byte boundary.
     #[test]
-    fn branch_selector_projection_uses_the_declared_enum_codec() {
+    fn branch_column_encodes_the_declared_enum_tag() {
         let phase = ScalarEnumSchema::new("phase", ["draft", "ready"]).unwrap();
-        let schema = RuntimeSchema::new([TableSchema::new(
-            "todos",
-            [ColumnSchema::new(
-                "phase",
-                ColumnType::EnumTag(phase.clone()),
-            )],
-        )
-        .with_branch_column("phase")]);
-        let table = &schema.tables[0];
-
-        let (key, cells) = schema
-            .project_branch_selector(
-                table,
-                &BranchSelector::new([("phase", Value::String("ready".to_owned()))]),
-            )
-            .unwrap();
-
-        assert_eq!(key.values[0].1.0, [1, 8, 1]);
-        assert_eq!(cells["phase"], Value::String("ready".to_owned()));
-        assert_eq!(
-            schema.validate_authored_branch_key(table, &key).unwrap()["phase"],
-            Value::EnumTag(1)
-        );
+        let ty = ColumnType::EnumTag(phase);
+        let key = BranchColumnValue::encode_typed(&Value::String("ready".to_owned()), &ty).unwrap();
+        assert_eq!(key.0, [1, 8, 1]);
+        assert_eq!(key.decode_as(&ty).unwrap(), Value::EnumTag(1));
     }
 
     #[test]
@@ -2238,52 +1580,22 @@ mod tests {
         );
     }
 
+    /// Alice's branch selector is decoded with its column's declared type.
+    /// Exercise the byte decoder directly to cover malformed stored scalars.
     #[test]
-    fn persisted_branch_keys_require_the_owning_table_type_and_enum_domain() {
-        let uuid_schema = RuntimeSchema::new([TableSchema::new(
-            "todos",
-            [ColumnSchema::new("branch", ColumnType::Uuid)],
-        )
-        .with_branch_column("branch")]);
-        let uuid_table = &uuid_schema.tables[0];
-        let (valid, _) = uuid_schema
-            .project_branch_selector(
-                uuid_table,
-                &BranchSelector::new([("branch", Value::Uuid(uuid::Uuid::from_bytes([0x42; 16])))]),
-            )
-            .unwrap();
+    fn branch_column_values_require_the_declared_scalar_type_and_enum_domain() {
+        let uuid = uuid::Uuid::from_bytes([0x42; 16]);
+        let encoded = BranchColumnValue::from(Value::Uuid(uuid));
         assert_eq!(
-            RuntimeSchema::decode_persisted_branch_key(uuid_table, &valid.canonical_bytes())
-                .unwrap(),
-            valid
+            encoded.decode_as(&ColumnType::Uuid).unwrap(),
+            Value::Uuid(uuid)
         );
 
-        let wrong_scalar = BranchKey {
-            values: vec![(
-                "branch".to_owned(),
-                BranchColumnValue::from(Value::String("not-a-uuid".to_owned())),
-            )],
-        };
-        assert!(
-            RuntimeSchema::decode_persisted_branch_key(uuid_table, &wrong_scalar.canonical_bytes())
-                .is_err()
-        );
+        let wrong_scalar = BranchColumnValue::from(Value::String("not-a-uuid".to_owned()));
+        assert!(wrong_scalar.decode_as(&ColumnType::Uuid).is_err());
 
         let phase = ScalarEnumSchema::new("phase", ["draft", "ready"]).unwrap();
-        let enum_schema = RuntimeSchema::new([TableSchema::new(
-            "todos",
-            [ColumnSchema::new("phase", ColumnType::EnumTag(phase))],
-        )
-        .with_branch_column("phase")]);
-        let invalid_enum = BranchKey {
-            values: vec![("phase".to_owned(), BranchColumnValue(vec![1, 8, u8::MAX]))],
-        };
-        assert!(
-            RuntimeSchema::decode_persisted_branch_key(
-                &enum_schema.tables[0],
-                &invalid_enum.canonical_bytes()
-            )
-            .is_err()
-        );
+        let invalid_enum = BranchColumnValue(vec![1, 8, u8::MAX]);
+        assert!(invalid_enum.decode_as(&ColumnType::EnumTag(phase)).is_err());
     }
 }

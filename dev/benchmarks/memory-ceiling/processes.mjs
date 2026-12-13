@@ -9,7 +9,7 @@ import { join } from "node:path";
 const here = new URL("./", import.meta.url);
 
 /** Resident and peak resident set of a process, in bytes, from /proc. */
-export function memoryOf(pid) {
+function memoryOf(pid) {
   try {
     const status = readFileSync(`/proc/${pid}/status`, "utf8");
     const kb = (key) => Number(new RegExp(`^${key}:\\s+(\\d+) kB`, "m").exec(status)?.[1] ?? 0);
@@ -48,7 +48,7 @@ export function sampleMemory(pid, intervalMs = 50, onSample) {
   };
 }
 
-export async function freePort() {
+async function freePort() {
   return await new Promise((resolve, reject) => {
     const server = createServer();
     server.once("error", reject);

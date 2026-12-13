@@ -7,8 +7,13 @@
 //! (the generator is integer only), so any differing line is a merge that
 //! diverges between native and WASM, with its seed and index to replay.
 //! `--show INDEX` prints that case and its result instead.
+//!
+//! Each case is also merged with [`jazz_text::merge_with`] through one
+//! [`TokenCache`] kept across the run (as an authority keeps one), which
+//! must give `merge`'s result byte for byte: a difference stops the run
+//! with the seed and index to replay, on either target.
 
-use jazz_text::{MERGE_FN, MERGE_WORK_BUDGET, TextFormat};
+use jazz_text::{MERGE_FN, MERGE_WORK_BUDGET, TextFormat, TokenCache};
 use jazz_text_conformance::{Rng, fnv1a, format_name, random_case};
 
 fn main() {
@@ -29,6 +34,7 @@ fn main() {
     let formats = [TextFormat::Plain, TextFormat::Markdown, TextFormat::Html];
     let mut rng = Rng::new(seed);
     let mut total = Vec::new();
+    let mut cache = TokenCache::new();
     for index in 0..cases {
         let format = formats[(index % 3) as usize];
         let (base, held, sent) = random_case(&mut rng, format, max_tokens, max_edits);
@@ -40,6 +46,15 @@ fn main() {
         };
         let result = jazz_text::merge(MERGE_FN, format, &base, &held, &sent, budget)
             .expect("current version");
+        let cached =
+            jazz_text::merge_with(MERGE_FN, format, &base, &held, &sent, budget, &mut cache)
+                .expect("current version");
+        if cached != result {
+            eprintln!(
+                "CACHED MERGE DIFFERS: seed {seed}, case {index} (replay with --show {index})"
+            );
+            std::process::exit(1);
+        }
         if show == Some(index) {
             println!("format {}\nbudget {budget}", format_name(format));
             println!("base {base:?}\nheld {held:?}\nsent {sent:?}\nresult {result:?}");
