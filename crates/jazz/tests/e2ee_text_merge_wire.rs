@@ -2329,27 +2329,25 @@ fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
     }
 }
 
-/// E2EE R19 through the head, over a frozen base (SPEC 11, §5.7 "Inherited
-/// cells"): a reader who reads the doc through the draft view over main as
-/// of a capture, and may no longer read it on main, reads main's mark at
-/// the cut; never a mark main gets after the cut, nor its resolution
-/// (ciphertext of what main says after the cut, which the reader may not
-/// read on main). The mark's own later resolution doesn't reach them
-/// either: by then the doc's version at the cut is history, and the
-/// default history rule needs current access (SPEC 7.6).
-///
-/// A replica must have synced past a cut to read at it, so the reader is
-/// in main's team until the capture: then the doc moves to another team.
-///
-/// ```text
-///   alice, bob (main) ── concurrent bodies ──► M1        capture
-///   alice ── the doc to team blue: the reader may not read it on main
-///   reader (draft over main as of the capture) ── main's image with M1
-///   alice, bob ── concurrent bodies after the cut ──► M2, resolved ── never to it
-///   M1 resolved, after the reader lost the doc ──────────────────── never to it
-/// ```
-#[test]
-fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
+/// What [`frozen_draft_reader`] saw: what the frozen view itself shipped
+/// (after the reader's live read of main ended), and what the frozen view
+/// reads on the authority for that reader.
+#[derive(Debug)]
+struct FrozenReader {
+    /// Rows the frozen view returns for the reader.
+    rows: usize,
+    m1_mark: bool,
+    m2_merges: bool,
+    m1_resolution: bool,
+}
+
+/// The frozen draft reader scenario: the reader is in main's team until
+/// the capture (a replica must have synced past a cut to read at it), its
+/// live read of main ends, and then, unless `keeps_access`, the doc moves
+/// to another team. It then reads the doc through the draft view over
+/// main as of the capture, while main merges again (M2, resolved) and M1
+/// is resolved.
+fn frozen_draft_reader(keeps_access: bool) -> FrozenReader {
     use jazz::protocol::BranchViewBase;
     let core = branched_core();
     let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
@@ -2360,63 +2358,136 @@ fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
         jazz::query::provider_claim_key("team"),
         Value::String("red".to_owned()),
     );
-    let (frozen, received) = join_with_claims(&core, 0x53, claims, Some(on_main));
+    let (frozen, received) = join_with_claims(&core, 0x53, claims, None);
+    let query = frozen
+        .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+        .unwrap();
+    let live = block_on(frozen.subscribe(
+        &query,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..on_main
+        },
+    ))
+    .unwrap();
     let peers = [&alice, &bob, &frozen];
     pump_branched(&core, &peers);
     let m1 = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
     let snapshot = block_on(core.capture_snapshot()).unwrap();
     pump_branched(&core, &peers);
-    update_doc(
-        &alice,
-        jazz::db::WriteTarget::BranchView {
-            head: branch_of(0x10),
-            base: None,
-        },
-        "team",
-        Value::String("blue".to_owned()),
-    );
+    drop(live);
     pump_branched(&core, &peers);
+    if !keeps_access {
+        update_doc(
+            &alice,
+            jazz::db::WriteTarget::BranchView {
+                head: branch_of(0x10),
+                base: None,
+            },
+            "team",
+            Value::String("blue".to_owned()),
+        );
+        pump_branched(&core, &peers);
+    }
     // The draft over main as of the capture.
-    let frozen_view = ReadOpts {
-        tier: ReadTier::Remote,
-        ..ReadOpts::default().branch_view(
-            branch_of(0x20),
-            Some(BranchViewBase::Snapshot {
-                branch: branch_of(0x10),
-                snapshot,
-            }),
-        )
-    };
-    let query = frozen
-        .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
-        .unwrap();
-    let _frozen_read = block_on(frozen.subscribe(&query, frozen_view)).unwrap();
+    let frozen_view = ReadOpts::default().branch_view(
+        branch_of(0x20),
+        Some(BranchViewBase::Snapshot {
+            branch: branch_of(0x10),
+            snapshot,
+        }),
+    );
+    let from = received.borrow().len();
+    let _frozen_read = block_on(frozen.subscribe(
+        &query,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..frozen_view.clone()
+        },
+    ))
+    .unwrap();
     pump_branched(&core, &peers);
     let merges = stored_table(&core, MERGE_RESOLUTIONS);
-    let got = |id: [u8; 16]| shipped(&received, &merges).iter().any(|(i, _)| *i == id);
-    assert!(
-        main_merge_ids(&core, "mark", m1).into_iter().all(got),
-        "the reader holds M1, main's mark as of the cut"
-    );
+    let got = |ids: Vec<[u8; 16]>| {
+        let log: Log = Rc::new(RefCell::new(received.borrow()[from..].to_vec()));
+        let shipped = shipped(&log, &merges);
+        !ids.is_empty() && ids.iter().any(|id| shipped.iter().any(|(i, _)| i == id))
+    };
+    let m1_mark = got(main_merge_ids(&core, "mark", m1));
     // Main merges again after the cut, and M2 is resolved.
     let m2 = concurrent_on_main(&core, (&alice, &bob), &peers, ("again alice", "again bob"));
     resolve_on_main(&core, m2);
     pump_branched(&core, &peers);
-    for role in ["mark", "resolution"] {
-        for id in main_merge_ids(&core, role, m2) {
-            assert!(!got(id), "M2's {role} never reaches the frozen reader");
-        }
-    }
-    // M1's resolution lands later, when the doc's version at the cut is
-    // history the reader may no longer read: under the default history
-    // rule (hasCurrentAccess()), it never reaches them (SPEC 7.6).
+    let m2_merges =
+        got(main_merge_ids(&core, "mark", m2)) || got(main_merge_ids(&core, "resolution", m2));
     resolve_on_main(&core, m1);
     pump_branched(&core, &peers);
     let r1 = main_merge_ids(&core, "resolution", m1);
     assert_eq!(r1.len(), 1);
+    let rows = block_on(
+        core.all_for_identity(
+            &core
+                .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+                .unwrap(),
+            frozen_view,
+            author(0x53),
+        ),
+    )
+    .unwrap()
+    .len();
+    FrozenReader {
+        rows,
+        m1_mark,
+        m2_merges,
+        m1_resolution: got(r1),
+    }
+}
+
+/// E2EE R19 through the head, over a frozen base (SPEC 11, §5.7 "Inherited
+/// cells"): a reader who keeps access reads the doc through the draft view
+/// over main as of a capture, and the frozen view itself ships main's mark
+/// at the cut and, later, its resolution.
+///
+/// ```text
+///   alice, bob (main) ── concurrent bodies ──► M1        capture
+///   reader (draft over main as of the capture) ── the doc, with M1
+///   M1 resolved ────────────────────────────────────────────── to it
+/// ```
+#[test]
+fn a_frozen_draft_reader_reads_main_s_merge_at_its_cut() {
+    let seen = frozen_draft_reader(true);
+    assert_eq!(seen.rows, 1, "the frozen view reads the doc");
     assert!(
-        !got(r1[0]),
-        "M1's resolution, of history the reader lost, never reaches them"
+        seen.m1_mark,
+        "the frozen view ships M1, main's mark as of the cut"
+    );
+    assert!(
+        seen.m1_resolution,
+        "M1's later resolution reaches the frozen reader"
+    );
+}
+
+/// [`a_frozen_draft_reader_reads_main_s_merge_at_its_cut`] for a reader who
+/// may no longer read the doc on main: the doc's version at the cut is
+/// then history, and the default history rule needs current access (SPEC
+/// 7.6), so the frozen view reads no doc and ships none of its merges, M1's
+/// mark and later resolution included, nor M2's.
+///
+/// ```text
+///   alice, bob (main) ── concurrent bodies ──► M1        capture
+///   alice ── the doc to team blue: the reader may not read it on main
+///   reader (draft over main as of the capture) ── nothing
+///   alice, bob ── after the cut ──► M2, resolved; M1 resolved ── never to it
+/// ```
+#[test]
+fn a_frozen_draft_reader_who_lost_the_doc_reads_none_of_its_merges() {
+    let seen = frozen_draft_reader(false);
+    assert_eq!(seen.rows, 0, "the frozen view reads no doc");
+    assert!(!seen.m1_mark, "M1's mark never reaches the frozen reader");
+    assert!(!seen.m2_merges, "M2's merges never reach the frozen reader");
+    assert!(
+        !seen.m1_resolution,
+        "M1's resolution never reaches the frozen reader"
     );
 }
 
