@@ -1658,7 +1658,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // What the read policies of every table read (the root's, applied
         // by its SQL; the relations', applied by `compile_children`; the
         // joins'), and how each `EXISTS` bounds the rows it can see.
+        // A history read under a declared history rule (SPEC 7.6) is gated
+        // by that rule, not the root's read policy: neither the read
+        // policy's evidence nor its pin bounds which changes move it, so
+        // every table the rule reads (`compiled.tables`) is watched whole.
+        let history_rule = history_source_table(&query.table).is_some()
+            && !schema
+                .policy_schema()
+                .by_stored(&root.stored)
+                .unwrap_or(root)
+                .policies
+                .history
+                .is_omitted();
         let readers: BTreeSet<String> = std::iter::once(root.stored.clone())
+            .filter(|_| !history_rule)
             .chain(related.iter().cloned())
             .chain(structural.iter().cloned())
             .collect();
@@ -1682,6 +1695,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // result.
             let policies = schema.policy_schema();
             let policy_root_key = identity
+                .filter(|_| !history_rule)
                 .and_then(|author| self.read_sessions(prepared, Some(author)).0)
                 .filter(|s| !s.system)
                 .and_then(|session| {
@@ -5009,6 +5023,8 @@ impl EvidenceWalk<'_> {
                 list.iter().all(|p| self.walk(p, table, own, outer))
             }
             PolicyExpr::Not(inner) => self.walk(inner, table, own, outer),
+            // History-rule nodes: no read policy holds them.
+            PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => false,
             PolicyExpr::Cmp {
                 column: c,
                 value: v,

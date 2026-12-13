@@ -875,7 +875,8 @@ without wedging authority progress.
 
 A table keeps full history by default: every accepted version stays in its
 history, for history reads (`history.<table>`), serializable snapshots,
-snapshot references and branch views. A table whose rows are overwritten
+snapshot references and branch views. Who may read a table's history is
+its history rule's to say (ch. 7.6). A table whose rows are overwritten
 often and whose past is worthless, such as editor presence, can declare
 **latest-only** retention instead (`table.history("latest")`, a public
 `TableSchema` with `history: "latest"`).
