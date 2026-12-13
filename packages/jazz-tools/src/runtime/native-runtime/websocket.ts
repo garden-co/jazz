@@ -283,6 +283,27 @@ export const FEATURE_EARLY_ACCEPT = 1 << 20;
 const WIRE_FRAME_ACCEPTED = 8;
 const WIRE_FRAME_PROGRESS = 9;
 /**
+ * Whether a message from the core (one frame batch) holds only the early
+ * frames it sends ahead of its hello (`Accepted`, `Progress`). Whoever
+ * relays a core's messages and acts on "the core answered" (a backend that
+ * tells its client when to renew, say) waits for the first message that
+ * isn't one: the hello, or a refusal. Anything unreadable counts as not
+ * early, as before this feature.
+ */
+export function isEarlyCoreMessage(message: Uint8Array): boolean {
+  let frames: Uint8Array[];
+  try {
+    frames = decodeWebSocketFrameBatch(message);
+  } catch {
+    return false;
+  }
+  return frames.every(
+    (frame) =>
+      (frame[0] === WIRE_FRAME_ACCEPTED && frame.byteLength === 1) ||
+      frame[0] === WIRE_FRAME_PROGRESS,
+  );
+}
+/**
  * How long a core that accepted a connection may take to send its hello
  * while it reports progress. {@link HANDSHAKE_TIMEOUT_MS} bounds only how
  * long a core may take to answer at all; a core that answered and is busy

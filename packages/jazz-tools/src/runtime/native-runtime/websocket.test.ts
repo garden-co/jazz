@@ -25,6 +25,7 @@ import {
   encodeWireClientHello,
   encodeWebSocketPrelude,
   encodeWebSocketFrameBatch,
+  isEarlyCoreMessage,
   isWireHello,
   isWireError,
   isSocketDropWireError,
@@ -1943,6 +1944,26 @@ class RecordingWebSocket extends MessageWebSocket {
 
   private static epoch = 1n;
 }
+
+describe("a core's early frames, as a relay sees them", () => {
+  // `wire-early-accept-v1`: `Accepted` is `08`; `Progress` is `09`, its
+  // stage, then `waited_ms` (`0901b817`: CoreBusy at 3000 ms).
+  const accepted = Uint8Array.of(8);
+  const progress = Uint8Array.of(0x09, 0x01, 0xb8, 0x17);
+
+  it("tells a message of early frames from the core's hello or refusal", () => {
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([accepted]))).toBe(true);
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([accepted, progress]))).toBe(true);
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([progress]))).toBe(true);
+    // A batch that carries the hello is the core's answer, early frames or not.
+    const hello = encodeWireClientHello();
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([hello]))).toBe(false);
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([progress, hello]))).toBe(false);
+    // An `Accepted` tag with a body isn't one; nor is anything unreadable.
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([Uint8Array.of(8, 0)]))).toBe(false);
+    expect(isEarlyCoreMessage(Uint8Array.of(0xff))).toBe(false);
+  });
+});
 
 describe("planned re-authentication", () => {
   it("is only the backend's marked auth_failed/after_resume error, not the core's session mismatches", () => {
