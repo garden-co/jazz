@@ -224,8 +224,10 @@ describe("vercel() store: a core that takes a while to open", () => {
   it("keeps waiting for a core that accepted the connection and is slow to say hello, without recycling it", async () => {
     // The core's 101 and `Accepted` frame get through; its hello is held
     // back past the handshake timeout (10 s), as when its store is busy.
-    // That core was reached: the connection is not "unreached", so even
-    // many of them don't recycle its session (UNREACHED_RECYCLE_*).
+    // `Accepted` keeps the client waiting past 10 s (its core-busy budget
+    // instead of `websocket_silent`), and the 101 already counts the
+    // connection as reached, so its session is never recycled
+    // (UNREACHED_RECYCLE_*).
     const core = await startTrustedCore(randomUUID());
     const port = Number(new URL(core.url).port);
     const held = { chunks: 0 };

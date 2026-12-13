@@ -163,7 +163,10 @@ pub enum WireFrame {
 /// answered its `Hello` (encoding `wire-early-accept-v1`, pinned by
 /// `crates/jazz/layers/protocol/fixtures/wire_early_accept_v1.json`).
 /// Postcard-v1: the stage's enum tag as a varint, then `waited_ms` as a
-/// varint. Append-only: a client reads a stage tag it doesn't know as busy.
+/// varint. Append-only. The TypeScript carrier (the only client that offers
+/// the feature) reads only `waited_ms` and treats any stage as busy; this
+/// type's derived decoding refuses a stage tag it doesn't know, so a Rust
+/// client that offers the feature must add a fallback first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireProgress {
     /// What the server is waiting on.

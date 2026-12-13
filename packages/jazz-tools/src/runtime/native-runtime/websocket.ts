@@ -555,6 +555,11 @@ export class WebSocketCarrier {
   private readonly onCoreFrame: WebSocketCarrierOptions["onCoreFrame"];
   /** What the core said it waits on, from its last `Progress`. */
   private coreWaitedMs = 0;
+  /**
+   * A `RenewSoon` the backend sent ahead of the core's hello, applied once
+   * the hello arrives (see `handleMessage`), with when it came.
+   */
+  private renewSoonBeforeHello: { session: string; renewInMs: number; at: number } | undefined;
   /** Whether the socket opened (DNS, TCP, TLS and the upgrade done). */
   private socketOpened = false;
   /** When the current handshake window started. */
@@ -970,6 +975,14 @@ export class WebSocketCarrier {
           ~FEATURE_TYPED_ERROR_REASON &
           ~FEATURE_EARLY_ACCEPT;
         this.resolveNegotiation({ ...negotiation, features: this.negotiatedFeatures });
+        const early = this.renewSoonBeforeHello;
+        if (early) {
+          this.renewSoonBeforeHello = undefined;
+          this.scheduleRenewal({
+            session: early.session,
+            renewInMs: Math.max(0, early.renewInMs - (performance.now() - early.at)),
+          });
+        }
         continue;
       }
       if (this.negotiated && frame.byteLength === 1 && frame[0] === WIRE_FRAME_HEARTBEAT) {
@@ -977,8 +990,15 @@ export class WebSocketCarrier {
       }
       // The backend's word on when to renew this session in place: only ever
       // sent to a carrier that asked for it, and never handed to the core.
-      if (this.negotiated && this.renewalUrl && isRenewSoonFrame(frame)) {
-        this.scheduleRenewal(decodeRenewSoonFrame(frame));
+      if (this.renewalUrl && isRenewSoonFrame(frame)) {
+        if (this.negotiated) {
+          this.scheduleRenewal(decodeRenewSoonFrame(frame));
+        } else {
+          // A backend that predates early frames tells its client to renew
+          // right behind the core's first message, which a new core makes
+          // `Accepted`: held for the hello, not a protocol error.
+          this.renewSoonBeforeHello = { ...decodeRenewSoonFrame(frame), at: performance.now() };
+        }
         continue;
       }
       if (!this.negotiated && frame[0] === WIRE_FRAME_ACCEPTED && frame.byteLength === 1) {
