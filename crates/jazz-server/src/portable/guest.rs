@@ -8,7 +8,7 @@
 //!    core; any other bearer token is refused ([`external_jwt_refused`]).
 //! 2. [`guest_audience`]: the audience the proof must name: the app id, or
 //!    the one the app's backend states (on its credential).
-//! 3. [`self_signed_session`]: verify the proof at `now`; the session it
+//! 3. [`self_signed_session_with_key`]: verify the proof at `now`; the session it
 //!    proves.
 //! 4. [`enrolled_account`]: the account the peer's identity names.
 //! 5. [`founding_command`]: a local-first guest's first admission founds
@@ -180,20 +180,8 @@ pub fn guest_founding(
 /// starts with the refusal's code.
 pub const POST_QUANTUM_REFUSAL_MESSAGE: &str = "post_quantum_required: this app accepts only post-quantum sign-in for this account; update the app";
 
-/// Verify a self-signed proof of `issuer` (from [`self_signed_issuer`]) for
-/// `audience` at `now_seconds` (Unix): the session it proves, before any
-/// account is bound to it.
-pub fn self_signed_session(
-    token: &str,
-    issuer: &'static str,
-    audience: &str,
-    now_seconds: u64,
-) -> Result<Session, UnauthenticatedResponse> {
-    self_signed_session_with_key(token, issuer, audience, now_seconds, None)
-}
-
-/// [`self_signed_session`] that also takes a composite token, checked against
-/// `published_key` (refused as an unknown key without one).
+/// Verify the proof for the named issuer and audience at `now_seconds`.
+/// Composite tokens require the account's published key.
 pub fn self_signed_session_with_key(
     token: &str,
     issuer: &'static str,

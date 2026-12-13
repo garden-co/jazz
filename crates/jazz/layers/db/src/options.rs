@@ -23,9 +23,9 @@ pub struct DbConfig {
     /// Runtime schema.
     pub schema: JazzSchema,
     /// Local identity.
-    pub identity: DbIdentity,
+    pub(crate) identity: DbIdentity,
     /// Row id source used by inserts. `None` selects the production source.
-    pub id_source: Option<Box<dyn RowIdSource>>,
+    pub(crate) id_source: Option<Box<dyn RowIdSource>>,
     /// Where settled large-value leaf bytes live. `None` keeps them in the
     /// SQLite file ([`crate::chunk_store`]).
     pub chunk_store: Option<std::sync::Arc<dyn crate::chunk_store::ChunkStore>>,
@@ -44,10 +44,10 @@ pub struct DbConfig {
     pub migrations: Migrations,
     /// The node SYSTEM provenance names, when it is not this replica's own:
     /// a backend that draws a fresh node per open keeps one stable subject.
-    pub system_node: Option<NodeUuid>,
+    pub(crate) system_node: Option<NodeUuid>,
     /// The client's encryption hooks (see [`DbConfig::with_e2ee`]).
     #[cfg(feature = "e2ee-client")]
-    pub e2ee: Option<std::rc::Rc<dyn crate::e2ee::E2eeHooks>>,
+    pub(crate) e2ee: Option<std::rc::Rc<dyn crate::e2ee::E2eeHooks>>,
     /// Add the signed-in creator to a new encryption space.
     pub add_creator_as_member: bool,
 }
@@ -93,12 +93,6 @@ impl DbConfig {
     #[cfg(feature = "e2ee-client")]
     pub fn with_e2ee(mut self, hooks: std::rc::Rc<dyn crate::e2ee::E2eeHooks>) -> Self {
         self.e2ee = Some(hooks);
-        self
-    }
-
-    /// Stamp SYSTEM provenance as `node` instead of this replica's node.
-    pub fn with_system_node(mut self, node: NodeUuid) -> Self {
-        self.system_node = Some(node);
         self
     }
 
@@ -326,7 +320,7 @@ impl RemoteLinkHint {
     /// Parse the host binding spelling. `connecting`, `connected` and
     /// `unavailable` are accepted as aliases for the TypeScript link-state
     /// names.
-    pub fn from_host_str(value: &str) -> Option<Self> {
+    pub(crate) fn from_host_str(value: &str) -> Option<Self> {
         match value {
             "none" | "None" | "no-server" | "NoServer" => Some(Self::NoServer),
             "attempting" | "Attempting" | "connecting" | "Connecting" => Some(Self::Attempting),
@@ -698,7 +692,7 @@ impl Reason {
     /// than for its arguments: its id is deleted or taken, it restores a
     /// live row, it would create a row without a required value (an upsert
     /// may create or patch), or it would move a row to another branch.
-    pub const fn is_apply_time(self) -> bool {
+    pub(crate) const fn is_apply_time(self) -> bool {
         matches!(
             self,
             Reason::RowAlreadyDeleted

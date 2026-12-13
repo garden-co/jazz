@@ -128,7 +128,7 @@ impl EventQueue {
         }
     }
 
-    pub(super) fn push_back(&mut self, event: SubscriptionEvent, table: &str) {
+    fn push_back(&mut self, event: SubscriptionEvent, table: &str) {
         if let SubscriptionEvent::Delta { settled, tier, .. } = &event
             && let Some(stale) = &mut self.stale
         {
@@ -726,7 +726,7 @@ impl HeldRows {
 }
 
 /// Rows of a result whose sizes estimate its bytes.
-pub(super) const HELD_BYTES_SAMPLE: usize = 8;
+const HELD_BYTES_SAMPLE: usize = 8;
 
 /// A result's held rows and their estimated bytes, from up to
 /// [`HELD_BYTES_SAMPLE`] rows spread over it.

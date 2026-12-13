@@ -14,7 +14,7 @@ import { PersistedWriteRejectedError } from "jazz-tools";
  * check alone isn't enough: the browser topology test runs this module against
  * one jazz-tools module instance and its Db against another.
  */
-export function writeRejectionCode(error: unknown): string | undefined {
+function writeRejectionCode(error: unknown): string | undefined {
   if (error instanceof PersistedWriteRejectedError) return error.code;
   if (error instanceof Error) {
     const { code } = error as Error & { code?: unknown };
@@ -27,7 +27,7 @@ const RETRYABLE = new Set(["serialization_conflict", "transaction_conflict"]);
 const DEFINITIVE = new Set(["permission_denied", "write_rejected"]);
 
 /** A serializable transaction lost to a concurrent write; running it again may succeed. */
-export function isRetryableConflict(error: unknown): boolean {
+function isRetryableConflict(error: unknown): boolean {
   const code = writeRejectionCode(error);
   return code !== undefined && RETRYABLE.has(code);
 }

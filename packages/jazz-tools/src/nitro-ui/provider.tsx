@@ -75,5 +75,3 @@ export function useJazzClient(): JazzClientContextValue {
 export function useDb(): Db {
   return useCoreDb<Db>();
 }
-
-export type { JazzClientContextValue };

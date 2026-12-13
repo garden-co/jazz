@@ -37,7 +37,6 @@ import {
   packagingClosureOf,
   INDEPENDENTLY_VERSIONED,
   publishPlan,
-  withVendoredMembers,
 } from "./rust-crates.mjs";
 
 const CRATES_IO = "https://crates.io/api/v1/crates";
@@ -135,10 +134,7 @@ const BOOTSTRAP = ["CRATES_IO_BOOTSTRAP_TOKEN", "bootstrap token (new crate)"];
 async function main() {
   const mode = process.argv[2];
   const stopBeforeOidc = process.argv.includes("--stop-before-oidc");
-  // With the vendored crates as members the lockfile gains their optional
-  // dependencies, so cargo runs without --locked here; Cargo.lock is restored
-  // afterwards, and CI checks it with --locked everywhere else.
-  const plan = publishPlan(cargoMetadata({ locked: false }));
+  const plan = publishPlan(cargoMetadata());
   if (plan.problems.length > 0) {
     throw new Error(
       `The workspace can't be published as is:\n${plan.problems.map((p) => `  - ${p}`).join("\n")}`,
@@ -162,7 +158,7 @@ async function main() {
       const [dir, root] = process.argv.slice(3);
       if (!dir) throw new Error("Usage: publish-crates.mjs --package <dir> [crate]");
       // A crate versioned apart from Jazz may already be on crates.io at this
-      // version (the ruzstd fork): its dependents must lock crates.io's file,
+      // version: its dependents must lock crates.io's file,
       // as they do at publish, so it is fetched rather than packaged.
       const names = [];
       for (const name of root ? packagingClosureOf(plan, root) : plan.order) {
@@ -172,7 +168,7 @@ async function main() {
         else names.push(name);
       }
       cargo(["package", "--allow-dirty", "--no-verify", ...names.flatMap((name) => ["-p", name])]);
-      const { target_directory } = cargoMetadata({ locked: false });
+      const { target_directory } = cargoMetadata();
       mkdirSync(dir, { recursive: true });
       for (const name of names) {
         const file = `${name}-${plan.byName.get(name).version}.crate`;
@@ -256,7 +252,7 @@ async function main() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  withVendoredMembers(main).catch((error) => {
+  main().catch((error) => {
     console.error(error.message);
     process.exit(1);
   });

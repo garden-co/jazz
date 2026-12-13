@@ -355,7 +355,7 @@ async function whileNoTabHolds<T>(
 }
 
 /** As the backend watch confirms a signed-out answer before it signs anyone out. */
-export const CONFIRM_SIGNED_OUT_MS = 2_000;
+const CONFIRM_SIGNED_OUT_MS = 2_000;
 
 /** How long a page back from the back/forward cache waits for its store's lock before it reconnects anyway. */
 const RETAKE_PATIENCE_MS = 10_000;

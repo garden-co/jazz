@@ -47,7 +47,7 @@ import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
 import { accountAppId } from "../accounts/local-first.js";
 
-export const VERCEL_CORE_PORT = 1625;
+const VERCEL_CORE_PORT = 1625;
 
 /** What a `vercel()` namespace function is called with, for each deployment. */
 export interface VercelNamespaceContext {
@@ -207,7 +207,7 @@ export interface SandboxCommandResult {
 }
 
 /** A core reached at `url` with this backend credential: `remote()`'s core. */
-export type OpenRemote = (target: {
+type OpenRemote = (target: {
   appId: string;
   url: string;
   backendCredential: () => string | Promise<string>;
@@ -304,7 +304,7 @@ const isWakeConflict = (error: unknown) => /\b409\b|already attached|conflict/i.
  * that name: `@vercel/sandbox`'s `APIError` with a 404 response. Any other
  * failure (a 5xx, the network) says nothing about whether it exists.
  */
-export const isNotFound = (error: unknown): boolean => {
+const isNotFound = (error: unknown): boolean => {
   const status = (error as { response?: { status?: unknown } })?.response?.status;
   if (typeof status === "number") return status === 404;
   return /\b404\b/.test(String((error as { message?: unknown })?.message ?? error));
@@ -784,7 +784,7 @@ export const FORWARDER_VERSION_PREFIX = "9999.0.0-forwarder-";
  *
  * @internal
  */
-export const FORWARD_CHECK =
+const FORWARD_CHECK =
   "const addon = require(process.argv[1]);" +
   " const format = typeof addon.forwardSupported === 'function' ? addon.forwardSupported() : 0;" +
   " if (!(format >= 1)) { console.error('forwardSupported() is ' + format); process.exit(3); }";
@@ -1036,7 +1036,7 @@ const PER_BRANCH_RECIPE =
   'namespace: ({ environment, branch }) => environment === "production" ? "production" : perBranch(branch)';
 
 /** Why `vercel()` needs a namespace, with the usual choices to copy. */
-export function missingNamespaceError(): Error {
+function missingNamespaceError(): Error {
   return new Error(
     "vercel(): pass `namespace`, which names this deployment's core (its Sandbox is jazz-<project>-<namespace>). The usual choices:\n" +
       '  vercel({ blobs: "sqlite", namespace: ({ environment }) => environment, region: "iad1" }) // one core per Vercel environment\n' +
@@ -1048,7 +1048,7 @@ export function missingNamespaceError(): Error {
 const SANDBOX_REGIONS_DOCS = "https://vercel.com/docs/sandbox/concepts/regions";
 
 /** Why `vercel()` needs a region, with the one that keeps existing cores where they are. */
-export function missingRegionError(): Error {
+function missingRegionError(): Error {
   return new Error(
     "vercel(): pass `region`, the Vercel region this deployment's core runs and keeps its data in (its Sandbox and its Drive, fixed when the core is created). " +
       "Earlier versions created every core in iad1; to keep existing cores where they are, pass:\n" +
@@ -1231,7 +1231,7 @@ export function perBranch(branch: string | undefined): string {
 }
 
 /** The context a namespace function gets for the deployment `env` describes. */
-export function namespaceContext(env: Record<string, string | undefined>): VercelNamespaceContext {
+function namespaceContext(env: Record<string, string | undefined>): VercelNamespaceContext {
   return {
     environment: env.VERCEL_TARGET_ENV || env.VERCEL_ENV || "development",
     branch: env.VERCEL_GIT_COMMIT_REF || undefined,
@@ -1243,7 +1243,7 @@ export function namespaceContext(env: Record<string, string | undefined>): Verce
  * call time, or a function's result): what it becomes in the Sandbox's
  * name, refused when empty or too long for `project`.
  */
-export function checkNamespace(
+function checkNamespace(
   namespace: unknown,
   project: string,
   context?: VercelNamespaceContext,

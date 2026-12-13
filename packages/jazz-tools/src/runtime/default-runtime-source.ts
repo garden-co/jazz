@@ -133,7 +133,7 @@ export { selfSignedClientProofFromConfig };
  * learned from its backend, so a browser shares keys with the app's Node
  * and native clients), else its client scope.
  */
-export function encryptionDomain(config: DbConfig): string {
+function encryptionDomain(config: DbConfig): string {
   return config.localFirstFounding ?? clientScope(config);
 }
 

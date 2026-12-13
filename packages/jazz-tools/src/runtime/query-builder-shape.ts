@@ -21,7 +21,7 @@ export interface BuiltRelation {
   };
 }
 
-export interface BuiltUnionArm {
+interface BuiltUnionArm {
   label: string;
   input: BuiltRelation;
 }

@@ -70,7 +70,7 @@ interface TokenFile {
 /** The environment variables the inspect tools read. */
 export type InspectEnv = Readonly<Record<string, string | undefined>>;
 
-export function tokenStorePath(env: InspectEnv = process.env): string {
+function tokenStorePath(env: InspectEnv = process.env): string {
   return join(configDir(env), "inspect-tokens.json");
 }
 
@@ -197,7 +197,7 @@ export async function callInspector<T = unknown>(
 
 export type GrantRequest = Omit<InspectGrantRequest, "callback" | "state">;
 
-export function encodeGrant(grant: InspectGrantRequest): string {
+function encodeGrant(grant: InspectGrantRequest): string {
   return Buffer.from(JSON.stringify(grant)).toString("base64url");
 }
 
@@ -331,7 +331,7 @@ export async function requestApproval(
 }
 
 /** The shortest an agent token may live, as the backend mints them. */
-export const MIN_TOKEN_TTL_SECONDS = 60;
+const MIN_TOKEN_TTL_SECONDS = 60;
 
 /** Parse a duration like `30m`, `1h`, `1d` or a number of seconds. */
 export function parseDuration(text: string): number {

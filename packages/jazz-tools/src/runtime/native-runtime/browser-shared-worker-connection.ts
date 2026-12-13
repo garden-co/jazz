@@ -201,7 +201,7 @@ export function createBrowserSharedWorkerBaseName(
 }
 
 /** How long a store delete may take before the page gives up on the worker (it tries again later). */
-export const DELETE_STORE_TIMEOUT_MS = 30_000;
+const DELETE_STORE_TIMEOUT_MS = 30_000;
 
 /**
  * Delete `dbName`'s store through its broker worker, without opening it

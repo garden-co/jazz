@@ -7,10 +7,6 @@ type MutationResult<T> = {
 
 type MaybePromise<T> = T | Promise<T>;
 
-export async function writeValue<T>(write: MaybePromise<MutationResult<T>>): Promise<T> {
-  return (await write).value;
-}
-
 export async function waitForWrite<T>(
   write: MaybePromise<MutationResult<T>>,
   options: { tier: DurabilityTier },
