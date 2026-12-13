@@ -27,7 +27,14 @@ use common::{
 
 const ME: [&str; 2] = ["identity", "subject"];
 
+thread_local! {
+    /// The history rule `messages` declares in this thread's tests.
+    static MESSAGES_HISTORY: RefCell<jazz::tools::HistoryPolicy> =
+        const { RefCell::new(jazz::tools::HistoryPolicy::Omitted) };
+}
+
 fn schema() -> JazzSchema {
+    let history = MESSAGES_HISTORY.with(|history| history.borrow().clone());
     compile_schema(
         &SchemaBuilder::new()
             .table(
@@ -45,10 +52,13 @@ fn schema() -> JazzSchema {
                 TableSchemaBuilder::new("messages")
                     .fk_column("room", "rooms")
                     .column("body", ColumnType::Text)
-                    .policies(read_and_allow_all_writes(exists(
-                        "memberships",
-                        vec![outer_eq("room", "room"), session_eq("member", &ME)],
-                    ))),
+                    .policies(
+                        read_and_allow_all_writes(exists(
+                            "memberships",
+                            vec![outer_eq("room", "room"), session_eq("member", &ME)],
+                        ))
+                        .with_history(history),
+                    ),
             )
             .table(
                 TableSchemaBuilder::new("notes")
@@ -2539,6 +2549,23 @@ fn a_resumed_window_ships_only_rows_that_entered_it() {
 /// when nothing changed), and in all they ship less than half as much.
 #[test]
 fn resumed_windows_match_fresh_ones_through_random_churn() {
+    random_churn();
+}
+
+/// The same, with `messages` declaring a history rule: a resumed read's
+/// prior result is the one served then, which no history rule gated, so a
+/// resume still matches a fresh opening (SPEC 7.6, "Reads of the past").
+#[test]
+fn resumed_windows_match_fresh_ones_under_a_history_rule() {
+    MESSAGES_HISTORY.with(|history| {
+        *history.borrow_mut() = jazz::tools::HistoryPolicy::Rule(
+            jazz::tools::HistoryPolicy::current_and_historical_access(),
+        )
+    });
+    random_churn();
+}
+
+fn random_churn() {
     let mut resumed_total = 0usize;
     let mut fresh_total = 0usize;
     let mut resumed_rounds = 0usize;
