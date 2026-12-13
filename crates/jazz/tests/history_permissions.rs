@@ -1438,3 +1438,107 @@ fn a_frozen_branch_base_follows_the_history_rule() {
         assert_eq!(read(&db), expected, "{rule:?}");
     }
 }
+
+/// A policy's evidence is not history: `notes` is readable to whoever holds
+/// a `grants` row, and no one can read `grants`. Bob holds a grant on
+/// `main` when the draft freezes; then `main` edits it (Bob keeps it). The
+/// grant's frozen version is superseded, but the policy reads it as
+/// evidence, so the frozen view still shows Bob the note, as the live one
+/// does.
+#[test]
+fn a_policy_reads_a_frozen_bases_evidence_ungated() {
+    use common::{exists, outer_eq, session_eq};
+    let writable = || {
+        TablePolicies::new()
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+    };
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("title", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(writable().with_select(exists(
+                        "grants",
+                        vec![
+                            outer_eq("note", "id"),
+                            session_eq("account", &["identity", "subject"]),
+                        ],
+                    ))),
+            )
+            .table(
+                TableSchemaBuilder::new("grants")
+                    .column("branch_id", ColumnType::Uuid)
+                    .fk_column("note", "notes")
+                    .column("account", ColumnType::Text)
+                    .column("level", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(writable()),
+            )
+            .build(),
+    );
+    let db = open(schema);
+    let on_main = |table: &str, id: RowUuid, cells: BTreeMap<String, Value>| {
+        block_on(db.insert(
+            table,
+            cells,
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(branch(1)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    };
+    let grant = RowUuid::from_bytes([9; 16]);
+    let grant_cells = |level: &str| {
+        BTreeMap::from([
+            ("note".to_owned(), Value::Uuid(note().0)),
+            ("account".to_owned(), Value::String(subject(bob()))),
+            ("level".to_owned(), Value::String(level.into())),
+        ])
+    };
+    on_main(
+        "notes",
+        note(),
+        BTreeMap::from([("title".to_owned(), Value::String("shared".into()))]),
+    );
+    on_main("grants", grant, grant_cells("read"));
+    let snapshot = block_on(db.capture_snapshot()).unwrap();
+    let read = |base: Option<jazz::protocol::BranchViewBase>| {
+        let prepared = db.prepare_query(&Query::from("notes")).unwrap();
+        block_on(db.all_for_identity(
+            &prepared,
+            ReadOpts::default().branch_view(branch(2), base),
+            bob(),
+        ))
+        .map(|rows| titles(&rows))
+        .map_err(|e| e.to_string())
+    };
+    let frozen = || {
+        Some(jazz::protocol::BranchViewBase::Snapshot {
+            branch: branch(1),
+            snapshot: snapshot.clone(),
+        })
+    };
+    let live = || Some(jazz::protocol::BranchViewBase::Current(branch(1)));
+    assert_eq!(read(frozen()), Ok(vec!["shared".to_owned()]));
+    assert_eq!(read(live()), Ok(vec!["shared".to_owned()]));
+    block_on(db.update(
+        "grants",
+        grant,
+        grant_cells("read+comment"),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: branch(1),
+                base: None,
+            },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(read(frozen()), Ok(vec!["shared".to_owned()]));
+    assert_eq!(read(live()), Ok(vec!["shared".to_owned()]));
+}

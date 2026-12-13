@@ -701,7 +701,9 @@ the read policy at the cut. With the rule omitted, that is the default,
 `allOf(hasCurrentAccess(), hasHistoricalAccess())`: a reader who has since lost
 access to a row reads none of its old versions this way either. The version no
 later write superseded needs only the read policy. A frozen base's versions
-are judged by the base's own branch. A resumed read that rebuilds its prior
+are judged by the base's own branch. The rule gates only the rows the read
+returns: rows a policy reads as evidence (an `exists` over another table, a
+relation's read policy) are taken as of the cut, ungated. A resumed read that rebuilds its prior
 result as of the position it was served at is not a read of the past: those
 versions were current then and read live, so no history rule gates the
 rebuild; a read through a frozen base opens afresh instead of resuming.

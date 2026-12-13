@@ -291,9 +291,9 @@ pub(crate) struct Ctx<'a> {
     cut_seq_sql: Option<String>,
     /// Compiling a `past` condition: no other may nest in it.
     in_past: bool,
-    /// Compiling a superseded version's history gate (see
-    /// [`Ctx::superseded_gate`]): the rows its conditions read are not
-    /// gated again.
+    /// Compiling a policy or a superseded version's history gate (see
+    /// [`Ctx::superseded_gate`]): the rows its conditions read are
+    /// evidence, not gated by a history rule.
     in_history_gate: bool,
     /// Pins of the root row's columns: `(column SQL, placeholder)` for each
     /// top-level `column IS literal` filter of a plain read (see
@@ -2745,7 +2745,26 @@ impl<'a> Ctx<'a> {
         self.present(identity)
     }
 
+    /// A policy's conditions read rows as evidence, never shipped to the
+    /// reader, so no history rule gates them (SPEC 7.6, "Reads of the
+    /// past"): a frozen base judges a row by the evidence at its cut, as a
+    /// snapshot read does.
     fn policy_expr(
+        &mut self,
+        policy: &PolicyExpr,
+        table: &Table,
+        alias: &str,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let gated = std::mem::replace(&mut self.in_history_gate, true);
+        let compiled = self.policy_expr_body(policy, table, alias, outer, session, depth);
+        self.in_history_gate = gated;
+        compiled
+    }
+
+    fn policy_expr_body(
         &mut self,
         policy: &PolicyExpr,
         table: &Table,

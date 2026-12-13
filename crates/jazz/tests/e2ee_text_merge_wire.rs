@@ -2332,9 +2332,11 @@ fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
 /// E2EE R19 through the head, over a frozen base (SPEC 11, §5.7 "Inherited
 /// cells"): a reader who reads the doc through the draft view over main as
 /// of a capture, and may no longer read it on main, reads main's mark at
-/// the cut and its later resolution; never a mark main gets after the cut,
-/// nor its resolution (ciphertext of what main says after the cut, which
-/// the reader may not read on main).
+/// the cut; never a mark main gets after the cut, nor its resolution
+/// (ciphertext of what main says after the cut, which the reader may not
+/// read on main). The mark's own later resolution doesn't reach them
+/// either: by then the doc's version at the cut is history, and the
+/// default history rule needs current access (SPEC 7.6).
 ///
 /// A replica must have synced past a cut to read at it, so the reader is
 /// in main's team until the capture: then the doc moves to another team.
@@ -2344,7 +2346,7 @@ fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
 ///   alice ── the doc to team blue: the reader may not read it on main
 ///   reader (draft over main as of the capture) ── main's image with M1
 ///   alice, bob ── concurrent bodies after the cut ──► M2, resolved ── never to it
-///   M1 resolved ──────────────────────────────────────────────────── to it
+///   M1 resolved, after the reader lost the doc ──────────────────── never to it
 /// ```
 #[test]
 fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
@@ -2405,12 +2407,17 @@ fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
             assert!(!got(id), "M2's {role} never reaches the frozen reader");
         }
     }
-    // M1's resolution lands later: the frozen reader reads it.
+    // M1's resolution lands later, when the doc's version at the cut is
+    // history the reader may no longer read: under the default history
+    // rule (hasCurrentAccess()), it never reaches them (SPEC 7.6).
     resolve_on_main(&core, m1);
     pump_branched(&core, &peers);
     let r1 = main_merge_ids(&core, "resolution", m1);
     assert_eq!(r1.len(), 1);
-    assert!(got(r1[0]), "M1's resolution reaches the frozen reader");
+    assert!(
+        !got(r1[0]),
+        "M1's resolution, of history the reader lost, never reaches them"
+    );
 }
 
 // ---- reading through the head: what is never admitted ----
