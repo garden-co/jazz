@@ -107,14 +107,14 @@ use row_history::row_erased;
 pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
-    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
-    MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction,
-    RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
-    Transfer, TransferProgress, TransferState, TransferSubscription, Transport, TransportError,
-    TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase, WireChunk,
-    WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget, WireTransport,
-    WireTransportAdapter, WireWrite, WriteConflict, decode_message, duplex, encode_frames,
-    encode_frames_for_peer, validate_frame_batch_for_corpus,
+    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, DownloadWatch, FirstLoad,
+    FrameJoiner, Image, MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan,
+    RejectedTransaction, RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since,
+    SubscriberId, SyncMessage, Transfer, TransferOf, TransferProgress, TransferState,
+    TransferSubscription, Transport, TransportError, TxName, UnreadableRow, UploadRefusal,
+    UploadStatus, Upstream, WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind,
+    WireOp, WirePull, WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict,
+    decode_message, duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -2319,6 +2319,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
                 transfer_listeners: sync::TransferListeners::default(),
+                downloads: RefCell::default(),
                 resumable_grants: RefCell::default(),
                 unit_inserts: RefCell::default(),
                 account_registry: RefCell::default(),
@@ -3245,6 +3246,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
         }
         chunks.landed(wanted);
+        self.inner.downloads.borrow_mut().landed += 1;
         self.inner.without_overlay().retry_awaiting().await;
     }
 
@@ -12319,6 +12321,8 @@ struct Store<
     /// Callbacks told of uploads' progress ([`Db::subscribe_transfers`]),
     /// by id, and the next id.
     pub(crate) transfer_listeners: sync::TransferListeners,
+    /// The values whose downloads are watched ([`Db::watch_download`]).
+    pub(crate) downloads: RefCell<sync::Downloads>,
     /// Per receipt author: when its resumable-age window started (ms)
     /// and the node bytes granted that age in it
     /// ([`LargeValueStagingPolicy::resumable_quota_bytes`]). In memory: a

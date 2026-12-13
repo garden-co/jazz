@@ -218,9 +218,11 @@ impl JazzHandle {
     }
 
     /// Every upload of large values under way, and the few that finished
-    /// last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
-    /// "state"}, ...]`, state `"staging"`, `"waiting"`, `"transferring"`,
-    /// `"done"` or `"failed"`.
+    /// last, then the watched downloads (`watch_download`), as JSON:
+    /// `[{"direction": "upload", "transaction", "totalBytes", "doneBytes",
+    /// "state"}, {"direction": "download", "table", "id", "column", ...}]`,
+    /// state `"staging"`, `"waiting"`, `"transferring"`, `"done"` or
+    /// `"failed"`.
     pub fn transfers(&self) -> Result<String> {
         self.core().surface(self.core().transfers())
     }
@@ -240,6 +242,20 @@ impl JazzHandle {
     pub fn download_progress(&self, table: String, id: String, column: String) -> Result<String> {
         self.core()
             .surface(self.core().download_progress(&table, &id, &column))
+    }
+
+    /// Watches the download of the large value in `column` of row `id`:
+    /// its progress reaches `watch_transfers` listeners as chunks land, and
+    /// `transfers` lists it, until `unwatch_download`. Returns the watch's
+    /// id, or `None` for a value held inline. Watching fetches nothing.
+    pub fn watch_download(&self, table: String, id: String, column: String) -> Result<Option<u64>> {
+        self.core()
+            .surface(self.core().watch_download(&table, &id, &column))
+    }
+
+    /// Stops a `watch_download` watch; an unknown id does nothing.
+    pub fn unwatch_download(&self, watch: u64) {
+        self.core().unwatch_download(watch);
     }
 
     /// Asks the token provider for a fresh token (reason `refresh`).
@@ -271,7 +287,7 @@ impl JazzHandle {
         self.watch("sync", listener)
     }
 
-    /// Calls `listener` with the uploads whose progress changed, as
+    /// Calls `listener` with the transfers whose progress changed, as
     /// `transfers` lists them: each change of state at once, progress
     /// within a state at most every 100 ms.
     pub fn watch_transfers(&self, listener: Arc<dyn StateListener>) -> Result<Arc<Watch>> {

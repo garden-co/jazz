@@ -400,7 +400,9 @@ it("reports transfers, each write's progress and drained changes after a tick", 
       decodeNativeForegroundResponse: (bytes: Uint8Array) => answers[String.fromCharCode(...bytes)],
     } as never,
   );
-  expect(db.transfers()).toEqual([transfer]);
+  // A build before downloads were reported leaves the direction out.
+  const upload = { direction: "upload", ...transfer };
+  expect(db.transfers()).toEqual([upload]);
   expect(db.transferProgress(transfer.txId)).toEqual({
     totalBytes: 10,
     doneBytes: 4,
@@ -419,11 +421,62 @@ it("reports transfers, each write's progress and drained changes after a tick", 
   const id = db.subscribeTransfers((transfers) => heard.push(transfers));
   db.tick();
   await Promise.resolve();
-  expect(heard).toEqual([[transfer]]);
+  expect(heard).toEqual([[upload]]);
   db.unsubscribeTransfers(id);
   sent.length = 0;
   db.tick();
   expect(sent).not.toContain("drainTransfers");
+});
+
+it("reports a watched download where it starts and as it is counted after ticks", async () => {
+  vi.useFakeTimers();
+  try {
+    let progress: unknown = { totalBytes: 10, doneBytes: 2, state: "staging" };
+    const db = new NativeForegroundDb(
+      { execute: (command: Uint8Array) => command, tick: vi.fn(), close: () => true },
+      {
+        encodeNativeForegroundCommand: (command: { type: string }) =>
+          Uint8Array.from(command.type, (char) => char.charCodeAt(0)),
+        decodeNativeForegroundResponse: (bytes: Uint8Array) =>
+          String.fromCharCode(...bytes) === "downloadProgress"
+            ? { type: "progress", progressJson: JSON.stringify(progress) }
+            : { type: "transfers", transfersJson: "[]" },
+      } as never,
+    );
+    const heard: unknown[] = [];
+    db.subscribeTransfers((transfers) => heard.push(...transfers));
+    const rowId = new Uint8Array(16).fill(0x11);
+    const watch = db.watchDownload("files", rowId, "body");
+    expect(watch).not.toBeNull();
+    const start = {
+      direction: "download",
+      table: "files",
+      id: "11111111-1111-1111-1111-111111111111",
+      column: "body",
+      totalBytes: 10,
+      doneBytes: 2,
+      state: "staging",
+    };
+    await Promise.resolve();
+    expect(heard).toEqual([start]);
+    expect(db.transfers()).toEqual([start]);
+    progress = { totalBytes: 10, doneBytes: 10, state: "done" };
+    // Counted again at most every 100 ms.
+    db.tick();
+    await Promise.resolve();
+    expect(heard).toHaveLength(1);
+    vi.advanceTimersByTime(100);
+    db.tick();
+    await Promise.resolve();
+    expect(heard).toEqual([start, { ...start, doneBytes: 10, state: "done" }]);
+    db.unwatchDownload(watch!);
+    expect(db.transfers()).toEqual([]);
+    // A value held inline has nothing to download.
+    progress = null;
+    expect(db.watchDownload("files", rowId, "body")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("reports no transfers from a native build without the commands", () => {

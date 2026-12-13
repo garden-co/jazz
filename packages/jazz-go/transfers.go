@@ -24,23 +24,38 @@ type TransferProgress struct {
 	State      TransferState `json:"state"`
 }
 
-// Transfer is one commit's upload of large values.
+// TransferDirection is what a Transfer moves: "upload" or "download".
+type TransferDirection string
+
+const (
+	TransferUpload   TransferDirection = "upload"
+	TransferDownload TransferDirection = "download"
+)
+
+// Transfer is one commit's upload of large values, or the download of a
+// value OnDownloadProgress follows.
 type Transfer struct {
-	// Transaction is the commit's id, as MutationError names it.
-	Transaction string `json:"transaction"`
+	Direction TransferDirection `json:"direction"`
+	// Transaction is an upload's commit id, as MutationError names it.
+	Transaction string `json:"transaction,omitempty"`
+	// Table, ID and Column name a download's value.
+	Table  string `json:"table,omitempty"`
+	ID     string `json:"id,omitempty"`
+	Column string `json:"column,omitempty"`
 	TransferProgress
 }
 
 // Transfers is every upload of large values under way, and the few that
-// finished last, oldest first. On a DB ForUser returned it is
-// ErrNotSupported: the uploads are every user's.
+// finished last, oldest first, then the downloads OnDownloadProgress
+// follows. On a DB ForUser returned it is ErrNotSupported: the uploads are
+// every user's.
 func (db *DB) Transfers(ctx context.Context) ([]Transfer, error) {
 	var t []Transfer
 	err := db.call(ctx, "transfers", map[string]any{}, &t)
 	return t, err
 }
 
-// OnTransfers is the uploads whose progress changed, as they change (each
+// OnTransfers is the transfers whose progress changed, as they change (each
 // change of state at once, progress within a state at most every 100 ms),
 // until ctx is done.
 func (db *DB) OnTransfers(ctx context.Context) (<-chan []Transfer, error) {
@@ -59,6 +74,53 @@ func (db *DB) DownloadProgress(ctx context.Context, table, id, column string) (*
 	var p *TransferProgress
 	err := db.call(ctx, "downloadProgress", map[string]any{"table": table, "id": id, "column": column}, &p)
 	return p, err
+}
+
+// OnDownloadProgress follows the download of the large value in column of
+// the row of table with id: how much of it this app holds, where it starts
+// first, then as its chunks land (each change of state at once, progress
+// within a state at most every 100 ms), until ctx is done. While followed,
+// the value is in Transfers. For a value held inline it sends nothing and
+// closes. Following fetches nothing: reading the value does.
+func (db *DB) OnDownloadProgress(ctx context.Context, table, id, column string) (<-chan TransferProgress, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	changes, err := db.OnTransfers(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	var watch *uint64
+	err = db.call(ctx, "watchDownload", map[string]any{"table": table, "id": id, "column": column}, &watch)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	out := make(chan TransferProgress, 16)
+	if watch == nil {
+		cancel()
+		close(out)
+		return out, nil
+	}
+	go func() {
+		defer close(out)
+		defer func() {
+			_ = db.call(context.Background(), "unwatchDownload", map[string]any{"watch": *watch}, nil)
+		}()
+		defer cancel()
+		for transfers := range changes {
+			for _, t := range transfers {
+				if t.Direction != TransferDownload || t.Table != table || t.ID != id || t.Column != column {
+					continue
+				}
+				select {
+				case out <- t.TransferProgress:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
 }
 
 // Write is a finished streaming write, for following its value's upload
@@ -121,7 +183,7 @@ func (w *Write) OnProgress(ctx context.Context) (<-chan TransferProgress, error)
 		}
 		for transfers := range changes {
 			for _, t := range transfers {
-				if t.Transaction != w.Transaction {
+				if t.Direction != TransferUpload || t.Transaction != w.Transaction {
 					continue
 				}
 				select {

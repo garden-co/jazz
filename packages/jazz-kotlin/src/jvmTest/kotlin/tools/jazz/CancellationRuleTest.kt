@@ -91,6 +91,7 @@ class CancellationRuleTest {
             "transfers" to { it.transfers() },
             "transferChanges" to { it.transferChanges.first() },
             "downloadProgress" to { it.downloadProgress(Items, "i", Items.note) },
+            "downloadProgressChanges" to { it.downloadProgressChanges(Items, "i", Items.note).first() },
         )
         val failures = calls.mapNotNull { (name, call) ->
             val made = cancelledBefore(call)

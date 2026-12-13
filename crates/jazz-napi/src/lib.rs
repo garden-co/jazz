@@ -3394,13 +3394,15 @@ impl NapiDb {
     }
 
     /// Every upload of large values under way, and the few that finished
-    /// last: `[{ txId, totalBytes, doneBytes, state }]`.
+    /// last, then the watched downloads: `[{ direction: "upload", txId,
+    /// totalBytes, doneBytes, state }, { direction: "download", table, id,
+    /// column, ... }]`.
     #[napi(js_name = "transfers")]
     pub fn transfers(&self) -> js::Result<JsonValue> {
         Ok(transfers_json(self.binding()?.transfers()))
     }
 
-    /// Call `callback` with the uploads whose progress changed, as
+    /// Call `callback` with the transfers whose progress changed, as
     /// `transfers` lists them; returns an id for `unsubscribeTransfers`.
     #[napi(
         js_name = "subscribeTransfers",
@@ -3447,6 +3449,33 @@ impl NapiDb {
         .map_err(host_error)?;
         serde_json::to_value(progress)
             .map_err(|error| napi::Error::from_reason(error.to_string()).into())
+    }
+
+    /// Watch the download of the value in `column` of row `row` (its id's
+    /// 16 bytes): its progress joins `transfers` and the transfer
+    /// listeners as chunks land. An id for `unwatchDownload`, or `null`
+    /// for a value held inline.
+    #[napi(js_name = "watchDownload")]
+    pub fn watch_download(
+        &self,
+        table: String,
+        row: Uint8Array,
+        column: String,
+    ) -> js::Result<Option<f64>> {
+        // Counts only this store: nothing to wait for but SQLite.
+        let watch = block_on(
+            self.binding()?
+                .watch_download(table, &row, column)
+                .map_err(host_error)?,
+        )
+        .map_err(host_error)?;
+        Ok(watch.map(|watch| watch as f64))
+    }
+
+    #[napi(js_name = "unwatchDownload")]
+    pub fn unwatch_download(&self, watch: f64) -> js::Result<()> {
+        self.binding()?.unwatch_download(watch as u64);
+        Ok(())
     }
 
     /// Ids of `table`'s rows with a write the server has neither accepted
@@ -4612,17 +4641,6 @@ impl Default for NapiThinRouter {
 }
 
 /// Uploads as JavaScript sees them: `[{ txId, totalBytes, doneBytes, state }]`.
-fn transfers_json(transfers: Vec<(String, jazz::db::TransferProgress)>) -> JsonValue {
-    JsonValue::Array(
-        transfers
-            .into_iter()
-            .map(|(tx_id, progress)| {
-                let mut value = serde_json::to_value(progress).unwrap_or(JsonValue::Null);
-                if let JsonValue::Object(fields) = &mut value {
-                    fields.insert("txId".to_owned(), JsonValue::String(tx_id));
-                }
-                value
-            })
-            .collect(),
-    )
+fn transfers_json(transfers: Vec<binding_host::HostTransfer>) -> JsonValue {
+    serde_json::to_value(transfers).unwrap_or(JsonValue::Null)
 }

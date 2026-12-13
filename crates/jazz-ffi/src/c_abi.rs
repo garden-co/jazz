@@ -299,6 +299,20 @@ pub unsafe extern "C" fn jazz_call(
             "downloadProgress" => {
                 core.download_progress(&string("table")?, &string("id")?, &string("column")?)?
             }
+            "watchDownload" => Json::from(core.watch_download(
+                &string("table")?,
+                &string("id")?,
+                &string("column")?,
+            )?)
+            .to_string(),
+            "unwatchDownload" => {
+                let watch = args
+                    .get("watch")
+                    .and_then(Json::as_u64)
+                    .ok_or_else(|| refused("\"watch\" must be a watch id"))?;
+                core.unwatch_download(watch);
+                "null".into()
+            }
             "refresh" => {
                 core.refresh()?;
                 "null".into()

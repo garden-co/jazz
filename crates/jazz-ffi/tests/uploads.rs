@@ -50,6 +50,18 @@ fn uploads_stream_a_value_in_pieces() {
     );
     // Without a server nothing uploads.
     assert_eq!(parse(&jazz.transfers().unwrap()), json!([]));
+    // A watched download is listed until unwatched.
+    let watch = jazz
+        .watch_download("things".into(), id.clone(), "blob".into())
+        .unwrap()
+        .expect("a chunked value");
+    assert_eq!(
+        parse(&jazz.transfers().unwrap()),
+        json!([{ "direction": "download", "table": "things", "id": id, "column": "blob",
+            "totalBytes": bytes.len(), "doneBytes": bytes.len(), "state": "done" }])
+    );
+    jazz.unwatch_download(watch);
+    assert_eq!(parse(&jazz.transfers().unwrap()), json!([]));
 
     let update = jazz
         .clone()
@@ -291,6 +303,7 @@ async fn an_uploads_progress_is_reported_until_done() {
         let mut last = None;
         while let Ok(reported) = changes.recv_timeout(Duration::from_secs(10)) {
             let transfer = reported.as_array().unwrap()[0].clone();
+            assert_eq!(transfer["direction"], "upload", "{transfer}");
             assert_eq!(transfer["transaction"], transaction, "{transfer}");
             // In the value's bytes, however its leaves are stored.
             assert_eq!(transfer["totalBytes"], bytes.len(), "{transfer}");
@@ -306,7 +319,9 @@ async fn an_uploads_progress_is_reported_until_done() {
             parse(&jazz.transfer_progress(transaction.clone()).unwrap()),
             {
                 let mut progress = last.clone();
-                progress.as_object_mut().unwrap().remove("transaction");
+                let fields = progress.as_object_mut().unwrap();
+                fields.remove("transaction");
+                fields.remove("direction");
                 progress
             }
         );

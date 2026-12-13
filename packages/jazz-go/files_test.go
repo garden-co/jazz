@@ -131,4 +131,40 @@ func TestFilesReportProgress(t *testing.T) {
 	if len(transfers) != 0 {
 		t.Fatalf("transfers: %+v", transfers)
 	}
+	// A followed download reports where it starts, and is listed while
+	// followed.
+	follow, stop := context.WithCancel(ctx)
+	downloads, err := db.OnDownloadProgress(follow, "files", row.ID, "content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first := <-downloads; first != *held {
+		t.Fatalf("download start: %+v", first)
+	}
+	transfers, err = db.Transfers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Transfer{Direction: TransferDownload, Table: "files", ID: row.ID, Column: "content", TransferProgress: *held}
+	if len(transfers) != 1 || transfers[0] != want {
+		t.Fatalf("transfers while followed: %+v", transfers)
+	}
+	stop()
+	for range downloads {
+	}
+	// The watch ends with the follow (asynchronously).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		transfers, err = db.Transfers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(transfers) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transfers after the follow: %+v", transfers)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

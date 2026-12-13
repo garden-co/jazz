@@ -90,6 +90,9 @@ pub(crate) struct Core {
     /// A C host's call controls (`callBegin`), by id: freed by `callEnd`,
     /// or with the handle.
     controls: Mutex<HashMap<u64, jazz_app_support::CallControl>>,
+    /// The download watches ([`Self::watch_download`]), by id: freed by
+    /// `unwatch_download`, or with the handle.
+    downloads: Mutex<HashMap<u64, jazz_app_support::DownloadWatch>>,
     /// A trusted backend client's handle acting for a user (`for_user`): it
     /// shares its parent's client, so closing it leaves that client running.
     derived: bool,
@@ -459,6 +462,7 @@ impl Core {
             contract,
             gates: Mutex::new(Vec::new()),
             controls: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(HashMap::new()),
             derived,
         }
     }
@@ -1438,8 +1442,9 @@ impl Core {
     }
 
     /// Every upload of large values under way, and the few that finished
-    /// last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
-    /// "state"}, ...]`.
+    /// last, then the watched downloads, as JSON: `[{"direction":
+    /// "upload", "transaction", "totalBytes", "doneBytes", "state"},
+    /// {"direction": "download", "table", "id", "column", ...}, ...]`.
     pub fn transfers(&self) -> Result<String> {
         let transfers = self.wait(self.open_jazz()?.transfers())?;
         Ok(serde_json::to_string(&transfers).unwrap_or_default())
@@ -1464,6 +1469,32 @@ impl Core {
         self.table(table)?;
         let progress = self.wait(jazz.download_progress(table, id, column))?;
         Ok(serde_json::to_string(&progress).unwrap_or_default())
+    }
+
+    /// Watch the download of the large value in `column` of row `id`
+    /// (`Jazz::watch_download`): the id to stop it with
+    /// [`Self::unwatch_download`], or `None` for a value held inline.
+    pub fn watch_download(&self, table: &str, id: &str, column: &str) -> Result<Option<u64>> {
+        let jazz = self.open_jazz()?;
+        let id = convert::parse_id(id, "the id")?;
+        self.table(table)?;
+        let Some(watch) = self.wait(jazz.watch_download(table, id, column))? else {
+            return Ok(None);
+        };
+        let watch_id = self.next_tx.fetch_add(1, Ordering::Relaxed);
+        self.downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(watch_id, watch);
+        Ok(Some(watch_id))
+    }
+
+    /// Stop a [`Self::watch_download`] watch; an unknown id does nothing.
+    pub fn unwatch_download(&self, watch: u64) {
+        self.downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&watch);
     }
 
     pub fn member_remove(&self, table: &str, id: &str, account: &str) -> Result<u64> {

@@ -143,7 +143,9 @@ pub use session::{
 pub use subscription::{Added, Delta, Removed, Rows, Subscription, Updated, ValueSplice};
 pub use table::{Fields, Implementations, Insert, NoUpdate, Table, Updatable, Update};
 pub use transaction::{OpenTransaction, Transaction};
-pub use transfers::{Transfer, TransferProgress, TransferState, Transfers};
+pub use transfers::{
+    DownloadWatch, Transfer, TransferOf, TransferProgress, TransferState, Transfers,
+};
 pub use value::{ColumnValue, Json, Timestamp};
 #[doc(hidden)]
 pub use writes::note_committed;

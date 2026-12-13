@@ -59,7 +59,9 @@ use crate::values::{
 use crate::wire::FEATURE_ROWS_V1;
 use std::cell::Cell as StdCell;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -1607,12 +1609,63 @@ pub enum TransferState {
     Failed,
 }
 
-/// One commit's upload: `tx` is its local seq.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// What a transfer moves: one commit's upload (`tx` is its local seq), or
+/// the download of one watched value ([`Db::watch_download`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TransferOf {
+    Upload {
+        tx: u64,
+    },
+    Download {
+        table: String,
+        row: crate::ids::RowUuid,
+        column: String,
+    },
+}
+
+/// One transfer's progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transfer {
-    pub tx: u64,
+    pub of: TransferOf,
     pub progress: TransferProgress,
+}
+
+impl Transfer {
+    /// The commit an upload is for (its local seq); `None` for a download.
+    pub fn upload_tx(&self) -> Option<u64> {
+        match self.of {
+            TransferOf::Upload { tx } => Some(tx),
+            TransferOf::Download { .. } => None,
+        }
+    }
+}
+
+/// A [`Db::watch_download`] registration; pass it to
+/// [`Db::unwatch_download`] to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DownloadWatch(pub u64);
+
+/// The values whose downloads are watched ([`Db::watch_download`]), with
+/// what was last reported of each.
+#[derive(Default)]
+pub(crate) struct Downloads {
+    next: u64,
+    /// Bumped as chunks or rows land: a watched value is counted again
+    /// only after something landed since its last count.
+    pub(crate) landed: u64,
+    watches: HashMap<u64, (String, crate::ids::RowUuid, String)>,
+    cells: BTreeMap<(String, crate::ids::RowUuid, String), WatchedDownload>,
+}
+
+struct WatchedDownload {
+    watchers: usize,
+    /// As last computed, and when it was last reported.
+    progress: TransferProgress,
+    reported_at: Option<i64>,
+    /// Computed but not reported yet (throttled).
+    unreported: bool,
+    /// [`Downloads::landed`] when it was last counted.
+    counted: u64,
 }
 
 /// What a client knows of one of its own commits' uploads.
@@ -8807,7 +8860,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => {}
             }
             client.uploads_reported.insert(tx, (now, progress));
-            due.push(Transfer { tx, progress });
+            due.push(Transfer {
+                of: TransferOf::Upload { tx },
+                progress,
+            });
         }
         client.uploads_changed = kept;
         // Finished uploads past the newest few are forgotten.
@@ -13060,18 +13116,30 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let Some(client) = inner.client() else {
             return Vec::new();
         };
-        if client.no_server() {
-            return Vec::new();
-        }
-        let connected = client.port.connected();
-        client
-            .uploads
-            .iter()
-            .map(|(tx, upload)| Transfer {
-                tx: *tx,
-                progress: upload.progress(connected),
-            })
-            .collect()
+        let mut transfers: Vec<Transfer> = if client.no_server() {
+            Vec::new()
+        } else {
+            let connected = client.port.connected();
+            client
+                .uploads
+                .iter()
+                .map(|(tx, upload)| Transfer {
+                    of: TransferOf::Upload { tx: *tx },
+                    progress: upload.progress(connected),
+                })
+                .collect()
+        };
+        transfers.extend(self.inner.downloads.borrow().cells.iter().map(
+            |((table, row, column), cell)| Transfer {
+                of: TransferOf::Download {
+                    table: table.clone(),
+                    row: *row,
+                    column: column.clone(),
+                },
+                progress: cell.progress,
+            },
+        ));
+        transfers
     }
 
     /// Call `listener` with the uploads whose progress changed, after the
@@ -13102,22 +13170,155 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .insert(subscription.0);
     }
 
-    /// Tell the listeners what changed of uploads' progress.
-    fn report_transfers(&self) {
+    /// Watch the download of the large value in `column` of `row`: its
+    /// progress (the bytes of its tree this replica holds, as
+    /// [`Db::download_progress`] counts them) reaches the
+    /// [`Db::subscribe_transfers`] listeners as it changes, at most every
+    /// 100 ms within a state, and [`Db::transfers`] lists it. The
+    /// listeners hear its progress at once, as it starts. `None` for a
+    /// value held inline, which has nothing to download. Watching fetches
+    /// nothing: reads (or keeping the value offline) do.
+    pub async fn watch_download(
+        &self,
+        table: &str,
+        row: crate::ids::RowUuid,
+        column: &str,
+    ) -> Result<Option<DownloadWatch>, Error> {
+        let Some(progress) = self.download_progress(table, row, column).await? else {
+            return Ok(None);
+        };
+        let key = (table.to_owned(), row, column.to_owned());
+        let id = {
+            let mut downloads = self.inner.downloads.borrow_mut();
+            let id = downloads.next;
+            downloads.next += 1;
+            downloads.watches.insert(id, key.clone());
+            let counted = downloads.landed;
+            let cell = downloads
+                .cells
+                .entry(key.clone())
+                .or_insert(WatchedDownload {
+                    watchers: 0,
+                    progress,
+                    reported_at: None,
+                    unreported: false,
+                    counted,
+                });
+            cell.watchers += 1;
+            cell.progress = progress;
+            cell.counted = counted;
+            cell.unreported = false;
+            cell.reported_at = Some(now_ms());
+            id
+        };
+        // The listeners hear where it starts.
+        self.tell_transfer_listeners(&[Transfer {
+            of: TransferOf::Download {
+                table: key.0,
+                row: key.1,
+                column: key.2,
+            },
+            progress,
+        }]);
+        Ok(Some(DownloadWatch(id)))
+    }
+
+    /// Stop a [`Db::watch_download`] watch.
+    pub fn unwatch_download(&self, watch: DownloadWatch) {
+        let mut downloads = self.inner.downloads.borrow_mut();
+        let Some(key) = downloads.watches.remove(&watch.0) else {
+            return;
+        };
+        if let Some(cell) = downloads.cells.get_mut(&key) {
+            cell.watchers -= 1;
+            if cell.watchers == 0 {
+                downloads.cells.remove(&key);
+            }
+        }
+    }
+
+    /// The watched downloads whose progress is due to be reported: each is
+    /// counted again when something landed since its last count, at most
+    /// every 100 ms, and reported when it changed (a change of state at
+    /// once).
+    async fn due_downloads(&self) -> Vec<Transfer> {
+        let now = now_ms();
+        let throttled = |cell: &WatchedDownload| {
+            cell.reported_at
+                .is_some_and(|at| now - at < TRANSFER_REPORT_MS)
+        };
+        let (landed, stale): (u64, Vec<_>) = {
+            let downloads = self.inner.downloads.borrow();
+            let stale = downloads
+                .cells
+                .iter()
+                .filter(|(_, cell)| cell.unreported || cell.counted != downloads.landed)
+                .map(|(key, _)| key.clone())
+                .collect();
+            (downloads.landed, stale)
+        };
+        let mut due = Vec::new();
+        for key in stale {
+            // A value gone, or now held inline, is reported done.
+            let counted = self
+                .download_progress(&key.0, key.1, &key.2)
+                .await
+                .ok()
+                .flatten();
+            let mut downloads = self.inner.downloads.borrow_mut();
+            let Some(cell) = downloads.cells.get_mut(&key) else {
+                continue;
+            };
+            cell.counted = landed;
+            let progress = counted.unwrap_or(TransferProgress {
+                total_bytes: cell.progress.total_bytes,
+                done_bytes: cell.progress.total_bytes,
+                state: TransferState::Done,
+            });
+            let state_changed = progress.state != cell.progress.state;
+            cell.unreported |= progress != cell.progress;
+            cell.progress = progress;
+            if cell.unreported && (state_changed || !throttled(cell)) {
+                cell.unreported = false;
+                cell.reported_at = Some(now);
+                due.push(Transfer {
+                    of: TransferOf::Download {
+                        table: key.0.clone(),
+                        row: key.1,
+                        column: key.2.clone(),
+                    },
+                    progress,
+                });
+            }
+        }
+        due
+    }
+
+    /// Tell the listeners what changed of transfers' progress: uploads,
+    /// and the watched `downloads` due.
+    fn report_transfers(&self, downloads: Vec<Transfer>) {
         let listeners = &self.inner.transfer_listeners;
         if listeners.listeners.borrow().is_empty() {
             // Nothing listens: the changes still count down the throttle.
             let _ = self.inner.without_overlay().due_transfers();
             return;
         }
-        let due = self.inner.without_overlay().due_transfers();
-        if due.is_empty() {
+        let mut due = self.inner.without_overlay().due_transfers();
+        due.extend(downloads);
+        self.tell_transfer_listeners(&due);
+    }
+
+    /// Call the [`Db::subscribe_transfers`] listeners with `due`, unless
+    /// it is empty.
+    fn tell_transfer_listeners(&self, due: &[Transfer]) {
+        let listeners = &self.inner.transfer_listeners;
+        if due.is_empty() || listeners.listeners.borrow().is_empty() {
             return;
         }
         // A listener may subscribe or unsubscribe as it runs.
         let mut taken = std::mem::take(&mut *listeners.listeners.borrow_mut());
         for (_, listener) in &mut taken {
-            listener(&due);
+            listener(due);
         }
         let dropped = std::mem::take(&mut *listeners.dropped.borrow_mut());
         taken.retain(|(id, _)| !dropped.contains(id));
@@ -13465,7 +13666,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         self.flush_settled();
         self.client_send().await?;
-        self.report_transfers();
+        let downloads = self.due_downloads().await;
+        self.report_transfers(downloads);
         Ok(())
     }
 
@@ -13522,6 +13724,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // Chunks are not ordered with rows; everything else is applied
             // in arrival order.
             let mut queue = VecDeque::new();
+            if !inbound.is_empty() {
+                inner.downloads.borrow_mut().landed += 1;
+            }
             for message in inbound {
                 match message {
                     SyncMessage::Chunks { nodes, missing } => {

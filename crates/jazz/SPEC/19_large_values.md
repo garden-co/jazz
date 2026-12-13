@@ -826,17 +826,21 @@ Bindings copy completed results into host-owned buffers. The public API does
 not expose epochs, cells, node hashes, tree nodes, leases or retry state.
 
 **Transfer progress.** It may expose how far a transfer got, in bytes and a
-coarse state, and nothing finer. An upload is a commit's: `totalBytes` is what
-it sends (its values' length until it starts, then its new nodes' bytes),
-`doneBytes` what the server stored (§19.8, acknowledged end to end), and its
+coarse state, and nothing finer. An upload is a commit's: `totalBytes` is its
+values' logical length, `doneBytes` the part of it the server stored (§19.8,
+acknowledged end to end; nodes it already held count as stored), and its
 state one of `staging` (not started on this link), `waiting` (offline or
 waiting to try again, without saying which), `transferring`, `done` (the
 commit was accepted) or `failed` (refused). A download is a cell's: the bytes
 of its tree the replica holds out of all of them, `done` once it holds them
-all. Progress only grows within a link; a new link may restart an upload that
-cannot resume. Listeners hear each change of state at once and progress within
-a state at most every 100 ms per transfer (Rust: `Db::transfer_progress`,
-`Db::transfers`, `Db::subscribe_transfers`, `Db::download_progress`).
+all. A download is reported only while the app watches its cell, by table, row
+and column: watching fetches nothing, and the replica counts the cell again
+only after chunks or rows landed. Progress only grows within a link; a new link
+may restart an upload that cannot resume. Listeners hear each change of state
+at once and progress within a state at most every 100 ms per transfer, a
+watched download where it starts as soon as it is watched (Rust:
+`Db::transfer_progress`, `Db::transfers`, `Db::subscribe_transfers`,
+`Db::download_progress`, `Db::watch_download`).
 
 ## Open questions
 

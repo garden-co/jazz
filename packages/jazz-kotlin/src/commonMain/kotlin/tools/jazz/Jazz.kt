@@ -218,11 +218,11 @@ public class Jazz internal constructor(
         awaitClose { cancel() }
     }.buffer(Channel.UNLIMITED)
 
-    /** Every upload of large values under way, and the few that finished last, oldest first. */
+    /** Every upload of large values under way, and the few that finished last, oldest first, then the followed downloads ([downloadProgressChanges]). */
     public suspend fun transfers(): List<Transfer> = io { Transfer.parseList(native.transfers()) }
 
     /**
-     * The uploads whose progress changed, as they change: each change of
+     * The transfers whose progress changed, as they change: each change of
      * state at once, progress within a state at most every 100 ms.
      * Collecting starts watching.
      */
@@ -244,6 +244,39 @@ public class Jazz internal constructor(
     /** How much of [column]'s large value in row [id] this app holds; `null` for a value held inline. */
     public suspend fun downloadProgress(table: BaseTable<*, *>, id: String, column: Column<*>): TransferProgress? =
         io { native.downloadProgress(table.tableName, id, column.name)?.let(TransferProgress::parse) }
+
+    /**
+     * Follows the download of [column]'s large value in row [id]: how much
+     * of it this app holds, where it starts first, then as its chunks land
+     * (each change of state at once, progress within a state at most every
+     * 100 ms), until collection stops. While followed, the value is in
+     * [transfers]. For a value held inline it emits nothing. Following
+     * fetches nothing: reading the value does.
+     */
+    public fun downloadProgressChanges(table: BaseTable<*, *>, id: String, column: Column<*>): Flow<TransferProgress> =
+        callbackFlow {
+            val name = table.tableName
+            val ours = { t: Transfer -> t.direction == TransferDirection.Download && t.table == name && t.id == id && t.column == column.name }
+            // Listening before the watch starts: the watch reports where it starts.
+            val stopListening = startHandle(dispatcher, giveBack = { it() }) {
+                checkOpen()
+                native.watchTransfers { json ->
+                    if (isClosedNotice(json)) close() else Transfer.parseList(json).filter(ours).forEach { trySend(it.progress) }
+                }
+            }
+            val watch = try {
+                io { native.watchDownload(name, id, column.name) }
+            } catch (e: Throwable) {
+                stopListening()
+                throw e
+            }
+            // A value held inline has nothing to download.
+            if (watch == null) close()
+            awaitClose {
+                stopListening()
+                if (watch != null) native.unwatchDownload(watch)
+            }
+        }.buffer(Channel.UNLIMITED)
 
     private fun isClosedNotice(json: String): Boolean =
         json.contains("\"kind\"") &&

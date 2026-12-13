@@ -1001,11 +1001,18 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     
     /**
      * Every upload of large values under way, and the few that finished
-     * last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
-     * "state"}, ...]`, state `"staging"`, `"waiting"`, `"transferring"`,
-     * `"done"` or `"failed"`.
+     * last, then the watched downloads (`watch_download`), as JSON:
+     * `[{"direction": "upload", "transaction", "totalBytes", "doneBytes",
+     * "state"}, {"direction": "download", "table", "id", "column", ...}]`,
+     * state `"staging"`, `"waiting"`, `"transferring"`, `"done"` or
+     * `"failed"`.
      */
     func transfers() throws  -> String
+    
+    /**
+     * Stops a `watch_download` watch; an unknown id does nothing.
+     */
+    func unwatchDownload(watch: UInt64) 
     
     /**
      * Sets the columns `patch_json` names on the row with this id.
@@ -1038,6 +1045,14 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     func waitForSync(tier: String) throws 
     
     /**
+     * Watches the download of the large value in `column` of row `id`:
+     * its progress reaches `watch_transfers` listeners as chunks land, and
+     * `transfers` lists it, until `unwatch_download`. Returns the watch's
+     * id, or `None` for a value held inline. Watching fetches nothing.
+     */
+    func watchDownload(table: String, id: String, column: String) throws  -> UInt64?
+    
+    /**
      * Calls `listener` with each write the server refused that no durable
      * wait (a `global` tier, `wait_for_sync`) reported, as TS's
      * `onMutationError`: `{"transaction", "message", "code", "reason",
@@ -1058,7 +1073,7 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     func watchSync(listener: StateListener) throws  -> Watch
     
     /**
-     * Calls `listener` with the uploads whose progress changed, as
+     * Calls `listener` with the transfers whose progress changed, as
      * `transfers` lists them: each change of state at once, progress
      * within a state at most every 100 ms.
      */
@@ -1742,9 +1757,11 @@ open func transferProgress(transaction: String)throws  -> String  {
     
     /**
      * Every upload of large values under way, and the few that finished
-     * last, as JSON: `[{"transaction", "totalBytes", "doneBytes",
-     * "state"}, ...]`, state `"staging"`, `"waiting"`, `"transferring"`,
-     * `"done"` or `"failed"`.
+     * last, then the watched downloads (`watch_download`), as JSON:
+     * `[{"direction": "upload", "transaction", "totalBytes", "doneBytes",
+     * "state"}, {"direction": "download", "table", "id", "column", ...}]`,
+     * state `"staging"`, `"waiting"`, `"transferring"`, `"done"` or
+     * `"failed"`.
      */
 open func transfers()throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
@@ -1753,6 +1770,18 @@ open func transfers()throws  -> String  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Stops a `watch_download` watch; an unknown id does nothing.
+     */
+open func unwatchDownload(watch: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_unwatch_download(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(watch),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -1833,6 +1862,24 @@ open func waitForSync(tier: String)throws   {try rustCallWithError(FfiConverterT
 }
     
     /**
+     * Watches the download of the large value in `column` of row `id`:
+     * its progress reaches `watch_transfers` listeners as chunks land, and
+     * `transfers` lists it, until `unwatch_download`. Returns the watch's
+     * id, or `None` for a value held inline. Watching fetches nothing.
+     */
+open func watchDownload(table: String, id: String, column: String)throws  -> UInt64?  {
+    return try  FfiConverterOptionUInt64.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_watch_download(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(table),
+        FfiConverterString.lower(id),
+        FfiConverterString.lower(column),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Calls `listener` with each write the server refused that no durable
      * wait (a `global` tier, `wait_for_sync`) reported, as TS's
      * `onMutationError`: `{"transaction", "message", "code", "reason",
@@ -1877,7 +1924,7 @@ open func watchSync(listener: StateListener)throws  -> Watch  {
 }
     
     /**
-     * Calls `listener` with the uploads whose progress changed, as
+     * Calls `listener` with the transfers whose progress changed, as
      * `transfers` lists them: each change of state at once, progress
      * within a state at most every 100 ms.
      */
@@ -4981,7 +5028,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_transfer_progress() != 54143) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_jazz_ffi_checksum_method_jazzhandle_transfers() != 65466) {
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_transfers() != 37720) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_unwatch_download() != 26982) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_update() != 36759) {
@@ -4999,6 +5049,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_wait_for_sync() != 43748) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_watch_download() != 33593) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_watch_mutation_errors() != 42692) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5008,7 +5061,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_watch_sync() != 26183) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_jazz_ffi_checksum_method_jazzhandle_watch_transfers() != 63382) {
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_watch_transfers() != 46969) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_session_controlled() != 4363) {

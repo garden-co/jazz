@@ -866,7 +866,8 @@ pub enum ForegroundDbCommandResponse {
     },
     /// Answer to [`ForegroundDbCommandRequest::Transfers`] and
     /// [`ForegroundDbCommandRequest::DrainTransfers`]: a JSON array of
-    /// `{ txId, totalBytes, doneBytes, state }`.
+    /// `{ direction: "upload", txId, totalBytes, doneBytes, state }` (builds
+    /// before downloads were reported leave `direction` out).
     Transfers {
         transfers_json: String,
     },

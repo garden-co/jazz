@@ -12,10 +12,21 @@ public struct TransferProgress: Decodable, Hashable, Sendable {
     public var state: TransferState
 }
 
-/// One commit's upload of large values.
+/// What a transfer moves.
+public enum TransferDirection: String, Decodable, Hashable, Sendable {
+    case upload, download
+}
+
+/// One commit's upload of large values, or the download of a value
+/// `downloadProgressChanges` follows.
 public struct Transfer: Decodable, Hashable, Sendable {
-    /// The commit's id, as `MutationError.transaction` names it.
-    public var transaction: String
+    public var direction: TransferDirection
+    /// An upload's commit id, as `MutationError.transaction` names it.
+    public var transaction: String?
+    /// A download's value: its table, row id and column.
+    public var table: String?
+    public var id: Jazz.ID?
+    public var column: String?
     public var totalBytes: UInt64
     public var doneBytes: UInt64
     public var state: TransferState
@@ -27,7 +38,8 @@ public struct Transfer: Decodable, Hashable, Sendable {
 
 extension Client {
     /// Every upload of large values under way, and the few that finished
-    /// last, oldest first.
+    /// last, oldest first, then the downloads `downloadProgressChanges`
+    /// follows.
     public func transfers() async throws -> [Transfer] {
         try await Self.typed {
             let json = try await self.controlled { handle in try handle.transfers() }
@@ -35,7 +47,7 @@ extension Client {
         }
     }
 
-    /// The uploads whose progress changed, as they change: each change of
+    /// The transfers whose progress changed, as they change: each change of
     /// state at once, progress within a state at most every 100 ms. It
     /// fails with `JazzError.closed` once the app closes.
     public var transferChanges: AsyncThrowingStream<[Transfer], any Error> {
@@ -55,6 +67,48 @@ extension Client {
             }
             return json == "null" ? nil : try Coding.decode(TransferProgress.self, json)
         }
+    }
+
+    /// Follows the download of the large value in `column` of row `id`:
+    /// how much of it this app holds, where it starts first, then as its
+    /// chunks land (each change of state at once, progress within a state
+    /// at most every 100 ms), until the stream ends. While followed, the
+    /// value is in `transfers()`. For a value held inline it yields nothing.
+    /// Following fetches nothing: reading the value does.
+    public func downloadProgressChanges<R: Row>(_ type: R.Type, id: Jazz.ID, column: String)
+        -> AsyncThrowingStream<TransferProgress, any Error>
+    {
+        let (stream, continuation) = AsyncThrowingStream<TransferProgress, any Error>.makeStream()
+        // Listening before the watch starts: the watch reports where it starts.
+        let changes = transferChanges
+        let table = R.table
+        let task = Task {
+            do {
+                let watch = try await Self.typed {
+                    try await self.controlled { handle in
+                        try handle.watchDownload(table: table, id: id, column: column)
+                    }
+                }
+                guard let watch else {
+                    continuation.finish()
+                    return
+                }
+                defer { self.handle.unwatchDownload(watch: watch) }
+                for try await transfers in changes {
+                    for transfer in transfers
+                    where transfer.direction == .download && transfer.table == table
+                        && transfer.id == id && transfer.column == column
+                    {
+                        continuation.yield(transfer.progress)
+                    }
+                }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        continuation.onTermination = { _ in task.cancel() }
+        return stream
     }
 }
 
@@ -101,7 +155,9 @@ public struct Write<Value: Sendable>: Sendable {
                     return
                 }
                 for try await transfers in changes {
-                    for transfer in transfers where transfer.transaction == write.transaction {
+                    for transfer in transfers
+                    where transfer.direction == .upload && transfer.transaction == write.transaction
+                    {
                         continuation.yield(transfer.progress)
                         if transfer.state == .done || transfer.state == .failed {
                             continuation.finish()

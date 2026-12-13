@@ -202,6 +202,11 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
         live { handle.transferProgress(transaction) }.takeUnless { it == "null" }
     override fun downloadProgress(table: String, id: String, column: String): String? =
         live { handle.downloadProgress(table, id, column) }.takeUnless { it == "null" }
+    override fun watchDownload(table: String, id: String, column: String): Long? =
+        live { handle.watchDownload(table, id, column) }?.toLong()
+    override fun unwatchDownload(watch: Long) {
+        live { handle.unwatchDownload(watch.toULong()) }
+    }
     override fun refresh(): Unit = live { handle.refresh() }
     override fun bundle(): String? = live { handle.bundle() }
     override fun memberAdd(table: String, id: String, accountId: String, tier: String?): String =

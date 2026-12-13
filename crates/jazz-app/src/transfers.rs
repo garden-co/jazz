@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use futures_util::Stream;
 use jazz::db::TransferSubscription;
-use jazz::tools::{JazzClient, ObjectId, TransactionId};
+use jazz::tools::{JazzClient, ObjectId, TransactionId, TransferTarget};
 use tokio::sync::mpsc;
 
 pub use jazz::db::{TransferProgress, TransferState};
@@ -17,19 +17,49 @@ use crate::{Jazz, Result};
 /// dropped for it.
 const TRANSFERS_MAX: usize = 1024;
 
-/// One upload's progress.
+/// One transfer's progress: an upload, or a watched download
+/// ([`Jazz::watch_download`]).
 ///
-/// Serializes as `{"transaction": "<id>", "totalBytes", "doneBytes",
-/// "state"}`, the transaction as [`crate::MutationError`] names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// Serializes as `{"direction": "upload", "transaction": "<id>",
+/// "totalBytes", "doneBytes", "state"}`, the transaction as
+/// [`crate::MutationError`] names it, or `{"direction": "download",
+/// "table", "id", "column", ...}`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Transfer {
-    /// The commit whose large values upload.
-    #[serde(serialize_with = "serialize_display")]
-    pub transaction: TransactionId,
+    #[serde(flatten)]
+    pub of: TransferOf,
     #[serde(flatten)]
     pub progress: TransferProgress,
+}
+
+/// What a [`Transfer`] moves.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "direction", rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum TransferOf {
+    /// The upload of one write's large values.
+    Upload {
+        #[serde(serialize_with = "serialize_display")]
+        transaction: TransactionId,
+    },
+    /// The download of a watched value.
+    Download {
+        table: String,
+        #[serde(serialize_with = "serialize_display")]
+        id: ObjectId,
+        column: String,
+    },
+}
+
+impl Transfer {
+    /// The write an upload is for; `None` for a download.
+    pub fn transaction(&self) -> Option<TransactionId> {
+        match self.of {
+            TransferOf::Upload { transaction } => Some(transaction),
+            TransferOf::Download { .. } => None,
+        }
+    }
 }
 
 fn serialize_display<T: std::fmt::Display, S: serde::Serializer>(
@@ -39,17 +69,22 @@ fn serialize_display<T: std::fmt::Display, S: serde::Serializer>(
     serializer.collect_str(value)
 }
 
-fn transfers(named: &[(TransactionId, TransferProgress)]) -> Vec<Transfer> {
+fn transfers(named: &[(TransferTarget, TransferProgress)]) -> Vec<Transfer> {
     named
         .iter()
-        .map(|&(transaction, progress)| Transfer {
-            transaction,
-            progress,
+        .map(|(target, progress)| Transfer {
+            of: match target.clone() {
+                TransferTarget::Upload(transaction) => TransferOf::Upload { transaction },
+                TransferTarget::Download { table, id, column } => {
+                    TransferOf::Download { table, id, column }
+                }
+            },
+            progress: *progress,
         })
         .collect()
 }
 
-/// The uploads whose progress changed, as [`Jazz::transfer_changes`]
+/// The transfers whose progress changed, as [`Jazz::transfer_changes`]
 /// reports them. Dropping it stops the reports.
 pub struct Transfers {
     receiver: mpsc::Receiver<Vec<Transfer>>,
@@ -123,6 +158,34 @@ impl Jazz {
             .await
     }
 
+    /// Watch the download of the large value in `column` of row `id`: its
+    /// progress reaches [`Jazz::transfer_changes`] streams as chunks land
+    /// (at most every 100 ms within a state), and [`Jazz::transfers`] lists
+    /// it, until the returned [`DownloadWatch`] is dropped. `None` for a
+    /// value held inline. Watching fetches nothing: reading the value (or
+    /// keeping it offline) does.
+    ///
+    /// Refused with [`crate::Error::Unsupported`] on a handle acting for a
+    /// user ([`Jazz::for_user`]).
+    pub async fn watch_download(
+        &self,
+        table: &str,
+        id: ObjectId,
+        column: &str,
+    ) -> Result<Option<DownloadWatch>> {
+        self.refuse_for_user("watch_download")?;
+        let (table, column) = (table.to_owned(), column.to_owned());
+        let watch = self
+            .with_client(move |client| async move {
+                Ok(client.watch_download(&table, id, &column).await?)
+            })
+            .await?;
+        Ok(watch.map(|watch| DownloadWatch {
+            jazz: self.clone(),
+            watch: Some(watch),
+        }))
+    }
+
     /// How much of the large value in `column` of row `id` this client
     /// holds, as a download's progress; `None` for a value held inline (or
     /// no value).
@@ -141,5 +204,21 @@ impl Jazz {
             Ok(client.download_progress(&table, id, &column).await?)
         })
         .await
+    }
+}
+
+/// A [`Jazz::watch_download`] watch; dropping it stops the watch.
+pub struct DownloadWatch {
+    jazz: Jazz,
+    watch: Option<jazz::db::DownloadWatch>,
+}
+
+impl Drop for DownloadWatch {
+    fn drop(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            self.jazz.fire(move |client: JazzClient| async move {
+                client.unwatch_download(watch);
+            });
+        }
     }
 }

@@ -197,6 +197,20 @@ public class CAbiNative private constructor(
                 },
             ),
         )
+    override fun watchDownload(table: String, id: String, column: String): Long? =
+        nullable(
+            call(
+                "watchDownload",
+                buildJsonObject {
+                    put("table", table)
+                    put("id", id)
+                    put("column", column)
+                },
+            ),
+        )?.toLong()
+    override fun unwatchDownload(watch: Long) {
+        call("unwatchDownload", buildJsonObject { put("watch", watch) })
+    }
     override fun refresh() {
         call("refresh")
     }

@@ -2008,25 +2008,20 @@ impl WasmDb {
     }
 
     /// Every upload of large values under way, and the few that finished
-    /// last: `[{ txId, totalBytes, doneBytes, state }]`.
+    /// last, then the watched downloads: `[{ direction: "upload", txId,
+    /// totalBytes, doneBytes, state }, { direction: "download", table, id,
+    /// column, ... }]`.
     #[wasm_bindgen(js_name = transfers)]
     pub fn transfers(&self) -> Result<JsValue, JsValue> {
-        let transfers: Vec<TransferJs> = self
-            .binding()?
-            .transfers()
-            .into_iter()
-            .map(TransferJs::from)
-            .collect();
-        to_json_value(&transfers)
+        to_json_value(&self.binding()?.transfers())
     }
 
-    /// Call `callback` with the uploads whose progress changed, as
+    /// Call `callback` with the transfers whose progress changed, as
     /// [`Self::transfers`] lists them; returns an id for
     /// `unsubscribeTransfers`.
     #[wasm_bindgen(js_name = subscribeTransfers)]
     pub fn subscribe_transfers(&self, callback: js_sys::Function) -> Result<f64, JsValue> {
         let subscription = self.binding()?.subscribe_transfers(move |transfers| {
-            let transfers: Vec<TransferJs> = transfers.into_iter().map(TransferJs::from).collect();
             if let Ok(value) = to_json_value(&transfers) {
                 let _ = callback.call1(&JsValue::NULL, &value);
             }
@@ -2058,6 +2053,33 @@ impl WasmDb {
         Ok(host_promise(future, |progress| {
             to_json_value(&progress).unwrap_or(JsValue::NULL)
         }))
+    }
+
+    /// Watch the download of the value in `column` of row `row` (its id's
+    /// 16 bytes): its progress joins `transfers` and the transfer
+    /// listeners as chunks land. Resolves to an id for `unwatchDownload`,
+    /// or `null` for a value held inline.
+    #[wasm_bindgen(js_name = watchDownload)]
+    pub fn watch_download(
+        &self,
+        table: String,
+        row: Vec<u8>,
+        column: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        let future = self
+            .binding()?
+            .watch_download(table, &row, column)
+            .map_err(host_error)?;
+        Ok(host_promise(future, |watch| match watch {
+            Some(watch) => JsValue::from_f64(watch as f64),
+            None => JsValue::NULL,
+        }))
+    }
+
+    #[wasm_bindgen(js_name = unwatchDownload)]
+    pub fn unwatch_download(&self, watch: f64) -> Result<(), JsValue> {
+        self.binding()?.unwatch_download(watch as u64);
+        Ok(())
     }
 
     /// Ids of `table`'s rows with a write the server has neither accepted
@@ -2696,20 +2718,5 @@ mod tests {
                 "invalid updatedAtMs {invalid:?} must fail before a write"
             );
         }
-    }
-}
-
-/// One upload as JavaScript sees it.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TransferJs {
-    tx_id: String,
-    #[serde(flatten)]
-    progress: jazz::db::TransferProgress,
-}
-
-impl From<(String, jazz::db::TransferProgress)> for TransferJs {
-    fn from((tx_id, progress): (String, jazz::db::TransferProgress)) -> Self {
-        Self { tx_id, progress }
     }
 }

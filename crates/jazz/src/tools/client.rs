@@ -2598,14 +2598,6 @@ impl JazzClient {
         self.shared.db.upload_status()
     }
 
-    /// The id this client's commit `seq` goes by.
-    fn transaction_of(&self, seq: u64) -> TransactionId {
-        TransactionId::from_committed_tx(TxId {
-            time: crate::time::TxTime(seq),
-            node: self.shared.identity.node,
-        })
-    }
-
     /// How far the upload of a transaction's large values has got: bytes
     /// and a coarse state (SPEC 19.12). `None` for a transaction without
     /// large values, or one that finished long enough ago to be forgotten.
@@ -2618,21 +2610,23 @@ impl JazzClient {
     }
 
     /// Every upload under way, and the few that finished last, oldest
-    /// first.
-    pub fn transfers(&self) -> Vec<(TransactionId, crate::db::TransferProgress)> {
+    /// first; then the watched downloads ([`JazzClient::watch_download`]).
+    pub fn transfers(&self) -> Vec<(TransferTarget, crate::db::TransferProgress)> {
+        let node = self.shared.identity.node;
         self.shared
             .db
             .transfers()
             .into_iter()
-            .map(|transfer| (self.transaction_of(transfer.tx), transfer.progress))
+            .map(|transfer| TransferTarget::named(node, transfer))
             .collect()
     }
 
-    /// Call `listener` with the uploads whose progress changed: each change
-    /// of state at once, progress within a state at most every 100 ms.
+    /// Call `listener` with the transfers whose progress changed: each
+    /// change of state at once, progress within a state at most every
+    /// 100 ms.
     pub fn subscribe_transfers(
         &self,
-        mut listener: impl FnMut(&[(TransactionId, crate::db::TransferProgress)]) + 'static,
+        mut listener: impl FnMut(&[(TransferTarget, crate::db::TransferProgress)]) + 'static,
     ) -> crate::db::TransferSubscription {
         let node = self.shared.identity.node;
         self.shared
@@ -2640,18 +2634,33 @@ impl JazzClient {
             .subscribe_transfers(Box::new(move |transfers: &[crate::db::Transfer]| {
                 let named: Vec<_> = transfers
                     .iter()
-                    .map(|transfer| {
-                        (
-                            TransactionId::from_committed_tx(TxId {
-                                time: crate::time::TxTime(transfer.tx),
-                                node,
-                            }),
-                            transfer.progress,
-                        )
-                    })
+                    .cloned()
+                    .map(|transfer| TransferTarget::named(node, transfer))
                     .collect();
                 listener(&named);
             }))
+    }
+
+    /// Watch the download of the large value in `column` of `row`: its
+    /// progress reaches [`JazzClient::subscribe_transfers`] listeners as
+    /// chunks land, and [`JazzClient::transfers`] lists it, until
+    /// [`JazzClient::unwatch_download`]. `None` for a value held inline.
+    /// Watching fetches nothing.
+    pub async fn watch_download(
+        &self,
+        table: &str,
+        object_id: ObjectId,
+        column: &str,
+    ) -> Result<Option<crate::db::DownloadWatch>> {
+        self.db()?
+            .watch_download(table, RowUuid(*object_id.uuid()), column)
+            .await
+            .map_err(|error| JazzError::Query(error.to_string()))
+    }
+
+    /// Stop a [`JazzClient::watch_download`] watch.
+    pub fn unwatch_download(&self, watch: crate::db::DownloadWatch) {
+        self.shared.db.unwatch_download(watch);
     }
 
     /// Stop a [`JazzClient::subscribe_transfers`] listener.
@@ -4339,5 +4348,37 @@ mod tests {
                 assert!(started.load(std::sync::atomic::Ordering::SeqCst) >= 2);
             })
             .await;
+    }
+}
+
+/// What a transfer reported by [`JazzClient::transfers`] moves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferTarget {
+    /// The upload of a transaction's large values.
+    Upload(TransactionId),
+    /// The download of a watched value ([`JazzClient::watch_download`]).
+    Download {
+        table: String,
+        id: ObjectId,
+        column: String,
+    },
+}
+
+impl TransferTarget {
+    fn named(node: NodeUuid, transfer: crate::db::Transfer) -> (Self, crate::db::TransferProgress) {
+        let target = match transfer.of {
+            crate::db::TransferOf::Upload { tx } => {
+                Self::Upload(TransactionId::from_committed_tx(TxId {
+                    time: crate::time::TxTime(tx),
+                    node,
+                }))
+            }
+            crate::db::TransferOf::Download { table, row, column } => Self::Download {
+                table,
+                id: ObjectId::from_uuid(row.0),
+                column,
+            },
+        };
+        (target, transfer.progress)
     }
 }

@@ -1022,7 +1022,7 @@ struct Foreground {
     mutation_errors: Rc<RefCell<Vec<MutationErrorReport>>>,
     /// Upload progress changes since the host last drained them; `None`
     /// until it first does ([`ForegroundDbCommandRequest::DrainTransfers`]).
-    transfer_changes: Option<Rc<RefCell<BTreeMap<String, jazz::db::TransferProgress>>>>,
+    transfer_changes: Option<Rc<RefCell<BTreeMap<String, jazz::binding_host::HostTransfer>>>>,
     /// The platform callback and the host handle it is called with.
     wake: Option<(u64, Arc<ForegroundWakeState>)>,
     /// Something changed for this foreground since the drive began.
@@ -2530,14 +2530,22 @@ fn foreground_command(
                     let changes = Rc::new(RefCell::new(BTreeMap::new()));
                     let heard = Rc::clone(&changes);
                     binding.subscribe_transfers(move |transfers| {
-                        heard.borrow_mut().extend(transfers);
+                        heard.borrow_mut().extend(
+                            transfers
+                                .into_iter()
+                                .map(|transfer| (transfer_key(&transfer), transfer)),
+                        );
                     });
                     client.transfer_changes = Some(changes);
-                    binding.transfers().into_iter().collect()
+                    binding
+                        .transfers()
+                        .into_iter()
+                        .map(|transfer| (transfer_key(&transfer), transfer))
+                        .collect()
                 }
             };
             Response::Transfers {
-                transfers_json: transfers_json(changes.into_iter().collect()),
+                transfers_json: transfers_json(changes.into_values().collect()),
             }
         }
         Request::DownloadProgress {
@@ -2754,28 +2762,28 @@ fn foreground_command(
     })
 }
 
+/// Transfers as jazz-tools' `Transfer`: `[{ direction, txId, totalBytes,
+/// doneBytes, state }]`.
+fn transfers_json(transfers: Vec<jazz::binding_host::HostTransfer>) -> String {
+    serde_json::to_string(&transfers).expect("transfers serialize")
+}
+
+/// What a drain keeps the last report of: an upload's txId, or a value.
+fn transfer_key(transfer: &jazz::binding_host::HostTransfer) -> String {
+    match transfer {
+        jazz::binding_host::HostTransfer::Upload { tx_id, .. } => tx_id.clone(),
+        jazz::binding_host::HostTransfer::Download {
+            table, id, column, ..
+        } => format!("{table}\u{0}{id}\u{0}{column}"),
+    }
+}
+
 /// A foreground's uploads as its app sees them: its own commits and the
 /// ones the scope's store holds, which after a restart are the only copy of
 /// an earlier process's writes. A relayed commit uploads under its
 /// session's id, so the two count each write once. Refusals are the
 /// foreground's own: the store reports a relayed commit's refusal to its
 /// session, not as one of its own.
-/// Uploads as `[{ txId, totalBytes, doneBytes, state }]`, as jazz-tools'
-/// `Transfer`.
-fn transfers_json(transfers: Vec<(String, jazz::db::TransferProgress)>) -> String {
-    serde_json::Value::Array(
-        transfers
-            .into_iter()
-            .map(|(tx_id, progress)| {
-                let mut transfer = serde_json::to_value(progress).expect("progress serializes");
-                transfer["txId"] = serde_json::Value::String(tx_id);
-                transfer
-            })
-            .collect(),
-    )
-    .to_string()
-}
-
 fn foreground_upload_status(binding: &Binding, authority: &Binding) -> UploadStatus {
     let own = binding.upload_status();
     let store = authority.upload_status();

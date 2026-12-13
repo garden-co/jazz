@@ -238,8 +238,14 @@ export interface Runtime {
   transferProgress?(txId: TxId): TransferProgress | null;
   /** @internal Every upload under way, and the few that finished last. */
   transfers?(): Transfer[];
-  /** @internal Call `listener` with the uploads whose progress changed. */
+  /** @internal Call `listener` with the transfers whose progress changed. */
   subscribeTransfers?(listener: (transfers: Transfer[]) => void): () => void;
+  /**
+   * @internal Watch the download of the value in `column` of row `id`: its
+   * progress joins the transfers, starting with where it is now, until the
+   * returned stop is called.
+   */
+  watchDownload?(table: string, id: string, column: string): () => void;
   /**
    * @internal Ids of `table`'s rows with a write the server has not decided
    * yet, sorted; `null` when this runtime cannot tell.
@@ -2731,7 +2737,7 @@ export class JazzClient {
     };
     const stop = this.subscribeTransfers((transfers) => {
       for (const transfer of transfers) {
-        if (transfer.txId !== txId) continue;
+        if (transfer.direction !== "upload" || transfer.txId !== txId) continue;
         const { totalBytes, doneBytes, state } = transfer;
         deliver({ totalBytes, doneBytes, state });
       }
@@ -2741,6 +2747,34 @@ export class JazzClient {
     return () => {
       finished = true;
       stop();
+    };
+  }
+
+  /** @internal Follow the download of the value in `column` of row `id`. */
+  onDownloadProgress(
+    table: string,
+    id: string,
+    column: string,
+    listener: (progress: TransferProgress) => void,
+  ): () => void {
+    const stopListening = this.subscribeTransfers((transfers) => {
+      for (const transfer of transfers) {
+        if (
+          transfer.direction !== "download" ||
+          transfer.table !== table ||
+          transfer.id !== id ||
+          transfer.column !== column
+        ) {
+          continue;
+        }
+        const { totalBytes, doneBytes, state } = transfer;
+        listener({ totalBytes, doneBytes, state });
+      }
+    });
+    const stopWatching = this.runtime.watchDownload?.(table, id, column) ?? (() => undefined);
+    return () => {
+      stopWatching();
+      stopListening();
     };
   }
 

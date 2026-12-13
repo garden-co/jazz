@@ -140,10 +140,13 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *   "session"  {}  -> {"status": "signedIn"|"expired"|"signedOut", "user"?}
  *                     | null (a local app)
  *   "syncStatus" {} -> {"link": ...}
- *   "transfers" {} -> [{"transaction", "totalBytes", "doneBytes", "state"}, ...]
+ *   "transfers" {} -> [{"direction": "upload", "transaction", "totalBytes",
+ *              "doneBytes", "state"}, {"direction": "download", "table",
+ *              "id", "column", ...}, ...]
  *              (uploads of large values under way and the few that
- *              finished last; state "staging"|"waiting"|"transferring"|
- *              "done"|"failed"; transaction as "mutationErrors" names it)
+ *              finished last, then the watched downloads; state "staging"|
+ *              "waiting"|"transferring"|"done"|"failed"; transaction as
+ *              "mutationErrors" names it)
  *   "transferProgress" {"transaction"}
  *              -> {"totalBytes", "doneBytes", "state"} | null (one write's
  *              upload; null for a write without large values, or one
@@ -151,6 +154,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *   "downloadProgress" {"table", "id", "column"}
  *              -> {"totalBytes", "doneBytes", "state"} | null (how much of
  *              a large value this app holds; null for a value held inline)
+ *   "watchDownload" {"table", "id", "column"} -> a watch id | null (its
+ *              progress joins "transfers" and the "transfers" watch as
+ *              chunks land; null for a value held inline; fetches nothing)
+ *   "unwatchDownload" {"watch"} -> null
  *   "refresh"  {}  -> null (asks the token callback for a fresh token)
  *   "link"     {"bearer"} -> the user (links a device account to the app's
  *                            own sign-in; the session becomes that user's)

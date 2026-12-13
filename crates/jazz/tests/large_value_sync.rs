@@ -4703,7 +4703,10 @@ fn upload_progress_counts_what_the_server_stored() {
             .count(),
         1
     );
-    assert_eq!(alice.transfer_progress(last.tx), Some(last.progress));
+    assert_eq!(
+        alice.transfer_progress(last.upload_tx().expect("an upload")),
+        Some(last.progress)
+    );
 }
 
 /// Over a link that does not acknowledge pushes (an older server), what
@@ -4864,6 +4867,81 @@ fn download_progress_counts_the_bytes_held_here() {
     assert_eq!(after.state, TransferState::Done);
     assert_eq!(after.done_bytes, after.total_bytes);
     assert_eq!(progress(&server).state, TransferState::Done);
+}
+
+/// A watched download reports where it starts, grows as chunks land, and
+/// ends done; unwatched, it is no longer listed or reported.
+#[test]
+fn a_watched_download_reports_its_progress_as_chunks_land() {
+    use jazz::db::{TransferOf, TransferState};
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    connect(&server, &alice, user(1));
+    let blob = text(17, 2 << 20).into_bytes();
+    insert_blob(&server, 1, &blob);
+    let _stream = subscribe(&alice, Query::from("docs").select(["body"]));
+    pump(&server, &[&alice]);
+    let reported = record_transfers(&alice);
+    let watch = block_on(alice.watch_download("docs", row(1), "blob"))
+        .unwrap()
+        .expect("a chunked value");
+    let downloads = |transfers: &[jazz::db::Transfer]| {
+        transfers
+            .iter()
+            .filter(|transfer| {
+                transfer.of
+                    == TransferOf::Download {
+                        table: "docs".into(),
+                        row: row(1),
+                        column: "blob".into(),
+                    }
+            })
+            .map(|transfer| transfer.progress)
+            .collect::<Vec<_>>()
+    };
+    let first = downloads(&reported.borrow());
+    assert_eq!(first.len(), 1, "where it starts is reported at once");
+    assert_eq!(first[0].total_bytes, blob.len() as u64);
+    assert_eq!(first[0].state, TransferState::Staging);
+    assert_eq!(downloads(&alice.transfers()), first);
+    // A second watch of the same value is told too; the value is listed once.
+    let again = block_on(alice.watch_download("docs", row(1), "blob"))
+        .unwrap()
+        .expect("a chunked value");
+    assert_eq!(downloads(&alice.transfers()).len(), 1);
+    let whole = 0..blob.len() as u64;
+    let mut read = Err(());
+    for _ in 0..8 {
+        read =
+            block_on(alice.read_value_range("docs", row(1), "blob", whole.clone())).map_err(|_| ());
+        if read.is_ok() {
+            break;
+        }
+        pump(&server, &[&alice]);
+    }
+    assert_eq!(read, Ok(blob));
+    block_on(alice.tick()).unwrap();
+    let seen = downloads(&reported.borrow());
+    let last = *seen.last().expect("reported");
+    assert_eq!(last.state, TransferState::Done, "{seen:?}");
+    assert_eq!(last.done_bytes, last.total_bytes);
+    assert!(
+        seen.windows(2)
+            .all(|pair| pair[0].done_bytes <= pair[1].done_bytes),
+        "progress only grows: {seen:?}"
+    );
+    alice.unwatch_download(watch);
+    assert_eq!(downloads(&alice.transfers()).len(), 1, "one watch is left");
+    alice.unwatch_download(again);
+    assert!(downloads(&alice.transfers()).is_empty());
+    let count = reported.borrow().len();
+    pump(&server, &[&alice]);
+    assert_eq!(reported.borrow().len(), count, "nothing more is reported");
+    // A value held inline has nothing to download.
+    assert_eq!(
+        block_on(alice.watch_download("docs", row(1), "body")).unwrap(),
+        None
+    );
 }
 
 /// What one tick of the client sent up: (kind, node bytes for a push).

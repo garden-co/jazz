@@ -395,6 +395,16 @@ type NativeDb = {
   /** Call `callback` with the uploads whose progress changed; returns an id. */
   subscribeTransfers?(callback: (transfers: Transfer[]) => void): number;
   unsubscribeTransfers?(id: number): void;
+  /**
+   * Watch the download of a value (row id's 16 bytes): an id for
+   * `unwatchDownload`, or `null` for a value held inline.
+   */
+  watchDownload?(
+    table: string,
+    rowId: Uint8Array,
+    column: string,
+  ): number | null | Promise<number | null>;
+  unwatchDownload?(id: number): void;
   /** Ids of `table`'s rows with an undecided write; `null` when the host cannot tell. */
   pendingUploadRows?(table: string): string[] | null;
   /**
@@ -2230,6 +2240,30 @@ export class NativeRuntimeAdapter implements Runtime {
       if (!active) return;
       active = false;
       if (!this.closed) db.unsubscribeTransfers?.(id);
+    };
+  }
+
+  /** Watch the download of a value; see {@link Runtime}. */
+  watchDownload(table: string, id: string, column: string): () => void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.watchDownload(table, id, column);
+    const db = this.db;
+    if (this.closed || !db?.watchDownload) return () => undefined;
+    let stopped = false;
+    let watch: number | null = null;
+    const unwatch = () => {
+      if (watch !== null && !this.closed) db.unwatchDownload?.(watch);
+    };
+    void Promise.resolve(db.watchDownload(table, parseUuid(id), column)).then(
+      (id) => {
+        watch = id;
+        if (stopped) unwatch();
+      },
+      () => undefined,
+    );
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      unwatch();
     };
   }
 

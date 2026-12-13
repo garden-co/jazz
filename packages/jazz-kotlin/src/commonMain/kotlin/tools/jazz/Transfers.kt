@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -34,17 +35,33 @@ public data class TransferProgress(val totalBytes: Long, val doneBytes: Long, va
     }
 }
 
-/** One commit's upload of large values. */
+/** What a [Transfer] moves. */
+public enum class TransferDirection { Upload, Download }
+
+/** One commit's upload of large values, or the download of a value [Jazz.downloadProgressChanges] follows. */
 public data class Transfer(
-    /** The commit's id, as [MutationError.transaction] names it. */
-    val transaction: String,
+    val direction: TransferDirection,
+    /** An upload's commit id, as [MutationError.transaction] names it; `null` for a download. */
+    val transaction: String?,
     val progress: TransferProgress,
+    /** A download's value: its table, row id and column; `null` for an upload. */
+    val table: String? = null,
+    val id: String? = null,
+    val column: String? = null,
 ) {
     internal companion object {
         fun parseList(json: String): List<Transfer> =
             (jazzJson.parseToJsonElement(json) as JsonArray).map { element ->
                 val o = element as JsonObject
-                Transfer((o["transaction"] as? JsonPrimitive)?.content ?: "", TransferProgress.of(o))
+                fun string(k: String) = (o[k] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
+                Transfer(
+                    if (string("direction") == "download") TransferDirection.Download else TransferDirection.Upload,
+                    string("transaction"),
+                    TransferProgress.of(o),
+                    string("table"),
+                    string("id"),
+                    string("column"),
+                )
             }
     }
 }
@@ -78,7 +95,7 @@ public class Write<Row : Any> internal constructor(
             emit(current)
             if (current.finished) return@flow
             jazz.transferChanges.collect { transfers ->
-                transfers.filter { it.transaction == transaction }.forEach { emit(it.progress) }
+                transfers.filter { it.direction == TransferDirection.Upload && it.transaction == transaction }.forEach { emit(it.progress) }
             }
         }.transformWhile { progress ->
             emit(progress)
