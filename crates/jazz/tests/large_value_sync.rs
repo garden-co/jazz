@@ -4755,3 +4755,98 @@ fn under_no_history_a_delta_over_a_version_superseded_in_flight_merges() {
     });
     assert!(!sent, "V1's chunks are not served");
 }
+
+/// A session sends the server a read of `notes` as of a snapshot
+/// reference taken while "draft" was current. Under `readHistory: false`
+/// the server answers without the superseded version; without a rule it
+/// ships it, as before.
+#[test]
+fn a_wire_snapshot_read_follows_the_history_rule() {
+    for (rule, shipped_draft) in [(HistoryPolicy::None, false), (HistoryPolicy::Omitted, true)] {
+        assert_eq!(wire_snapshot_read_ships_draft(rule), shipped_draft);
+    }
+}
+
+/// Whether the server ships "draft", superseded, for a wire read as of a
+/// snapshot taken while it was current, under `rule`.
+fn wire_snapshot_read_ships_draft(rule: HistoryPolicy) -> bool {
+    let reader = user(1);
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        jazz::tools::TablePolicies::new()
+                            .with_select(PolicyExpr::True)
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_history(rule),
+                    ),
+            )
+            .build(),
+    );
+    let server = block_on(jazz::db::Db::open(jazz::db::DbConfig::new(
+        schema.clone(),
+        jazz::db::DbIdentity {
+            node: NodeUuid::from_bytes([0x01; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    let alice = block_on(jazz::db::Db::open(jazz::db::DbConfig::new(
+        schema,
+        jazz::db::DbIdentity {
+            node: NodeUuid::from_bytes([0x02; 16]),
+            author: reader,
+        },
+    )))
+    .unwrap();
+    block_on(server.insert(
+        "notes",
+        BTreeMap::from([("title".to_owned(), Value::String("draft".into()))]),
+        jazz::db::InsertOptions {
+            row_id: Some(row(1)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let snapshot = block_on(server.capture_snapshot()).unwrap();
+    block_on(server.update(
+        "notes",
+        row(1),
+        BTreeMap::from([("title".to_owned(), Value::String("final".into()))]),
+        Default::default(),
+    ))
+    .unwrap();
+    let (_log, up, down) = connect_wires(&server, &alice, reader);
+    pump(&server, &[&alice]);
+    down.borrow_mut().clear();
+    const READ: u64 = 9_998;
+    up.borrow_mut().push_back(SyncMessage::Read {
+        id: READ,
+        query: Box::new(Query::from("notes")),
+        binding: BTreeMap::new(),
+        include_deleted: false,
+        tier: ReadTier::Remote,
+        wait: None,
+        view: Box::new(ReadViewSourceSpec::Snapshot { snapshot }),
+        since: None,
+        span: ReadSpan::Once { at: None },
+    });
+    for _ in 0..4 {
+        block_on(server.tick()).unwrap();
+    }
+    let shipped = format!("{:?}", down.borrow());
+    assert!(
+        shipped.contains("Settled"),
+        "the read is answered: {shipped}"
+    );
+    let bytes = |text: &str| {
+        text.bytes()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    shipped.contains("draft") || shipped.contains(&bytes("draft"))
+}

@@ -2458,14 +2458,97 @@ impl<'a> Ctx<'a> {
 
     // ---- policies -------------------------------------------------------
 
-    /// The SELECT policy of `table` at `alias`, as `session`.
+    /// The SELECT policy of `table` at `alias`, as `session`. A read of
+    /// the past (a snapshot or pinned position, or a frozen branch base)
+    /// can reach a version a later one has superseded: that version is
+    /// history, so a table with a declared history rule (SPEC 7.6) also
+    /// gates it by that rule, as `history.<table>` does.
     fn read_policy(
         &mut self,
         table: &Table,
         alias: &str,
         session: &Session,
     ) -> Result<String, Error> {
-        self.operation_policy(table, Operation::Select, alias, session)
+        let read = self.operation_policy(table, Operation::Select, alias, session)?;
+        if session.system || !self.reads_the_past(table) {
+            return Ok(read);
+        }
+        let rule = self
+            .schema
+            .policy_schema()
+            .by_stored(&table.stored)
+            .unwrap_or(table)
+            .policies
+            .history
+            .clone();
+        if matches!(rule, HistoryPolicy::Omitted | HistoryPolicy::All) {
+            return Ok(read);
+        }
+        if !table.branch_by.is_empty()
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.base_cut.is_some())
+        {
+            // A frozen base's rows read as the head's: which version of
+            // the base each is cannot be told here.
+            return Err(query_error(format!(
+                "reading `{}` through a frozen branch base is not supported yet: \
+                 its readHistory rule cannot be applied to the base's versions",
+                table.name
+            )));
+        }
+        let gate = match rule {
+            HistoryPolicy::Omitted | HistoryPolicy::All => unreachable!("returned above"),
+            HistoryPolicy::None => "0".to_owned(),
+            HistoryPolicy::Rule(_) => {
+                let current = self.alias("hc");
+                let name = quote(&table.stored);
+                // The rule's `now` is over current state, whatever the read's cut.
+                let cut = self.cut.take();
+                let settled_only = std::mem::replace(&mut self.settled_only, false);
+                let rule = self.history_policy(table, &current, alias, session);
+                self.cut = cut;
+                self.settled_only = settled_only;
+                format!(
+                    "EXISTS (SELECT 1 FROM {name} AS {current} WHERE {current}.id = {alias}.id \
+                     AND {current}._branch = {alias}._branch AND {})",
+                    rule?
+                )
+            }
+        };
+        let next = self.next_accepted_version(table, alias);
+        Ok(format!("({read} AND ({next} IS NULL OR {gate}))"))
+    }
+
+    /// Whether a read of `table` can see a superseded version: it reads as
+    /// of a past position (not the settled-only cut of a remote read,
+    /// which holds every accepted version), or through a frozen base.
+    fn reads_the_past(&self, table: &Table) -> bool {
+        self.cut.as_ref().is_some_and(|cut| cut.seq != Pos::SETTLED)
+            || (!table.branch_by.is_empty()
+                && self
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.base_cut.is_some()))
+    }
+
+    /// The position of the next accepted version of the row version at
+    /// `version` in its branch (in the current table or its history), or
+    /// NULL while none follows it.
+    fn next_accepted_version(&mut self, table: &Table, version: &str) -> String {
+        let name = quote(&table.stored);
+        let history = quote(&format!("{}__h", table.stored));
+        let settled = self.bind(Sql::Integer(Pos::SETTLED.t()));
+        let later = |source: &str| {
+            format!(
+                "(SELECT MIN(n._clock) FROM {source} AS n WHERE n.id = {version}.id \
+                 AND n._branch = {version}._branch AND n._clock > {version}._clock \
+                 AND n._clock <= {settled})"
+            )
+        };
+        let (current, superseded) = (later(&name), later(&history));
+        format!("COALESCE(MIN({current}, {superseded}), {current}, {superseded})")
     }
 
     /// The history rule of `table` (SPEC 7.6) for the version at
@@ -2522,18 +2605,7 @@ impl<'a> Ctx<'a> {
             .history_version
             .clone()
             .expect("past is compiled in a history rule");
-        let name = quote(&table.stored);
-        let history = quote(&format!("{}__h", table.stored));
-        let settled = self.bind(Sql::Integer(Pos::SETTLED.t()));
-        let later = |source: &str| {
-            format!(
-                "(SELECT MIN(n._clock) FROM {source} AS n WHERE n.id = {version}.id \
-                 AND n._branch = {version}._branch AND n._clock > {version}._clock \
-                 AND n._clock <= {settled})"
-            )
-        };
-        let (current, superseded) = (later(&name), later(&history));
-        let next = format!("COALESCE(MIN({current}, {superseded}), {current}, {superseded})");
+        let next = self.next_accepted_version(table, &version);
         let at = |ctx: &mut Self, seq: Option<String>| -> Result<String, Error> {
             let cut = std::mem::replace(&mut ctx.cut, seq.as_ref().map(|_| Cut::default()));
             let settled_only = std::mem::replace(&mut ctx.settled_only, false);

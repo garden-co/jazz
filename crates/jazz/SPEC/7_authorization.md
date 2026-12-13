@@ -633,7 +633,7 @@ it governs only read/view shipping.
 Historical/as-of reads served for a link evaluate read policy **at the requested
 cut**. An ownership change across cuts therefore changes visibility at those
 cuts (`INV-RLS-13`, ch. 5, ch. 11). A table with a history rule (§7.6,
-`INV-RLS-27`) gates its superseded versions by that rule instead.
+`INV-RLS-27`) also gates its superseded versions by that rule (§7.6).
 
 ### 7.6 History access (`readHistory`)
 
@@ -692,6 +692,17 @@ History is never a condition of a permission. A deployment refuses:
 
 So a history rule is evaluated over current state and, for `past`, the
 version's own span; no evaluation recurses into another version's history.
+
+**Reads of the past.** A read as of a snapshot or a pinned position reaches
+the version of each row current at that cut. When a later accepted write has
+superseded it, that version is history: on a table that declares a history
+rule, it is shown only when the rule passes for it as it would in
+`history.<table>` (`now` over current state, `past` at its span), on top of
+the read policy at the cut. The version no later write superseded needs only
+the read policy. A read through a frozen branch base of such a table is
+refused for now, since the base's rows are read as the head's and their
+versions cannot be told apart there. An omitted rule leaves these reads as
+they were.
 
 **Reading versus naming a base.** A history rule governs reading. A writer's
 delta base, access proof or inherited merge base (ch. 19.4, ch. 19.9) names a
