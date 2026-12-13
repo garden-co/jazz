@@ -7832,6 +7832,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let table = active_schema.table(table)?;
         let own = self.own_rank(self.seq.get() + 1);
         let cut = Cut {
+            prior_result: false,
             unsettled: false,
             seq: self.own_pos(self.seq.get()),
             own,
@@ -8324,6 +8325,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut evidence = EvidenceBudget::default();
         loop {
             let cut = Cut {
+                prior_result: false,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -8639,6 +8641,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
             let cut = Cut {
+                prior_result: false,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -8720,6 +8723,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<Option<bool>, Error> {
         let before = seq.saturating_sub(1);
         let cut = Cut {
+            prior_result: false,
             unsettled: false,
             seq: self.own_pos(before),
             own: self.own_rank(before),
@@ -8774,6 +8778,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         let key = &acted[..];
         let cut = Cut {
+            prior_result: false,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),

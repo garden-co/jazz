@@ -325,6 +325,10 @@ pub struct Cut {
     /// [`PolicyExpr::InsertedByThisTransaction`] holds for. Empty outside a
     /// write check.
     pub(crate) inserted: std::sync::Arc<UnitInserts>,
+    /// The cut reads a result as it was served at `seq` (a resumed read's
+    /// prior result), not the past: the versions current then were read
+    /// live, so no history rule gates them ([`Ctx::read_policy`]).
+    pub(crate) prior_result: bool,
 }
 
 /// A write check's unit's fresh inserts: those its batch staged before it,
@@ -2525,7 +2529,9 @@ impl<'a> Ctx<'a> {
     /// of a past position (not the settled-only cut of a remote read,
     /// which holds every accepted version), or through a frozen base.
     fn reads_the_past(&self, table: &Table) -> bool {
-        self.cut.as_ref().is_some_and(|cut| cut.seq != Pos::SETTLED)
+        self.cut
+            .as_ref()
+            .is_some_and(|cut| cut.seq != Pos::SETTLED && !cut.prior_result)
             || (!table.branch_by.is_empty()
                 && self
                     .view
