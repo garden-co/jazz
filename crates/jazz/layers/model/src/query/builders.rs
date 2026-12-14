@@ -36,8 +36,6 @@ pub struct Gather {
     step_table: String,
     current_column: Option<String>,
     hop_column: Option<String>,
-    frontier_column: Option<String>,
-    filters: Vec<Predicate>,
     bound: RecursionBound,
 }
 
@@ -48,8 +46,6 @@ impl Gather {
             step_table: table.into(),
             current_column: None,
             hop_column: None,
-            frontier_column: None,
-            filters: Vec::new(),
             bound: RecursionBound::default_max_depth(),
         }
     }
@@ -66,27 +62,9 @@ impl Gather {
         self
     }
 
-    /// Use an application column as the recursive frontier instead of row ids.
-    pub fn frontier_column(mut self, column: impl Into<String>) -> Self {
-        self.frontier_column = Some(column.into());
-        self
-    }
-
-    /// Restrict the step rows traversed during recursion.
-    pub fn filter(mut self, predicate: Predicate) -> Self {
-        self.filters.push(predicate);
-        self
-    }
-
     /// Stop after at most `max_depth` recursive steps. Zero evaluates only the seed.
     pub fn max_depth(mut self, max_depth: usize) -> Self {
         self.bound = RecursionBound::MaxDepth(max_depth);
-        self
-    }
-
-    /// Continue until the recursive frontier reaches a fixpoint.
-    pub fn until_fixpoint(mut self) -> Self {
-        self.bound = RecursionBound::Fixpoint;
         self
     }
 }
@@ -131,7 +109,7 @@ impl Query {
 
     /// Add a policy-only OR branch. Runtime query evaluation ignores these;
     /// row policy checks treat the base query and every branch as alternatives.
-    pub fn policy_branch(mut self, branch: PolicyBranch) -> Self {
+    pub(crate) fn policy_branch(mut self, branch: PolicyBranch) -> Self {
         self.policy_branches.push(branch);
         self
     }
@@ -181,14 +159,9 @@ impl Query {
     /// Gather root-table rows recursively through a relation step.
     ///
     /// Filters already present on the query select the seed rows. Filters
-    /// added after `gather` apply to the gathered output. Row ids form the
-    /// frontier by default; use [`Gather::frontier_column`] for scalar values.
+    /// added after `gather` apply to the gathered output. Row ids form the frontier.
     pub fn gather(mut self, gather: Gather) -> Self {
         let root_table = self.table.clone();
-        let (frontier_column, access_team_target) = gather
-            .frontier_column
-            .map(|column| (column, JoinTarget::Column))
-            .unwrap_or_else(|| ("id".to_owned(), JoinTarget::RowId));
         let edge_member_column = gather
             .current_column
             .expect("Gather::where_current must be called before Query::gather");
@@ -199,21 +172,21 @@ impl Query {
 
         self.reachable.push(ReachableVia {
             access_table: root_table.clone(),
-            access_row_column: frontier_column.clone(),
-            access_team_column: frontier_column.clone(),
-            access_team_target,
+            access_row_column: "id".to_owned(),
+            access_team_column: "id".to_owned(),
+            access_team_target: JoinTarget::RowId,
             from: Operand::Literal(Value::Uuid(uuid::Uuid::nil())),
             access_filters: Vec::new(),
             edge_table: gather.step_table,
             edge_member_column,
             edge_parent_column,
-            edge_filters: gather.filters,
+            edge_filters: Vec::new(),
             bound: gather.bound,
             seed: Some(ReachableSeed {
                 table: root_table,
                 user_column: None,
                 user_claim: None,
-                team_column: frontier_column,
+                team_column: "id".to_owned(),
                 filters: seed_filters,
             }),
         });
@@ -295,49 +268,6 @@ impl Query {
         self
     }
 
-    /// Add a traversal correlated through a referenced source row.
-    ///
-    /// This expresses `exists table where table.on_column = source.value_column`,
-    /// with `source.id = root.row_id_source_column`.
-    pub fn join_via_source_lookup(
-        mut self,
-        table: impl Into<String>,
-        on_column: impl Into<String>,
-        source_lookup: JoinSourceLookup,
-        filters: impl IntoIterator<Item = Predicate>,
-    ) -> Self {
-        self = self.join_via_source_lookup_with_target(
-            table,
-            on_column,
-            JoinTarget::Column,
-            source_lookup,
-            filters,
-        );
-        self
-    }
-
-    /// Add a traversal correlated through a referenced source row with an explicit target.
-    pub fn join_via_source_lookup_with_target(
-        mut self,
-        table: impl Into<String>,
-        on_column: impl Into<String>,
-        target: JoinTarget,
-        source_lookup: JoinSourceLookup,
-        filters: impl IntoIterator<Item = Predicate>,
-    ) -> Self {
-        self.joins.push(JoinVia {
-            table: table.into(),
-            on_column: on_column.into(),
-            target,
-            source_column: Some(source_lookup.value_column.clone()),
-            source_lookup: Some(source_lookup),
-            correlated_filters: Vec::new(),
-            filters: filters.into_iter().collect(),
-            nested_joins: Vec::new(),
-        });
-        self
-    }
-
     /// Add a junction traversal whose matched row must satisfy nested policy joins.
     pub fn join_via_with_nested_joins(
         mut self,
@@ -382,7 +312,7 @@ impl Query {
     }
 
     /// Add a row-id traversal with extra source-row equality correlations.
-    pub fn join_via_row_id_with_correlations(
+    pub(crate) fn join_via_row_id_with_correlations(
         mut self,
         table: impl Into<String>,
         source_column: impl Into<String>,
@@ -490,7 +420,8 @@ impl Query {
 
     /// Require the row referenced by `parent_column` to be readable under the
     /// parent table's composed read policy.
-    pub fn inherits(mut self, parent_column: impl Into<String>) -> Self {
+    #[cfg(test)]
+    fn inherits(mut self, parent_column: impl Into<String>) -> Self {
         self.inherits.push(InheritsVia {
             parent_column: parent_column.into(),
             operation: InheritsOperation::Select,
@@ -499,25 +430,9 @@ impl Query {
         self
     }
 
-    /// Require the row referenced by `parent_column` to be readable under the
-    /// parent table's composed read policy, with a bound for recursion through
-    /// the same inheritance atom. Zero performs no inheritance hop and denies.
-    pub fn inherits_with_depth(
-        mut self,
-        parent_column: impl Into<String>,
-        max_depth: usize,
-    ) -> Self {
-        self.inherits.push(InheritsVia {
-            parent_column: parent_column.into(),
-            operation: InheritsOperation::Select,
-            max_depth: Some(max_depth),
-        });
-        self
-    }
-
     /// Require the row referenced by `parent_column` to satisfy the parent
     /// table policy for `operation`.
-    pub fn inherits_operation(
+    pub(crate) fn inherits_operation(
         mut self,
         parent_column: impl Into<String>,
         operation: InheritsOperation,
@@ -533,7 +448,7 @@ impl Query {
     /// Require the row referenced by `parent_column` to satisfy the parent
     /// policy for `operation`, with a bound for recursive inheritance. Zero
     /// performs no inheritance hop and denies.
-    pub fn inherits_operation_with_depth(
+    pub(crate) fn inherits_operation_with_depth(
         mut self,
         parent_column: impl Into<String>,
         operation: InheritsOperation,
@@ -701,7 +616,7 @@ impl Query {
     }
 
     #[doc(hidden)]
-    pub fn validate_runtime(
+    pub(crate) fn validate_runtime(
         &self,
         schema: &RuntimeSchema,
     ) -> Result<ValidatedQuery, QueryError> {
@@ -709,7 +624,7 @@ impl Query {
     }
 
     #[doc(hidden)]
-    pub fn validate_with_schema_version(
+    pub(crate) fn validate_with_schema_version(
         &self,
         schema: &RuntimeSchema,
         schema_version: SchemaVersionId,

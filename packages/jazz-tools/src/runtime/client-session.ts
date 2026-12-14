@@ -15,7 +15,7 @@ export interface ClientSessionInput {
   trustedReservedSession?: Session;
 }
 
-export type ClientSessionTransport = "bearer" | "cookie";
+type ClientSessionTransport = "bearer" | "cookie";
 
 export interface ClientSessionState {
   transport: ClientSessionTransport | null;
@@ -217,7 +217,7 @@ export function parseJwtPayload(jwtToken: string): JwtPayload | null {
   }
 }
 
-export function sessionFromJwtPayload(payload: JwtPayload): PublicSession | null {
+function sessionFromJwtPayload(payload: JwtPayload): PublicSession | null {
   const session = internalSessionFromJwtPayload(payload);
   return session ? withCanonicalUser(session) : null;
 }

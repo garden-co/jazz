@@ -130,6 +130,18 @@ pub struct KeyCounts {
     pub classical_keys: ClassicalKeys,
 }
 
+impl KeyCounts {
+    /// `unpublished` is the rest of `total`.
+    pub fn new(total: u64, published: u64, classical_keys: ClassicalKeys) -> Self {
+        Self {
+            total,
+            published,
+            unpublished: total.saturating_sub(published),
+            classical_keys,
+        }
+    }
+}
+
 /// What a verified publish did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
@@ -345,12 +357,11 @@ pub async fn counts(
         Some(DEVICE_ACCOUNT_ISSUER),
     )
     .await?;
-    Ok(KeyCounts {
+    Ok(KeyCounts::new(
         total,
         published,
-        unpublished: total.saturating_sub(published),
-        classical_keys: classical_keys(storage).await?,
-    })
+        classical_keys(storage).await?,
+    ))
 }
 
 /// Store a verified publish in its own scope (see `apply_publish`).

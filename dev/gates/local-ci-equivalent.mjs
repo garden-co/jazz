@@ -412,6 +412,14 @@ export const ciPartitions = Object.freeze({
       "-lc",
       "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --lib --test slh_dsa",
     ]),
+    command("jazz-e2ee X-Wing vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test xwing",
+    ]),
+    command("jazz-e2ee composite signature vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test composite_signature",
+    ]),
     // Run jazz-core's integration tests without the client encryption hooks,
     // which the workspace run above unifies on through its binding crates.
     command("jazz-core integration tests without e2ee-client", "node", [
@@ -622,8 +630,7 @@ export const ciPartitions = Object.freeze({
   ]),
   // The whole suite on native SQLite with Cloudflare Durable Object SQLite's
   // limits (100 bound parameters, 100 KB statements, expression depth 100,
-  // ...), so SQL that would fail there fails here. See
-  // dev/durable-objects/README.md.
+  // ...), so SQL that would fail there fails here.
   // This is `cargo test --workspace` in two commands. Nextest builds the
   // same targets and runs the unit, integration, bin and example tests, but
   // runs test binaries in parallel where cargo test ran them one after

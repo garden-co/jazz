@@ -11,6 +11,7 @@ import {
   type InspectRowsAnswer,
   type InspectSessionInfo,
   type InspectDeviceAccountKeyCounts,
+  type InspectEncryptionKeyCounts,
 } from "jazz-tools/inspect";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
@@ -142,6 +143,7 @@ interface SessionsAnswer {
   scope: string;
   sessions: InspectSessionInfo[];
   deviceAccountKeyCounts?: InspectDeviceAccountKeyCounts | null;
+  encryptionKeyCounts?: InspectEncryptionKeyCounts | null;
 }
 
 export function BackendSessions() {
@@ -184,6 +186,17 @@ export function BackendSessions() {
           {answer.deviceAccountKeyCounts.classicalKeys}.
         </p>
       ) : null}
+      {answer?.encryptionKeyCounts ? (
+        <p className={styles.note}>
+          Encrypted devices: {answer.encryptionKeyCounts.total}, of which{" "}
+          {answer.encryptionKeyCounts.published} published post-quantum keys and{" "}
+          {answer.encryptionKeyCounts.unpublished} didn't
+          {answer.encryptionKeyCounts.unverified
+            ? ` (${answer.encryptionKeyCounts.unverified} with key rows that don't verify)`
+            : ""}
+          . Classical-only keys: {answer.encryptionKeyCounts.classicalKeys}.
+        </p>
+      ) : null}
       {answer && answer.sessions.length === 0 ? <p className={styles.note}>None open.</p> : null}
       {answer && answer.sessions.length > 0 ? (
         <table className={styles.table}>
@@ -212,7 +225,7 @@ export function BackendSessions() {
 }
 
 /** The data explorer's URL for a linked query's table and filters, when its filters fit there. */
-export function explorerHrefFor(query: InspectQuery, schema: WasmSchema): string | null {
+function explorerHrefFor(query: InspectQuery, schema: WasmSchema): string | null {
   const table = schema[query.table];
   if (!table) return null;
   const columns = new Map(table.columns.map((column) => [column.name, column]));

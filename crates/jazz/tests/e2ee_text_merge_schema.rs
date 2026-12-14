@@ -429,6 +429,7 @@ mod gate_on {
                 insert: OperationPolicy::with_check(PolicyExpr::False),
                 update: OperationPolicy::using_and_check(PolicyExpr::False, PolicyExpr::False),
                 delete: OperationPolicy::using(PolicyExpr::False),
+                ..TablePolicies::default()
             }
         );
     }

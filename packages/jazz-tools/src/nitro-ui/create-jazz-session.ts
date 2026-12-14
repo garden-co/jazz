@@ -145,6 +145,7 @@ export async function openNativeSessionCore(
     // An app that encrypts founds its first device account under the app id
     // its backend names (its encryption domain), so it waits to be online once.
     encrypts: !!config.encryption && declaresEncryption(config.encryption.app),
+    publishesKeys: true,
   });
   if (serverUrl === null) {
     return createJazzSessionOwner({

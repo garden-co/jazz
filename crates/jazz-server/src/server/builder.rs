@@ -90,6 +90,7 @@ pub struct ServerBuilder {
     max_websocket_connections_per_user: usize,
     store_stack: Option<usize>,
     classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
+    encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
 
 impl ServerBuilder {
@@ -110,6 +111,7 @@ impl ServerBuilder {
                 crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS_PER_IDENTITY,
             store_stack: None,
             classical_keys: None,
+            encryption_classical_keys: None,
         }
     }
 
@@ -123,6 +125,20 @@ impl ServerBuilder {
         stage: crate::portable::device_account_keys::ClassicalKeys,
     ) -> Self {
         self.classical_keys = Some(stage);
+        self
+    }
+
+    /// The `encryption.classicalKeys` the app's backend configured, for a
+    /// core it opens itself: stored, with the core's accepted position as a
+    /// stricter stage's cut, when the runtime opens on a store that holds
+    /// none yet, in place of the one the core would decide (E2EE §2.13
+    /// "Default stage"). A store that holds a stage keeps it (a backend's
+    /// setting then only raises it).
+    pub fn with_encryption_classical_keys(
+        mut self,
+        stage: crate::portable::encryption_settings::ClassicalKeys,
+    ) -> Self {
+        self.encryption_classical_keys = Some(stage);
         self
     }
 
@@ -308,6 +324,9 @@ impl ServerBuilder {
             }
         }
         store.set_app(self.app_id.to_string());
+        if let Some(stage) = self.encryption_classical_keys {
+            store.configure_encryption(stage);
+        }
         if let Some(stage) = self.classical_keys {
             store
                 .sql()?

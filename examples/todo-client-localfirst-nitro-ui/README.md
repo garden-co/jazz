@@ -34,7 +34,12 @@ pnpm prepare:native   # nitro-ui prepare: generates the module's bindings, links
 pnpm android          # or pnpm ios
 ```
 
-NitroUI's CLI needs [Bun](https://bun.sh), and its usual platform toolchains: Xcode for iOS; JDK 17, the Android SDK and NDK for Android. See [NitroUI's installation guide](https://nitro-ui.com/docs/installation).
+NitroUI's CLI needs [Bun](https://bun.sh), and its usual platform toolchains: Xcode 27 for iOS; JDK 17, the Android SDK and NDK for Android. See [NitroUI's installation guide](https://nitro-ui.com/docs/installation). Building Jazz from source also needs:
+
+- Rust with the targets you build for: `rustup target add x86_64-linux-android aarch64-linux-android armv7-linux-androideabi` and `cargo install cargo-ndk` for Android (with `ANDROID_NDK_HOME` set, or an SDK with `ndk/` in it); the `*-apple-ios*` targets for iOS.
+- For `pnpm --filter jazz-tools build`: the `wasm32-unknown-unknown` target and `wasm-pack`, since it also builds Jazz's WASM and Node runtimes.
+
+`relay:android` builds all three Android ABIs. The example's `android/gradle.properties` gives Gradle a 4 GB heap; on a smaller machine, set `org.gradle.jvmargs=-Xmx2g` in `~/.gradle/gradle.properties`. The first Android build compiles Hermes from source and takes a while.
 
 ### Sync
 

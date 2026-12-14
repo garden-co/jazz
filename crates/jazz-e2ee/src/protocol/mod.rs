@@ -26,6 +26,8 @@
 //! - [`content`]: content under held keys (§4–§6): sealing and opening
 //!   cells and streams, key selection, equality tokens, held-key records,
 //!   and repair of refused creations.
+//! - [`post_quantum`]: post-quantum device and recovery keys and the stage
+//!   that says how far classical keys are still trusted.
 //! - [`position`]: accepted positions and the checks of one ledger read.
 //! - [`error`]: the protocol's failures and their codes (§7).
 
@@ -41,6 +43,7 @@ pub mod ids;
 pub mod json;
 mod key_crypto;
 pub mod position;
+pub mod post_quantum;
 pub mod records;
 pub mod signing;
 pub mod space;

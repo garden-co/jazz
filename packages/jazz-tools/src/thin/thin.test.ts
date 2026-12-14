@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createDb as createLocalFirstDb } from "../runtime/default-create-db.js";
 import type { Db } from "../runtime/db.js";
 import { formatAuthSecret } from "../runtime/auth-secret-codec.js";
@@ -14,7 +16,13 @@ import {
   prefetchThinQueries,
   upgradeToLocalFirst,
 } from "./index.js";
-import { THIN_WRITE_RESEND_WINDOW_MS, ThinRuntime } from "./thin-runtime.js";
+import {
+  THIN_WRITE_RESEND_WINDOW_MS,
+  ThinConnectionLostError,
+  ThinRuntime,
+  ThinTransactionLostError,
+} from "./thin-runtime.js";
+import { killedServerApp } from "./fixtures/killed-server-app.js";
 
 /** The account manager the thin entry used to export: it signs in JavaScript. */
 const createAccountManager = (config: AccountManagerConfig) =>
@@ -61,7 +69,7 @@ async function startServer(
   return server;
 }
 
-async function thinDb(server: TestJazz, secret?: string): Promise<Db> {
+async function thinDb(server: Pick<TestJazz, "appId" | "url">, secret?: string): Promise<Db> {
   let stored: string | null = null;
   const accounts = await createAccountManager({
     appId: server.appId,
@@ -1636,3 +1644,90 @@ function causes(error: unknown): string[] {
   for (let at = error; at instanceof Error; at = at.cause) names.push(at.name);
   return names;
 }
+
+// A server that dies (SIGKILL, no shutdown of any kind) never takes the app's
+// process with it: whatever was waiting on it ends with an error the app can
+// catch, and nothing escapes from the socket's callbacks. An uncaught
+// exception or unhandled rejection here fails the run.
+describe("thin client when its server is killed", () => {
+  const killedServerHost = fileURLToPath(
+    new URL("./fixtures/killed-server-host.ts", import.meta.url),
+  );
+  // Where tsx (a dev dependency of the workspace root) resolves from.
+  const packageRoot = fileURLToPath(new URL("../..", import.meta.url));
+
+  it("ends each operation waiting on it, and a write waits to go out again", async () => {
+    // tsx's loader only, so the server is this child itself and SIGKILL ends it.
+    const host = spawn(process.execPath, ["--import", "tsx", killedServerHost], {
+      cwd: packageRoot,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    // Also when the test times out, which skips its `finally`.
+    onTestFinished(() => void host.kill("SIGKILL"));
+    const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+      host.on("exit", (_code, signal) => resolve(signal)),
+    );
+    try {
+      const [url, appId] = await new Promise<string[]>((resolve, reject) => {
+        let out = "";
+        host.stdout!.on("data", (chunk: Buffer) => {
+          out += `${chunk}`;
+          const line = out.split("\n").find((l) => /^http\S+ \S+$/.test(l.trim()));
+          if (line) resolve(line.trim().split(" "));
+        });
+        host.on("error", reject);
+        host.on("exit", () => reject(new Error("the server exited before it served")));
+      });
+      const db = await thinDb({ url: url!, appId: appId! });
+      const notes = killedServerApp.notes;
+      await db.insert(notes, { text: "before" }).wait({ tier: "global" });
+      // A live query is open as the server dies.
+      const unsubscribe = db.subscribe(notes, () => undefined);
+      const lostTransaction = db.beginTransaction();
+      lostTransaction.insert(notes, { text: "staged" });
+
+      // Frozen first, so nothing sent from here on is answered.
+      host.kill("SIGSTOP");
+      const settled = <T>(promise: Promise<T>) =>
+        promise.then(
+          () => "resolved",
+          (error: unknown) => error,
+        );
+      // Bounded, so an operation that never ends fails here, by name, rather
+      // than as the test's timeout.
+      const within = (outcome: Promise<unknown>, what: string) =>
+        Promise.race([
+          outcome,
+          new Promise((resolve) => setTimeout(() => resolve(`${what} never ended`), 10_000)),
+        ]);
+      const read = settled(db.all(notes));
+      const committing = db.beginTransaction();
+      committing.insert(notes, { text: "committing" });
+      const commit = settled(committing.commit().wait({ tier: "global" }));
+      let writeSettled = false;
+      const write = settled(db.insert(notes, { text: "unanswered" }).wait({ tier: "global" }));
+      void write.then(() => (writeSettled = true));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      host.kill("SIGKILL");
+      expect(await exited).toBe("SIGKILL");
+
+      // What was sent and waits for an answer ends with the connection.
+      expect(await within(read, "the read")).toBeInstanceOf(ThinConnectionLostError);
+      expect(await within(commit, "the commit")).toBeInstanceOf(ThinConnectionLostError);
+      // A transaction committed after the loss can't commit: the server
+      // abandoned it with the connection it was begun on.
+      await expect(
+        Promise.resolve().then(() => lostTransaction.commit().wait({ tier: "global" })),
+      ).rejects.toBeInstanceOf(ThinTransactionLostError);
+      // A standalone write waits to go out again on the next connection (for
+      // its resend window), until the app disconnects.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect(writeSettled).toBe(false);
+      await db.disconnect();
+      expect(await within(write, "the write")).toBeInstanceOf(ThinConnectionLostError);
+      unsubscribe();
+    } finally {
+      host.kill("SIGKILL");
+    }
+  }, 60_000);
+});

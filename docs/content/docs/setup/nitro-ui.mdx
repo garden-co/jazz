@@ -27,7 +27,10 @@ module and add its bundler plugin. These are the keys to add to your existing `a
 
 The plugin leaves Jazz's browser runtime out of your bundle, since NitroUI apps never load it. It
 also makes sure only one copy of React and of NitroUI's packages is bundled, even when your package
-manager gives Jazz its own. Run `nitro-ui prepare` after installing, as for any native module.
+manager gives Jazz its own. And it installs `structuredClone`, `AbortController` and `AbortSignal`
+before your app's code runs, since NitroUI's runtime doesn't provide them and Jazz uses them. If
+you bundle without the plugin, make `import "jazz-tools/nitro-ui/globals";` the first line of your
+entry file. Run `nitro-ui prepare` after installing, as for any native module.
 
 Then wrap your app in `JazzProvider`. `initial: "device"` starts people as guests on a
 [device account](/docs/setup/auth/device-accounts), which works offline. The account's key is kept

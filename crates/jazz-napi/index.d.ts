@@ -28,11 +28,22 @@ export declare class EncryptionRuntime {
    * outstanding (the answer is dropped).
    */
   replyStore(id: string, ok: boolean, payload: string): boolean
+  /**
+   * `takeStoreRequests` with each request's bytes beside its text: the
+   * text, then the bytes or `null`, for each request. A request that
+   * carries bytes names their field in `attached` and leaves it out.
+   */
+  takeStoreRequestsWithBytes(): Array<string | Uint8Array | null>
+  /**
+   * `replyStore` with byte arrays beside the payload: a number in the
+   * payload where bytes belong is an index into `bytes`.
+   */
+  replyStoreWithBytes(id: string, ok: boolean, payload: string, bytes: Array<Uint8Array>): boolean
 }
 
 export declare class JazzCore {
   /** Open the core's storage and serve it in this process. */
-  static open(options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }): Promise<JazzCore>
+  static open(options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse"; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }): Promise<JazzCore>
   /**
    * The app this core serves: the one its store keeps, or the one it was
    * opened with in memory.
@@ -78,7 +89,7 @@ export declare class JazzCoreSocket {
 }
 
 export declare class JazzServer {
-  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: "accept" | "unpublished-only" | "refuse" }): Promise<JazzServer>
+  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" }): Promise<JazzServer>
   get appId(): string
   get url(): string
   get port(): number

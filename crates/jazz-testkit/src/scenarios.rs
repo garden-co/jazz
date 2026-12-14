@@ -1,12 +1,10 @@
-#![allow(clippy::items_after_test_module, clippy::wrong_self_convention)]
+#![allow(clippy::wrong_self_convention)]
 
 use std::future::Future;
 use std::time::Duration;
 
 use jazz::query::Query;
-use jazz::tools::native_transport_connector::{
-    NativeTransportConnector, NativeTransportFuture, NativeTransportRequest,
-};
+use jazz::tools::native_transport_connector::NativeTransportConnector;
 use jazz::tools::sync::ClientId;
 use jazz::tools::{
     AppContext, ClientStorage, DurabilityTier, JazzClient, ObjectId, OrderedRowDelta, Schema,
@@ -16,79 +14,22 @@ use jazz_server::{JazzServer, TEST_JWT_ISSUER};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
-// Retry at the adapter boundary, before JazzClient renders transport errors as
-// diagnostic strings. The native adapter owns code/retry classification.
-struct RetryLaterConnector {
-    deadline: tokio::time::Instant,
-}
-
-impl NativeTransportConnector for RetryLaterConnector {
-    fn connect(&self, request: NativeTransportRequest) -> NativeTransportFuture {
-        let deadline = self.deadline;
-        Box::pin(async move {
-            loop {
-                match jazz_native_transport::NativeWebSocketConnector
-                    .connect(request.clone())
-                    .await
-                {
-                    Err(error)
-                        if error.is_retryable() && tokio::time::Instant::now() < deadline =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    result => return result,
-                }
-            }
-        })
-    }
-}
-
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
-#[allow(dead_code)]
 const DEFAULT_ROWS_TIMEOUT: Duration = Duration::from_secs(25);
-#[allow(dead_code)]
 const DEFAULT_STREAM_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-#[allow(unused_imports)]
 pub use jazz::tools::test_support::{QueryRows, wait_for_query, wait_for_query_results};
-#[allow(unused_imports)]
 pub use jazz_server::push_catalogue_in_memory;
 
-#[allow(unused_imports)]
 pub use crate::permissions::{
     PublishedBundle, allow_all_permissions, deny_all_select_permissions,
     publish_allow_all_permissions, publish_permissions, schema_deployment,
 };
 
-#[cfg(test)]
-fn split_base_url(server_url: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
-    let mut url = reqwest::Url::parse(server_url)?;
-    let route_prefix = match url.path().trim_end_matches('/') {
-        "" | "/" => String::new(),
-        path => path.to_string(),
-    };
-
-    url.set_path("");
-    url.set_query(None);
-    url.set_fragment(None);
-
-    Ok((
-        url.to_string().trim_end_matches('/').to_string(),
-        route_prefix,
-    ))
-}
-
-#[allow(dead_code)]
 enum TestingClientAuth {
     Admin,
     User,
     Claims(JsonValue),
-}
-
-#[derive(Clone, Copy)]
-enum TestingClientStorage {
-    Memory,
-    Persistent,
 }
 
 /// Builder-style helper for test clients backed by `JazzServer`.
@@ -102,13 +43,12 @@ pub struct TestingClient<'a> {
     schema: Option<Schema>,
     user_id: Option<String>,
     auth: TestingClientAuth,
-    storage: TestingClientStorage,
+    storage: ClientStorage,
     transport_control: Option<crate::TransportControl>,
     ready_table: Option<String>,
     ready_timeout: Option<Duration>,
 }
 
-#[allow(dead_code)]
 impl<'a> TestingClient<'a> {
     pub fn builder() -> Self {
         Self {
@@ -116,7 +56,7 @@ impl<'a> TestingClient<'a> {
             schema: None,
             user_id: None,
             auth: TestingClientAuth::User,
-            storage: TestingClientStorage::Memory,
+            storage: ClientStorage::Memory,
             transport_control: None,
             ready_table: None,
             ready_timeout: None,
@@ -139,19 +79,16 @@ impl<'a> TestingClient<'a> {
         self
     }
 
-    #[allow(dead_code)]
     pub fn as_admin(mut self) -> Self {
         self.auth = TestingClientAuth::Admin;
         self
     }
 
-    #[allow(dead_code)]
     pub fn as_user(mut self) -> Self {
         self.auth = TestingClientAuth::User;
         self
     }
 
-    #[allow(dead_code)]
     pub fn with_claims(mut self, claims: JsonValue) -> Self {
         self.auth = TestingClientAuth::Claims(claims);
         self
@@ -169,13 +106,8 @@ impl<'a> TestingClient<'a> {
         self
     }
 
-    pub fn with_memory_storage(mut self) -> Self {
-        self.storage = TestingClientStorage::Memory;
-        self
-    }
-
     pub fn with_persistent_storage(mut self) -> Self {
-        self.storage = TestingClientStorage::Persistent;
+        self.storage = ClientStorage::Persistent;
         self
     }
 
@@ -183,45 +115,6 @@ impl<'a> TestingClient<'a> {
         self.connect_with_context().await.1
     }
 
-    /// Connects through the public retry-later bootstrap boundary, preserving
-    /// one client context across attempts until the dynamic server is ready.
-    pub async fn connect_after_retry_later(self, timeout: Duration) -> JazzClient {
-        let ready_table = self.ready_table.clone();
-        let ready_timeout = self.ready_timeout;
-        let mut context = self.build_context();
-        enroll_test_context_with_admin_secret(
-            self.server
-                .expect("TestingClient requires `with_server(...)`")
-                .admin_secret(),
-            &mut context,
-        )
-        .await
-        .expect("enroll test user");
-        let deadline = tokio::time::Instant::now() + timeout;
-
-        let connector =
-            self.controlled_connector(std::sync::Arc::new(RetryLaterConnector { deadline }));
-        let client = JazzClient::connect_with_native_transport(context, connector)
-            .await
-            .unwrap_or_else(|error| panic!("connect test client after retry-later: {error}"));
-
-        if let Some(ready_table) = ready_table {
-            wait_for_remote_query_ready(
-                &client,
-                &ready_table,
-                ready_timeout.expect("ready timeout should be set when ready table is set"),
-            )
-            .await;
-        }
-
-        client
-    }
-
-    /// Connects the client and also returns the exact `AppContext` used for
-    /// the connection so callers can later reconnect with the same configuration.
-    ///
-    /// Persistent storage reuses local state across reconnects; memory storage
-    /// does not.
     pub async fn connect_with_context(self) -> (AppContext, JazzClient) {
         let ready_table = self.ready_table.clone();
         let ready_timeout = self.ready_timeout;
@@ -314,10 +207,7 @@ impl<'a> TestingClient<'a> {
             }
         }
 
-        context.storage = match self.storage {
-            TestingClientStorage::Memory => ClientStorage::Memory,
-            TestingClientStorage::Persistent => ClientStorage::Persistent,
-        };
+        context.storage = self.storage;
         context
     }
 }
@@ -386,7 +276,6 @@ pub async fn enroll_test_context_with_admin_secret(
     Ok(())
 }
 
-#[allow(dead_code)]
 pub async fn connect_ready_client(
     server: &JazzServer,
     schema: &Schema,
@@ -404,7 +293,6 @@ pub async fn connect_ready_client(
         .await
 }
 
-#[allow(dead_code)]
 pub async fn connect_ready_user(
     server: &JazzServer,
     schema: &Schema,
@@ -422,7 +310,6 @@ pub async fn connect_ready_user(
         .await
 }
 
-#[allow(dead_code)]
 pub async fn connect_ready_claims(
     server: &JazzServer,
     schema: &Schema,
@@ -441,7 +328,6 @@ pub async fn connect_ready_claims(
         .await
 }
 
-#[allow(dead_code)]
 /// Polls an async predicate until it returns a value or the timeout expires.
 ///
 /// This is the lowest-level waiting primitive used by the test helpers in this
@@ -471,30 +357,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::split_base_url;
-
-    #[test]
-    fn split_base_url_handles_plain_origin() {
-        let (base_url, route_prefix) =
-            split_base_url("http://127.0.0.1:31337").expect("split base url");
-
-        assert_eq!(base_url, "http://127.0.0.1:31337");
-        assert_eq!(route_prefix, "");
-    }
-
-    #[test]
-    fn split_base_url_preserves_route_prefix_without_trailing_slash() {
-        let (base_url, route_prefix) =
-            split_base_url("http://127.0.0.1:31337/api/v1/").expect("split base url");
-
-        assert_eq!(base_url, "http://127.0.0.1:31337");
-        assert_eq!(route_prefix, "/api/v1");
-    }
-}
-
-#[allow(dead_code)]
 /// Waits until a trivial GlobalServer query against `table` succeeds.
 ///
 /// Tests use this after connecting a client so subscription and query checks do
@@ -528,7 +390,6 @@ pub async fn wait_for_global_txs(client: &JazzClient, transaction_ids: &[Transac
     }
 }
 
-#[allow(dead_code)]
 /// Re-runs a GlobalServer query until its rows satisfy the matcher, using the
 /// module's default row timeout.
 pub async fn wait_for_rows<T, F>(
@@ -551,7 +412,6 @@ where
     .await
 }
 
-#[allow(dead_code)]
 pub async fn wait_for_visible_row(
     client: &JazzClient,
     query: Query,
@@ -565,20 +425,6 @@ pub async fn wait_for_visible_row(
     .await
 }
 
-#[allow(dead_code)]
-pub async fn wait_for_hidden_row(
-    client: &JazzClient,
-    query: Query,
-    description: impl Into<String>,
-    row_id: ObjectId,
-) -> QueryRows {
-    wait_for_rows(client, query, description, |rows| {
-        lacks_row(&rows, row_id).then_some(rows)
-    })
-    .await
-}
-
-#[allow(dead_code)]
 /// Reads subscription deltas until the accumulated log satisfies the provided
 /// predicate or the timeout expires.
 ///
@@ -625,7 +471,6 @@ pub async fn wait_for_subscription_update<F>(
     }
 }
 
-#[allow(dead_code)]
 /// Collects any subscription deltas that arrive within a fixed window.
 ///
 /// This is useful for asserting that no extra updates were broadcast after an
@@ -655,7 +500,6 @@ pub async fn collect_stream_deltas(
     }
 }
 
-#[allow(dead_code)]
 /// Returns true if any logged add contains every expected named field value.
 pub fn has_added(log: &[OrderedRowDelta], expected: &[(&str, Value)]) -> bool {
     log.iter().any(|delta| {
@@ -667,41 +511,35 @@ pub fn has_added(log: &[OrderedRowDelta], expected: &[(&str, Value)]) -> bool {
     })
 }
 
-#[allow(dead_code)]
 /// Returns true if any logged subscription delta contains `id` in its added set.
 pub fn has_added_id(log: &[OrderedRowDelta], id: ObjectId) -> bool {
     log.iter()
         .any(|delta| delta.added.iter().any(|change| change.id == id))
 }
 
-#[allow(dead_code)]
 /// Returns true if any logged subscription delta contains `id` in its removed set.
 pub fn has_removed(log: &[OrderedRowDelta], id: ObjectId) -> bool {
     log.iter()
         .any(|delta| delta.removed.iter().any(|change| change.id == id))
 }
 
-#[allow(dead_code)]
 /// Returns true if any logged subscription delta contains `id` in its updated set.
 pub fn has_updated(log: &[OrderedRowDelta], id: ObjectId) -> bool {
     log.iter()
         .any(|delta| delta.updated.iter().any(|change| change.id == id))
 }
 
-#[allow(dead_code)]
 /// Returns true if any logged subscription delta references `id` as an add,
 /// update, or removal.
 pub fn has_any_change(log: &[OrderedRowDelta], id: ObjectId) -> bool {
     has_added_id(log, id) || has_updated(log, id) || has_removed(log, id)
 }
 
-#[allow(dead_code)]
 pub fn has_row(rows: &QueryRows, row_id: ObjectId, expected: &[Value]) -> bool {
     rows.iter()
         .any(|(id, values)| *id == row_id && values.as_slice() == expected)
 }
 
-#[allow(dead_code)]
 pub fn lacks_row(rows: &QueryRows, row_id: ObjectId) -> bool {
     rows.iter().all(|(id, _)| *id != row_id)
 }

@@ -13,8 +13,10 @@ import { resolveClientSessionStateSync, type ClientSessionInput } from "./client
  */
 /**
  * Why the server refused this client's credential. `"update_required"`: the
- * app's server requires post-quantum sign-in that this device account can't
- * give; tell the user to update the app.
+ * app's server requires something this release can't give, either
+ * post-quantum sign-in for this device account or, for an app that
+ * encrypts, a client that follows its post-quantum encryption keys; tell
+ * the user to update the app.
  */
 export type AuthFailureReason =
   | "expired"

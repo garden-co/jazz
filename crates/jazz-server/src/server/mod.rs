@@ -15,6 +15,8 @@ mod data_dir_corpus;
 mod device_account_corpus;
 #[cfg(feature = "embedded-server")]
 mod embedded;
+#[cfg(test)]
+mod encryption_settings_corpus;
 mod identity;
 pub use crate::runtime::{ServerRuntimeActivity, ServerRuntimeFrameStream, ServerRuntimeHandle};
 pub(crate) mod deployment;

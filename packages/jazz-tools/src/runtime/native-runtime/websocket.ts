@@ -39,7 +39,7 @@ export type WireError = {
 };
 
 /** A valid structured server error received before wire negotiation completed. */
-export class PreHelloWireError extends Error {
+class PreHelloWireError extends Error {
   readonly wireError: WireError;
 
   constructor(wireError: WireError) {
@@ -94,7 +94,8 @@ export function isSocketDropWireError(error: WireError): boolean {
     error.retry === "later" &&
     (error.code === "websocket_closed" ||
       error.code === "websocket_error" ||
-      error.code === "websocket_silent")
+      error.code === "websocket_silent" ||
+      error.code === "core_busy")
   );
 }
 
@@ -158,13 +159,10 @@ export function isLocalProtocolWireError(error: WireError): boolean {
   return (
     (error.code === "websocket_closed" ||
       error.code === "websocket_error" ||
-      error.code === "websocket_silent") &&
+      error.code === "websocket_silent" ||
+      error.code === "core_busy") &&
     !isSocketDropWireError(error)
   );
-}
-
-export function isRetryablePreHelloWireError(error: unknown): error is PreHelloWireError {
-  return error instanceof PreHelloWireError && isReconnectLaterWireError(error.wireError);
 }
 
 export type WebSocketNegotiation = {
@@ -187,6 +185,13 @@ export type WebSocketCarrierOptions = {
   WebSocket?: WebSocketConstructor;
   /** @internal Tests shorten {@link HANDSHAKE_TIMEOUT_MS}. */
   handshakeTimeoutMs?: number;
+  /** @internal Tests shorten {@link CORE_BUSY_TIMEOUT_MS}. */
+  coreBusyTimeoutMs?: number;
+  /**
+   * Hears the first frame a core sends (`Accepted`, or whatever comes first
+   * from one that sends nothing early), and each `Progress` after it.
+   */
+  onCoreFrame?: (frame: "accepted" | "progress" | "hello") => void;
 };
 
 export type WebSocketConstructor = new (url: string) => BrowserWebSocket;
@@ -231,8 +236,8 @@ export const WIRE_PROTOCOL_VERSION = 6;
 export const MIN_WIRE_PROTOCOL_VERSION = WIRE_PROTOCOL_VERSION;
 export const MAX_WIRE_PROTOCOL_VERSION = WIRE_PROTOCOL_VERSION;
 export const FEATURE_PAYLOAD_ZSTD = 1 << 4;
-export const FEATURE_AUTHORIZATION_SCOPE_VIEWS = 1 << 7;
-export const FEATURE_AUXILIARY_CHUNKS = 1 << 8;
+const FEATURE_AUTHORIZATION_SCOPE_VIEWS = 1 << 7;
+const FEATURE_AUXILIARY_CHUNKS = 1 << 8;
 /**
  * `FEATURE_HEARTBEAT` in `crates/jazz/layers/protocol/src/wire.rs`: the server
  * sends a `Heartbeat` frame on its keepalive cadence (20 s). The WebSocket API
@@ -265,9 +270,80 @@ export const FEATURE_TYPED_ERROR_REASON = 1 << 14;
  * starting answers at once (`not_ready`), so this only bounds silence.
  */
 export const HANDSHAKE_TIMEOUT_MS = 10_000;
+/**
+ * `FEATURE_EARLY_ACCEPT` in `crates/jazz/layers/protocol/src/wire.rs`
+ * (encoding `wire-early-accept-v1`): the client reads `Accepted` and
+ * `Progress` frames ahead of the server's hello. A core that has it answers
+ * every connection with `Accepted` before any store-dependent work, so a
+ * connection that got that frame reached the core however slow it is after.
+ * Offered in every `Hello`, never returned by a server; a core that predates
+ * it ignores the bit and sends nothing early.
+ */
+export const FEATURE_EARLY_ACCEPT = 1 << 20;
+const WIRE_FRAME_ACCEPTED = 8;
+const WIRE_FRAME_PROGRESS = 9;
+/**
+ * Whether a message from the core (one frame batch) holds only the early
+ * frames it sends ahead of its hello (`Accepted`, `Progress`). Whoever
+ * relays a core's messages and acts on "the core answered" (a backend that
+ * tells its client when to renew, say) waits for the first message that
+ * isn't one: the hello, or a refusal. Anything unreadable counts as not
+ * early, as before this feature.
+ */
+export function isEarlyCoreMessage(message: Uint8Array): boolean {
+  let frames: Uint8Array[];
+  try {
+    frames = decodeWebSocketFrameBatch(message);
+  } catch {
+    return false;
+  }
+  return frames.every(
+    (frame) =>
+      (frame[0] === WIRE_FRAME_ACCEPTED && frame.byteLength === 1) ||
+      frame[0] === WIRE_FRAME_PROGRESS,
+  );
+}
+/**
+ * How long a core that accepted a connection may take to send its hello
+ * while it reports progress. {@link HANDSHAKE_TIMEOUT_MS} bounds only how
+ * long a core may take to answer at all; a core that answered and is busy
+ * with its store (a cold query waiting on storage) is waited for up to this,
+ * then reported as `core_busy`, never as unanswering.
+ */
+export const CORE_BUSY_TIMEOUT_MS = 120_000;
 /** A silence past the limit is confirmed after this long, so that messages
  * a frozen page or a long task held back are delivered before it counts. */
 const HEARTBEAT_CONFIRM_MS = 1_000;
+/**
+ * A timer that fires this much later than it was due saw this process
+ * suspended, not the server: a serverless function frozen between requests
+ * (Vercel, Lambda), a laptop asleep. Time a process spends suspended says
+ * nothing about the server, so the carrier's deadlines don't count it.
+ */
+const SUSPEND_TOLERANCE_MS = 500;
+
+/**
+ * Whether this timer fired late because the process was suspended. A hidden
+ * browser tab's timers are throttled, by up to a minute: lateness there says
+ * nothing, and the carrier keeps its ordinary deadlines.
+ */
+function lateFromSuspension(lateMs: number): boolean {
+  if (lateMs <= SUSPEND_TOLERANCE_MS) return false;
+  const page = (globalThis as { document?: { visibilityState?: string } }).document;
+  return page?.visibilityState !== "hidden";
+}
+/**
+ * How long a heartbeat link may have been silent across a suspension. The
+ * server sends a heartbeat every 20 s, and the operating system keeps
+ * receiving them while the process is suspended, so a live link has one
+ * waiting when the process resumes. Past this, and with nothing arriving in
+ * the confirmation window, the link died while the process was suspended
+ * (a proxy or NAT dropped it without a close) and is given up at once,
+ * instead of after the full {@link HEARTBEAT_SILENCE_MS}.
+ */
+export const SUSPENDED_SILENCE_MS = 30_000;
+/** How often a heartbeat link checks for a suspension, at most. */
+const SILENCE_CHECK_MS = 10_000;
 const WIRE_FRAME_HEARTBEAT = 7;
 /**
  * `FEATURE_SERIALIZABLE_BRANCH_READS` in `crates/jazz/layers/protocol/src/wire.rs`:
@@ -282,13 +358,22 @@ export const FEATURE_SERIALIZABLE_BRANCH_READS = 1 << 12;
  * core refuses a read or commit using them rather than send what an older
  * server cannot decode (and would drop the link over).
  */
-export const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
+const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
+/**
+ * `FEATURE_ENCRYPTION_STAGE` in `crates/jazz/layers/protocol/src/wire.rs`:
+ * the server tells the client its encryption stage (`encryption.classicalKeys`)
+ * after `Welcome` and on each change. Without it, a client reads its core as
+ * `"accept"`, so it never seals post-quantum only and never moves its account
+ * to a post-quantum key.
+ */
+const FEATURE_ENCRYPTION_STAGE = 1 << 18;
 export const CLIENT_WIRE_FEATURES =
   FEATURE_PAYLOAD_ZSTD |
   FEATURE_AUTHORIZATION_SCOPE_VIEWS |
   FEATURE_AUXILIARY_CHUNKS |
   FEATURE_SERIALIZABLE_BRANCH_READS |
-  FEATURE_TEXT_AFFIX_PREDICATES;
+  FEATURE_TEXT_AFFIX_PREDICATES |
+  FEATURE_ENCRYPTION_STAGE;
 
 // The server route accepts WebSocket messages up to one MiB. Reserve enough
 // postcard framing bytes that a burst of otherwise-valid wire frames remains
@@ -465,6 +550,24 @@ export class WebSocketCarrier {
   private afterMessages: Array<() => void> = [];
   private silenceTimer: ReturnType<typeof setTimeout> | undefined;
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+  private coreBusyTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly coreBusyTimeoutMs: number;
+  private readonly onCoreFrame: WebSocketCarrierOptions["onCoreFrame"];
+  /** What the core said it waits on, from its last `Progress`. */
+  private coreWaitedMs = 0;
+  /**
+   * A `RenewSoon` the backend sent ahead of the core's hello, applied once
+   * the hello arrives (see `handleMessage`), with when it came.
+   */
+  private renewSoonBeforeHello: { session: string; renewInMs: number; at: number } | undefined;
+  /** Whether the socket opened (DNS, TCP, TLS and the upgrade done). */
+  private socketOpened = false;
+  /** When the current handshake window started. */
+  private handshakeStartedAt = 0;
+  /** How long this process was suspended during the current handshake window. */
+  private handshakeSuspendedMs = 0;
+  /** Whether the silence watch saw a suspension the link hasn't been heard from since. */
+  private silenceAfterSuspend = false;
   /** Where to renew this session in place, when it rides on the app's cookie. */
   private readonly renewalUrl: string | null;
   private renewalTimer: ReturnType<typeof setTimeout> | undefined;
@@ -477,7 +580,12 @@ export class WebSocketCarrier {
     this.onError = options.onError;
     this.onTerminal = options.onTerminal;
     this.localFeatures =
-      (options.features ?? CLIENT_WIRE_FEATURES) | FEATURE_HEARTBEAT | FEATURE_TYPED_ERROR_REASON;
+      (options.features ?? CLIENT_WIRE_FEATURES) |
+      FEATURE_HEARTBEAT |
+      FEATURE_TYPED_ERROR_REASON |
+      FEATURE_EARLY_ACCEPT;
+    this.coreBusyTimeoutMs = options.coreBusyTimeoutMs ?? CORE_BUSY_TIMEOUT_MS;
+    this.onCoreFrame = options.onCoreFrame;
     this.renewalUrl = isCookieSessionAuth(options.authJson) ? renewalUrlFor(this.url) : null;
     assertWireFeatures(this.localFeatures, "client wire features");
     this.socket = new WebSocketCtor(this.url);
@@ -485,7 +593,11 @@ export class WebSocketCarrier {
     const handshakeTimeoutMs = options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     if (defersConnect(this.socket)) {
       this.socket.addEventListener("connecting", () => this.watchHandshake(handshakeTimeoutMs));
-      this.socket.addEventListener("waking", () => clearTimeout(this.handshakeTimer));
+      this.socket.addEventListener("waking", () => {
+        clearTimeout(this.handshakeTimer);
+        clearTimeout(this.coreBusyTimer);
+        this.coreBusyTimer = undefined;
+      });
     } else {
       this.watchHandshake(handshakeTimeoutMs);
     }
@@ -495,6 +607,7 @@ export class WebSocketCarrier {
     });
     void waitForOpen(this.socket).then(
       () => {
+        this.socketOpened = true;
         if (this.closing) return;
         this.socket.send(
           encodeWebSocketPrelude(
@@ -523,6 +636,7 @@ export class WebSocketCarrier {
     };
     this.socket.addEventListener("message", (event) => {
       this.lastInbound = performance.now();
+      this.silenceAfterSuspend = false;
       this.handlingMessages += 1;
       void this.handleMessage(event.data)
         .catch((error) => {
@@ -634,6 +748,7 @@ export class WebSocketCarrier {
     this.ahead = [];
     clearTimeout(this.silenceTimer);
     clearTimeout(this.handshakeTimer);
+    clearTimeout(this.coreBusyTimer);
     clearTimeout(this.renewalTimer);
     this.reportTerminal(
       {
@@ -663,6 +778,7 @@ export class WebSocketCarrier {
     this.terminated = true;
     clearTimeout(this.silenceTimer);
     clearTimeout(this.handshakeTimer);
+    clearTimeout(this.coreBusyTimer);
     clearTimeout(this.renewalTimer);
     this.rejectNegotiation(negotiationError);
     if (notifyError) this.onError?.(error);
@@ -679,18 +795,73 @@ export class WebSocketCarrier {
    */
   private watchHandshake(timeoutMs: number): void {
     clearTimeout(this.handshakeTimer);
+    clearTimeout(this.coreBusyTimer);
+    this.coreBusyTimer = undefined;
     if (this.negotiated || this.terminated) return;
-    this.handshakeTimer = setTimeout(() => {
-      this.handshakeTimer = setTimeout(() => {
+    this.handshakeStartedAt = performance.now();
+    this.handshakeSuspendedMs = 0;
+    this.awakeTimer(
+      timeoutMs,
+      (timer) => (this.handshakeTimer = timer),
+      (suspendedMs) => (this.handshakeSuspendedMs += suspendedMs),
+      () => {
         if (this.negotiated || this.terminated) return;
         this.reportTerminal({
           code: "websocket_silent",
           retry: "later",
-          message: `the server did not answer the connection within ${Math.round(timeoutMs / 1000)} s`,
+          message: this.handshakeTimeoutMessage(timeoutMs),
         });
         this.close();
-      }, HEARTBEAT_CONFIRM_MS);
-    }, timeoutMs);
+      },
+    );
+  }
+
+  /**
+   * Run `fire` once `ms` have passed and then a confirmation window of
+   * {@link HEARTBEAT_CONFIRM_MS} the process was awake for throughout. A
+   * timer that fires late saw the process suspended: it waits for another
+   * confirmation, so that the socket events the suspension held back (an
+   * `open`, the server's hello, a close) are delivered first. A Node process
+   * runs expired timers before it reads its sockets, so a confirmation armed
+   * just before a suspension would otherwise fire first on resume, and give
+   * up a connection whose answer is already waiting (a serverless function
+   * frozen between short requests).
+   */
+  private awakeTimer(
+    ms: number,
+    keep: (timer: ReturnType<typeof setTimeout>) => void,
+    onSuspended: (suspendedMs: number) => void,
+    fire: () => void,
+  ): void {
+    let due = performance.now() + ms;
+    let confirming = false;
+    const check = () => {
+      const now = performance.now();
+      const late = now - due;
+      const suspended = lateFromSuspension(late);
+      if (suspended) onSuspended(late);
+      if (!confirming || suspended) {
+        confirming = true;
+        due = now + HEARTBEAT_CONFIRM_MS;
+        keep(setTimeout(check, HEARTBEAT_CONFIRM_MS));
+        return;
+      }
+      fire();
+    };
+    keep(setTimeout(check, ms));
+  }
+
+  /** Why an attempt timed out: the step it was stuck in, and any suspension. */
+  private handshakeTimeoutMessage(timeoutMs: number): string {
+    const step = this.socketOpened
+      ? "the socket opened, but the server sent no hello"
+      : "the socket never opened: DNS, TCP, TLS or the upgrade didn't finish";
+    const elapsed = performance.now() - this.handshakeStartedAt;
+    const suspended =
+      this.handshakeSuspendedMs >= 1_000
+        ? `; this process was suspended for ${Math.round(this.handshakeSuspendedMs / 1000)} s of ${Math.round(elapsed / 1000)} s`
+        : "";
+    return `the server did not answer the connection within ${Math.round(timeoutMs / 1000)} s (${step}${suspended})`;
   }
 
   /**
@@ -724,15 +895,24 @@ export class WebSocketCarrier {
    * of the last message, so a timer the browser throttled judges the
    * silence it actually saw; a silence past the limit is confirmed a moment
    * later, after any messages a frozen page held back were delivered. */
-  private watchSilence(confirming = false): void {
+  private watchSilence(confirming = false, due = performance.now()): void {
     clearTimeout(this.silenceTimer);
     if (this.closing || this.terminated) return;
-    const silentFor = performance.now() - this.lastInbound;
-    if (silentFor >= HEARTBEAT_SILENCE_MS && !confirming) {
-      this.silenceTimer = setTimeout(() => this.watchSilence(true), HEARTBEAT_CONFIRM_MS);
+    const now = performance.now();
+    // A check that comes late saw this process suspended. A live link has a
+    // heartbeat waiting by then, so a shorter silence gives it away.
+    const suspended = lateFromSuspension(now - due);
+    if (suspended) this.silenceAfterSuspend = true;
+    const limit = this.silenceAfterSuspend ? SUSPENDED_SILENCE_MS : HEARTBEAT_SILENCE_MS;
+    const silentFor = now - this.lastInbound;
+    if (silentFor >= limit && (!confirming || suspended)) {
+      this.silenceTimer = setTimeout(
+        () => this.watchSilence(true, now + HEARTBEAT_CONFIRM_MS),
+        HEARTBEAT_CONFIRM_MS,
+      );
       return;
     }
-    if (silentFor >= HEARTBEAT_SILENCE_MS) {
+    if (silentFor >= limit) {
       this.reportTerminal({
         code: "websocket_silent",
         retry: "later",
@@ -741,7 +921,41 @@ export class WebSocketCarrier {
       this.close();
       return;
     }
-    this.silenceTimer = setTimeout(() => this.watchSilence(), HEARTBEAT_SILENCE_MS - silentFor);
+    const wait = Math.min(SILENCE_CHECK_MS, limit - silentFor);
+    this.silenceTimer = setTimeout(() => this.watchSilence(false, now + wait), wait);
+  }
+
+  /**
+   * The core sent an early frame, so it is reachable: the handshake timer
+   * (which measures reachability only) stops, and the wait for its hello is
+   * bounded by {@link CORE_BUSY_TIMEOUT_MS} instead, ending as `core_busy`.
+   */
+  private coreAnswered(frame: "accepted" | "progress"): void {
+    this.onCoreFrame?.(frame);
+    if (this.negotiated || this.terminated) return;
+    clearTimeout(this.handshakeTimer);
+    if (this.coreBusyTimer !== undefined) return;
+    const timeoutMs = this.coreBusyTimeoutMs;
+    // Like the handshake timer, it counts only time this process was awake
+    // (a frozen serverless function's suspension isn't the core's delay).
+    this.awakeTimer(
+      timeoutMs,
+      (timer) => (this.coreBusyTimer = timer),
+      () => {},
+      () => {
+        if (this.negotiated || this.terminated) return;
+        this.reportTerminal({
+          code: "core_busy",
+          retry: "later",
+          message:
+            `the core accepted the connection but stayed busy: no hello within ${Math.round(timeoutMs / 1000)} s` +
+            (this.coreWaitedMs > 0
+              ? ` (it reported waiting ${Math.round(this.coreWaitedMs / 1000)} s on its store)`
+              : ""),
+        });
+        this.close();
+      },
+    );
   }
 
   private async handleMessage(data: unknown): Promise<void> {
@@ -751,11 +965,24 @@ export class WebSocketCarrier {
         if (this.negotiated) continue;
         this.negotiated = true;
         clearTimeout(this.handshakeTimer);
+        clearTimeout(this.coreBusyTimer);
+        this.onCoreFrame?.("hello");
         const negotiation = decodeServerHello(frame, this.localFeatures);
         if ((negotiation.features & FEATURE_HEARTBEAT) !== 0) this.watchSilence();
         this.negotiatedFeatures =
-          negotiation.features & ~FEATURE_HEARTBEAT & ~FEATURE_TYPED_ERROR_REASON;
+          negotiation.features &
+          ~FEATURE_HEARTBEAT &
+          ~FEATURE_TYPED_ERROR_REASON &
+          ~FEATURE_EARLY_ACCEPT;
         this.resolveNegotiation({ ...negotiation, features: this.negotiatedFeatures });
+        const early = this.renewSoonBeforeHello;
+        if (early) {
+          this.renewSoonBeforeHello = undefined;
+          this.scheduleRenewal({
+            session: early.session,
+            renewInMs: Math.max(0, early.renewInMs - (performance.now() - early.at)),
+          });
+        }
         continue;
       }
       if (this.negotiated && frame.byteLength === 1 && frame[0] === WIRE_FRAME_HEARTBEAT) {
@@ -763,8 +990,24 @@ export class WebSocketCarrier {
       }
       // The backend's word on when to renew this session in place: only ever
       // sent to a carrier that asked for it, and never handed to the core.
-      if (this.negotiated && this.renewalUrl && isRenewSoonFrame(frame)) {
-        this.scheduleRenewal(decodeRenewSoonFrame(frame));
+      if (this.renewalUrl && isRenewSoonFrame(frame)) {
+        if (this.negotiated) {
+          this.scheduleRenewal(decodeRenewSoonFrame(frame));
+        } else {
+          // A backend that predates early frames tells its client to renew
+          // right behind the core's first message, which a new core makes
+          // `Accepted`: held for the hello, not a protocol error.
+          this.renewSoonBeforeHello = { ...decodeRenewSoonFrame(frame), at: performance.now() };
+        }
+        continue;
+      }
+      if (!this.negotiated && frame[0] === WIRE_FRAME_ACCEPTED && frame.byteLength === 1) {
+        this.coreAnswered("accepted");
+        continue;
+      }
+      if (!this.negotiated && frame[0] === WIRE_FRAME_PROGRESS) {
+        this.coreWaitedMs = decodeProgressWaitedMs(frame);
+        this.coreAnswered("progress");
         continue;
       }
       if (!this.negotiated) {
@@ -807,6 +1050,14 @@ export class WebSocketCarrier {
       this.onFrame(frame);
     }
   }
+}
+
+/** The `waited_ms` of a `Progress` frame (`wire-early-accept-v1`): tag 9, stage, `waited_ms`. */
+function decodeProgressWaitedMs(frame: Uint8Array): number {
+  const reader = new PostcardReader(frame);
+  reader.u64(); // WireFrame::Progress
+  reader.u64(); // stage: a tag this client doesn't know is busy too
+  return Number(reader.u64());
 }
 
 function decodeServerHello(
@@ -1134,7 +1385,7 @@ function canonicalAuthorSubjectPart(author: string): string | null {
   return parseCanonicalAuthorSubject(author)?.user_id ?? null;
 }
 
-export async function bytesFromWebSocketMessage(data: unknown): Promise<Uint8Array> {
+async function bytesFromWebSocketMessage(data: unknown): Promise<Uint8Array> {
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);

@@ -4574,6 +4574,51 @@ describe("NativeRuntimeAdapter server transport", () => {
     await expect(query).rejects.toThrow("server busy");
   });
 
+  it("keeps a pending binding-owned read waiting while the link retries a first socket that dropped", async () => {
+    const sockets: FakeWebSocket[] = [];
+    globalThis.WebSocket = class extends FakeWebSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    } as unknown as typeof WebSocket;
+    const runtime = new NativeRuntimeAdapter(
+      {
+        openMemory: () =>
+          fakeDb({
+            all: () => ({ poll: () => null, cancel: () => {} }),
+            connectUpstream: () => new FakeTransport([]),
+            tick: () => undefined,
+          }),
+        openBrowser: async () => {
+          throw new Error("not used");
+        },
+      } as never,
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    await runtime.connect("ws://127.0.0.1:4200/apps/app-a/ws", "{}");
+
+    const query = runtime.query(JSON.stringify({ table: "todos" }), null, "remote");
+    let settled: string | null = null;
+    query.then(
+      () => (settled = "resolved"),
+      (error: unknown) => (settled = `rejected: ${(error as Error).message}`),
+    );
+    await Promise.resolve();
+    // Dropped before the server said anything: a network failure the link
+    // retries, not a verdict on the read.
+    sockets[0]!.emitClose(1006);
+
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(1), { timeout: 5_000 });
+    await waitForFakeWebSocketNegotiation();
+    expect(settled).toBeNull();
+    await runtime.close();
+  });
+
   it("passes supported subscription read tiers through", () => {
     const runtime = emptyNativeRuntime();
 
@@ -7631,6 +7676,7 @@ class FakeWebSocket {
   readonly readyState = 1;
   readonly sent: Array<Uint8Array | string> = [];
   private readonly messageListeners: Array<(event: { data: unknown }) => void> = [];
+  private readonly closeListeners: Array<(event: { code: number; reason: string }) => void> = [];
   closed = false;
 
   private sawClientPrelude = false;
@@ -7656,8 +7702,14 @@ class FakeWebSocket {
     this.closed = true;
   }
 
-  addEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+  addEventListener(type: string, listener: (event: any) => void): void {
     if (type === "message") this.messageListeners.push(listener);
+    if (type === "close") this.closeListeners.push(listener);
+  }
+
+  /** The socket drops under the client, as the network or a frozen process sees it. */
+  emitClose(code: number, reason = ""): void {
+    for (const listener of this.closeListeners) listener({ code, reason });
   }
 
   emitMessage(data: Uint8Array): void {

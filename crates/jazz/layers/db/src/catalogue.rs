@@ -101,7 +101,7 @@ pub struct PermissionsRevision {
     /// The write schema it selects (structural hash).
     pub schema: SchemaHash,
     /// Unix milliseconds, on the store that published it.
-    pub published_at: Option<u64>,
+    published_at: Option<u64>,
     /// The seq its read policies took effect at, once activated.
     pub activated_seq: Option<u64>,
     pub permissions: Permissions,

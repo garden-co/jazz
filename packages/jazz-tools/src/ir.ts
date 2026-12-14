@@ -61,7 +61,7 @@ export type RelOrderByExpr = {
 /**
  * A semantic recursion bound. `MaxDepth: 0` includes the seed and no recursive hop.
  */
-export type RelRecursionBound = "Fixpoint" | { MaxDepth: number };
+type RelRecursionBound = "Fixpoint" | { MaxDepth: number };
 
 export type RelExpr =
   | { TableScan: { table: string; alias?: string } }
@@ -84,7 +84,7 @@ export type RelExpr =
   | { Limit: { input: RelExpr; limit: number } };
 
 /** A numeric lexeme retained only while adapting raw native query JSON to Postcard. */
-export class RawJsonNumber {
+class RawJsonNumber {
   constructor(readonly text: string) {}
 }
 
@@ -164,7 +164,7 @@ export function parseRelationQueryJsonLossless(queryJson: string): unknown {
   return revive(JSON.parse(rewritten));
 }
 
-export type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
+type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
 
 /** A relational policy expression used by the query IR, distinct from the schema DSL AST. */
 export type PolicyIRExpr =
