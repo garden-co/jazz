@@ -367,13 +367,21 @@ const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
  * to a post-quantum key.
  */
 const FEATURE_ENCRYPTION_STAGE = 1 << 18;
+/**
+ * `FEATURE_STORAGE_VERDICTS` in `crates/jazz/layers/protocol/src/wire.rs`:
+ * the core decodes a commit refused for a storage failure with its own error
+ * code. Without it, the server sends that failure as a generic one, which an
+ * older core can decode.
+ */
+const FEATURE_STORAGE_VERDICTS = 1 << 21;
 export const CLIENT_WIRE_FEATURES =
   FEATURE_PAYLOAD_ZSTD |
   FEATURE_AUTHORIZATION_SCOPE_VIEWS |
   FEATURE_AUXILIARY_CHUNKS |
   FEATURE_SERIALIZABLE_BRANCH_READS |
   FEATURE_TEXT_AFFIX_PREDICATES |
-  FEATURE_ENCRYPTION_STAGE;
+  FEATURE_ENCRYPTION_STAGE |
+  FEATURE_STORAGE_VERDICTS;
 
 // The server route accepts WebSocket messages up to one MiB. Reserve enough
 // postcard framing bytes that a burst of otherwise-valid wire frames remains

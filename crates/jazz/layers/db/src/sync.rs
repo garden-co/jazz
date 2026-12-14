@@ -1480,6 +1480,12 @@ pub enum WireError {
         message: String,
     },
     Other(String),
+    /// A storage failure where the commit was decided (`ErrorCode::Storage`),
+    /// as final as any refusal. Its message is the error's own, without the
+    /// `Storage:` display prefix `Other` carries.
+    /// Appended so the earlier variants keep their tags; only a link that
+    /// negotiated [`crate::wire::FEATURE_STORAGE_VERDICTS`] carries it.
+    Storage(String),
 }
 
 /// A large-value node named by its object hash.
@@ -1906,6 +1912,30 @@ pub enum SyncMessage {
     /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`]: the authority's encryption
     /// stage (`8_sync_protocol.md`, Encryption stage).
     EncryptionStage(crate::protocol::EncryptionStages),
+}
+
+/// A storage failure travels typed only to a peer that negotiated
+/// [`crate::wire::FEATURE_STORAGE_VERDICTS`]; any other peer gets it as it
+/// always did, as the generic `Other` worded by the error's display, which
+/// it can decode. Fates go alone or with the rows they settle.
+fn untype_storage_verdicts(message: &mut SyncMessage) {
+    let untype = |outcome: &mut Outcome| {
+        if let Outcome::Refused { error, .. } = outcome
+            && let WireError::Storage(text) = error
+        {
+            let text = std::mem::take(text);
+            *error = WireError::Other(Error::new(ErrorCode::Storage, text).to_string());
+        }
+    };
+    match message {
+        SyncMessage::Fate { outcome, .. } => untype(outcome),
+        SyncMessage::Rows { fates, .. } => {
+            for (_, outcome, _) in fates {
+                untype(outcome);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn strip_history_floors(message: &mut SyncMessage) {
@@ -5120,6 +5150,7 @@ fn wire_error(error: &Error) -> WireError {
             reason: error.reason.map(|reason| reason.as_str().to_owned()),
             message: error.message.clone(),
         },
+        ErrorCode::Storage => WireError::Storage(error.message.clone()),
         _ => WireError::Other(error.to_string()),
     }
 }
@@ -5134,6 +5165,7 @@ fn from_wire_error(error: WireError) -> Error {
             space: None,
         },
         WireError::Other(m) => Error::new(ErrorCode::Protocol, m),
+        WireError::Storage(m) => Error::new(ErrorCode::Storage, m),
     }
 }
 
@@ -17503,10 +17535,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 };
                 // Rows carry annotations and fates for their marks (SPEC 8 §8.3, §8.4.1).
                 let out = with_fate_extras(with_merges(out, merges), fate_extras);
-                let versioned_rows = self.session_features(index) & FEATURE_ROWS_V1 != 0;
+                let features = self.session_features(index);
+                let versioned_rows = features & FEATURE_ROWS_V1 != 0;
+                let storage_verdicts = features & crate::wire::FEATURE_STORAGE_VERDICTS != 0;
                 for mut message in out {
                     if !versioned_rows {
                         strip_history_floors(&mut message);
+                    }
+                    if !storage_verdicts {
+                        untype_storage_verdicts(&mut message);
                     }
                     // A failed or backed-up client is dropped, never waited
                     // on: one slow client must not stall the others, and its
