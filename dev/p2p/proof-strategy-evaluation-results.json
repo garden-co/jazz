@@ -1,0 +1,163 @@
+{
+  "scope": "Synthetic Node/OpenSSL primitive and byte model; not Jazz/Rust/WASM/SQLite/network performance or a production format",
+  "environment": {
+    "node": "v26.14.0",
+    "openssl": "3.5.9",
+    "platform": "darwin",
+    "arch": "arm64"
+  },
+  "packetAccounting": "Record bytes/common row framing excluded from both. Direct:128B common signed head +64B per fact. Merkle:160B signed head +32B private opening per fact + proof. Exact sparse-root hash geometry retained; unary tree storage compressed. Synthetic deterministic inputs only.",
+  "checks": [
+    "compact proof preserves original 256-level root, rejects trailing/truncated bytes",
+    "multiproof matches original root for every non-empty subset of eight facts",
+    "changed payload, wrong identity, wrong cut and wrong namespace fail",
+    "same-cut freshness renews without new direct fact signatures or Merkle paths",
+    "exact expiry and known newer cut refuse either view",
+    "clock rollback and edits to signed-head metadata refuse either view",
+    "new unrelated accepted cut reuses root/path but requires new direct fact attestation",
+    "new data from a peer repairs unchanged membership with no authority fact signature",
+    "a newly inserted accepted record also repairs unchanged membership",
+    "insufficient update paths fail closed until the missing authorised path arrives",
+    "atomic membership revocation plus document move cannot manufacture a grant"
+  ],
+  "matrix": [
+    {
+      "trackedFacts": 1024,
+      "requestedFacts": 1,
+      "directAuthenticatorBytes": 192,
+      "compactIndividualBytes": 544,
+      "compactMultiproofBytes": 543,
+      "merkleVerifyHashes": 257,
+      "directVerifySignatures": 2,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 1024,
+      "requestedFacts": 8,
+      "directAuthenticatorBytes": 640,
+      "compactIndividualBytes": 3232,
+      "compactMultiproofBytes": 2083,
+      "merkleVerifyHashes": 2030,
+      "directVerifySignatures": 9,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 1024,
+      "requestedFacts": 64,
+      "directAuthenticatorBytes": 4224,
+      "compactIndividualBytes": 25248,
+      "compactMultiproofBytes": 10238,
+      "merkleVerifyHashes": 16079,
+      "directVerifySignatures": 65,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 1024,
+      "requestedFacts": 512,
+      "directAuthenticatorBytes": 32896,
+      "compactIndividualBytes": 202272,
+      "compactMultiproofBytes": 31833,
+      "merkleVerifyHashes": 127041,
+      "directVerifySignatures": 513,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 1024,
+      "requestedFacts": 1024,
+      "directAuthenticatorBytes": 65664,
+      "compactIndividualBytes": 404160,
+      "compactMultiproofBytes": 35998,
+      "merkleVerifyHashes": 253041,
+      "directVerifySignatures": 1025,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 16384,
+      "requestedFacts": 1,
+      "directAuthenticatorBytes": 192,
+      "compactIndividualBytes": 672,
+      "compactMultiproofBytes": 683,
+      "merkleVerifyHashes": 257,
+      "directVerifySignatures": 2,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 16384,
+      "requestedFacts": 8,
+      "directAuthenticatorBytes": 640,
+      "compactIndividualBytes": 4576,
+      "compactMultiproofBytes": 3553,
+      "merkleVerifyHashes": 2030,
+      "directVerifySignatures": 9,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 16384,
+      "requestedFacts": 64,
+      "directAuthenticatorBytes": 4224,
+      "compactIndividualBytes": 34240,
+      "compactMultiproofBytes": 20353,
+      "merkleVerifyHashes": 16087,
+      "directVerifySignatures": 65,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 16384,
+      "requestedFacts": 512,
+      "directAuthenticatorBytes": 32896,
+      "compactIndividualBytes": 268352,
+      "compactMultiproofBytes": 99173,
+      "merkleVerifyHashes": 127046,
+      "directVerifySignatures": 513,
+      "merkleVerifySignatures": 1
+    },
+    {
+      "trackedFacts": 16384,
+      "requestedFacts": 16384,
+      "directAuthenticatorBytes": 1048704,
+      "compactIndividualBytes": 8558496,
+      "compactMultiproofBytes": 573598,
+      "merkleVerifyHashes": 3983310,
+      "directVerifySignatures": 16385,
+      "merkleVerifySignatures": 1
+    }
+  ],
+  "authorityModel": [
+    {
+      "trackedFacts": 1024,
+      "physicalTreeNodes": 2047,
+      "changedPhysicalNodes": 10,
+      "buildHashes": 253041,
+      "updateHashes": 257,
+      "note": "In-memory compressed-node model counts, not SQLite rows, file bytes or I/O"
+    },
+    {
+      "trackedFacts": 16384,
+      "physicalTreeNodes": 32767,
+      "changedPhysicalNodes": 14,
+      "buildHashes": 3983310,
+      "updateHashes": 257,
+      "note": "In-memory compressed-node model counts, not SQLite rows, file bytes or I/O"
+    }
+  ],
+  "primitives": {
+    "ed25519Sign": {
+      "medianUs": 17.134,
+      "minUs": 16.819,
+      "maxUs": 19.821,
+      "iterationsPerSample": 2000
+    },
+    "ed25519Verify": {
+      "medianUs": 38.908,
+      "minUs": 38.355,
+      "maxUs": 42.906,
+      "iterationsPerSample": 2000
+    },
+    "sha256": {
+      "medianUs": 0.45,
+      "minUs": 0.44,
+      "maxUs": 0.561,
+      "iterationsPerSample": 100000
+    }
+  }
+}

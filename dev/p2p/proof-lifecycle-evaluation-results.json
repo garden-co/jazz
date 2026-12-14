@@ -1,0 +1,252 @@
+{
+  "scope": "Synthetic lifecycle accounting plus representative metadata-only SQLite fixtures. Not Jazz SQLite/Rust/WASM/network or a production format.",
+  "assumptions": {
+    "trackedFacts": 16384,
+    "peerCachedFacts": 1024,
+    "hotFactsPerDemand": 8,
+    "scenarios": "One coalesced publication; fixed pre-existing key set except append. Tracked-edit rows were certified in the current direct epoch. No payload/identity/channel costs. Recertification may be lazy, not all cached facts every write.",
+    "cacheAware": "Encoding-cost model retaining proof shape and using cached-hash tokens. Requires sender to know/agree receiver cache material. Full-refresh column does not assume this optimisation.",
+    "patchLowerBound": "Ideal frontier hashes tailored to the receiver, plus positions/head. Excludes finding those hashes, inventory negotiation, pinned older roots and update dissemination.",
+    "storage": "One current metadata view, 4KiB pages. Includes synthetic keys/indexes but excludes app rows, COW/refcounts/pinned roots, GC implementation, encryption/identity state. WAL is a single sample transaction, not total I/O or production write amplification."
+  },
+  "checks": [
+    "tracked epoch survives untracked writes and new registration",
+    "same-epoch registration cannot use an old head for a future accepted version",
+    "current-epoch mutation and retirement invalidate old certificates",
+    "expiry alone does not require discarding reusable authenticators",
+    "persisting tracking prevents restart from reviving a changed certified fact",
+    "incremental tracked-map registration and removal match a fresh tree",
+    "repair coverage predictor agrees with cryptographic verification for 15 sampled targets",
+    "all eight cached facts repair after append-only registration; direct epoch remains valid"
+  ],
+  "footprint": [
+    {
+      "cachedFacts": 8,
+      "directLogicalBytes": 704,
+      "merkleSerializedSnapshotBytes": 3273,
+      "merkleIndexedSiblingPayloadBytes": 3791,
+      "merkleIndependentPathBytes": 4320,
+      "sharedSiblingNodes": 95
+    },
+    {
+      "cachedFacts": 64,
+      "directLogicalBytes": 4736,
+      "merkleSerializedSnapshotBytes": 18603,
+      "merkleIndexedSiblingPayloadBytes": 23217,
+      "merkleIndependentPathBytes": 33184,
+      "sharedSiblingNodes": 589
+    },
+    {
+      "cachedFacts": 1024,
+      "directLogicalBytes": 73856,
+      "merkleSerializedSnapshotBytes": 159478,
+      "merkleIndexedSiblingPayloadBytes": 233309,
+      "merkleIndependentPathBytes": 532832,
+      "sharedSiblingNodes": 5574
+    },
+    {
+      "cachedFacts": 8192,
+      "directLogicalBytes": 589952,
+      "merkleSerializedSnapshotBytes": 501428,
+      "merkleIndexedSiblingPayloadBytes": 1074105,
+      "merkleIndependentPathBytes": 4276704,
+      "sharedSiblingNodes": 22512
+    }
+  ],
+  "scenarios": [
+    {
+      "kind": "currently-certified tracked edits",
+      "trackedEdits": 1,
+      "newRecordPaths": 1,
+      "unchangedHotFacts": 8,
+      "hotFactsRepairedWithoutExtraProof": 8,
+      "directEpochBytes": 704,
+      "merkleFullRefreshBytes": 648,
+      "merkleCacheAwareBytes": 296,
+      "directFullCacheRecertificationBytes": 65664,
+      "merkleFullCachePatchLowerBoundBytes": 196,
+      "directIssuerNewFactSignaturesForHotDemand": 9
+    },
+    {
+      "kind": "currently-certified tracked edits",
+      "trackedEdits": 16,
+      "newRecordPaths": 1,
+      "unchangedHotFacts": 8,
+      "hotFactsRepairedWithoutExtraProof": 2,
+      "directEpochBytes": 704,
+      "merkleFullRefreshBytes": 2974,
+      "merkleCacheAwareBytes": 862,
+      "directFullCacheRecertificationBytes": 65664,
+      "merkleFullCachePatchLowerBoundBytes": 735,
+      "directIssuerNewFactSignaturesForHotDemand": 9
+    },
+    {
+      "kind": "currently-certified tracked edits",
+      "trackedEdits": 16,
+      "newRecordPaths": 8,
+      "unchangedHotFacts": 8,
+      "hotFactsRepairedWithoutExtraProof": 6,
+      "directEpochBytes": 1152,
+      "merkleFullRefreshBytes": 4537,
+      "merkleCacheAwareBytes": 2297,
+      "directFullCacheRecertificationBytes": 65664,
+      "merkleFullCachePatchLowerBoundBytes": 735,
+      "directIssuerNewFactSignaturesForHotDemand": 16
+    },
+    {
+      "kind": "currently-certified tracked edits",
+      "trackedEdits": 128,
+      "newRecordPaths": 1,
+      "unchangedHotFacts": 8,
+      "hotFactsRepairedWithoutExtraProof": 0,
+      "directEpochBytes": 704,
+      "merkleFullRefreshBytes": 3505,
+      "merkleCacheAwareBytes": 1553,
+      "directFullCacheRecertificationBytes": 65664,
+      "merkleFullCachePatchLowerBoundBytes": 4661,
+      "directIssuerNewFactSignaturesForHotDemand": 9
+    },
+    {
+      "kind": "currently-certified tracked edits",
+      "trackedEdits": 128,
+      "newRecordPaths": 8,
+      "unchangedHotFacts": 8,
+      "hotFactsRepairedWithoutExtraProof": 1,
+      "directEpochBytes": 1152,
+      "merkleFullRefreshBytes": 6232,
+      "merkleCacheAwareBytes": 3608,
+      "directFullCacheRecertificationBytes": 65664,
+      "merkleFullCachePatchLowerBoundBytes": 4661,
+      "directIssuerNewFactSignaturesForHotDemand": 16
+    },
+    {
+      "kind": "register eight new facts, no existing certified mutation",
+      "newRecordPaths": 8,
+      "directEpochBytes": 640,
+      "merkleCacheAwareBytes": 1597,
+      "merkleFullRefreshBytes": 3133,
+      "hotFactsRepairedWithoutExtraProof": 8
+    }
+  ],
+  "repairCoverage": [
+    {
+      "trackedEdits": 1,
+      "availableNewPaths": 1,
+      "seeds": 20,
+      "unchangedFactsRepairPercent": 100,
+      "eightFactSetsFullyRepairPercent": 100
+    },
+    {
+      "trackedEdits": 16,
+      "availableNewPaths": 1,
+      "seeds": 20,
+      "unchangedFactsRepairPercent": 8.67,
+      "eightFactSetsFullyRepairPercent": 0
+    },
+    {
+      "trackedEdits": 16,
+      "availableNewPaths": 8,
+      "seeds": 20,
+      "unchangedFactsRepairPercent": 57.81,
+      "eightFactSetsFullyRepairPercent": 4.38
+    },
+    {
+      "trackedEdits": 128,
+      "availableNewPaths": 1,
+      "seeds": 20,
+      "unchangedFactsRepairPercent": 1.25,
+      "eightFactSetsFullyRepairPercent": 0
+    },
+    {
+      "trackedEdits": 128,
+      "availableNewPaths": 8,
+      "seeds": 20,
+      "unchangedFactsRepairPercent": 9.45,
+      "eightFactSetsFullyRepairPercent": 0
+    }
+  ],
+  "stablePublication": {
+    "directBytes": 128,
+    "merkleBytes": 160,
+    "newFactSignatures": 0,
+    "explanation": "Applies to unchanged eligible state, including untracked writes, with retained proof caches."
+  },
+  "storage": {
+    "authorityDirectTrackingOnly": {
+      "bytes": 729088,
+      "freePages": 0
+    },
+    "authorityDirectWithCertCache": {
+      "bytes": 2654208,
+      "freePages": 0
+    },
+    "authorityMerkleCurrentGraph": {
+      "bytes": 6189056,
+      "freePages": 0
+    },
+    "peerDirectRenew": {
+      "initialBytes": 131072,
+      "metadataRowsChanged": 1,
+      "walBytes": 4152,
+      "pageSize": 4096,
+      "freePagesAfter": 0,
+      "filePagesAfter": 32
+    },
+    "peerDirectHot": {
+      "initialBytes": 131072,
+      "metadataRowsChanged": 9,
+      "walBytes": 32992,
+      "pageSize": 4096,
+      "freePagesAfter": 0,
+      "filePagesAfter": 32
+    },
+    "peerDirectAll": {
+      "initialBytes": 131072,
+      "metadataRowsChanged": 1025,
+      "walBytes": 127752,
+      "pageSize": 4096,
+      "freePagesAfter": 0,
+      "filePagesAfter": 32
+    },
+    "peerDirectEvict": {
+      "initialBytes": 131072,
+      "metadataRowsChanged": 512,
+      "walBytes": 127752,
+      "pageSize": 4096,
+      "freePagesAfter": 2,
+      "filePagesAfter": 32
+    },
+    "peerMerkleRenew": {
+      "initialBytes": 368640,
+      "metadataRowsChanged": 1,
+      "walBytes": 4152,
+      "pageSize": 4096,
+      "freePagesAfter": 0,
+      "filePagesAfter": 90
+    },
+    "peerMerkleHot": {
+      "initialBytes": 368640,
+      "metadataRowsChanged": 21,
+      "walBytes": 20632,
+      "pageSize": 4096,
+      "freePagesAfter": 0,
+      "filePagesAfter": 90
+    },
+    "peerMerkleAll": {
+      "initialBytes": 368640,
+      "metadataRowsChanged": 123,
+      "walBytes": 123632,
+      "pageSize": 4096,
+      "freePagesAfter": 0,
+      "filePagesAfter": 90
+    },
+    "peerMerkleEvict": {
+      "initialBytes": 368640,
+      "metadataRowsChanged": 2821,
+      "walBytes": 358472,
+      "pageSize": 4096,
+      "freePagesAfter": 2,
+      "filePagesAfter": 90
+    }
+  }
+}
