@@ -2662,6 +2662,727 @@ fn a_device_accounts_automatic_registration_refuses_another_identitys_secret() {
     });
 }
 
+/// A browser-style runtime (`Encryption::new`) over `device`, whose loop has
+/// not run yet.
+fn unstarted_runtime(
+    device: Device,
+) -> (
+    Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    Rc<E2eeClient>,
+    Rc<Db>,
+    jazz::db::Upstream,
+) {
+    use jazz_e2ee_client::host::{bridge::JsStore, runtime};
+    let client = Rc::new(device.client);
+    let db = Rc::new(device.db);
+    let runtime = runtime::Encryption::new(
+        runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        Rc::clone(&db),
+    );
+    (runtime, client, db, device._link)
+}
+
+/// Runs `op` on `runtime` while driving its loop, until the call answers.
+fn call_driving(
+    server: &Db,
+    dbs: &[&Db],
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    op: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut call = runtime.call(op.to_owned(), args);
+    drive(
+        server,
+        dbs,
+        std::future::poll_fn(|context| {
+            let answer = call.as_mut().poll(context);
+            runtime.drive();
+            answer
+        }),
+    )
+}
+
+/// Contract: an automatic recovery handed to the runtime before its loop
+/// has verified the account (`recoveryAtStart`) runs on the status that
+/// verification reaches, and answers with that status and the one recovery
+/// reached: lena's new device, awaiting approval, recovers with her account
+/// secret, and the runtime's status is then `active`.
+///
+/// ```text
+/// lena's first device ──start──► root + delivery
+/// lena's new device ──recoveryAtStart (secret)──► (loop not run yet)
+/// loop ──verify──► awaiting-approval ──recover──► active
+/// ```
+#[test]
+fn a_recovery_handed_over_before_the_first_verification_runs_on_it() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, _client, db, _link) = unstarted_runtime(second);
+        assert!(runtime.state()["status"].is_null());
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(runtime.state()["status"], "active");
+    });
+}
+
+/// Contract: the recovery handed over at start runs on the read its
+/// verification found the device awaiting approval in, rather than reading
+/// the account again: the same checks on the read a read of its own made
+/// right after would return. Lena's new device starts with her account
+/// secret, and the account's history is read once per verification pass
+/// (request, awaiting approval, active after the recovery's write).
+///
+/// ```text
+/// loop ──read──► no request ──publish request──►
+/// loop ──read──► awaiting-approval ──recover on that read──► publish recovery
+/// loop ──read──► active
+/// ```
+#[test]
+fn a_recovery_at_start_runs_on_the_read_its_verification_made() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, client, db, _link) = unstarted_runtime(second);
+        client.take_public_account_reads();
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(
+            client.take_public_account_reads(),
+            3,
+            "one read per verification, none of the recovery's own"
+        );
+    });
+}
+
+/// Contract: a new device's first verification waits, a little while, for
+/// the core's encryption stage its link may still send, so the stage does
+/// not arrive during the account read the request is written on (the write
+/// would be a conflict and the account read again). Lena's new device has
+/// the catalogue and the account's identities already, and is now behind a
+/// worker, on a link that negotiated the stage; the worker links to the
+/// core, and so gets the stage, a few turns into the loop. Her device's
+/// account is read once per verification pass, as when the stage was there
+/// from the start.
+///
+/// ```text
+/// lena's new device ──link (stage negotiated)──► worker (not linked yet)
+/// loop ──waits──► worker ──link──► core ──► stage reaches the device
+/// loop ──read──► no request ──publish request──►
+/// loop ──read──► awaiting-approval ──recover on that read──► publish recovery
+/// loop ──read──► active
+/// ```
+#[test]
+fn a_new_devices_first_verification_waits_for_the_stage_its_link_will_send() {
+    use jazz_e2ee_client::host::{RecoverySecret, bridge::JsStore, runtime};
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4e; 32]);
+        let (first, _) = lena_device(&server, 0x4e, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (lena, identity) = device_account(0x4e);
+        let client = Rc::new(open_account(
+            memory(),
+            lena,
+            EncryptionSettings::default(),
+            Some(identity),
+        ));
+        // A worker between the device and the core, as in a browser, not
+        // linked to the core yet: it has no stage to pass on.
+        let settings = EncryptionSettings::default();
+        let worker = block_on(Db::open(
+            jazz::db::DbConfig::new(
+                secure_schema_with(&settings),
+                jazz::db::DbIdentity {
+                    node: jazz::ids::NodeUuid::from_bytes([7; 16]),
+                    author: lena,
+                },
+            )
+            .with_e2ee(jazz_e2ee_client::KeylessHooks::hooks(declarations_with(
+                settings.clone(),
+            ))),
+        ))
+        .unwrap();
+        let db = Rc::new(
+            block_on(Db::open(
+                jazz::db::DbConfig::new(
+                    secure_schema_with(&settings),
+                    jazz::db::DbIdentity {
+                        node: jazz::ids::NodeUuid::from_bytes([2; 16]),
+                        author: lena,
+                    },
+                )
+                .with_e2ee(client.hooks()),
+            ))
+            .unwrap(),
+        );
+        // What the device read before, as a page that synced the catalogue
+        // and the account's identities already has.
+        {
+            let _earlier = link_as(&db, &server, lena);
+            pump(&server, &db);
+            assert!(
+                block_on(client.prepare(&db)).unwrap(),
+                "identities after one sync"
+            );
+        }
+        let (_link, _) = link_with_features(
+            &db,
+            &worker,
+            lena,
+            None,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        );
+        pump(&worker, &db);
+        assert_eq!(db.upstream_sends_encryption_stage(), Some(true));
+        assert_eq!(db.encryption_stage(), None);
+        let runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            Rc::clone(&db),
+        );
+        client.take_public_account_reads();
+        let mut call = runtime.call(
+            "recoveryAtStart".to_owned(),
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        );
+        let mut turns = 0;
+        let mut worker_link = None;
+        let answer = drive(
+            &server,
+            &[&db, &worker, &first.db],
+            std::future::poll_fn(|context| {
+                turns += 1;
+                if turns == 4 {
+                    worker_link = Some(link_with_features(
+                        &worker,
+                        &server,
+                        lena,
+                        None,
+                        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+                    ));
+                }
+                let answer = call.as_mut().poll(context);
+                runtime.drive();
+                answer
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": "active" })
+        );
+        assert_eq!(
+            client.take_public_account_reads(),
+            3,
+            "one read per verification: none lost to the stage arriving during it"
+        );
+    });
+}
+
+/// Lena's new device, behind a worker that has no stage to pass on yet (its
+/// link negotiated the stage), with `floor_record` in its store as its own
+/// account's floor, starts verifying. Returns whether the loop, over a
+/// bounded number of turns, was ever at its wait for the stage, and the
+/// public account reads it made. Turns, not time: the stage never comes.
+fn first_verification_stage_wait(seed: u8, floor_record: Option<&[u8]>) -> (bool, usize) {
+    use jazz_e2ee_client::host::{RecoverySecret, bridge::JsStore, runtime};
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let secret = RecoverySecret::from_bytes([seed; 32]);
+    let (first, _) = lena_device(&server, seed, 1);
+    drive(
+        &server,
+        &[&first.db],
+        first.client.start_device_account(&first.db, &secret),
+    )
+    .unwrap();
+    let (lena, identity) = device_account(seed);
+    let store = MemoryStore::new();
+    if let Some(bytes) = floor_record {
+        let scope = format!(
+            r#"["{}","{ENVIRONMENT}","{}"]"#,
+            app_id().as_object_id().uuid(),
+            account_id(lena)
+        );
+        store.overwrite(
+            &scope,
+            &format!("floor-{}", account_id(lena)),
+            bytes.to_vec(),
+        );
+    }
+    let client = Rc::new(open_account(
+        Rc::new(store),
+        lena,
+        EncryptionSettings::default(),
+        Some(identity),
+    ));
+    assert_eq!(block_on(client.floor(&account_id(lena))), None);
+    assert_eq!(
+        block_on(client.has_floor_record(&account_id(lena))),
+        floor_record.is_some(),
+        "the record is in the store's scope, and skipped"
+    );
+    let settings = EncryptionSettings::default();
+    let worker = block_on(Db::open(
+        jazz::db::DbConfig::new(
+            secure_schema_with(&settings),
+            jazz::db::DbIdentity {
+                node: jazz::ids::NodeUuid::from_bytes([7; 16]),
+                author: lena,
+            },
+        )
+        .with_e2ee(jazz_e2ee_client::KeylessHooks::hooks(declarations_with(
+            settings.clone(),
+        ))),
+    ))
+    .unwrap();
+    let db = Rc::new(
+        block_on(Db::open(
+            jazz::db::DbConfig::new(
+                secure_schema_with(&settings),
+                jazz::db::DbIdentity {
+                    node: jazz::ids::NodeUuid::from_bytes([2; 16]),
+                    author: lena,
+                },
+            )
+            .with_e2ee(client.hooks()),
+        ))
+        .unwrap(),
+    );
+    {
+        let _earlier = link_as(&db, &server, lena);
+        pump(&server, &db);
+        assert!(block_on(client.prepare(&db)).unwrap());
+    }
+    let (_link, _) = link_with_features(
+        &db,
+        &worker,
+        lena,
+        None,
+        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&worker, &db);
+    assert_eq!(db.encryption_stage(), None);
+    let runtime = runtime::Encryption::new(
+        runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        Rc::clone(&db),
+    );
+    client.take_public_account_reads();
+    let mut call = runtime.call(
+        "recoveryAtStart".to_owned(),
+        serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+    );
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut waited = false;
+    for _ in 0..20 {
+        let _ = call.as_mut().poll(&mut context);
+        runtime.drive();
+        waited |= runtime.state()["stage"] == "waiting for the core's encryption stage";
+        for node in [&*db, &worker, &first.db, &server] {
+            block_on(node.tick()).unwrap();
+        }
+    }
+    (waited, client.take_public_account_reads())
+}
+
+/// Contract: a store with a floor record of the device's own account, even
+/// one skipped at open (here one that is not a floor record at all), was
+/// verified on before, so its first verification does not wait for the
+/// stage: it reads the account at once. A store without one waits.
+#[test]
+fn a_skipped_floor_record_spares_the_first_verification_its_wait_for_the_stage() {
+    within(|| {
+        let (waited, reads) = first_verification_stage_wait(0x5a, Some(b"not a floor"));
+        assert!(
+            !waited,
+            "a store verified on before does not wait for the stage"
+        );
+        assert!(reads > 0, "it reads the account at once");
+        let (waited, _) = first_verification_stage_wait(0x5b, None);
+        assert!(waited, "a store never verified on waits for the stage");
+    });
+}
+
+/// Contract: only the recovery that runs right after a verification takes
+/// that verification's read. Lena's new device verifies awaiting approval;
+/// her first device then approves it; an explicit recovery afterwards reads
+/// the account again, finds the device's proof published and answers
+/// `ApprovalAnswered`, as before, rather than recovering on the read from
+/// before the approval (which shows no proof, and would enrol the device
+/// again).
+///
+/// ```text
+/// lena's new device ──start──► awaiting-approval
+/// lena's first device ──challenge──► new device ──proof──► approval
+/// lena's new device ──recover (secret)──► reads again ──► approval answered
+/// ```
+#[test]
+fn a_recovery_after_an_approval_elsewhere_reads_the_account_again() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        assert_eq!(
+            drive(
+                &server,
+                &[&second.db, &first.db],
+                second.client.start_device_account(&second.db, &secret),
+            )
+            .unwrap(),
+            AccountStatus::AwaitingApproval
+        );
+        let enrolled = second.id();
+        approve(&server, &first, &second);
+        let outcome = drive(
+            &server,
+            &[&second.db, &first.db],
+            second.client.recover_device(&second.db, &secret),
+        );
+        assert!(
+            matches!(outcome, Err(ClientError::ApprovalAnswered)),
+            "{outcome:?}"
+        );
+        assert_eq!(second.id(), enrolled, "not enrolled again");
+    });
+}
+
+/// Contract: a recovery handed over and then withdrawn before the loop
+/// verified (`recoveryWithdraw`, as a caller whose deadline passed does)
+/// never runs: the device stays awaiting approval, and the handed call
+/// answers `closed`. A secret with nothing to recover from (mallory's)
+/// answers the verified status and no recovery, and leaves the loop's
+/// verification as it was.
+///
+/// ```text
+/// lena's new device ──recoveryAtStart──► ──recoveryWithdraw──► closed
+/// loop ──verify──► awaiting-approval (nothing recovered)
+/// lena's new device ──recoveryAtStart (mallory's secret)──► awaiting-approval, none
+/// runtime status still awaiting-approval, no error
+/// ```
+#[test]
+fn a_withdrawn_or_empty_recovery_at_start_leaves_the_verification_as_it_is() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let secret = RecoverySecret::from_bytes([0x4f; 32]);
+        let (first, _) = lena_device(&server, 0x4f, 1);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.start_device_account(&first.db, &secret),
+        )
+        .unwrap();
+        let (second, _) = lena_device(&server, 0x4f, 2);
+        let (runtime, _client, db, _link) = unstarted_runtime(second);
+        let args = |secret: &RecoverySecret| serde_json::json!({ "secret": secret.format().as_str(), "automatic": true });
+        let mut handed = runtime.call("recoveryAtStart".to_owned(), args(&secret));
+        assert!(
+            futures::FutureExt::now_or_never(&mut handed).is_none(),
+            "handed to the loop"
+        );
+        drive(
+            &server,
+            &[&db],
+            runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
+        )
+        .unwrap();
+        let withdrawn = futures::FutureExt::now_or_never(handed)
+            .expect("answered once withdrawn")
+            .unwrap_err();
+        assert!(withdrawn.starts_with("closed"), "{withdrawn}");
+        drive(
+            &server,
+            &[&db, &first.db],
+            std::future::poll_fn(|_| {
+                runtime.drive();
+                if runtime.state()["status"].is_null() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            }),
+        );
+        assert_eq!(runtime.state()["status"], "awaiting-approval");
+
+        let mallory = RecoverySecret::from_bytes([0x5f; 32]);
+        let answer = call_driving(
+            &server,
+            &[&db, &first.db],
+            &runtime,
+            "recoveryAtStart",
+            args(&mallory),
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({ "status": "awaiting-approval", "restored": null })
+        );
+        let state = runtime.state();
+        assert_eq!(state["status"], "awaiting-approval", "{state}");
+        assert!(state["error"].is_null(), "{state}");
+    });
+}
+
+/// Every row of every `__e2ee_*` table of the schema that `db` holds, as
+/// its table, id and cells, in order: what two runs compare.
+fn e2ee_rows(db: &Db) -> Vec<String> {
+    let schema = secure_schema_with(&EncryptionSettings::default());
+    let tables: Vec<_> = schema
+        .tables()
+        .iter()
+        .filter(|table| table.name.starts_with("__e2ee_"))
+        .collect();
+    assert!(
+        tables
+            .iter()
+            .any(|table| table.name == "__e2ee_recovery_roots"),
+        "the schema's E2EE tables"
+    );
+    let mut rows = Vec::new();
+    for table in tables {
+        for row in all(db, Query::from(table.name.as_str())).unwrap() {
+            rows.push(format!(
+                "{} {:?} {:?}",
+                table.name,
+                row.row_uuid(),
+                row.cells().collect::<Vec<_>>()
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// A random source that draws the same bytes from the same seed (an
+/// xorshift64* stream), so two runs of one scenario write the same rows.
+/// Only for comparing such runs: it is not secure.
+struct SeededRandom(u64);
+
+impl jazz_e2ee::RandomSource for SeededRandom {
+    fn fill(&mut self, dest: &mut [u8]) -> jazz_e2ee::Result<()> {
+        for byte in dest {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            *byte = (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8;
+        }
+        Ok(())
+    }
+}
+
+/// Contract: a recovery handed to the runtime before its loop has verified
+/// the account (`recoveryAtStart`) runs only on a status the loop verified.
+/// When verification fails, here because the server holds a root for
+/// lena's account that her identity did not sign (`root-not-mine`), the
+/// secret stays unused: the runtime's status stays unset, the handed call
+/// does not answer until withdrawn, and then answers `closed`, and every
+/// row of every E2EE table, ids and values, on the server and on the
+/// device, is exactly that of the same failed verification with no secret
+/// handed over: no recovery root, delivery or account key among them.
+///
+/// ```text
+/// server ──root "app" for lena's account──► (stored)
+/// lena's device ──recoveryAtStart (secret)──► (loop not run yet)
+/// loop ──verify──✗ root-not-mine   (secret unused)
+/// lena's device ──recoveryWithdraw──► handed call answers closed
+/// every E2EE row == that of the same verification without the secret
+/// ```
+#[test]
+fn a_recovery_handed_over_before_a_failed_verification_stays_unused() {
+    use jazz_e2ee_client::host::RecoverySecret;
+    within(|| {
+        let with_secret = failed_verification(Some(RecoverySecret::from_bytes([0x3c; 32])));
+        let without = failed_verification(None);
+        assert_eq!(with_secret.0, without.0, "the server's rows");
+        assert_eq!(with_secret.1, without.1, "the device's rows");
+        for row in with_secret.0.iter().chain(&with_secret.1) {
+            assert!(
+                !row.starts_with("__e2ee_recovery_") && !row.starts_with("__e2ee_account_keys"),
+                "{row}"
+            );
+        }
+    });
+}
+
+/// Runs lena's device against a server holding a root of her account that
+/// her identity did not sign, handing `secret` over with `recoveryAtStart`
+/// before the loop verifies, until verification has failed with
+/// `root-not-mine`. Checks that the status stays unset and that the handed
+/// call answers `closed` once withdrawn, then returns the [`e2ee_rows`] of
+/// the server and of the device. The device draws from a seeded random
+/// source and the server's rows have fixed ids, so two runs that write the
+/// same rows return the same.
+fn failed_verification(
+    secret: Option<jazz_e2ee_client::host::RecoverySecret>,
+) -> (Vec<String>, Vec<String>) {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let (lena, identity) = device_account(0x3c);
+    let device = uuid::Uuid::parse_str("3887b2ad-b21b-4821-bdd9-06f6eab17799").unwrap();
+    let mut key_row =
+        std::collections::BTreeMap::from([("deviceId".to_owned(), Value::Uuid(device))]);
+    key_row.insert("publicKey".to_owned(), Value::Bytes(vec![7; 32]));
+    key_row.insert("mechanism".to_owned(), text("jazz.wrap.hpke-x25519"));
+    key_row.insert("version".to_owned(), Value::I64(1));
+    key_row.insert("signingPublicKey".to_owned(), Value::Bytes(vec![8; 32]));
+    key_row.insert("signingMechanism".to_owned(), text("jazz.sodium.sign"));
+    key_row.insert("signingVersion".to_owned(), Value::I64(1));
+    // Fixed row ids (UUIDv7, as generated ones are), so both runs match.
+    let fixed = |id: &str| jazz::db::InsertOptions {
+        row_id: Some(jazz::ids::RowUuid::from_bytes(
+            *uuid::Uuid::parse_str(id).unwrap().as_bytes(),
+        )),
+        ..Default::default()
+    };
+    block_on(server.insert(
+        "__e2ee_device_keys",
+        key_row,
+        fixed("01a25d89-bd21-7a91-893a-39c2bfb3f0a8"),
+    ))
+    .unwrap();
+    block_on(server.insert(
+        "__e2ee_account_roots",
+        std::collections::BTreeMap::from([
+            ("ledgerVersion".to_owned(), Value::I64(1)),
+            ("generation".to_owned(), Value::I64(0)),
+            (
+                "accountId".to_owned(),
+                Value::Uuid(lena.account_id().unwrap().0),
+            ),
+            ("deviceId".to_owned(), Value::Uuid(device)),
+            (
+                "epochId".to_owned(),
+                Value::Uuid(uuid::Uuid::parse_str("5d1c2a4e-8f3b-4c6d-9e7a-1b2c3d4e5f60").unwrap()),
+            ),
+            ("kind".to_owned(), text("app")),
+        ]),
+        fixed("01a25d89-bd3a-7581-ba97-3b6217f1c029"),
+    ))
+    .unwrap();
+
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: memory(),
+        declarations: declarations_with(EncryptionSettings::default()),
+        account_id: account_id(lena),
+        registry: jazz_e2ee::registry::Registry::builtin(),
+        random: Box::new(SeededRandom(0x3c)),
+        device_account: Some(&identity),
+    }))
+    .unwrap();
+    let lena_device = attach(&server, client, lena, 1);
+    let (runtime, _client, db, _link) = unstarted_runtime(lena_device);
+    let mut handed = secret.map(|secret| {
+        runtime.call(
+            "recoveryAtStart".to_owned(),
+            serde_json::json!({ "secret": secret.format().as_str(), "automatic": true }),
+        )
+    });
+    let mut answer = None;
+    drive(
+        &server,
+        &[&db],
+        std::future::poll_fn(|context| {
+            if answer.is_none()
+                && let Some(handed) = handed.as_mut()
+                && let std::task::Poll::Ready(outcome) = handed.as_mut().poll(context)
+            {
+                answer = Some(outcome);
+            }
+            runtime.drive();
+            if runtime.state()["error"].is_null() {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        }),
+    );
+    let state = runtime.state();
+    let error = state["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("root-not-mine"), "{state}");
+    assert!(state["status"].is_null(), "{state}");
+    if let Some(handed) = handed {
+        assert!(answer.is_none(), "answered before withdrawn: {answer:?}");
+        drive(
+            &server,
+            &[&db],
+            runtime.call("recoveryWithdraw".to_owned(), serde_json::json!({})),
+        )
+        .unwrap();
+        let answer = futures::FutureExt::now_or_never(handed).expect("answered once withdrawn");
+        assert!(
+            matches!(&answer, Err(refused) if refused.starts_with("closed")),
+            "{answer:?}"
+        );
+    }
+    let state = runtime.state();
+    assert!(state["status"].is_null(), "{state}");
+    (e2ee_rows(&server), e2ee_rows(&db))
+}
+
 /// Contract: a device account registers the recovery root its account
 /// secret derives when it starts (§2.9, "Register"), without the
 /// application asking: lena's first device starts, and a new device of hers
@@ -3828,6 +4549,62 @@ fn a_provider_failure_opening_the_recovery_delivery_fails_the_registration() {
     });
 }
 
+/// Contract: a device account's start checks that its registered recovery
+/// root's delivery opens, as a registration does: when the provider fails
+/// while opening it, the start fails with the provider's error and writes
+/// nothing; once the provider works again, the start succeeds.
+///
+/// ```text
+/// lena's device ──start──► root + delivery
+/// provider fails opening recovery deliveries
+/// lena's device ──start──✗ provider failure, still one delivery
+/// provider works ──start──► active
+/// ```
+#[test]
+fn a_provider_failure_opening_the_recovery_delivery_fails_a_device_account_start() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = hooked_registry(|builtin| {
+            std::sync::Arc::new(RecoveryOpenFails(fails.clone(), builtin))
+        });
+        let (lena, secret) = device_account(0x4e);
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: memory(),
+            declarations: declarations_with(EncryptionSettings::default()),
+            account_id: account_id(lena),
+            registry,
+            random: Box::new(jazz_e2ee::OsRandom),
+            device_account: Some(&secret),
+        }))
+        .unwrap();
+        let first = attach(&server, client, lena, 1);
+        let start = || {
+            drive(
+                &server,
+                &[&first.db],
+                first.client.start_device_account(&first.db, &secret),
+            )
+        };
+        assert_eq!(start().unwrap(), AccountStatus::Active);
+        pump(&server, &first.db);
+        assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
+        fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = start();
+        assert!(
+            matches!(
+                failed,
+                Err(ClientError::Protocol(ProtocolError::ProviderFailure))
+            ),
+            "{failed:?}"
+        );
+        pump(&server, &first.db);
+        assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
+        fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(start().unwrap(), AccountStatus::Active);
+    });
+}
+
 /// Contract: a root that is already registered gets no new commitment, even
 /// when its registration has to write the root's delivery again (here the
 /// server lost it).
@@ -4374,13 +5151,13 @@ fn first_load(
 }
 
 /// Alice's approved second device fetches all account and space evidence
-/// in eight authority round trips before opening the first note.
+/// in seven authority round trips before opening the first note.
 #[test]
-fn approved_device_first_load_takes_eight_authority_waves() {
+fn approved_device_first_load_takes_seven_authority_waves() {
     approved_reader_test(|server, second, space, wire, _| {
         let waves = first_load(server, second, space, wire);
         let widths: Vec<_> = waves.iter().map(Vec::len).collect();
-        assert_eq!(widths, [1, 14, 1, 1, 2, 7, 1, 1]);
+        assert_eq!(widths, [1, 14, 1, 1, 9, 1, 1]);
     });
 }
 
@@ -4927,6 +5704,10 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
     });
 }
 
+/// The most steps a removal test turns the runtime, moving its held clock
+/// on 2 ms each: 10 s on that clock, for a retry due after 250 ms.
+const REMOVAL_STEPS: u32 = 5000;
+
 /// Contract: when the runtime's completion of another device's removal
 /// request fails (here the random source refuses once, so its rotation
 /// fails), the runtime reports it and tries again after a wait, with no
@@ -5001,9 +5782,12 @@ fn a_failed_removal_completion_is_retried_by_the_runtime() {
         let removed = || {
             client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
         };
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut reported = false;
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !removed() {
             runtime.drive();
             reported |= runtime.state()["error"]
@@ -5011,12 +5795,9 @@ fn a_failed_removal_completion_is_retried_by_the_runtime() {
                 .is_some_and(|error| error.contains("random"));
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "not removed: {}",
-                runtime.state()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(steps < REMOVAL_STEPS, "not removed: {}", runtime.state());
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         assert!(!fail_next.get(), "the first completion failed");
         assert!(reported, "the failed completion was reported");
@@ -5080,17 +5861,18 @@ fn a_refused_removal_completion_is_reported_and_not_retried() {
         let removed = || {
             client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
         };
-        // A retry would wait on the real clock: turn the runtime meanwhile.
+        // A retry would wait on the runtime clock, held here: turn the
+        // runtime meanwhile, moving the clock on 2 ms a step, for 1.5 s.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut reported = false;
-        let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_millis(1500) {
+        for _ in 0..1500 / 2 {
             runtime.drive();
             reported |= runtime.state()["error"]
                 .as_str()
                 .is_some_and(|error| error.contains("device-not-active"));
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
         }
         assert!(reported, "the refusal was reported: {}", runtime.state());
         assert_eq!(client.removal_completions_for_test(), 1, "tried again");
@@ -5178,9 +5960,12 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
             client.with_account(|account| account.state.removed.contains(device)) == Some(true)
         };
         let (second_id, third_id) = (second.id(), third.id());
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut errors: Vec<String> = Vec::new();
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !(removed(&second_id) && removed(&third_id)) {
             runtime.drive();
             if let Some(error) = runtime.state()["error"].as_str()
@@ -5191,12 +5976,13 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                steps < REMOVAL_STEPS,
                 "not removed: {} {:?}",
                 runtime.state(),
                 client.removal_completion_devices_for_test()
             );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         let attempts = client.removal_completion_devices_for_test();
         let (refused, failed) = (attempts[0].clone(), attempts[1].clone());
@@ -5291,9 +6077,12 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
             client.with_account(|account| account.state.removed.contains(device)) == Some(true)
         };
         let (second_id, third_id) = (second.id(), third.id());
-        // The retry waits on the real clock: turn the runtime until then.
+        // The retry waits on the runtime clock, held here: each step turns
+        // the runtime and moves the clock on 2 ms, so the wait is counted in
+        // steps, whatever this machine's load.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         let mut errors: Vec<String> = Vec::new();
-        let started = std::time::Instant::now();
+        let mut steps = 0;
         while !(removed(&second_id) && removed(&third_id)) {
             runtime.drive();
             if let Some(error) = runtime.state()["error"].as_str()
@@ -5304,12 +6093,13 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                steps < REMOVAL_STEPS,
                 "not removed: {} {:?}",
                 runtime.state(),
                 client.removal_completion_devices_for_test()
             );
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            client.advance_settle_clock(std::time::Duration::from_millis(2));
+            steps += 1;
         }
         let attempts = client.removal_completion_devices_for_test();
         let (refused, other) = (attempts[0].clone(), attempts[1].clone());
@@ -5330,6 +6120,243 @@ fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
                 .any(|error| error.contains("account read failed for the test")),
             "the read failure was told: {errors:?}"
         );
+        runtime.stop();
+    });
+}
+
+/// The wait of the runtime's first retry, `RETRY_FIRST` (250 ms), and a
+/// little more: how far a test that holds the runtime clock moves it on to
+/// make a retry due.
+const PAST_FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The most steps a retry may take to start once the held runtime clock
+/// passed its wait: the retry is tried on the next turn, with a few turns
+/// for the server to answer its reads. Each step takes milliseconds when
+/// idle, so a retry waiting on real time instead (250 ms) is not due yet.
+const RETRY_STEPS: u32 = 20;
+
+/// Contract: the runtime's retry of a failed removal completion waits on
+/// the runtime clock, which a test holds: once that clock passes the first
+/// wait, the completion is tried again within a few turns, though hardly
+/// any real time passed. A retry timed on the real clock would not be due.
+///
+/// ```text
+/// clock held
+/// second ──request removal──► authority
+/// first's runtime ──complete ✗ (random)──► reported
+/// clock +300 ms ──► complete tried again within a few turns
+/// ```
+#[test]
+fn a_removal_completion_retry_waits_on_the_runtime_clock() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let fail_next = Rc::new(std::cell::Cell::new(false));
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: memory(),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(alice),
+            registry: jazz_e2ee::registry::Registry::builtin(),
+            random: Box::new(FlakyRandom {
+                fail_next: fail_next.clone(),
+            }),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, &server, alice, &settings, 1, None);
+        let first = Device {
+            client,
+            db,
+            notes: None,
+            _link: link,
+        };
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        fail_next.set(true);
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        let step = || {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        };
+        // The completion fails, on a clock that stands still.
+        let mut steps = 0;
+        while !runtime.state()["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("random"))
+        {
+            step();
+            assert!(
+                steps < REMOVAL_STEPS,
+                "the failed completion was not reported: {}",
+                runtime.state()
+            );
+            steps += 1;
+        }
+        assert!(!fail_next.get(), "the first completion failed");
+        assert_eq!(client.removal_completions_for_test(), 1, "tried once");
+        // The runtime clock passes the wait; real time hardly moves.
+        client.advance_settle_clock(PAST_FIRST_RETRY);
+        let mut steps = 0;
+        while client.removal_completions_for_test() < 2 {
+            assert!(
+                steps < RETRY_STEPS,
+                "the failed removal completion was not tried again within {RETRY_STEPS} \
+                 steps of the runtime clock passing its wait: the retry does not wait on \
+                 the runtime clock: {}",
+                runtime.state()
+            );
+            step();
+            steps += 1;
+        }
+        runtime.stop();
+    });
+}
+
+/// Contract: the runtime's retry of a verification that failed in a way
+/// that may pass (here the private store refuses a save once) waits on the
+/// runtime clock, which a test holds: once that clock passes the first
+/// wait, the account is verified again within a few turns, though hardly
+/// any real time passed, and the removal request that verification found
+/// is completed. A retry timed on the real clock would not be due.
+///
+/// ```text
+/// clock held
+/// second ──request removal──► authority
+/// first's runtime ──verify ✗ (store)──► reported, nothing completed
+/// clock +300 ms ──► verify ✓, complete within a few turns
+/// ```
+#[test]
+fn a_verification_retry_waits_on_the_runtime_clock() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let fail_saves = Rc::new(Cell::new(0u32));
+        let store = jazz_e2ee_client::testing::StoreWithSaveHook::new(MemoryStore::new(), {
+            let fail_saves = fail_saves.clone();
+            move |_, _, _, _| {
+                let fail = fail_saves.get() > 0;
+                if fail {
+                    fail_saves.set(fail_saves.get() - 1);
+                }
+                Box::pin(async move {
+                    if fail {
+                        Err(jazz_e2ee_client::StoreError::Failed(
+                            "save failed for the test".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        });
+        let first = device(&server, alice, Rc::new(store), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        fail_saves.set(1);
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        let step = || {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        };
+        // The verification fails, on a clock that stands still.
+        let mut steps = 0;
+        while !runtime.state()["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("save failed for the test"))
+        {
+            step();
+            assert!(
+                steps < REMOVAL_STEPS,
+                "the failed verification was not reported: {}",
+                runtime.state()
+            );
+            steps += 1;
+        }
+        assert_eq!(
+            client.removal_completions_for_test(),
+            0,
+            "the failed verification completed nothing"
+        );
+        // The runtime clock passes the wait; real time hardly moves.
+        client.advance_settle_clock(PAST_FIRST_RETRY);
+        let mut steps = 0;
+        while client.removal_completions_for_test() < 1 {
+            assert!(
+                steps < RETRY_STEPS,
+                "the account was not verified again within {RETRY_STEPS} steps of the \
+                 runtime clock passing its wait: the retry does not wait on the runtime \
+                 clock: {}",
+                runtime.state()
+            );
+            step();
+            steps += 1;
+        }
         runtime.stop();
     });
 }

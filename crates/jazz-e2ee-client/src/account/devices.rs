@@ -30,6 +30,7 @@
 //! memory for the call only and are never stored.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use jazz::db::Db;
 use jazz::query::{Query, col, eq, lit};
@@ -123,6 +124,18 @@ struct View {
     state: AccountState,
     key: AccountKey,
     device: LocalDevice,
+}
+
+/// What a registration of a recovery root found and did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Registration {
+    /// It wrote the root or its delivery.
+    Written,
+    /// It wrote nothing, and its read was not checked for the root's keys.
+    Unwritten,
+    /// It wrote nothing, and its read shows the root's keys published too:
+    /// nothing is left to write.
+    Complete,
 }
 
 impl E2eeClient {
@@ -764,8 +777,9 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<(), ClientError> {
-        self.register(db, secret, false).await?;
-        self.publish_root_keys(db, secret).await.map(drop)
+        self.register_with_root_keys(db, secret, false)
+            .await
+            .map(drop)
     }
 
     /// Starts a device account on this device (protocol §2.9, "Register"):
@@ -776,8 +790,8 @@ impl E2eeClient {
     /// asking for it. A root of that secret that was retired stays retired:
     /// nothing is written and the device still starts. A device awaiting
     /// approval registers nothing; it registers at the first start that finds
-    /// it active. Verifies the account again after a registration, so
-    /// [`Self::with_account`] lists the root.
+    /// it active. Verifies the account again after a registration that wrote
+    /// anything, so [`Self::with_account`] lists the root.
     ///
     /// `secret` is the device account's account secret, as the runtime was
     /// opened with its identity (`ClientConfig::device_account`): a secret
@@ -791,6 +805,30 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<AccountStatus, ClientError> {
+        self.check_device_account_secret(secret)?;
+        let status = self.ensure_account(db).await?;
+        if status != AccountStatus::Active {
+            return Ok(status);
+        }
+        self.register_at_start(db, secret).await
+    }
+
+    /// [`Self::start_device_account`] for a caller that has just verified
+    /// the account ([`Self::ensure_account`]) and found this device active:
+    /// it registers without verifying the account a second time first. The
+    /// registration reads and verifies the account itself, and is refused
+    /// if this device is no longer active.
+    pub(crate) async fn start_verified_device_account(
+        &self,
+        db: &Db,
+        secret: &RecoverySecret,
+    ) -> Result<AccountStatus, ClientError> {
+        self.check_device_account_secret(secret)?;
+        self.register_at_start(db, secret).await
+    }
+
+    /// The checks [`Self::start_device_account`] makes before it reads.
+    fn check_device_account_secret(&self, secret: &RecoverySecret) -> Result<(), ClientError> {
         self.ensure_open()?;
         if self.device_account.borrow().is_none() {
             return Err(ClientError::Unsupported(
@@ -799,13 +837,24 @@ impl E2eeClient {
                     .to_owned(),
             ));
         }
-        self.refuse_foreign_device_secret(secret)?;
-        let status = self.ensure_account(db).await?;
-        if status != AccountStatus::Active {
-            return Ok(status);
+        self.refuse_foreign_device_secret(secret)
+    }
+
+    /// Registers at start for an active device, then verifies the account
+    /// again if that wrote anything. A registration that wrote nothing found
+    /// nothing left to write on a read verified with this device active: the
+    /// read the account was last verified from, or its own ([`Self::view`]).
+    /// A read right after it would show the same.
+    async fn register_at_start(
+        &self,
+        db: &Db,
+        secret: &RecoverySecret,
+    ) -> Result<AccountStatus, ClientError> {
+        if self.register_recovery_at_start(db, secret).await? {
+            self.ensure_account(db).await
+        } else {
+            Ok(AccountStatus::Active)
         }
-        self.register_recovery_at_start(db, secret).await?;
-        self.ensure_account(db).await
     }
 
     /// Refuses `secret` with `recovery-root-mismatch` when this runtime was
@@ -827,13 +876,93 @@ impl E2eeClient {
     /// The registration a start-up runs with a device account's own secret:
     /// as [`Self::register_recovery`], except that a retired root writes
     /// nothing and is not an error, so the device still starts.
+    /// Returns whether it wrote anything.
     pub(crate) async fn register_recovery_at_start(
         &self,
         db: &Db,
         secret: &RecoverySecret,
-    ) -> Result<(), ClientError> {
-        self.register(db, secret, true).await?;
-        self.publish_root_keys(db, secret).await.map(drop)
+    ) -> Result<bool, ClientError> {
+        if self.recovery_complete_as_verified(secret) {
+            return Ok(false);
+        }
+        self.register_with_root_keys(db, secret, true).await
+    }
+
+    /// Runs `check` on the read the account was last verified from
+    /// ([`Self::ensure_account`]), with the state verified from it, while that
+    /// is still the account this client holds. `false` when there is none, or
+    /// when `check` fails: a caller then reads for itself, as before.
+    fn as_verified(
+        &self,
+        check: impl FnOnce(&AccountRead, &AccountState) -> Result<bool, ClientError>,
+    ) -> bool {
+        let Some(read) = self.verified_read.borrow().clone() else {
+            return false;
+        };
+        let state = match self.account.borrow().as_ref() {
+            Some(account) if account.public == read.public => account.state.clone(),
+            _ => return false,
+        };
+        check(&read, &state).unwrap_or(false)
+    }
+
+    /// Whether the read the account was last verified from shows nothing
+    /// for [`Self::register_recovery_at_start`] to write: the root `secret`
+    /// derives registered and not retired, its delivery for the current epoch
+    /// opening with it, and its keys published. The checks the registration
+    /// makes on a read of its own (after [`Self::view`], which the
+    /// verification made on this read), with the same report of keys that
+    /// differ. On a read made right after it, the registration would write
+    /// nothing either.
+    fn recovery_complete_as_verified(&self, secret: &RecoverySecret) -> bool {
+        self.as_verified(|read, state| {
+            let domain = self.shared.domain.account(&self.shared.account_id)?;
+            let keys = RecoveryKeys::derive(secret, &domain, state.generation)?;
+            if state.retired_recovery_roots.contains_key(&keys.root_id)
+                || state.recovery_root(&keys.root_id).is_none()
+            {
+                return Ok(false);
+            }
+            let replay = self.account_replay(&read.public)?;
+            let evidence = verify_private(&replay, state, &read.private)?;
+            AccountKeyEvidence::new(&replay, state, &evidence)?
+                .acquire_with_recovery(&keys, &read.private.recovery_deliveries)?;
+            self.root_keys_published(read, &replay, state, &keys)
+        })
+    }
+
+    /// Whether the read the account was last verified from shows nothing
+    /// for [`Self::publish_root_keys`] to publish: `secret`'s root is not a
+    /// root of the account, or its keys are all published. That call's
+    /// checks, with the same report of keys that differ.
+    fn root_keys_complete_as_verified(&self, secret: &RecoverySecret) -> bool {
+        self.as_verified(|read, state| {
+            let domain = self.shared.domain.account(&self.shared.account_id)?;
+            let keys = RecoveryKeys::derive(secret, &domain, state.generation)?;
+            if state.recovery_root(&keys.root_id).is_none() {
+                return Ok(true);
+            }
+            let replay = self.account_replay(&read.public)?;
+            self.root_keys_published(read, &replay, state, &keys)
+        })
+    }
+
+    /// [`Self::register`], then [`Self::publish_root_keys`] unless the
+    /// registration's own read showed the root's keys published already:
+    /// the checks that call makes on a read of its own, made on the read the
+    /// registration verified. Returns whether either wrote anything.
+    async fn register_with_root_keys(
+        &self,
+        db: &Db,
+        secret: &RecoverySecret,
+        at_start: bool,
+    ) -> Result<bool, ClientError> {
+        let registered = self.register(db, secret, at_start).await?;
+        if registered == Registration::Complete {
+            return Ok(false);
+        }
+        let published = self.publish_root_keys(db, secret).await?;
+        Ok(registered == Registration::Written || published)
     }
 
     async fn register(
@@ -841,7 +970,7 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
         at_start: bool,
-    ) -> Result<(), ClientError> {
+    ) -> Result<Registration, ClientError> {
         let domain = self.shared.domain.account(&self.shared.account_id)?;
         // Slow to derive: kept across the transaction's retries, and derived
         // only when a new root is written.
@@ -859,7 +988,7 @@ impl E2eeClient {
                 .contains_key(&keys.root_id)
             {
                 return if at_start {
-                    Ok(())
+                    Ok(Registration::Unwritten)
                 } else {
                     Err(ProtocolError::Recovery(RecoveryFailure::RootMismatch).into())
                 };
@@ -877,7 +1006,15 @@ impl E2eeClient {
                 match AccountKeyEvidence::new(&replay, &view.state, &evidence)?
                     .acquire_with_recovery(&keys, &read.private.recovery_deliveries)
                 {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        return Ok(
+                            if self.root_keys_published(&read, &replay, &view.state, &keys)? {
+                                Registration::Complete
+                            } else {
+                                Registration::Unwritten
+                            },
+                        );
+                    }
                     Err(
                         ProtocolError::Recovery(
                             RecoveryFailure::DeliveryMissing | RecoveryFailure::DeliveryUnusable,
@@ -920,7 +1057,7 @@ impl E2eeClient {
             let published = replay.root_keys(&keys.root_id)?;
             if published.is_frozen(&view.state.stage) {
                 return if at_start {
-                    Ok(())
+                    Ok(Registration::Unwritten)
                 } else {
                     Err(ProtocolError::Refused(RefusalCode::PostQuantumKeyRequired).into())
                 };
@@ -966,9 +1103,45 @@ impl E2eeClient {
             };
             self.stage(db, tx, &delivery).await?;
             self.publish(db, tx).await?;
-            Ok(())
+            Ok(Registration::Written)
         })
         .await
+    }
+
+    /// Whether [`Self::publish_root_keys`] would find nothing to publish on
+    /// `read`, which [`Self::view`] verified and which shows the recovery
+    /// root of `keys` registered: the same checks in the same order, with
+    /// the same report of keys that differ from this secret's. `false` when
+    /// some are missing: that call then reads again and publishes them.
+    fn root_keys_published(
+        &self,
+        read: &AccountRead,
+        replay: &AccountReplay<'_>,
+        state: &AccountState,
+        keys: &RecoveryKeys,
+    ) -> Result<bool, ClientError> {
+        if self.post_quantum_refused.get() || self.shared.device()?.post_quantum.is_none() {
+            return Ok(true);
+        }
+        let published = replay.root_keys(&keys.root_id)?;
+        let subject = (
+            SubjectKind::RecoveryRoot,
+            keys.root_id.as_str(),
+            &keys.signing,
+        );
+        let missing = unwritten_keys(
+            &read.public,
+            subject,
+            &keys.post_quantum,
+            &published,
+            &state.stage,
+        );
+        if !missing.is_empty() {
+            // Reported by the call that publishes them, on its own read.
+            return Ok(false);
+        }
+        self.report_key_mismatches(subject, &keys.post_quantum, &published);
+        Ok(true)
     }
 
     /// Restores this device's access with `secret` (protocol §2.9,
@@ -984,7 +1157,7 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<AccountStatus, ClientError> {
-        self.restore_device(db, secret, false)
+        self.restore_device(db, secret, false, None)
             .await
             .map(|status| status.expect("explicit recovery requires evidence"))
     }
@@ -994,12 +1167,30 @@ impl E2eeClient {
     /// still needs to recover. A retired root ends the wait: the device
     /// stays awaiting approval (`Some`). Evidence that is present but
     /// refused still fails the operation.
+    ///
+    /// `verified` is the read the verification just before this call found
+    /// this device awaiting approval in ([`Self::take_awaiting_read`]), if
+    /// nothing else ran since: the first attempt runs on it rather than
+    /// reading again. That attempt's read is never committed (the recovery
+    /// publishes in a transaction of its own), so a read made right after
+    /// the verification, with nothing in between, is one the attempt could
+    /// have made itself. It makes the same checks on it, the floor check
+    /// first.
     pub(crate) async fn recover_device_when_available(
         &self,
         db: &Db,
         secret: &RecoverySecret,
+        verified: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, ClientError> {
-        self.restore_device(db, secret, true).await
+        self.restore_device(db, secret, true, verified).await
+    }
+
+    /// The read the last verification found this device awaiting approval
+    /// in, taken: for the recovery its caller runs right after that
+    /// verification, before anything else runs
+    /// ([`Self::recover_device_when_available`]).
+    pub(crate) fn take_awaiting_read(&self) -> Option<Rc<AccountRead>> {
+        self.awaiting_read.borrow_mut().take()
     }
 
     async fn restore_device(
@@ -1007,11 +1198,16 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
         automatic: bool,
+        mut verified: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, ClientError> {
         let attempt = self
             .serializable(db, async |tx| {
-                let read = self.read_account(db, tx).await?;
-                let (replay, state, mut device) = self.account_state_and_device(&read).await?;
+                let read = match verified.take() {
+                    Some(read) => read,
+                    None => Rc::new(self.read_account(db, tx).await?),
+                };
+                let read = &*read;
+                let (replay, state, mut device) = self.account_state_and_device(read).await?;
                 if device.approval_nonce.is_none() {
                     // Spent: a device that is active, or whose proof the
                     // authority shows, recovered already; any other never
@@ -1100,7 +1296,10 @@ impl E2eeClient {
             }
         }
         let status = self.ensure_account(db).await?;
-        if status == AccountStatus::Active && self.publish_root_keys(db, secret).await? {
+        if status == AccountStatus::Active
+            && !self.root_keys_complete_as_verified(secret)
+            && self.publish_root_keys(db, secret).await?
+        {
             return self.ensure_account(db).await.map(Some);
         }
         Ok(Some(status))

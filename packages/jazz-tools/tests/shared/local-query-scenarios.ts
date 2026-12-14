@@ -14,10 +14,10 @@ export { app };
 export type { BundleItem, Org, Team, Todo, TodoInsert, User };
 export const { orgs, teams, users, todos, bundle_items: bundleItems, bundles } = app;
 
-export const CONDITION_OWNER_ID = "00000000-0000-0000-0000-000000000101";
-export const CONDITION_ALPHA_ID = "00000000-0000-0000-0000-000000000102";
-export const CONDITION_BETA_ID = "00000000-0000-0000-0000-000000000103";
-export const CONDITION_GAMMA_ID = "00000000-0000-0000-0000-000000000104";
+const CONDITION_OWNER_ID = "00000000-0000-0000-0000-000000000101";
+const CONDITION_ALPHA_ID = "00000000-0000-0000-0000-000000000102";
+const CONDITION_BETA_ID = "00000000-0000-0000-0000-000000000103";
+const CONDITION_GAMMA_ID = "00000000-0000-0000-0000-000000000104";
 
 export const conditionCases: Array<{
   name: string;

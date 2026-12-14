@@ -11,7 +11,7 @@
 // metadata last, so nobody is pointed at half a version.
 import { createHash } from "node:crypto";
 
-export const GROUP_PATH = "tools/jazz";
+const GROUP_PATH = "tools/jazz";
 export const CHECKSUMS = ["md5", "sha1", "sha256", "sha512"];
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const ATTEMPTS = 20;
@@ -42,7 +42,7 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-export function contentType(name) {
+function contentType(name) {
   if (/\.(pom|xml)$/.test(name)) return "application/xml";
   if (name.endsWith(".module")) return "application/json";
   if (/\.(asc|md5|sha1|sha256|sha512)$/.test(name)) return "text/plain";
@@ -116,7 +116,7 @@ export async function publishVersion({
 }
 
 /** The versions whose POM is up: it is the last file of a version. */
-export function publishedVersions(keys, root, artifact) {
+function publishedVersions(keys, root, artifact) {
   const prefix = `${root}/${artifact}/`;
   const versions = new Set();
   for (const key of keys) {
@@ -127,7 +127,7 @@ export function publishedVersions(keys, root, artifact) {
   return [...versions].sort(compareVersions);
 }
 
-export function metadataXml(artifact, versions, updated) {
+function metadataXml(artifact, versions, updated) {
   const newest = versions.at(-1);
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',

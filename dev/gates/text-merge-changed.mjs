@@ -14,7 +14,7 @@ import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 /** The paths whose change can alter the merge's results or the corpus check. */
-export const TEXT_MERGE_PATHS = Object.freeze([
+const TEXT_MERGE_PATHS = Object.freeze([
   /^crates\/jazz-text\//,
   /^rust-toolchain\.toml$/,
   /^Cargo\.lock$/,

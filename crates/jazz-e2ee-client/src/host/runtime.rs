@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::account::AccountRead;
 use crate::state::{RETRY_FIRST, RETRY_LAST};
 use crate::{
     AccountStatus, ClientConfig, ClientError, DeviceStatus, E2eeClient, PendingApproval,
@@ -167,6 +168,23 @@ impl RuntimeBuilder {
         id.parse().is_ok_and(|id| self.store.reply(id, ok, payload))
     }
 
+    /// [`Self::take_requests`], each request's bytes beside its text.
+    pub fn take_requests_with_bytes(&self) -> Vec<(String, Option<Zeroizing<Vec<u8>>>)> {
+        self.store.take_requests_with_bytes()
+    }
+
+    /// [`Self::reply`], with byte arrays beside the payload.
+    pub fn reply_with_bytes(
+        &self,
+        id: &str,
+        ok: bool,
+        payload: &str,
+        attached: Vec<Zeroizing<Vec<u8>>>,
+    ) -> bool {
+        id.parse()
+            .is_ok_and(|id| self.store.reply_with_bytes(id, ok, payload, attached))
+    }
+
     pub fn drive(&self, settle: impl FnOnce()) {
         let announced = self.store.announced_deadline();
         self.store.check_clock();
@@ -261,6 +279,16 @@ struct NativeReadiness {
     finished: Cell<u64>,
 }
 
+/// An automatic recovery handed to the loop before its first verification
+/// (`recoveryAtStart`): run in the turn that verifies, on the status it
+/// verified, and answered with that status and the one recovery reached.
+struct HandedRecovery {
+    secret: RecoverySecret,
+    answer: futures::channel::oneshot::Sender<RecoveryAtStart>,
+}
+
+type RecoveryAtStart = Result<(AccountStatus, Option<AccountStatus>), String>;
+
 enum Verification {
     Pending,
     AwaitingRecovery,
@@ -321,6 +349,8 @@ pub struct Encryption {
     /// before the loop starts), with or without the server.
     readable: Cell<bool>,
     native: Option<NativeReadiness>,
+    /// Automatic recoveries waiting for the loop's first verification.
+    handed: RefCell<VecDeque<HandedRecovery>>,
     last_error: RefCell<Option<String>>,
     /// What the loop is doing or waiting on, for a call that waits on it.
     stage: Cell<&'static str>,
@@ -582,6 +612,7 @@ impl Encryption {
             status: Cell::new(None),
             readable: Cell::new(false),
             native,
+            handed: RefCell::default(),
             last_error: RefCell::default(),
             stage: Cell::new("starting"),
             woken_batch: Cell::new(None),
@@ -626,8 +657,14 @@ impl Encryption {
         }
     }
 
-    /// Lets the loop run as far as it can without waiting.
+    /// Lets the loop run as far as it can without waiting, on one reading
+    /// of the clock ([`crate::state::DriveClock`]).
     pub fn drive(&self) {
+        let shared = Rc::clone(&self.client.shared);
+        shared.drive_clock.during(|| self.drive_once());
+    }
+
+    fn drive_once(&self) {
         self.preparations.settle();
         let turn_was_held = self.gate.held.get();
         let mut main = self.main.borrow_mut();
@@ -662,6 +699,7 @@ impl Encryption {
         self.client.close();
         self.approvals.borrow_mut().clear();
         self.commands.borrow_mut().clear();
+        self.handed.borrow_mut().clear();
         if let Some(native) = &self.native {
             native.recovery.borrow_mut().take();
             *native.result.borrow_mut() = Verification::Failed(ClientError::Closed);
@@ -998,19 +1036,23 @@ impl Encryption {
 
     /// Run one recovery step for the status the host just verified. With no
     /// recovery evidence yet, the host decides whether to wait or return.
+    /// `awaiting` is the read that verification found this device awaiting
+    /// approval in, when nothing else has run since it.
     async fn recover_after_verification(
         &self,
         status: AccountStatus,
         secret: &RecoverySecret,
         verify_registration: bool,
+        awaiting: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, ClientError> {
         match status {
             AccountStatus::Active => {
-                // Native startup verifies again around registration. JS returns the
-                // status it already verified once the registration succeeds.
+                // Native startup verifies again after a registration that
+                // wrote anything. JS returns the status it already verified
+                // once the registration succeeds.
                 if verify_registration {
                     self.client
-                        .start_device_account(&self.db, secret)
+                        .start_verified_device_account(&self.db, secret)
                         .await
                         .map(Some)
                 } else {
@@ -1024,7 +1066,7 @@ impl Encryption {
             AccountStatus::AwaitingApproval => {
                 match self
                     .client
-                    .recover_device_when_available(&self.db, secret)
+                    .recover_device_when_available(&self.db, secret, awaiting)
                     .await
                 {
                     Err(ClientError::ApprovalAnswered) => {
@@ -1034,6 +1076,72 @@ impl Encryption {
                 }
             }
             AccountStatus::Reenrolled => Ok(Some(status)),
+        }
+    }
+
+    /// The automatic recovery a caller runs on the status the loop verified
+    /// (`active` or `awaiting-approval`): what recovery reached, which
+    /// becomes the runtime's status when the device was awaiting approval.
+    async fn automatic_recovery(
+        &self,
+        status: AccountStatus,
+        secret: &RecoverySecret,
+        awaiting: Option<Rc<AccountRead>>,
+    ) -> Result<Option<AccountStatus>, String> {
+        let restored = self
+            .recover_after_verification(status, secret, false, awaiting)
+            .await
+            .map_err(describe)?;
+        if status == AccountStatus::AwaitingApproval
+            && let Some(restored) = restored
+        {
+            self.set_status(restored);
+        }
+        Ok(restored)
+    }
+
+    /// `recoveryAtStart`: the automatic recovery of a start, on the status
+    /// the loop verifies. Before the loop's first verification it is handed
+    /// to the loop, which runs it in the turn that verifies, before anything
+    /// else can take that turn: the same recovery a caller waiting for the
+    /// status and then asking for it would run, with no other turn between.
+    /// After it, the caller's turn runs it on the status verified, as an
+    /// automatic `recoveryRestore` does.
+    async fn recover_at_start(&self, secret: RecoverySecret) -> RecoveryAtStart {
+        let Some(status) = self.status.get() else {
+            let (answer, answered) = futures::channel::oneshot::channel();
+            self.handed
+                .borrow_mut()
+                .push_back(HandedRecovery { secret, answer });
+            (self.wake)();
+            return answered
+                .await
+                .unwrap_or_else(|_| Err(describe(ClientError::Closed)));
+        };
+        let _turn = self.gate.enter().await;
+        self.client.ensure_open().map_err(describe)?;
+        let restored = self.automatic_recovery(status, &secret, None).await?;
+        Ok((status, restored))
+    }
+
+    /// Runs the recoveries handed to the loop, once it holds a verified
+    /// status, each on the status as it stands when it runs. `awaiting` is
+    /// the read of the verification that just ran, if any: the first may run
+    /// on it.
+    async fn run_handed(&self, mut awaiting: Option<Rc<AccountRead>>) {
+        loop {
+            let Some(status) = self.status.get() else {
+                return;
+            };
+            let Some(handed) = self.handed.borrow_mut().pop_front() else {
+                return;
+            };
+            let outcome = self
+                .automatic_recovery(status, &handed.secret, awaiting.take())
+                .await;
+            let _ = handed
+                .answer
+                .send(outcome.map(|restored| (status, restored)));
         }
     }
 
@@ -1063,7 +1171,9 @@ impl Encryption {
             _ => None,
         });
         let phrase = match op.as_str() {
-            "recoveryRegister" | "recoveryRestore" => take_recovery_phrase(&mut args),
+            "recoveryRegister" | "recoveryRestore" | "recoveryAtStart" => {
+                take_recovery_phrase(&mut args)
+            }
             _ => None,
         };
         Box::pin(async move {
@@ -1152,6 +1262,30 @@ impl Encryption {
                 })
                 .collect();
             return Ok(json!({ "active": active, "queued": queued }));
+        }
+        if op == "recoveryAtStart" {
+            // Waits for the loop's verification, or takes a turn of its own.
+            let secret = recovery_secret(args, phrase, secret)?;
+            let (status, restored) = self.recover_at_start(secret).await?;
+            return Ok(json!({
+                "status": status_name(status),
+                "restored": restored.map(status_name),
+            }));
+        }
+        if op == "recoveryWithdraw" {
+            // The caller stopped waiting: what the loop has not started
+            // stays undone, as when a caller times out before asking.
+            //
+            // This withdraws every handed recovery, not only the caller's.
+            // That is fine: the host hands over at most one at a time (its
+            // start-up verification is one attempt shared by every caller,
+            // and it withdraws only when that attempt's deadline passes,
+            // before a new attempt can hand over another). Each recovery
+            // withdrawn answers `closed`, as its sender is dropped, so none
+            // is left waiting; none has run, so nothing is undone, and a
+            // later start asks for the secret again.
+            self.handed.borrow_mut().clear();
+            return Ok(Value::Null);
         }
         if op == "mergeResolutionMetrics" {
             // Memory only: never waits for the loop's turn.
@@ -1273,15 +1407,7 @@ impl Encryption {
                     None => AccountStatus::AwaitingApproval,
                 };
                 let secret = recovery_secret(args, phrase, secret)?;
-                let restored = self
-                    .recover_after_verification(status, &secret, false)
-                    .await
-                    .map_err(describe)?;
-                if status == AccountStatus::AwaitingApproval
-                    && let Some(restored) = restored
-                {
-                    self.set_status(restored);
-                }
+                let restored = self.automatic_recovery(status, &secret, None).await?;
                 if op == "recoveryRegister" {
                     Value::Null
                 } else {
@@ -1468,12 +1594,33 @@ async fn main_loop(this: Rc<Encryption>) {
         }
         yield_now().await;
     }
+    // A device this store never verified writes its request in its first
+    // verification, and a write needs the core's encryption stage. Arriving
+    // during that verification's read, the stage makes the write a conflict
+    // and the account is read again in full; so while it may still come, it
+    // is waited for first, for a little while. Only when the first attempt
+    // starts changes: every read, check and write is the same. The stage is
+    // checked first: when it is already there, the store is not consulted.
+    if client.stage_awaited(&db) && !client.verified_before().await {
+        this.stage.set("waiting for the core's encryption stage");
+        // Polled again until the deadline, which wakes it, so it needs no
+        // waker of its own.
+        let awaited = std::future::poll_fn(|_| {
+            if client.stage_awaited(&db) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        this.within(awaited, STAGE_WAIT).await;
+    }
     let mut account = None;
     let mut spaces = None;
     let mut verify = true;
     // A verification that failed for a reason that may pass (the server is
     // out of reach, the store failed) is tried again, later each time. A
     // protocol refusal is reported and waits for the account to change.
+    // On the runtime clock, which a test may hold and step.
     let mut backoff = RETRY_FIRST;
     let mut retry_at: Option<web_time::Instant> = None;
     // A completion of another device's removal request that failed is tried
@@ -1510,6 +1657,12 @@ async fn main_loop(this: Rc<Encryption>) {
     loop {
         this.stage.set("waiting for its turn");
         let turn = this.gate.enter().await;
+        if this.native.is_none() {
+            // A status another call verified: the recoveries handed over
+            // run on it, as their callers would have once they saw it.
+            this.stage.set("recovering with the account secret");
+            Box::pin(this.run_handed(None)).await;
+        }
         this.stage.set("watching the account");
         if account.is_none() {
             match Box::pin(client.watch_account(&db)).await {
@@ -1537,7 +1690,7 @@ async fn main_loop(this: Rc<Encryption>) {
         if reconnect && let Some(queue) = background.as_mut() {
             queue.connected();
         }
-        if retry_at.is_some_and(|at| web_time::Instant::now() >= at) {
+        if retry_at.is_some_and(|at| client.shared.now() >= at) {
             retry_at = None;
             verify = true;
         }
@@ -1568,17 +1721,38 @@ async fn main_loop(this: Rc<Encryption>) {
                 }
             }
             let mut verified = Box::pin(client.ensure_account(&db)).await.map(Some);
+            // Only the recovery that runs next, on this verification's
+            // status, may take its read.
+            let mut awaiting = client.take_awaiting_read();
             if let (Ok(Some(status)), Some(native)) = (&verified, recovering) {
                 this.set_status(*status);
                 this.stage.set("preparing account-secret recovery");
                 let secret = native.recovery.borrow().clone();
                 if let Some(secret) = secret {
-                    verified =
-                        Box::pin(this.recover_after_verification(*status, &secret, true)).await;
+                    verified = Box::pin(this.recover_after_verification(
+                        *status,
+                        &secret,
+                        true,
+                        awaiting.take(),
+                    ))
+                    .await;
                 }
             }
             if let Some(native) = &this.native {
                 native.finished.set(native.started.get());
+            }
+            // The recoveries handed over before this verification run on
+            // the status it verified, before anything else takes a turn.
+            // Their outcome is their callers'; the verification stands as
+            // verified, at the status recovery reached.
+            if this.native.is_none()
+                && let Ok(Some(status)) = verified
+                && !this.handed.borrow().is_empty()
+            {
+                this.set_status(status);
+                this.stage.set("recovering with the account secret");
+                Box::pin(this.run_handed(awaiting.take())).await;
+                verified = Ok(this.status.get());
             }
             match verified {
                 Ok(Some(status)) => {
@@ -1664,7 +1838,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         if retried.is_empty() {
                             removal_backoff = RETRY_FIRST;
                         } else {
-                            let at = web_time::Instant::now() + removal_backoff;
+                            let at = client.shared.now() + removal_backoff;
                             retry_at = Some(retry_at.map_or(at, |due| due.min(at)));
                             removal_backoff = (removal_backoff * 2).min(RETRY_LAST);
                         }
@@ -1673,7 +1847,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 Ok(None) => {
                     let native = this.native.as_ref().expect("only native recovery can wait");
                     *native.result.borrow_mut() = Verification::AwaitingRecovery;
-                    retry_at = Some(web_time::Instant::now() + backoff);
+                    retry_at = Some(client.shared.now() + backoff);
                     backoff = (backoff * 2).min(RETRY_LAST);
                 }
                 Err(error) => {
@@ -1689,7 +1863,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         may_pass_later(&error)
                     };
                     if retry {
-                        retry_at = Some(web_time::Instant::now() + backoff);
+                        retry_at = Some(client.shared.now() + backoff);
                         backoff = (backoff * 2).min(RETRY_LAST);
                     } else if this.native.is_some() {
                         retry_at = None;
@@ -2041,7 +2215,9 @@ async fn main_loop(this: Rc<Encryption>) {
                 // runs ahead of reads and the app's work for a while.
                 let now = client.shared.now();
                 let starved = background.as_ref().is_some_and(|queue| queue.starved(now));
-                let read_load = client.reads_due() || !this.uses.borrow().is_empty();
+                let read_load = client.reads_due()
+                    || client.waiting_reads_in_flight()
+                    || !this.uses.borrow().is_empty();
                 let blocked = (read_load && !starved) || !this.commands.borrow().is_empty();
                 if !blocked
                     && let Some(queue) = background.as_mut()
@@ -2074,7 +2250,10 @@ async fn main_loop(this: Rc<Encryption>) {
                             let sharing = share_ends.is_some_and(|ends| now < ends);
                             // Background work never pre-empts background
                             // work: a stalled step ends at its bound.
-                            if (!sharing && (client.reads_due() || !this.uses.borrow().is_empty()))
+                            if (!sharing
+                                && (client.reads_due()
+                                    || client.waiting_reads_in_flight()
+                                    || !this.uses.borrow().is_empty()))
                                 || !this.commands.borrow().is_empty()
                                 || this.notices.get() != notices
                                 || this.gate.waiting.get()
@@ -2172,6 +2351,15 @@ async fn main_loop(this: Rc<Encryption>) {
         let background_now = background
             .as_ref()
             .is_some_and(|queue| queue.due(client.shared.now()));
+        // A step held back only by the app's waiting reads needs no turn
+        // until they end (the last one asks for it) or the pass starves:
+        // asking for one at once would turn the loop over and over while
+        // they run, taking the thread they need.
+        let starves_at = background
+            .as_ref()
+            .filter(|_| background_now && client.waiting_reads_in_flight())
+            .map(BackgroundQueue::starves_at)
+            .filter(|at| *at > client.shared.now());
         this.stage.set(if background_now {
             "background pass"
         } else {
@@ -2181,12 +2369,17 @@ async fn main_loop(this: Rc<Encryption>) {
         // deadline covers a failed watch or authoritative challenge read,
         // and the slow re-check a watch that stalls or a read that ran early.
         // So does the retry wait of a rotation's remaining deliveries.
-        this.set_background_deadline(pending_deadline(
-            &client,
-            [retry_at, retry_challenge_at, recheck_at],
-            background.as_ref(),
-            [background_retry, watch_retry, sync_retry],
-        ));
+        this.set_background_deadline(
+            pending_deadline(
+                &client,
+                [retry_at, retry_challenge_at, recheck_at],
+                background.as_ref(),
+                [background_retry, watch_retry, sync_retry],
+            )
+            .into_iter()
+            .chain(starves_at)
+            .min(),
+        );
         drop(turn);
         // A wake from queueing work may have been consumed while this
         // iteration was suspended after its drain point. Ask for the next
@@ -2207,7 +2400,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 && client.failed_retry_due(sync_retry.is_none()));
         if this.reconnected.get()
             || this.first_online.get()
-            || background_now
+            || (background_now && starves_at.is_none())
             || pass_owed
             || !this.commands.borrow().is_empty()
             || (this.status.get() == Some(AccountStatus::Active)
@@ -2340,7 +2533,12 @@ impl BackgroundQueue {
     /// The pass made no progress for [`BACKGROUND_WAIT`]: its next step
     /// gets its share.
     fn starved(&self, now: web_time::Instant) -> bool {
-        now >= self.progress_at + BACKGROUND_WAIT
+        now >= self.starves_at()
+    }
+
+    /// When the pass starves: from then its next step gets its share.
+    fn starves_at(&self) -> web_time::Instant {
+        self.progress_at + BACKGROUND_WAIT
     }
 
     /// A step ended, or ran its share: the wait starts again.
@@ -2525,6 +2723,10 @@ const APPROVAL_RECHECK_FIRST: Duration = Duration::from_secs(2);
 /// authoritative challenge read at most this often while a device waits
 /// for approval with nothing changing.
 const APPROVAL_RECHECK_LAST: Duration = Duration::from_secs(30);
+
+/// How long a new device's first verification waits for the core's
+/// encryption stage, while the link may still send it, before it reads.
+const STAGE_WAIT: Duration = Duration::from_millis(250);
 
 /// How long a call that waits for the loop's delivery pass may wait.
 const DELIVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);

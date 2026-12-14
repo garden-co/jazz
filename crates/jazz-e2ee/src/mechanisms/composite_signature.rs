@@ -1,5 +1,7 @@
 //! RFC 10073 ML-DSA-65 + Ed25519 with the Jazz envelope header as context.
 
+use std::cell::RefCell;
+
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha512};
 
@@ -85,11 +87,47 @@ fn verify_with(public: &[u8], ctx: &[u8], record: &[u8], signature: &[u8]) -> bo
         return false;
     };
     sign::verify(ed_public, &message, ed_signature)
-        && VerifyingKey::<MlDsa65>::decode(ml_public).verify_with_context(
-            &message,
-            LABEL,
-            &ml_signature,
-        )
+        && with_verifying_key(ml_public, |key| {
+            key.verify_with_context(&message, LABEL, &ml_signature)
+        })
+}
+
+/// How many decoded ML-DSA-65 verifying keys a thread keeps.
+const DECODED_KEYS: usize = 16;
+
+/// A decoded key with the exact bytes it was decoded from.
+type Decoded = (Box<EncodedVerifyingKey<MlDsa65>>, VerifyingKey<MlDsa65>);
+
+std::thread_local! {
+    /// Decoded verifying keys with their exact encodings, most recently used
+    /// first. Decoding expands the key's matrix, about as much work as the
+    /// verification itself, and a replay checks many records by one device.
+    static DECODED: RefCell<Vec<Decoded>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `check` with the decoded `encoded` key. Decoding is a pure function
+/// of the bytes, so a key decoded earlier from the same bytes is the same
+/// key; any other bytes decode afresh.
+fn with_verifying_key<T>(
+    encoded: &EncodedVerifyingKey<MlDsa65>,
+    check: impl FnOnce(&VerifyingKey<MlDsa65>) -> T,
+) -> T {
+    DECODED.with(|decoded| {
+        let mut decoded = decoded.borrow_mut();
+        match decoded.iter().position(|(bytes, _)| **bytes == *encoded) {
+            Some(0) => {}
+            Some(found) => {
+                let entry = decoded.remove(found);
+                decoded.insert(0, entry);
+            }
+            None => {
+                let key = VerifyingKey::<MlDsa65>::decode(encoded);
+                decoded.insert(0, (Box::new(*encoded), key));
+                decoded.truncate(DECODED_KEYS);
+            }
+        }
+        check(&decoded[0].1)
+    })
 }
 
 /// The RFC 10073 construction with an arbitrary application context, for

@@ -245,7 +245,6 @@
     "@scure/bip39": "2.0.1",
     "@standard-schema/spec": "^1.1.0",
     "esbuild": "^0.27.0",
-    "fs-native-extensions": "1.5.0",
     "jazz-wasm": "workspace:*",
     "jose": "^6.2.1",
     "tr46": "5.1.1",
@@ -253,7 +252,6 @@
     "whatwg-url-without-unicode": "8.0.0-3"
   },
   "devDependencies": {
-    "@better-auth/test-utils": "^1.7.22",
     "@rivetkit/engine-cli": "3.1.1",
     "@sveltejs/package": "^2.0.0",
     "@sveltejs/vite-plugin-svelte": "catalog:default",
@@ -263,7 +261,6 @@
     "@types/react-dom": "^19.0.0",
     "@types/ws": "^8.5.12",
     "@vitejs/plugin-react": "catalog:default",
-    "@vitest/browser": "catalog:default",
     "@vitest/browser-playwright": "catalog:default",
     "@vue/server-renderer": "^3.5.22",
     "better-auth": "1.7.22",
@@ -288,8 +285,7 @@
     "vite7": "npm:vite@7.3.8",
     "vitest": "catalog:default",
     "vue": "^3.5.22",
-    "ws": "^8.18.0",
-    "zod": "^4.3.6"
+    "ws": "^8.18.0"
   },
   "peerDependencies": {
     "@vercel/functions": ">=3.10.0",

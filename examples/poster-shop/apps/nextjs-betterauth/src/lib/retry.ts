@@ -4,13 +4,13 @@ import { PersistedWriteRejectedError } from "jazz-tools";
  * Rejection codes that mean "another serializable transaction raced us; read
  * again and retry". These are the codes the Better Auth adapter retries.
  */
-export const RETRYABLE_CONFLICT_CODES: ReadonlySet<string> = new Set([
+const RETRYABLE_CONFLICT_CODES: ReadonlySet<string> = new Set([
   "serialization_conflict",
   "transaction_conflict",
 ]);
 
 /** A settled `PersistedWriteRejectedError` carrying one of the conflict codes. */
-export function isRetryableConflict(error: unknown): error is PersistedWriteRejectedError {
+function isRetryableConflict(error: unknown): error is PersistedWriteRejectedError {
   return error instanceof PersistedWriteRejectedError && RETRYABLE_CONFLICT_CODES.has(error.code);
 }
 

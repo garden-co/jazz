@@ -1,5 +1,4 @@
 // Schema type definitions
-import type { RelExpr } from "./ir.js";
 
 export type ScalarSqlType =
   | "TEXT"
@@ -11,7 +10,7 @@ export type ScalarSqlType =
   | "UUID"
   | "BYTEA";
 
-export type JsonPrimitive = string | number | boolean | null;
+type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | { [key: string]: JsonValue } | JsonValue[];
 /** A JSON Schema object (draft-07 or later). */
 export type JsonSchema = { readonly [keyword: string]: unknown };
@@ -123,154 +122,12 @@ type EnumCasePayload<Fields extends readonly Column[], Init extends boolean> = I
       ]?: EnumCaseFieldValue<Field, true>;
     };
 
-export type EnumValueFromCases<
-  Cases extends readonly EnumCaseSqlType[],
-  Init extends boolean = false,
-> = {
+type EnumValueFromCases<Cases extends readonly EnumCaseSqlType[], Init extends boolean = false> = {
   [Case in Cases[number] as Case["name"]]: { type: Case["name"] } & EnumCasePayload<
     Case["fields"],
     Init
   >;
 }[Cases[number]["name"]];
-
-export type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
-export type PolicyCmpOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge";
-
-export type PolicyValue =
-  | {
-      type: "Literal";
-      value: unknown;
-    }
-  | {
-      type: "SessionRef";
-      path: string[];
-    };
-
-export type PolicyLiteralValue = Extract<PolicyValue, { type: "Literal" }>;
-
-export type PolicyExpr =
-  | {
-      type: "Cmp";
-      column: string;
-      op: PolicyCmpOp;
-      value: PolicyValue;
-    }
-  | {
-      type: "SessionCmp";
-      path: string[];
-      op: PolicyCmpOp;
-      value: PolicyLiteralValue;
-    }
-  | {
-      type: "IsNull";
-      column: string;
-    }
-  | {
-      type: "SessionIsNull";
-      path: string[];
-    }
-  | {
-      type: "IsNotNull";
-      column: string;
-    }
-  | {
-      type: "SessionIsNotNull";
-      path: string[];
-    }
-  | {
-      type: "Contains";
-      column: string;
-      value: PolicyValue;
-    }
-  | {
-      type: "SessionContains";
-      path: string[];
-      value: PolicyLiteralValue;
-    }
-  | {
-      type: "In";
-      column: string;
-      session_path: string[];
-    }
-  | {
-      type: "InList";
-      column: string;
-      values: PolicyValue[];
-    }
-  | {
-      type: "SessionInList";
-      path: string[];
-      values: PolicyLiteralValue[];
-    }
-  | {
-      type: "Exists";
-      table: string;
-      condition: PolicyExpr;
-    }
-  | {
-      type: "ExistsRel";
-      rel: RelExpr;
-    }
-  | {
-      type: "Inherits";
-      operation: PolicyOperation;
-      via_column: string;
-      max_depth?: number;
-    }
-  | {
-      type: "InheritsReferencing";
-      operation: PolicyOperation;
-      source_table: string;
-      via_column: string;
-      max_depth?: number;
-    }
-  | {
-      type: "And";
-      exprs: PolicyExpr[];
-    }
-  | {
-      type: "Or";
-      exprs: PolicyExpr[];
-    }
-  | {
-      type: "Not";
-      expr: PolicyExpr;
-    }
-  | {
-      type: "True";
-    }
-  | {
-      type: "False";
-    };
-
-export interface OperationPolicy {
-  using?: PolicyExpr;
-  with_check?: PolicyExpr;
-}
-
-export interface TablePolicies {
-  select?: OperationPolicy;
-  insert?: OperationPolicy;
-  update?: OperationPolicy;
-  delete?: OperationPolicy;
-}
-
-export interface Table {
-  /** Authoring metadata; excluded from storage schema identity. */
-  relations?: import("./relationships.js").Relationships;
-  name: string;
-  columns: Column[];
-  indexedColumns?: string[];
-  compositeIndexes?: string[][];
-  branchBy?: string[];
-  /** `"latest"` keeps only each row's latest version; absent keeps full history. */
-  history?: "latest";
-  policies?: TablePolicies;
-}
-
-export interface Schema {
-  tables: Table[];
-}
 
 // Migration operation types
 export interface AddOp<TSqlType extends SqlType = SqlType, TDefault = unknown> {
@@ -294,20 +151,3 @@ export interface RenameTableFromOp<TOldName extends string = string> {
   _type: "renameTable";
   oldName: TOldName;
 }
-
-// Lens format for SQL generation
-export type LensOp =
-  | { type: "introduce" | "drop"; column: string; sqlType: SqlType; value: unknown }
-  | { type: "rename"; column: string; value: string };
-
-export type LensOpType = LensOp["type"];
-
-export interface TableLens {
-  table: string;
-  added?: boolean;
-  removed?: boolean;
-  renamedFrom?: string;
-  operations: LensOp[];
-}
-
-export type Lens = TableLens;

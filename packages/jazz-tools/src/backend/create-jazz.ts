@@ -41,6 +41,7 @@ import {
   decodeWireError,
   encodeAuthFailedBatch,
   encodeWebSocketFrameBatch,
+  isEarlyCoreMessage,
   REAUTHENTICATE_WIRE_MESSAGE_PREFIX,
   type WireErrorReasonName,
 } from "../runtime/native-runtime/websocket.js";
@@ -246,6 +247,15 @@ export interface DeviceAccountsOption {
    * anyone can make a device account.
    */
   deviceAccounts?: boolean;
+}
+
+/** Options of `jazz.forUser`. */
+export interface ForUserOptions {
+  /**
+   * The session claims your permissions see (`session.claims`), and only
+   * these: `authenticate` is not asked. `{}` when omitted.
+   */
+  claims?: Record<string, unknown>;
 }
 
 /** Who the request's user is, as the app's own auth decides. */
@@ -735,6 +745,39 @@ export interface Jazz {
    * request.
    */
   forReqUser(request: Request): Promise<Db>;
+  /**
+   * The database as `userId`, judged by your permissions, for a user your
+   * own code has already verified: what {@link forReqUser} gives for a
+   * request of theirs, without a request. `userId` is the id your
+   * `authenticate` names the user by. Writes carry the user's identity and
+   * are checked against their permissions, as their own would be.
+   *
+   * **`authenticate` is not called.** Jazz takes `userId` and `claims` as
+   * you pass them: checking that the caller really is that user (an OAuth or
+   * MCP access token you verified and can revoke, a signed webhook) is
+   * yours to do first, and so is honouring a sign-out or `revokeUser`. Never
+   * pass a user id taken unverified from a request.
+   *
+   * `claims` are the session claims your permissions see, and only these
+   * (`{}` when you pass none): pass what `authenticate` would return for the
+   * user if your policies read `session.claims`. It is the same call as a
+   * trusted backend client's `client.forUser(userId, { claims })`.
+   *
+   * Throws a {@link NoJazzAccountError} (`code: "no_account"`) for a user
+   * who has no account yet (see {@link createAccountFor}); it never creates
+   * one. A user whose identity the core refuses (revoked) throws an `Error`
+   * with `status: 403`. Device accounts aren't users your `authenticate`
+   * names: act for one with {@link forReqUser} and its proof.
+   *
+   * @example
+   * ```ts
+   * // An MCP route whose access token your own auth server issued.
+   * const grant = await verifyAccessToken(bearerOf(request)); // yours: throws if revoked
+   * const db = await jazz.forUser(grant.userId, { claims: { scope: grant.scope } });
+   * await db.insert(app.todos, { title: "from the assistant" }); // checked as that user's write
+   * ```
+   */
+  forUser(userId: string, options?: ForUserOptions): Promise<Db>;
   /**
    * The Jazz account of the request's signed-in user, or null when
    * `authenticate` names no user or the user has no account yet. For a
@@ -2920,7 +2963,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       }
       // A guest's session the core refuses because it admits no device
       // accounts at all: the client only goes offline, so say why here.
-      // The core refuses in its first message, so only that one is looked at.
+      // The core refuses in its first message after any early frames, so
+      // only that one is looked at.
       let firstFromCore = admitted.guest === true;
       // A user's session the core ends because `revokeUser` ran, on this
       // instance or another: refused here as `revokeUser` refuses it, and
@@ -2938,7 +2982,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           clientSession.revoke("revokeUser");
           return;
         }
-        if (firstFromCore && event.kind === "message" && event.data) {
+        // A core's early frames (`Accepted`, `Progress`) come ahead of its
+        // hello or refusal, to a client that asked for them: what follows
+        // waits for the first message that isn't one.
+        const early = event.kind === "message" && !!event.data && isEarlyCoreMessage(event.data);
+        if (firstFromCore && event.kind === "message" && event.data && !early) {
           firstFromCore = false;
           const { buffer, byteOffset, byteLength } = event.data;
           if (Buffer.from(buffer, byteOffset, byteLength).includes(CORE_REFUSES_GUESTS))
@@ -2946,7 +2994,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         }
         onEvent(error, event);
         if (thin && event.kind === "message" && event.data) thin.fromCore(event.data);
-        if (renewal && !renewal.told && event.kind === "message") tellRenewal(renewalAt);
+        // Only behind the core's hello: a client reads nothing else before it.
+        if (renewal && !renewal.told && event.kind === "message" && !early) tellRenewal(renewalAt);
       };
       socket = core.openSocket(headerPairs(request.headers), relay, admitted.access);
       return socket.send(admitted.prelude);
@@ -4311,6 +4360,27 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (!who) throw signedOut("forReqUser");
       return backendDbForSession(backend, who);
     },
+    async forUser(userId, options) {
+      if (typeof userId !== "string" || userId === "")
+        throw new Error("forUser: pass the user's id, as your authenticate names it");
+      const claims = options?.claims;
+      if (claims !== undefined && !isPlainClaims(claims))
+        throw new TypeError("forUser: claims must be a plain object (what authenticate returns)");
+      // `authenticate` is not asked: the caller vouches for `userId` and its
+      // claims (see the interface). Copy them deeply, so a later change by
+      // the caller (nested values included) doesn't change what the
+      // session's policies see.
+      let copied: Record<string, unknown>;
+      try {
+        copied = structuredClone(claims ?? {});
+      } catch {
+        throw new TypeError(
+          "forUser: claims must hold plain data (what authenticate returns), not functions or symbols",
+        );
+      }
+      const who = await sessionFor({ userId, claims: copied }, "forUser");
+      return backendDbForSession(backend, who);
+    },
     async withAttribution(request, options) {
       const who = await requestSession(
         request,
@@ -4600,13 +4670,13 @@ interface Entry {
 /** How long a session a reload replaced stays open for the requests still using it. */
 const RETIRED_SESSION_GRACE_MS = 60_000;
 /** How long `close()` waits for a store still opening before it gives up on it. */
-export const CLOSE_WAITS_FOR_OPEN_MS = 30_000;
+const CLOSE_WAITS_FOR_OPEN_MS = 30_000;
 /** A failed open is tried again after this, doubling up to `MAX_OPEN_RETRY_MS`. */
 const FIRST_OPEN_RETRY_MS = 1_000;
 const MAX_OPEN_RETRY_MS = 30_000;
 /** At most this many sockets wait for the store to open, each holding at most this much. */
-export const MAX_HELD_SOCKETS = 1_000;
-export const MAX_HELD_SOCKET_BYTES = 4 * 1024 * 1024;
+const MAX_HELD_SOCKETS = 1_000;
+const MAX_HELD_SOCKET_BYTES = 4 * 1024 * 1024;
 
 const REGISTRY = Symbol.for("jazz-tools.createJazz.stores");
 
@@ -5120,6 +5190,7 @@ function facade(entry: Entry): Jazz {
     },
     db,
     forReqUser: async (request) => (await use()).forReqUser(request),
+    forUser: async (userId, options) => (await use()).forUser(userId, options),
     withAttribution: async (request, options) => (await use()).withAttribution(request, options),
     accountFor: async (request, options) => (await use()).accountFor(request, options),
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
@@ -5202,6 +5273,13 @@ function renewalTicketIn(batch: Uint8Array): string | null {
   } catch {
     return null;
   }
+}
+
+/** Claims as `authenticate` returns them: a plain object, not an array or class instance. */
+function isPlainClaims(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /** JSON with object keys sorted, so equal claims always digest alike. */

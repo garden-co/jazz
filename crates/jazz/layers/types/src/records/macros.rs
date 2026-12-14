@@ -124,9 +124,9 @@ impl RecordField for u64 {
 pub struct U48(u64);
 
 impl U48 {
-    pub const MAX: u64 = super::values::U48_MAX;
+    pub(crate) const MAX: u64 = super::values::U48_MAX;
 
-    pub fn new(value: u64) -> Result<Self, Error> {
+    pub(crate) fn new(value: u64) -> Result<Self, Error> {
         if value > Self::MAX {
             Err(Error::U48OutOfRange(value))
         } else {
@@ -134,7 +134,8 @@ impl U48 {
         }
     }
 
-    pub const fn get(self) -> u64 {
+    #[cfg(test)]
+    pub(super) const fn get(self) -> u64 {
         self.0
     }
 }
@@ -643,31 +644,6 @@ pub fn assert_record_field_layout(
     );
 }
 
-/// Implement [`RecordField`](crate::records::RecordField) for a `u32`
-/// newtype holding the dictionary code of an interned column. The code is
-/// the field's value inside the node; resolve it through
-/// [`Dictionaries`](crate::dictionary::Dictionaries) where the value is
-/// needed.
-#[macro_export]
-macro_rules! impl_record_field_dictionary_code {
-    ($ty:ty) => {
-        impl $crate::records::RecordField for $ty {
-            fn read(
-                record: &$crate::records::BorrowedRecord<'_>,
-                idx: usize,
-            ) -> Result<Self, $crate::records::Error> {
-                record.get_dictionary_code(idx).map(Self)
-            }
-
-            fn to_value(&self) -> $crate::records::Value {
-                $crate::records::Value::U32(self.0)
-            }
-
-            const COLUMN_KIND: $crate::records::FieldKind = $crate::records::FieldKind::Interned;
-        }
-    };
-}
-
 #[macro_export]
 macro_rules! impl_record_field_u64 {
     ($ty:ty) => {
@@ -697,88 +673,6 @@ macro_rules! impl_record_field_u64 {
                 value_type: &$crate::records::ValueType,
             ) -> Result<Self, $crate::records::Error> {
                 <u64 as $crate::records::RecordField>::read_tuple_raw(bytes, value_type).map(Self)
-            }
-        }
-    };
-}
-
-/// Implement [`RecordField`](crate::records::RecordField) for a `u64` newtype
-/// stored as a [`ValueType::U48`](crate::records::ValueType::U48) field. The
-/// wrapper's value must stay within `0..=2^48 - 1`; encoding rejects anything
-/// larger with `Error::U48OutOfRange`.
-#[macro_export]
-macro_rules! impl_record_field_u48 {
-    ($ty:ty) => {
-        impl $crate::records::RecordField for $ty {
-            fn read(
-                record: &$crate::records::BorrowedRecord<'_>,
-                idx: usize,
-            ) -> Result<Self, $crate::records::Error> {
-                record.get_u48(idx).map(Self)
-            }
-
-            fn to_value(&self) -> $crate::records::Value {
-                $crate::records::Value::U48(self.0)
-            }
-
-            const COLUMN_KIND: $crate::records::FieldKind = $crate::records::FieldKind::U48;
-
-            fn read_raw(
-                bytes: &[u8],
-                value_type: &$crate::records::ValueType,
-            ) -> Result<Self, $crate::records::Error> {
-                <$crate::records::U48 as $crate::records::RecordField>::read_raw(bytes, value_type)
-                    .map(|value| Self(value.get()))
-            }
-
-            fn read_tuple_raw(
-                bytes: &[u8],
-                value_type: &$crate::records::ValueType,
-            ) -> Result<Self, $crate::records::Error> {
-                <$crate::records::U48 as $crate::records::RecordField>::read_tuple_raw(
-                    bytes, value_type,
-                )
-                .map(|value| Self(value.get()))
-            }
-        }
-    };
-}
-
-#[macro_export]
-macro_rules! impl_record_field_bytes16 {
-    ($ty:ty) => {
-        impl $crate::records::RecordField for $ty {
-            fn read(
-                record: &$crate::records::BorrowedRecord<'_>,
-                idx: usize,
-            ) -> Result<Self, $crate::records::Error> {
-                Ok(Self(
-                    record
-                        .get_bytes(idx)?
-                        .try_into()
-                        .map_err(|_| $crate::records::Error::InvalidOffset)?,
-                ))
-            }
-
-            fn to_value(&self) -> $crate::records::Value {
-                $crate::records::Value::Bytes(self.0.to_vec())
-            }
-
-            const COLUMN_KIND: $crate::records::FieldKind = $crate::records::FieldKind::Bytes;
-
-            fn read_raw(
-                bytes: &[u8],
-                value_type: &$crate::records::ValueType,
-            ) -> Result<Self, $crate::records::Error> {
-                <Vec<u8> as $crate::records::RecordField>::read_raw(bytes, value_type).and_then(
-                    |bytes| {
-                        Ok(Self(
-                            bytes
-                                .try_into()
-                                .map_err(|_| $crate::records::Error::InvalidOffset)?,
-                        ))
-                    },
-                )
             }
         }
     };
