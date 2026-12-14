@@ -1776,3 +1776,99 @@ fn a_mark_below_an_unopenable_resolution_is_fetched_too() {
         "both marks derived"
     );
 }
+
+// ---- editing a cell while its merge is pending ----
+
+/// Device `i` writes `text` to `row`'s body as an edit of `edited_from`
+/// (`editedFrom`).
+fn edit(net: &Net, i: usize, row: RowUuid, edited_from: &str, text: &str) -> Result<(), Error> {
+    block_on(net.devices[i].db.update_with_large_value_mutations(
+        "docs",
+        row,
+        BTreeMap::new(),
+        vec![jazz::db::LargeValueUpdate::TextEdit {
+            column: "body".to_owned(),
+            text: text.to_owned(),
+            edited_from: edited_from.to_owned(),
+        }],
+        Default::default(),
+    ))
+    .map(|_| ())
+}
+
+/// Contract (E2EE protocol §5.7, `editedFrom`): an edit of an encrypted
+/// text cell whose merge this device can't work out yet fails
+/// `merge-pending` (code `NotObserved` with that reason, which the Rust
+/// and FFI clients pass on rather than calling it "no such row"), writes
+/// nothing, and doesn't wait. No resolution exists: devices 0 and 1 edit
+/// concurrently while device 2 is offline, and nobody saves the merge.
+/// Once the inputs device 2 fetches arrive, it reads the merge, its edit
+/// of the merged value goes through, and every device reads both earlier
+/// edits and its own, and the merge is saved.
+///
+/// ```text
+/// device 0:  a b c ──► A b c ─┐
+/// device 1:  a b c ──► a B c ─┴─ mark, no resolution
+/// device 2:  (offline) ── back ──✗ edit: merge-pending ── inputs ── A B c ── edit ──► A B C
+/// ```
+#[test]
+fn an_edit_of_a_pending_merge_fails_merge_pending_then_edits_the_merge() {
+    let net = Net::with(true, "editor");
+    let row = net.insert(0, &large("a", "b", "c"));
+    net.sync_all();
+    net.offline(2);
+    net.write(0, row, "body", &large("A", "b", "c"));
+    net.write(1, row, "body", &large("a", "B", "c"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    assert_eq!(net.rows("mark").len(), 1, "the writes merge");
+    assert!(net.rows("resolution").is_empty(), "nobody saved the merge");
+    net.online(2);
+    // The new image and its mark arrive; the inputs device 2 asks for
+    // don't yet.
+    for _ in 0..3 {
+        block_on(net.server.tick()).unwrap();
+        block_on(net.devices[2].db.tick()).unwrap();
+    }
+    assert_eq!(net.read(2, row), None, "left out while pending");
+    let error = edit(&net, 2, row, &large("a", "b", "c"), &large("a", "b", "C"))
+        .expect_err("an edit of a pending merge");
+    assert_eq!(
+        error.reason.map(|r| r.as_str()),
+        Some("merge-pending"),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("NotObserved: merge-pending"),
+        "the clients tell it from a missing row by this: {error}"
+    );
+
+    net.sync_all();
+    let merged = large("A", "B", "c");
+    assert!(
+        net.read(2, row).as_deref() == Some(merged.as_str()),
+        "derived once the inputs arrived"
+    );
+    edit(&net, 2, row, &merged, &large("A", "B", "C")).expect("an edit of the merged value");
+    net.settle(&[0, 1, 2]);
+    net.sync_all();
+    let edited = large("A", "B", "C");
+    let lost: Vec<usize> = (0..3)
+        .filter(|&i| net.read(i, row).as_deref() != Some(edited.as_str()))
+        .collect();
+    assert!(lost.is_empty(), "devices {lost:?} lost edits");
+    assert!(
+        !net.rows("resolution").is_empty(),
+        "the merge was saved once it could be worked out"
+    );
+    for (i, device) in net.devices.iter().enumerate() {
+        let reports = device.client.take_reports();
+        assert!(
+            !reports.iter().any(|r| matches!(
+                r,
+                Report::MergeMismatch { .. } | Report::MergeFallback { .. }
+            )),
+            "device {i}: {reports:?}"
+        );
+    }
+}
