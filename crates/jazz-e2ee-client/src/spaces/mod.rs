@@ -6,6 +6,7 @@
 //!
 //! The creation of spaces is in [`creation`], the watches in [`watch`].
 
+mod compact;
 mod creation;
 mod delivery;
 mod repair;
@@ -34,6 +35,7 @@ use crate::error::ClientError;
 use crate::hooks::code;
 use crate::state::{Missing, Report, SettleBackoff, Shared, db_address};
 
+pub use compact::{Compaction, SkippedRecipient};
 pub use delivery::MEMBER_LIMIT;
 use delivery::Rotation;
 pub(crate) use delivery::{BackgroundSpace, PassOutcome, retry_delay};
