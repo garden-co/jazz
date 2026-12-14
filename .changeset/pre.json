@@ -873,6 +873,7 @@
     "slow-reader-backpressure",
     "smaller-browser-wasm",
     "snapshot-coverage-global-time",
+    "socket-timers-ignore-suspension",
     "sorted-receiver-snapshots",
     "source-graph-descriptor-reuse",
     "spilled-value-fresh-subscribers",
