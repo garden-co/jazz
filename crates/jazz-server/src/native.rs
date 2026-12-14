@@ -373,6 +373,20 @@ pub async fn run_until(
             })?,
         )
     };
+    // Warms the store beside the listener: it never delays serving, and
+    // stops when this function returns. Its files are opened before the
+    // store opens and never closed: closing a handle would drop SQLite's
+    // locks on the file (see `store_warmup`).
+    let warm_files = if in_memory {
+        None
+    } else if limits.warm_store {
+        Some(crate::store_warmup::StoreFiles::open(std::path::Path::new(
+            data_dir,
+        )))
+    } else {
+        info!("Store warm-up: off");
+        None
+    };
     let mut builder = ServerBuilder::new(app_id)
         .with_auth_config(auth_config)
         .with_shutdown_timeout(shutdown_timeout)
@@ -393,23 +407,18 @@ pub async fn run_until(
             .await
     }
     .map_err(|error| format!("failed to build server: {error}"))?;
-    // Warms the store beside the listener: it never delays serving, and
-    // stops when this function returns.
-    let _store_warmup = if in_memory {
-        None
-    } else if limits.warm_store {
-        crate::store_warmup::spawn(
-            std::path::Path::new(data_dir),
+    let _store_warmup = match warm_files {
+        Some(files) => crate::store_warmup::spawn(
+            &files,
             crate::store_warmup::memory_budget(
                 limits.memory_limit_bytes,
                 memory_warning
                     .as_ref()
                     .map(|options| options.per_vcpu_bytes),
             ),
-        )
-    } else {
-        info!("Store warm-up: off");
-        None
+            built.state.warmup.clone(),
+        ),
+        None => None,
     };
     // Serves until this function returns; its warning stops with it.
     let _memory_warning = match (memory_warning, built.state.store.clone()) {

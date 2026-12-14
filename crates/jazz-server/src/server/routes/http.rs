@@ -288,7 +288,7 @@ pub(super) async fn health_handler(State(state): State<Arc<ServerState>>) -> imp
     let mut phase = state.shutdown.phase();
     if !state.shutdown.is_shutting_down() && phase.is_running() {
         // Healthy while it warms: it serves, only some reads are still cold.
-        if let Some((read, of)) = crate::store_warmup::progress() {
+        if let Some((read, of)) = state.warmup.get() {
             return Json(serde_json::json!({
                 "status": "healthy",
                 "warming": { "readBytes": read, "ofBytes": of }
@@ -470,6 +470,30 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json, serde_json::json!({ "status": "healthy" }));
+    }
+
+    /// A core warming its store is healthy and says how far it has come;
+    /// once warm, `/health` is plain healthy again.
+    #[tokio::test]
+    async fn a_warming_core_is_healthy_and_reports_progress() {
+        let state = ServerBuilder::new(AppId::from_name("health-warming"))
+            .with_storage(StorageBackend::InMemory)
+            .build()
+            .await
+            .expect("build core")
+            .state;
+        state.warmup.set_for_test(10, 40);
+
+        let (status, json) = health(state).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "status": "healthy",
+                "warming": { "readBytes": 10, "ofBytes": 40 }
+            })
+        );
     }
 
     /// A runtime that panics is restarted and the server stays healthy. One
