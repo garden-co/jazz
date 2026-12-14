@@ -427,10 +427,9 @@ export interface CreateJazzOptions {
    *
    * Defaults to `sessionTtlSeconds` (an hour), as a signed-in user's
    * account is kept, or to 0 (ask the core every time) when that could
-   * matter: with `guestKeyAfterLink: "revoke"`, or while the core's
-   * `classicalKeys` is `"refuse"` and some device account hasn't published a
-   * post-quantum key (the core answers both with each admission). Set it to
-   * override either way.
+   * matter: with `guestKeyAfterLink: "revoke"`, for Ed25519 proofs under
+   * `"unpublished-only"` or `"refuse"`, or when the core can't confirm that
+   * reuse is allowed by its stage. Set it to override either way.
    */
   deviceAccountReuseSeconds?: number;
   /**
@@ -1630,10 +1629,9 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
 
   /** Kept device-key admissions, by key (see `deviceAccountReuseMs`). */
   const deviceAccounts = new Map<string, { account: string; until: number }>();
-  /** The core's `classicalKeys` as last read (see `deviceAccountReuseMs`). */
-  let classicalKeysSeen:
-    | { stage: ClassicalKeys; unpublishedRemain: boolean; at: number }
-    | undefined;
+  let classicalKeysSeen: ClassicalKeys | undefined;
+  let allDeviceKeysPublished = false;
+  let admissionEpoch = 0;
 
   let session: SessionCore<JazzClient>;
   let backend: JazzClient;
@@ -1681,6 +1679,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         ({ session, client: backend } = fresh);
       }
     }
+    clearDeviceAdmissions();
     options = next;
     ({ basePath, publicUrls, allowedOrigins } = settings);
     backendClients = backendClientVerifier(next.backendClients ?? []);
@@ -1923,8 +1922,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       );
     }
     // A new stage: kept admissions and counts are read again.
-    deviceAccounts.clear();
-    classicalKeysSeen = undefined;
+    clearDeviceAdmissions();
     return (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys;
   }
 
@@ -2691,6 +2689,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         return new Response("guest_key_revoke_failed", { status: 500 });
       }
     }
+    forgetDeviceAccount(guest.subject);
     const expiresAt = Math.floor(Date.now() / 1000) + (options.sessionTtlSeconds ?? 3600);
     return Response.json(
       { account, identity: identity(user.userId), claims: user.claims ?? {}, expiresAt },
@@ -3824,69 +3823,38 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   const deviceAccountKey = (subject: string, endpoint: string | undefined, mechanism: string) =>
     JSON.stringify([subject, endpoint ?? null, mechanism]);
   function forgetDeviceAccount(subject: string) {
+    admissionEpoch += 1;
     for (const key of deviceAccounts.keys()) {
       if ((JSON.parse(key) as [string])[0] === subject) deviceAccounts.delete(key);
     }
   }
 
-  /**
-   * How long a `classicalKeysSeen` from `keyCounts` stands, for a core too
-   * old to answer the stage with each admission: reading it counts every
-   * device account on the core. A current core answers it with every
-   * `found-local-first`, so there it is as fresh as the last admission.
-   */
-  const CLASSICAL_KEYS_RECHECK_MS = 10 * 60_000;
-
-  /** Note the stage a `found-local-first` answer carried, if it carried one. */
-  function noteStage(answer: { classicalKeys?: unknown; unpublishedRemain?: unknown }) {
-    if (!CLASSICAL_KEYS_VALUES.includes(answer.classicalKeys)) return false;
-    classicalKeysSeen = {
-      stage: answer.classicalKeys as ClassicalKeys,
-      unpublishedRemain: answer.unpublishedRemain === true,
-      at: Date.now(),
-    };
-    return true;
+  function clearDeviceAdmissions() {
+    admissionEpoch += 1;
+    deviceAccounts.clear();
+    classicalKeysSeen = undefined;
+    allDeviceKeysPublished = false;
   }
 
-  /** For a core that doesn't answer the stage: read it from `keyCounts`. */
-  async function readStage(): Promise<void> {
-    if (classicalKeysSeen && Date.now() - classicalKeysSeen.at <= CLASSICAL_KEYS_RECHECK_MS) return;
-    try {
-      const counts = await deviceAccountKeyCounts();
-      classicalKeysSeen = {
-        stage: counts.classicalKeys,
-        unpublishedRemain: counts.unpublished > 0,
-        at: Date.now(),
-      };
-    } catch (error) {
-      // A core too old for the setting refuses no stage; one that fails to
-      // answer leaves the stage unknown, so nothing is kept this time.
-      classicalKeysSeen =
-        (error as { status?: number }).status === 404
-          ? { stage: "accept", unpublishedRemain: false, at: Date.now() }
-          : undefined;
+  function noteStage(answer: { classicalKeys?: unknown; unpublishedRemain?: unknown }) {
+    const stage = CLASSICAL_KEYS_VALUES.includes(answer.classicalKeys)
+      ? (answer.classicalKeys as ClassicalKeys)
+      : undefined;
+    const allPublished = answer.unpublishedRemain === false;
+    if (stage !== classicalKeysSeen || allPublished !== allDeviceKeysPublished) {
+      clearDeviceAdmissions();
+      classicalKeysSeen = stage;
+      allDeviceKeysPublished = allPublished;
     }
   }
 
-  /**
-   * How long an admission is reused, in ms, by what is known now.
-   * `deviceAccountReuseSeconds` when set; otherwise `sessionTtlSeconds` (an
-   * hour by default, as a user's account is kept), except 0 (ask the core
-   * every time) when a kept admission could let a refused key in, or the
-   * core's stage isn't known yet:
-   * - `guestKeyAfterLink: "revoke"`: a link on another backend instance
-   *   retires the key, and this one wouldn't know.
-   * - the core's `classicalKeys` is `"refuse"` and some device account still
-   *   has no post-quantum key: an Ed25519 admission kept from before the
-   *   stage was raised would outlive it.
-   */
-  function deviceAccountReuseMs(): number {
+  function deviceAccountReuseMs(mechanism: ProofMechanism): number {
     if (options.deviceAccountReuseSeconds !== undefined) {
       return options.deviceAccountReuseSeconds * 1000;
     }
-    if (options.guestKeyAfterLink === "revoke") return 0;
-    const seen = classicalKeysSeen;
-    if (!seen || (seen.stage === "refuse" && seen.unpublishedRemain)) return 0;
+    if (options.guestKeyAfterLink === "revoke" || classicalKeysSeen === undefined) return 0;
+    if (classicalKeysSeen !== "accept" && mechanism === "ed25519") return 0;
+    if (classicalKeysSeen === "refuse" && !allDeviceKeysPublished) return 0;
     return (options.sessionTtlSeconds ?? 3600) * 1000;
   }
 
@@ -3923,7 +3891,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     // The proof was verified above (signature, expiry, audience) on this
     // request, as always; only the core's admission is reused.
     const key = deviceAccountKey(subject, audience.endpoint, audience.mechanism);
-    const admitted = deviceAccountReuseMs() > 0 ? deviceAccounts.get(key) : undefined;
+    const admitted =
+      deviceAccountReuseMs(audience.mechanism) > 0 ? deviceAccounts.get(key) : undefined;
     if (admitted && admitted.until > Date.now()) {
       return {
         token,
@@ -3935,25 +3904,24 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       };
     }
     deviceAccounts.delete(key);
-    let account: string;
+    const epoch = admissionEpoch;
+    let answer: Awaited<ReturnType<typeof adminAccounts>>;
     try {
-      const answer = await adminAccounts("found-local-first", {
+      answer = await adminAccounts("found-local-first", {
         identity: { issuer: LOCAL_FIRST_JWT_ISSUER, subject },
         ...mechanismField(audience.mechanism),
         ...(audience.endpoint !== undefined ? { audience: audience.endpoint } : {}),
       });
-      account = answer.account;
-      // The core answers its stage with the admission: read it now, while
-      // the core is awake anyway. An older core doesn't; ask it apart.
-      if (!noteStage(answer)) await readStage();
     } catch (error) {
       const { status, code } = error as { status?: number; code?: string };
       if (code === LOCAL_FIRST_AUTH_DISABLED) {
+        clearDeviceAdmissions();
         warnGuestsOffOnCore();
         throw error;
       }
       // The core refuses this key: a link retired it (`guestKeyAfterLink`).
       if (status === 403 && code === IDENTITY_NOT_AUTHORIZED) {
+        forgetDeviceAccount(subject);
         throw new RequestAuthenticationError("the request's device account key was revoked", {
           code: "device_account_revoked",
         });
@@ -3961,8 +3929,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       // `deviceAccounts.classicalKeys` refuses this proof's mechanism: the
       // stage may have been raised, so what was kept is read again.
       if (status === 426) {
-        deviceAccounts.clear();
-        classicalKeysSeen = undefined;
+        clearDeviceAdmissions();
         throw new RequestAuthenticationError(
           "the app requires post-quantum sign-in for this device account: the client must update",
           { code: POST_QUANTUM_REQUIRED },
@@ -3970,12 +3937,17 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       }
       throw error;
     }
-    const reuseMs = deviceAccountReuseMs();
-    if (reuseMs > 0) {
-      if (deviceAccounts.size >= DEVICE_ACCOUNT_CACHE_LIMIT) {
-        deviceAccounts.delete(deviceAccounts.keys().next().value!);
+    const { account } = answer;
+    // Settings changes and revocations can invalidate an in-flight admission.
+    if (epoch === admissionEpoch) {
+      noteStage(answer);
+      const reuseMs = deviceAccountReuseMs(audience.mechanism);
+      if (reuseMs > 0) {
+        if (deviceAccounts.size >= DEVICE_ACCOUNT_CACHE_LIMIT) {
+          deviceAccounts.delete(deviceAccounts.keys().next().value!);
+        }
+        deviceAccounts.set(key, { account, until: Date.now() + reuseMs });
       }
-      deviceAccounts.set(key, { account, until: Date.now() + reuseMs });
     }
     return {
       token,

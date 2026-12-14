@@ -410,6 +410,26 @@ describe("forReqUser for a device account", () => {
     expect(admissions() - before).toBe(5);
   }, 30_000);
 
+  it("rechecks an Ed25519 admission under unpublished-only after key publication", async () => {
+    const { jazz, appId, origin } = await countedCore({
+      deviceAccounts: { classicalKeys: "unpublished-only" },
+    });
+    const secret = generateSecret();
+    const token = signToken(secret, { audience: appId });
+    const request = () => route("http://app", bearer(token));
+    await expect(jazz.accountFor(request(), opt)).resolves.toEqual(expect.any(String));
+
+    const published = await fetch(`${origin}/jazz/apps/${appId}/accounts/device-account-key`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify(signKeyPublication(secret, { audience: appId })),
+    });
+    expect(published.ok).toBe(true);
+    await expect(jazz.accountFor(request(), opt)).rejects.toMatchObject({
+      code: "post_quantum_required",
+    });
+  }, 30_000);
+
   it("asks the core every time while classicalKeys refuses accounts that haven't published", async () => {
     const { jazz, appId, admissions, origin } = await countedCore();
     // An older client's device account: Ed25519 only, never published.

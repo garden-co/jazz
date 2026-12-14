@@ -142,15 +142,12 @@ impl KeyCounts {
     }
 }
 
-/// What a backend that keeps device-key admissions needs of the stage
-/// (`found-local-first` answers it beside the account): the stage, and,
-/// under `refuse` only, whether a device account that never published a
-/// composite key remains. Cheaper than [`KeyCounts`]: one row, and under
-/// `refuse` a lookup that stops at the first unpublished account.
+/// The stage and, under `refuse`, whether any account is unpublished when
+/// that can be established with bounded work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageSummary {
     pub classical_keys: ClassicalKeys,
-    pub unpublished_remain: bool,
+    pub unpublished_remain: Option<bool>,
 }
 
 pub async fn stage_summary(
@@ -158,11 +155,15 @@ pub async fn stage_summary(
 ) -> Result<StageSummary, RegistryError> {
     let classical_keys = classical_keys(storage).await?;
     let unpublished_remain = if classical_keys == ClassicalKeys::Refuse {
+        // Skip the summary once proving absence would require walking more
+        // than 128 identities. SQLite evaluates only the selected CASE arm.
         let mut statement = storage
             .prepare(
-                "SELECT EXISTS (SELECT 1 FROM _jazz_host_account_identities AS i \
-                 WHERE i.issuer = ?1 AND NOT EXISTS \
-                 (SELECT 1 FROM _jazz_host_device_account_keys AS k WHERE k.subject = i.subject))",
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM _jazz_host_account_identities \
+                 WHERE issuer = ?1 LIMIT 1 OFFSET 128) THEN NULL ELSE EXISTS \
+                 (SELECT 1 FROM _jazz_host_account_identities AS i \
+                  WHERE i.issuer = ?1 AND NOT EXISTS \
+                  (SELECT 1 FROM _jazz_host_device_account_keys AS k WHERE k.subject = i.subject)) END",
                 true,
             )
             .map_err(unavailable)?;
@@ -171,7 +172,7 @@ pub async fn stage_summary(
             .await
             .map_err(unavailable)?
     } else {
-        false
+        None
     };
     Ok(StageSummary {
         classical_keys,

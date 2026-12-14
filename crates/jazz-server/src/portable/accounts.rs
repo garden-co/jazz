@@ -684,7 +684,7 @@ pub struct AccountResponse {
     )]
     pub classical_keys: Option<device_account_keys::ClassicalKeys>,
     /// `found-local-first` only: under `refuse`, whether a device account
-    /// that never published a composite key remains.
+    /// that never published a composite key remains, when known.
     #[serde(
         default,
         rename = "unpublishedRemain",
@@ -707,11 +707,7 @@ impl AccountResponse {
     /// With the stage a backend keeping admissions decides by.
     pub fn with_stage(mut self, stage: device_account_keys::StageSummary) -> Self {
         self.classical_keys = Some(stage.classical_keys);
-        // Only under "refuse" does it decide anything, and only then is it
-        // read (one `EXISTS`); under a laxer stage it is left out.
-        self.unpublished_remain = (stage.classical_keys
-            == device_account_keys::ClassicalKeys::Refuse)
-            .then_some(stage.unpublished_remain);
+        self.unpublished_remain = stage.unpublished_remain;
         self
     }
 }
