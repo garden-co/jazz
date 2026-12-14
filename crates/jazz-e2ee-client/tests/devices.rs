@@ -6062,14 +6062,15 @@ fn a_removal_completion_due_while_offline_waits_for_the_connection() {
     });
 }
 
-/// Contract: a challenge check that went offline is retried after its
-/// wait only once the connection is back: still offline when the retry
-/// comes due, the loop does not start it, and the app's delivery, called
+/// Contract: a challenge check that went offline is not started again
+/// while the client is told offline: the loop clears its retry on each turn
+/// until the connection is back (its verification wakes the watch), so the
+/// retry's wait never comes into it, and the app's delivery, called
 /// meanwhile, answers at once (the device is not active).
 ///
 /// ```text
-/// second's runtime: checking for a challenge (server silent) ── offline ──► retry in 2 s
-/// 2.5 s later, still offline: app: keysDeliver ──► "no-account: …"
+/// second's runtime: checking for a challenge (server silent) ── offline ──► not retried
+/// still offline, more turns: app: keysDeliver ──► "no-account: …"
 /// ```
 #[test]
 fn a_challenge_check_due_while_offline_waits_for_the_connection() {
@@ -6277,11 +6278,14 @@ fn recovery_handed_over_online(
     (runtime, client, db, link, first, call)
 }
 
-/// Contract: an account check cut short by going offline leaves no read
-/// for a recovery to run on, and starts none: the recovery handed over
-/// before it is neither answered nor run offline, and the app's delivery
-/// answers at once. With the next connection the check runs again and
-/// the recovery runs on its status.
+/// Contract: the account check races going offline (`while_still_online`)
+/// also while a recovery is handed over: when the server goes silent and
+/// the client goes offline, the check ends instead of waiting for the next
+/// connection, the app's delivery answers at once, and the recovery is
+/// neither answered nor run offline. With the next connection the check
+/// runs again and the recovery runs on its status. (Whether the recoveries
+/// start once told offline is pinned by
+/// `a_handed_over_recovery_is_not_started_when_offline_lands_with_the_check`.)
 ///
 /// ```text
 /// lena's new device ──recoveryAtStart (secret)──► handed over
@@ -6290,7 +6294,7 @@ fn recovery_handed_over_online(
 /// online ──► check ──► awaiting-approval ──recover──► active
 /// ```
 #[test]
-fn a_recovery_handed_over_before_a_check_cut_short_offline_runs_after_the_connection() {
+fn an_account_check_with_a_recovery_handed_over_ends_offline() {
     within(|| {
         let server = secure_authority_with(&EncryptionSettings::default(), None);
         let (runtime, _client, db, _link, first, mut call) = recovery_handed_over_online(&server);
