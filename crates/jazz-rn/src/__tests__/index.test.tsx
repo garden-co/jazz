@@ -880,3 +880,28 @@ it("encodes and decodes the slow-query log commands with the native relay's pinn
     relay.decodeNativeForegroundResponse(Uint8Array.of(27, 4, ...ascii("[1 ]"))),
   ).toThrow();
 });
+
+it("loads the host-neutral foreground host without React Native", () => {
+  jest.resetModules();
+  jest.doMock("react-native", () => {
+    throw new Error("foreground-host must not import react-native");
+  });
+  jest.doMock("../NativeJazzRelay", () => {
+    throw new Error("foreground-host must not import the TurboModule");
+  });
+  try {
+    const host = require("../foreground-host") as typeof import("../foreground-host");
+    expect(() =>
+      host.installForegroundRuntimeFactory(null, "NitroUI relay is unavailable"),
+    ).toThrow("NitroUI relay is unavailable");
+    expect(() =>
+      host.installForegroundRuntimeFactory(
+        { getAbiVersion: () => NATIVE_RELAY_ABI_V1 + 1 },
+        "unused",
+      ),
+    ).toThrow(`Jazz native relay ABI ${NATIVE_RELAY_ABI_V1 + 1} is incompatible`);
+  } finally {
+    jest.dontMock("react-native");
+    jest.dontMock("../NativeJazzRelay");
+  }
+});

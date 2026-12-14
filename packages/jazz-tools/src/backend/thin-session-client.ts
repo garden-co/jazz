@@ -31,6 +31,8 @@ export interface ThinSessionClientOptions {
   prelude: Uint8Array;
   /** A trusted backend client's socket, which names no session. */
   trusted: boolean;
+  /** The guest's published composite key, when its token is composite. */
+  publishedKey?: Uint8Array;
   /** Opens the session's link: a socket sending `prelude` first. */
   webSocket: WebSocketConstructor;
   /**
@@ -79,6 +81,7 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
               parsed.auth?.jwt_token,
               author,
               parsed.local_first_founding,
+              options.publishedKey,
             ),
           }),
     },
@@ -116,6 +119,7 @@ export function guestProof(
   token: unknown,
   author: string,
   founding: unknown,
+  publishedKey?: Uint8Array,
 ): NativeSelfSignedClientProof | undefined {
   if (typeof token !== "string") return undefined;
   const audience = parseJwtPayload(token)?.aud;
@@ -127,5 +131,6 @@ export function guestProof(
     appId,
     claimedAuthor: author,
     ...(typeof founding === "string" ? { founding } : {}),
+    publishedKey,
   };
 }

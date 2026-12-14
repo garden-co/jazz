@@ -105,7 +105,7 @@ export const LANGUAGES: readonly Language[] = [
   },
 ];
 
-export const LANGUAGE_TABS_GROUP = "jazz-environment";
+const LANGUAGE_TABS_GROUP = "jazz-environment";
 
 /** Setup pages (`setup/swift`, …) of languages that are switched off. */
 export function disabledSetupPages(languages: readonly Language[] = LANGUAGES): Set<string> {

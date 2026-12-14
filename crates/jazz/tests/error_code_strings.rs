@@ -122,6 +122,7 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::StaleInputs => "stale-inputs",
         Reason::Malformed => "malformed",
         Reason::BaseTruncated => "base_truncated",
+        Reason::RowErased => "row_erased",
     }
 }
 
@@ -200,12 +201,12 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
     );
 }
 
-/// Contract: builds recognise the same 22 refusal reasons, including the
+/// Contract: builds recognise the same 24 refusal reasons, including the
 /// names an encrypting client reports and the resolution refusals (E2EE
 /// R20), whether or not the build has the `e2ee-text-merge` gate.
 #[test]
 fn every_build_recognises_encryption_refusals() {
-    assert_eq!(Reason::ALL.len(), 23);
+    assert_eq!(Reason::ALL.len(), 24);
     for (name, reason) in [
         ("no-such-pending", Reason::NoSuchPending),
         ("already-resolved", Reason::AlreadyResolved),

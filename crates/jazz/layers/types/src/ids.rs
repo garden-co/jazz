@@ -275,7 +275,7 @@ pub enum AuthorSubjectError {
 
 /// The `(issuer, subject)` principal record shared by row authors and the
 /// account registry.
-pub(crate) fn author_identity_descriptor() -> crate::records::RecordDescriptor {
+fn author_identity_descriptor() -> crate::records::RecordDescriptor {
     use crate::records::{RecordDescriptor, ValueType};
     static DESCRIPTOR: std::sync::OnceLock<RecordDescriptor> = std::sync::OnceLock::new();
     *DESCRIPTOR.get_or_init(|| {
@@ -288,7 +288,8 @@ pub(crate) fn author_identity_descriptor() -> crate::records::RecordDescriptor {
 
 impl RowAuthor {
     /// Create durable system attribution for work originating at `node`.
-    pub fn system_at(node: NodeUuid) -> Self {
+    #[cfg(test)]
+    fn system_at(node: NodeUuid) -> Self {
         let AuthorSubject::SystemAt(author) = AuthorSubject::system_at(node) else {
             unreachable!("system attribution has a dedicated author variant")
         };
@@ -299,10 +300,8 @@ impl RowAuthor {
     ///
     /// This is the only local-authoring bridge. A bare authenticated principal
     /// must first be admitted to an account; it is never upgraded to system.
-    pub fn from_session(
-        subject: AuthorSubject,
-        node: NodeUuid,
-    ) -> Result<Self, AuthorSubjectError> {
+    #[cfg(test)]
+    fn from_session(subject: AuthorSubject, node: NodeUuid) -> Result<Self, AuthorSubjectError> {
         match subject {
             AuthorSubject::System => Ok(Self::system_at(node)),
             AuthorSubject::SystemAt(_) => Err(AuthorSubjectError::InvalidSystemOrigin),
@@ -360,7 +359,7 @@ impl RowAuthor {
     }
 
     /// Exact principal retained with the durable account attribution.
-    pub fn principal_parts(&self) -> (String, String) {
+    fn principal_parts(&self) -> (String, String) {
         match self.0 {
             RowAuthorKind::SystemAt(author) | RowAuthorKind::Account(author) => {
                 (author.issuer.clone(), author.subject.clone())
@@ -369,7 +368,8 @@ impl RowAuthor {
     }
 
     /// Origin node for a system attribution.
-    pub fn system_origin(&self) -> Option<NodeUuid> {
+    #[cfg(test)]
+    fn system_origin(&self) -> Option<NodeUuid> {
         let RowAuthorKind::SystemAt(author) = self.0 else {
             return None;
         };
@@ -378,7 +378,8 @@ impl RowAuthor {
 
     /// Recover the non-authoritative subject representation used by existing
     /// transaction and row APIs. `SystemAt` remains distinct from `System`.
-    pub fn as_author_subject(self) -> AuthorSubject {
+    #[cfg(test)]
+    fn as_author_subject(self) -> AuthorSubject {
         match self.0 {
             RowAuthorKind::SystemAt(author) => AuthorSubject::SystemAt(author),
             RowAuthorKind::Account(author) => AuthorSubject::Authenticated(author),
@@ -410,7 +411,7 @@ impl RowAuthor {
     }
 
     /// The cached record encoding of this row author.
-    pub fn encoded_record(self) -> &'static crate::records::OwnedRecord {
+    fn encoded_record(self) -> &'static crate::records::OwnedRecord {
         let author = match self.0 {
             RowAuthorKind::SystemAt(author) | RowAuthorKind::Account(author) => author.as_ref(),
         };
@@ -433,7 +434,8 @@ impl RowAuthor {
     }
 
     /// Decode durable metadata without granting the system capability.
-    pub fn from_value(value: crate::records::Value) -> Result<Self, AuthorSubjectError> {
+    #[cfg(test)]
+    fn from_value(value: crate::records::Value) -> Result<Self, AuthorSubjectError> {
         use crate::records::Value;
         let bad = || AuthorSubjectError::InvalidCanonical("invalid row author record".into());
         let Value::Record(record) = value else {
@@ -487,13 +489,6 @@ impl RowAuthor {
             subject,
         ))))
     }
-
-    /// Portable canonical spelling for durable-attribution fixtures and wire tests.
-    pub fn canonical(&self) -> &str {
-        match &self.0 {
-            RowAuthorKind::SystemAt(author) | RowAuthorKind::Account(author) => &author.canonical,
-        }
-    }
 }
 
 /// A whole author or one of its public fields.
@@ -523,7 +518,7 @@ impl AuthorField {
     }
 
     /// Record members traversed to obtain this field.
-    pub fn path(self) -> &'static [&'static str] {
+    fn path(self) -> &'static [&'static str] {
         match self {
             Self::Whole => &[],
             Self::Account => &["account"],
@@ -540,9 +535,9 @@ impl AuthorSubject {
     /// Reserved issuer namespace for internal authority work.
     pub const SYSTEM_ISSUER: &'static str = "urn:jazz:system";
     /// Subject component of the internal authority identity.
-    pub const SYSTEM_SUBJECT: &'static str = "system";
+    const SYSTEM_SUBJECT: &'static str = "system";
     /// Portable canonical representation of the internal authority identity.
-    pub const SYSTEM_CANONICAL: &'static str = r#"["urn:jazz:system","system"]"#;
+    const SYSTEM_CANONICAL: &'static str = r#"["urn:jazz:system","system"]"#;
     /// Reserved issuer for self-signed device-account JWTs (value unchanged).
     pub const DEVICE_ACCOUNT_ISSUER: &'static str = "urn:jazz:local-first";
     /// Reserved issuer for process-local static bearer sessions.
@@ -663,11 +658,6 @@ impl AuthorSubject {
         }
     }
 
-    /// Native record type exposed for structured author metadata.
-    pub fn value_type() -> crate::records::ValueType {
-        crate::records::ValueType::Record(Box::new(Self::record_descriptor()))
-    }
-
     fn record_descriptor() -> crate::records::RecordDescriptor {
         use crate::records::{RecordDescriptor, ValueType};
         static DESCRIPTOR: std::sync::OnceLock<RecordDescriptor> = std::sync::OnceLock::new();
@@ -684,7 +674,7 @@ impl AuthorSubject {
 
     /// Valid nested author metadata paths. Field names are never interpreted
     /// as provider claims or user-defined columns.
-    pub fn metadata_path(column: &str) -> Option<(&str, &'static [&'static str])> {
+    fn metadata_path(column: &str) -> Option<(&str, &'static [&'static str])> {
         let (root, path) = column.split_once('.')?;
         if !matches!(root, "$createdBy" | "$updatedBy" | "$deletedBy") {
             return None;
@@ -734,7 +724,7 @@ impl AuthorSubject {
     }
 
     /// The cached record encoding of this author.
-    pub fn encoded_record(self) -> &'static crate::records::OwnedRecord {
+    fn encoded_record(self) -> &'static crate::records::OwnedRecord {
         match self {
             Self::System => {
                 static RECORD: std::sync::OnceLock<crate::records::OwnedRecord> =
@@ -768,7 +758,7 @@ impl AuthorSubject {
     }
 
     /// Decode structured provenance using its exact native descriptor.
-    pub fn from_value(value: crate::records::Value) -> Result<Self, AuthorSubjectError> {
+    fn from_value(value: crate::records::Value) -> Result<Self, AuthorSubjectError> {
         use crate::records::Value;
         let bad = || AuthorSubjectError::InvalidCanonical("invalid author record".into());
         let Value::Record(record) = value else {
@@ -831,14 +821,6 @@ impl AuthorSubject {
         )))
     }
 
-    /// Ownership value exposed by account policies and row owner metadata.
-    /// Bare principals remain available to internal/test contexts.
-    pub fn ownership_id(&self) -> String {
-        self.account_id()
-            .map(|account| account.0.to_string())
-            .unwrap_or_else(|| self.canonical().to_owned())
-    }
-
     /// Parse a portable canonical subject, rejecting alternate JSON spellings.
     pub fn from_canonical(canonical: &str) -> Result<Self, AuthorSubjectError> {
         if canonical == Self::SYSTEM_CANONICAL {
@@ -890,15 +872,6 @@ impl AuthorSubject {
             return Err(AuthorSubjectError::NonCanonical);
         }
         Ok(author)
-    }
-
-    /// Deserialize an author received through an untrusted public binding.
-    pub fn deserialize_untrusted<'de, D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let canonical = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::from_untrusted_canonical(&canonical).map_err(serde::de::Error::custom)
     }
 
     /// Return the portable canonical JSON string.

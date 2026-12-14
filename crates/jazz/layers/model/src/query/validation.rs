@@ -20,7 +20,8 @@ impl ValidatedQuery {
     }
 
     /// Schema version this query was authored and validated against.
-    pub fn schema_version(&self) -> SchemaVersionId {
+    #[cfg(test)]
+    fn schema_version(&self) -> SchemaVersionId {
         self.schema_version
     }
 
@@ -30,7 +31,8 @@ impl ValidatedQuery {
     }
 
     /// Original AST normalized into canonical order.
-    pub fn query(&self) -> &Query {
+    #[cfg(test)]
+    fn query(&self) -> &Query {
         &self.query
     }
 
@@ -71,30 +73,18 @@ pub struct Binding {
     canonical: Vec<u8>,
 }
 
+#[cfg(test)]
 impl Binding {
     /// Binding id derived from canonical binding bytes.
-    pub fn binding_id(&self) -> BindingId {
+    fn binding_id(&self) -> BindingId {
         BindingId(uuid::Uuid::new_v5(&QUERY_NAMESPACE, &self.canonical))
     }
 
     /// Canonical binding bytes.
-    pub fn canonical_bytes(&self) -> &[u8] {
+    fn canonical_bytes(&self) -> &[u8] {
         &self.canonical
     }
 
-    /// Bound values by parameter name.
-    pub fn values(&self) -> &BTreeMap<String, Value> {
-        &self.values
-    }
-}
-
-/// Canonical `jazz-binding-v0` bytes for binding values: the exact preimage of
-/// their [`BindingId`].
-#[doc(hidden)]
-pub fn canonical_binding_bytes_for_values(
-    values: &BTreeMap<String, Value>,
-) -> Result<Vec<u8>, QueryError> {
-    canonical_binding_bytes(values)
 }
 
 /// Decode canonical `jazz-binding-v0` bytes back into binding values.
@@ -105,7 +95,8 @@ pub fn canonical_binding_bytes_for_values(
 /// re-encoding reproduces the input exactly, so a successful decode is
 /// canonical and yields the same [`BindingId`].
 #[doc(hidden)]
-pub fn binding_values_from_canonical_bytes(
+#[cfg(test)]
+fn binding_values_from_canonical_bytes(
     bytes: &[u8],
 ) -> Result<BTreeMap<String, Value>, QueryError> {
     fn invalid() -> QueryError {
@@ -208,14 +199,6 @@ pub fn binding_values_from_canonical_bytes(
         return Err(invalid());
     }
     Ok(values)
-}
-
-#[doc(hidden)]
-pub fn binding_id_for_values(values: &BTreeMap<String, Value>) -> Result<BindingId, QueryError> {
-    Ok(BindingId(uuid::Uuid::new_v5(
-        &QUERY_NAMESPACE,
-        &canonical_binding_bytes(values)?,
-    )))
 }
 
 /// Query validation error.
@@ -361,46 +344,7 @@ fn validate_query_with_schema_version(
     schema: &RuntimeSchema,
     schema_version: SchemaVersionId,
 ) -> Result<ValidatedQuery, QueryError> {
-    validate_query_with_schema_version_as(
-        query,
-        schema,
-        schema_version,
-        RelationProjectionRole::Result,
-    )
-}
-
-/// Validate one arm of a retained relation UNION. An arm always keeps its
-/// explicit projection: the UNION terminal selects each member's arm-local
-/// projection, so an identity arm must not fall back to the ordinary shape.
-pub fn validate_union_arm_with_schema_version(
-    query: &Query,
-    schema: &RuntimeSchema,
-    schema_version: SchemaVersionId,
-) -> Result<ValidatedQuery, QueryError> {
-    validate_query_with_schema_version_as(
-        query,
-        schema,
-        schema_version,
-        RelationProjectionRole::UnionArm,
-    )
-}
-
-/// Where a single relation's output projection is being validated.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RelationProjectionRole {
-    /// The query's own result shape.
-    Result,
-    /// An arm of a retained relation UNION.
-    UnionArm,
-}
-
-fn validate_query_with_schema_version_as(
-    query: &Query,
-    schema: &RuntimeSchema,
-    schema_version: SchemaVersionId,
-    role: RelationProjectionRole,
-) -> Result<ValidatedQuery, QueryError> {
-    let (normalized, params, canonical) = validate_query_canonical_parts_as(query, schema, role)?;
+    let (normalized, params, canonical) = validate_query_canonical_parts(query, schema)?;
     let mut shape_identity = canonical.clone();
     shape_identity.extend_from_slice(schema_version.as_bytes());
     let shape_id = ShapeId(uuid::Uuid::new_v5(&QUERY_NAMESPACE, &shape_identity));
@@ -413,12 +357,21 @@ fn validate_query_with_schema_version_as(
     })
 }
 
+/// Where a single relation's output projection is being validated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationProjectionRole {
+    /// The query's own result shape.
+    Result,
+    /// An arm of a retained relation UNION.
+    UnionArm,
+}
+
 type ValidatedQueryCanonicalParts = (Query, BTreeMap<String, ColumnType>, Vec<u8>);
 
 impl Query {
     /// Whether any flat-join source reads retained history.
     #[doc(hidden)]
-    pub fn uses_history(&self) -> bool {
+    fn uses_history(&self) -> bool {
         std::iter::once(&self.table)
             .chain(
                 self.flat_join
@@ -430,7 +383,7 @@ impl Query {
 
     /// A conjunctive finite row constraint bounds a primary-key source.
     #[doc(hidden)]
-    pub fn primary_key_operands(&self) -> Option<Vec<&Operand>> {
+    fn primary_key_operands(&self) -> Option<Vec<&Operand>> {
         fn bounded_id(predicate: &Predicate) -> Option<Vec<&Operand>> {
             let supplied =
                 |value: &Operand| matches!(value, Operand::Literal(_) | Operand::Param(_));
@@ -1662,7 +1615,7 @@ fn rewrite_flat_join_predicate_columns(
 }
 
 #[doc(hidden)]
-pub fn flat_join_predicate_sources(predicate: &Predicate) -> Result<BTreeSet<String>, QueryError> {
+fn flat_join_predicate_sources(predicate: &Predicate) -> Result<BTreeSet<String>, QueryError> {
     let mut predicate = predicate.clone();
     let mut sources = BTreeSet::new();
     rewrite_flat_join_predicate_columns(&mut predicate, &mut |column| {
@@ -1671,35 +1624,6 @@ pub fn flat_join_predicate_sources(predicate: &Predicate) -> Result<BTreeSet<Str
         Ok(column.to_owned())
     })?;
     Ok(sources)
-}
-
-#[doc(hidden)]
-pub fn unqualify_flat_join_predicate(
-    predicate: &Predicate,
-    expected_scope: &str,
-) -> Result<Predicate, QueryError> {
-    let mut predicate = predicate.clone();
-    rewrite_flat_join_predicate_columns(&mut predicate, &mut |column| {
-        let (scope, field) = flat_join_qualified_field(column)?;
-        if scope != expected_scope {
-            return Err(QueryError::UnsupportedFlatJoinCombination {
-                feature: "filters spanning multiple sources".to_owned(),
-            });
-        }
-        Ok(field.to_owned())
-    })?;
-    Ok(predicate)
-}
-
-#[doc(hidden)]
-pub fn qualify_flat_join_source_predicate(
-    mut predicate: Predicate,
-    scope: &str,
-) -> Result<Predicate, QueryError> {
-    rewrite_flat_join_predicate_columns(&mut predicate, &mut |column| {
-        Ok(format!("{scope}.{column}"))
-    })?;
-    Ok(predicate)
 }
 
 fn validate_flat_join_filter_routing(predicate: &Predicate) -> Result<(), QueryError> {

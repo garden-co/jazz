@@ -6,6 +6,8 @@ import jazzapp.TaskStatus
 import jazzapp.Tasks
 import tools.jazz.Jazz
 import tools.jazz.JazzAuth
+import tools.jazz.JazzSession
+import kotlinx.coroutines.flow.first
 import tools.jazz.HistoryRow
 import tools.jazz.JazzColumns
 import tools.jazz.JazzConfig
@@ -97,6 +99,27 @@ object DocsSnippets {
         jazz.signOut() // also closes the app
         // #endregion auth-session-kotlin
         return seen
+    }
+
+    /** A session that follows who is signed in: a guest on a device account who later signs up. */
+    suspend fun followSession(endpoint: String, appId: String, dataDir: String, token: suspend () -> String?) {
+        // #region auth-jazz-session-kotlin
+        // A session hands out a client for whoever is signed in now, and a new
+        // one each time that changes. It starts as a device account (a guest).
+        val session = JazzSession.open(
+            jazzapp.APP,
+            JazzConfig(appId = appId, serverUrl = endpoint, storage = Storage.Persistent, dataDir = dataDir, auth = JazzAuth.Bearer { token() }),
+            start = JazzSession.Start.Device,
+        )
+        val jazz = session.client()
+        // When the guest signs up with your sign-in, keep their account and data:
+        // the session goes on as that user, with a new client.
+        session.linkDeviceAccount()
+        // The old client is replaced for good (JazzException.Replaced): collect
+        // the current one instead, e.g. in your ViewModel.
+        session.clients.first { it != null && it !== jazz }
+        session.close()
+        // #endregion auth-jazz-session-kotlin
     }
 
     suspend fun largeValues(jazz: Jazz, taskId: String, notes: java.io.InputStream): String? {

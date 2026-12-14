@@ -123,6 +123,10 @@ async function openInProcessCore(
   const core = await inProcessCore(store.kind).open({
     backendSecret,
     adminSecret,
+    ...(context.classicalKeys === undefined ? {} : { classicalKeys: context.classicalKeys }),
+    ...(context.encryptionClassicalKeys === undefined
+      ? {}
+      : { encryptionClassicalKeys: context.encryptionClassicalKeys }),
     storage:
       store.kind === "sqlite"
         ? {

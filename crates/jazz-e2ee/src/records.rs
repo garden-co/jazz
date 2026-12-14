@@ -240,12 +240,45 @@ pub fn decrypt_cell_value(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let context = cell_context(identity, cell_type)?;
     let (epoch_id, ciphertext) = read_routed(CELL_RECORD, stored)?;
+    decrypt_routed_cell(registry, key, identity, &context, epoch_id, ciphertext)
+}
+
+/// [`decrypt_cell_value`] of a stored value that [`read_stored_record`]
+/// has read as a cell record: the same checks in the same order, without
+/// reading the record again.
+pub(crate) fn decrypt_cell_record(
+    registry: &Registry,
+    key: &[u8; 32],
+    identity: &CellIdentity<'_>,
+    cell_type: &[u8],
+    record: &StoredRecord<'_>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    debug_assert_eq!(record.kind, RecordKind::Cell);
+    let context = cell_context(identity, cell_type)?;
+    decrypt_routed_cell(
+        registry,
+        key,
+        identity,
+        &context,
+        record.epoch_id,
+        record.ciphertext,
+    )
+}
+
+fn decrypt_routed_cell(
+    registry: &Registry,
+    key: &[u8; 32],
+    identity: &CellIdentity<'_>,
+    context: &[u8],
+    epoch_id: &str,
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     if epoch_id != identity.epoch_id {
         return Err(Error::InvalidCiphertext);
     }
     let cipher = registry.cell_cipher_for(ciphertext)?;
     cipher
-        .decrypt(key, &context, ciphertext)
+        .decrypt(key, context, ciphertext)
         .map_err(Error::after_routing)
 }
 
@@ -278,6 +311,38 @@ pub fn decrypt_stream_value(
     stored: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
     let (epoch_id, routed) = read_routed(STREAM_RECORD, stored)?;
+    decrypt_routed_stream(registry, key, identity, cell_type, epoch_id, routed)
+}
+
+/// [`decrypt_stream_value`] of a stored value that [`read_stored_record`]
+/// has read as a stream record: the same checks in the same order, without
+/// reading the record again.
+pub(crate) fn decrypt_stream_record(
+    registry: &Registry,
+    key: &[u8; 32],
+    identity: &CellIdentity<'_>,
+    cell_type: &[u8],
+    record: &StoredRecord<'_>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    debug_assert_eq!(record.kind, RecordKind::Stream);
+    decrypt_routed_stream(
+        registry,
+        key,
+        identity,
+        cell_type,
+        record.epoch_id,
+        record.ciphertext,
+    )
+}
+
+fn decrypt_routed_stream(
+    registry: &Registry,
+    key: &[u8; 32],
+    identity: &CellIdentity<'_>,
+    cell_type: &[u8],
+    epoch_id: &str,
+    routed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     if epoch_id != identity.epoch_id {
         return Err(Error::InvalidCiphertext);
     }

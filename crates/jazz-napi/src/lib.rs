@@ -41,7 +41,8 @@ mod schema_checks;
 mod serve_core;
 mod text;
 
-#[cfg(feature = "rn-test-bridge")]
+// Node loads these exports from the addon during React Native acceptance tests.
+#[cfg(all(feature = "rn-test-bridge", not(test)))]
 mod rn_test_bridge;
 
 #[global_allocator]
@@ -1014,6 +1015,8 @@ pub struct EncryptionProof {
     /// audience (a browser founds under its app's id and signs for its
     /// endpoint).
     pub founding: Option<String>,
+    /// The account's published composite key, for a composite token.
+    pub published_key: Option<Uint8Array>,
 }
 
 /// The end-to-end encryption runtime of an app, built over the private store
@@ -1123,6 +1126,52 @@ impl EncryptionRuntime {
         payload: String,
     ) -> napi::Result<bool> {
         let accepted = self.reply_driven(&id, ok, &payload);
+        self.hold_loop_for_store(env)?;
+        Ok(accepted)
+    }
+
+    /// `takeStoreRequests` with each request's bytes beside its text: the
+    /// text, then the bytes or `null`, for each request. A request that
+    /// carries bytes names their field in `attached` and leaves it out.
+    #[napi(
+        js_name = "takeStoreRequestsWithBytes",
+        ts_return_type = "Array<string | Uint8Array | null>"
+    )]
+    pub fn take_store_requests_with_bytes(
+        &self,
+        env: &Env,
+    ) -> napi::Result<Vec<Either3<String, Uint8Array, Null>>> {
+        let requests = self.builder.take_requests_with_bytes();
+        self.builder.drive(settle_promises);
+        self.hold_loop_for_store(env)?;
+        let mut taken = Vec::with_capacity(requests.len() * 2);
+        for (text, bytes) in requests {
+            taken.push(Either3::A(text));
+            taken.push(match bytes {
+                Some(bytes) => Either3::B(Uint8Array::from(bytes.to_vec())),
+                None => Either3::C(Null),
+            });
+        }
+        Ok(taken)
+    }
+
+    /// `replyStore` with byte arrays beside the payload: a number in the
+    /// payload where bytes belong is an index into `bytes`.
+    #[napi(js_name = "replyStoreWithBytes")]
+    pub fn reply_store_with_bytes(
+        &self,
+        env: &Env,
+        id: String,
+        ok: bool,
+        payload: String,
+        bytes: Vec<Uint8Array>,
+    ) -> napi::Result<bool> {
+        let attached = bytes
+            .iter()
+            .map(|bytes| jazz_e2ee_client::host::Zeroizing::new(bytes.to_vec()))
+            .collect();
+        let accepted = self.builder.reply_with_bytes(&id, ok, &payload, attached);
+        self.builder.drive(settle_promises);
         self.hold_loop_for_store(env)?;
         Ok(accepted)
     }
@@ -2183,6 +2232,7 @@ impl NapiDb {
             app_id: proof.app_id.as_deref().unwrap_or(&runtime.builder.app_id),
             founding: proof.founding.as_deref(),
             claimed_author: &proof.claimed_author,
+            published_key: proof.published_key.as_deref(),
         });
         Self::open_with(schema, config, path, how, Some(Hooks::Client(runtime)))
     }
@@ -2424,6 +2474,9 @@ impl NapiDb {
     }
 
     /// Admit a verified device account for this backend runtime only.
+    // A composite sign-in token needs `published_key`, the account's
+    // published composite key (raw bytes) the backend fetched from the core;
+    // without one only Ed25519 proofs are admitted.
     // The JS name is ABI with jazz-tools; it stays until the TS side renames it.
     #[napi(js_name = "admitLocalFirstSession")]
     pub fn admit_device_account_session(
@@ -2432,14 +2485,16 @@ impl NapiDb {
         app_id: String,
         claimed_author: String,
         founding: Option<String>,
+        published_key: Option<Uint8Array>,
     ) -> js::Result<()> {
         Ok(self
             .binding()?
-            .admit_founded_device_account_session(
+            .admit_founded_device_account_session_with_key(
                 &token,
                 &app_id,
                 founding.as_deref(),
                 &claimed_author,
+                published_key.as_deref(),
             )
             .map_err(host_error)?)
     }
@@ -2814,6 +2869,7 @@ impl NapiDb {
                     .ok_or_else(|| napi::Error::from_reason("missing proof appId"))?,
                 founding: proof.founding.as_deref(),
                 claimed_author: &proof.claimed_author,
+                published_key: proof.published_key.as_deref(),
             },
             None => OpenAs::Untrusted,
         };
@@ -2874,12 +2930,14 @@ impl NapiDb {
         app_id: String,
         claimed_author: String,
         founding: Option<String>,
+        published_key: Option<Uint8Array>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
             founding: founding.as_deref(),
             claimed_author: &claimed_author,
+            published_key: published_key.as_deref(),
         };
         Ok(Self::open_as(&schema, &config, None, how)?)
     }
@@ -2916,6 +2974,7 @@ impl NapiDb {
     }
 
     #[napi(factory, js_name = "openPersistentWithSelfSignedProof")]
+    #[allow(clippy::too_many_arguments)] // Its JS binding's arguments.
     pub fn open_persistent_with_self_signed_proof(
         data_path: String,
         schema: Uint8Array,
@@ -2924,12 +2983,14 @@ impl NapiDb {
         app_id: String,
         claimed_author: String,
         founding: Option<String>,
+        published_key: Option<Uint8Array>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
             founding: founding.as_deref(),
             claimed_author: &claimed_author,
+            published_key: published_key.as_deref(),
         };
         Ok(Self::open_as(&schema, &config, Some(&data_path), how)?)
     }
@@ -3634,6 +3695,13 @@ struct JazzServerStartOptions {
     max_connections_per_user: Option<u32>,
     /// Trust this OIDC workload instead of the shared secrets.
     trusted_workload: Option<TrustedWorkloadOptions>,
+    /// The device-account stage a new store starts at, before any sign-in
+    /// (`ServerBuilder::with_classical_keys`); a store that holds one keeps it.
+    classical_keys: Option<jazz_server::portable::device_account_keys::ClassicalKeys>,
+    /// The `encryption.classicalKeys` stage a new store starts at
+    /// (`ServerBuilder::with_encryption_classical_keys`); a store that holds
+    /// one keeps it.
+    encryption_classical_keys: Option<jazz_server::portable::encryption_settings::ClassicalKeys>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3726,7 +3794,7 @@ impl JazzServer {
     #[napi(factory, ts_return_type = "Promise<JazzServer>")]
     pub async fn start(
         #[napi(
-            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string } }"
+            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\"; encryptionClassicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\" }"
         )]
         options: JsonValue,
     ) -> napi::Result<Self> {
@@ -3786,6 +3854,12 @@ impl JazzServer {
         let mut server_builder = ServerBuilder::new(app_id).with_auth_config(auth_config);
         if let Some(max) = opts.max_connections_per_user {
             server_builder = server_builder.with_max_websocket_connections_per_user(max as usize);
+        }
+        if let Some(stage) = opts.classical_keys {
+            server_builder = server_builder.with_classical_keys(stage);
+        }
+        if let Some(stage) = opts.encryption_classical_keys {
+            server_builder = server_builder.with_encryption_classical_keys(stage);
         }
         if let Some(schema) = core_server_shell_schema {
             server_builder = server_builder.with_core_server_shell_schema(schema);

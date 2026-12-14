@@ -248,7 +248,7 @@ impl StoredDevice {
             }
             _ => return invalid("the approval nonce does not match its stored state"),
         };
-        Ok(LocalDevice {
+        LocalDevice {
             id: self.id,
             sealing: KeyPair {
                 public: self.sealing,
@@ -260,7 +260,9 @@ impl StoredDevice {
             },
             approval_commitment: self.approval_commitment,
             approval_nonce,
-        })
+            post_quantum: None,
+        }
+        .with_post_quantum_keys()
     }
 }
 

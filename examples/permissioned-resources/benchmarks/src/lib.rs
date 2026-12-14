@@ -775,6 +775,7 @@ fn node(id: u64) -> NodeUuid {
     NodeUuid::from_bytes(id.to_be_bytes().repeat(2).try_into().unwrap())
 }
 
+#[derive(Clone, Copy)]
 struct Config {
     scale: f64,
     max_ticks: usize,
@@ -1395,6 +1396,97 @@ impl Fixture {
             run_cold_via_relay(&self.schema, &self.seeded, &self.expected, &self.config);
         result.expected_rows_by_table = Some(Rc::clone(&self.expected_rows_by_table));
         CompletedSync(result)
+    }
+}
+
+/// A [`Fixture`]'s Core, seeded and checked once and then closed, so that
+/// each sample can open a Core of its own on a copy of its files.
+pub struct SeededCoreFiles {
+    dir: TempDir,
+    ordinary_user: RowUuid,
+    visible_groups: BTreeSet<RowUuid>,
+    table_rows: BTreeMap<String, Vec<RowUuid>>,
+    access: BTreeMap<String, Vec<(RowUuid, RowUuid)>>,
+    child_parent: BTreeMap<String, Vec<(RowUuid, RowUuid)>>,
+    expected_rows_by_table: Rc<VisibleRows>,
+    schema: JazzSchema,
+    expected: BTreeMap<String, usize>,
+    config: Config,
+}
+
+impl SeededCoreFiles {
+    /// Seeds and checks Core exactly as [`Fixture::new`] does, then closes it.
+    pub fn new(scale: f64) -> Self {
+        let Fixture {
+            expected_rows_by_table,
+            schema,
+            seeded,
+            expected,
+            config,
+        } = Fixture::new(scale);
+        let Seeded {
+            _core_dir: dir,
+            core,
+            ordinary_user,
+            visible_groups,
+            table_rows,
+            access,
+            child_parent,
+        } = seeded;
+        block_on(core.close()).expect("settle seeded core");
+        drop(core);
+        Self {
+            dir,
+            ordinary_user,
+            visible_groups,
+            table_rows,
+            access,
+            child_parent,
+            expected_rows_by_table,
+            schema,
+            expected,
+            config,
+        }
+    }
+
+    /// Copies Core's files into a new directory and opens a [`Fixture`]
+    /// whose Core runs on the copy.
+    pub fn open_copy(&self) -> Fixture {
+        let dir = tempfile::tempdir().expect("create core copy directory");
+        for entry in std::fs::read_dir(self.dir.path()).expect("list core files") {
+            let entry = entry.expect("read core file entry");
+            if entry.file_type().expect("core file type").is_file() {
+                std::fs::copy(entry.path(), dir.path().join(entry.file_name()))
+                    .expect("copy core file");
+            }
+        }
+        let core = block_on(Db::open_at(
+            DbConfig::new(
+                self.schema.clone(),
+                DbIdentity {
+                    node: node(1),
+                    author: AuthorSubject::SYSTEM,
+                },
+            ),
+            &dir.path().join("core.sqlite"),
+            FileOptions::default(),
+        ))
+        .expect("open core copy");
+        Fixture {
+            expected_rows_by_table: Rc::clone(&self.expected_rows_by_table),
+            schema: self.schema.clone(),
+            seeded: Seeded {
+                _core_dir: dir,
+                core,
+                ordinary_user: self.ordinary_user,
+                visible_groups: self.visible_groups.clone(),
+                table_rows: self.table_rows.clone(),
+                access: self.access.clone(),
+                child_parent: self.child_parent.clone(),
+            },
+            expected: self.expected.clone(),
+            config: self.config,
+        }
     }
 }
 

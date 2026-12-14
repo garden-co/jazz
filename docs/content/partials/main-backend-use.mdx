@@ -68,11 +68,45 @@ When a route acts with backend authority on a user's behalf (placing an order th
 directly, say), `await jazz.accountFor(request)` names that user's account, or `null` when signed
 out or when the user has no Jazz account yet, so the backend's `db` can write rows that point at it.
 
+### Act for a user you verified yourself
+
+Some routes have no request your `authenticate` can read, but your own code has already checked who
+the user is: an MCP or OAuth access token your auth server issued and can revoke, or a signed
+webhook naming a user. `await jazz.forUser(userId, { claims })` returns the same database
+`forReqUser` would give for a request of that user's: their permissions, their authorship.
+`userId` is the id your `authenticate` names the user by.
+
+<Callout type="warn" title="forUser doesn't call authenticate">
+  Jazz takes `userId` and `claims` as you pass them. Verify the user first, and honour sign-outs and
+  revocations yourself. Never pass a user id read unverified from a request. For a request your
+  `authenticate` can read, use `forReqUser`.
+</Callout>
+
+```ts title="app/api/mcp/route.ts"
+import { jazz } from "@/jazz.server";
+import { app } from "@/jazz.generated";
+import { verifyAccessToken } from "@/auth"; // your own: throws for a revoked or expired token
+
+export async function POST(request: Request) {
+  const grant = await verifyAccessToken(request.headers.get("authorization"));
+  const db = await jazz.forUser(grant.userId, { claims: { scope: grant.scope } });
+  return Response.json(await db.all(app.todos));
+}
+```
+
+- Your permissions see exactly the `claims` you pass as `session.claims`, and `{}` when you pass
+  none. If your policies read claims, pass what `authenticate` would return for that user.
+- Like `forReqUser`, it never creates an account: a user with none throws a `NoJazzAccountError`.
+- It acts for users your `authenticate` names, not for device accounts: for those, use
+  `forReqUser` with the device's proof.
+- It is the main backend's counterpart of a trusted [backend client's](/docs/setup/backend-client#act-for-a-user)
+  `client.forUser(userId, { claims })`, with the same signature.
+
 ### Users without an account
 
 Your backend never creates an account on its own. A user gets one when they sign in from a Jazz
 client, when a guest [links to them](/docs/setup/auth/backend#guests-and-linking), or when you call
-`jazz.createAccountFor(userId)`. Until then, `forReqUser` and `withAttribution` throw a
+`jazz.createAccountFor(userId)`. Until then, `forReqUser`, `forUser` and `withAttribution` throw a
 `NoJazzAccountError` (`code: "no_account"`, with the `userId`), and `accountFor` returns `null`.
 
 For users who never open a client, such as API-only users, webhooks or imports, create the account

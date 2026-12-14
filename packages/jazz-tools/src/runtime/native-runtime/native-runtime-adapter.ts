@@ -207,6 +207,7 @@ type NativeDbConstructor = {
     appId: string,
     claimedAuthor: string,
     founding?: string,
+    publishedKey?: Uint8Array,
   ): NativeDb;
   openPersistentWithSelfSignedProof?(
     dataPath: string,
@@ -216,6 +217,7 @@ type NativeDbConstructor = {
     appId: string,
     claimedAuthor: string,
     founding?: string,
+    publishedKey?: Uint8Array,
   ): NativeDb;
   openMemoryAsBackendKeyless?(
     schema: Uint8Array,
@@ -265,6 +267,7 @@ type EncryptedOpenProof = {
   claimedAuthor: string;
   appId?: string;
   founding?: string;
+  publishedKey?: Uint8Array;
 };
 
 /**
@@ -415,7 +418,13 @@ type NativeDb = {
     author?: Uint8Array,
     claims?: Record<string, unknown>,
   ): NativeReadResult | Promise<NativeReadResult>;
-  admitLocalFirstSession?(token: string, appId: string, claimedAuthor: string): void;
+  admitLocalFirstSession?(
+    token: string,
+    appId: string,
+    claimedAuthor: string,
+    founding?: string | null,
+    publishedKey?: Uint8Array | null,
+  ): void;
   setSessionClaims?(claims: Record<string, unknown> | undefined | null): void | Promise<void>;
   setIdentityClaims?(author: Uint8Array, claims: Record<string, unknown> | undefined | null): void;
   /** Native bindings answer synchronously; the browser binding resolves on the event loop. */
@@ -742,6 +751,8 @@ type ServerConnectionAttempt = {
   transport: Transport | null;
   retirement: Promise<void> | null;
   admission: Promise<Transport> | null;
+  /** The attempt ended because its socket dropped, not on anything the server said. */
+  socketDropped: boolean;
 };
 
 /**
@@ -978,7 +989,7 @@ function openPersistentNativeDb(
       selfSignedClientProof.appId,
       selfSignedClientProof.claimedAuthor,
       // Only when stated: an older artifact takes no trailing founding.
-      ...foundingArgument(selfSignedClientProof),
+      ...proofArguments(selfSignedClientProof),
     );
   }
   if (!Runtime.openPersistent) {
@@ -1017,11 +1028,22 @@ function openMemoryDb(
     selfSignedClientProof.token,
     selfSignedClientProof.appId,
     selfSignedClientProof.claimedAuthor,
-    ...foundingArgument(selfSignedClientProof),
+    ...proofArguments(selfSignedClientProof),
   );
 }
 
-/** The trailing `founding` a self-signed open takes, when the proof states one. */
+/**
+ * The trailing `founding` and `publishedKey` a self-signed open takes, when
+ * the proof states them.
+ */
+function proofArguments(
+  proof: NativeSelfSignedClientProof,
+): [founding?: string, publishedKey?: Uint8Array] {
+  if (proof.publishedKey !== undefined) return [proof.founding, proof.publishedKey];
+  return foundingArgument(proof);
+}
+
+/** The trailing `founding` a self-signed admission takes, when the proof states one. */
 function foundingArgument(proof: NativeSelfSignedClientProof): [] | [string] {
   return proof.founding === undefined ? [] : [proof.founding];
 }
@@ -1044,7 +1066,7 @@ export type SlowQueryLogOptions = {
 };
 
 /** @internal Split a slow-query report line into its summary and its plan and SQL. */
-export function slowQuerySummary(line: string): string {
+function slowQuerySummary(line: string): string {
   // `SlowQuery::line` ends every line with ". Plan: <plan>. SQL: <sql>".
   const plan = line.indexOf(". Plan: ");
   return plan === -1 ? line : line.slice(0, plan);
@@ -1585,6 +1607,9 @@ export class NativeRuntimeAdapter implements Runtime {
             appId: opts.selfSignedClientProof.appId,
             ...(opts.selfSignedClientProof.founding !== undefined
               ? { founding: opts.selfSignedClientProof.founding }
+              : {}),
+            ...(opts.selfSignedClientProof.publishedKey !== undefined
+              ? { publishedKey: opts.selfSignedClientProof.publishedKey }
               : {}),
           }
         : null;
@@ -3719,6 +3744,7 @@ export class NativeRuntimeAdapter implements Runtime {
         this.serverTransportError && !this.linkStatus?.outagePublished
           ? { kind: "fatal" as const, message: error.message }
           : upstreamLinkFailure(error, attempt.carrier.hasNegotiated);
+      if (!attempt.finished) attempt.socketDropped = isSocketDropWireError(error);
       this.endLinkAttempt(attempt, new Error(error.message), failure);
     };
     const carrier = new WebSocketCarrier({
@@ -3752,7 +3778,8 @@ export class NativeRuntimeAdapter implements Runtime {
           isReconnectLaterWireError(error) ||
           error.code === "websocket_closed" ||
           error.code === "websocket_error" ||
-          error.code === "websocket_silent"
+          error.code === "websocket_silent" ||
+          error.code === "core_busy"
         ) {
           return;
         }
@@ -3771,6 +3798,7 @@ export class NativeRuntimeAdapter implements Runtime {
       transport: null,
       retirement: null,
       admission: null,
+      socketDropped: false,
     };
     this.serverConnectionAttempt = attempt;
     this.serverCarrier = carrier;
@@ -4625,8 +4653,16 @@ export class NativeRuntimeAdapter implements Runtime {
           continue;
         }
         // A first attempt the server is not ready for yet is retried; the
-        // read follows it like any other first attempt.
-        if (this.linkStatus?.phase === "connecting" && this.serverCarrierPromise !== null) {
+        // read follows it like any other first attempt. So does one whose
+        // socket dropped before the server said anything, as a process frozen
+        // while connecting sees at its thaw: the link retries it at once. A
+        // published outage rejects the read at the top of the loop; a stop
+        // or a refused credential settles the pending connection.
+        const phase = this.linkStatus?.phase;
+        if (
+          this.serverCarrierPromise !== null &&
+          (phase === "connecting" || (phase === "backoff" && attempt?.socketDropped))
+        ) {
           continue;
         }
         throw terminal;
@@ -4674,7 +4710,17 @@ export class NativeRuntimeAdapter implements Runtime {
     void refresh().catch(() => undefined);
   }
 
-  admitLocalFirstSession(session: Session, token: string, appId: string): void {
+  /**
+   * `publishedKey` is the composite key the account published, for a
+   * composite token: the runtime has no registry, so the backend passes the
+   * key it fetched from the core.
+   */
+  admitLocalFirstSession(
+    session: Session,
+    token: string,
+    appId: string,
+    publishedKey?: Uint8Array,
+  ): void {
     if (
       !this.trustedBackend ||
       session.issuer !== LOCAL_FIRST_JWT_ISSUER ||
@@ -4685,11 +4731,9 @@ export class NativeRuntimeAdapter implements Runtime {
     }
     if (!this.db.admitLocalFirstSession)
       throw new Error("Native runtime lacks device account session admission");
-    this.db.admitLocalFirstSession(
-      token,
-      appId,
-      new Utf8Decoder().decode(authorBytesForSession(session)),
-    );
+    const author = new Utf8Decoder().decode(authorBytesForSession(session));
+    if (publishedKey) this.db.admitLocalFirstSession(token, appId, author, null, publishedKey);
+    else this.db.admitLocalFirstSession(token, appId, author);
   }
   private applySessionClaims(session: RuntimeSession | null | undefined): void {
     // Client runtimes only evaluate their already-settled local replica. They
@@ -5819,7 +5863,7 @@ export function txIdFromContext(writeContext?: string | null): OpenTransactionId
 export type EncodedBranchView = { head: unknown; base?: unknown };
 
 /** Options of a view-aware partial-value update (`updateLargeValuesWithOptions`). */
-export type LargeValueUpdateOptions = {
+type LargeValueUpdateOptions = {
   head?: unknown;
   base?: unknown;
   updatedAtMs?: number;
@@ -6792,6 +6836,8 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // A text-merge or chunked write over a version a history truncation
   // removed: refused by the authority, a write's fate.
   base_truncated: "write_rejected",
+  // A write to a row `jazz.eraseRows` erased: refused by the authority.
+  row_erased: "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

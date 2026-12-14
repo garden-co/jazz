@@ -16,6 +16,9 @@ use uuid::Uuid;
 use crate::kv::HostSql;
 use crate::portable::accounts::{self as registry, unavailable};
 pub(crate) use crate::portable::accounts::{LoginOrRegisterResult, RegistryError};
+use crate::portable::encryption_settings::{
+    ClassicalKeys, EncryptionKeyCounts, EncryptionSettings,
+};
 use crate::runtime::HostJob;
 
 pub(crate) struct StoredAccountRegistry {
@@ -91,6 +94,93 @@ impl StoredAccountRegistry {
         self.storage
             .request(HostJob::BackendSigningKey)
             .map_err(unavailable)
+    }
+
+    /// Store a verified publish in one savepoint (see
+    /// [`crate::portable::device_account_keys::apply_publish`]).
+    pub(crate) fn publish_device_account_key(
+        &mut self,
+        verified: &jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
+    ) -> Result<crate::portable::device_account_keys::PublishOutcome, RegistryError> {
+        self.storage
+            .request(|reply| HostJob::PublishDeviceAccountKey {
+                verified: verified.clone(),
+                reply,
+            })
+            .map_err(unavailable)?
+    }
+
+    /// The composite key `subject` published, if any.
+    pub(crate) fn device_account_key(
+        &mut self,
+        subject: &str,
+    ) -> Result<Option<crate::portable::device_account_keys::PublishedKey>, RegistryError> {
+        self.storage
+            .read(|reader| reader.device_account_key(subject))
+            .map_err(unavailable)?
+    }
+
+    /// Counts over device-account identities.
+    pub(crate) fn device_account_key_counts(
+        &mut self,
+    ) -> Result<crate::portable::device_account_keys::KeyCounts, RegistryError> {
+        self.storage
+            .read(|reader| reader.device_account_key_counts())
+            .map_err(unavailable)?
+    }
+
+    pub(crate) fn classical_keys(
+        &mut self,
+    ) -> Result<crate::portable::device_account_keys::ClassicalKeys, RegistryError> {
+        self.storage
+            .read(|reader| reader.classical_keys())
+            .map_err(unavailable)?
+    }
+
+    pub(crate) fn set_classical_keys(
+        &mut self,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
+        allow_lowering: bool,
+    ) -> Result<(), RegistryError> {
+        self.storage
+            .request(|reply| HostJob::SetClassicalKeys(stage, allow_lowering, reply))
+            .map_err(unavailable)
+    }
+
+    /// The encryption settings in force, once the stage is set to `next`
+    /// if given, lowering it only if `allow_lowering` (see
+    /// [`HostJob::SetEncryptionSettings`]).
+    pub(crate) fn encryption_settings(
+        &mut self,
+        next: Option<ClassicalKeys>,
+        allow_lowering: bool,
+    ) -> Result<EncryptionSettings, RegistryError> {
+        match next {
+            None => self
+                .storage
+                .read(|reader| reader.encryption_settings())
+                .map_err(unavailable)?,
+            Some(next) => self
+                .storage
+                .request(|reply| HostJob::SetEncryptionSettings(next, allow_lowering, reply))
+                .map_err(unavailable),
+        }
+    }
+
+    /// The core's device counts (see [`HostJob::EncryptionKeyCounts`]) and
+    /// the setting.
+    pub(crate) fn encryption_key_counts(
+        &mut self,
+        app_id: String,
+        environment: String,
+    ) -> Result<EncryptionKeyCounts, RegistryError> {
+        let settings = self.encryption_settings(None, false)?;
+        let classical_keys = settings.classical_keys;
+        let counts = self
+            .storage
+            .request(|reply| HostJob::EncryptionKeyCounts(app_id, environment, settings, reply))
+            .map_err(unavailable)?;
+        Ok(EncryptionKeyCounts::new(counts, classical_keys))
     }
 
     /// The latest session revocation mark recorded for `principal`.

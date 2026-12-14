@@ -57,7 +57,7 @@ use crate::storage::Storage;
 use crate::values::{quote, storage};
 
 /// The `_jazz_meta` key of the commit seq row, named for its encoding.
-pub(crate) const SEQ_META: &str = "commit_seq.v1";
+const SEQ_META: &str = "commit_seq.v1";
 
 /// The table whose `t` records the seq an accepted upload took, also when
 /// it wrote no rows (its dedupe entry).
@@ -98,7 +98,7 @@ fn targets<'a>(tables: impl IntoIterator<Item = &'a String>) -> Vec<Target> {
 /// Pinned byte for byte by a fixture: changing them is a new encoding,
 /// under new names. A trigger is only trusted when its stored SQL is this
 /// text ([`existing`]).
-pub(crate) fn trigger_sql(table: &str, column: &str) -> [(String, String); 2] {
+fn trigger_sql(table: &str, column: &str) -> [(String, String); 2] {
     let accepted = format!(
         "NEW.{column} >= 0 AND NEW.{column} < {}",
         band_start(PENDING)

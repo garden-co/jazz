@@ -268,7 +268,12 @@ impl E2eeClient {
         ))?;
         let account = account_id_cell(&own)?;
         let (mut roots, through) = self
-            .read_rows(db, tx, &skipped, space_query(rows::SPACE_ROOTS, address)?)
+            .read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(
+                db,
+                tx,
+                &skipped,
+                space_query(rows::SPACE_ROOTS, address)?,
+            )
             .await?;
         self.server_view(&mut roots, &mut Vec::new());
         let mut members_query = space_query(rows::SPACE_MEMBERS, address)?;
@@ -288,15 +293,41 @@ impl E2eeClient {
         } else {
             self.verified_prefix(address).await?
         };
-        let successors = async {
-            match &prefix {
-                Some(prefix) => self.read_suffix(db, tx, &skipped, address, prefix).await,
-                None => Ok(Some(self.read_successors(db, tx, &skipped, address).await?)),
-            }
+        // A read that names only this account, the roots' creators and the
+        // successors' authors reads the first two with the successors and
+        // members, at the cut the root read pinned; only authors beyond
+        // them need a read after. (One that names every member reads them
+        // all in one read after, as that read waits for the members
+        // anyway.) A failure is returned in the order of the reads one
+        // after the other: successors, members, then accounts.
+        let early: BTreeSet<String> = if all_members {
+            BTreeSet::new()
+        } else {
+            std::iter::once(own.clone())
+                .chain(roots.iter().map(|row| row.row.creator_account_id.clone()))
+                .collect()
         };
-        // The root read pins the cut for both of these reads.
-        let (mut successors, (members, _)) =
-            futures::try_join!(successors, self.read_rows(db, tx, &skipped, members_query),)?;
+        let early_ids: Vec<_> = early.into_iter().collect();
+        let account_skipped = Cell::new(0);
+        let (successors, members, early_accounts) = futures::join!(
+            async {
+                match &prefix {
+                    Some(prefix) => self.read_suffix(db, tx, &skipped, address, prefix).await,
+                    None => Ok(Some(self.read_successors(db, tx, &skipped, address).await?)),
+                }
+            },
+            self.read_rows(db, tx, &skipped, members_query),
+            async {
+                if early_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                self.read_public_many(db, tx, &account_skipped, &early_ids)
+                    .await
+            },
+        );
+        let (mut successors, (members, _)) = (successors?, members?);
+        let mut read_accounts: BTreeMap<String, PublicAccountLedger> =
+            early_ids.into_iter().zip(early_accounts?).collect();
         let mut ledger = if all_members {
             SpaceLedger::whole_space(address.clone(), Position(through))
         } else {
@@ -304,7 +335,10 @@ impl E2eeClient {
         };
         ledger.roots = roots;
         ledger.members = members;
-        let account_skipped = Cell::new(0);
+        // Taken once, before any chain is checked: every directory below
+        // replays accounts under the same stage.
+        self.observe_stage(db);
+        let (stage, earlier_stages) = (self.classical_keys(), self.earlier_classical_keys());
         let mut resumed = None;
         if let Some(prefix) = &prefix
             && let Some(suffix) = successors.take()
@@ -330,16 +364,16 @@ impl E2eeClient {
                         .map(|successor| successor.row.author_account_id.clone()),
                 )
                 .collect();
-            let named_ids: Vec<_> = named.iter().cloned().collect();
             let accounts = self
-                .read_public_many(db, tx, &account_skipped, &named_ids)
+                .named_accounts(db, tx, &account_skipped, &named, &mut read_accounts)
                 .await?;
             let directory = AccountDirectory::new(
                 &accounts,
                 &self.shared.domain,
                 &self.shared.registry,
                 read.through,
-            )?;
+            )?
+            .with_stage_history(stage, &earlier_stages);
             self.space_floors(&accounts, &directory).await?;
             if let Some(chain) = ReplayedSpaceChain::resume(prefix, &read, &directory)? {
                 drop(directory);
@@ -352,6 +386,10 @@ impl E2eeClient {
                         .resumed += 1;
                 }
                 resumed = Some((read, named, accounts, Some(chain)));
+            } else {
+                drop(directory);
+                // The full replay below names these accounts again.
+                read_accounts.extend(named.into_iter().zip(accounts));
             }
         }
         let (mut ledger, named, mut accounts, chain) = match resumed {
@@ -387,16 +425,16 @@ impl E2eeClient {
                 } else if all_members {
                     named.extend(ledger.member_accounts());
                 }
-                let named_ids: Vec<_> = named.iter().cloned().collect();
                 let accounts = self
-                    .read_public_many(db, tx, &account_skipped, &named_ids)
+                    .named_accounts(db, tx, &account_skipped, &named, &mut read_accounts)
                     .await?;
                 let directory = AccountDirectory::new(
                     &accounts,
                     &self.shared.domain,
                     &self.shared.registry,
                     ledger.through,
-                )?;
+                )?
+                .with_stage_history(stage, &earlier_stages);
                 self.space_floors(&accounts, &directory).await?;
                 #[cfg(any(test, feature = "testing"))]
                 {
@@ -438,7 +476,8 @@ impl E2eeClient {
             &self.shared.domain,
             &self.shared.registry,
             ledger.through,
-        )?;
+        )?
+        .with_stage_history(stage, &earlier_stages);
         let acquire_read = |chain: &ReplayedSpaceChain, ledger: &SpaceLedger| {
             let own = self.account.borrow();
             let own = own.as_ref().ok_or(ClientError::NoAccount)?;
@@ -584,6 +623,32 @@ impl E2eeClient {
             accounts,
             skipped: skipped.get(),
         })
+    }
+
+    /// The public ledgers of `named`, in its order, as one read of them all
+    /// gives them. Accounts already in `read` are taken from it; the rest
+    /// are read at the cut of `tx`.
+    async fn named_accounts(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        skipped: &Cell<usize>,
+        named: &BTreeSet<String>,
+        read: &mut BTreeMap<String, PublicAccountLedger>,
+    ) -> Result<Vec<PublicAccountLedger>, ClientError> {
+        let later: Vec<_> = named
+            .iter()
+            .filter(|id| !read.contains_key(*id))
+            .cloned()
+            .collect();
+        if !later.is_empty() {
+            let found = self.read_public_many(db, tx, skipped, &later).await?;
+            read.extend(later.into_iter().zip(found));
+        }
+        Ok(named
+            .iter()
+            .map(|id| read.remove(id).expect("every named account was read"))
+            .collect())
     }
 
     /// Every successor of `address`.
@@ -899,12 +964,14 @@ impl E2eeClient {
                     members.len() + deliveries.len() + history;
             }
             let through = Position(through);
+            self.observe_stage(db);
             let directory = AccountDirectory::new(
                 &accounts,
                 &self.shared.domain,
                 &self.shared.registry,
                 through,
-            )?;
+            )?
+            .with_stage_history(self.classical_keys(), &self.earlier_classical_keys());
             let floors = self.space_floors(&accounts, &directory).await?;
             let marked = version
                 .rotation_mark(space, through, &members, &deliveries, &directory)?
@@ -990,7 +1057,8 @@ impl E2eeClient {
             &self.shared.domain,
             &self.shared.registry,
             ledger.through,
-        )?;
+        )?
+        .with_stage_history(self.classical_keys(), &self.earlier_classical_keys());
         let floors = self.space_floors(accounts, &directory).await?;
         let member = ledger.is_member(own);
         let replayed = {
@@ -1564,6 +1632,12 @@ impl E2eeClient {
             self.shared.report(report);
         }
         self.shared.flush(Vec::new());
+    }
+
+    /// Whether one of the app's reads that wait for the server is in flight
+    /// ([`crate::waiting`]).
+    pub(crate) fn waiting_reads_in_flight(&self) -> bool {
+        self.shared.waiting_reads.get() > 0
     }
 
     /// Whether a read that left rows out is due to be settled: online, and
