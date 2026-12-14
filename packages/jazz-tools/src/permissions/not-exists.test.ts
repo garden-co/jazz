@@ -33,7 +33,7 @@ describe("not exists", () => {
         grants: { read: true },
         blocks: { read: false },
       }),
-    ) as { tables: Record<string, { read: unknown }> };
+    )!;
     expect(permissions.tables.statuses!.read).toEqual({
       anyOf: ["owner = session.identity.subject", "not exists optOuts(owner = this.owner)"],
     });
