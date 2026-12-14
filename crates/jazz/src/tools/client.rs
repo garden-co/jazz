@@ -106,6 +106,12 @@ pub trait EncryptionRuntime {
         >,
         ended: futures::future::LocalBoxFuture<'a, ()>,
     ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>;
+    /// Called when the connection to the server goes away (`false`) or
+    /// comes back (`true`): while it is down, a write seals under the key
+    /// the device holds instead of waiting for a check that needs the
+    /// server (E2EE protocol §3.5). Told every change after the link was
+    /// first live; until then the runtime takes the connection for up.
+    fn link_changed(&self, _online: bool) {}
     /// Called when the client shuts down: ends the loop.
     fn stop(&self);
     /// What a read that waits for the server (a `Remote` read, a first load
@@ -179,6 +185,10 @@ struct Shared {
     /// The encryption runtime of an app that declares encryption, which the
     /// layer above built ([`JazzClient::connect_with`]).
     encryption: Option<Rc<dyn EncryptionRuntime>>,
+    /// Whether the link was up when the encryption runtime last heard
+    /// ([`EncryptionRuntime::link_changed`]); `None` before the link was
+    /// first live.
+    encryption_online: Cell<Option<bool>>,
     encryption_declarations: Option<E2eeDeclarations>,
     /// The app, named in slow-query reports.
     app: String,
@@ -436,6 +446,35 @@ impl Shared {
         .await?
     }
 
+    /// Tells the encryption runtime whether the link is up, when that
+    /// changed since it was last told: up while it is live and not
+    /// disconnected. A runtime that was never told takes the connection for
+    /// up, so the first time the link is live is only noted; every change
+    /// after it is told.
+    fn tell_encryption_link(&self) {
+        let Some(encryption) = &self.encryption else {
+            return;
+        };
+        let online = !*self.upstream_paused.borrow()
+            && self
+                .state
+                .borrow()
+                .link_status
+                .as_ref()
+                .is_some_and(|status| status.phase == crate::link::LinkPhase::Live);
+        match self.encryption_online.get() {
+            // Not live yet: nothing to tell.
+            None if !online => {}
+            // First live: the runtime took the connection for up already.
+            None => self.encryption_online.set(Some(true)),
+            Some(told) if told != online => {
+                self.encryption_online.set(Some(online));
+                encryption.link_changed(online);
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Why waits on the server can no longer succeed, if they cannot.
     fn upstream_ended(&self) -> Option<JazzError> {
         let state = self.state.borrow();
@@ -485,6 +524,7 @@ impl Shared {
             tracing::warn!(app = %self.app, "{line}");
         }
         self.forward();
+        self.tell_encryption_link();
         // The encryption runtime goes on as far as it can without waiting.
         if let Some(encryption) = &self.encryption {
             encryption.after_tick();
@@ -1155,6 +1195,7 @@ impl JazzClient {
         let shared = Rc::new(Shared {
             db,
             encryption: runtime,
+            encryption_online: Cell::new(None),
             encryption_declarations,
             app: context.app_id.to_string(),
             identity,
@@ -2857,6 +2898,8 @@ impl JazzClient {
         self.shared.upstream_paused.send_replace(true);
         let detached = detach(&self.shared);
         crate::db::block_on(self.shared.db.set_remote_link_hint(RemoteLinkHint::Failed));
+        // At once: a write right after this call is an offline write.
+        self.shared.tell_encryption_link();
         detached
     }
 

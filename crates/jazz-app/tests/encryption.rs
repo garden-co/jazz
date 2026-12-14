@@ -2685,3 +2685,55 @@ async fn a_single_waiting_read_returns_a_row_whose_key_is_still_being_saved() {
     alice.shutdown().await.unwrap();
     app.stop().await;
 }
+
+/// Offline, a member writes a space under the key it holds (E2EE protocol
+/// §3.5): only an online write waits for the check of the space's mark, and
+/// the client tells its runtime when it disconnects. Bob holds the key
+/// (he read Alice's task) but never wrote the space, so its mark is not
+/// evaluated; a runtime that still took Bob for online refused every
+/// write with `key-pending` until he reconnected. The write is tried once,
+/// with no wait for a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_member_writes_under_the_key_it_holds() {
+    use bindings::Project;
+
+    let app = App::start().await;
+    let alice = app.device().await;
+    let bob = app.device().await;
+    assert_eq!(ready(&alice).await, "active");
+    assert_eq!(ready(&bob).await, "active");
+    let project = make_project(&alice, "notes").await;
+    alice
+        .add_member::<Project>(
+            ObjectId::from_uuid(project.parse().unwrap()),
+            bob.account().unwrap(),
+        )
+        .await
+        .unwrap();
+    deliver(&alice).await;
+    add_task(&alice, &project, "from alice").await.unwrap();
+    assert_eq!(titles(&bob, 1).await, ["from alice"]);
+
+    bob.disconnect().await.unwrap();
+    let cells = HashMap::from([
+        ("projectId".to_owned(), uuid(&project)),
+        ("title".to_owned(), text("from bob, offline")),
+    ]);
+    let written = bob
+        .with_client(move |client| async move {
+            let (_, _, written) = client.insert("tasks", cells)?;
+            Ok(written)
+        })
+        .await;
+    assert!(
+        written.is_ok(),
+        "an offline write seals under the held key: {written:?}"
+    );
+
+    bob.reconnect().await.unwrap();
+    assert_eq!(titles(&alice, 2).await, ["from alice", "from bob, offline"]);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    app.stop().await;
+}
