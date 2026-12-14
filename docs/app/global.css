@@ -119,6 +119,12 @@ h6 {
   border-radius: 0.5rem;
 }
 
+/* Astryx links are inline-flex (room for an icon), so a long link moves to
+   the next line as one box instead of wrapping with the text around it. */
+.docs-body .astryx-link {
+  display: inline !important;
+}
+
 /* The outline follows the reader; it needs the width of a wide screen. */
 .docs-toc-panel {
   position: sticky;
