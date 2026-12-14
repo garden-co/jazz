@@ -22,7 +22,7 @@ import {
   trustedReservedSessionToken,
 } from "./client-session.js";
 import { getTrustedReservedSession, setTrustedReservedSession } from "./db-internal-session.js";
-import { isRenewableAuthFailure, mapAuthReason } from "./auth-state.js";
+import { authFailureReasonOf, isRenewableAuthFailure } from "./auth-state.js";
 import { httpUrlToWs } from "./url.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
 import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
@@ -129,19 +129,6 @@ function encodeBranchViewBase(base: BranchViewBase | undefined): WireBranchViewB
     : base?.kind === "snapshot"
       ? { Snapshot: { branch: encodeBranchSelector(base.branch), snapshot: base.snapshot } }
       : undefined;
-}
-
-/**
- * Minimal request shape supported by backend request helpers.
- *
- * Works with common server frameworks (Express, Fastify, Hono, Web Request wrappers)
- * as long as Authorization headers are exposed through `header(name)` or `headers`.
- * Plain-record `headers` keys are matched case-insensitively; conflicting case variants
- * are rejected. Web `Headers` objects retain their native lookup behavior.
- */
-export interface RequestLike {
-  header?: (name: string) => string | undefined;
-  headers?: Headers | Record<string, string | string[] | undefined>;
 }
 
 export type AuthUpdate =
@@ -366,7 +353,7 @@ export interface Runtime {
   /** End waits held for a refused credential that nothing will renew. */
   endCredentialWait?(): void;
   /** Register a callback invoked when the Rust transport rejects the JWT. */
-  onAuthFailure(callback: (reason: string) => void): void;
+  onAuthFailure(callback: (reason: string, message?: string) => void): void;
   /** Register a callback invoked when the server admits this client's link again. */
   onAuthRestored?(callback: () => void): void;
 }
@@ -522,7 +509,7 @@ export interface BranchSelector {
 }
 
 /** A live or application-resolved frozen base underneath a branch head. */
-export type BranchViewBase =
+type BranchViewBase =
   | { kind: "current"; branch: BranchSelector }
   | { kind: "snapshot"; branch: BranchSelector; snapshot: SnapshotRef };
 
@@ -1307,6 +1294,7 @@ export class JazzClient {
 
   private registerSubscriptionRelease(handle: number, release: () => void): void {
     this.activeSubscriptionReleases.set(handle, release);
+    this.serverDemanded();
   }
 
   /**
@@ -1321,6 +1309,59 @@ export class JazzClient {
       this.transactionPreparations.size > 0 ||
       (this.runtime.uploadStatus?.().pending ?? 0) > 0
     );
+  }
+
+  /** Reads at the remote tier under way on this client (see {@link readingFromServer}). */
+  private serverReads = 0;
+  private readonly serverDemandListeners = new Set<() => void>();
+
+  /**
+   * @internal Whether work on this client needs its server now: what
+   * {@link holdsLiveWork} counts (subscriptions, open transactions, writes
+   * the server hasn't decided yet), or a read at the remote tier under way.
+   * A backend's link to a core that wakes on demand (`vercel()`) reconnects
+   * only while this holds; a backend that closes when idle stays open.
+   */
+  needsServer(): boolean {
+    return this.serverReads > 0 || this.holdsLiveWork();
+  }
+
+  /**
+   * @internal Call `listener`, synchronously, whenever work starts that
+   * needs the server: a remote read, a subscription, a transaction or a
+   * write. It runs before that work waits for the connection, so a link
+   * that went idle reconnects in time for it. Returns an unsubscribe.
+   */
+  onServerDemand(listener: () => void): () => void {
+    this.serverDemandListeners.add(listener);
+    return () => {
+      this.serverDemandListeners.delete(listener);
+    };
+  }
+
+  private serverDemanded(): void {
+    for (const listener of [...this.serverDemandListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        console.error("Jazz server demand listener failed", error);
+      }
+    }
+  }
+
+  /**
+   * @internal A read at the remote tier starts: it counts toward
+   * {@link needsServer} until the returned callback says it ended.
+   */
+  readingFromServer(): () => void {
+    this.serverReads++;
+    this.serverDemanded();
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.serverReads--;
+    };
   }
 
   private releaseSubscription(handle: number): void {
@@ -1387,8 +1428,10 @@ export class JazzClient {
     this.runtime.useSession?.(this.resolvedSession);
 
     const onAuthFailure = runtimeOptions?.onAuthFailure;
-    this.runtime.onAuthFailure((rawReason: string) => {
-      const reason = mapAuthReason(rawReason);
+    this.runtime.onAuthFailure((rawReason: string, message?: string) => {
+      // A refused sign-in mechanism reaches a native link as "disabled",
+      // named only in the server's message.
+      const reason = authFailureReasonOf(rawReason, message);
       this.handleCredentialRefusal(reason);
       onAuthFailure?.(reason);
     });
@@ -1467,6 +1510,7 @@ export class JazzClient {
         attribution,
       };
       this.transactionPreparations.set(id, state);
+      this.serverDemanded();
       state.pending = Promise.resolve().then(async () => {
         const assertCurrent = () => {
           if (this.discarded) throw new Error("Client discarded before transaction admission");
@@ -1486,6 +1530,7 @@ export class JazzClient {
     }
     const opened = this.runtime.beginTransaction(kind, id, this.writeContext(session, attribution));
     this.transactionPreparations.set(opened, { committing: false, session, attribution });
+    this.serverDemanded();
     return opened;
   }
 
@@ -1517,6 +1562,8 @@ export class JazzClient {
     txId: T,
     writer?: { session?: Session; attribution?: string },
   ): T {
+    // A committed write is on its way to the server.
+    this.serverDemanded();
     const observer = this.committedWriteObserver;
     if (!observer) return txId;
     const session = writer?.session;
@@ -1706,7 +1753,10 @@ export class JazzClient {
    * remote subscriptions as a terminal failure (#3923).
    */
   handleCredentialRefusal(reason: AuthFailureReason): void {
-    if (isRenewableAuthFailure(reason) && credentialRenewal.get(this)?.(reason) === true) return;
+    // A device account refused for want of its post-quantum key renews too:
+    // it publishes the key again and signs in with it.
+    const renewable = isRenewableAuthFailure(reason) || reason === "update_required";
+    if (renewable && credentialRenewal.get(this)?.(reason) === true) return;
     this.runtime.endCredentialWait?.();
   }
 

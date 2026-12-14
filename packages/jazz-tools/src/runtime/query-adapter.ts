@@ -973,9 +973,20 @@ export function translateQuery(
   const orderBy = toRuntimeOrderBy(builder.orderBy);
   const clientLimit = typeof builder.limit === "number" ? builder.limit : undefined;
   const clientOffset = typeof builder.offset === "number" ? builder.offset : undefined;
+  const conditions = toFlatConditions(builder.conditions, schema, builder.table);
+  const after =
+    builder.after &&
+    Object.fromEntries(
+      Object.entries(builder.after).map(([key, value]) => {
+        const type = getColumnType(schema, builder.table, key);
+        if (!type) throw new TypeError(`Unknown cursor column "${key}".`);
+        return [key, toRuntimeValue(value, type)];
+      }),
+    );
   const query = {
     table: builder.table,
-    conditions: toFlatConditions(builder.conditions, schema, builder.table),
+    conditions,
+    ...(after && { after }),
     array_subqueries: arraySubqueries,
     ...(builder.includeDeleted ? { include_deleted: true } : {}),
     ...(projectedColumns ? { select_columns: projectedColumns } : {}),

@@ -7,19 +7,18 @@ import { stageNativeFingerprints } from "./stage-native-fingerprints.mjs";
 // The native inputs every jazz-tools runtime build bundles. A fresh checkout
 // has none of them; `pnpm --filter jazz-tools build:runtime` produces whatever
 // is missing for the host it runs on.
-export const repositoryRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
-export const wasmManifestPath = "crates/jazz-wasm/pkg/.jazz-artifact-manifest.json";
-export const wasmEntryPath = "crates/jazz-wasm/pkg/jazz_wasm.js";
+const repositoryRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const wasmManifestPath = "crates/jazz-wasm/pkg/.jazz-artifact-manifest.json";
+const wasmEntryPath = "crates/jazz-wasm/pkg/jazz_wasm.js";
 // The plain build, without end-to-end encryption, for apps that declare none.
-export const wasmPlainManifestPath = "crates/jazz-wasm/plain/pkg/.jazz-artifact-manifest.json";
-export const wasmPlainEntryPath = "crates/jazz-wasm/plain/pkg/jazz_wasm_plain.js";
-export const napiPointerPath = "crates/jazz-napi/native-binding.pointer.cjs";
+const wasmPlainManifestPath = "crates/jazz-wasm/plain/pkg/.jazz-artifact-manifest.json";
+const wasmPlainEntryPath = "crates/jazz-wasm/plain/pkg/jazz_wasm_plain.js";
+const napiPointerPath = "crates/jazz-napi/native-binding.pointer.cjs";
 // CI release assembly ("Assemble npm packages") has no local build pointer: it
 // downloads every platform's binding plus their sealed manifests, and
 // stage-native-fingerprints.mjs (no flag) stages from this one.
-export const napiReleaseManifestPath =
-  "crates/jazz-napi/provenance/jazz-napi.linux-x64-gnu.manifest.json";
-export const fingerprintPaths = [
+const napiReleaseManifestPath = "crates/jazz-napi/provenance/jazz-napi.linux-x64-gnu.manifest.json";
+const fingerprintPaths = [
   "packages/jazz-tools/src/runtime/native-artifact-fingerprint-napi.ts",
   "packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts",
 ];

@@ -4,7 +4,7 @@ import fallback from "./fallback.json";
 // (see dev/benchmarks/bundle-size/README.md) and uploaded next to the benchmark timeline.
 // The docs build reads them once; if they can't be fetched it uses the copy
 // committed here, so a build never fails for want of a number.
-export const bundleSizesUrl =
+const bundleSizesUrl =
   "https://github.com/garden-co/jazz/releases/download/perf-timeline-data/bundle-sizes.json";
 
 export type BundleSizes = {
@@ -51,7 +51,7 @@ export function aboutMB(bytes: number) {
   return `about ${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} MB`;
 }
 
-export const bundleSizeTokens = {
+const bundleSizeTokens = {
   "%bundle.thin%": (s: BundleSizes) => aboutKB(s.thinClientAddedGzipBytes),
   "%bundle.wasm%": (s: BundleSizes) => aboutMB(s.wasmGzipBytes),
   "%bundle.wasmRaw%": (s: BundleSizes) => aboutMB(s.wasmRawBytes).replace(/^about /, ""),

@@ -1,4 +1,6 @@
 import { textAnchorsFrom, type TextAnchors } from "../runtime/text-anchors.js";
+import { accountAppId } from "../accounts/local-first.js";
+import { publishBeforeSignIn } from "../runtime/local-first-sign-in.js";
 import { refuseInvalidSessionConfig } from "../session/config-options.js";
 import { createHash, randomUUID } from "node:crypto";
 import { clientScope } from "../runtime/client-scope.js";
@@ -66,6 +68,7 @@ import {
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
 import { formatUuidAt } from "../runtime/hex.js";
+import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
 export type JazzClientConfig = Omit<
   BackendContextConfig,
@@ -152,7 +155,8 @@ export interface JazzClient extends SharedJazzClient {
    * who has no account yet: the main backend's `jazz.createAccountFor`
    * creates one, and an `Error` with `status: 403` for a user whose identity
    * was revoked. Any other client throws: a scoped machine already acts as
-   * its own user, and the main backend itself uses `jazz.forReqUser`.
+   * its own user, and the main backend itself uses `jazz.forReqUser`, or
+   * `jazz.forUser` with the same signature as this.
    */
   forUser(userId: string, options?: { claims?: Record<string, unknown> }): Promise<Db>;
 }
@@ -392,7 +396,7 @@ export async function createJazzClient(input: JazzClientConfig): Promise<Backend
 }
 
 /** How long a backend client's `close()` waits for its writes to reach the server. */
-export const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
+const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
 
 /**
  * A backend client's `close()`: its writes live only in this process (or
@@ -567,6 +571,20 @@ export async function openJazzSession(
       : {}),
     mintToken: (secret, audience) =>
       mintLocalFirstTokenFromSeed(authSecretSeedForMinting(secret), audience, 3600),
+    // Published once, before the first sign-in; then it signs in with it.
+    publish: (secret) =>
+      publishBeforeSignIn({
+        secret,
+        audience: clientScope(config),
+        registry,
+        appId: config.appId?.trim()
+          ? accountAppId(config.appId.trim())
+          : () =>
+              learnFounding(registry, foundingFetch).then((answer) =>
+                answer.answered ? answer.appId : undefined,
+              ),
+        fetch: foundingFetch,
+      }),
     backend: {
       async admitBackend({ backendSecret }) {
         await admitBackendSecret(
@@ -688,7 +706,7 @@ export async function openJazzSession(
       }
       let closed = false;
       const assertActive = () => {
-        if (closed) throw new Error("Backend client is closed");
+        if (closed) throw runtimeClosedError("Backend client is closed");
         getBackendAuth(account, registry);
       };
       const userSessionUrl = `${registry.slice(0, -"/accounts".length)}/backend/user-session`;
@@ -702,7 +720,9 @@ export async function openJazzSession(
           // Only a trusted machine: the main backend's own client acts for a
           // user through `jazz.forReqUser`.
           forUser: !transport
-            ? notTrusted("on the main backend, use jazz.forReqUser(request)")
+            ? notTrusted(
+                "on the main backend, use jazz.forReqUser(request) or jazz.forUser(userId)",
+              )
             : async (userId: string, options?: { claims?: Record<string, unknown> }) => {
                 assertActive();
                 // A user's reads are evaluated here, against this client's
@@ -773,7 +793,10 @@ export async function openJazzSession(
         },
         getSubscriptionStore(client),
       );
-      liveWork.set(backendClient, () => context.holdsLiveWork());
+      serverDemand.set(backendClient, {
+        needsServer: () => context.needsServer(),
+        onServerDemand: (listener) => context.onServerDemand(listener),
+      });
       sessionScopes.set(backendClient, (session, attribution) => {
         assertActive();
         return attribution
@@ -820,23 +843,37 @@ export async function openJazzSession(
 
 const sessionScopes = new WeakMap<object, (session: Session, attribution: boolean) => Db>();
 
+const serverDemand = new WeakMap<
+  object,
+  { needsServer(): boolean; onServerDemand(listener: () => void): () => void }
+>();
+
+/**
+ * Whether app work on a backend client's `Db`s needs its server now: a live
+ * subscription, an open transaction, a read at the remote tier, or a write
+ * the server hasn't decided yet. Not part of the public API.
+ */
+export function backendNeedsServer(client: JazzClient): boolean {
+  const demand = serverDemand.get(client);
+  if (!demand) throw new Error("backendNeedsServer: not a backend client");
+  return demand.needsServer();
+}
+
+/**
+ * Call `listener`, synchronously, whenever app work starts on a backend
+ * client's `Db`s that needs its server, before that work waits for the
+ * connection. Returns an unsubscribe. Not part of the public API.
+ */
+export function onBackendServerDemand(client: JazzClient, listener: () => void): () => void {
+  const demand = serverDemand.get(client);
+  if (!demand) throw new Error("onBackendServerDemand: not a backend client");
+  return demand.onServerDemand(listener);
+}
+
 /**
  * A `Db` acting as `session`, on a backend client: for an embedder that has
  * already decided who the user is (createJazz). Not part of the public API.
  */
-const liveWork = new WeakMap<object, () => boolean>();
-
-/**
- * Whether the app holds a subscription or an open transaction on a backend
- * client's `Db`s (its own, and those scoped to a session), on a backend
- * client (createJazz). Not part of the public API.
- */
-export function backendHoldsLiveWork(client: JazzClient): boolean {
-  const holds = liveWork.get(client);
-  if (!holds) throw new Error("backendHoldsLiveWork: not a backend client");
-  return holds();
-}
-
 export function backendDbForSession(client: JazzClient, session: Session): Db {
   const scope = sessionScopes.get(client);
   if (!scope) throw new Error("Session scopes require a backend account");

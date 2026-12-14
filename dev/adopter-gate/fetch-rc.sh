@@ -6,8 +6,7 @@
 # libjazz_ffi and the Kotlin jar come from the release if attached, else from that dry-run's workflow artifacts.
 . "$(dirname "$0")/lib.sh"; set -e
 # AG_NEED: what this job uses, comma-separated: npm (rc tarballs), server (jazz-tools-linux-x64), languages
-# (libjazz_ffi + Kotlin jar), rivet (release-rivet: jazz-rivet-linux-x64 and the packaged crates; workflow
-# artifacts only, a release ships none). Default all. Each CI job fetches only its own, so no job waits on a shared download.
+# (libjazz_ffi + Kotlin jar), rivet (jazz-rivet-linux-x64). Default all. Each CI job fetches only its own, so no job waits on a shared download.
 AG_NEED=${AG_NEED:-npm,server,languages,rivet}; need() { case ",$AG_NEED," in *",$1,"*) return 0;; esac; return 1; }
 R=${GITHUB_REPOSITORY:-garden-co/jazz}
 # Supply chain (#supply-chain's rule, rn-device-acceptance.yml's pattern): files imported from another run are only
@@ -88,14 +87,24 @@ if [ -n "$RUN" ]; then   # a language run for a tag: it must have built the tag'
 fi
 FETCH=$(cd "$AG/../.." && pwd)/.github/actions/fetch-release-artifacts/fetch.sh
 mkdir -p "$AG_TGZ"
-names=; need npm && names="jazz-tools-$V.tgz
+names=
+# RC tarballs live on their GitHub prerelease. Final releases publish them to npm.
+if need rivet && need npm && [[ "$V" != *-rc.* ]]; then
+  ag_retry 3 npm pack --pack-destination "$AG_TGZ" "jazz-tools@$V" "jazz-wasm@$V" "jazz-napi@$V" "@garden-co/jazz-napi-linux-x64-gnu@$V"
+elif need npm; then names="jazz-tools-$V.tgz
 jazz-wasm-$V.tgz
 jazz-napi-$V.tgz
 garden-co-jazz-napi-linux-x64-gnu-$V.tgz"
+fi
 need server && names="$names
 jazz-tools-linux-x64"
 [ -z "$names" ] || FETCH_REPO=$R FETCH_TAG=$TAG FETCH_DEST=$AG_TGZ FETCH_NAMES="$names" bash "$FETCH"
 echo "$V" > "$AG_TGZ/VERSION"; cd "$AG_TGZ"
+if need rivet; then
+  ag_retry 3 gh release download "$TAG" -R "$R" --clobber -p jazz-rivet-linux-x64 -p jazz-rivet-linux-x64.sha256
+  sha256sum jazz-rivet-linux-x64 | cmp - jazz-rivet-linux-x64.sha256
+  chmod +x jazz-rivet-linux-x64
+fi
 if ! need languages; then :
 elif gh release view "$TAG" -R "$R" --json assets -q '.assets[].name' | grep -qx "libjazz_ffi-linux-x86_64.tar.gz"; then
   FETCH_REPO=$R FETCH_TAG=$TAG FETCH_DEST=$AG_TGZ FETCH_NAMES="libjazz_ffi-linux-x86_64.tar.gz

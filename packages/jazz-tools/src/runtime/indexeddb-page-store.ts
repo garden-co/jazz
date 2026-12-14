@@ -36,7 +36,7 @@ export const INDEXEDDB_BROWSER_RUNTIME_OWNER_KEY = "browser-runtime-owner";
  * liveness; this record fences a stale realm's later clean release.
  */
 export const INDEXEDDB_BROWSER_WORKER_EPOCH_KEY = "browser-worker-epoch-v1";
-export const INDEXEDDB_BROWSER_WORKER_EPOCH_FORMAT = "jazz-browser-worker-epoch-v1";
+const INDEXEDDB_BROWSER_WORKER_EPOCH_FORMAT = "jazz-browser-worker-epoch-v1";
 /**
  * The immutable NodeUuid for this physical browser replica.
  *
@@ -47,16 +47,16 @@ export const INDEXEDDB_BROWSER_WORKER_EPOCH_FORMAT = "jazz-browser-worker-epoch-
 export const INDEXEDDB_REPLICA_NODE_KEY = "replica-node-v1";
 export const INDEXEDDB_REPLICA_NODE_BYTES = 16;
 /** Durable worker-owned pool for browser foreground TxId node leases. */
-export const INDEXEDDB_FOREGROUND_NODE_LEASES_KEY = "foreground-node-leases-v1";
-export const INDEXEDDB_FOREGROUND_NODE_LEASES_FORMAT = "jazz-foreground-node-leases-v1";
+const INDEXEDDB_FOREGROUND_NODE_LEASES_KEY = "foreground-node-leases-v1";
+const INDEXEDDB_FOREGROUND_NODE_LEASES_FORMAT = "jazz-foreground-node-leases-v1";
 const MAX_TX_TIME = (1n << 64n) - 1n;
 const CURRENT_METADATA_KEY = "current";
 const MIN_PAGE_SIZE = 1024;
 const MAX_PAGE_SIZE = 0x8000_0000;
 export const INDEXEDDB_BTREE_PAGE_SIZE = 16 * 1024;
-export const INDEXEDDB_STORAGE_EPOCH = 1;
-export const INDEXEDDB_PAGE_CHECKSUM = "xxh3-64-le";
-export const INDEXEDDB_PAGE_FORMAT_MAGIC = "IDBTREE\0";
+const INDEXEDDB_STORAGE_EPOCH = 1;
+const INDEXEDDB_PAGE_CHECKSUM = "xxh3-64-le";
+const INDEXEDDB_PAGE_FORMAT_MAGIC = "IDBTREE\0";
 
 /**
  * The closed Jazz storage profile carried by a browser durable root: the
@@ -66,7 +66,7 @@ export const INDEXEDDB_PAGE_FORMAT_MAGIC = "IDBTREE\0";
  * declares other codec families and fails manifest admission with an
  * `UnsupportedStorageCodecsError` before anything in it is read or changed.
  */
-export const JAZZ_EPOCH_1_STORAGE_CODEC_IDS = ["jazz.sqlite-storage.v1"] as const;
+const JAZZ_EPOCH_1_STORAGE_CODEC_IDS = ["jazz.sqlite-storage.v1"] as const;
 
 /**
  * The entire browser physical-open contract. Keep this exact shape pinned:

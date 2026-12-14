@@ -1,6 +1,7 @@
 import type { Db, DbConfig } from "../../runtime/db.js";
 import { resolveDefaultPersistentDbName, resolvePersistentDbBaseName } from "../../runtime/db.js";
 import { clientScope } from "../../runtime/client-scope.js";
+import { authorTokenFor } from "../../runtime/local-first-sign-in.js";
 import {
   ANONYMOUS_JWT_ISSUER,
   internalSessionFromVerifiedReservedJwtPayload,
@@ -69,6 +70,11 @@ function buildOverlayDbConfig(
     serverUrl: config.serverUrl,
     env: config.env,
     jwtToken: config.jwtToken,
+    // A composite token's Ed25519 copy lives in this realm only; the
+    // overlay's runtime opens with it, as the host's does.
+    ...(authorTokenFor(config.jwtToken) !== config.jwtToken
+      ? { authorToken: authorTokenFor(config.jwtToken) }
+      : {}),
     // `persistent` selects the SharedWorker connection so this client joins
     // the host's IndexedDB-backed runtime. Pass the original logical base so
     // the usual app/environment/auth derivation yields that exact same root.

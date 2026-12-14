@@ -81,6 +81,8 @@ mod e2ee_text_merge_schema;
 mod e2ee_text_merge_serializable;
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
+#[path = "../encryption_stage.rs"]
+mod encryption_stage;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]
@@ -109,6 +111,10 @@ mod frozen_reference_column;
 mod gather_policy_double_ref;
 #[path = "../held_rows.rs"]
 mod held_rows;
+#[path = "../history_permissions.rs"]
+mod history_permissions;
+#[path = "../history_policy_encoding.rs"]
+mod history_policy_encoding;
 #[path = "../history_reads.rs"]
 mod history_reads;
 #[path = "../history_truncation.rs"]
@@ -231,6 +237,8 @@ mod reopened_admitted_versions;
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../row_erasure.rs"]
+mod row_erasure;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]

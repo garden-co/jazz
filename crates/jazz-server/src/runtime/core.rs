@@ -143,6 +143,9 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
                 app,
                 initial,
                 registry_tables,
+                // A Durable Object's core is never opened in its backend's
+                // process, so it has no configured stage.
+                None,
                 |config| match chunk_store {
                     Some(store) => config.with_chunk_store(store).with_host_chunk_io(),
                     None => config,
@@ -162,6 +165,18 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
     /// name; false, and nothing installed, without one.
     pub fn install_account_registry(&mut self) -> bool {
         self.owner.install_registry()
+    }
+
+    /// Serve the core's clients under `settings` from now on: the stage it
+    /// tells, and whether clients that cannot read the stage are refused.
+    /// The next tick sends the stage to each session that negotiated it and
+    /// ends the sessions it no longer admits.
+    pub fn set_encryption_settings(
+        &mut self,
+        settings: crate::portable::encryption_settings::EncryptionSettings,
+    ) {
+        self.owner.set_encryption_settings(settings);
+        self.tick_wanted = true;
     }
 
     /// Whether the app's schema has Jazz's E2EE system tables; an error
@@ -262,6 +277,16 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
             .owner
             .open_session(session, served_as, claims, bundle, output, egress);
         self.settle(session, opened)
+    }
+
+    /// Refuses a sync link that negotiated `features` when the app's
+    /// encryption settings refuse older clients. A session open when they
+    /// start to, or restored after, ends at the next tick.
+    pub fn admit_encryption_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), SessionOpenError> {
+        self.owner.admit_encryption_features(features)
     }
 
     /// The wire features `session`'s link negotiated, before its first

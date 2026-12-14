@@ -402,7 +402,11 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
           body,
           signal: AbortSignal.timeout(120000),
         });
-        const json = await res.json().catch(() => ({}));
+        // A body that isn't JSON (a proxy's page in front of a stopped
+        // Sandbox) is kept as text, so an error says what answered.
+        const text = await res.text().catch(() => "");
+        let json;
+        try { json = JSON.parse(text); } catch { json = { status: res.status, body: text.slice(0, 500) }; }
         // 4xx: the successor refused it; sending it again won't help.
         if (res.status >= 400 && res.status < 500) return { status: res.status, json };
         if (res.ok) return { status: res.status, json };
@@ -497,7 +501,7 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
       const body = st.wal.sent === 0 ? Buffer.concat([headBuf, buf.subarray(0, scan.end)]) : buf.subarray(0, scan.end);
       const off = st.wal.sent;
       const r = await request("POST", "/handover/wal?off=" + off + "&generation=" + h.generation, body);
-      if (r.status !== 200) throw new Error("the successor refused WAL bytes at " + off + ": " + JSON.stringify(r.json));
+      if (r.status !== 200) throw new Error("the successor refused WAL bytes at " + off + ": HTTP " + r.status + " " + JSON.stringify(r.json));
       st.wal.sent = (off === 0 ? WAL_HEADER : off) + scan.end;
       st.wal.frames += scan.frames;
       st.wal.checksum = scan.checksum;
@@ -509,7 +513,11 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
       await followWal();
       await new Promise((r) => setTimeout(r, 100));
     }
-  })();
+  })().catch((error) => {
+    // The WAL copy can't go on (the successor refused it, or went away):
+    // say why in the status the backend reads, not only in a crash.
+    fail(String((error && error.message) || error));
+  });
 
   // The database file, in parallel chunks.
   const offsets = [];
@@ -563,7 +571,7 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
     wal: { generation: st.wal.generation, bytes: st.wal.sent, frames: st.wal.frames, checksum: st.wal.checksum },
   };
   const done = await request("POST", "/handover/finish", JSON.stringify(manifest));
-  if (done.status !== 200) throw new Error("the successor did not verify the copy: " + JSON.stringify(done.json));
+  if (done.status !== 200) throw new Error("the successor did not verify the copy: HTTP " + done.status + " " + JSON.stringify(done.json));
   st.state = "finished";
   clearInterval(beat);
   save();

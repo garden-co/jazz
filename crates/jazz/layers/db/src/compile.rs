@@ -11,18 +11,19 @@ use crate::db::sync::Rank;
 use crate::ids::{AuthorSubject, RowUuid};
 use crate::options::Error;
 use crate::query::{
-    ArraySubquery, ArraySubqueryRequirement, JoinTarget, Operand, OrderDirection, Predicate, Query,
-    RecursionBound, RelationCmpOp, RelationColumnRef, RelationExpr, RelationKeyRef,
-    RelationPredicate, RelationProjectExpr, RelationRowIdRef, RelationValueRef,
+    ArraySubquery, ArraySubqueryRequirement, JoinTarget, Operand, OrderBy, OrderDirection,
+    Predicate, Query, RecursionBound, RelationCmpOp, RelationColumnRef, RelationExpr,
+    RelationKeyRef, RelationPredicate, RelationProjectExpr, RelationRowIdRef, RelationValueRef,
 };
 use crate::records::{Value, ValueType};
-use crate::tools::{CmpOp, Operation, PolicyExpr, PolicyValue};
+use crate::tools::{CmpOp, HistoryPolicy, Operation, PolicyExpr, PolicyValue};
 
 use crate::values::{
     STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, claim_as, claims_as,
     query_error, quote, to_sql, unsupported, unwrap_nullable_type,
 };
 
+mod cursor;
 mod history;
 
 /// Inherits chains with no explicit bound unroll this deep.
@@ -46,26 +47,26 @@ fn refuse_removed_auth_mode(path: &[String], values: &[crate::tools::Value]) -> 
 #[derive(Clone, Debug, Default)]
 pub struct Session {
     /// The internal authority capability: no policies apply.
-    pub system: bool,
-    pub issuer: Option<String>,
-    pub subject: Option<String>,
-    pub account: Option<uuid::Uuid>,
+    pub(crate) system: bool,
+    pub(crate) issuer: Option<String>,
+    pub(crate) subject: Option<String>,
+    pub(crate) account: Option<uuid::Uuid>,
     /// Post-admission claims, keyed as `Db::set_identity_claims` receives them.
-    pub claims: BTreeMap<String, Value>,
+    pub(crate) claims: BTreeMap<String, Value>,
     /// Set when compilation read any session value: the SQL is then
     /// specific to this identity and cannot be shared across identities.
-    pub used: std::cell::Cell<bool>,
+    pub(crate) used: std::cell::Cell<bool>,
 }
 
 impl Session {
-    pub fn system() -> Self {
+    pub(crate) fn system() -> Self {
         Self {
             system: true,
             ..Self::default()
         }
     }
 
-    pub fn for_author(author: AuthorSubject, claims: BTreeMap<String, Value>) -> Self {
+    pub(crate) fn for_author(author: AuthorSubject, claims: BTreeMap<String, Value>) -> Self {
         if author == AuthorSubject::SYSTEM {
             return Self {
                 claims,
@@ -85,7 +86,7 @@ impl Session {
 
     /// `session.<path>` as a value, or `None` when the session has none
     /// (or holds an explicit null there).
-    pub fn resolve(&self, path: &[String]) -> Option<Value> {
+    pub(crate) fn resolve(&self, path: &[String]) -> Option<Value> {
         self.resolve_raw(path).and_then(unwrap_nullable)
     }
 
@@ -121,7 +122,7 @@ impl Session {
     /// `session.<path> IS NULL`: an explicit null. A missing claim path is
     /// not null (it is absent); a missing user part is. `session.identity`
     /// is null exactly when the session has no login.
-    pub fn is_null(&self, path: &[String]) -> bool {
+    fn is_null(&self, path: &[String]) -> bool {
         if let [identity] = path
             && identity == "identity"
         {
@@ -136,7 +137,7 @@ impl Session {
 
     /// `session.<path> IS NOT NULL`: present and not null. `session.identity`
     /// is set exactly when the session has a login.
-    pub fn is_not_null(&self, path: &[String]) -> bool {
+    fn is_not_null(&self, path: &[String]) -> bool {
         if let [identity] = path
             && identity == "identity"
         {
@@ -146,7 +147,7 @@ impl Session {
         self.resolve(path).is_some()
     }
 
-    pub fn claim(&self, key: &str) -> Option<Value> {
+    fn claim(&self, key: &str) -> Option<Value> {
         self.used.set(true);
         unwrap_nullable(self.claims.get(key)?.clone())
     }
@@ -234,35 +235,35 @@ struct LargeColumn {
 }
 
 /// SQL text plus its positional parameters.
-pub struct Ctx<'a> {
-    pub schema: &'a Schema,
+pub(crate) struct Ctx<'a> {
+    schema: &'a Schema,
     /// `Some` applies read policies as this session (unless it is system).
-    pub policy: Option<&'a Session>,
+    policy: Option<&'a Session>,
     /// Supplies `Operand::Claim` values.
-    pub claims: &'a Session,
-    pub binding: &'a BTreeMap<String, Value>,
-    pub params: Vec<Sql>,
+    claims: &'a Session,
+    binding: &'a BTreeMap<String, Value>,
+    pub(crate) params: Vec<Sql>,
     /// Every table the compiled SQL reads: the invalidation dependencies.
-    pub tables: BTreeSet<String>,
+    pub(crate) tables: BTreeSet<String>,
     /// Whether `_jazz_withheld` exists: a branch view over a base masks
     /// base rows its markers name too.
-    pub withheld: bool,
+    withheld: bool,
     /// The branch view every branched table is read through.
-    pub view: Option<View>,
+    view: Option<View>,
     /// An as-of cut every table is read through.
-    pub cut: Option<Cut>,
+    cut: Option<Cut>,
     /// The cut is a replica's last server seq: the read leaves out its
     /// pending local versions (which history reads do anyway).
-    pub settled_only: bool,
+    settled_only: bool,
     /// The authority's node, whose own commits history reads name by their
     /// seq; `None` on a replica, which lists only versions whose
     /// transaction it knows.
-    pub history_origin: Option<[u8; 16]>,
+    history_origin: Option<[u8; 16]>,
     /// How many of a write check's grounded rows (see [`Cut::overlay`])
     /// the compiled SQL reads, summed over every table reference.
-    pub overlaid_rows: usize,
+    pub(crate) overlaid_rows: usize,
     /// The stored tables a write check reads through its cut's overlay.
-    pub overlay_tables: BTreeSet<String>,
+    pub(crate) overlay_tables: BTreeSet<String>,
     /// A relation policy keyed only by the row id runs once for the whole
     /// statement, as an `IN` list (`exists_rel`): set for reads not
     /// narrowed to listed rows. A per-row `EXISTS` costs every row its own
@@ -280,6 +281,20 @@ pub struct Ctx<'a> {
     /// refused rather than followed (it could recurse without end). A
     /// deployment refuses such a policy first (`check_deployable_policies`).
     in_inherits_from: bool,
+    /// Compiling a history rule (SPEC 7.6) for the version at this alias:
+    /// [`PolicyExpr::SelfRead`] and [`PolicyExpr::AtVersion`] are allowed
+    /// only then.
+    history_version: Option<String>,
+    /// Compiling a `past` condition ([`PolicyExpr::AtVersion`]): the
+    /// cut's position is this SQL expression of the version, not a bound
+    /// value (see [`Ctx::at_version`]).
+    cut_seq_sql: Option<String>,
+    /// Compiling a `past` condition: no other may nest in it.
+    in_past: bool,
+    /// Compiling a policy or a superseded version's history gate (see
+    /// [`Ctx::superseded_gate`]): the rows its conditions read are
+    /// evidence, not gated by a history rule.
+    in_history_gate: bool,
     /// Pins of the root row's columns: `(column SQL, placeholder)` for each
     /// top-level `column IS literal` filter of a plain read (see
     /// [`Ctx::pinned_term`]). Recorded while `capture_pins` is set.
@@ -289,7 +304,7 @@ pub struct Ctx<'a> {
     pinning: bool,
     /// Whether a plain read pins its root policy at all (off for the
     /// differential tests' reference compile).
-    pub hoist_pins: bool,
+    hoist_pins: bool,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -300,20 +315,47 @@ pub struct Ctx<'a> {
 /// writers' pending versions can share a position.
 #[derive(Clone, Debug, Default)]
 pub struct Cut {
-    pub seq: Pos,
-    pub own: Rank,
-    pub extra: Vec<Rank>,
+    pub(crate) seq: Pos,
+    pub(crate) own: Rank,
+    pub(crate) extra: Vec<Rank>,
     /// Every unsettled version is in the cut too: a live query reading as
     /// of its subscription's settled position still shows this replica's
     /// own pending writes, which no server position covers.
-    pub unsettled: bool,
+    pub(crate) unsettled: bool,
     /// A write check's evidence (SPEC 7, WITH CHECK): which of the
     /// versions at `own` are overlaid. `None` overlays them all.
-    pub overlay: Option<Overlay>,
+    pub(crate) overlay: Option<Overlay>,
     /// A write check's unit's fresh inserts, by stored table: the rows
     /// [`PolicyExpr::InsertedByThisTransaction`] holds for. Empty outside a
     /// write check.
-    pub inserted: std::sync::Arc<InsertedRows>,
+    pub(crate) inserted: std::sync::Arc<UnitInserts>,
+    /// The cut reads a result as it was served at `seq` (a resumed read's
+    /// prior result), not the past: the versions current then were read
+    /// live, so no history rule gates them ([`Ctx::read_policy`]).
+    pub(crate) prior_result: bool,
+}
+
+/// A write check's unit's fresh inserts: those its batch staged before it,
+/// shared with the batch rather than copied, and the checked write's own.
+/// Kept apart so a stage costs the same however many inserts came before it.
+/// Outside a write check both are empty, and `staged` allocates nothing.
+#[derive(Clone, Debug, Default)]
+pub struct UnitInserts {
+    pub(crate) staged: Option<std::sync::Arc<InsertedRows>>,
+    pub(crate) own: InsertedRows,
+}
+
+impl UnitInserts {
+    /// The unit's fresh inserts into stored table `stored`.
+    fn rows(&self, stored: &str) -> BTreeSet<&([u8; 16], Vec<u8>)> {
+        self.staged
+            .as_ref()
+            .and_then(|staged| staged.get(stored))
+            .into_iter()
+            .chain(self.own.get(stored))
+            .flatten()
+            .collect()
+    }
 }
 
 /// A unit's fresh inserts, by stored table: each row by its id and branch
@@ -336,7 +378,7 @@ pub enum Overlay {
 }
 
 impl Cut {
-    pub fn at(seq: Pos) -> Self {
+    pub(crate) fn at(seq: Pos) -> Self {
         Self {
             seq,
             ..Self::default()
@@ -345,7 +387,7 @@ impl Cut {
 
     /// Whether version `at` is in the cut. A version whose writer is not
     /// known matches a named one by position alone.
-    pub fn sees(&self, at: Rank) -> bool {
+    pub(crate) fn sees(&self, at: Rank) -> bool {
         let named = |v: &Rank| v.0 == at.0 && (v.1.is_none() || at.1.is_none() || v.1 == at.1);
         at.0 <= self.seq
             || named(&self.own)
@@ -358,25 +400,25 @@ impl Cut {
 /// frozen at `base_cut`.
 #[derive(Clone, Debug)]
 pub struct View {
-    pub head: crate::protocol::BranchSelector,
-    pub base: Option<crate::protocol::BranchSelector>,
-    pub base_cut: Option<Cut>,
+    pub(crate) head: crate::protocol::BranchSelector,
+    pub(crate) base: Option<crate::protocol::BranchSelector>,
+    pub(crate) base_cut: Option<Cut>,
 }
 
-/// How to read one cell of one row ([`Ctx::compile_cell`]).
+/// How to read one cell of one row.
 #[derive(Clone, Debug)]
 pub struct CellRead {
-    pub sql: String,
-    pub params: Vec<Sql>,
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Sql>,
     /// The parameter holding the row's id.
-    pub id_param: usize,
-    pub ty: ValueType,
-    pub tags: Option<crate::values::ColumnTags>,
+    pub(crate) id_param: usize,
+    pub(crate) ty: ValueType,
+    pub(crate) tags: Option<crate::values::ColumnTags>,
 }
 
 /// The most columns a batched relation statement returns: Durable Object
 /// SQLite's `SQLITE_LIMIT_COLUMN` (see `durable_object_limits.rs`).
-pub(crate) const BATCH_COLUMNS_MAX: usize = 100;
+const BATCH_COLUMNS_MAX: usize = 100;
 
 /// Whose children [`Ctx::children`] reads: one parent's, or a batch's.
 enum Parents<'p> {
@@ -387,29 +429,29 @@ enum Parents<'p> {
 /// A compiled root query.
 #[derive(Clone)]
 pub struct Compiled {
-    pub sql: String,
-    pub params: Vec<Sql>,
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Sql>,
     /// Each projected cell: its name, its type and, for an enum column, the
     /// tags it holds.
-    pub projection: Vec<Projected>,
-    pub tables: BTreeSet<String>,
+    pub(crate) projection: Vec<Projected>,
+    pub(crate) tables: BTreeSet<String>,
     /// Rows are aggregate groups: column 0 is the group key, hashed to an id.
-    pub aggregate: bool,
+    pub(crate) aggregate: bool,
     /// Joined source row ids each row carries after its root's id, seq and
     /// deletion flag (a flat join's occurrence; 0 otherwise).
-    pub joined: usize,
+    pub(crate) joined: usize,
     /// Each row carries its root's version (a history read's
     /// `$transactionId`) after its id, seq and deletion flag, as a flat
     /// join does: a history row's occurrence is its version.
-    pub versioned: bool,
+    pub(crate) versioned: bool,
     /// Rows are union rows: column 3 is the arm's label.
-    pub union: bool,
+    pub(crate) union: bool,
     /// Each row carries its version's writer (`_writer`) after its projected
     /// cells: two writers' pending versions of a row can share a position.
-    pub writer: bool,
+    pub(crate) writer: bool,
     /// The part each projected column is read in, if only a part
     /// (SPEC 19.12); empty when none is.
-    pub partial: Vec<Option<crate::query::Part>>,
+    pub(crate) partial: Vec<Option<crate::query::Part>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -437,7 +479,7 @@ fn hoist_pins() -> bool {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(
+    pub(crate) fn new(
         schema: &'a Schema,
         policy: Option<&'a Session>,
         claims: &'a Session,
@@ -461,6 +503,10 @@ impl<'a> Ctx<'a> {
             next_alias: 0,
             namespace: None,
             in_inherits_from: false,
+            history_version: None,
+            cut_seq_sql: None,
+            in_past: false,
+            in_history_gate: false,
             unknown_identities: 0,
             pins: Vec::new(),
             capture_pins: false,
@@ -469,29 +515,29 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    pub fn with_namespace(mut self, namespace: Option<[u8; 16]>) -> Self {
+    pub(crate) fn with_namespace(mut self, namespace: Option<[u8; 16]>) -> Self {
         self.namespace = namespace;
         self
     }
 
-    pub fn with_history_origin(mut self, origin: Option<[u8; 16]>) -> Self {
+    pub(crate) fn with_history_origin(mut self, origin: Option<[u8; 16]>) -> Self {
         self.history_origin = origin;
         self
     }
 
-    pub fn with_view(mut self, view: Option<View>) -> Self {
+    pub(crate) fn with_view(mut self, view: Option<View>) -> Self {
         self.view = view;
         self
     }
 
-    pub fn with_withheld(mut self, withheld: bool) -> Self {
+    pub(crate) fn with_withheld(mut self, withheld: bool) -> Self {
         self.withheld = withheld;
         self
     }
 
     /// Read as of `cut`. Without one, `settled_only` leaves out a replica's
     /// pending local versions, reading as of its last server seq.
-    pub fn with_cut(mut self, cut: Option<Cut>, settled_only: bool) -> Self {
+    pub(crate) fn with_cut(mut self, cut: Option<Cut>, settled_only: bool) -> Self {
         match cut {
             Some(cut) => self.cut = Some(cut),
             None if settled_only => {
@@ -516,7 +562,10 @@ impl<'a> Ctx<'a> {
         let Some(cut) = cut else {
             return name;
         };
-        let seq = self.bind(Sql::Integer(cut.seq.t()));
+        let seq = match &self.cut_seq_sql {
+            Some(seq) => seq.clone(),
+            None => self.bind(Sql::Integer(cut.seq.t())),
+        };
         let history = quote(&format!("{}__h", table.stored));
         // A named version: at its position, and for a pending one by its
         // writer too (`_writer`), in the current table or in history.
@@ -695,6 +744,27 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 let base = self.bind(Sql::Blob(table.selector_key(&base)?));
+                // A frozen base (or a read of the past) can reach a base
+                // version a later one superseded: history, gated by the
+                // table's history rule here, where `m` still has the base's
+                // branch (SPEC 7.6, "Reads of the past").
+                let past_base = view.base_cut.is_some()
+                    || self
+                        .cut
+                        .as_ref()
+                        .is_some_and(|cut| cut.seq != Pos::SETTLED && !cut.prior_result);
+                let history_gate = match self.policy {
+                    Some(session) if past_base && !session.system && !self.in_history_gate => {
+                        match self.superseded_gate(table, "m", session)? {
+                            Some(gate) => {
+                                let next = self.next_accepted_version(table, "m");
+                                format!(" AND ({next} IS NULL OR {gate})")
+                            }
+                            None => String::new(),
+                        }
+                    }
+                    _ => String::new(),
+                };
                 let base_cut = view.base_cut.clone().or_else(|| self.cut.clone());
                 let base_rows = self.rows_at(table, &columns, base_cut);
                 let head_rows = self.rows(table, &columns);
@@ -712,7 +782,7 @@ impl<'a> Ctx<'a> {
                 format!(
                     "(SELECT {columns} FROM {rows} WHERE _branch = {head} UNION ALL SELECT {inherited} \
                      FROM {base_rows} AS m WHERE m._branch = {base} AND NOT EXISTS (SELECT 1 FROM {head_rows} AS x \
-                     WHERE x.id = m.id AND x._branch = {head}){withheld})"
+                     WHERE x.id = m.id AND x._branch = {head}){withheld}{history_gate})"
                 )
             }
         })
@@ -948,7 +1018,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    pub fn compile_query(
+    pub(crate) fn compile_query(
         mut self,
         query: &Query,
         include_deleted: bool,
@@ -1001,7 +1071,7 @@ impl<'a> Ctx<'a> {
             ));
         }
         self.pinning = self.hoist_pins;
-        let (table, projection, wheres) = self.root_rows(query, include_deleted)?;
+        let (table, projection, mut wheres) = self.root_rows(query, include_deleted)?;
         let alias = "t";
         if let Some(aggregate) = &query.aggregate {
             if !query.array_subqueries.is_empty() || query.select.is_some() {
@@ -1012,7 +1082,38 @@ impl<'a> Ctx<'a> {
             let from = self.source(table)?;
             return self.compile_aggregate(query, aggregate, table, &from, alias, &wheres);
         }
-        let order = self.order_sql(table, alias, &query.order_by)?;
+        let mut terms = row_order_terms(table, alias, &query.order_by, RowSource::Current)?;
+        if let Some(cursor) = &query.after {
+            if table.branch_by.is_empty()
+                && let Some(id) = terms
+                    .iter()
+                    .position(|term| matches!(term.key, OrderKey::Column("id")))
+            {
+                terms.truncate(id + 1);
+            }
+            let columns: BTreeSet<_> = query.cursor_columns(&table.branch_by).collect();
+            terms.retain(|term| match term.key {
+                OrderKey::Column(name) => columns.contains(name),
+                _ => true,
+            });
+            if let Some(part) = query
+                .partial
+                .iter()
+                .find(|part| columns.contains(part.column.as_str()))
+            {
+                return Err(unsupported(format!(
+                    "cursor pagination with a partial selection of `{}`",
+                    part.column
+                )));
+            }
+            let ranges = self.cursor_ranges(table, &terms, cursor)?;
+            if ranges.len() == 1 {
+                wheres.extend(ranges);
+            } else {
+                return self.compile_cursor_ranges(query, table, projection, wheres, terms, ranges);
+            }
+        }
+        let order = order_clause(&terms);
         let columns = projection
             .iter()
             .map(|(name, ..)| Ok(format!(", {}", column_sql(table, alias, name)?)))
@@ -1162,7 +1263,7 @@ impl<'a> Ctx<'a> {
                 .map(|(i, (name, ..))| Ok(format!(", {} AS c{i}", column_sql(table, alias, name)?)))
                 .collect::<Result<String, Error>>()?;
             let label = self.bind(Sql::Text(label.as_bytes().to_vec()));
-            keys = self.order_terms(table, alias, &plan.order_by)?;
+            keys = sql_order_terms(table, alias, explicit_order(&plan.order_by))?;
             let keys_sql: String = keys
                 .iter()
                 .enumerate()
@@ -1177,7 +1278,12 @@ impl<'a> Ctx<'a> {
             );
             // An arm's own window applies before the union.
             if arm.limit.is_some() || arm.offset != 0 {
-                let order = self.order_sql(table, alias, &arm.order_by)?;
+                let order = order_clause(&row_order_terms(
+                    table,
+                    alias,
+                    &arm.order_by,
+                    RowSource::Current,
+                )?);
                 let limit = self.bind(Sql::Integer(arm.limit.map_or(-1, |l| l as i64)));
                 let offset = self.bind(Sql::Integer(arm.offset as i64));
                 body = format!(
@@ -1194,7 +1300,7 @@ impl<'a> Ctx<'a> {
         let mut order: Vec<String> = keys
             .iter()
             .enumerate()
-            .map(|(i, key)| format!("k{i} {}", key.direction))
+            .map(|(i, key)| format!("k{i} {}", key.sql_direction()))
             .collect();
         order.push(format!("id {tie}"));
         order.push(format!("_arm {tie}"));
@@ -1605,7 +1711,7 @@ impl<'a> Ctx<'a> {
     /// filters and order, its joins (hop seeds) and their nested joins, every
     /// union arm and the union's order, history reads (against their source
     /// table), and every relation.
-    pub fn validate_prepared(mut self, query: &Query) -> Result<(), Error> {
+    pub(crate) fn validate_prepared(mut self, query: &Query) -> Result<(), Error> {
         self.validate_rules(query)
     }
 
@@ -1698,7 +1804,7 @@ impl<'a> Ctx<'a> {
         for filter in &array.filters {
             self.predicate(filter, child, "c")?;
         }
-        self.order_terms(child, "c", &array.order_by)?;
+        sql_order_terms(child, "c", explicit_order(&array.order_by))?;
         check_operators(child, &array.filters, &array.order_by)?;
         for nested in &array.nested_arrays {
             self.check_array(child, nested)?;
@@ -1712,7 +1818,7 @@ impl<'a> Ctx<'a> {
     /// reads as SQL `NULL`). Only that parameter depends on `parent`, so
     /// another parent of the same shape (scalar, or an array of references)
     /// reuses the SQL with it rebound.
-    pub fn compile_children(
+    pub(crate) fn compile_children(
         self,
         array: &ArraySubquery,
         parent: &Value,
@@ -1743,7 +1849,7 @@ impl<'a> Ctx<'a> {
     /// branch view or a cut: the per-parent statement reaches each
     /// parent's page through the view, where the batched one would read
     /// the view whole for every parent.
-    pub fn compile_children_batch(
+    pub(crate) fn compile_children_batch(
         self,
         array: &ArraySubquery,
         elements: bool,
@@ -1812,7 +1918,12 @@ impl<'a> Ctx<'a> {
         if let Some(session) = self.policy {
             wheres.push(self.read_policy(child, alias, session)?);
         }
-        let order = self.order_sql(child, alias, &array.order_by)?;
+        let order = order_clause(&row_order_terms(
+            child,
+            alias,
+            &array.order_by,
+            RowSource::Current,
+        )?);
         let columns = projection
             .iter()
             .map(|(name, ..)| column_sql(child, alias, name))
@@ -1941,7 +2052,7 @@ impl<'a> Ctx<'a> {
     /// reads one: through the same view and cut, with no policy or
     /// deletion filter. Each row is (id, cell). Returns the index of the
     /// parameter holding `ids`, the only one that depends on them.
-    pub fn compile_cells(
+    pub(crate) fn compile_cells(
         mut self,
         table: &str,
         column: &str,
@@ -1973,7 +2084,7 @@ impl<'a> Ctx<'a> {
     /// One cell of row `id` of `table`, read through the same view and cut
     /// as the rows it came from: a relation's parent value. Only the bound
     /// `id` (at [`CellRead::id_param`]) depends on the row.
-    pub fn compile_cell(
+    pub(crate) fn compile_cell(
         mut self,
         table: &str,
         column: &str,
@@ -2216,7 +2327,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    pub fn predicate(
+    fn predicate(
         &mut self,
         predicate: &Predicate,
         table: &Table,
@@ -2377,17 +2488,167 @@ impl<'a> Ctx<'a> {
 
     // ---- policies -------------------------------------------------------
 
-    /// The SELECT policy of `table` at `alias`, as `session`.
-    pub fn read_policy(
+    /// The SELECT policy of `table` at `alias`, as `session`. A read as
+    /// of a past position (a snapshot, or a pinned one) can reach a version
+    /// a later one has superseded: that version is history, so it is also
+    /// gated by the table's history rule (SPEC 7.6), as `history.<table>`
+    /// is. A frozen base's versions are gated where the view reads them
+    /// ([`Ctx::source`]).
+    fn read_policy(
         &mut self,
         table: &Table,
         alias: &str,
         session: &Session,
     ) -> Result<String, Error> {
-        self.operation_policy(table, Operation::Select, alias, session)
+        let read = self.operation_policy(table, Operation::Select, alias, session)?;
+        let past = self
+            .cut
+            .as_ref()
+            .is_some_and(|cut| cut.seq != Pos::SETTLED && !cut.prior_result);
+        if session.system || !past || self.in_history_gate {
+            return Ok(read);
+        }
+        let Some(gate) = self.superseded_gate(table, alias, session)? else {
+            return Ok(read);
+        };
+        let next = self.next_accepted_version(table, alias);
+        Ok(format!("({read} AND ({next} IS NULL OR {gate}))"))
     }
 
-    pub fn operation_policy(
+    /// The history rule of `table` for a superseded version at `version`,
+    /// evaluated on its row as it stands now (`now` over current state,
+    /// whatever the read's cut): `None` when every version passes.
+    fn superseded_gate(
+        &mut self,
+        table: &Table,
+        version: &str,
+        session: &Session,
+    ) -> Result<Option<String>, Error> {
+        let rule = &self
+            .schema
+            .policy_schema()
+            .by_stored(&table.stored)
+            .unwrap_or(table)
+            .policies
+            .history;
+        match rule {
+            HistoryPolicy::All => return Ok(None),
+            HistoryPolicy::None => return Ok(Some("0".to_owned())),
+            HistoryPolicy::Omitted | HistoryPolicy::Rule(_) => {}
+        }
+        let current = self.alias("hc");
+        let name = quote(&table.stored);
+        let cut = self.cut.take();
+        let settled_only = std::mem::replace(&mut self.settled_only, false);
+        let in_gate = std::mem::replace(&mut self.in_history_gate, true);
+        let rule = self.history_policy(table, &current, version, session);
+        self.cut = cut;
+        self.settled_only = settled_only;
+        self.in_history_gate = in_gate;
+        Ok(Some(format!(
+            "EXISTS (SELECT 1 FROM {name} AS {current} WHERE {current}.id = {version}.id \
+             AND {current}._branch = {version}._branch AND {})",
+            rule?
+        )))
+    }
+
+    /// The position of the next accepted version of the row version at
+    /// `version` in its branch (in the current table or its history), or
+    /// NULL while none follows it.
+    fn next_accepted_version(&mut self, table: &Table, version: &str) -> String {
+        let name = quote(&table.stored);
+        let history = quote(&format!("{}__h", table.stored));
+        let settled = self.bind(Sql::Integer(Pos::SETTLED.t()));
+        let later = |source: &str| {
+            format!(
+                "(SELECT MIN(n._clock) FROM {source} AS n WHERE n.id = {version}.id \
+                 AND n._branch = {version}._branch AND n._clock > {version}._clock \
+                 AND n._clock <= {settled})"
+            )
+        };
+        let (current, superseded) = (later(&name), later(&history));
+        format!("COALESCE(MIN({current}, {superseded}), {current}, {superseded})")
+    }
+
+    /// The history rule of `table` (SPEC 7.6) for the version at
+    /// `version`, whose current row is at `alias`, as `session`: `1` when
+    /// every version passes. An omitted rule is
+    /// `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
+    pub(crate) fn history_policy(
+        &mut self,
+        table: &Table,
+        alias: &str,
+        version: &str,
+        session: &Session,
+    ) -> Result<String, Error> {
+        if session.system {
+            return Ok("1".to_owned());
+        }
+        self.under_policy_schema(table, |ctx, table| match &table.policies.history {
+            HistoryPolicy::None => Ok("0".to_owned()),
+            HistoryPolicy::All => Ok("1".to_owned()),
+            HistoryPolicy::Omitted => {
+                let rule = HistoryPolicy::current_and_historical_access();
+                let outer = ctx.history_version.replace(version.to_owned());
+                let compiled =
+                    ctx.policy_expr(&rule, table, alias, None, session, DEFAULT_INHERITS_DEPTH);
+                ctx.history_version = outer;
+                compiled
+            }
+            HistoryPolicy::Rule(rule) => {
+                let outer = ctx.history_version.replace(version.to_owned());
+                let compiled =
+                    ctx.policy_expr(rule, table, alias, None, session, DEFAULT_INHERITS_DEPTH);
+                ctx.history_version = outer;
+                compiled
+            }
+        })
+    }
+
+    /// `expr` held for the version being listed (at `history_version`)
+    /// at an end of the span it was current over (SPEC 7.6, 19.9): its
+    /// own position; the last position before the next accepted version
+    /// of its row in its branch; or, while it has none, now. At each end
+    /// the row is the version itself and every other row is read as of
+    /// that position. That position replaces any cut's, a frozen branch
+    /// base's included: history over a branch base is refused for now
+    /// (`history_source`), and supporting it means reading the base as of
+    /// the earlier of the two.
+    fn at_version(
+        &mut self,
+        expr: &PolicyExpr,
+        table: &Table,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let version = self
+            .history_version
+            .clone()
+            .expect("past is compiled in a history rule");
+        let next = self.next_accepted_version(table, &version);
+        let at = |ctx: &mut Self, seq: Option<String>| -> Result<String, Error> {
+            let cut = std::mem::replace(&mut ctx.cut, seq.as_ref().map(|_| Cut::default()));
+            let settled_only = std::mem::replace(&mut ctx.settled_only, false);
+            let cut_seq = std::mem::replace(&mut ctx.cut_seq_sql, seq);
+            ctx.in_past = true;
+            let compiled = ctx.policy_expr(expr, table, &version, outer, session, depth);
+            ctx.in_past = false;
+            ctx.cut = cut;
+            ctx.settled_only = settled_only;
+            ctx.cut_seq_sql = cut_seq;
+            compiled
+        };
+        let own = at(self, Some(format!("{version}._clock")))?;
+        let last = at(self, Some(format!("({next}) - 1")))?;
+        let now = at(self, None)?;
+        Ok(format!(
+            "(COALESCE({own}, 0) OR ({next} IS NOT NULL AND COALESCE({last}, 0)) \
+             OR ({next} IS NULL AND COALESCE({now}, 0)))"
+        ))
+    }
+
+    pub(crate) fn operation_policy(
         &mut self,
         table: &Table,
         operation: Operation,
@@ -2426,7 +2687,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// A specific policy clause (e.g. UPDATE's WITH CHECK) at `alias`.
-    pub fn policy_clause(
+    pub(crate) fn policy_clause(
         &mut self,
         policy: Option<&PolicyExpr>,
         table: &Table,
@@ -2484,7 +2745,26 @@ impl<'a> Ctx<'a> {
         self.present(identity)
     }
 
+    /// A policy's conditions read rows as evidence, never shipped to the
+    /// reader, so no history rule gates them (SPEC 7.6, "Reads of the
+    /// past"): a frozen base judges a row by the evidence at its cut, as a
+    /// snapshot read does.
     fn policy_expr(
+        &mut self,
+        policy: &PolicyExpr,
+        table: &Table,
+        alias: &str,
+        outer: Option<(&Table, &str)>,
+        session: &Session,
+        depth: usize,
+    ) -> Result<String, Error> {
+        let gated = std::mem::replace(&mut self.in_history_gate, true);
+        let compiled = self.policy_expr_body(policy, table, alias, outer, session, depth);
+        self.in_history_gate = gated;
+        compiled
+    }
+
+    fn policy_expr_body(
         &mut self,
         policy: &PolicyExpr,
         table: &Table,
@@ -2499,6 +2779,28 @@ impl<'a> Ctx<'a> {
         Ok(match policy {
             PolicyExpr::True => "1".to_owned(),
             PolicyExpr::False => "0".to_owned(),
+            // `hasCurrentAccess()`: this table's read policy, on the row
+            // the rule is evaluated on.
+            PolicyExpr::SelfRead if self.history_version.is_some() => {
+                match table.policy(Operation::Select) {
+                    None => "0".to_owned(),
+                    Some(read) => recurse(self, read)?,
+                }
+            }
+            PolicyExpr::AtVersion(inner) if self.history_version.is_some() => {
+                if self.in_past {
+                    return Err(query_error(
+                        "a readHistory rule cannot nest past or hasHistoricalAccess() inside past",
+                    ));
+                }
+                self.at_version(inner, table, outer, session, depth)?
+            }
+            PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => {
+                return Err(query_error(
+                    "hasCurrentAccess(), hasHistoricalAccess(), now and past are only \
+                     allowed in a readHistory rule",
+                ));
+            }
             PolicyExpr::And(parts) => {
                 let parts = parts
                     .iter()
@@ -2779,8 +3081,8 @@ impl<'a> Ctx<'a> {
             // not yet evidence.
             PolicyExpr::InsertedByThisTransaction => {
                 match (outer, self.cut.as_ref().map(|cut| cut.inserted.clone())) {
-                    (Some(_), Some(inserted)) => match inserted.get(&table.stored) {
-                        Some(rows) if !rows.is_empty() => {
+                    (Some(_), Some(inserted)) => match inserted.rows(&table.stored) {
+                        rows if !rows.is_empty() => {
                             let rows = if rows.len() > BOUND_LIST_MAX {
                                 let pairs: Vec<serde_json::Value> = rows
                                     .iter()
@@ -4080,7 +4382,7 @@ fn chain(parts: &[String], op: &str) -> String {
 /// Lists longer than this bind as one JSON array read by `json_each`, not
 /// a parameter per value: Durable Object SQLite caps a statement at 100
 /// bound parameters.
-pub(crate) const BOUND_LIST_MAX: usize = 16;
+const BOUND_LIST_MAX: usize = 16;
 
 /// A `SELECT` of `values` from the JSON array bound at `mark`, and that
 /// array; `None` when the values have no exact shared JSON form (reals, or
@@ -4676,65 +4978,6 @@ impl Ctx<'_> {
         }
         format!("({} AND {})", guards.join(" AND "), instr(l, r))
     }
-
-    /// `ORDER BY` keys. Ties break by row id in the last key's direction,
-    /// so a declared index (which ends in `id`) supplies the whole order in
-    /// one scan, in either direction, with no sort step.
-    fn order_sql(
-        &mut self,
-        table: &Table,
-        alias: &str,
-        order: &[crate::query::OrderBy],
-    ) -> Result<String, Error> {
-        let mut keys: Vec<String> = self
-            .order_terms(table, alias, order)?
-            .into_iter()
-            .map(|key| format!("{} {}", key.sql, key.direction))
-            .collect();
-        // Ties break by row id, unless the order already ends with it (a
-        // second `id` key orders nothing, and makes SQLite sort more).
-        if order.last().is_none_or(|key| key.column != "id") {
-            let tie = match order.last().map(|key| key.direction) {
-                Some(OrderDirection::Desc) => "DESC",
-                _ => "ASC",
-            };
-            keys.push(format!("{alias}.id {tie}"));
-        }
-        Ok(keys.join(", "))
-    }
-
-    /// Each order key's SQL and direction. A large-capable column orders by
-    /// its cell: SQLite puts a chunked cell (an INTEGER) after NULL and
-    /// before every inline value, so values over the inline threshold sort
-    /// first ascending, among themselves in no meaningful order
-    /// (SPEC 19.5).
-    fn order_terms(
-        &mut self,
-        table: &Table,
-        alias: &str,
-        order: &[crate::query::OrderBy],
-    ) -> Result<Vec<OrderTerm>, Error> {
-        let mut terms = Vec::with_capacity(order.len());
-        for key in order {
-            let direction = match key.direction {
-                OrderDirection::Asc => "ASC",
-                OrderDirection::Desc => "DESC",
-            };
-            if crate::values::author_record(&key.column).is_some() {
-                return Err(unsupported(format!(
-                    "ordering by the author record `{}` (order by its parts)",
-                    key.column
-                )));
-            }
-            let mut sql = column_sql(table, alias, &key.column)?;
-            // An enum column orders by the query schema's declaration order.
-            if let Some(rank) = table.column(&key.column).and_then(|c| c.rank_sql(&sql)) {
-                sql = rank;
-            }
-            terms.push(OrderTerm { sql, direction });
-        }
-        Ok(terms)
-    }
 }
 
 /// Whether a filter `column IS literal` may pin `column` for the root's
@@ -4768,10 +5011,120 @@ fn pinnable(table: &Table, column: &str) -> bool {
         )
 }
 
-/// One order key: its SQL and its direction.
-struct OrderTerm {
+#[derive(Clone, Copy)]
+pub(crate) enum OrderKey<'q> {
+    Column(&'q str),
+    Clock,
+    Branch,
+}
+
+struct OrderTerm<'q> {
+    key: OrderKey<'q>,
     sql: String,
-    direction: &'static str,
+    direction: OrderDirection,
+}
+
+impl OrderTerm<'_> {
+    fn sql_direction(&self) -> &'static str {
+        match self.direction {
+            OrderDirection::Asc => "ASC",
+            OrderDirection::Desc => "DESC",
+        }
+    }
+}
+
+enum RowSource {
+    Current,
+    History,
+}
+
+fn explicit_order(order: &[OrderBy]) -> impl Iterator<Item = (OrderKey<'_>, OrderDirection)> {
+    order
+        .iter()
+        .map(|key| (OrderKey::Column(key.column.as_str()), key.direction))
+}
+
+/// Keep the first explicit ID.
+/// All implicit keys follow the last requested direction (ascending by default).
+fn row_order<'q>(
+    table: &Table,
+    order: &'q [OrderBy],
+    source: RowSource,
+) -> Vec<(OrderKey<'q>, OrderDirection)> {
+    let direction = order
+        .last()
+        .map_or(OrderDirection::Asc, |key| key.direction);
+    let mut keys = Vec::new();
+    let mut has_id = false;
+    for (key, direction) in explicit_order(order) {
+        if matches!(key, OrderKey::Column("id")) {
+            if has_id {
+                continue;
+            }
+            has_id = true;
+        }
+        keys.push((key, direction));
+    }
+    if !has_id {
+        keys.push((OrderKey::Column("id"), direction));
+    }
+    if matches!(source, RowSource::History) {
+        keys.push((OrderKey::Clock, direction));
+    }
+    if !table.branch_by.is_empty() {
+        keys.push((OrderKey::Branch, direction));
+    }
+    keys
+}
+
+fn row_order_terms<'q>(
+    table: &Table,
+    alias: &str,
+    order: &'q [OrderBy],
+    source: RowSource,
+) -> Result<Vec<OrderTerm<'q>>, Error> {
+    sql_order_terms(table, alias, row_order(table, order, source))
+}
+
+fn sql_order_terms<'q>(
+    table: &Table,
+    alias: &str,
+    keys: impl IntoIterator<Item = (OrderKey<'q>, OrderDirection)>,
+) -> Result<Vec<OrderTerm<'q>>, Error> {
+    keys.into_iter()
+        .map(|(key, direction)| {
+            let sql = match key {
+                OrderKey::Column(column) => {
+                    if crate::values::author_record(column).is_some() {
+                        return Err(unsupported(format!(
+                            "ordering by the author record `{column}` (order by its parts)"
+                        )));
+                    }
+                    let sql = column_sql(table, alias, column)?;
+                    // Enums sort in schema declaration order.
+                    table
+                        .column(column)
+                        .and_then(|c| c.rank_sql(&sql))
+                        .unwrap_or(sql)
+                }
+                OrderKey::Clock => format!("{alias}._clock"),
+                OrderKey::Branch => format!("{alias}._branch"),
+            };
+            Ok(OrderTerm {
+                key,
+                sql,
+                direction,
+            })
+        })
+        .collect()
+}
+
+fn order_clause(terms: &[OrderTerm<'_>]) -> String {
+    terms
+        .iter()
+        .map(|term| format!("{} {}", term.sql, term.sql_direction()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn is_id(operand: &Operand) -> bool {
@@ -4791,7 +5144,7 @@ fn whole_key(table: &Table, alias: &str, sql: String) -> String {
 }
 
 /// A public schema value (policy literals, defaults) as a storage value.
-pub(crate) fn public_value(value: &crate::tools::Value) -> Result<Value, Error> {
+fn public_value(value: &crate::tools::Value) -> Result<Value, Error> {
     use crate::tools::Value as P;
     Ok(match value {
         P::Integer(v) => Value::I32(*v),

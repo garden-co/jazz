@@ -1,7 +1,7 @@
 import type { Db, StreamingValueSource } from "jazz-tools";
 import { app } from "../jazz.generated.js";
 
-export type Role = "user" | "assistant" | "tool";
+type Role = "user" | "assistant" | "tool";
 
 export type TranscriptTurn = {
   id: string;
@@ -209,10 +209,6 @@ export class DeterministicMusicAgent {
     });
     return this.store.transcript(conversationId);
   }
-}
-
-export async function* chunks(parts: readonly string[]): AsyncIterable<string> {
-  for (const part of parts) yield part;
 }
 
 /** Deterministic in-memory E2E store; it models materialization and ranges. */
