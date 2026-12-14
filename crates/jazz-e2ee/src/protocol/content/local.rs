@@ -16,7 +16,12 @@
 //!                    activeDevice?, signature }
 //! held chain:      { format: "jazz-e2ee-held-chain-v1", binding, rootId,
 //!                    depth: "<decimal>", prefix, positions: ["<decimal>" …],
-//!                    mechanisms: [ { id, version } … ], signature }
+//!                    mechanisms: [ { id, version } … ],
+//!                    stage: { current, earlier: [ { stage, until } … ] },
+//!                    signature }
+//! stage:           { name: "accept" } | { name: "unpublished-only", from }
+//!                  | { name: "refuse", unpublishedFrom, from }, cuts as
+//!                    "<decimal>"
 //! ```
 //!
 //! Every value is canonical JSON, bytes as arrays; a decoder rebuilds the
