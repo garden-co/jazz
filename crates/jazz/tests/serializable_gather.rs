@@ -1,0 +1,286 @@
+//! Serializable gathers that walk through a row the transaction staged: a
+//! staged row can link the gather to an existing row that the snapshot's
+//! answer never listed (nothing led to it at the snapshot). The read
+//! inside the transaction still reaches that row, as it would on the
+//! authority with the staged write applied, from a direct client and from
+//! a tab through its worker.
+
+use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
+
+use crate::common::duplex_transport;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use duplex_transport::duplex;
+use jazz::db::{Db, DbConfig, DbIdentity, RemoteLinkHint, block_on};
+use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::query::{Gather, Query, col, eq, lit};
+use jazz::records::Value;
+use jazz::schema::JazzSchema;
+use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
+use jazz::tx::DurabilityTier;
+
+use common::{allow_all_policies, compile_schema};
+
+const MAX_TURNS: usize = 200;
+const WORKER: u8 = 0x70;
+const DIRECT: u8 = 0x60;
+
+fn schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("teams")
+                    .column("name", ColumnType::Text)
+                    .nullable_fk_column("parent_id", "teams")
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("audit")
+                    .column("note", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
+fn author(node: u8) -> AuthorSubject {
+    AuthorSubject::for_test_bytes([node; 16])
+}
+
+fn open(node: u8, author: AuthorSubject) -> Db {
+    block_on(Db::open(DbConfig::new(
+        schema(),
+        DbIdentity {
+            node: NodeUuid::from_bytes([node; 16]),
+            author,
+        },
+    )))
+    .unwrap()
+}
+
+fn team_id(n: u8) -> RowUuid {
+    RowUuid::from_bytes([0x7e, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+}
+
+fn team_cells(name: &str, parent: Option<RowUuid>) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("name".to_owned(), Value::String(name.to_owned())),
+        (
+            "parent_id".to_owned(),
+            parent.map_or(Value::Nullable(None), |p| Value::Uuid(p.0)),
+        ),
+    ])
+}
+
+/// Teams named `seed`, and all their ancestors.
+fn with_ancestors(seed: &str) -> Query {
+    Query::from("teams")
+        .filter(eq(col("name"), lit(seed)))
+        .gather(
+            Gather::from("teams")
+                .where_current("id")
+                .hop_to("parent_id")
+                .max_depth(10),
+        )
+}
+
+fn names(rows: &[jazz::db::CurrentRow]) -> Vec<String> {
+    let mut names: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.cells().find_map(|(name, value)| match (name, value) {
+                ("name", Some(Value::String(s))) => Some(s.clone()),
+                _ => None,
+            })
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The authority, one worker with a tab (connected as its worker's
+/// identity), and a client connected to the authority directly.
+struct Net {
+    core: Db,
+    worker: Db,
+    tab: Db,
+    direct: Db,
+}
+
+impl Net {
+    fn new() -> Self {
+        let core = open(0xc0, AuthorSubject::SYSTEM);
+        let worker = open(WORKER, author(WORKER));
+        block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+        let (client_side, server_side) = duplex();
+        block_on(worker.connect_upstream(client_side));
+        core.accept_subscriber(server_side, author(WORKER)).unwrap();
+        let direct = open(DIRECT, author(DIRECT));
+        let (client_side, server_side) = duplex();
+        block_on(direct.connect_upstream(client_side));
+        core.accept_subscriber(server_side, author(DIRECT)).unwrap();
+        let tab = open(WORKER + 1, author(WORKER));
+        block_on(tab.set_non_durable_client());
+        block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+        let (client_side, server_side) = duplex();
+        block_on(tab.connect_upstream(client_side));
+        worker
+            .accept_subscriber(server_side, author(WORKER))
+            .unwrap();
+        Net {
+            core,
+            worker,
+            tab,
+            direct,
+        }
+    }
+
+    fn pump(&self) {
+        block_on(self.tab.tick()).unwrap();
+        block_on(self.worker.tick()).unwrap();
+        block_on(self.direct.tick()).unwrap();
+        block_on(self.core.tick()).unwrap();
+        block_on(self.direct.tick()).unwrap();
+        block_on(self.worker.tick()).unwrap();
+        block_on(self.tab.tick()).unwrap();
+    }
+
+    fn drive<T>(&self, future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..MAX_TURNS {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+            self.pump();
+        }
+        panic!("operation did not complete within {MAX_TURNS} turns");
+    }
+
+    /// An existing team at the authority, settled before any snapshot.
+    fn seed_team(&self, n: u8, name: &str, parent: Option<u8>) {
+        block_on(self.core.insert(
+            "teams",
+            team_cells(name, parent.map(team_id)),
+            jazz::db::InsertOptions {
+                row_id: Some(team_id(n)),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        self.pump();
+    }
+
+    fn rename_team(&self, n: u8, name: &str) {
+        block_on(self.core.update(
+            "teams",
+            team_id(n),
+            BTreeMap::from([("name".to_owned(), Value::String(name.to_owned()))]),
+            Default::default(),
+        ))
+        .unwrap();
+        self.pump();
+    }
+
+    /// Begin a serializable transaction on `db` whose snapshot is pinned
+    /// by an unrelated read.
+    fn begin_pinned(&self, db: &Db) -> OpenTransactionId {
+        let open = OpenTransactionId::new();
+        block_on(db.begin_serializable(open)).unwrap();
+        let audit = db.prepare_query(&Query::from("audit")).unwrap();
+        self.drive(db.tx_ref(open).all_prepared(&audit)).unwrap();
+        open
+    }
+
+    /// In a transaction on `db`, stage team `leaf` under the existing team
+    /// `parent`, then read `leaf` with its ancestors.
+    fn stage_leaf_and_read(&self, db: &Db, open: OpenTransactionId, parent: u8) -> Vec<String> {
+        self.drive(db.tx_ref(open).insert(
+            "teams",
+            team_cells("leaf", Some(team_id(parent))),
+            jazz::db::InsertOptions {
+                row_id: Some(team_id(0x10)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let query = db.prepare_query(&with_ancestors("leaf")).unwrap();
+        names(&self.drive(db.tx_ref(open).all_prepared(&query)).unwrap())
+    }
+
+    fn finish(&self, db: &Db, open: OpenTransactionId) -> Result<(), jazz::db::Error> {
+        let receipt = self.drive(db.commit_serializable_handle(open))?;
+        self.drive(db.wait_for_transaction(receipt.0, DurabilityTier::Global))
+            .map(drop)
+    }
+}
+
+/// alice stages `leaf` under the existing team `x` and reads `leaf` with
+/// its ancestors: at the snapshot no `leaf` led to `x`, so the answer
+/// never listed `x` or its parent `root`, and alice's replica holds
+/// neither, yet the walk through the staged row reaches both.
+///
+/// ```
+/// core: root ◄── x ─────── snapshot ─────────────────────────────────────
+/// alice:          begin ── stage leaf→x ── read leaf+ancestors ⇒ {leaf, x, root}
+/// ```
+fn reads_an_unlisted_ancestor_through_a_staged_row(alice: impl Fn(&Net) -> &Db) {
+    let net = Net::new();
+    net.seed_team(2, "root", None);
+    net.seed_team(1, "x", Some(2));
+    let alice = alice(&net);
+    let open = net.begin_pinned(alice);
+    assert_eq!(
+        net.stage_leaf_and_read(alice, open, 1),
+        ["leaf", "root", "x"]
+    );
+    net.finish(alice, open).expect("nothing changed x");
+}
+
+#[test]
+fn a_clients_gather_reaches_an_unlisted_row_through_a_staged_row() {
+    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.direct);
+}
+
+#[test]
+fn a_tabs_gather_reaches_an_unlisted_row_through_a_staged_row() {
+    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.tab);
+}
+
+/// The row reached through the staged row is part of the read: bob renames
+/// `x` after alice read it, so alice's commit would rest on a version she
+/// did not read, and conflicts.
+///
+/// ```
+/// alice: begin ── stage leaf→x ── read ⇒ {leaf, x} ─────────── commit ✗
+/// bob:                                            rename x ──►
+/// ```
+fn a_change_to_the_reached_row_conflicts(alice: impl Fn(&Net) -> &Db) {
+    let net = Net::new();
+    net.seed_team(1, "x", None);
+    let alice = alice(&net);
+    let open = net.begin_pinned(alice);
+    assert_eq!(net.stage_leaf_and_read(alice, open, 1), ["leaf", "x"]);
+    net.rename_team(1, "x2");
+    let result = net.finish(alice, open);
+    assert!(
+        result.is_err(),
+        "alice's commit rests on a version of x she did not read"
+    );
+}
+
+#[test]
+fn a_clients_commit_conflicts_when_the_reached_row_changes() {
+    a_change_to_the_reached_row_conflicts(|net| &net.direct);
+}
+
+#[test]
+fn a_tabs_commit_conflicts_when_the_reached_row_changes() {
+    a_change_to_the_reached_row_conflicts(|net| &net.tab);
+}

@@ -251,6 +251,8 @@ mod schema_activation;
 mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
+#[path = "../serializable_gather.rs"]
+mod serializable_gather;
 #[path = "../serializable_relay.rs"]
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
