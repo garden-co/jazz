@@ -1987,9 +1987,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 retry_challenge_at = None;
                 recheck_at = None;
             }
-            if approval.is_none()
-                && retry_challenge_at.is_none_or(|at| web_time::Instant::now() >= at)
-            {
+            if approval.is_none() && retry_challenge_at.is_none_or(|at| client.shared.now() >= at) {
                 retry_challenge_at = None;
                 this.set_stage("watching for approval");
                 let opened = Box::pin(client.watch_approval(&db)).await;
@@ -2005,9 +2003,9 @@ async fn main_loop(this: Rc<Encryption>) {
                     Ok(watch) => {
                         approval = Some(watch);
                         recheck_backoff = APPROVAL_RECHECK_FIRST;
-                        recheck_at = Some(web_time::Instant::now() + recheck_backoff);
+                        recheck_at = Some(client.shared.now() + recheck_backoff);
                     }
-                    Err(_) => retry_challenge_at = Some(web_time::Instant::now() + APPROVAL_RETRY),
+                    Err(_) => retry_challenge_at = Some(client.shared.now() + APPROVAL_RETRY),
                 }
             }
             if let Some((_, [challenges, proved])) = approval.as_mut() {
@@ -2025,7 +2023,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 let challenges_closed = challenges_closed
                     || (this.approval_watch_fault.get() == Some(ApprovalWatchFault::Closed)
                         && this.approval_watch_fault.take().is_some());
-                let now = web_time::Instant::now();
+                let now = client.shared.now();
                 let woke = account_changed || !changed.is_empty() || !proved_changed.is_empty();
                 if woke {
                     // Evidence moved: look again soon after, in case the
@@ -2080,14 +2078,14 @@ async fn main_loop(this: Rc<Encryption>) {
                         Ok(false) => noticed = false,
                         Ok(true) => {}
                         Err(_) => {
-                            retry_challenge_at = Some(web_time::Instant::now() + APPROVAL_RETRY);
+                            retry_challenge_at = Some(client.shared.now() + APPROVAL_RETRY);
                         }
                     }
                 }
                 if challenges_closed || proofs_closed {
                     approval = None;
                     recheck_at = None;
-                    retry_challenge_at = Some(web_time::Instant::now() + APPROVAL_RETRY);
+                    retry_challenge_at = Some(client.shared.now() + APPROVAL_RETRY);
                 }
             }
         } else {

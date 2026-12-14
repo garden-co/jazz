@@ -2031,6 +2031,90 @@ fn approval_watch_recovery(fault: ApprovalWatchFault) {
     });
 }
 
+/// Contract: an approval watch that failed to open is opened again once
+/// its retry wait (2 s) has passed on the runtime clock, and not before: a
+/// challenge made meanwhile reaches the device only on the reopened watch.
+/// The clock is held and stepped, never slept.
+///
+/// ```text
+/// second's runtime: approval watch ✗ ──► retry in 2 s
+/// first ──challenge second──► authority
+/// clock + 1.9 s: watch still closed, no report
+/// clock + 0.2 s: watch reopened ──► "challenged"
+/// ```
+#[test]
+fn an_approval_watch_that_failed_to_open_is_retried_on_the_runtime_clock() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        assert_eq!(first.status(&server, &[]), AccountStatus::Active);
+        let second = device(&server, alice, memory(), 2, &settings);
+        let requester = second.id();
+        let db = Rc::new(second.db);
+        let client = Rc::new(second.client);
+        // The retry waits on the runtime clock, held from here.
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        runtime.fail_approval_watch_once(ApprovalWatchFault::Install);
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "awaiting-approval" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+        let both = [&first.db, db.as_ref()];
+        drive(
+            &server,
+            &both,
+            first.client.challenge_device(&first.db, &requester),
+        )
+        .unwrap();
+        let challenged = || {
+            runtime
+                .take_reports()
+                .iter()
+                .any(|report| report == r#"{"type":"challenged"}"#)
+        };
+        let turn = || {
+            runtime.drive();
+            block_on(first.db.tick()).unwrap();
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        };
+
+        client.advance_settle_clock(std::time::Duration::from_millis(1_900));
+        for _ in 0..200 {
+            turn();
+            assert!(!challenged(), "the watch stays closed until its retry");
+        }
+        client.advance_settle_clock(std::time::Duration::from_millis(200));
+        let mut reported = false;
+        for _ in 0..200 {
+            turn();
+            if challenged() {
+                reported = true;
+                break;
+            }
+        }
+        assert!(reported, "the reopened watch reports the challenge");
+        runtime.stop();
+    });
+}
+
 /// Alice's second device waits for approval, offline, with the rest of a
 /// rotation whose retry time passed while it was offline (nothing serves
 /// it until reconnect). That past time must not hide the approval watch's
@@ -6044,9 +6128,6 @@ fn a_challenge_check_due_while_offline_waits_for_the_connection() {
         );
 
         deliver_offline_behind(&runtime, &db).unwrap_err();
-        // Still offline, the check's retry (after 2 s) comes due: it waits
-        // for the connection instead of starting.
-        std::thread::sleep(std::time::Duration::from_millis(2_500));
         for _ in 0..50 {
             runtime.drive();
             block_on(db.tick()).unwrap();
