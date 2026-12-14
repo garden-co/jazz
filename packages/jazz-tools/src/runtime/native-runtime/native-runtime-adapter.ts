@@ -751,6 +751,8 @@ type ServerConnectionAttempt = {
   transport: Transport | null;
   retirement: Promise<void> | null;
   admission: Promise<Transport> | null;
+  /** The attempt ended because its socket dropped, not on anything the server said. */
+  socketDropped: boolean;
 };
 
 /**
@@ -3742,6 +3744,7 @@ export class NativeRuntimeAdapter implements Runtime {
         this.serverTransportError && !this.linkStatus?.outagePublished
           ? { kind: "fatal" as const, message: error.message }
           : upstreamLinkFailure(error, attempt.carrier.hasNegotiated);
+      if (!attempt.finished) attempt.socketDropped = isSocketDropWireError(error);
       this.endLinkAttempt(attempt, new Error(error.message), failure);
     };
     const carrier = new WebSocketCarrier({
@@ -3795,6 +3798,7 @@ export class NativeRuntimeAdapter implements Runtime {
       transport: null,
       retirement: null,
       admission: null,
+      socketDropped: false,
     };
     this.serverConnectionAttempt = attempt;
     this.serverCarrier = carrier;
@@ -4649,8 +4653,16 @@ export class NativeRuntimeAdapter implements Runtime {
           continue;
         }
         // A first attempt the server is not ready for yet is retried; the
-        // read follows it like any other first attempt.
-        if (this.linkStatus?.phase === "connecting" && this.serverCarrierPromise !== null) {
+        // read follows it like any other first attempt. So does one whose
+        // socket dropped before the server said anything, as a process frozen
+        // while connecting sees at its thaw: the link retries it at once. A
+        // published outage rejects the read at the top of the loop; a stop
+        // or a refused credential settles the pending connection.
+        const phase = this.linkStatus?.phase;
+        if (
+          this.serverCarrierPromise !== null &&
+          (phase === "connecting" || (phase === "backoff" && attempt?.socketDropped))
+        ) {
           continue;
         }
         throw terminal;
