@@ -1256,35 +1256,6 @@ impl AccountWatch {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    //! Unit test of which publication errors stop the post-quantum upgrade
-    //! for a run: the integration harness cannot make a commit fail with a
-    //! storage or network error between the read and the publication.
-    use super::*;
-
-    /// Contract: only the core rejecting the write stops the upgrade; a
-    /// conflict or a storage, network or protocol failure is retried by a
-    /// later read.
-    #[test]
-    fn only_a_rejected_write_refuses_post_quantum_keys() {
-        let error = |code| jazz::db::Error::new(code, "test");
-        assert!(refuses_post_quantum(&error(ErrorCode::WriteRejected)));
-        for code in [
-            ErrorCode::TransactionConflict,
-            ErrorCode::Storage,
-            ErrorCode::Protocol,
-            ErrorCode::Backpressure,
-            ErrorCode::NotObserved,
-        ] {
-            assert!(!refuses_post_quantum(&error(code)), "{code:?}");
-        }
-        let mut conflict = error(ErrorCode::WriteRejected);
-        conflict.reason = Some(jazz::db::Reason::SerializationConflict);
-        assert!(!refuses_post_quantum(&conflict));
-    }
-}
-
 /// The stage `db`'s core last sent (§2.13), `None` before it has, with the
 /// stricter stages it was lowered from, oldest first. The core's cut is the
 /// newest position it had accepted when the stage began, and the rule
@@ -1324,4 +1295,33 @@ fn core_stage(
             .collect()
     });
     (stages.map(|stages| keys(stages.current)), earlier)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit test of which publication errors stop the post-quantum upgrade
+    //! for a run: the integration harness cannot make a commit fail with a
+    //! storage or network error between the read and the publication.
+    use super::*;
+
+    /// Contract: only the core rejecting the write stops the upgrade; a
+    /// conflict or a storage, network or protocol failure is retried by a
+    /// later read.
+    #[test]
+    fn only_a_rejected_write_refuses_post_quantum_keys() {
+        let error = |code| jazz::db::Error::new(code, "test");
+        assert!(refuses_post_quantum(&error(ErrorCode::WriteRejected)));
+        for code in [
+            ErrorCode::TransactionConflict,
+            ErrorCode::Storage,
+            ErrorCode::Protocol,
+            ErrorCode::Backpressure,
+            ErrorCode::NotObserved,
+        ] {
+            assert!(!refuses_post_quantum(&error(code)), "{code:?}");
+        }
+        let mut conflict = error(ErrorCode::WriteRejected);
+        conflict.reason = Some(jazz::db::Reason::SerializationConflict);
+        assert!(!refuses_post_quantum(&conflict));
+    }
 }
