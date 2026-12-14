@@ -521,11 +521,19 @@ fn on_system_policies_1_the_account_reports_that_its_key_cannot_move() {
     }
     assert_eq!(count(&server, "__e2ee_account_successors"), 0);
     assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
-    assert!(laptop.published(&laptop.id()), "its device keys still count");
+    assert!(
+        laptop.published(&laptop.id()),
+        "its device keys still count"
+    );
     let reports = reports.borrow();
     let needs: Vec<_> = reports
         .iter()
-        .filter(|report| matches!(report, Report::PostQuantumRotationNeedsSystemPolicies { .. }))
+        .filter(|report| {
+            matches!(
+                report,
+                Report::PostQuantumRotationNeedsSystemPolicies { .. }
+            )
+        })
         .collect();
     assert_eq!(
         needs,
@@ -811,7 +819,13 @@ fn a_key_row_that_does_not_count_does_not_stop_a_device_publishing() {
     let server = current_core_on(&rotating(EncryptionSettings::default()));
     let alice = account(0xc7);
     let store = MemoryStore::new();
-    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, rotating(classical_only()));
+    let old = Device::open(
+        &server,
+        alice,
+        Rc::new(store.clone()),
+        1,
+        rotating(classical_only()),
+    );
     assert_eq!(old.status(&server, &[]), AccountStatus::Active);
     let id = old.id();
     let row = std::collections::BTreeMap::from([
@@ -1116,7 +1130,11 @@ fn a_frozen_device_is_rotated_out_and_enrols_again() {
         pump(&server, &device.db);
         device
     };
-    let laptop = open(MemoryStore::new(), 1, rotating(EncryptionSettings::default()));
+    let laptop = open(
+        MemoryStore::new(),
+        1,
+        rotating(EncryptionSettings::default()),
+    );
     assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
     let desk_store = MemoryStore::new();
     let old_desk = open(desk_store.clone(), 2, rotating(classical_only()));

@@ -1309,31 +1309,35 @@ pub fn derive_e2ee_policies(
             eq("accountId", me()),
             created_by_me(),
             own_request("signerId"),
-            PolicyExpr::Or(vec![
-                PolicyExpr::And(vec![
-                    literal("action", Value::Text("remove-device".to_owned())),
-                    own_request("removedDeviceId"),
-                ]),
-                PolicyExpr::And(vec![
-                    literal("action", Value::Text("retire-recovery-root".to_owned())),
-                    PolicyExpr::IsNull {
-                        column: "removedDeviceId".to_owned(),
-                    },
-                ]),
-            ]
-            .into_iter()
-            // From version 2, a new epoch with no target, delivered to
-            // post-quantum keys (protocol §2.13). Version 1 is the first
-            // release's and allows only the two actions above.
-            .chain((settings.system_policies >= ROTATE_KEYS_SYSTEM_POLICIES).then(|| {
-                PolicyExpr::And(vec![
-                    literal("action", Value::Text("rotate-keys".to_owned())),
-                    PolicyExpr::IsNull {
-                        column: "removedDeviceId".to_owned(),
-                    },
-                ])
-            }))
-            .collect()),
+            PolicyExpr::Or(
+                vec![
+                    PolicyExpr::And(vec![
+                        literal("action", Value::Text("remove-device".to_owned())),
+                        own_request("removedDeviceId"),
+                    ]),
+                    PolicyExpr::And(vec![
+                        literal("action", Value::Text("retire-recovery-root".to_owned())),
+                        PolicyExpr::IsNull {
+                            column: "removedDeviceId".to_owned(),
+                        },
+                    ]),
+                ]
+                .into_iter()
+                // From version 2, a new epoch with no target, delivered to
+                // post-quantum keys (protocol §2.13). Version 1 is the first
+                // release's and allows only the two actions above.
+                .chain(
+                    (settings.system_policies >= ROTATE_KEYS_SYSTEM_POLICIES).then(|| {
+                        PolicyExpr::And(vec![
+                            literal("action", Value::Text("rotate-keys".to_owned())),
+                            PolicyExpr::IsNull {
+                                column: "removedDeviceId".to_owned(),
+                            },
+                        ])
+                    }),
+                )
+                .collect(),
+            ),
         ]
     };
     put(
