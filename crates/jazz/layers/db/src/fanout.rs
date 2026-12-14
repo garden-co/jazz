@@ -1658,18 +1658,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // What the read policies of every table read (the root's, applied
         // by its SQL; the relations', applied by `compile_children`; the
         // joins'), and how each `EXISTS` bounds the rows it can see.
-        // A history read under a declared history rule (SPEC 7.6) is gated
-        // by that rule, not the root's read policy: neither the read
-        // policy's evidence nor its pin bounds which changes move it, so
-        // every table the rule reads (`compiled.tables`) is watched whole.
-        let history_rule = history_source_table(&query.table).is_some()
-            && !schema
-                .policy_schema()
-                .by_stored(&root.stored)
-                .unwrap_or(root)
-                .policies
-                .history
-                .is_omitted();
+        // A history read is gated by the table's history rule (SPEC 7.6;
+        // omitted, `allOf(hasCurrentAccess(), hasHistoricalAccess())`), not
+        // the root's read policy: neither the read policy's evidence nor its
+        // pin bounds which changes move it, so every table the rule reads
+        // (`compiled.tables`) is watched whole.
+        let history_rule = history_source_table(&query.table).is_some();
         let readers: BTreeSet<String> = std::iter::once(root.stored.clone())
             .filter(|_| !history_rule)
             .chain(related.iter().cloned())

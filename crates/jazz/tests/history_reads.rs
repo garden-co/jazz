@@ -307,9 +307,11 @@ fn deletion_hides_history_and_restores_reveal_it() {
     );
 }
 
-/// Access to history follows the current row: Bob reads every version of a
-/// note he owns now, including versions from before it was his, and none
-/// of a note he no longer owns, including versions from when it was.
+/// Access to history needs the current row: Bob reads none of a note he no
+/// longer owns, including versions from when it was. Under the omitted
+/// history rule, `allOf(hasCurrentAccess(), hasHistoricalAccess())` (SPEC
+/// 7.6), a note's new owner reads the versions from since it was theirs,
+/// not those from before.
 #[test]
 fn the_current_rows_read_policy_gates_its_history() {
     let schema = compile_schema(
@@ -364,9 +366,9 @@ fn the_current_rows_read_policy_gates_its_history() {
         let prepared = db.prepare_query(&history_of(id)).unwrap();
         titles(&block_on(db.all_for_identity(&prepared, ReadOpts::default(), who)).unwrap())
     };
-    assert_eq!(history(given, bob), ["before", "after"]);
+    assert_eq!(history(given, bob), ["after"]);
     assert!(history(taken, bob).is_empty());
-    assert_eq!(history(taken, alice), ["before", "after"]);
+    assert_eq!(history(taken, alice), ["after"]);
 }
 
 /// History reads select one branch with a branch view and refuse a base;

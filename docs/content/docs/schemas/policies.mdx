@@ -136,7 +136,8 @@ operations:
 | `delete`                | Rows a session may delete                                                                      |
 | `readHistory`           | Past versions a session may read (optional; see [History access](#history-access-readhistory)) |
 
-An operation without a key is denied, except `readHistory`: without it, history follows `read`.
+An operation without a key is denied, except `readHistory`: without it, a past version is readable
+to whoever can read the row now and could read it at the time.
 Each rule is one of:
 
 - a condition such as `{ owner_id: session.user }`, which applies to the row being checked;
@@ -912,17 +913,17 @@ can't be used inside another `exists`, and TypeScript rejects it there.
 ### History access (`readHistory`)
 
 `readHistory` decides who may read a table's past versions through
-[`$history`](/docs/reading/history). Without it, anyone who can read the current row can read
-all of its history.
+[`$history`](/docs/reading/history). Without it, it is
+`allOf(hasCurrentAccess(), hasHistoricalAccess())`.
 
-| Form                                               | Who reads a past version                                      |
-| -------------------------------------------------- | ------------------------------------------------------------- |
-| `hasCurrentAccess()`                               | Anyone who can read the row now (the same as leaving it out)  |
-| `allOf(hasCurrentAccess(), hasHistoricalAccess())` | Anyone who can read the row now and could read it at the time |
-| `{ now: X }`                                       | Anyone for whom `X` holds now                                 |
-| `{ now: X, past: Y }`                              | Anyone for whom `X` holds now and `Y` held at the time        |
-| `false`                                            | Nobody                                                        |
-| `true`                                             | Everyone, even without read access to the row (deploy warns)  |
+| Form                                               | Who reads a past version                                                                   |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `hasCurrentAccess()`                               | Anyone who can read the row now                                                            |
+| `allOf(hasCurrentAccess(), hasHistoricalAccess())` | Anyone who can read the row now and could read it at the time (the same as leaving it out) |
+| `{ now: X }`                                       | Anyone for whom `X` holds now                                                              |
+| `{ now: X, past: Y }`                              | Anyone for whom `X` holds now and `Y` held at the time                                     |
+| `false`                                            | Nobody                                                                                     |
+| `true`                                             | Everyone, even without read access to the row (deploy warns)                               |
 
 `hasCurrentAccess()` is the table's own `read` rule, checked now. `hasHistoricalAccess()` is the
 same rule at the version's time, and `past: Y` checks `Y` there: it passes if it holds at either
