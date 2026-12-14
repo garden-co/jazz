@@ -560,7 +560,7 @@ impl<'a> Ctx<'a> {
     fn rows_at(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> String {
         let name = quote(&table.stored);
         let Some(cut) = cut else {
-            return name;
+            return self.unwithheld(table, name);
         };
         let seq = match &self.cut_seq_sql {
             Some(seq) => seq.clone(),
@@ -700,7 +700,22 @@ impl<'a> Ctx<'a> {
     /// Whether [`Ctx::source`] reads `table`'s stored table itself, not
     /// a branch view or a cut over it.
     fn reads_table_directly(&self, table: &Table) -> bool {
-        self.cut.is_none() && (self.view.is_none() || table.branch_by.is_empty())
+        self.cut.is_none() && (self.view.is_none() || table.branch_by.is_empty()) && !self.withheld
+    }
+
+    /// `table`'s current rows as `name` reads them, less the rows this
+    /// replica holds a withheld marker of: a version of the row it may not
+    /// read is newer (a history read listed the row's older versions, kept
+    /// here as its current row so history reads still find it).
+    fn unwithheld(&mut self, table: &Table, name: String) -> String {
+        if !self.withheld {
+            return name;
+        }
+        let tbl = self.bind(Sql::Text(table.stored.clone().into_bytes()));
+        format!(
+            "(SELECT * FROM {name} AS u WHERE NOT EXISTS (SELECT 1 FROM _jazz_withheld AS w \
+             WHERE w.tbl = {tbl} AND w.id = u.id AND w._branch = u._branch))"
+        )
     }
 
     /// The SQL source a table is read from. Under a branch view a branched
@@ -716,9 +731,6 @@ impl<'a> Ctx<'a> {
         }
         let view = self.view.clone().filter(|_| !table.branch_by.is_empty());
         let Some(view) = view else {
-            if self.cut.is_none() {
-                return Ok(quote(&table.stored));
-            }
             return Ok(self.rows(table, &columns));
         };
         let head = self.bind(Sql::Blob(table.selector_key(&view.head)?));

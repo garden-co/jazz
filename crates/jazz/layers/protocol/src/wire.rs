@@ -108,6 +108,13 @@ pub const FEATURE_ENCRYPTION_STAGE: WireFeatures = 1 << 18;
 /// The peer receives versioned metadata on `Rows` (sync message tag 8).
 pub const FEATURE_ROWS_V1: WireFeatures = 1 << 19;
 
+/// The replica reads `CurrentHidden` (sync message tag 25): a history or
+/// past read lists older versions of a row whose current version the reader
+/// may not read, and the replica keeps them as history: its reads of current rows skip the row. A
+/// replica without it is sent no current version for such a row, and takes
+/// the newest version it lists for the current one.
+pub const FEATURE_HIDDEN_CURRENT: WireFeatures = 1 << 20;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -643,6 +650,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_REPLACE_HOLDS
         | FEATURE_ENCRYPTION_STAGE
         | FEATURE_ROWS_V1
+        | FEATURE_HIDDEN_CURRENT
         | encrypted_text_merge_feature()
         | runtime_transport_compression_features()
 }

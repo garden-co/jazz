@@ -109,13 +109,13 @@ use row_history::row_erased;
 pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
     AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
-    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
-    MAX_SEQ, MergeAnnotation, Outcome, Pos, ReadSpan, RejectedTransaction, RelationSnapshot,
-    RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage, Transport,
-    TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase,
-    WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget,
-    WireTransport, WireTransportAdapter, WireWrite, decode_message, duplex, encode_frames,
-    encode_frames_for_peer, validate_frame_batch_for_corpus,
+    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner,
+    HiddenCurrent, Image, MAX_SEQ, MergeAnnotation, Outcome, Pos, ReadSpan, RejectedTransaction,
+    RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
+    Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
+    WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
+    WireTarget, WireTransport, WireTransportAdapter, WireWrite, decode_message, duplex,
+    encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.

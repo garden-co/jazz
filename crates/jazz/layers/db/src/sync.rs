@@ -1895,6 +1895,23 @@ pub enum SyncMessage {
     /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`]: the authority's encryption
     /// stage (`8_sync_protocol.md`, Encryption stage).
     EncryptionStage(crate::protocol::EncryptionStages),
+    /// Server → client (tag 25), only with
+    /// [`crate::wire::FEATURE_HIDDEN_CURRENT`], ahead of the rows of a
+    /// history or past read: see [`HiddenCurrent`].
+    CurrentHidden(HiddenCurrent),
+}
+
+/// A row whose current version, at authority seq `at`, this reader may not
+/// read, though the read lists older versions of it: the replica keeps the
+/// newest of them as the row's current row, for its history reads, under a
+/// withheld marker its reads of current rows skip, until a version at or
+/// after `at` arrives (or the row's access is lost).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenCurrent {
+    pub table: String,
+    pub id: [u8; 16],
+    pub key: Vec<u8>,
+    pub at: u64,
 }
 
 fn strip_history_floors(message: &mut SyncMessage) {
@@ -2124,6 +2141,7 @@ impl SyncMessage {
             Self::ConnectionSettled { .. } => "ConnectionSettled",
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::EncryptionStage(_) => "EncryptionStage",
+            Self::CurrentHidden(_) => "CurrentHidden",
         }
     }
 }
@@ -2990,6 +3008,9 @@ pub(crate) struct Client {
     stored: HashSet<u64>,
     /// Transient cache reconstructed from pending row keys and history.
     baselines: HashMap<(String, RowUuid, Vec<u8>), Option<Image>>,
+    /// Rows whose current version, at this authority seq, this replica may
+    /// not read ([`HiddenCurrent`]): versions before it are history only.
+    hidden_currents: HashMap<(String, RowUuid, Vec<u8>), u64>,
     /// The position the upstream last said the connection is settled
     /// through ([`SyncMessage::ConnectionSettled`]).
     pub(crate) known: u64,
@@ -5723,7 +5744,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         versions: impl IntoIterator<Item = (RowUuid, Pos)>,
         images: &mut Vec<Image>,
         seqs: &mut BTreeSet<u64>,
-        reader: Reader<'_>,
+        reader: &Reader<'_>,
     ) -> Result<(), Error> {
         let versions: Vec<(RowUuid, Pos)> = versions.into_iter().collect();
         let found = self.version_images(source, &versions).await?;
@@ -5744,18 +5765,47 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// their branch keys) that `reader` may read. A history or past read
     /// ships them beside older versions it lists; one the reader may not
     /// read is left out, as its content is not theirs to see.
+    /// The rows it leaves out go to `reader.hidden`, and so do rows this
+    /// replica was itself told it may not read the current version of.
     async fn readable_currents(
         &self,
         table: &str,
         keys: &BTreeSet<(RowUuid, Vec<u8>)>,
-        (policies, identity): Reader<'_>,
+        reader: &Reader<'_>,
     ) -> Result<HashMap<(RowUuid, Vec<u8>), Image>, Error> {
         let mut currents = self.current_images(table, keys).await?;
         for (row, key) in keys {
-            if currents.contains_key(&(*row, key.clone()))
-                && !readable(self, policies, table, *row, key, identity).await?
-            {
-                currents.remove(&(*row, key.clone()));
+            let named = (*row, key.clone());
+            // A relay told its own reads may not see the current version
+            // passes that on: what it holds as current is older.
+            let relayed = self.client().and_then(|client| {
+                client
+                    .hidden_currents
+                    .get(&(table.to_owned(), *row, key.clone()))
+                    .copied()
+            });
+            let at = match (relayed, currents.get(&named)) {
+                (Some(at), _) => {
+                    currents.remove(&named);
+                    Some(at)
+                }
+                (None, Some(image)) => {
+                    if readable(self, reader.policies, table, *row, key, reader.identity).await? {
+                        continue;
+                    }
+                    let at = image.at.accepted().then_some(image.at.seq);
+                    currents.remove(&named);
+                    at
+                }
+                (None, None) => None,
+            };
+            if let Some(at) = at {
+                reader.hidden.borrow_mut().push(HiddenCurrent {
+                    table: table.to_owned(),
+                    id: *row.0.as_bytes(),
+                    key: key.clone(),
+                    at,
+                });
             }
         }
         Ok(currents)
@@ -5772,7 +5822,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &str,
         versions: &[(RowUuid, Pos)],
         images: &mut Vec<Image>,
-        reader: Reader<'_>,
+        reader: &Reader<'_>,
     ) -> Result<(), Error> {
         let rows: HashSet<RowUuid> = versions.iter().map(|(row, _)| *row).collect();
         let keys: BTreeSet<(RowUuid, Vec<u8>)> = images
@@ -5805,7 +5855,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         source: &str,
         versions: &[(RowUuid, Pos)],
         seqs: &mut BTreeSet<u64>,
-        reader: Reader<'_>,
+        reader: &Reader<'_>,
     ) -> Result<HashMap<(RowUuid, Pos), Vec<Image>>, Error> {
         let found = self.version_images(source, versions).await?;
         let keys: BTreeSet<(RowUuid, Vec<u8>)> = found
@@ -5840,7 +5890,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         joined: &[(&str, &crate::values::JoinedRow)],
         seqs: &mut BTreeSet<u64>,
-        reader: Reader<'_>,
+        reader: &Reader<'_>,
     ) -> Result<Vec<Vec<Image>>, Error> {
         // Each pair's version: `None` for its current images, or the
         // version's position (`None` inside: a version with no images).
@@ -10592,6 +10642,7 @@ impl Client {
             refused: Vec::new(),
             stored: HashSet::new(),
             baselines: HashMap::new(),
+            hidden_currents: HashMap::new(),
             known: 0,
             persisted_known: 0,
             own_accepted: BTreeSet::new(),
@@ -12796,6 +12847,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     message,
                     SyncMessage::Rows { .. }
                         | SyncMessage::AccessLost { .. }
+                        | SyncMessage::CurrentHidden(_)
                         | SyncMessage::Settled { .. }
                         | SyncMessage::ConnectionSettled { .. }
                         | SyncMessage::EncryptionStage(_)
@@ -12910,13 +12962,38 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     // this one: missing answers are transient.
                                     inner.clear_unavailable();
                                 }
-                                inner
-                                    .unwithhold(
-                                        &image.table,
-                                        RowUuid::from_bytes(image.id),
-                                        &image.key,
-                                    )
-                                    .await?;
+                                // A version older than a current one this
+                                // replica may not read keeps its marker.
+                                let named_row = (
+                                    named.0.clone(),
+                                    RowUuid::from_bytes(image.id),
+                                    named.2.clone(),
+                                );
+                                let hidden = inner
+                                    .client()
+                                    .expect("client")
+                                    .hidden_currents
+                                    .get(&named_row)
+                                    .copied();
+                                let older = hidden.is_some_and(|hidden| {
+                                    image.at.accepted() && image.at.seq < hidden
+                                });
+                                if !older {
+                                    if hidden.is_some() {
+                                        inner
+                                            .client_mut()
+                                            .expect("client")
+                                            .hidden_currents
+                                            .remove(&named_row);
+                                    }
+                                    inner
+                                        .unwithhold(
+                                            &image.table,
+                                            RowUuid::from_bytes(image.id),
+                                            &image.key,
+                                        )
+                                        .await?;
+                                }
                                 let row_key = (
                                     image.table.clone(),
                                     RowUuid::from_bytes(image.id),
@@ -12988,7 +13065,26 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             inner.forget_watermarks_holding(&table, &[id]).await?;
                         }
                         let client = &mut *inner.client_mut().expect("client");
+                        client.hidden_currents.remove(&row_key);
                         client.whole.remove(&(table, id, key));
+                    }
+                    SyncMessage::CurrentHidden(HiddenCurrent { table, id, key, at }) => {
+                        if !inner.physical().tables.contains_key(&table) {
+                            continue;
+                        }
+                        let row_key = (table.clone(), RowUuid::from_bytes(id), key.clone());
+                        {
+                            let client = &mut *inner.client_mut().expect("client");
+                            let hidden =
+                                client.hidden_currents.entry(row_key.clone()).or_insert(at);
+                            *hidden = (*hidden).max(at);
+                        }
+                        // The version it holds stays its current row, for
+                        // history reads; reads of current rows skip it.
+                        inner.withhold(&row_key.0, row_key.1, &row_key.2).await?;
+                        if let Some(changed) = changed.as_mut() {
+                            changed.insert(row_key);
+                        }
                     }
                     // The answer to this client's `Join`: the catalogue
                     // applies first, as rows that follow are stored by it.
@@ -16238,6 +16334,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
                 let policy = inner.session_policy(index);
                 let policies = inner.session_policies(index);
+                let reader = Reader::new(&policies, policy);
                 let names = inner
                     .session_schema(index)
                     .await
@@ -16548,7 +16645,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 stored,
                                 &versions,
                                 &mut history_seqs,
-                                (&policies, policy),
+                                &reader,
                             )
                             .await?
                         {
@@ -16557,7 +16654,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                     }
                     let mut joined_images = inner
-                        .joined_images(&joined_rows, &mut history_seqs, (&policies, policy))
+                        .joined_images(&joined_rows, &mut history_seqs, &reader)
                         .await?
                         .into_iter();
                     let mut leaving_images = HashMap::new();
@@ -17245,6 +17342,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 } else {
                     inner.tx_ids(&history_seqs).await?
                 };
+                let features = self.session_features(index);
                 {
                     let session = &mut inner.sessions.borrow_mut()[index];
                     session.watch = watch;
@@ -17328,6 +17426,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             }
                         }
                     }
+                    // Ahead of the rows: the replica files them as history.
+                    out.extend(reader.take_hidden(features));
                     out.extend(rows_messages(images, tx_ids, ROWS_MESSAGE_BYTES));
                     out.extend(evictions);
                     // What each read holds reaches the replica before any listing
@@ -17358,6 +17458,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             message,
                             SyncMessage::Rows { .. }
                                 | SyncMessage::AccessLost { .. }
+                                | SyncMessage::CurrentHidden(_)
                                 | SyncMessage::Settled { .. }
                                 | SyncMessage::Fate { .. }
                         )
@@ -18598,6 +18699,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .map(|row| row.id)
                     .collect();
                 let mut images = Vec::new();
+                let reader = Reader::new(&policies, policy);
                 // Seqs of shipped history versions, for their tx ids.
                 let mut seqs = BTreeSet::new();
                 // A flat join ships each occurrence's joined rows.
@@ -18623,7 +18725,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .collect();
                 images.extend(
                     inner
-                        .joined_images(&joined, &mut seqs, (&policies, policy))
+                        .joined_images(&joined, &mut seqs, &reader)
                         .await?
                         .into_iter()
                         .flatten(),
@@ -18631,13 +18733,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if history.is_some() {
                     let versions = rows.iter().map(|row| (row.id, row.seq));
                     inner
-                        .history_versions(
-                            &table,
-                            versions,
-                            &mut images,
-                            &mut seqs,
-                            (&policies, policy),
-                        )
+                        .history_versions(&table, versions, &mut images, &mut seqs, &reader)
                         .await?;
                 } else {
                     let versions: Vec<(RowUuid, Pos)> =
@@ -18648,7 +18744,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     }
                     if at.is_some() {
                         inner
-                            .ship_present(&table, &versions, &mut images, (&policies, policy))
+                            .ship_present(&table, &versions, &mut images, &reader)
                             .await?;
                         // Related rows are read as of the cut too: what the
                         // authority nests is what the reader nests.
@@ -18662,7 +18758,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 images.extend(found[version].iter().cloned());
                             }
                             inner
-                                .ship_present(&table, &versions, &mut images, (&policies, policy))
+                                .ship_present(&table, &versions, &mut images, &reader)
                                 .await?;
                         }
                     }
@@ -18800,6 +18896,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let authority = inner.client().is_none();
                 // Name the writers first: a failure leaves the session as it was.
                 inner.mark_written(&mut images).await?;
+                let features = self.session_features(index);
                 let session = &mut inner.sessions.borrow_mut()[index];
                 session.unsettled.extend(images.iter().filter_map(|image| {
                     let row = RowUuid::from_bytes(image.id);
@@ -18808,6 +18905,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }));
                 session.outbox.extend(lost);
                 session.outbox.extend(hidden);
+                // Ahead of the rows: the replica files them as history.
+                session.outbox.extend(reader.take_hidden(features));
                 session.outbox.extend(with_merges(
                     rows_messages(images, tx_ids, ROWS_MESSAGE_BYTES),
                     merges,
@@ -20707,8 +20806,39 @@ async fn last_position_current<Driver: SqlConnection + Send>(
 }
 
 /// Who a read ships rows to: the session's policies (see
-/// [`Store::session_policies`]) and identity (`None`: the system).
-type Reader<'a> = (&'a Schema, Option<AuthorSubject>);
+/// [`Store::session_policies`]) and identity (`None`: the system), and the
+/// rows found while shipping whose current version it may not read.
+struct Reader<'a> {
+    policies: &'a Schema,
+    identity: Option<AuthorSubject>,
+    hidden: RefCell<Vec<HiddenCurrent>>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(policies: &'a Schema, identity: Option<AuthorSubject>) -> Self {
+        Self {
+            policies,
+            identity,
+            hidden: RefCell::default(),
+        }
+    }
+
+    /// The [`SyncMessage::CurrentHidden`]s to send ahead of the rows, over
+    /// a link that negotiated them. A replica without them gets no current
+    /// version of those rows either (see [`Store::readable_currents`]).
+    fn take_hidden(&self, features: crate::wire::WireFeatures) -> Vec<SyncMessage> {
+        let hidden = std::mem::take(&mut *self.hidden.borrow_mut());
+        if features & crate::wire::FEATURE_HIDDEN_CURRENT == 0 {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        hidden
+            .into_iter()
+            .filter(|row| seen.insert((row.table.clone(), row.id, row.key.clone())))
+            .map(SyncMessage::CurrentHidden)
+            .collect()
+    }
+}
 
 /// Whether `identity` may read a row of stored table `table`, by
 /// `policies`' policies (the session's: see [`Store::session_policies`]).

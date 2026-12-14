@@ -78,6 +78,28 @@ fn replace_holds_v1_bytes() {
     ));
 }
 
+/// Pin `CurrentHidden` (tag 25, only with `FEATURE_HIDDEN_CURRENT`): the
+/// current version of note `[1; 16]` on the main branch is at seq 300, and
+/// the reader may not read it.
+#[test]
+fn current_hidden_bytes() {
+    let message = SyncMessage::CurrentHidden(jazz::db::HiddenCurrent {
+        table: "notes".into(),
+        id: [1; 16],
+        key: Vec::new(),
+        at: 300,
+    });
+    let bytes = [b"\x19\x05notes".as_slice(), &[1; 16], b"\x00\xac\x02"].concat();
+    assert_eq!(
+        encode_frames(message.clone()).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
+    let Ok(SyncMessage::CurrentHidden(decoded)) = jazz::db::decode_message(&bytes) else {
+        panic!("not a CurrentHidden");
+    };
+    assert_eq!((decoded.table.as_str(), decoded.at), ("notes", 300));
+}
+
 /// Every `SyncMessage` variant, in declaration order. A message too
 /// large for one frame travels in parts below the message layer
 /// (binding_host's frame-split test covers it).
