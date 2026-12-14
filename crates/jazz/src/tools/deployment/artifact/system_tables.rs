@@ -986,12 +986,20 @@ pub const LATEST_RELEASED_SYSTEM_POLICIES: u32 = 2;
 /// the first release's, keeps every delivery.
 pub const COMPACTION_SYSTEM_POLICIES: u32 = 2;
 
+/// The first system policies version that lets an account write a
+/// `rotate-keys` successor (protocol §2.13): a new account epoch with no
+/// target, which moves the account key to post-quantum keys. Version 1, the
+/// first release's, allows only `remove-device` and `retire-recovery-root`.
+pub const ROTATE_KEYS_SYSTEM_POLICIES: u32 = 2;
+
 /// The system policies version whose rules `permissions` carry for Jazz's
 /// system tables, read from the rules themselves: a bundle stores no
 /// version beside them. `None` when it has no system tables.
 pub fn bundled_system_policies(permissions: &Permissions) -> Option<u32> {
-    // Versions 1 and 2 differ only in a key delivery's DELETE rule, which
-    // version 1 derives as `false`. A later version must be told apart here.
+    // Versions 1 and 2 differ in a key delivery's DELETE rule, which
+    // version 1 derives as `false`, and in the account successors' INSERT
+    // rule, which allows `rotate-keys` from version 2; the DELETE rule is
+    // enough to tell them apart. A later version must be told apart here.
     const _: () = assert!(LATEST_RELEASED_SYSTEM_POLICIES == 2);
     let deliveries = permissions.get(&TableName::from(SPACE_DELIVERIES))?;
     Some(
@@ -1312,15 +1320,20 @@ pub fn derive_e2ee_policies(
                         column: "removedDeviceId".to_owned(),
                     },
                 ]),
-                // A new epoch with no target, delivered to post-quantum keys
-                // (protocol §2.13).
+            ]
+            .into_iter()
+            // From version 2, a new epoch with no target, delivered to
+            // post-quantum keys (protocol §2.13). Version 1 is the first
+            // release's and allows only the two actions above.
+            .chain((settings.system_policies >= ROTATE_KEYS_SYSTEM_POLICIES).then(|| {
                 PolicyExpr::And(vec![
                     literal("action", Value::Text("rotate-keys".to_owned())),
                     PolicyExpr::IsNull {
                         column: "removedDeviceId".to_owned(),
                     },
-                ]),
-            ]),
+                ])
+            }))
+            .collect()),
         ]
     };
     put(

@@ -225,12 +225,12 @@ fn version_2_derived_rules_are_frozen() {
 fn a_version_2_app_keeps_its_bundle_id() {
     assert_eq!(
         version_2_app().bundle().to_hex(),
-        "aaeff48e01ac5ba726d211a184bc303048cadeb31affc66a9a8945ba1153500d",
+        "c4a23f961d7794ce89f681ec6673d3f9562ae590c7a8dac39a2662f2e817018e",
         "{V2_CHANGED}"
     );
     assert_eq!(
         two_spaces_app(2, V2_CHANGED).bundle().to_hex(),
-        "9ba1e38be78009a9dbb3643bebd3cb0cc0581d2b337b74bf96a4403b8741eaf7",
+        "a0339cfb5b2acc282a36dfb7766f878ff0ecf9d0e7392d1cf5e5360b8b51a506",
         "{V2_CHANGED} App two_space_tables."
     );
 }

@@ -465,6 +465,27 @@
                     }
                   ],
                   "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "rotate-keys"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
                 }
               ],
               "type": "Or"
@@ -1459,6 +1480,27 @@
                         "value": {
                           "type": "Text",
                           "value": "retire-recovery-root"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "rotate-keys"
                         }
                       }
                     },
@@ -2803,6 +2845,27 @@
                     }
                   ],
                   "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "rotate-keys"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
                 }
               ],
               "type": "Or"
@@ -3797,6 +3860,27 @@
                         "value": {
                           "type": "Text",
                           "value": "retire-recovery-root"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "rotate-keys"
                         }
                       }
                     },

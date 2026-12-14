@@ -2225,6 +2225,34 @@ fn a_rotate_keys_successor_names_no_device() {
     }
 }
 
+/// R8 under system policies 1, the first release's: a well-formed
+/// `rotate-keys` successor is refused, as beta.9 and earlier refuse it.
+/// Version 2 admits it ([`a_rotate_keys_successor_names_no_device`]).
+#[test]
+fn system_policies_1_refuse_a_rotate_keys_successor() {
+    use system_tables::{ACCOUNT_SUCCESSORS, PUBLIC_ACCOUNT_SUCCESSORS};
+    let world = World::new();
+    let device = world.device(alice());
+    let row = new_row();
+    world
+        .commit(
+            alice(),
+            &[
+                (
+                    ACCOUNT_SUCCESSORS,
+                    row,
+                    account_successor(alice(), device, "rotate-keys", None, true),
+                ),
+                (
+                    PUBLIC_ACCOUNT_SUCCESSORS,
+                    row,
+                    account_successor(alice(), device, "rotate-keys", None, false),
+                ),
+            ],
+        )
+        .expect_err("version 1 allows no rotate-keys successor");
+}
+
 /// R8, R9, R11: removal requests, recovery roots and account keys name the
 /// session's account and its own device or signer; a recovery delivery
 /// names its own recovery root.
