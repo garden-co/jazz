@@ -1782,6 +1782,84 @@ fn an_undecodable_member_preserves_deliveries_without_a_known_member_row() {
     });
 }
 
+/// A newer successor schema lets a row omit columns Alice's decoder
+/// requires. Alice cannot tell where the chain goes past it, so her
+/// compaction deletes nothing, though without the row Bob's newer
+/// delivery would let her delete his old one.
+#[test]
+fn an_undecodable_successor_leaves_the_space_as_it_is() {
+    within(|| {
+        let mut schema = secure_schema_with(&compacting()).public_schema().clone();
+        let successors = schema
+            .get_mut(&jazz::tools::public_schema::TableName::from(SPACE_SUCCESSORS))
+            .unwrap();
+        for column in &mut successors.columns.columns {
+            if !matches!(column.name.as_str(), "scopeId" | "identifier") {
+                column.nullable = true;
+            }
+        }
+        let schema = JazzSchema::new(&schema).unwrap();
+        let server = block_on(Db::open(jazz::db::DbConfig::new(
+            schema.clone(),
+            identity(0),
+        )))
+        .unwrap();
+        block_on(server.set_authority()).unwrap();
+        let device = |seed, node| {
+            let who = account(seed);
+            let client = open_account(Rc::new(MemoryStore::new()), who, compacting(), None);
+            let (db, link, _) =
+                recorded_session_with(&client, &server, who, schema.clone(), node, None);
+            let device = Device {
+                who,
+                client,
+                db,
+                _link: link,
+            };
+            assert_eq!(device.status(&server, &[]), AccountStatus::Active);
+            device
+        };
+        let alice = device(0xa1, 1);
+        let bob = device(0xb0, 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(alice.rotate(&server, space), 1);
+        let deliveries = || {
+            all(
+                &server,
+                Query::from(SPACE_DELIVERIES)
+                    .filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+            )
+            .unwrap()
+            .len()
+        };
+        // Bob's deliveries of both versions; Alice's pass hasn't run yet.
+        assert_eq!(deliveries(), 2);
+        let scope = block_on(alice.db.table_identity("projects"))
+            .unwrap()
+            .unwrap()
+            .0;
+        block_on(server.insert(
+            SPACE_SUCCESSORS,
+            BTreeMap::from([
+                ("scopeId".into(), Value::Uuid(scope)),
+                ("identifier".into(), Value::Uuid(space)),
+            ]),
+            Default::default(),
+        ))
+        .unwrap();
+        let reports = observe_reports(&alice.client);
+        let done = alice.compact(&server, space).unwrap();
+        alice.client.flush_reports();
+        assert!(reports.borrow().iter().any(|r| matches!(r,
+            Report::SkippedRecord { document, .. } if document.starts_with(SPACE_SUCCESSORS))));
+        assert_eq!(done.deleted, 0);
+        assert_eq!(deliveries(), 2, "both of Bob's deliveries stay");
+    });
+}
+
 /// Carol joined after Alice rotated. Bob delivered the current version to
 /// Carol while Alice was away. On startup Alice sends her own envelope and
 /// queues compaction for another host turn.

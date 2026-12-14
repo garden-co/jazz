@@ -451,6 +451,9 @@ impl E2eeClient {
         // Member rows this client cannot decode (a newer client's): an
         // account that seems to have no member row may still have one.
         let skipped_members = Cell::new(0);
+        // Successor rows this client cannot decode (a newer client's): the
+        // chain may go on past what it replays.
+        let skipped_successors = Cell::new(0);
         let own = self.shared.account_id.clone();
         let (roots, through) = self
             .read_rows(db, tx, &skipped, space_query(rows::SPACE_ROOTS, address)?)
@@ -459,7 +462,7 @@ impl E2eeClient {
             self.read_rows(
                 db,
                 tx,
-                &skipped,
+                &skipped_successors,
                 space_query(rows::SPACE_SUCCESSORS, address)?
             ),
             self.read_rows(
@@ -515,9 +518,15 @@ impl E2eeClient {
         };
         // Past a successor this client cannot evaluate the current version
         // is unknown: the space is left as it is.
+        // So it is past a successor row it cannot decode, which may be the
+        // current version's or an older one's: either way the chain it
+        // replayed may not be the space's.
         let Some(chain) = chain.filter(|chain| chain.unresolved.is_none()) else {
             return Ok(0);
         };
+        if skipped_successors.get() > 0 {
+            return Ok(0);
+        }
         // Each epoch's deliveries, read once per transaction.
         let mut read: BTreeMap<String, Vec<Accepted<SpaceDelivery>>> = BTreeMap::new();
         let current = chain.current_depth()?;

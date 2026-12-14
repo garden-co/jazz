@@ -2896,7 +2896,9 @@ envelope opens (§3.4, §8). The server's rule (R19) is looser than this one: it
 does not check envelopes or generations and does not know which versions were
 skipped, so keeping skipped versions' deliveries is the client's rule alone.
 Past a successor the client cannot evaluate (§3.3, "Unresolved history") the
-space is left as it is.
+space is left as it is, and so it is when one of the space's successor rows
+does not decode (a newer client's): the chain may go on past what the client
+replays.
 
 Only an app on system policies version 2 or later (`encryption.systemPolicies`,
 R19) compacts. On version 1 neither moment below does anything or reports
