@@ -2511,7 +2511,6 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     return claims.nonce;
   }
 
-  /** A challenge for the guest to sign before it links to the signed-in user. */
   /**
    * The expiry a sign-in or link reports, in whole seconds since the epoch:
    * the earlier of the app's `authenticate` expiry and the session limit,
@@ -2522,6 +2521,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     return Math.floor(sessionDeadline(now, expiresAtSeconds, options.sessionTtlSeconds) / 1000);
   }
 
+  /** A challenge for the guest to sign before it links to the signed-in user. */
   async function backendLinkChallenge(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response(null, { status: 405 });
     const user = await authenticate(request);
