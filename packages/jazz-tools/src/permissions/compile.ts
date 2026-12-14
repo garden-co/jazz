@@ -200,8 +200,7 @@ export function notHistory(what: string): string {
 
 /**
  * Why `not allowedTo…` is refused: the engine checks inheritance only as a
- * grant, never negated (and negating the other table's rule would take
- * `not exists`, which it refuses too). The loader says the same.
+ * grant, never negated. The loader says the same.
  */
 function notAllowed(op: string): string {
   return `\`not allowedTo.${op}(…)\` is not supported yet: write the rule without negating inheritance (\`not\` works on this row's columns and session values)`;
