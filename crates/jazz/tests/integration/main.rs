@@ -273,6 +273,8 @@ mod session_write_checks;
 mod shard_role;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
+#[path = "../sibling_builds.rs"]
+mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
 #[path = "../snapshots.rs"]

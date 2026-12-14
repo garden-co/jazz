@@ -1394,6 +1394,20 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         })
     }
 
+    /// Admit another build of the app into this open store beside its
+    /// current schema, when the two differ only in indexes (see
+    /// [`Db::admit_sibling_build`]): a browser worker does this before a
+    /// tab of that build joins it.
+    pub fn admit_sibling_build(
+        &self,
+        schema: &[u8],
+        migrations: crate::db::Migrations,
+    ) -> HostResult<()> {
+        let schema = decode_schema(schema)?;
+        block_on(self.db.admit_sibling_build(schema, migrations))?;
+        Ok(())
+    }
+
     fn require_trusted_backend(&self) -> HostResult<()> {
         if self.trusted_backend {
             Ok(())
