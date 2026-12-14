@@ -893,6 +893,14 @@ impl E2eeClient {
             && db.upstream_sends_encryption_stage() != Some(false)
     }
 
+    /// Whether the stage this client last took (`observe_stage`) is the
+    /// core's own and still current: the core sent it (or predates it, or
+    /// is the authority), and it has not changed since.
+    pub(crate) fn stage_settled(&self, db: &Db) -> bool {
+        !self.stage_awaited(db)
+            && self.shared.classical_keys_version.get() == Some(db.encryption_stage_version())
+    }
+
     /// Whether this device ever verified its account on this store (it
     /// stores a floor when it does): one that never did writes its request
     /// in its first verification. A floor record that was skipped (damaged,

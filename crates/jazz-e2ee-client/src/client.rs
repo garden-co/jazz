@@ -584,8 +584,17 @@ impl E2eeClient {
     /// lineage of its root that the chain shows (§6.2). Written only when
     /// deeper than the record kept, or as deep when that record names other
     /// signing mechanisms or stages: never over a deeper record of this
-    /// device.
-    pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
+    /// device. Nothing is written while `db`'s core has not sent its stage,
+    /// or once it changed since the chain's read took it: the chain was
+    /// checked under a stage the core may not hold.
+    pub(crate) async fn record_verified(
+        &self,
+        db: &jazz::db::Db,
+        chain: &SpaceChain,
+    ) -> Result<(), ClientError> {
+        if !self.stage_settled(db) {
+            return Ok(());
+        }
         let root_id = &chain.root.row.id;
         let depth = {
             let keys = self.shared.keys.borrow();

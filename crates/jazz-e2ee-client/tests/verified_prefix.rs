@@ -1145,6 +1145,146 @@ fn an_acquisition_of_a_rootless_space_notices_a_wipe() {
     });
 }
 
+/// A link whose transport never reports its features, as a plain
+/// `connectUpstream` link in wasm or napi: the core's stage never arrives
+/// over it (§2.13).
+struct Unreported {
+    out: Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
+    inbound: Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
+    known: bool,
+}
+
+impl jazz::db::Transport for Unreported {
+    fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<jazz::db::SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        jazz::wire::FEATURE_NONE
+    }
+
+    fn features_known(&self) -> bool {
+        self.known
+    }
+}
+
+/// A device of `who` on `store` over an [`Unreported`] link.
+fn open_unreported(server: &Db, who: AuthorSubject, store: MemoryStore, node: u8) -> Device {
+    let settings = EncryptionSettings::default();
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: Rc::new(store.clone()),
+        declarations: declarations_with(settings.clone()),
+        account_id: account_id(who),
+        registry: Registry::builtin(),
+        random: Box::new(OsRandom),
+        device_account: None,
+    }))
+    .unwrap();
+    let db = block_on(Db::open(
+        jazz::db::DbConfig::new(
+            secure_schema_with(&settings),
+            jazz::db::DbIdentity {
+                node: jazz::ids::NodeUuid::from_bytes([node; 16]),
+                author: who,
+            },
+        )
+        .with_e2ee(client.hooks()),
+    ))
+    .unwrap();
+    let up = Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    let down = Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    let link = block_on(db.connect_upstream(Box::new(Unreported {
+        out: up.clone(),
+        inbound: down.clone(),
+        known: false,
+    })));
+    block_on(server.accept_subscriber(
+        Box::new(Unreported {
+            out: down,
+            inbound: up,
+            known: true,
+        }),
+        who,
+    ))
+    .unwrap();
+    pump(server, &db);
+    assert!(
+        block_on(client.prepare(&db)).unwrap(),
+        "identities after one sync"
+    );
+    assert_eq!(db.upstream_sends_encryption_stage(), None);
+    assert_eq!(db.encryption_stage(), None);
+    let device = Device {
+        who,
+        client,
+        db,
+        store,
+        _link: link,
+    };
+    device.activate(server);
+    device
+}
+
+/// Whether `store` holds a held-chain record.
+fn has_record(store: &MemoryStore) -> bool {
+    store.scopes().into_iter().any(|scope| {
+        block_on(store.list(&scope))
+            .unwrap()
+            .iter()
+            .any(|name| name.starts_with("chain-"))
+    })
+}
+
+/// Contract: a device writes no held-chain record before the core's stage
+/// has arrived (§2.13, §6.2): it verifies the chain in full each time, under
+/// the provisional stage, and records it once the stage is there.
+///
+/// ```text
+/// bob, link that never brings the stage: acquire ×2 ──► full replays, no record
+/// bob, link that brings it: acquire ──► recorded
+/// ```
+#[test]
+fn no_record_is_written_before_the_stage_arrives() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        let waiting = open_unreported(&server, bob.who, bob.store.clone(), 3);
+        counts(&waiting);
+        for _ in 0..2 {
+            assert_eq!(
+                waiting.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held
+            );
+        }
+        let read = counts(&waiting);
+        assert_eq!(
+            (read.replayed, read.resumed, read.records_written),
+            (2, 0, 0),
+            "{read:?}"
+        );
+        assert!(!has_record(&bob.store));
+
+        let told = Device::open_over(
+            &server,
+            bob.who,
+            bob.store.clone(),
+            4,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        );
+        assert!(told.db.encryption_stage().is_some());
+        counts(&told);
+        assert_eq!(told.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(counts(&told).records_written, 1);
+        assert!(has_record(&bob.store));
+    });
+}
+
 /// Contract: a record names the stages it was verified under, and resumes
 /// only under them (§2.13, §3.3). Once the core moves to a stricter stage,
 /// the next acquisition replays in full and records again under the new

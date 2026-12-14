@@ -4048,7 +4048,10 @@ the held lineage was written by another runtime of the device: it is kept
 and checked again later. After each acquisition the device writes a record
 as deep as the held lineage the chain shows, only when deeper than the
 record kept, or as deep when that record names other signing mechanisms
-or stages: a record is never replaced by a shallower one. A record of another format is
+or stages: a record is never replaced by a shallower one. It writes none
+while the core has not sent its stage (the client then reads under
+`accept`, provisionally), nor when the stage changed since the read took
+it. A record of another format is
 never overwritten (§6.1). A byte fixture pins the encoding
 (`content/fixtures/held-chain-v1.json`). The held-key document is
 unchanged, and a runtime that loads only held-key and floor documents never

@@ -1300,7 +1300,7 @@ impl E2eeClient {
         if let Some(held) = held {
             self.keep(held).await?;
         }
-        self.record_verified(&chain).await?;
+        self.record_verified(db, &chain).await?;
         self.settle_creations(db, space, Some(&chain.root.row.id))
             .await?;
         let state = match chain.current() {
