@@ -4647,9 +4647,13 @@ export class NativeRuntimeAdapter implements Runtime {
         ) {
           continue;
         }
-        // A first attempt the server is not ready for yet is retried; the
-        // read follows it like any other first attempt.
-        if (this.linkStatus?.phase === "connecting" && this.serverCarrierPromise !== null) {
+        // The attempt ended but the link retries it (a server not ready yet,
+        // or a socket dropped before admission, as a process frozen while
+        // connecting sees at its thaw): the read follows the retries. A
+        // published outage or refusal rejects it at the top of the loop; a
+        // stop or a refused credential settles the pending connection.
+        const phase = this.linkStatus?.phase;
+        if ((phase === "connecting" || phase === "backoff") && this.serverCarrierPromise !== null) {
           continue;
         }
         throw terminal;
