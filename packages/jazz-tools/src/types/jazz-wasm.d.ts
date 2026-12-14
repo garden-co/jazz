@@ -58,6 +58,8 @@ declare module "jazz-wasm" {
     setStoreWake(callback: ((wake: string) => void) | null): void;
     takeStoreRequests(): string[];
     replyStore(id: string, ok: boolean, payload: string): boolean;
+    takeStoreRequestsWithBytes(): (string | Uint8Array | null)[];
+    replyStoreWithBytes(id: string, ok: boolean, payload: string, bytes: Uint8Array[]): boolean;
   }
 
   export class PendingNativeRead {
@@ -139,6 +141,8 @@ declare module "jazz-wasm" {
       appId: string,
       claimedAuthor: string,
       founding?: string,
+      /** The account's published composite key, for a composite token. */
+      publishedKey?: Uint8Array,
     ): WasmDb;
     /**
      * Host-only relay open; `database` is the physical database name admitted by broker

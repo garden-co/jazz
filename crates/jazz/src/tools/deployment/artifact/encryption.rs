@@ -52,6 +52,12 @@ impl DeclaredEncryption {
         self.versions.get(hash).filter(|e| !e.is_empty())
     }
 
+    /// Whether some version declares an encrypted table. A version named
+    /// with no entries declares none, as [`Self::entries`] reads it.
+    pub fn declares_encrypted_tables(&self) -> bool {
+        self.versions.values().any(|entries| !entries.is_empty())
+    }
+
     /// Whether nothing is declared.
     pub fn is_empty(&self) -> bool {
         self.versions.values().all(BTreeMap::is_empty)
@@ -1444,7 +1450,7 @@ pub fn reaches_system_table(expr: &PolicyExpr) -> Option<String> {
         PolicyExpr::And(items) | PolicyExpr::Or(items) => {
             items.iter().find_map(reaches_system_table)
         }
-        PolicyExpr::Not(inner) => reaches_system_table(inner),
+        PolicyExpr::Not(inner) | PolicyExpr::AtVersion(inner) => reaches_system_table(inner),
         _ => None,
     }
 }

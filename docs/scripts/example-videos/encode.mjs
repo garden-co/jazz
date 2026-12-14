@@ -8,7 +8,7 @@ const run = promisify(execFile);
 /** Hard limit for a committed walkthrough video. */
 export const MAX_BYTES = 5_000_000;
 /** What we aim for: small enough to autoplay on a slow connection. */
-export const TARGET_BYTES = 2_200_000;
+const TARGET_BYTES = 2_200_000;
 
 /**
  * input: the stage's webm; trimStart: seconds to cut from the front;

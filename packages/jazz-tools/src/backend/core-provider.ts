@@ -1,4 +1,4 @@
-import type { WsLikeSocket } from "./create-jazz.js";
+import type { ClassicalKeys, WsLikeSocket } from "./create-jazz.js";
 import { randomUUID } from "node:crypto";
 import {
   registerInProcessTransport,
@@ -7,7 +7,7 @@ import {
 
 import type { JazzCoreSocketEvent } from "jazz-napi";
 
-export interface CoreReply {
+interface CoreReply {
   status: number;
   headers: string[][];
   body: Uint8Array;
@@ -72,6 +72,13 @@ export interface JazzCoreOpenContext {
   /** Wrap the backend client's fetch and WebSocket, e.g. to wake a suspended
    * core before reconnect. The returned route belongs to the calling host. */
   routeClient: typeof routeJazzCoreClient;
+  /** The backend's `deviceAccounts.classicalKeys`, if set. A provider that
+   * opens its core in this process hands it to the open, so a new store
+   * starts at it rather than at the stage the core would decide. */
+  classicalKeys?: ClassicalKeys;
+  /** The backend's `encryption.classicalKeys`, if set, handed to an
+   * in-process core's open the same way. */
+  encryptionClassicalKeys?: ClassicalKeys;
   connect(
     transport: JazzCoreTransport,
     options?: {
@@ -130,12 +137,12 @@ export interface JazzCore {
   readonly serverUrl: string;
   /**
    * For a core that runs, and is paid for, only while something wakes it
-   * (`vercel()`): `createJazz` says what app work on the backend's own link
-   * needs, each time it opens that link (`undefined` while it opens one,
-   * which connects at once). The link's reconnects then wait for such work
-   * instead of waking the core (#6372).
+   * (`vercel()`): `createJazz` hands it, once, what app work on the
+   * backend's own links needs (its open session's, those a reload retired,
+   * and any session still opening). The links' reconnects then wait for such
+   * work instead of waking the core (#6372).
    */
-  linkDemand?(demand: BackendLinkDemand | undefined): void;
+  linkDemand?(demand: BackendLinkDemand): void;
   /** Local routing for this URL. Omit for a directly reachable network core. */
   readonly clientTransport?: InProcessTransport;
   /**

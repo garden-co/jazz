@@ -28,11 +28,22 @@ export declare class EncryptionRuntime {
    * outstanding (the answer is dropped).
    */
   replyStore(id: string, ok: boolean, payload: string): boolean
+  /**
+   * `takeStoreRequests` with each request's bytes beside its text: the
+   * text, then the bytes or `null`, for each request. A request that
+   * carries bytes names their field in `attached` and leaves it out.
+   */
+  takeStoreRequestsWithBytes(): Array<string | Uint8Array | null>
+  /**
+   * `replyStore` with byte arrays beside the payload: a number in the
+   * payload where bytes belong is an index into `bytes`.
+   */
+  replyStoreWithBytes(id: string, ok: boolean, payload: string, bytes: Array<Uint8Array>): boolean
 }
 
 export declare class JazzCore {
   /** Open the core's storage and serve it in this process. */
-  static open(options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }): Promise<JazzCore>
+  static open(options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse"; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }): Promise<JazzCore>
   /**
    * The app this core serves: the one its store keeps, or the one it was
    * opened with in memory.
@@ -78,7 +89,7 @@ export declare class JazzCoreSocket {
 }
 
 export declare class JazzServer {
-  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string } }): Promise<JazzServer>
+  static start(options: { appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" }): Promise<JazzServer>
   get appId(): string
   get url(): string
   get port(): number
@@ -102,7 +113,7 @@ export declare class NapiDb {
   requestUpdatePermissionAdvice(table: string, rowId: Uint8Array, patch: Uint8Array, author?: Uint8Array | undefined | null, claims?: JsonValue | undefined | null): string | PendingNativePermissionAdvice
   requestDeletePermissionAdvice(table: string, rowId: Uint8Array, author?: Uint8Array | undefined | null, claims?: JsonValue | undefined | null): string | PendingNativePermissionAdvice
   /** Admit a verified device account for this backend runtime only. */
-  admitLocalFirstSession(token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): void
+  admitLocalFirstSession(token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null, publishedKey?: Uint8Array | undefined | null): void
   insert(table: string, cells: Uint8Array, options?: InsertOptions | undefined | null): Write
   insertInTransaction(openTransactionId: string, table: string, cells: Uint8Array, options?: InsertOptions | undefined | null): Uint8Array
   update(table: string, rowId: Uint8Array, patch: Uint8Array, options?: UpdateOptions | undefined | null): Write
@@ -166,7 +177,7 @@ export declare class NapiDb {
    * hand proof bytes to an old constructor, and an old client cannot enter
    * the proof-bearing path.
    */
-  static openMemoryWithSelfSignedProof(schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): NapiDb
+  static openMemoryWithSelfSignedProof(schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null, publishedKey?: Uint8Array | undefined | null): NapiDb
   /** Open the durable store in directory `data_path` (one SQLite file). */
   static openPersistent(dataPath: string, schema: Uint8Array, config: Uint8Array): NapiDb
   /**
@@ -174,7 +185,7 @@ export declare class NapiDb {
    * distinct ABI from the public raw-open entrypoint.
    */
   static openPersistentAsBackend(dataPath: string, schema: Uint8Array, config: Uint8Array): NapiDb
-  static openPersistentWithSelfSignedProof(dataPath: string, schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): NapiDb
+  static openPersistentWithSelfSignedProof(dataPath: string, schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null, publishedKey?: Uint8Array | undefined | null): NapiDb
   /**
    * Open an encrypted app's in-memory database with its runtime
    * installed (see [`EncryptionRuntime`]).
@@ -592,13 +603,17 @@ export declare function compileApp(appJson: string): string
 export interface CreatedMigration {
   /** The new `jazz.app.json` text. */
   app: string
-  /** Whether a version and migration were added. */
+  /**
+   * Whether a version and migration were added. Without one, `app` may
+   * still differ: an encrypted app moved to newer system policies.
+   */
   changed: boolean
   /** JSON paths of the `"TODO: …"` strings left for the author. */
   todos: Array<string>
   /**
    * Why nothing was written, when it isn't simply that nothing changed
-   * (an index-only edit).
+   * (an index-only edit); or that the app moved to newer system tables
+   * or system policies.
    */
   note?: string
 }
@@ -671,6 +686,8 @@ export interface EncryptionProof {
    * endpoint).
    */
   founding?: string
+  /** The account's published composite key, for a composite token. */
+  publishedKey?: Uint8Array
 }
 
 /** The Inspector's `explain`: how many clauses the read policy has, and the rows found. */
@@ -748,6 +765,19 @@ export interface JazzCoreSocketEvent {
  */
 export type JsonValue =
   any
+
+/**
+ * The newest version of the policies Jazz derives for its system tables
+ * (`encryption.systemPolicies`): what `migrations create` moves an
+ * encrypted app to.
+ */
+export declare function latestSystemPolicies(): number
+
+/**
+ * The newest system tables version (`systemTablesVersion`): what
+ * `migrations create` moves an encrypted app to.
+ */
+export declare function latestSystemTablesVersion(): number
 
 /**
  * Read and check an app's `jazz.app.json` (`app`) and
@@ -907,6 +937,13 @@ export interface SubscriptionServerFailureReason {
    */
   errorCode: string
 }
+
+/**
+ * The system tables version a schema in the engine's JSON form
+ * (`{ "tables": … }`) has: `null` without system tables. Refuses tables
+ * that match no version this Jazz knows.
+ */
+export declare function systemTablesVersion(engineSchemaJson: string): number | null
 
 /**
  * One step a [`NapiThinRouter`] releases: a message for the core, or a

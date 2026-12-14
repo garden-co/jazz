@@ -198,6 +198,38 @@ describe("createJazz", () => {
     expect(probe.headers.get("x-jazz-stream")).toBeNull();
   }, 60_000);
 
+  it.each([
+    { name: "uses the earlier authenticate expiry", expiresIn: 300, expectedExpiryIn: 300 },
+    {
+      name: "caps a later authenticate expiry at the session TTL",
+      expiresIn: 900,
+      expectedExpiryIn: 600,
+    },
+  ])("backend sign-in $name", async ({ expiresIn, expectedExpiryIn }) => {
+    const now = Date.now();
+    const nowSeconds = Math.floor(now / 1000);
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate: () => ({ userId: "alice", expiresAt: nowSeconds + expiresIn }),
+      sessionTtlSeconds: 600,
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    cleanups.push(async () => clock.mockRestore());
+
+    const response = await jazz.handle(
+      new Request(`http://app.test/jazz/apps/${jazz.appId}/accounts/backend-sign-in`, {
+        method: "POST",
+      }),
+    );
+    expect(response?.status).toBe(200);
+    await expect(response?.json()).resolves.toMatchObject({
+      expiresAt: nowSeconds + expectedExpiryIn,
+    });
+  });
+
   // The backend reads a socket's credentials from its prelude's `auth`, and
   // forwards exactly those: a credential stated only beside an empty `auth`
   // is no credential.
@@ -595,7 +627,13 @@ describe("createJazz", () => {
   }, 60_000);
 
   it("links only a guest whose proof is for this app or this endpoint", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -633,6 +671,39 @@ describe("createJazz", () => {
     expect(await link(appId)).toBe(409);
   });
 
+  it("backend link reports the earlier authenticate expiry", async () => {
+    const expiresAt = Math.floor(Date.now() / 1000) + 300;
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate: (request) => {
+        const userId = request.headers.get("x-test-user");
+        return userId ? { userId, expiresAt } : null;
+      },
+      sessionTtlSeconds: 600,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const origin = await serve(jazz, { sockets: true });
+    const accounts = `${origin}/jazz/apps/${jazz.appId}/accounts`;
+    const user = { "x-test-user": "user-linking", "content-type": "application/json" };
+    const { challenge } = (await (
+      await fetch(`${accounts}/backend-link/challenge`, { method: "POST", headers: user })
+    ).json()) as { challenge: string };
+    const response = await fetch(`${accounts}/backend-link`, {
+      method: "POST",
+      headers: user,
+      body: JSON.stringify({
+        challenge,
+        proof: signChallenge(generateSecret(), challenge),
+        audience: `${origin}/jazz`,
+      }),
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ expiresAt });
+  });
+
   it("accepts guests of the public URL a proxy serves this endpoint at", async () => {
     const jazz = await createJazz({
       app,
@@ -640,6 +711,7 @@ describe("createJazz", () => {
       store: memory(),
       authenticate,
       publicUrl: "https://app.example.com/api/jazz/",
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
@@ -1543,7 +1615,13 @@ describe("createJazz", () => {
   }, 60_000);
 
   it("links a guest only on a fresh proof for one challenge, never on its token", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1636,6 +1714,7 @@ describe("createJazz", () => {
         store: memory(),
         authenticate,
         guestKeyAfterLink,
+        deviceAccounts: { classicalKeys: "accept" },
       }).ready();
       const appId = jazz.appId;
       cleanups.push(() => jazz.close());
@@ -1675,7 +1754,13 @@ describe("createJazz", () => {
   );
 
   it("says who is signed in without giving them an account, so a guest can still link", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     const appId = jazz.appId;
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1743,6 +1828,7 @@ describe("createJazz", () => {
         store: memory(),
         authenticate,
         guestKeyAfterLink,
+        deviceAccounts: { classicalKeys: "accept" },
       }).ready();
       const appId = jazz.appId;
       cleanups.push(() => jazz.close());
@@ -1838,6 +1924,7 @@ describe("createJazz", () => {
       store: remote({ url, appId, secret: core.adminSecret }),
       authenticate,
       guestKeyAfterLink: "revoke",
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1887,6 +1974,7 @@ describe("createJazz", () => {
       permissions,
       store: remote({ url, appId, secret: core.adminSecret }),
       authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz, { sockets: true });
@@ -1929,6 +2017,7 @@ describe("createJazz", () => {
         store,
         authenticate,
         guestKeyAfterLink,
+        deviceAccounts: { classicalKeys: "accept" },
       }).ready();
       cleanups.push(() => jazz.close());
       const origin = await serve(jazz, { sockets: true });
@@ -3921,7 +4010,7 @@ describe("createJazz", () => {
 
     expect(truncation.rows).toEqual([todo.id]);
     expect(truncation.versionsDeleted).toBe(1);
-    expect(typeof truncation.operation).toBe("string");
+    expect(typeof truncation.at).toBe("number");
     expect((await jazz.db.all(app.todos)).map((row) => row.title)).toEqual([
       "redacted",
       "redacted",
@@ -3929,6 +4018,40 @@ describe("createJazz", () => {
     // Truncating again finds nothing left to delete.
     expect((await jazz.truncateHistory(app.todos, [todo.id])).versionsDeleted).toBe(0);
     await expect(jazz.truncateHistory("no_such_table", [todo.id])).rejects.toMatchObject({
+      status: 400,
+    });
+  }, 60_000);
+
+  it("erases a row and refuses every later write of it", async () => {
+    const appId = randomUUID();
+    const core = await startLocalJazzServer({ appId, inMemory: true });
+    cleanups.push(() => core.stop());
+    const store = remote({ url: core.url, appId, secret: core.adminSecret });
+    const jazz = await createJazz({ app, permissions, store, authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    const owner = randomUUID();
+    const todo = await jazz.db
+      .insert(app.todos, { title: "call +1 555 0100", owner })
+      .wait({ tier: "global" });
+    await jazz.db.update(app.todos, todo.id, { title: "call later" }).wait({ tier: "global" });
+    const other = await jazz.db
+      .insert(app.todos, { title: "keep me", owner })
+      .wait({ tier: "global" });
+
+    const erasure = await jazz.eraseRows(app.todos, [todo.id, randomUUID()]);
+
+    expect(erasure.rows).toEqual([todo.id]);
+    expect(erasure.versionsDeleted).toBe(1);
+    expect(typeof erasure.at).toBe("number");
+    expect((await jazz.db.all(app.todos)).map((row) => row.id)).toEqual([other.id]);
+    // Refused locally once the tombstone arrived, or by the core with
+    // `row_erased` if it had not yet.
+    await expect(
+      jazz.db.update(app.todos, todo.id, { title: "back" }).wait({ tier: "global" }),
+    ).rejects.toThrow();
+    // Erasing again finds nothing left.
+    expect((await jazz.eraseRows(app.todos, [todo.id])).rows).toEqual([]);
+    await expect(jazz.eraseRows("no_such_table", [todo.id])).rejects.toMatchObject({
       status: 400,
     });
   }, 60_000);

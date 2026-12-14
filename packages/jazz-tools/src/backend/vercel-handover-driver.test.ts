@@ -4,7 +4,14 @@
 // and its scripts, with real bash and flock: one driver however many
 // triggers, and earlier versions' handover claims refused.
 import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -17,7 +24,9 @@ import {
   SESSION_LIMIT_MS,
   TOKEN_MIN_LEFT_MS,
   TOKEN_MIN_START_MS,
+  claimSession,
   driverStartScript,
+  readDriverTokens,
   freshestToken,
   parseDriverToken,
   parseTriggerOutput,
@@ -123,7 +132,10 @@ function harness(attempt: Attempt, init: Partial<Harness> = {}) {
     },
     settle: async () => {
       h.calls.push("settle");
-      return h.settles.shift() ?? "unknown";
+      const settled = h.settles.shift() ?? "unknown";
+      // As clearStaleFence does: unfencing or marking moved removes the fence.
+      if (settled === "unfenced" || settled === "moved") h.fence = false;
+      return settled;
     },
     startCore: async () => {
       h.calls.push("start core");
@@ -526,6 +538,103 @@ describe("vercel() handover driver", () => {
     });
     expect((await drive()).phase).toBe("retired");
     expect(h.state!.history.find((e) => e.phase === "backoff")!.detail).toMatch(/HTTP 503/);
+  });
+});
+
+describe("vercel() handover driver, fences no attempt holds", () => {
+  it("settles a fence left by a restart from backoff before it starts another attempt", async () => {
+    const { h, drive } = harness(succeeds, {
+      state: {
+        format: 1,
+        session: SESSION,
+        phase: "backoff",
+        detail: "",
+        at: 0,
+        attempt: 1,
+        history: [],
+        nextAttemptAt: SESSION + 20 * HOUR,
+      },
+      fence: true,
+      settles: ["fresh", "unfenced"],
+    });
+    expect((await drive()).phase).toBe("retired");
+    // Settled (and the core started) before attempt 2 claimed anything.
+    const p = phases(h);
+    expect(p.indexOf("settling")).toBeLessThan(p.indexOf("claimed"));
+    expect(h.calls).toContain("start core");
+    expect(h.attempts).toHaveLength(1);
+  });
+
+  it("settles the fence an abort couldn't remove before the next attempt", async () => {
+    let n = 0;
+    const { h, drive } = harness(
+      async (params, x) => {
+        if (++n > 1) return succeeds(params, x);
+        params.onPhase?.("fenced", "");
+        // The abort's cleanup failed: the fence stays on the Drive.
+        x.fence = true;
+        params.onPhase?.("aborted", "the successor's core did not answer /health");
+        throw new Error("…aborted: …; cleaning up also failed: unfencing the source: HTTP 500");
+      },
+      { settles: ["unfenced"] },
+    );
+    expect((await drive()).phase).toBe("retired");
+    const p = phases(h);
+    const second = p.lastIndexOf("claimed");
+    expect(p.slice(p.indexOf("backoff"), second + 1)).toEqual(["backoff", "settling", "claimed"]);
+    expect(h.calls).toContain("start core");
+  });
+
+  it("stops waiting for an earlier version's claim once the base names another Sandbox", async () => {
+    let polls = 0;
+    const { h, drive } = harness(succeeds, {
+      claim: "held",
+      onSleep: (x) => {
+        // That version's handover committed.
+        if (++polls === 3) x.live = `${BASE}-g1`;
+      },
+    });
+    const final = await drive();
+    expect(final.phase).toBe("not-live");
+    expect(h.attempts).toEqual([]);
+  });
+});
+
+describe("vercel() handover driver's files", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "jazz-driver-files-"));
+  const jwt = (claims: object) =>
+    `${Buffer.from("{}").toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
+
+  it("uses the dropped token that lasts longest, removing expired and unreadable drops", () => {
+    const tokens = dir();
+    writeFileSync(join(tokens, "1.json"), JSON.stringify({ token: jwt({ exp: 100 }) }));
+    writeFileSync(
+      join(tokens, "2.json"),
+      JSON.stringify({ token: jwt({ exp: 300, owner_id: "team_x", project_id: "prj_y" }) }),
+    );
+    writeFileSync(join(tokens, "3.json"), JSON.stringify({ token: jwt({ exp: 10 }) }));
+    writeFileSync(join(tokens, "4.json"), "not json");
+    // A drop the trigger is still writing (a dot file) is not read.
+    writeFileSync(join(tokens, ".drop-1"), "partial");
+    expect(readDriverTokens(tokens, 50_000)).toMatchObject({
+      teamId: "team_x",
+      projectId: "prj_y",
+      expiresAt: 300_000,
+    });
+    expect(readdirSync(tokens).sort()).toEqual([".drop-1", "1.json", "2.json"]);
+    expect(readDriverTokens(join(tokens, "missing"), 0)).toBeUndefined();
+  });
+
+  it("claims the session as a directory, keeps it, and never takes over an earlier version's claim", async () => {
+    const root = dir();
+    mkdirSync(join(root, "tmp"));
+    const ours = join(root, "tmp", "jazz-handover-claim-1");
+    expect(claimSession(ours, 42)).toBe("ours");
+    expect(readFileSync(join(ours, "driver"), "utf8")).toBe("42\n");
+    expect(claimSession(ours, 42)).toBe("ours");
+    // An earlier version's function claimed session 2 first, as it does.
+    await run("bash", ["-c", claimHandoverScript(root), "jazz-claim-handover", "2"]);
+    expect(claimSession(join(root, "tmp", "jazz-handover-claim-2"), 42)).toBe("held");
   });
 });
 

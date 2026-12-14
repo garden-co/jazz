@@ -361,11 +361,17 @@ to it. Writes pause for a few seconds during the switch (2.5–4 s in our tests,
 anything goes wrong before the switch, the old core starts again and the new Sandbox is deleted.
 
 The handover runs inside the core's own Sandbox, not in your functions: the first request that finds
-the session due starts it there, with that request's Vercel OIDC token, and from then on it needs no
-function at all. A failed attempt is retried, a little later each time, until shortly before the
-session limit; if none succeeds, the core restarts cold at the limit, as it would without handovers.
-A core that gets no requests gets no token and doesn't hand over: it stops when idle and starts fresh
-on its next request anyway. The Sandbox logs each step to `/data/handover.log`.
+the session due starts it there and hands it that request's Vercel OIDC token (valid for about two
+hours), and a handover needs no function after that. A failed attempt is retried, a little later each
+time, until shortly before the session limit; a retry more than about two hours after the last request
+waits for a request to bring a fresh token. If no attempt succeeds, the core restarts cold at the
+limit, as it would without handovers. A core that gets no requests gets no token and doesn't hand
+over: it stops when idle and starts fresh on its next request anyway. The Sandbox logs each step to
+`/data/handover.log`.
+
+With `credentials` set (scripts outside a Vercel function), their token is what the handover uses:
+it is written into the core's Sandbox (under `/tmp`, readable only by the Sandbox's user) for the
+session, like the function's OIDC token otherwise. Use a token scoped to the project's team.
 
 The new Sandbox is named after the first, `jazz-<project>-<namespace>-g1`, then `-g2`, and so on,
 each with a Drive of its own. The first Sandbox stays and points to the one that serves the core now

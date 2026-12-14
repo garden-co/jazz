@@ -55,8 +55,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { HANDOVER_AGENT, HANDOVER_PORT } from "./vercel-handover-agent.js";
 
-export { HANDOVER_PORT };
-
 /** The base Sandbox's tag naming the Sandbox that serves the core. */
 export const LIVE_TAG = "jazz-live";
 /** The base Sandbox's tag counting its handovers (the live generation). */
@@ -155,7 +153,7 @@ const AGENT_FILE = "/tmp/jazz-handover-agent.js";
 //   installed (or when installing it fails) `RETIRED_VERSION`: newer than
 //   any release and without an addon, so no start runs any core there,
 //   even with `/data/trust` deleted (which earlier versions suggest).
-export const HANDOVER_FORMAT = 1;
+const HANDOVER_FORMAT = 1;
 
 /** What a fenced source's trust file says instead of a workload. */
 export const fencedTrust = (successor: string) =>
@@ -461,6 +459,12 @@ export async function handOver(params: HandoverParams): Promise<string> {
   const statusFile = `/tmp/jazz-handover-${attempt}.json`;
   const finalizeFile = `/tmp/jazz-handover-${attempt}.finalize`;
   let successor: HandoverSandbox | undefined;
+  /**
+   * Whether this attempt began provisioning its successor (its Drive, then
+   * its Sandbox): an abort then removes whatever of it exists by name, even
+   * a Sandbox whose create call failed or timed out and landed anyway.
+   */
+  let provisioning = false;
   let fencedAt: number | undefined;
   let originalTrust: Buffer | null = null;
   /** The forwarding core's install during the copy (see `copying`). */
@@ -550,11 +554,24 @@ export async function handOver(params: HandoverParams): Promise<string> {
         }
       }
     }
-    if (successor) {
-      await successor.stop().catch(() => {});
-      await successor
-        .delete?.()
-        .catch((error) => problems.push(`deleting ${successorName}: ${describeError(error)}`));
+    if (provisioning) {
+      // Never live (the base names another Sandbox, or this commit never
+      // landed): it holds nothing anyone uses.
+      const created =
+        successor ??
+        (await sdk.Sandbox.get({ name: successorName, resume: false, ...creds }).catch(
+          (error: unknown) => {
+            if ((error as { response?: { status?: unknown } })?.response?.status !== 404)
+              problems.push(`looking up ${successorName}: ${describeError(error)}`);
+            return undefined;
+          },
+        ));
+      if (created) {
+        await created.stop().catch(() => {});
+        await created
+          .delete?.()
+          .catch((error) => problems.push(`deleting ${successorName}: ${describeError(error)}`));
+      }
       await deleteDrive(successorDrive).catch((error) =>
         problems.push(`deleting Drive ${successorDrive}: ${describeError(error)}`),
       );
@@ -619,6 +636,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
       return await abort("too little time is left before the handover's deadline to start it");
     }
     if (blocked()) return await abort(blocked()!);
+    provisioning = true;
     await sdk.Drive.getOrCreate({
       name: successorDrive,
       region: params.region,

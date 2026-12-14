@@ -818,6 +818,18 @@ test("an encrypting app's system tables take a session's own writes over its soc
     });
     assert.equal(deployed.status, 200, await deployed.clone().text());
     const { bundle } = await deployed.json();
+    // These device accounts sign in with Ed25519 alone (their backend states
+    // them, publishing no key): keep accepting that, as an app keeping older
+    // clients does, before a first sign-in decides a new app's "refuse".
+    const staged = await mf.dispatchFetch(
+      `http://core/apps/${APP}/admin/accounts/device-account-settings`,
+      {
+        method: "POST",
+        headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+        body: JSON.stringify({ classicalKeys: "accept" }),
+      },
+    );
+    assert.equal(staged.status, 200, await staged.clone().text());
     const { appId } = await (
       await mf.dispatchFetch("http://core/app", {
         headers: { "X-Jazz-Backend-Credential": SECRET, "X-Jazz-Backend-Access": "backend" },

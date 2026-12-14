@@ -340,13 +340,6 @@ const deploymentScenarios: Record<DeploymentScenario, Platform> = {
   },
 };
 
-export const deploymentScenarioNames: Record<DeploymentScenario, string> = {
-  vercel: "Vercel",
-  cloudflare: "Cloudflare",
-  aws: "AWS",
-  server: "Server",
-};
-
 /** Lines of text from `y`, `step` apart, in one style. */
 function Lines({
   x,

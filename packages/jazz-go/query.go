@@ -82,6 +82,7 @@ type Query[R any] struct {
 	order       []Order[R]
 	limit       *int
 	offset      *int
+	cursor      *R
 	include     []Include[R]
 	selected    []string
 	selectItems []any
@@ -96,6 +97,13 @@ type Query[R any] struct {
 
 // NewQuery is a query of every row of table, read as R.
 func NewQuery[R any](table string) *Query[R] { return &Query[R]{table: table} }
+
+// derivedQuery carries execution settings into a query derived from one source.
+// The caller supplies the existing query shape and whether its typed parts
+// address hopped-to rows. The read tier belongs to the whole derived query.
+func derivedQuery[To, From any](source *Query[From], raw *queryJSON, afterHop bool) *Query[To] {
+	return &Query[To]{table: source.table, raw: raw, afterHop: afterHop, tier: source.tier}
+}
 
 func (q *Query[R]) clone() *Query[R] {
 	c := *q
@@ -120,6 +128,13 @@ func (q *Query[R]) OrderBy(orders ...Order[R]) *Query[R] {
 	return c
 }
 
+// After resumes the query just after lastRow in its sort order.
+func (q *Query[R]) After(lastRow R) *Query[R] {
+	c := q.clone()
+	c.cursor = &lastRow
+	return c
+}
+
 // Limit keeps at most n rows.
 func (q *Query[R]) Limit(n int) *Query[R] {
 	c := q.clone()
@@ -136,6 +151,9 @@ func (q *Query[R]) Offset(n int) *Query[R] {
 
 func (q *Query[R]) toJSON() queryJSON {
 	typed := queryJSON{Limit: q.limit, Offset: q.offset, Select: q.selectItems}
+	if q.cursor != nil {
+		typed.Cursor = q.cursor
+	}
 	for _, w := range q.where {
 		c := condJSON{Column: w.column, Op: w.op}
 		if w.hasVal {
@@ -173,7 +191,7 @@ func (q *Query[R]) toJSON() queryJSON {
 
 func (j queryJSON) empty() bool {
 	return len(j.Where) == 0 && len(j.OrderBy) == 0 && j.Limit == nil && j.Offset == nil &&
-		j.Select == nil && len(j.Include) == 0
+		j.Cursor == nil && j.Select == nil && len(j.Include) == 0
 }
 
 // merged is j with typed's parts added: conditions, orders and includes
@@ -183,6 +201,9 @@ func (j queryJSON) merged(typed queryJSON) queryJSON {
 	out.Where = append(out.Where, typed.Where...)
 	out.OrderBy = append(out.OrderBy, typed.OrderBy...)
 	out.Include = append(out.Include, typed.Include...)
+	if typed.Cursor != nil {
+		out.Cursor = typed.Cursor
+	}
 	if typed.Limit != nil {
 		out.Limit = typed.Limit
 	}

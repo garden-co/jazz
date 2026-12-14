@@ -181,3 +181,66 @@ exists.members(anyOf({ userId: session.user }, untyped));
 exists.members(allOf(untyped));
 exists.members(not(untyped));
 not(untyped);
+
+// ---------------------------------------------------------------------------
+// readHistory (SPEC 7.6)
+// ---------------------------------------------------------------------------
+
+const { hasCurrentAccess, hasHistoricalAccess } = schema;
+const isAdmin = { role: "admin" } as const;
+
+// Fine: every form the design names.
+definePermissions({ chats: { readHistory: true }, members: { readHistory: false } });
+definePermissions({
+  chats: { readHistory: hasCurrentAccess() },
+  members: { readHistory: allOf(hasCurrentAccess(), hasHistoricalAccess()) },
+});
+definePermissions({
+  chats: { readHistory: { isPublic: true } },
+  members: { readHistory: { now: isAdmin } },
+});
+definePermissions({
+  chats: { readHistory: (chat) => ({ now: isMember(chat.id), past: isMember(chat.id) }) },
+  members: { readHistory: anyOf(hasCurrentAccess(), { now: isAdmin, past: isAdmin }) },
+});
+
+// The helpers only belong in readHistory.
+// @ts-expect-error hasCurrentAccess() in read
+definePermissions({ chats: { read: hasCurrentAccess() }, members: {} });
+definePermissions({
+  chats: {},
+  // @ts-expect-error hasHistoricalAccess() inside anyOf in delete
+  members: { delete: anyOf({ userId: session.user }, hasHistoricalAccess()) },
+});
+// @ts-expect-error hasCurrentAccess() returned by a function-form read
+definePermissions({ chats: { read: () => hasCurrentAccess() }, members: {} });
+definePermissions({
+  chats: {},
+  // @ts-expect-error hasHistoricalAccess() inside allOf, returned by a function-form update
+  members: { update: (m) => allOf({ userId: m.userId }, hasHistoricalAccess()) },
+});
+// @ts-expect-error a history helper inside exists
+exists.members(hasCurrentAccess());
+
+// Not under `not`.
+// @ts-expect-error not of hasCurrentAccess()
+not(hasCurrentAccess());
+// @ts-expect-error not of a helper inside allOf
+not(allOf({ isPublic: true }, hasHistoricalAccess()));
+
+// Not inside `past`.
+// @ts-expect-error hasCurrentAccess() inside past
+definePermissions({ chats: { readHistory: { now: true, past: hasCurrentAccess() } }, members: {} });
+
+// Conditions inside now and past are checked against the table.
+// @ts-expect-error unknown column in now
+definePermissions({ chats: { readHistory: { now: { nmae: "x" } } }, members: {} });
+definePermissions({
+  chats: {},
+  // @ts-expect-error unknown column in past, inside anyOf
+  members: { readHistory: anyOf(hasCurrentAccess(), { now: isAdmin, past: { rol: "admin" } }) },
+});
+
+// There is no allowedTo.readHistory.
+// @ts-expect-error allowedTo has no readHistory
+allowedTo.readHistory(m0.chatId);

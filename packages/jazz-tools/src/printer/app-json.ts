@@ -15,7 +15,7 @@ export interface ColumnObject {
   $comment?: string;
 }
 
-export type RelationJson =
+type RelationJson =
   | { rel: string; column: string; $comment?: string }
   | { reverse: string; relation: string; $comment?: string };
 
@@ -54,8 +54,13 @@ export type MigrateOpJson =
 export interface AppJson {
   format: 1;
   tables: Record<string, TableJson>;
-  history?: Record<string, { tables: Record<string, TableJson>; $comment?: string }>;
+  history?: Record<
+    string,
+    { tables: Record<string, TableJson>; systemTablesVersion?: number; $comment?: string }
+  >;
   migrations?: MigrationJson[];
+  /** The current version's system tables version; left out at the first. */
+  systemTablesVersion?: number;
   transforms?: Record<string, { stored: ColumnJson; view: ColumnJson }>;
   /** App-wide encryption settings from the app file. */
   encryption?: Record<string, unknown>;
@@ -70,6 +75,8 @@ export type PolicyJson =
 
 export interface TablePoliciesJson {
   read?: PolicyJson;
+  /** Who may read past versions (SPEC 7.6): `"true"`, `"false"` or a rule. */
+  readHistory?: PolicyJson;
   insert?: PolicyJson;
   update?: PolicyJson | { old: PolicyJson; new: PolicyJson };
   delete?: PolicyJson;

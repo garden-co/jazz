@@ -7,12 +7,12 @@ export interface Chat {
   isPublic: boolean;
   joinCode: string | null;
 }
-export interface ChatInsert {
+interface ChatInsert {
   name?: string | null;
   isPublic: boolean;
   joinCode?: string | null;
 }
-export interface Message {
+interface Message {
   readonly id: string;
   chatId: string;
   text: string;
@@ -21,19 +21,19 @@ export interface Message {
   sentAt: string;
   tags: string[];
 }
-export interface MessageInsert {
+interface MessageInsert {
   chatId: string;
   text: string;
   senderId: string;
   sentAt: string;
   tags?: string[];
 }
-export interface Profile {
+interface Profile {
   readonly id: string;
   name: string;
   avatar: string | null;
 }
-export interface ProfileInsert {
+interface ProfileInsert {
   name: string;
   avatar?: string | null;
 }
@@ -80,7 +80,7 @@ interface Transforms {
   isoDate: { stored: Date; view: string };
 }
 export type AppComputed = ComputedImpl<Types>;
-export type AppTransforms = TransformImpl<Transforms, Types>;
+type AppTransforms = TransformImpl<Transforms, Types>;
 
 declare const computed: AppComputed;
 declare const transforms: AppTransforms;

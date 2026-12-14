@@ -47,7 +47,7 @@ import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
 import { accountAppId } from "../accounts/local-first.js";
 
-export const VERCEL_CORE_PORT = 1625;
+const VERCEL_CORE_PORT = 1625;
 
 /** What a `vercel()` namespace function is called with, for each deployment. */
 export interface VercelNamespaceContext {
@@ -207,7 +207,7 @@ export interface SandboxCommandResult {
 }
 
 /** A core reached at `url` with this backend credential: `remote()`'s core. */
-export type OpenRemote = (target: {
+type OpenRemote = (target: {
   appId: string;
   url: string;
   backendCredential: () => string | Promise<string>;
@@ -304,7 +304,7 @@ const isWakeConflict = (error: unknown) => /\b409\b|already attached|conflict/i.
  * that name: `@vercel/sandbox`'s `APIError` with a 404 response. Any other
  * failure (a 5xx, the network) says nothing about whether it exists.
  */
-export const isNotFound = (error: unknown): boolean => {
+const isNotFound = (error: unknown): boolean => {
   const status = (error as { response?: { status?: unknown } })?.response?.status;
   if (typeof status === "number") return status === 404;
   return /\b404\b/.test(String((error as { message?: unknown })?.message ?? error));
@@ -784,7 +784,7 @@ export const FORWARDER_VERSION_PREFIX = "9999.0.0-forwarder-";
  *
  * @internal
  */
-export const FORWARD_CHECK =
+const FORWARD_CHECK =
   "const addon = require(process.argv[1]);" +
   " const format = typeof addon.forwardSupported === 'function' ? addon.forwardSupported() : 0;" +
   " if (!(format >= 1)) { console.error('forwardSupported() is ' + format); process.exit(3); }";
@@ -1036,7 +1036,7 @@ const PER_BRANCH_RECIPE =
   'namespace: ({ environment, branch }) => environment === "production" ? "production" : perBranch(branch)';
 
 /** Why `vercel()` needs a namespace, with the usual choices to copy. */
-export function missingNamespaceError(): Error {
+function missingNamespaceError(): Error {
   return new Error(
     "vercel(): pass `namespace`, which names this deployment's core (its Sandbox is jazz-<project>-<namespace>). The usual choices:\n" +
       '  vercel({ blobs: "sqlite", namespace: ({ environment }) => environment, region: "iad1" }) // one core per Vercel environment\n' +
@@ -1048,7 +1048,7 @@ export function missingNamespaceError(): Error {
 const SANDBOX_REGIONS_DOCS = "https://vercel.com/docs/sandbox/concepts/regions";
 
 /** Why `vercel()` needs a region, with the one that keeps existing cores where they are. */
-export function missingRegionError(): Error {
+function missingRegionError(): Error {
   return new Error(
     "vercel(): pass `region`, the Vercel region this deployment's core runs and keeps its data in (its Sandbox and its Drive, fixed when the core is created). " +
       "Earlier versions created every core in iad1; to keep existing cores where they are, pass:\n" +
@@ -1231,7 +1231,7 @@ export function perBranch(branch: string | undefined): string {
 }
 
 /** The context a namespace function gets for the deployment `env` describes. */
-export function namespaceContext(env: Record<string, string | undefined>): VercelNamespaceContext {
+function namespaceContext(env: Record<string, string | undefined>): VercelNamespaceContext {
   return {
     environment: env.VERCEL_TARGET_ENV || env.VERCEL_ENV || "development",
     branch: env.VERCEL_GIT_COMMIT_REF || undefined,
@@ -1243,7 +1243,7 @@ export function namespaceContext(env: Record<string, string | undefined>): Verce
  * call time, or a function's result): what it becomes in the Sandbox's
  * name, refused when empty or too long for `project`.
  */
-export function checkNamespace(
+function checkNamespace(
   namespace: unknown,
   project: string,
   context?: VercelNamespaceContext,
@@ -2081,8 +2081,8 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
   /**
    * Resolves once app work on the backend's own link needs the core (true):
    * at once when it does now, else at the next work that does. With nothing
-   * saying (no `linkDemand`, while `createJazz` opens the link) it resolves
-   * at once (false); it also does when `signal` aborts.
+   * saying (no `linkDemand`: a store opened without `createJazz`) it
+   * resolves at once (false); it also does when `signal` aborts.
    *
    * That link reconnects through this, so with nothing to do it never wakes
    * a stopped core, as the warm instances of a removed deployment did for
@@ -2362,15 +2362,18 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       : `jazz: vercel(): core ${coreBase} never hands over (rotateAfterMs: 0)`,
   );
   // Clients in this process (the backend's own session) reach the core through
-  // an in-process origin, so each of their requests and reconnects wakes it;
-  // they go on through the current remote core's own in-process origin, which
-  // presents the backend credential.
+  // an in-process origin, which wakes it for their requests and, once app
+  // work needs it, their reconnects; they go on through the current remote
+  // core's own in-process origin, which presents the backend credential.
   const route = (params.routeClient ?? routeJazzCoreClient)({
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
       const send = async (sent: Request) => {
-        const inner = (await ensure()).core;
+        // Only the backend itself calls this (publishing its bundle, its
+        // session's own HTTP), never a request: it may resume the core, but
+        // creates one only for app work that needs it (see `demanded`).
+        const inner = (await ensure(linkDemand?.needsServer() ?? false)).core;
         const fetchCore = inner.clientTransport?.fetch ?? globalThis.fetch;
         return fetchCore(new Request(`${inner.serverUrl}${url.pathname}${url.search}`, sent));
       };
@@ -2445,7 +2448,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
                 // A connection that never reached the core counts toward
                 // recycling its session; a dropped one only wakes it: the
                 // client reconnects, and its next session finds it awake.
-                if (event.kind === "close" && inner?.opened && !reached) connectionUnreached();
+                // (A remote core's socket always has `opened`: what counts
+                // is whether it resolved, the core's 101.)
+                if (event.kind === "close" && !reached) connectionUnreached();
                 else if (event.kind === "close" && event.code === 1006) distrust();
                 onEvent(error, event);
               },

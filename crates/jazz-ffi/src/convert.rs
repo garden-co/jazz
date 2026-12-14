@@ -9,7 +9,7 @@ use base64::Engine as _;
 use jazz_app_support::jazz::query::where_condition::{WhereValueRole, decode_where_condition};
 use jazz_app_support::jazz::query::{self as q, OrderDirection, Predicate};
 use jazz_app_support::jazz::records::Value as CoreValue;
-use jazz_app_support::jazz::tools::deployment::artifact::load_relations;
+use jazz_app_support::jazz::tools::deployment::artifact::load_query_metadata;
 use jazz_app_support::jazz::tools::deployment::artifact::relations::RelationKind;
 use jazz_app_support::jazz::tools::{
     ColumnType, ObjectId, OrderedRowDelta, QueryResultField, Schema, TableName, TableSchema, Value,
@@ -269,9 +269,12 @@ fn included_row(include: &IncludeShape, id: Option<ObjectId>, values: Vec<Value>
     Json::Object(row)
 }
 
-/// A table's relations as `jazz.app.json` declares them.
+/// Relation targets and transformed columns declared in `jazz.app.json`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Relations(std::collections::HashMap<String, Vec<Relation>>);
+pub(crate) struct QueryMetadata {
+    relations: std::collections::HashMap<String, Vec<Relation>>,
+    transformed: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Relation {
@@ -283,15 +286,20 @@ pub(crate) struct Relation {
     pub forward: bool,
 }
 
-impl Relations {
+impl QueryMetadata {
     /// From the text of `jazz.app.json`, as jazz resolves them: an app
     /// whose relations don't resolve is refused. Only relations are checked
     /// here; opening checks the rest as for any client.
     pub(crate) fn read(app: &str) -> Result<Self> {
-        let relations = load_relations(app.as_bytes())
+        let (relations, codegen) = load_query_metadata(app.as_bytes())
             .map_err(|error| refused(format!("app files: {error}")))?;
-        Ok(Self(
-            relations
+        Ok(Self {
+            transformed: codegen
+                .tables
+                .into_iter()
+                .map(|(name, table)| (name, table.transforms.into_keys().collect()))
+                .collect(),
+            relations: relations
                 .iter()
                 .map(|(table, relations)| {
                     let relations = relations
@@ -313,11 +321,11 @@ impl Relations {
                     (table.clone(), relations)
                 })
                 .collect(),
-        ))
+        })
     }
 
     pub(crate) fn get(&self, table: &str, name: &str) -> Option<&Relation> {
-        self.0
+        self.relations
             .get(table)?
             .iter()
             .find(|relation| relation.name == name)
@@ -367,7 +375,7 @@ pub(crate) fn parse(text: &str, what: &str) -> Result<Json> {
 /// its rows.
 pub(crate) fn query(
     schema: &Schema,
-    relations: &Relations,
+    relations: &QueryMetadata,
     query_json: &Json,
 ) -> Result<(String, q::Query, Shape)> {
     let Json::Object(object) = query_json else {
@@ -387,7 +395,51 @@ pub(crate) fn query(
     query.select = parts.select;
     query.array_subqueries = parts.includes;
     query.partial = parts.partial;
+    apply_cursor(&mut query, &shape.table, relations, object)?;
     Ok((table_name.to_owned(), query, shape))
+}
+
+/// Only the saved order keys identify the boundary; included rows and other
+/// fields of the binding's row never enter the core query or its sync message.
+pub(crate) fn apply_cursor(
+    query: &mut q::Query,
+    table: &TableSchema,
+    metadata: &QueryMetadata,
+    object: &Map<String, Json>,
+) -> Result<()> {
+    let Some(row) = object.get("cursor") else {
+        return Ok(());
+    };
+    let row = row
+        .as_object()
+        .ok_or_else(|| refused("cursor must be a row object"))?;
+    let branches = table
+        .branch_by
+        .iter()
+        .map(|name| name.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let mut cursor = q::Cursor::new();
+    for name in query.cursor_columns(&branches) {
+        if metadata
+            .transformed
+            .get(&query.table)
+            .is_some_and(|fields| fields.contains(name))
+        {
+            return Err(unsupported(format!(
+                "cursor pagination on transformed column `{name}`"
+            )));
+        }
+        let value = row
+            .get(name)
+            .ok_or_else(|| refused(format!("cursor row is missing column `{name}`")))?;
+        let info = column(table, &query.table, name)?;
+        cursor.insert(
+            name.to_owned(),
+            core(to_value(value, &info.column_type, info.nullable, name)?),
+        );
+    }
+    query.after = Some(Box::new(cursor));
+    Ok(())
 }
 
 /// One level of a query: the root, or an include's child query.
@@ -404,7 +456,7 @@ struct Parts {
 
 fn level(
     schema: &Schema,
-    relations: &Relations,
+    relations: &QueryMetadata,
     table_name: &str,
     object: &Map<String, Json>,
     path: &str,
@@ -414,7 +466,7 @@ fn level(
     for key in object.keys() {
         match key.as_str() {
             "where" | "orderBy" | "limit" | "include" | "select" => {}
-            "table" | "offset" if root => {}
+            "table" | "offset" | "cursor" if root => {}
             "offset"
                 if matches!(object.get("offset"), Some(Json::Null))
                     || object.get("offset").and_then(Json::as_u64) == Some(0) => {}
@@ -460,7 +512,7 @@ fn level(
                 .get("column")
                 .and_then(Json::as_str)
                 .ok_or_else(|| refused(format!("{at} needs a \"column\"")))?;
-            column(table, table_name, name)?;
+            order_column(table, table_name, name)?;
             let direction = match entry.get("direction").and_then(Json::as_str) {
                 None | Some("asc") => OrderDirection::Asc,
                 Some("desc") => OrderDirection::Desc,
@@ -740,6 +792,133 @@ fn child_shape_columns(
     Ok(columns)
 }
 
+/// The author columns every table has: who created, last updated and
+/// (with `includeDeleted`) deleted a row.
+const AUTHORS: [&str; 3] = ["$createdBy", "$updatedBy", "$deletedBy"];
+
+/// Which part of an author column a name means, if it names one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorPart {
+    /// `$createdBy` itself: `{account, identity}`.
+    Whole,
+    /// `$createdBy.account`: the account's id, a UUID.
+    Account,
+    /// `$createdBy.identity`: the exact login, `{issuer, subject}`.
+    Identity,
+}
+
+fn author_part(name: &str) -> Option<(&str, AuthorPart)> {
+    AUTHORS.iter().find_map(|&author| {
+        let rest = name.strip_prefix(author)?;
+        let part = match rest {
+            "" => AuthorPart::Whole,
+            ".account" => AuthorPart::Account,
+            ".identity" => AuthorPart::Identity,
+            _ => return None,
+        };
+        Some((author, part))
+    })
+}
+
+/// A column an `orderBy` may name: any column, or an author's `.account`.
+/// A whole author and its `.identity` have no order.
+pub(crate) fn order_column(table: &TableSchema, table_name: &str, name: &str) -> Result<()> {
+    match author_part(name) {
+        Some((_, AuthorPart::Account)) => Ok(()),
+        Some((author, _)) => Err(refused(format!(
+            "{name} can't be ordered by; order by {author}.account"
+        ))),
+        None => column(table, table_name, name).map(|_| ()),
+    }
+}
+
+/// A condition on an author column. `.account` compares the account's id
+/// (eq, ne, in, notIn); `.identity` compares the exact login, an
+/// `{issuer, subject}` object (eq, ne). Both take null tests, which only a
+/// deleted row's `$deletedBy` can pass.
+fn author_predicate(
+    decoded: &jazz_app_support::jazz::query::where_condition::WhereCondition<'_>,
+    author: &str,
+    part: AuthorPart,
+    path: &str,
+) -> Result<Predicate> {
+    use jazz_app_support::jazz::query::where_condition::{WhereCompare, WhereTest};
+    let name = decoded.column;
+    let op = |test: &WhereTest<'_>| match test {
+        WhereTest::Compare(WhereCompare::Eq, _) => "eq",
+        WhereTest::Compare(WhereCompare::Ne, _) => "ne",
+        WhereTest::Compare(WhereCompare::Lt, _) => "lt",
+        WhereTest::Compare(WhereCompare::Lte, _) => "lte",
+        WhereTest::Compare(WhereCompare::Gt, _) => "gt",
+        WhereTest::Compare(WhereCompare::Gte, _) => "gte",
+        WhereTest::In { negated: false, .. } => "in",
+        WhereTest::In { negated: true, .. } => "notIn",
+        WhereTest::Contains(_) => "contains",
+        WhereTest::Null(_) => "isNull",
+    };
+    match part {
+        AuthorPart::Whole => Err(unsupported(format!(
+            "conditions on the whole {name} ({path}); filter on {author}.account or {author}.identity"
+        ))),
+        AuthorPart::Account => {
+            let value_path = format!("{path}.value");
+            match &decoded.test {
+                WhereTest::Compare(WhereCompare::Eq | WhereCompare::Ne, _)
+                | WhereTest::In { .. }
+                | WhereTest::Null(_) => {}
+                test => {
+                    return Err(refused(format!(
+                        "{path}: \"{}\" doesn't apply to {name}; it takes eq, ne, in, notIn or a null test",
+                        op(test)
+                    )));
+                }
+            }
+            decoded.to_predicate(q::col(name), |value, _| {
+                Ok(lit(to_value(value, &ColumnType::Uuid, false, &value_path)?))
+            })
+        }
+        AuthorPart::Identity => {
+            let login = |value: &Json| -> Result<Predicate> {
+                let issuer_subject = value.as_object().and_then(|object| {
+                    if object.len() != 2 {
+                        return None;
+                    }
+                    Some((
+                        object.get("issuer")?.as_str()?,
+                        object.get("subject")?.as_str()?,
+                    ))
+                });
+                let (issuer, subject) = issuer_subject.ok_or_else(|| {
+                    refused(format!(
+                        "{path}.value must be an identity, {{\"issuer\": string, \"subject\": string}}, not {value}"
+                    ))
+                })?;
+                Ok(q::all_of([
+                    q::eq(
+                        q::col(format!("{name}.issuer")),
+                        q::lit(CoreValue::String(issuer.to_owned())),
+                    ),
+                    q::eq(
+                        q::col(format!("{name}.subject")),
+                        q::lit(CoreValue::String(subject.to_owned())),
+                    ),
+                ]))
+            };
+            match &decoded.test {
+                WhereTest::Compare(WhereCompare::Eq, value) => login(value),
+                WhereTest::Compare(WhereCompare::Ne, value) => Ok(q::not(login(value)?)),
+                WhereTest::Null(_) => decoded.to_predicate(q::col(name), |_, _| {
+                    unreachable!("a null test has no value")
+                }),
+                test => Err(refused(format!(
+                    "{path}: \"{}\" doesn't apply to {name}; it takes eq, ne or a null test",
+                    op(test)
+                ))),
+            }
+        }
+    }
+}
+
 pub(crate) fn predicate(
     table: &TableSchema,
     table_name: &str,
@@ -748,6 +927,9 @@ pub(crate) fn predicate(
 ) -> Result<Predicate> {
     let decoded =
         decode_where_condition(condition).map_err(|error| refused(format!("{path}: {error}")))?;
+    if let Some((author, part)) = author_part(decoded.column) {
+        return author_predicate(&decoded, author, part, path);
+    }
     let column = column(table, table_name, decoded.column)?;
     let path = format!("{path}.value");
     decoded.to_predicate(q::col(column.name), |value, role| {

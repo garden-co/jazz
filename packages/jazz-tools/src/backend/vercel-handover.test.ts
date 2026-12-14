@@ -73,6 +73,8 @@ function fakeVercel(script: {
   duringUpdate?: (boxes: Map<string, FakeBox>) => void;
   /** Writing the source's moved file fails this many times (Infinity: always). */
   movedWriteFails?: number;
+  /** The create call fails (times out), though Vercel creates the Sandbox. */
+  createLandsLate?: boolean;
   /** Sandboxes whose lookups fail with a 503. */
   unreadable?: string[];
   /** Whether installing the forwarding core on a retired base works (default). */
@@ -239,6 +241,8 @@ function fakeVercel(script: {
         const b = box(name);
         b.core = false;
         b.tags = { ...(params.tags as Record<string, string>) };
+        if (script.createLandsLate)
+          throw new Error("the Sandbox API call to create it took over 180000 ms");
         return handle(b);
       },
     },
@@ -301,7 +305,10 @@ function fakeVercel(script: {
       },
       healthy: async (url) =>
         url.includes(`${BASE}-g`) ? script.successorHealthy !== false : true,
-      onPhase: (phase) => phases.push(phase),
+      onPhase: (phase) => {
+        phases.push(phase);
+        calls.push(`phase ${phase}`);
+      },
       ...(extra.deadline !== undefined && { deadline: extra.deadline }),
       ...(extra.precondition && { precondition: extra.precondition }),
       ...(extra.insideSource && { insideSource: true }),
@@ -1062,6 +1069,44 @@ describe("vercel() handover driven from inside its source", () => {
       expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
     } finally {
       vercel.restore();
+    }
+  });
+
+  it("deletes a successor whose create call failed but landed, with its Drive", async () => {
+    const vercel = fakeVercel({ agent: [following], createLandsLate: true });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/took over 180000 ms/);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.drives.size).toBe(0);
+      expect(vercel.boxes.get(BASE)!.core).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("reports retired before it ends the Sandbox it runs in, and ends it last", async () => {
+    for (const [source, end] of [
+      [BASE, `${BASE}: stop`],
+      [`${BASE}-g1`, `${BASE}-g1: delete`],
+    ] as const) {
+      const vercel = fakeVercel({ agent: [following], forwarder: "fails" });
+      try {
+        vercel.box(BASE, { "/data/trust": TRUST });
+        if (source !== BASE) {
+          vercel.boxes.get(BASE)!.tags = { [LIVE_TAG]: source, [GENERATION_TAG]: "1" };
+          vercel.box(source, { "/data/trust": TRUST });
+        }
+        const { error } = await vercel.run(source, { insideSource: true });
+        expect(error).toBeUndefined();
+        const retired = vercel.calls.indexOf("phase retired");
+        expect(retired).toBeGreaterThan(vercel.calls.indexOf("phase committed"));
+        expect(vercel.calls.slice(retired + 1)).toEqual([end]);
+      } finally {
+        vercel.restore();
+      }
     }
   });
 
