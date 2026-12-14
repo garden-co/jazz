@@ -52,6 +52,12 @@ impl DeclaredEncryption {
         self.versions.get(hash).filter(|e| !e.is_empty())
     }
 
+    /// Whether some version declares an encrypted table. A version named
+    /// with no entries declares none, as [`Self::entries`] reads it.
+    pub fn declares_encrypted_tables(&self) -> bool {
+        self.versions.values().any(|entries| !entries.is_empty())
+    }
+
     /// Whether nothing is declared.
     pub fn is_empty(&self) -> bool {
         self.versions.values().all(BTreeMap::is_empty)
