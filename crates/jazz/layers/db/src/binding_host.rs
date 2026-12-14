@@ -515,12 +515,27 @@ pub fn validate_deployable_schema(schema: &[u8]) -> HostResult<JazzSchema> {
 
 /// How long a Remote one-shot read waits for the server to cover it
 /// without progress before failing with `NotObserved` (see
-/// [`CoverageBudget`]).
+/// [`CoverageBudget`]). It is awake time: time the process spent
+/// suspended does not count.
 pub const REMOTE_READ_COVERAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// A Remote read never waits for the server's coverage longer than this
 /// many budgets, however steadily the writes ahead of it settle.
 pub const REMOTE_READ_COVERAGE_CAP: u32 = 10;
+
+/// How often a waiting Remote read's budget asks to be woken to see that
+/// the process is still running (see [`CoverageBudget`]).
+pub const REMOTE_READ_AWAKE_PROBE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How late a wake may come before the budget takes the process to have
+/// been suspended (frozen between serverless requests, a stopped process,
+/// a backgrounded app).
+pub const REMOTE_READ_LATE_WAKE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How much awake time a budget still allows after a suspension, however
+/// little was left: the answer may be among the messages that arrived
+/// while the process was suspended, and the host reads them first.
+pub const REMOTE_READ_AFTER_SUSPEND: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A Remote read's wait for the server's coverage, spent once `budget`
 /// passes with no progress toward its answer: from its first wait, and
@@ -537,7 +552,19 @@ pub const REMOTE_READ_COVERAGE_CAP: u32 = 10;
 /// busy one. Commits staged after the read, and the sessions' commits a
 /// relay carries, are not ahead of it and do not count. With nothing
 /// settling (a silent server, a lost link, nothing ahead of the read) it
-/// is a plain wall-clock budget.
+/// is a plain budget of awake time.
+///
+/// Awake time: a waiting budget asks to be woken every
+/// [`REMOTE_READ_AWAKE_PROBE`]. A check that comes more than
+/// [`REMOTE_READ_LATE_WAKE`] after the wake it asked for finds the
+/// process was suspended (a serverless function frozen between requests),
+/// and counts only the time up to that wake: the server cannot be blamed
+/// for time this process was not running to hear it. After such a check
+/// the budget lasts at least [`REMOTE_READ_AFTER_SUSPEND`] more, so the
+/// messages that arrived meanwhile are read before it fails. On `wasm32`
+/// (browsers) the budget is wall-clock: a hidden tab's timers are
+/// throttled by up to a minute, which would look like a suspension and
+/// stretch the budget many times over.
 pub struct CoverageBudget<
     N,
     #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
@@ -546,11 +573,27 @@ pub struct CoverageBudget<
     db: Rc<Db<Driver>>,
     budget: std::time::Duration,
     now: N,
-    /// From the first check: when the read began, the settled count then,
-    /// and how many commits were ahead of it.
-    began: std::cell::Cell<Option<(web_time::Instant, u64, u64)>>,
-    /// When the wait last made progress, and the settled count then.
-    since: std::cell::Cell<Option<(web_time::Instant, u64)>>,
+    /// The awake clock, from the first check.
+    clock: std::cell::Cell<Option<AwakeClock>>,
+    /// From the first check: the awake time the read began at, the
+    /// settled count then, and how many commits were ahead of it.
+    began: std::cell::Cell<Option<(std::time::Duration, u64, u64)>>,
+    /// The awake time the wait last made progress at, and the settled
+    /// count then.
+    since: std::cell::Cell<Option<(std::time::Duration, u64)>>,
+}
+
+/// A budget's count of awake time (see [`CoverageBudget`]).
+#[derive(Clone, Copy)]
+struct AwakeClock {
+    /// When it last checked.
+    last: web_time::Instant,
+    /// The wake it asked for then.
+    wake: web_time::Instant,
+    /// Awake time counted so far.
+    awake: std::time::Duration,
+    /// The awake time it lasts at least until, after a suspension.
+    not_before: std::time::Duration,
 }
 
 impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<N, Driver> {
@@ -560,6 +603,7 @@ impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<
             db,
             budget,
             now,
+            clock: std::cell::Cell::new(None),
             began: std::cell::Cell::new(None),
             since: std::cell::Cell::new(None),
         }
@@ -568,33 +612,62 @@ impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<
     /// Whether the budget is spent; the first call starts it.
     pub fn spent(&self) -> bool {
         let now = (self.now)();
+        let mut clock = match self.clock.get() {
+            None => AwakeClock {
+                last: now,
+                wake: now,
+                awake: std::time::Duration::ZERO,
+                not_before: std::time::Duration::ZERO,
+            },
+            Some(clock) => {
+                let mut clock = clock;
+                let gap = now.saturating_duration_since(clock.last);
+                if cfg!(not(target_arch = "wasm32")) && now > clock.wake + REMOTE_READ_LATE_WAKE {
+                    // Suspended: count the time up to the wake it asked for.
+                    clock.awake += clock.wake.saturating_duration_since(clock.last);
+                    clock.not_before = clock.awake + REMOTE_READ_AFTER_SUSPEND;
+                } else {
+                    clock.awake += gap;
+                }
+                clock.last = now;
+                clock
+            }
+        };
+        let awake = clock.awake;
         let (began, base, ahead) = match self.began.get() {
             Some(began) => began,
             None => {
                 let (settled, pending) = self.db.own_upload_progress();
-                let began = (now, settled, pending);
+                let began = (awake, settled, pending);
                 self.began.set(Some(began));
                 began
             }
         };
-        let cap = began + self.budget * REMOTE_READ_COVERAGE_CAP;
-        if now >= cap {
-            return true;
-        }
         // Fates arrive in commit order: once as many have come as were
         // ahead of the read, later ones are for commits behind it.
         let settled = self.db.settled_upstream().min(base + ahead);
         let since = match self.since.get() {
             Some((since, seen)) if seen == settled => since,
             _ => {
-                self.since.set(Some((now, settled)));
-                now
+                self.since.set(Some((awake, settled)));
+                awake
             }
         };
-        if now.saturating_duration_since(since) >= self.budget {
+        let cap = began + self.budget * REMOTE_READ_COVERAGE_CAP;
+        let deadline = (since + self.budget).min(cap).max(clock.not_before);
+        if awake >= deadline {
+            self.clock.set(Some(clock));
             return true;
         }
-        self.db.wake_at((since + self.budget).min(cap));
+        let left = deadline - awake;
+        let wait = if cfg!(target_arch = "wasm32") {
+            left
+        } else {
+            left.min(REMOTE_READ_AWAKE_PROBE)
+        };
+        clock.wake = now + wait;
+        self.clock.set(Some(clock));
+        self.db.wake_at(clock.wake);
         false
     }
 }
