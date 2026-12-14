@@ -1113,12 +1113,15 @@ h6 {
 }
 /* A post's own byline: 1.5x the supporting text, 2x the avatar. */
 .blog-post-byline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 0.375rem;
   font-size: calc(var(--text-supporting-size) * 1.5);
   line-height: 1.4;
 }
 .blog-post-byline .blog-author {
   gap: 0.625rem;
-  vertical-align: middle;
 }
 .blog-post-byline .blog-author-avatar {
   width: 2.5rem;
