@@ -748,6 +748,13 @@ pub trait WireTransport {
     fn features_known(&self) -> bool {
         false
     }
+    /// Whether the carrier has stopped for good (its socket pump ended),
+    /// though whoever owns the link may not have observed that yet. A send
+    /// failing on a closed carrier is a lost link, not a broken message.
+    /// False by default: a binding whose sends never fail need not say.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 impl WireTransport for Box<dyn WireTransport + Send> {
@@ -765,6 +772,10 @@ impl WireTransport for Box<dyn WireTransport + Send> {
 
     fn features_known(&self) -> bool {
         (**self).features_known()
+    }
+
+    fn is_closed(&self) -> bool {
+        (**self).is_closed()
     }
 }
 
