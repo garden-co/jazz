@@ -9,6 +9,7 @@ import { Link } from "@astryxdesign/core/Link";
 import { VStack } from "@astryxdesign/core/Stack";
 import { Text } from "@astryxdesign/core/Text";
 import { getDocsMDXComponents, heading } from "@/components/docs/mdx";
+import { BlogAuthor } from "@/components/blog-author";
 import { DocsLink } from "@/components/docs/mdx-client";
 import { DocsToc } from "@/components/docs/docs-toc";
 import { textOf } from "@/lib/docs-nav";
@@ -81,7 +82,7 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
 
   const byline = (
     <>
-      {page.data.author} ·{" "}
+      <BlogAuthor name={page.data.author} /> ·{" "}
       <time dateTime={new Date(page.data.date).toISOString().slice(0, 10)}>
         {dateFormatter.format(new Date(page.data.date))}
       </time>
