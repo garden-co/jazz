@@ -44,13 +44,12 @@ import {
   remote,
   s3,
   sqlite,
-  vercel,
-  vercelBlob,
   type CreateJazzOptions,
   type Jazz,
   type JazzProvider,
   type WsLikeSocket,
 } from "./index.js";
+import { vercel, vercelBlob } from "../vercel/index.js";
 import { localFirstAccountId } from "../accounts/local-first.js";
 import { mapAuthReason } from "../runtime/auth-state.js";
 import { canonicalAuthorSubject } from "../runtime/author-id.js";

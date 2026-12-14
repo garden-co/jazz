@@ -3,10 +3,9 @@ import { nextCookies } from "better-auth/next-js";
 import {
   acceptDeviceAccounts,
   createJazz,
-  perBranch,
-  vercel,
   type BackendClientSession,
 } from "jazz-tools/backend";
+import { perBranch, vercel } from "jazz-tools/vercel";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };

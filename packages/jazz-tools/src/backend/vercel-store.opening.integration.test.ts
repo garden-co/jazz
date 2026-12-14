@@ -7,7 +7,8 @@ import {
   type Server,
 } from "node:net";
 import { startLocalJazzServer } from "../dev/dev-server.js";
-import { createJazz, vercel, type Jazz } from "./index.js";
+import { createJazz, type Jazz } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import {
   app,
   AUDIENCE,

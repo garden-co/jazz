@@ -1,11 +1,7 @@
 // The all-Cloudflare deployment as the docs show it: `jazzWorker`, two
 // Durable Object bindings, and no secret.
-import {
-  acceptDeviceAccounts,
-  createJazz,
-  durableObjects,
-} from "jazz-tools/backend";
-import { jazzWorker, type JazzWorkerEnv } from "jazz-tools/cloudflare";
+import { acceptDeviceAccounts, createJazz } from "jazz-tools/backend";
+import { durableObjects, jazzWorker, type JazzWorkerEnv } from "jazz-tools/cloudflare";
 import { app } from "./backend-app.generated.js";
 
 const permissions = { format: 1, tables: { todos: { read: "true", insert: "true" } } };

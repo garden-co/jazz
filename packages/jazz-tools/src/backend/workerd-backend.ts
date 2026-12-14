@@ -15,6 +15,9 @@
  * `jazzWorker` (`jazz-tools/cloudflare`) wires this up; by hand:
  *
  * ```ts
+ * import { createJazz } from "jazz-tools/backend";
+ * import { createJazzCore, durableObjects, jazzBackend, jazzWorkerFetch } from "jazz-tools/cloudflare";
+ *
  * const make = (env: Env) => {
  *   const jazz = createJazz({ app, permissions, authenticate, store: durableObjects({ binding: env.JAZZ }) });
  *   return { jazz, fetch: routes(jazz).fetch };

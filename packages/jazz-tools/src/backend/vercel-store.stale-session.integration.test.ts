@@ -6,7 +6,8 @@ import {
   type AddressInfo,
   type Socket,
 } from "node:net";
-import { createJazz, vercel } from "./index.js";
+import { createJazz } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import {
   app,
   cleanups,
