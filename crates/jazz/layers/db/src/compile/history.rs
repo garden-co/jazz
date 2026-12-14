@@ -21,10 +21,8 @@
 //! ordered as the authority accepted them), whatever `updatedAt` the
 //! writer named.
 //!
-//! A table's history rule (`readHistory`, SPEC 7.6) decides which versions
-//! a reader lists, in place of the current row's read policy: none, all,
-//! or a condition over the current row (and, for `past`, the version's
-//! span). Omitted, it is the read policy of the current row.
+//! The history rule (`readHistory`, SPEC 7.6) gates the whole listing.
+//! A version that is still current also requires current read access.
 
 use crate::schema::history::{ACCEPTED_AT_COLUMN, HistoryMetadataColumn, TRANSACTION_ID_COLUMN};
 
@@ -186,8 +184,19 @@ impl Ctx<'_> {
         if !include_deleted {
             gate.push(format!("(a._state & {STATE_DELETED}) = 0"));
         }
+        // A replica told a row's current version is not its reader's
+        // (`CurrentHidden`) lists none from that version on, held or not.
+        if self.withholds(table) {
+            let tbl = self.bind(Sql::Text(table.stored.clone().into_bytes()));
+            keep.push(format!(
+                "NOT EXISTS (SELECT 1 FROM _jazz_withheld AS w WHERE w.tbl = {tbl} \
+                 AND w.id = v.id AND w._branch = v._branch AND v._clock >= w.at)"
+            ));
+        }
         if let Some(session) = self.policy {
             gate.push(self.history_policy(table, "a", "v", session)?);
+            let read = self.operation_policy(table, Operation::Select, "a", session)?;
+            gate.push(format!("(a._clock > v._clock OR ({read}))"));
         }
         keep.push(format!(
             "EXISTS (SELECT 1 FROM {name} AS a WHERE {})",

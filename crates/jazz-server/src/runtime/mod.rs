@@ -2717,7 +2717,10 @@ mod tests {
             wait: None,
             view: Box::new(jazz::protocol::ReadViewSourceSpec::Current),
             since: None,
-            span: jazz::db::ReadSpan::Once { at: None },
+            span: jazz::db::ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         }
     }
 

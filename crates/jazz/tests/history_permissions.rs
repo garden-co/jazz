@@ -1,13 +1,15 @@
 //! History rules (`readHistory`, SPEC 7.6, INV-RLS-27): which versions of
 //! a row `history.<table>` lists, and to whom. The rule is evaluated by
 //! the authority on the current row (and, for `past`, at an end of the
-//! version's span), in place of the current row's read policy; reading the
-//! current row is unchanged.
+//! version's span). Listing a version that is still current additionally
+//! requires the current row's read policy.
 
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 use jazz::db::{CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -43,23 +45,21 @@ fn is_me(column: &str) -> PolicyExpr {
 /// Notes with an owner and a reviewer: the owner and the reviewer read a
 /// note; anyone writes; `history` is the history rule.
 fn notes_schema(history: HistoryPolicy) -> JazzSchema {
-    compile_schema(
-        &SchemaBuilder::new()
-            .table(
-                TableSchemaBuilder::new("notes")
-                    .column("owner", ColumnType::Text)
-                    .column("reviewer", ColumnType::Text)
-                    .column("title", ColumnType::Text)
-                    .policies(
-                        TablePolicies::new()
-                            .with_select(PolicyExpr::Or(vec![is_me("owner"), is_me("reviewer")]))
-                            .with_insert(PolicyExpr::True)
-                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
-                            .with_history(history),
-                    ),
-            )
-            .build(),
-    )
+    compile_schema(&SchemaBuilder::new().table(notes_table(history)).build())
+}
+
+fn notes_table(history: HistoryPolicy) -> TableSchemaBuilder {
+    TableSchemaBuilder::new("notes")
+        .column("owner", ColumnType::Text)
+        .column("reviewer", ColumnType::Text)
+        .column("title", ColumnType::Text)
+        .policies(
+            TablePolicies::new()
+                .with_select(PolicyExpr::Or(vec![is_me("owner"), is_me("reviewer")]))
+                .with_insert(PolicyExpr::True)
+                .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                .with_history(history),
+        )
 }
 
 fn open(schema: JazzSchema) -> Db {
@@ -163,13 +163,13 @@ fn no_history_hides_every_version_but_not_the_current_row() {
 }
 
 /// `readHistory: true`: Alice gave the note to Bob, so she can't read it
-/// now, but she lists all its versions, his included.
+/// now. She can still list her earlier version.
 #[test]
 fn all_history_lists_versions_of_a_row_the_reader_cannot_read_now() {
     let db = open(notes_schema(HistoryPolicy::All));
     write_versions(&db, &[(alice(), None, "mine"), (bob(), None, "his")]);
     assert!(current(&db, alice()).is_empty());
-    assert_eq!(history(&db, alice()).unwrap(), ["mine", "his"]);
+    assert_eq!(history(&db, alice()).unwrap(), ["mine"]);
 }
 
 /// `readHistory: { now: { reviewer: me } }`: the current reviewer, Bob,
@@ -608,9 +608,7 @@ fn drain(subscription: &mut jazz::db::SubscriptionStream) -> (Vec<String>, usize
 }
 
 /// `readHistory: true`: Alice subscribes to the history of a note she
-/// gave Bob. His later versions reach her, though the read policy alone
-/// (owner or reviewer is Alice) would never let a change of his note wake
-/// her subscription.
+/// gave Bob. She sees his first version only after he replaces it.
 #[test]
 fn a_history_subscription_under_all_follows_rows_the_reader_cannot_read() {
     let db = open(notes_schema(HistoryPolicy::All));
@@ -618,10 +616,7 @@ fn a_history_subscription_under_all_follows_rows_the_reader_cannot_read() {
     let prepared = db.prepare_query(&history_of(note())).unwrap();
     let mut subscription =
         block_on(db.subscribe_for_identity(&prepared, ReadOpts::default(), alice())).unwrap();
-    assert_eq!(
-        drain(&mut subscription),
-        (vec!["mine".into(), "his".into()], 0)
-    );
+    assert_eq!(drain(&mut subscription), (vec!["mine".into()], 0));
     block_on(db.update(
         "notes",
         note(),
@@ -629,7 +624,7 @@ fn a_history_subscription_under_all_follows_rows_the_reader_cannot_read() {
         Default::default(),
     ))
     .unwrap();
-    assert_eq!(drain(&mut subscription), (vec!["his, again".into()], 0));
+    assert_eq!(drain(&mut subscription), (vec!["his".into()], 0));
 }
 
 /// Losing what a rule checks of current state retracts every version from
@@ -767,12 +762,12 @@ fn remote_read(server: &Db, client: &Db, query: &Query) -> Vec<String> {
 }
 
 /// Alice's client reads the history of a note she gave Bob: under
-/// `readHistory: true` the server sends every version, under `false`
+/// `readHistory: true` the server sends only the replaced version, under `false`
 /// none, under the omitted rule none (she can't read the note now).
 #[test]
 fn a_remote_history_read_gets_what_the_rule_allows() {
     for (rule, expected) in [
-        (HistoryPolicy::All, vec!["mine", "his"]),
+        (HistoryPolicy::All, vec!["mine"]),
         (HistoryPolicy::None, vec![]),
         (HistoryPolicy::Omitted, vec![]),
     ] {
@@ -1541,4 +1536,751 @@ fn a_policy_reads_a_frozen_bases_evidence_ungated() {
     .unwrap();
     assert_eq!(read(frozen()), Ok(vec!["shared".to_owned()]));
     assert_eq!(read(live()), Ok(vec!["shared".to_owned()]));
+}
+
+/// Bob reviewed Alice's note, then lost the reviewer role. A rule that
+/// lets anyone read the past of Alice's notes, at versions they reviewed,
+/// lists him the reviewed version only. His client must not also receive
+/// the current version, which neither his read policy nor the rule shows
+/// him, nor take the reviewed version for the note's current state.
+#[test]
+fn a_remote_history_read_does_not_ship_a_current_version_the_reader_cannot_see() {
+    let alices = PolicyExpr::eq_literal("owner", jazz::tools::Value::Text(subject(alice())));
+    let rule = HistoryPolicy::now_past(Some(alices), Some(is_me("reviewer")));
+    let (server, client) = synced(notes_schema(HistoryPolicy::Rule(rule)), bob());
+    write_versions(
+        &server,
+        &[
+            (alice(), Some(bob()), "reviewed"),
+            (alice(), None, "private"),
+        ],
+    );
+    assert_eq!(history(&server, bob()).unwrap(), ["reviewed"]);
+    assert!(current(&server, bob()).is_empty());
+
+    let local = |query: &Query| {
+        let prepared = client.prepare_query(query).unwrap();
+        let opts = ReadOpts {
+            tier: jazz::db::ReadTier::LocalOnly,
+            ..Default::default()
+        };
+        titles(&block_on(client.all(&prepared, opts)).unwrap())
+    };
+    let notes = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    pump(&server, &client);
+    assert!(local(&notes).is_empty(), "before the history read");
+    assert_eq!(
+        remote_read(&server, &client, &history_of(note())),
+        ["reviewed"]
+    );
+    // Told a newer version exists that he may not read, his client keeps
+    // the listed one as history, not as the note's current state.
+    assert_eq!(
+        local(&notes),
+        Vec::<String>::new(),
+        "the current note reached Bob's client"
+    );
+    assert_eq!(local(&history_of(note())), ["reviewed"]);
+
+    // Made reviewer again, he reads the note's new version as its current.
+    write_versions_after(&server, (alice(), Some(bob()), "back"));
+    assert_eq!(remote_read(&server, &client, &notes), ["back"]);
+    assert_eq!(local(&notes), ["back"]);
+}
+
+/// One more version of the note, after `write_versions`.
+fn write_versions_after(
+    db: &Db,
+    (owner, reviewer, title): (AuthorSubject, Option<AuthorSubject>, &str),
+) {
+    block_on(db.update(
+        "notes",
+        note(),
+        cells(owner, reviewer, title),
+        Default::default(),
+    ))
+    .unwrap();
+}
+
+/// The same, through a live history subscription: Bob's client lists the
+/// reviewed version and holds no readable current note.
+#[test]
+fn a_history_subscription_does_not_ship_a_current_version_the_reader_cannot_see() {
+    let alices = PolicyExpr::eq_literal("owner", jazz::tools::Value::Text(subject(alice())));
+    let rule = HistoryPolicy::now_past(Some(alices), Some(is_me("reviewer")));
+    let (server, client) = synced(notes_schema(HistoryPolicy::Rule(rule)), bob());
+    write_versions(
+        &server,
+        &[
+            (alice(), Some(bob()), "reviewed"),
+            (alice(), None, "private"),
+        ],
+    );
+    let prepared = client.prepare_query(&history_of(note())).unwrap();
+    let mut subscription = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(drain(&mut subscription).0, ["reviewed"]);
+    let notes = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    let prepared = client.prepare_query(&notes).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::LocalOnly,
+        ..Default::default()
+    };
+    assert!(titles(&block_on(client.all(&prepared, opts)).unwrap()).is_empty());
+}
+
+/// The same through a worker: Bob's tab asks his worker, which asks the
+/// server. The worker passes on that the current version is not his, so
+/// the tab, like the worker, holds no readable current note.
+#[test]
+fn a_tab_through_its_worker_holds_no_current_version_the_reader_cannot_see() {
+    let alices = PolicyExpr::eq_literal("owner", jazz::tools::Value::Text(subject(alice())));
+    let rule = HistoryPolicy::now_past(Some(alices), Some(is_me("reviewer")));
+    let schema = notes_schema(HistoryPolicy::Rule(rule));
+    let (server, worker) = synced(schema.clone(), bob());
+    write_versions(
+        &server,
+        &[
+            (alice(), Some(bob()), "reviewed"),
+            (alice(), None, "private"),
+        ],
+    );
+    let tab = block_on(Db::open(DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes([0x03; 16]),
+            author: bob(),
+        },
+    )))
+    .unwrap();
+    block_on(tab.set_non_durable_client());
+    block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    let (tab_side, worker_side) = jazz::db::duplex();
+    std::mem::forget(block_on(tab.connect_upstream(tab_side)));
+    worker.accept_subscriber(worker_side, bob()).unwrap();
+
+    use std::future::Future;
+    let bytes = postcard::to_allocvec(&history_of(note())).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::Remote,
+        ..Default::default()
+    };
+    let read = tab.all_serialized_query(&bytes, opts, None, None, None);
+    let mut read = std::pin::pin!(read);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let listed = (0..50)
+        .find_map(|_| {
+            if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+                return Some(match result.unwrap() {
+                    jazz::db::SerializedReadResult::Rows(rows) => titles(&rows),
+                    other => panic!("{other:?}"),
+                });
+            }
+            block_on(server.tick()).unwrap();
+            block_on(worker.tick()).unwrap();
+            block_on(tab.tick()).unwrap();
+            None
+        })
+        .expect("the read did not complete");
+    assert_eq!(listed, ["reviewed"]);
+    let notes = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    for db in [&worker, &tab] {
+        let prepared = db.prepare_query(&notes).unwrap();
+        let opts = ReadOpts {
+            tier: jazz::db::ReadTier::LocalOnly,
+            ..Default::default()
+        };
+        assert!(titles(&block_on(db.all(&prepared, opts)).unwrap()).is_empty());
+    }
+}
+
+/// Alice removes Bob as reviewer in a private edit. His open subscription
+/// keeps the version he reviewed, just as a fresh history read does.
+#[test]
+fn a_private_edit_keeps_the_reviewed_version_in_bobs_history() {
+    let alices = PolicyExpr::eq_literal("owner", jazz::tools::Value::Text(subject(alice())));
+    let rule = HistoryPolicy::now_past(Some(alices), Some(is_me("reviewer")));
+    let (server, client) = synced(notes_schema(HistoryPolicy::Rule(rule)), bob());
+    write_versions(&server, &[(alice(), Some(bob()), "reviewed")]);
+    let prepared = client.prepare_query(&history_of(note())).unwrap();
+    let mut subscription = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(drain(&mut subscription).0, ["reviewed"]);
+    let notes = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    let local = |query: &Query| {
+        let prepared = client.prepare_query(query).unwrap();
+        let opts = ReadOpts {
+            tier: jazz::db::ReadTier::LocalOnly,
+            ..Default::default()
+        };
+        titles(&block_on(client.all(&prepared, opts)).unwrap())
+    };
+    assert_eq!(local(&notes), ["reviewed"]);
+    write_versions_after(&server, (alice(), None, "private"));
+    pump(&server, &client);
+    assert_eq!(history(&server, bob()).unwrap(), ["reviewed"]);
+    assert_eq!(drain(&mut subscription), (vec![], 0));
+    assert!(local(&notes).is_empty());
+    assert_eq!(local(&history_of(note())), ["reviewed"]);
+
+    // The history rule itself stops passing when Alice gives up ownership.
+    write_versions_after(&server, (carol(), None, "transferred"));
+    pump(&server, &client);
+    assert_eq!(drain(&mut subscription).1, 1);
+    assert!(local(&history_of(note())).is_empty());
+}
+
+/// Bob's reviewer setup on `server`: "reviewed" (Bob reviewer), then
+/// "private" (no reviewer), which he may not read now.
+fn reviewed_then_private(server: &Db) {
+    write_versions(
+        server,
+        &[
+            (alice(), Some(bob()), "reviewed"),
+            (alice(), None, "private"),
+        ],
+    );
+}
+
+/// The past-reviewer history rule: anyone lists Alice's notes' versions
+/// they reviewed.
+fn reviewer_history() -> HistoryPolicy {
+    let alices = PolicyExpr::eq_literal("owner", jazz::tools::Value::Text(subject(alice())));
+    HistoryPolicy::Rule(HistoryPolicy::now_past(
+        Some(alices),
+        Some(is_me("reviewer")),
+    ))
+}
+
+fn reviewer_history_schema() -> JazzSchema {
+    notes_schema(reviewer_history())
+}
+
+fn the_note() -> Query {
+    Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))))
+}
+
+/// What `db`'s own store answers for `query`, asking nobody.
+fn local(db: &Db, query: &Query) -> Vec<String> {
+    let prepared = db.prepare_query(query).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::LocalOnly,
+        ..Default::default()
+    };
+    titles(&block_on(db.all(&prepared, opts)).unwrap())
+}
+
+/// Bob's store at `path`, as his worker or his client opens it.
+fn open_bobs_store(schema: &JazzSchema, path: &std::path::Path) -> Db {
+    block_on(Db::open_at(
+        DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([0x02; 16]),
+                author: bob(),
+            },
+        ),
+        path,
+        jazz::db::FileOptions::default(),
+    ))
+    .unwrap()
+}
+
+/// An in-memory server for `schema`.
+fn open_server(schema: &JazzSchema) -> Db {
+    block_on(Db::open(DbConfig::new(
+        schema.clone(),
+        DbIdentity {
+            node: NodeUuid::from_bytes(SERVER_NODE),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap()
+}
+
+/// Link `client` to `server` as Bob, both ends offering `features`.
+/// `hidden` counts the `CurrentHidden` messages the server sends.
+fn link_with_features(
+    client: &Db,
+    server: &Db,
+    features: jazz::wire::WireFeatures,
+) -> Rc<Cell<usize>> {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let hidden = Rc::new(Cell::new(0));
+    std::mem::forget(block_on(client.connect_upstream(Box::new(Pipe {
+        features,
+        out: up.clone(),
+        inbound: down.clone(),
+        hidden: Rc::default(),
+    }))));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                features,
+                out: down,
+                inbound: up,
+                hidden: hidden.clone(),
+            }),
+            bob(),
+        )
+        .unwrap();
+    block_on(client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    hidden
+}
+
+/// One end of an in-memory link that encodes each message as for a peer
+/// offering `features`.
+struct Pipe {
+    features: jazz::wire::WireFeatures,
+    out: Rc<RefCell<VecDeque<jazz::db::SyncMessage>>>,
+    inbound: Rc<RefCell<VecDeque<jazz::db::SyncMessage>>>,
+    hidden: Rc<Cell<usize>>,
+}
+
+impl jazz::db::Transport for Pipe {
+    fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {
+        if matches!(message, jazz::db::SyncMessage::CurrentHidden(_)) {
+            self.hidden.set(self.hidden.get() + 1);
+        }
+        let mut joiner = jazz::db::FrameJoiner::default();
+        for frame in jazz::db::encode_frames_for_peer(message, self.features)? {
+            if let Some(message) = joiner.push(&frame)? {
+                self.out.borrow_mut().push_back(message);
+            }
+        }
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<jazz::db::SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.features
+    }
+}
+
+/// A replica without `CurrentHidden` support (an older build) is told
+/// nothing it cannot decode and sent no current version it may not read:
+/// Bob's client takes the newest version it lists, "reviewed", for the
+/// note's current state, and never receives "private".
+#[test]
+fn a_replica_without_hidden_current_support_gets_no_current_version_it_may_not_read() {
+    let schema = reviewer_history_schema();
+    let server = open_server(&schema);
+    let client = open(schema.clone());
+    let older = jazz::wire::current_wire_features() & !jazz::wire::FEATURE_HIDDEN_CURRENT;
+    let hidden = link_with_features(&client, &server, older);
+    reviewed_then_private(&server);
+    pump(&server, &client);
+    assert_eq!(
+        remote_read(&server, &client, &history_of(note())),
+        ["reviewed"]
+    );
+    assert_eq!(
+        hidden.get(),
+        0,
+        "CurrentHidden sent to a replica without it"
+    );
+    assert_eq!(local(&client, &the_note()), ["reviewed"]);
+    assert_eq!(local(&client, &history_of(note())), ["reviewed"]);
+}
+
+/// Bob's file-backed worker learns that the note's current version is not
+/// his, then restarts. Served from the worker's store alone, his tab's
+/// history read holds no current note either: the worker still knows the
+/// version it holds is older than the current one, and says so.
+#[test]
+fn a_tab_holds_no_stale_current_version_through_a_restarted_worker() {
+    use std::future::Future;
+    let schema = reviewer_history_schema();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.sqlite");
+    let server = open_server(&schema);
+    {
+        let worker = open_bobs_store(&schema, &path);
+        let (client_side, server_side) = jazz::db::duplex();
+        std::mem::forget(block_on(worker.connect_upstream(client_side)));
+        server.accept_subscriber(server_side, bob()).unwrap();
+        block_on(worker.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+        reviewed_then_private(&server);
+        pump(&server, &worker);
+        assert_eq!(
+            remote_read(&server, &worker, &history_of(note())),
+            ["reviewed"]
+        );
+        assert!(local(&worker, &the_note()).is_empty());
+    }
+    // Restarted, offline.
+    let worker = open_bobs_store(&schema, &path);
+    block_on(worker.become_replica());
+    assert!(local(&worker, &the_note()).is_empty(), "reopened worker");
+    let tab = block_on(Db::open(DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes([0x03; 16]),
+            author: bob(),
+        },
+    )))
+    .unwrap();
+    block_on(tab.set_non_durable_client());
+    block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    let (tab_side, worker_side) = jazz::db::duplex();
+    std::mem::forget(block_on(tab.connect_upstream(tab_side)));
+    worker.accept_subscriber(worker_side, bob()).unwrap();
+    let bytes = postcard::to_allocvec(&history_of(note())).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::LocalFirst,
+        ..Default::default()
+    };
+    let read = tab.all_serialized_query(&bytes, opts, None, None, None);
+    let mut read = std::pin::pin!(read);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let listed = (0..50)
+        .find_map(|_| {
+            if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+                return Some(match result.unwrap() {
+                    jazz::db::SerializedReadResult::Rows(rows) => titles(&rows),
+                    other => panic!("{other:?}"),
+                });
+            }
+            block_on(worker.tick()).unwrap();
+            block_on(tab.tick()).unwrap();
+            None
+        })
+        .expect("the read did not complete");
+    assert_eq!(listed, ["reviewed"]);
+    for _ in 0..6 {
+        block_on(worker.tick()).unwrap();
+        block_on(tab.tick()).unwrap();
+    }
+    assert_eq!(local(&worker, &the_note()), Vec::<String>::new(), "worker");
+    assert_eq!(local(&tab, &the_note()), Vec::<String>::new(), "tab");
+    assert_eq!(local(&tab, &history_of(note())), ["reviewed"]);
+}
+
+/// Bob's file-backed client learns that the note's current version is not
+/// his, restarts, and reconnects over a link that carries no
+/// `CurrentHidden` (a server without it). The reviewed version it is sent
+/// again is older than the current one it was told of, so it stays
+/// history: the client still holds no current note.
+#[test]
+fn a_reopened_client_keeps_an_older_version_as_history() {
+    let schema = reviewer_history_schema();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.sqlite");
+    let server = open_server(&schema);
+    {
+        let client = open_bobs_store(&schema, &path);
+        link_with_features(&client, &server, jazz::wire::current_wire_features());
+        reviewed_then_private(&server);
+        pump(&server, &client);
+        assert_eq!(
+            remote_read(&server, &client, &history_of(note())),
+            ["reviewed"]
+        );
+        assert!(local(&client, &the_note()).is_empty());
+    }
+    let client = open_bobs_store(&schema, &path);
+    assert!(local(&client, &the_note()).is_empty(), "reopened");
+    let older = jazz::wire::current_wire_features() & !jazz::wire::FEATURE_HIDDEN_CURRENT;
+    let hidden = link_with_features(&client, &server, older);
+    pump(&server, &client);
+    assert_eq!(
+        remote_read(&server, &client, &history_of(note())),
+        ["reviewed"]
+    );
+    assert_eq!(hidden.get(), 0);
+    assert_eq!(local(&client, &the_note()), Vec::<String>::new());
+    assert_eq!(local(&client, &history_of(note())), ["reviewed"]);
+}
+
+/// A marker on a row of one table costs reads of another nothing: Bob's
+/// client, told the note's current version is not his, reads its labels
+/// in the same steps as before.
+#[test]
+fn a_withheld_row_of_one_table_leaves_reads_of_another_alone() {
+    let labels = TableSchemaBuilder::new("labels")
+        .column("title", ColumnType::Text)
+        .policies(
+            TablePolicies::new()
+                .with_select(PolicyExpr::True)
+                .with_insert(PolicyExpr::True),
+        );
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(notes_table(reviewer_history()))
+            .table(labels)
+            .build(),
+    );
+    let (server, client) = synced(schema, bob());
+    for n in 0..20u8 {
+        block_on(server.insert(
+            "labels",
+            BTreeMap::from([("title".to_owned(), Value::String(format!("l{n}")))]),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+    let all_labels = Query::from("labels");
+    let _held = block_on(client.subscribe(
+        &client.prepare_query(&all_labels).unwrap(),
+        ReadOpts::default(),
+    ))
+    .unwrap();
+    pump(&server, &client);
+    let steps = || {
+        assert_eq!(local(&client, &all_labels).len(), 20);
+        jazz::db::take_vm_steps_for_test();
+        assert_eq!(local(&client, &all_labels).len(), 20);
+        jazz::db::take_vm_steps_for_test()
+    };
+    let before = steps();
+    reviewed_then_private(&server);
+    pump(&server, &client);
+    assert_eq!(
+        remote_read(&server, &client, &history_of(note())),
+        ["reviewed"]
+    );
+    assert!(local(&client, &the_note()).is_empty());
+    assert_eq!(steps(), before);
+}
+
+/// A store whose withheld markers carry no position (written before they
+/// had one) opens, gains the column, and keeps skipping the marked row.
+#[test]
+fn a_store_from_before_marker_positions_keeps_its_markers() {
+    let schema = reviewer_history_schema();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.sqlite");
+    let server = open_server(&schema);
+    {
+        let client = open_bobs_store(&schema, &path);
+        link_with_features(&client, &server, jazz::wire::current_wire_features());
+        reviewed_then_private(&server);
+        pump(&server, &client);
+        assert_eq!(
+            remote_read(&server, &client, &history_of(note())),
+            ["reviewed"]
+        );
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE _jazz_withheld DROP COLUMN at")
+            .unwrap();
+    }
+    let client = open_bobs_store(&schema, &path);
+    assert!(local(&client, &the_note()).is_empty());
+    assert_eq!(local(&client, &history_of(note())), ["reviewed"]);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let at: Option<i64> = conn
+        .query_row("SELECT at FROM _jazz_withheld", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(at, None);
+}
+
+/// Bob's tab gives the note back to Alice, a version the server will not
+/// let him read; his worker holds the write, not yet settled. A history
+/// read from the tab, answered by the worker, lists the reviewed version
+/// and sends no `CurrentHidden`: the unsettled version has no authority
+/// position, and the tab already holds it as its current note, as the
+/// worker does.
+#[test]
+fn a_relay_sends_no_hidden_current_for_an_unsettled_version() {
+    use std::future::Future;
+    let schema = reviewer_history_schema();
+    let (server, worker) = synced(schema.clone(), bob());
+    write_versions(&server, &[(alice(), Some(bob()), "reviewed")]);
+    assert_eq!(remote_read(&server, &worker, &the_note()), ["reviewed"]);
+    assert_eq!(
+        remote_read(&server, &worker, &history_of(note())),
+        ["reviewed"]
+    );
+    let tab = block_on(Db::open(DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes([0x03; 16]),
+            author: bob(),
+        },
+    )))
+    .unwrap();
+    block_on(tab.set_non_durable_client());
+    block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let features = jazz::wire::current_wire_features();
+    std::mem::forget(block_on(tab.connect_upstream(Box::new(Pipe {
+        features,
+        out: up.clone(),
+        inbound: down.clone(),
+        hidden: Rc::default(),
+    }))));
+    let hidden = Rc::new(Cell::new(0));
+    worker
+        .accept_subscriber(
+            Box::new(Pipe {
+                features,
+                out: down,
+                inbound: up,
+                hidden: hidden.clone(),
+            }),
+            bob(),
+        )
+        .unwrap();
+    let tick = || {
+        block_on(worker.tick()).unwrap();
+        block_on(tab.tick()).unwrap();
+    };
+    (0..4).for_each(|_| tick());
+    let bytes = postcard::to_allocvec(&the_note()).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::Remote,
+        ..Default::default()
+    };
+    {
+        let read = tab.all_serialized_query(&bytes, opts, None, None, None);
+        let mut read = std::pin::pin!(read);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        (0..50)
+            .find(|_| {
+                let ready = read.as_mut().poll(&mut context).is_ready();
+                block_on(server.tick()).unwrap();
+                tick();
+                ready
+            })
+            .expect("the read did not complete");
+    }
+    write_versions_after(&tab, (alice(), None, "given back"));
+    (0..4).for_each(|_| tick());
+    let bytes = postcard::to_allocvec(&history_of(note())).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::LocalFirst,
+        ..Default::default()
+    };
+    let read = tab.all_serialized_query(&bytes, opts, None, None, None);
+    let mut read = std::pin::pin!(read);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let listed = (0..50)
+        .find_map(|_| {
+            if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+                return Some(match result.unwrap() {
+                    jazz::db::SerializedReadResult::Rows(rows) => titles(&rows),
+                    other => panic!("{other:?}"),
+                });
+            }
+            tick();
+            None
+        })
+        .expect("the read did not complete");
+    (0..6).for_each(|_| tick());
+    assert_eq!(listed, ["reviewed"]);
+    assert_eq!(hidden.get(), 0, "CurrentHidden for an unsettled version");
+    assert_eq!(local(&worker, &the_note()), ["given back"]);
+    assert_eq!(local(&tab, &the_note()), ["given back"]);
+    assert_eq!(local(&tab, &history_of(note())), ["reviewed"]);
+}
+
+/// Bob's worker writes a version of the note he may not read ("given
+/// back": no reviewer); his tab holds the note through the worker. Once
+/// the server accepts the write, it tells the worker the note's current
+/// version is not Bob's (it keeps "reviewed" as history under a marker).
+/// The worker passes that on: the tab, like the worker, holds no current
+/// note, rather than taking "reviewed" back for the note's current state.
+/// A tab with a live history read keeps "reviewed" in its history
+/// (`CurrentHidden`); one without drops the row (`AccessLost`).
+#[test]
+fn a_relay_passes_on_that_a_version_it_wrote_is_not_the_readers() {
+    use std::future::Future;
+    for live in [false, true] {
+        let schema = reviewer_history_schema();
+        let (server, worker) = synced(schema.clone(), bob());
+        write_versions(&server, &[(alice(), Some(bob()), "reviewed")]);
+        assert_eq!(remote_read(&server, &worker, &the_note()), ["reviewed"]);
+        assert_eq!(
+            remote_read(&server, &worker, &history_of(note())),
+            ["reviewed"]
+        );
+        let tab = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([0x03; 16]),
+                author: bob(),
+            },
+        )))
+        .unwrap();
+        block_on(tab.set_non_durable_client());
+        block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+        let up = Rc::new(RefCell::new(VecDeque::new()));
+        let down = Rc::new(RefCell::new(VecDeque::new()));
+        let features = jazz::wire::current_wire_features();
+        std::mem::forget(block_on(tab.connect_upstream(Box::new(Pipe {
+            features,
+            out: up.clone(),
+            inbound: down.clone(),
+            hidden: Rc::default(),
+        }))));
+        let hidden = Rc::new(Cell::new(0));
+        worker
+            .accept_subscriber(
+                Box::new(Pipe {
+                    features,
+                    out: down,
+                    inbound: up,
+                    hidden: hidden.clone(),
+                }),
+                bob(),
+            )
+            .unwrap();
+        let tick = || {
+            block_on(worker.tick()).unwrap();
+            block_on(tab.tick()).unwrap();
+        };
+        (0..4).for_each(|_| tick());
+        let mut subscription = live.then(|| {
+            let prepared = tab.prepare_query(&history_of(note())).unwrap();
+            block_on(tab.subscribe(&prepared, ReadOpts::default())).unwrap()
+        });
+        write_versions_after(&worker, (alice(), None, "given back"));
+        (0..4).for_each(|_| tick());
+        let bytes = postcard::to_allocvec(&history_of(note())).unwrap();
+        let opts = ReadOpts {
+            tier: jazz::db::ReadTier::LocalFirst,
+            ..Default::default()
+        };
+        let read = tab.all_serialized_query(&bytes, opts, None, None, None);
+        let mut read = std::pin::pin!(read);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let listed = (0..50)
+            .find_map(|_| {
+                if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+                    return Some(match result.unwrap() {
+                        jazz::db::SerializedReadResult::Rows(rows) => titles(&rows),
+                        other => panic!("{other:?}"),
+                    });
+                }
+                tick();
+                None
+            })
+            .expect("the read did not complete");
+        assert_eq!(listed, ["reviewed"]);
+        // Unsettled, the write is each store's own to read.
+        assert_eq!(local(&worker, &the_note()), ["given back"]);
+        assert_eq!(local(&tab, &the_note()), ["given back"]);
+        if let Some(subscription) = &mut subscription {
+            assert_eq!(drain(subscription).0, ["reviewed"]);
+        }
+        let before = hidden.get();
+        for _ in 0..6 {
+            block_on(server.tick()).unwrap();
+            tick();
+        }
+        assert!(local(&worker, &the_note()).is_empty(), "live={live}");
+        assert!(local(&tab, &the_note()).is_empty(), "live={live}");
+        if let Some(subscription) = &mut subscription {
+            assert_eq!(hidden.get(), before + 1);
+            assert_eq!(drain(subscription), (vec![], 0));
+            assert_eq!(local(&tab, &history_of(note())), ["reviewed"]);
+        }
+    }
 }

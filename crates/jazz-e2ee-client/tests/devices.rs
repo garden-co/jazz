@@ -5051,7 +5051,7 @@ fn take_first_load_reads(wire: &std::cell::RefCell<Vec<u8>>) -> Vec<(Box<Query>,
         let (message, rest) = postcard::take_from_bytes::<SyncMessage>(remaining).unwrap();
         if let SyncMessage::Read {
             query,
-            span: ReadSpan::Once { at },
+            span: ReadSpan::Once { at, .. },
             ..
         } = message
             && query.table.starts_with("__e2ee_")

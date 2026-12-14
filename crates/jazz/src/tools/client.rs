@@ -1677,6 +1677,46 @@ impl JazzClient {
         Decoder::new(&self.shared, &query, None).results(&rows)
     }
 
+    /// A one-shot read of the database as it was at `opts`' [`ReadOpts::as_of`]
+    /// moment, answered by the server (SPEC 11.1): the rows, and the
+    /// authority position the read was answered at (a hybrid-clock
+    /// timestamp: [`crate::db::shard::hlc_ms`] gives its time). Waits for the
+    /// server while offline; refused inside a transaction.
+    pub async fn query_as_of(
+        &self,
+        query: Query,
+        opts: ReadOpts,
+    ) -> Result<(Vec<QueryResult>, u64)> {
+        if opts.as_of.is_none() {
+            return Err(JazzError::Query("query_as_of needs ReadOpts::as_of".into()));
+        }
+        if self.open_transaction()?.is_some() {
+            return Err(JazzError::Query(
+                "Reading as of a past time inside a transaction is not supported: a \
+                 transaction reads its own snapshot"
+                    .into(),
+            ));
+        }
+        let read = with_history_identity(&query);
+        let opts = self.branch_opts(opts);
+        let bytes =
+            postcard::to_allocvec(&read).map_err(|error| JazzError::Query(error.to_string()))?;
+        let scope = self.read_session()?;
+        let db = self.db()?;
+        let (result, _, at) =
+            self.unless_waits_end(self.shared.settle_upstream(
+                db.all_serialized_query_answered(&bytes, opts, None, scope, None),
+            ))
+            .await?
+            .map_err(JazzError::QueryFailed)?;
+        let rows = match result {
+            crate::db::SerializedReadResult::Rows(rows) => rows,
+            crate::db::SerializedReadResult::Relation(snapshot) => snapshot.rows,
+        };
+        let at = at.ok_or_else(|| JazzError::Query("the read named no position".into()))?;
+        Ok((Decoder::new(&self.shared, &query, None).results(&rows)?, at))
+    }
+
     /// Read a byte range from a bytes or string cell.
     ///
     /// Only intersecting large-value chunks are read. Explicit backend

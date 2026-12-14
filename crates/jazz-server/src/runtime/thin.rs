@@ -766,7 +766,7 @@ fn encode_fitting(
     // A body already past the most one answer takes is refused before it is
     // encoded, which would copy it once more.
     let payload = match &response.body {
-        ThinBody::Rows { rows, .. } => rows.len(),
+        ThinBody::Rows { rows, .. } | ThinBody::PastRows { rows, .. } => rows.len(),
         ThinBody::Event { delta, .. } => delta.len(),
         ThinBody::Snapshot { snapshot } => snapshot.len(),
         _ => 0,
@@ -956,22 +956,30 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
             };
             // The authority holds everything a read can ask for: it never
             // waits.
-            let read = block_on(db.all_serialized_query(query, opts, open, scope, None));
+            let read = block_on(db.all_serialized_query_answered(query, opts, open, scope, None));
             if let Err(error) = &read {
                 *missing |= waits_on_nodes(error);
             }
-            let encoded = match read {
-                Ok(SerializedReadResult::Rows(rows)) => {
-                    binding_codec::encode_rows(&rows).map(|rows| (rows, false))
-                }
-                Ok(SerializedReadResult::Relation(snapshot)) => {
-                    binding_codec::encode_relation_snapshot(&snapshot).map(|rows| (rows, true))
-                }
+            let (encoded, answered) = match read {
+                Ok((SerializedReadResult::Rows(rows), _, answered)) => (
+                    binding_codec::encode_rows(&rows).map(|rows| (rows, false)),
+                    answered,
+                ),
+                Ok((SerializedReadResult::Relation(snapshot), _, answered)) => (
+                    binding_codec::encode_relation_snapshot(&snapshot).map(|rows| (rows, true)),
+                    answered,
+                ),
                 Err(error) => return Err(error_body(&error)),
             };
-            match encoded {
-                Ok((rows, relation)) => ThinBody::Rows { rows, relation },
-                Err(error) => argument(format!("encode result: {error}")),
+            match (encoded, answered) {
+                // A read as of a past time names the position it was read at.
+                (Ok((rows, relation)), Some(answered_at)) => ThinBody::PastRows {
+                    rows,
+                    relation,
+                    answered_at,
+                },
+                (Ok((rows, relation)), None) => ThinBody::Rows { rows, relation },
+                (Err(error), _) => argument(format!("encode result: {error}")),
             }
         }
         ThinOp::Insert {

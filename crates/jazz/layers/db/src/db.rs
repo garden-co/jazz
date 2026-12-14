@@ -26,13 +26,13 @@ use crate::tools::Operation;
 use crate::tx::DurabilityTier;
 
 pub use crate::options::{
-    DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
+    AsOf, DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
     Migrations, ReadOpts, ReadTier, Reason, RestoreOptions, RowIdSource, SeededRowIdSource,
     UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
 };
 
 use crate::compile::{
-    Compiled, Ctx, Cut, InsertedRows, Overlay as CutOverlay, Session, UnitInserts, View,
+    Compiled, Ctx, Cut, CutKind, InsertedRows, Overlay as CutOverlay, Session, UnitInserts, View,
 };
 use crate::tools::{CmpOp, PolicyExpr};
 
@@ -109,13 +109,13 @@ use row_history::row_erased;
 pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
     AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
-    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
-    MAX_SEQ, MergeAnnotation, Outcome, Pos, ReadSpan, RejectedTransaction, RelationSnapshot,
-    RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage, Transport,
-    TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase,
-    WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget,
-    WireTransport, WireTransportAdapter, WireWrite, decode_message, duplex, encode_frames,
-    encode_frames_for_peer, validate_frame_batch_for_corpus,
+    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner,
+    HiddenCurrent, Image, MAX_SEQ, MergeAnnotation, Outcome, PinnedRead, Pos, ReadSpan,
+    RejectedTransaction, RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since,
+    SubscriberId, SyncMessage, Transport, TransportError, TxName, UnreadableRow, UploadRefusal,
+    UploadStatus, Upstream, WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind,
+    WireOp, WirePull, WireTarget, WireTransport, WireTransportAdapter, WireWrite, decode_message,
+    duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -559,6 +559,20 @@ impl ReadSpec {
         if opts.tier == ReadTier::Remote {
             inner.check_not_stranded()?;
         }
+        if let Some(as_of) = opts.as_of {
+            check_as_of_view(opts)?;
+            // Only a store with the whole history answers a read of the past
+            // (INV-TIME-4, INV-TIME-5): a client's is what it was sent. Its
+            // one-shot read asks the server and then reads the answer at
+            // the position it names ([`Db::all_serialized_query`]).
+            if inner.client().is_some() {
+                return Err(as_of_requires_server());
+            }
+            // Never past what this store has settled (INV-TIME-3).
+            cut = Some(Cut::as_of(sync::Pos::at(
+                as_of.position().min(inner.served_through()),
+            )));
+        }
         Ok(Self {
             include_deleted: opts.read_view.include_deleted,
             settled_only: inner.client().is_some() && opts.tier == ReadTier::Remote,
@@ -578,6 +592,47 @@ impl ReadSpec {
     fn frozen(&self) -> bool {
         self.cut.is_some() || self.view.as_ref().is_some_and(|v| v.base_cut.is_some())
     }
+}
+
+/// Why a client's `as_of` read cannot be answered from its own store.
+pub(crate) fn as_of_requires_server() -> Error {
+    Error::new(
+        ErrorCode::HistoricalReadRequiresServer,
+        "A read as of a past time is answered by the server: a client holds only part of the \
+         history. Read it with the Remote tier, not LocalOnly",
+    )
+}
+
+/// The reads an `as_of` read is refused for in this version, by their view:
+/// one through a snapshot or a frozen branch base is already a read of the
+/// past.
+pub(crate) fn check_as_of_view(opts: &ReadOpts) -> Result<(), Error> {
+    if sync::frozen_view(&opts.read_view.source) {
+        return Err(Error::new(
+            ErrorCode::Query,
+            "Reading as of a time through a snapshot or a frozen branch base is not supported \
+             yet",
+        ));
+    }
+    Ok(())
+}
+
+/// The reads an `as_of` read is refused for in this version, by their
+/// query: `history.<table>` already lists the past.
+pub(crate) fn check_as_of_query(query: &Query, opts: &ReadOpts) -> Result<(), Error> {
+    if opts.as_of.is_none() {
+        return Ok(());
+    }
+    if crate::schema::history::history_source_table(&query.table).is_some() {
+        return Err(Error::new(
+            ErrorCode::Query,
+            format!(
+                "Reading `{}` as of a time is not supported yet: it lists every version already",
+                query.table
+            ),
+        ));
+    }
+    check_as_of_view(opts)
 }
 
 /// A live subscription. Dropping it ends the subscription.
@@ -1081,7 +1136,7 @@ pub(crate) struct PlanStamp {
     namespace: Option<[u8; 16]>,
     schema: Rc<Schema>,
     sessions: (Option<Session>, Session),
-    withheld: bool,
+    withheld: Rc<BTreeSet<String>>,
     settled_only: bool,
     include_deleted: bool,
     history_origin: Option<[u8; 16]>,
@@ -1095,7 +1150,7 @@ struct PlanInputs<'a> {
     namespace: Option<[u8; 16]>,
     schema: Rc<Schema>,
     sessions: &'a (Option<Session>, Session),
-    withheld: bool,
+    withheld: Rc<BTreeSet<String>>,
     settled_only: bool,
     include_deleted: bool,
     history_origin: Option<[u8; 16]>,
@@ -1107,7 +1162,7 @@ impl PlanStamp {
         Rc::ptr_eq(&self.schema, &now.schema)
             && self.namespace == now.namespace
             && same_sessions(&self.sessions, now.sessions)
-            && self.withheld == now.withheld
+            && (Rc::ptr_eq(&self.withheld, &now.withheld) || self.withheld == now.withheld)
             && self.settled_only == now.settled_only
             && self.include_deleted == now.include_deleted
             && self.history_origin == now.history_origin
@@ -1125,7 +1180,7 @@ impl PlanStamp {
             namespace: now.namespace,
             schema: now.schema.clone(),
             sessions: now.sessions.clone(),
-            withheld: now.withheld,
+            withheld: now.withheld.clone(),
             settled_only: now.settled_only,
             include_deleted: now.include_deleted,
             history_origin: now.history_origin,
@@ -2282,7 +2337,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
             .await
             .map_err(storage)?;
-        let withheld = i64::from(crate::schema_objects::has_table(&conn, "_jazz_withheld").await?);
+        let withheld = sync::open_withheld(&conn).await?;
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
@@ -2493,7 +2548,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 identity: config.identity,
                 unsupported_versions: Default::default(),
                 upstream_rejections: Default::default(),
-                withheld: std::cell::Cell::new(withheld > 0),
+                withheld: RefCell::new(Rc::new(withheld)),
             }),
         };
         db.inner.publish_schema();
@@ -3964,6 +4019,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             let inner = self.inner.without_overlay();
             inner
@@ -3981,6 +4037,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             let inner = self.inner.without_overlay();
             inner
@@ -4000,6 +4057,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         identity: Option<AuthorSubject>,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             // Resolved on every attempt: a chunk wait may outlive a policy
             // revision.
@@ -4050,6 +4108,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         identity: AuthorSubject,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         let _operation = self.write_operation().await;
         let prepared = self.execution_query(prepared);
         let inner = self.inner.without_overlay();
@@ -4068,6 +4127,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<ResultTree, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         let _operation = self.write_operation().await;
         let inner = self.inner.without_overlay();
         let read = ReadSpec::of(&opts, inner).await?;
@@ -4133,6 +4193,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         dormant: bool,
     ) -> Result<SubscriptionStream<Driver>, Error> {
+        if opts.as_of.is_some() {
+            return Err(Error::new(
+                ErrorCode::Query,
+                "A read as of a past time is a one-shot read: subscriptions cannot read as of \
+                 a time",
+            ));
+        }
         let _operation = self.write_operation().await;
         let read = ReadSpec::of(&opts, self.inner.without_overlay()).await?;
         let client = self.is_client();
@@ -6388,7 +6455,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ctx::new(schema, policy, claims, &prepared.binding)
             .with_namespace(namespace)
             .with_view(read.view.clone())
-            .with_withheld(self.withheld.get())
+            .with_withheld(self.withheld.borrow().clone())
             .with_cut(read.cut.clone(), read.settled_only)
             .with_history_origin(self.history_origin())
     }
@@ -6813,7 +6880,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             namespace,
             schema: prepared.schema.clone().unwrap_or_else(|| self.owner()),
             sessions,
-            withheld: self.withheld.get(),
+            withheld: self.withheld.borrow().clone(),
             settled_only: read.settled_only,
             include_deleted: read.include_deleted,
             history_origin: self.history_origin(),
@@ -6867,6 +6934,56 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         .into_iter()
         .map(ResultNode::into_nested_row)
         .collect()
+    }
+
+    /// The related rows `prepared`'s relations nest under `roots` as
+    /// `identity` reads them through `read`, by the table each relation
+    /// reads: each as `(row, version)`, the version `read` reaches.
+    pub(crate) async fn related_versions(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+        roots: Vec<CurrentRow>,
+    ) -> Result<BTreeMap<String, Vec<(RowUuid, sync::Pos)>>, Error> {
+        fn walk(
+            arrays: &[crate::query::ArraySubquery],
+            nodes: &[ResultNode],
+            out: &mut BTreeMap<String, Vec<(RowUuid, sync::Pos)>>,
+        ) {
+            for node in nodes {
+                for array in arrays {
+                    if let Some(ResultRelation::Array(children)) =
+                        node.relations.get(&array.column_name)
+                    {
+                        out.entry(array.table.clone())
+                            .or_default()
+                            .extend(children.iter().map(|child| (child.row.id, child.row.seq)));
+                        walk(&array.nested_arrays, children, out);
+                    }
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        if prepared.query.array_subqueries.is_empty() {
+            return Ok(out);
+        }
+        let namespace = self.read_namespace(prepared).await?;
+        let mut run = RelationRun::new(self, prepared, identity, read, namespace);
+        let nodes = self
+            .nest(
+                &mut run,
+                &prepared.query.table,
+                &prepared.query.array_subqueries,
+                roots,
+            )
+            .await?;
+        walk(&prepared.query.array_subqueries, &nodes, &mut out);
+        for versions in out.values_mut() {
+            versions.sort();
+            versions.dedup();
+        }
+        Ok(out)
     }
 
     /// The rows the first `prefix` staged writes of `batch` write, counted
@@ -7885,7 +8002,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let table = active_schema.table(table)?;
         let own = self.own_rank(self.seq.get() + 1);
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(self.seq.get()),
             own,
@@ -8378,7 +8495,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut evidence = EvidenceBudget::default();
         loop {
             let cut = Cut {
-                prior_result: false,
+                kind: CutKind::Snapshot,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -8694,7 +8811,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
             let cut = Cut {
-                prior_result: false,
+                kind: CutKind::Snapshot,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -8776,7 +8893,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<Option<bool>, Error> {
         let before = seq.saturating_sub(1);
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(before),
             own: self.own_rank(before),
@@ -8831,7 +8948,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         let key = &acted[..];
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),
@@ -12355,9 +12472,10 @@ struct Store<
     /// Every session but SYSTEM's must be pinned to a published bundle
     /// (see [`Db::require_session_pins`]).
     pins_required: Cell<bool>,
-    /// Whether `_jazz_withheld` exists (see `sync::WITHHELD_DDL`): branch
-    /// views over a base read it only then.
-    withheld: std::cell::Cell<bool>,
+    /// The stored tables with a `_jazz_withheld` marker (see
+    /// `sync::WITHHELD_DDL`), or that had one since the store opened: only
+    /// their reads skip markers.
+    withheld: RefCell<Rc<BTreeSet<String>>>,
     /// Query statements that ran slow, until the host takes them
     /// ([`Db::take_slow_queries`]).
     slow: RefCell<crate::slow::SlowLog>,
@@ -14726,6 +14844,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         ledger: bool,
     ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
         let source = &opts.read_view.source;
+        if opts.as_of.is_some() {
+            return Err(Error::new(
+                ErrorCode::Query,
+                "Reading as of a past time inside a transaction is not supported: a transaction \
+                 reads its own snapshot",
+            ));
+        }
         if let ReadViewSourceSpec::Snapshot { .. } = source {
             return Err(Error::new(
                 ErrorCode::Query,
@@ -14912,7 +15037,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
         {
-            let at = pinned.then_some(snapshot);
+            let at = pinned.then_some((snapshot, PinnedRead::Complete));
             // Hydrate what the read will record, not just what it returns:
             // a widened window's extra rows are what the overlay promotes.
             let widened = self

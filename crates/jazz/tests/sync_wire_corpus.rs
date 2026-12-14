@@ -78,6 +78,95 @@ fn replace_holds_v1_bytes() {
     ));
 }
 
+/// Pin `CurrentHidden` (tag 25, only with `FEATURE_HIDDEN_CURRENT`): the
+/// current version of note `[1; 16]` on the main branch is at seq 300, and
+/// the reader may not read it.
+#[test]
+fn current_hidden_bytes() {
+    let message = SyncMessage::CurrentHidden(jazz::db::HiddenCurrent {
+        table: "notes".into(),
+        id: [1; 16],
+        key: Vec::new(),
+        at: 300,
+    });
+    let bytes = [b"\x19\x05notes".as_slice(), &[1; 16], b"\x00\xac\x02"].concat();
+    assert_eq!(
+        encode_frames(message.clone()).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
+    let Ok(SyncMessage::CurrentHidden(decoded)) = jazz::db::decode_message(&bytes) else {
+        panic!("not a CurrentHidden");
+    };
+    assert_eq!((decoded.table.as_str(), decoded.at), ("notes", 300));
+}
+
+/// Pin `FEATURE_HIDDEN_CURRENT` as bit 21 of the features a `Hello`
+/// offers: a peer sends `CurrentHidden` (tag 25) only to one offering it,
+/// and bit 20 is the early-accept feature's, so a peer offering that one
+/// must not be taken for one that decodes tag 25.
+#[test]
+fn hidden_current_feature_bit() {
+    assert_eq!(jazz::wire::FEATURE_HIDDEN_CURRENT, 0x20_0000);
+    assert_ne!(
+        current_wire_features() & jazz::wire::FEATURE_HIDDEN_CURRENT,
+        0
+    );
+    let hello = encode_frame(&WireFrame::Hello(WireHello::current(
+        WirePeerRole::Client,
+        jazz::wire::FEATURE_HIDDEN_CURRENT,
+    )))
+    .unwrap();
+    // Tag 0, versions 6..=6, features 1 << 21 (varint 80 80 80 01), a client.
+    assert_eq!(hex(&hello), "000606808080010000");
+}
+
+/// The negotiated span is the last field of a Read. Keep the original
+/// once-historical corpus frame byte-for-byte for an older peer.
+#[test]
+fn pinned_read_v1_bytes() {
+    use jazz::db::{PinnedRead, decode_message};
+
+    let corpus = corpus();
+    let entry = corpus
+        .frames
+        .iter()
+        .find(|frame| frame.name == "Read/once-historical")
+        .unwrap();
+    let legacy = decode_websocket_frame_batch(&unhex(&entry.batch_hex))
+        .unwrap()
+        .remove(0);
+    let prefix = legacy
+        .strip_suffix(b"\x01\x01\x84\x80\xc0\xda\xcc\xfc\x0e")
+        .unwrap();
+    let older = current_wire_features() & !jazz::wire::FEATURE_HIDDEN_CURRENT;
+    for (mode, tag) in [(PinnedRead::Past, 0), (PinnedRead::Complete, 1)] {
+        let mut message = decode_message(&legacy).unwrap();
+        let SyncMessage::Read {
+            span: ReadSpan::Once { mode: slot, .. },
+            ..
+        } = &mut message
+        else {
+            panic!("expected a one-shot read");
+        };
+        assert_eq!(slot.replace(mode), None);
+        let bytes = [prefix, b"\x02\x84\x80\xc0\xda\xcc\xfc\x0e", &[tag]].concat();
+        assert_eq!(
+            encode_frames(message.clone()).unwrap(),
+            std::slice::from_ref(&bytes)
+        );
+        assert!(matches!(decode_message(&bytes).unwrap(),
+            SyncMessage::Read { span: ReadSpan::Once { at: Some(_), mode: Some(decoded) }, .. } if decoded == mode
+        ));
+        let fallback = encode_frames_for_peer(message, older);
+        match mode {
+            PinnedRead::Past => assert!(fallback.is_err()),
+            PinnedRead::Complete => assert_eq!(fallback.unwrap(), std::slice::from_ref(&legacy)),
+        }
+    }
+    let invalid = [prefix, b"\x02\x84\x80\xc0\xda\xcc\xfc\x0e\x02"].concat();
+    assert!(decode_message(&invalid).is_err());
+}
+
 /// Every `SyncMessage` variant, in declaration order. A message too
 /// large for one frame travels in parts below the message layer
 /// (binding_host's frame-split test covers it).
@@ -439,16 +528,16 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
         } => Some(SHAPES[14]),
         SyncMessage::Read {
             since,
-            span: ReadSpan::Once { at },
+            span: ReadSpan::Once { at, .. },
             ..
         } if since.is_some() && at.is_none() => Some(SHAPES[11]),
         SyncMessage::Read {
-            span: ReadSpan::Once { at },
+            span: ReadSpan::Once { at, .. },
             ..
         } if at.is_some() => Some(SHAPES[12]),
         SyncMessage::Read {
             since,
-            span: ReadSpan::Once { at },
+            span: ReadSpan::Once { at, .. },
             ..
         } if since.is_none() && at.is_none() => Some(SHAPES[0]),
         SyncMessage::Rows { images, .. } if images.iter().any(|image| image.floor.is_some()) => {

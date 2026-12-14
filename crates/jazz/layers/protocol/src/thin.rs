@@ -27,7 +27,7 @@ pub struct ThinRequest {
 ///
 /// Options travel as the JSON objects the native bindings take (byte arrays
 /// as arrays of numbers): read options `{ tier?, include_deleted?,
-/// read_view?, first_load_remote_wait_ms?, splices? }` and write options
+/// read_view?, first_load_remote_wait_ms?, splices?, as_of_ms? }` and write options
 /// `{ rowId?, branch?, head?, base?, updatedAtMs? }`. They never name an
 /// identity: every write runs as the session, and every read reads as it.
 /// `transaction` is an open transaction this session began, as its id text.
@@ -316,6 +316,20 @@ pub enum ThinBody {
         /// Human-readable detail.
         message: String,
     },
+    /// [`ThinBody::Rows`] for a query read as of a past time (read option
+    /// `as_of_ms`), with the authority position it was answered at (a
+    /// hybrid-clock timestamp). Sent only in answer to such a query, which
+    /// a server that predates it answers with `Rows` of the present: the
+    /// client refuses that answer.
+    PastRows {
+        /// Binding-codec bytes.
+        #[serde(with = "serde_bytes")]
+        rows: Vec<u8>,
+        /// Whether `rows` is a relation snapshot.
+        relation: bool,
+        /// The position the read was answered at.
+        answered_at: u64,
+    },
 }
 
 #[cfg(test)]
@@ -543,6 +557,14 @@ mod tests {
                 ThinBody::Error {
                     code: "Argument".to_owned(),
                     message: "no".to_owned(),
+                },
+            ),
+            (
+                "past_rows",
+                ThinBody::PastRows {
+                    rows: vec![1, 2],
+                    relation: false,
+                    answered_at: 300,
                 },
             ),
         ];
