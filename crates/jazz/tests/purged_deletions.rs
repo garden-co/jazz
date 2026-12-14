@@ -367,6 +367,12 @@ fn a_replica_away_across_a_purge_ends_like_a_new_one() {
 /// [`a_replica_away_across_a_purge_ends_like_a_new_one`], with a new
 /// version delivered while Carol is away, so a resume would compare her
 /// prior result, which history no longer holds the purged rows for.
+///
+/// This variant checks the end state across a purge and a rotation, not
+/// the fresh-opening rule: with it removed, the resumed read ships Carol as
+/// many rows as a fresh opening does, and the rows it holds replace hers
+/// (ch. 8 §8.6), so her stale copies go either way. The rule itself is
+/// guarded by the variant without a rotation.
 #[test]
 fn a_replica_away_across_a_purge_and_a_rotation_ends_like_a_new_one() {
     resume_across_a_purge(true);
@@ -636,7 +642,7 @@ fn a_snapshot_or_history_read_past_a_purge_is_refused() {
         at_snapshot.clone(),
     ))
     .unwrap_err();
-    assert_eq!(error.code, jazz::db::ErrorCode::NotObserved, "{error}");
+    assert_eq!(error.code, jazz::db::ErrorCode::Query, "{error}");
     assert!(error.message.contains("purged"), "{error}");
     assert!(
         block_on(server.all(

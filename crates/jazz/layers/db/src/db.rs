@@ -6398,8 +6398,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Some(name) if read.in_transaction => Err(conflict(format!(
                 "the server purged deleted rows of `{name}` after the transaction's snapshot"
             ))),
-            Some(name) => Err(sync::snapshot_unavailable(&format!(
-                "the server purged deleted rows of `{name}` after it"
+            // Permanent, unlike a snapshot this store has not observed yet:
+            // the purged rows never come back, so a retry cannot succeed.
+            Some(name) => Err(crate::values::query_error(format!(
+                "this snapshot can't be read: the server purged deleted rows of `{name}` after it"
             ))),
             None => Ok(()),
         }
