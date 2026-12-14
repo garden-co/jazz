@@ -331,10 +331,13 @@ reachability, inheritance through a schema whose policies are all monotone,
 and row-level filters without `NOT`. A policy is treated as non-monotone, and
 keeps the full post-state pass, if any part of it uses `NOT` (on any operand),
 a non-inner relation join, an aggregate, or a limit or offset, or anything else
-that could grant on the absence of a row. Public schemas cannot currently
-express `NOT` around `exists` or non-inner relation joins, so the conservative
-rules only cost an extra pass; they are what keeps the narrowed pass sound if
-such constructs are ever admitted.
+that could grant on the absence of a row. Public schemas express `NOT` around
+`exists` (`not exists t(…)`: a row is allowed while no matching row exists), and
+such a policy always keeps the full post-state pass, so a unit that inserts the
+row a `not exists` looks for refuses its own write. A unit's deletes are not
+evidence in the grounding rounds, so a write that passes only once the unit has
+deleted a matching row is refused (the safe side); it passes once the delete has
+committed.
 
 The unit is accepted exactly when grounding passes every write and every write
 passes against the post-state. So no write is accepted on evidence the
