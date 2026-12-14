@@ -248,6 +248,15 @@ export interface DeviceAccountsOption {
   deviceAccounts?: boolean;
 }
 
+/** Options of `jazz.forUser`. */
+export interface ForUserOptions {
+  /**
+   * The session claims your permissions see (`session.claims`), and only
+   * these: `authenticate` is not asked. `{}` when omitted.
+   */
+  claims?: Record<string, unknown>;
+}
+
 /** Who the request's user is, as the app's own auth decides. */
 export interface JazzUser {
   /** Stable user id in your auth system. Becomes the identity's `sub`. */
@@ -735,6 +744,39 @@ export interface Jazz {
    * request.
    */
   forReqUser(request: Request): Promise<Db>;
+  /**
+   * The database as `userId`, judged by your permissions, for a user your
+   * own code has already verified: what {@link forReqUser} gives for a
+   * request of theirs, without a request. `userId` is the id your
+   * `authenticate` names the user by. Writes carry the user's identity and
+   * are checked against their permissions, as their own would be.
+   *
+   * **`authenticate` is not called.** Jazz takes `userId` and `claims` as
+   * you pass them: checking that the caller really is that user (an OAuth or
+   * MCP access token you verified and can revoke, a signed webhook) is
+   * yours to do first, and so is honouring a sign-out or `revokeUser`. Never
+   * pass a user id taken unverified from a request.
+   *
+   * `claims` are the session claims your permissions see, and only these
+   * (`{}` when you pass none): pass what `authenticate` would return for the
+   * user if your policies read `session.claims`. It is the same call as a
+   * trusted backend client's `client.forUser(userId, { claims })`.
+   *
+   * Throws a {@link NoJazzAccountError} (`code: "no_account"`) for a user
+   * who has no account yet (see {@link createAccountFor}); it never creates
+   * one. A user whose identity the core refuses (revoked) throws an `Error`
+   * with `status: 403`. Device accounts aren't users your `authenticate`
+   * names: act for one with {@link forReqUser} and its proof.
+   *
+   * @example
+   * ```ts
+   * // An MCP route whose access token your own auth server issued.
+   * const grant = await verifyAccessToken(bearerOf(request)); // yours: throws if revoked
+   * const db = await jazz.forUser(grant.userId, { claims: { scope: grant.scope } });
+   * await db.insert(app.todos, { title: "from the assistant" }); // checked as that user's write
+   * ```
+   */
+  forUser(userId: string, options?: ForUserOptions): Promise<Db>;
   /**
    * The Jazz account of the request's signed-in user, or null when
    * `authenticate` names no user or the user has no account yet. For a
@@ -4311,6 +4353,27 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (!who) throw signedOut("forReqUser");
       return backendDbForSession(backend, who);
     },
+    async forUser(userId, options) {
+      if (typeof userId !== "string" || userId === "")
+        throw new Error("forUser: pass the user's id, as your authenticate names it");
+      const claims = options?.claims;
+      if (claims !== undefined && !isPlainClaims(claims))
+        throw new TypeError("forUser: claims must be a plain object (what authenticate returns)");
+      // `authenticate` is not asked: the caller vouches for `userId` and its
+      // claims (see the interface). Copy them deeply, so a later change by
+      // the caller (nested values included) doesn't change what the
+      // session's policies see.
+      let copied: Record<string, unknown>;
+      try {
+        copied = structuredClone(claims ?? {});
+      } catch {
+        throw new TypeError(
+          "forUser: claims must hold plain data (what authenticate returns), not functions or symbols",
+        );
+      }
+      const who = await sessionFor({ userId, claims: copied }, "forUser");
+      return backendDbForSession(backend, who);
+    },
     async withAttribution(request, options) {
       const who = await requestSession(
         request,
@@ -5120,6 +5183,7 @@ function facade(entry: Entry): Jazz {
     },
     db,
     forReqUser: async (request) => (await use()).forReqUser(request),
+    forUser: async (userId, options) => (await use()).forUser(userId, options),
     withAttribution: async (request, options) => (await use()).withAttribution(request, options),
     accountFor: async (request, options) => (await use()).accountFor(request, options),
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
@@ -5202,6 +5266,13 @@ function renewalTicketIn(batch: Uint8Array): string | null {
   } catch {
     return null;
   }
+}
+
+/** Claims as `authenticate` returns them: a plain object, not an array or class instance. */
+function isPlainClaims(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /** JSON with object keys sorted, so equal claims always digest alike. */

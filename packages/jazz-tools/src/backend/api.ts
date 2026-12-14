@@ -34,6 +34,7 @@ export {
   type JazzUser,
   type DeviceAccountsAnswer,
   type DeviceAccountsOption,
+  type ForUserOptions,
   type HistoryTruncation,
   type RowErasure,
   acceptDeviceAccounts,
