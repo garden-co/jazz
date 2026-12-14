@@ -4809,6 +4809,74 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(())
     }
 
+    /// Admit the schema of another build of this app that shares this open
+    /// store (a browser tab of an earlier or later deploy joining the
+    /// worker that holds it), when the two builds differ only in their
+    /// indexes. Afterwards the store's indexes are the union of both
+    /// builds' (an index is never dropped), so a query the joining build
+    /// plans on an index it declares finds it built, and sessions
+    /// declaring either build's version are served.
+    ///
+    /// - The same version (a single-column index differs): the schema is
+    ///   admitted as an index-only deploy admits it, building its indexes.
+    /// - A sibling version (a composite index differs, which the version id
+    ///   covers): admitted through `migrations`' lens from this store's
+    ///   current version, which must be empty. Its rows are stored exactly
+    ///   as the current version's.
+    ///
+    /// Refused (a schema error, nothing admitted) unless the two schemas are provably identical in storage: the same
+    /// tables, columns, types, references, branch keys, merge strategies,
+    /// history and policies, with only `indexed_columns` and
+    /// `composite_indexes` differing. The current version stays the one the
+    /// store opened with: this admits a version beside it, as a server
+    /// keeps an older deployment live beside a newer one.
+    pub async fn admit_sibling_build(
+        &self,
+        schema: JazzSchema,
+        migrations: crate::options::Migrations,
+    ) -> Result<(), Error> {
+        let _operation = self.write_operation().await;
+        let (current, admitted) = {
+            let inner = self.inner.without_overlay();
+            (inner.owner().jazz.clone(), inner.admitted())
+        };
+        if !same_storage(&current, &schema) {
+            return Err(schema_error(
+                "another build shares this store only when its schema differs in indexes alone",
+            ));
+        }
+        let version = schema.version_id();
+        if let Some((_, known)) = admitted.iter().find(|(id, _)| *id == version) {
+            if same_tables(known, &schema, |l, r| l == r) {
+                return Ok(());
+            }
+            self.admit(schema, &[]).await?;
+        } else {
+            let from = current.version_id();
+            let lens = migrations
+                .lenses
+                .iter()
+                .find(|lens| lens.source == from && lens.target == version)
+                .cloned()
+                .ok_or_else(|| {
+                    schema_error("another build's version has no lens from this store's version")
+                })?;
+            if lens
+                .table_lenses
+                .iter()
+                .any(|table| table.source_table != table.target_table || !table.ops.is_empty())
+            {
+                return Err(schema_error(
+                    "another build shares this store only through an empty lens",
+                ));
+            }
+            self.add_migrations(migrations);
+            self.admit(schema, std::slice::from_ref(&lens)).await?;
+        }
+        self.inner.without_overlay().publish_schema();
+        Ok(())
+    }
+
     /// Apply `change` to the store's catalogue in one transaction: publish
     /// its rows, then admit its versions in order. A change that fails anywhere leaves the file and
     /// this database as they were.
@@ -12256,6 +12324,21 @@ fn check_direct_lens(source: &JazzSchema, target: &JazzSchema) -> Result<(), Err
         }
     }
     Ok(())
+}
+
+/// Whether two schemas store rows identically and govern them alike: equal
+/// in every table but their indexes (`indexed_columns`,
+/// `composite_indexes`).
+fn same_storage(left: &JazzSchema, right: &JazzSchema) -> bool {
+    same_tables(left, right, |l, r| {
+        let mut l = l.clone();
+        let mut r = r.clone();
+        for table in [&mut l, &mut r] {
+            table.indexed_columns.clear();
+            table.composite_indexes.clear();
+        }
+        l == r
+    })
 }
 
 fn same_tables(

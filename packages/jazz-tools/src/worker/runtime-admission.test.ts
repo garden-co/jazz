@@ -41,27 +41,14 @@ describe("compareRuntimeAdmission", () => {
     );
   });
 
-  it("admits a tab of a build that differs only in single-column indexes (same schema version)", () => {
-    const indexed = {
-      tasks: { ...tasks.tasks!, indexed_columns: ["title"] },
-    } as unknown as WasmSchema;
+  it("admits a tab of a build that differs only in indexes, single-column or composite", () => {
     const open = fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(tasks) });
-    const requested = fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(indexed) });
-    expect(compareRuntimeAdmission(open, requested, indexed)).toBe("admit");
-    expect(compareRuntimeAdmission(requested, open, tasks)).toBe("admit");
-  });
-
-  it("makes a tab of a build with another composite index wait (another schema version)", () => {
-    const composite = {
-      tasks: { ...tasks.tasks!, composite_indexes: [["title"]] },
-    } as unknown as WasmSchema;
-    expect(
-      compareRuntimeAdmission(
-        fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(tasks) }),
-        fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(composite) }),
-        composite,
-      ),
-    ).toBe("held-by-another-build");
+    for (const extra of [{ indexed_columns: ["title"] }, { composite_indexes: [["title"]] }]) {
+      const indexed = { tasks: { ...tasks.tasks!, ...extra } } as unknown as WasmSchema;
+      const requested = fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(indexed) });
+      expect(compareRuntimeAdmission(open, requested, indexed)).toBe("admit");
+      expect(compareRuntimeAdmission(requested, open, tasks)).toBe("admit");
+    }
   });
 
   it("refuses another configuration besides the schema and sign-in", () => {

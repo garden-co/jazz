@@ -1616,6 +1616,27 @@ impl WasmDb {
         })
     }
 
+    /// Admit another build of the app (`schema`, shipping `migrations`, its
+    /// bundle as JSON) into this open store beside its current schema, when
+    /// the two differ only in indexes: the store builds that build's indexes,
+    /// and its tabs' sessions are served. Refused otherwise, admitting
+    /// nothing.
+    #[wasm_bindgen(js_name = admitSiblingBuild)]
+    pub fn admit_sibling_build(
+        &self,
+        schema: Vec<u8>,
+        migrations: Option<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        let inner = self.open_inner()?;
+        let migrations =
+            jazz::tools::deployment::published::lowered_client_migrations(migrations.as_deref())
+                .map_err(|error| host_error(binding_host::HostError::Argument(error)))?;
+        inner
+            .binding
+            .admit_sibling_build(&schema, migrations)
+            .map_err(host_error)
+    }
+
     /// Begin one owner-wide transaction.
     #[wasm_bindgen(js_name = beginTransaction)]
     pub fn begin_transaction(

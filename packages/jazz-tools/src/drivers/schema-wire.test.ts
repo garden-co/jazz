@@ -182,29 +182,36 @@ describe("getWorkerAdmissionSchemaKey", () => {
     },
   });
 
-  it("ignores single-column indexes, which don't change the schema version", () => {
+  it("ignores indexes, single-column and composite, which store rows alike", () => {
     const plain = getWorkerAdmissionSchemaKey(notes());
     expect(getWorkerAdmissionSchemaKey(notes({ indexed_columns: ["title"] }))).toBe(plain);
-    expect(getWorkerAdmissionSchemaKey(notes({ indexed_columns: ["title", "rank"] }))).toBe(plain);
+    expect(getWorkerAdmissionSchemaKey(notes({ composite_indexes: [["title", "rank"]] }))).toBe(
+      plain,
+    );
     // The full runtime key still tells them apart.
-    expect(getRuntimeSchemaCacheKey(notes({ indexed_columns: ["title"] }))).not.toBe(
+    expect(getRuntimeSchemaCacheKey(notes({ composite_indexes: [["title", "rank"]] }))).not.toBe(
       getRuntimeSchemaCacheKey(notes()),
     );
   });
 
-  it("keeps composite indexes and columns, which are part of the schema version", () => {
+  it("keeps everything else: columns and policies", () => {
     const plain = getWorkerAdmissionSchemaKey(notes());
-    expect(getWorkerAdmissionSchemaKey(notes({ composite_indexes: [["title", "rank"]] }))).not.toBe(
-      plain,
-    );
     const withColumn = notes();
     withColumn.notes!.columns.push({ name: "body", column_type: { type: "Text" }, nullable: true });
     expect(getWorkerAdmissionSchemaKey(withColumn)).not.toBe(plain);
+    expect(
+      getWorkerAdmissionSchemaKey(
+        notes({ policies: { select: { using: { type: "False" } } } } as never),
+      ),
+    ).not.toBe(plain);
   });
 
   it("leaves the schema it is given untouched", () => {
     const schema = notes({ indexed_columns: ["title"] });
     getWorkerAdmissionSchemaKey(schema);
     expect(schema.notes!.indexed_columns).toEqual(["title"]);
+    const composite = notes({ composite_indexes: [["title", "rank"]] });
+    getWorkerAdmissionSchemaKey(composite);
+    expect(composite.notes!.composite_indexes).toEqual([["title", "rank"]]);
   });
 });
