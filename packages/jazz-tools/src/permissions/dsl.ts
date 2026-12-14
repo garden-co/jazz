@@ -694,7 +694,7 @@ export interface DefinePermissions<S> {
    * (`read`, `insert`, `update` or `updateIf` + `updateTo`, `delete`). A
    * missing operation is denied; `{}` denies everything. `readHistory`
    * says who may read the table's past versions (`$history`); left out,
-   * whoever can read the row now can.
+   * whoever can read the row now and could read it at the time can.
    */
   <const R extends AllTables<S>>(
     rules: PermissionsInput<S, R> & NoInfer<CheckPermissions<S, R>>,
