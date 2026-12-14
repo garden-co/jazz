@@ -40,6 +40,12 @@ fn schema() -> JazzSchema {
                     .policies(allow_all_policies()),
             )
             .table(
+                TableSchemaBuilder::new("links")
+                    .fk_column("from_team", "teams")
+                    .fk_column("to_team", "teams")
+                    .policies(allow_all_policies()),
+            )
+            .table(
                 TableSchemaBuilder::new("audit")
                     .column("note", ColumnType::Text)
                     .policies(allow_all_policies()),
@@ -85,6 +91,30 @@ fn with_ancestors(seed: &str) -> Query {
             Gather::from("teams")
                 .where_current("id")
                 .hop_to("parent_id")
+                .max_depth(10),
+        )
+}
+
+/// Teams named `seed`, and all their descendants.
+fn with_descendants(seed: &str) -> Query {
+    Query::from("teams")
+        .filter(eq(col("name"), lit(seed)))
+        .gather(
+            Gather::from("teams")
+                .where_current("parent_id")
+                .hop_to("id")
+                .max_depth(10),
+        )
+}
+
+/// Teams named `seed`, and every team they reach through `links`.
+fn linked_from(seed: &str) -> Query {
+    Query::from("teams")
+        .filter(eq(col("name"), lit(seed)))
+        .gather(
+            Gather::from("links")
+                .where_current("from_team")
+                .hop_to("to_team")
                 .max_depth(10),
         )
 }
@@ -177,6 +207,23 @@ impl Net {
         self.pump();
     }
 
+    /// An existing link at the authority, from team `from` to team `to`.
+    fn seed_link(&self, from: u8, to: u8) {
+        block_on(self.core.insert(
+            "links",
+            BTreeMap::from([
+                ("from_team".to_owned(), Value::Uuid(team_id(from).0)),
+                ("to_team".to_owned(), Value::Uuid(team_id(to).0)),
+            ]),
+            jazz::db::InsertOptions {
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        self.pump();
+    }
+
     fn rename_team(&self, n: u8, name: &str) {
         block_on(self.core.update(
             "teams",
@@ -211,6 +258,50 @@ impl Net {
         ))
         .unwrap();
         let query = db.prepare_query(&with_ancestors("leaf")).unwrap();
+        names(&self.drive(db.tx_ref(open).all_prepared(&query)).unwrap())
+    }
+
+    /// In a transaction on `db`, move the existing team `child` under the
+    /// existing team `parent`, then read `parent`'s team `top` with its
+    /// descendants.
+    fn stage_move_and_read(
+        &self,
+        db: &Db,
+        open: OpenTransactionId,
+        child: u8,
+        parent: u8,
+    ) -> Vec<String> {
+        // An update needs the row it changes: read it first.
+        let row = db
+            .prepare_query(&Query::from("teams").filter(eq(col("id"), lit(team_id(child).0))))
+            .unwrap();
+        self.drive(db.tx_ref(open).all_prepared(&row)).unwrap();
+        self.drive(db.tx_ref(open).update(
+            "teams",
+            team_id(child),
+            BTreeMap::from([("parent_id".to_owned(), Value::Uuid(team_id(parent).0))]),
+            Default::default(),
+        ))
+        .unwrap();
+        let query = db.prepare_query(&with_descendants("top")).unwrap();
+        names(&self.drive(db.tx_ref(open).all_prepared(&query)).unwrap())
+    }
+
+    /// In a transaction on `db`, rename the existing team `n` to `leaf`,
+    /// then read `leaf` with the teams it links to.
+    fn stage_rename_and_read(&self, db: &Db, open: OpenTransactionId, n: u8) -> Vec<String> {
+        let row = db
+            .prepare_query(&Query::from("teams").filter(eq(col("id"), lit(team_id(n).0))))
+            .unwrap();
+        self.drive(db.tx_ref(open).all_prepared(&row)).unwrap();
+        self.drive(db.tx_ref(open).update(
+            "teams",
+            team_id(n),
+            BTreeMap::from([("name".to_owned(), Value::String("leaf".to_owned()))]),
+            Default::default(),
+        ))
+        .unwrap();
+        let query = db.prepare_query(&linked_from("leaf")).unwrap();
         names(&self.drive(db.tx_ref(open).all_prepared(&query)).unwrap())
     }
 
@@ -268,11 +359,13 @@ fn a_change_to_the_reached_row_conflicts(alice: impl Fn(&Net) -> &Db) {
     let open = net.begin_pinned(alice);
     assert_eq!(net.stage_leaf_and_read(alice, open, 1), ["leaf", "x"]);
     net.rename_team(1, "x2");
-    let result = net.finish(alice, open);
-    assert!(
-        result.is_err(),
-        "alice's commit rests on a version of x she did not read"
-    );
+    assert_conflict(net.finish(alice, open));
+}
+
+#[track_caller]
+fn assert_conflict(result: Result<(), jazz::db::Error>) {
+    let error = result.expect_err("the commit rests on a version it did not read");
+    common::assert_serialization_conflict(&error);
 }
 
 #[test]
@@ -283,4 +376,71 @@ fn a_clients_commit_conflicts_when_the_reached_row_changes() {
 #[test]
 fn a_tabs_commit_conflicts_when_the_reached_row_changes() {
     a_change_to_the_reached_row_conflicts(|net| &net.tab);
+}
+
+/// alice moves the existing team `y` under the existing team `top` and
+/// reads `top` with its descendants: at the snapshot `y` was not below
+/// `top`, so the answer listed neither `y` nor its child `z`, yet the walk
+/// through the staged move reaches both, and a change to `z` conflicts.
+///
+/// ```
+/// core:  top    y ◄── z ── snapshot ──────────────────────────────────────────
+/// alice:        begin ── stage y→top ── read top+descendants ⇒ {top, y, z} ── commit ✗
+/// bob:                                                          rename z ──►
+/// ```
+fn reads_unlisted_descendants_through_a_staged_move(alice: impl Fn(&Net) -> &Db) {
+    let net = Net::new();
+    net.seed_team(1, "top", None);
+    net.seed_team(2, "y", None);
+    net.seed_team(3, "z", Some(2));
+    let alice = alice(&net);
+    let open = net.begin_pinned(alice);
+    assert_eq!(
+        net.stage_move_and_read(alice, open, 2, 1),
+        ["top", "y", "z"]
+    );
+    net.rename_team(3, "z2");
+    assert_conflict(net.finish(alice, open));
+}
+
+#[test]
+fn a_clients_descendants_gather_reaches_unlisted_rows_through_a_staged_move() {
+    reads_unlisted_descendants_through_a_staged_move(|net| &net.direct);
+}
+
+#[test]
+fn a_tabs_descendants_gather_reaches_unlisted_rows_through_a_staged_move() {
+    reads_unlisted_descendants_through_a_staged_move(|net| &net.tab);
+}
+
+/// alice renames the existing team `a` to `leaf`, making it a seed, and
+/// reads `leaf` with the teams it links to: at the snapshot no `leaf`
+/// existed, so the answer listed nothing, yet the walk from the staged seed
+/// reaches `b` through the existing link, and a change to `b` conflicts.
+///
+/// ```
+/// core:  a ──link──► b ── snapshot ──────────────────────────────────────────
+/// alice:      begin ── stage a=leaf ── read leaf+linked ⇒ {b, leaf} ── commit ✗
+/// bob:                                                   rename b ──►
+/// ```
+fn reads_through_a_staged_seed(alice: impl Fn(&Net) -> &Db) {
+    let net = Net::new();
+    net.seed_team(1, "a", None);
+    net.seed_team(2, "b", None);
+    net.seed_link(1, 2);
+    let alice = alice(&net);
+    let open = net.begin_pinned(alice);
+    assert_eq!(net.stage_rename_and_read(alice, open, 1), ["b", "leaf"]);
+    net.rename_team(2, "b2");
+    assert_conflict(net.finish(alice, open));
+}
+
+#[test]
+fn a_clients_gather_reaches_unlisted_rows_from_a_staged_seed() {
+    reads_through_a_staged_seed(|net| &net.direct);
+}
+
+#[test]
+fn a_tabs_gather_reaches_unlisted_rows_from_a_staged_seed() {
+    reads_through_a_staged_seed(|net| &net.tab);
 }

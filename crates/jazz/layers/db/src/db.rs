@@ -223,12 +223,7 @@ impl PreparedQuery {
                     .collect(),
             )];
         }
-        let shape = jazz_types::sha256::hash(format!("{:?}{query:?}", self.shape.0).as_bytes());
-        PreparedQuery {
-            query,
-            shape: Shape(short(shape)),
-            ..self.clone()
-        }
+        self.with_query(query, "reseeded")
     }
 
     pub fn shape(&self) -> &Shape {
@@ -14864,18 +14859,20 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     }
 
     /// The reads a serializable read of `prepared` through its first
-    /// `prefix` staged writes needs besides itself, one per gather that a
-    /// staged row of its step table extends: that gather seeded from the
-    /// rows those staged rows hop to. `listed` is what the snapshot's
-    /// answer listed, if there is one.
+    /// `prefix` staged writes needs besides itself, one per gather its
+    /// staged rows extend: that gather seeded from the rows its staged step
+    /// rows hop to and from its staged rows that match its seed filters.
+    /// `listed` is what the snapshot's answer listed, if there is one.
     ///
     /// The answer, and the read recorded for the commit check, run at the
     /// snapshot without the overlay. A staged row can link the walk to an
     /// existing row that nothing led to at the snapshot (a new team under an
-    /// existing one): the answer does not list it, so the replica drops it
-    /// or never held it, and the recorded read does not cover it, so a
-    /// concurrent change to it would go unnoticed. Hydrating and recording
-    /// the gather from those hop targets covers them and what they reach.
+    /// existing one), or make an existing row a seed (renamed to match):
+    /// the answer does not list what the walk reaches from there, so the
+    /// replica drops it or never held it, and the recorded read does not
+    /// cover it, so a concurrent change to it would go unnoticed. Hydrating
+    /// and recording the gather from those rows covers them and what they
+    /// reach.
     /// It costs what the staged rows touch, and may cover rows the app did
     /// not see: that can add conflicts, never miss one.
     async fn staged_continuations(
@@ -14920,55 +14917,61 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             if seed.user_column.is_some() || seed.team_column != "id" {
                 continue;
             }
-            let Some(rows) = staged.get(schema.stored_table(&via.edge_table)?) else {
-                continue;
+            let in_rows = |rows: &BTreeSet<RowUuid>| {
+                Predicate::In(
+                    Operand::Column("id".to_owned()),
+                    rows.iter()
+                        .map(|row| Operand::Literal(Value::Uuid(row.0)))
+                        .collect(),
+                )
             };
+            // Staged rows of the gathered table that match the seed filters
+            // now: their reach at the snapshot is none of the answer's.
+            let mut targets: Vec<[u8; 16]> = Vec::new();
+            if let Some(rows) = staged.get(schema.stored_table(&seed.table)?) {
+                let mut seeds = Query::from(seed.table.as_str()).filter(in_rows(rows));
+                seeds.filters.extend(seed.filters.iter().cloned());
+                let seeds = self.db.prepare_query(&seeds)?;
+                let seeds = self
+                    .overlay_rows(&seeds, identity, prefix, snapshot, base)
+                    .await?;
+                targets.extend(seeds.iter().map(|row| *row.id.0.as_bytes()));
+            }
             // Where the staged step rows hop to, as the overlay has them.
-            let ids = rows
-                .iter()
-                .map(|row| Operand::Literal(Value::Uuid(row.0)))
-                .collect();
-            let steps = self.db.prepare_query(
-                &Query::from(via.edge_table.as_str())
-                    .filter(Predicate::In(Operand::Column("id".to_owned()), ids)),
-            )?;
+            let steps = match staged.get(schema.stored_table(&via.edge_table)?) {
+                Some(rows) => {
+                    let steps = self.db.prepare_query(
+                        &Query::from(via.edge_table.as_str()).filter(in_rows(rows)),
+                    )?;
+                    self.overlay_rows(&steps, identity, prefix, snapshot, base)
+                        .await?
+                }
+                None => Vec::new(),
+            };
             let hop = via.edge_parent_column.as_str();
-            let steps = self
-                .db
-                .in_overlay_prefix(self.id, prefix, async |inner, cut| {
-                    let read = ReadSpec {
-                        cut: cut.map(|cut| Cut {
-                            seq: snapshot,
-                            ..cut
-                        }),
-                        ..base.clone()
-                    };
-                    inner.run_for_reader(&steps, identity, &read, true).await
-                })
-                .await?;
-            let mut targets: Vec<[u8; 16]> = steps
-                .iter()
-                .filter_map(|step| {
-                    step.cells().find_map(|(name, value)| match (name, value) {
-                        (name, Some(Value::Uuid(target))) if name == hop => {
-                            Some(*target.as_bytes())
+            targets.extend(steps.iter().filter_map(|step| {
+                // A step that hops to its own row (a descendants
+                // gather) names it by id, which is not a cell.
+                if hop == "id" {
+                    return Some(*step.id.0.as_bytes());
+                }
+                step.cells().find_map(|(name, value)| match (name, value) {
+                    (name, Some(Value::Uuid(target))) if name == hop => Some(*target.as_bytes()),
+                    (name, Some(Value::Nullable(Some(target)))) if name == hop => {
+                        match target.as_ref() {
+                            Value::Uuid(target) => Some(*target.as_bytes()),
+                            _ => None,
                         }
-                        (name, Some(Value::Nullable(Some(target)))) if name == hop => {
-                            match target.as_ref() {
-                                Value::Uuid(target) => Some(*target.as_bytes()),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    })
+                    }
+                    _ => None,
                 })
-                // A target the answer listed is covered by the read itself.
-                .filter(|target| {
-                    listed
-                        .as_ref()
-                        .is_none_or(|listed| !listed.contains(target))
-                })
-                .collect();
+            }));
+            // A target the answer listed is covered by the read itself.
+            targets.retain(|target| {
+                listed
+                    .as_ref()
+                    .is_none_or(|listed| !listed.contains(target))
+            });
             targets.sort_unstable();
             targets.dedup();
             if !targets.is_empty() {
@@ -14976,6 +14979,30 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             }
         }
         Ok(continuations)
+    }
+
+    /// The rows of `prepared` through the first `prefix` staged writes, at
+    /// the snapshot.
+    async fn overlay_rows(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        prefix: BatchPrefix,
+        snapshot: Pos,
+        base: &ReadSpec,
+    ) -> Result<Vec<CurrentRow>, Error> {
+        self.db
+            .in_overlay_prefix(self.id, prefix, async |inner, cut| {
+                let read = ReadSpec {
+                    cut: cut.map(|cut| Cut {
+                        seq: snapshot,
+                        ..cut
+                    }),
+                    ..base.clone()
+                };
+                inner.run_for_reader(prepared, identity, &read, true).await
+            })
+            .await
     }
 
     async fn read_admitted(
