@@ -30,7 +30,10 @@ sources=(
   https://maven-central.storage-download.googleapis.com/maven2
 )
 # Everything React Native resolves through ENTERPRISE_REPOSITORY: a tarball
-# missing here would make it fall back to building from source.
+# missing here would make it fall back to building from source (and
+# pod-install-retrying.sh fails on the 404). On React Native 0.82+ Hermes moves
+# to com/facebook/hermes (sdks/hermes-engine/hermes-utils.rb), so add that
+# path when upgrading.
 artifacts=(
   reactnative-dependencies-debug reactnative-dependencies-release
   reactnative-core-debug reactnative-core-release
