@@ -628,13 +628,6 @@ export async function systemTablesVersionOf(schema: WasmSchema): Promise<number>
   return (await jazzNapi()).systemTablesVersion(JSON.stringify({ tables: schema })) ?? 1;
 }
 
-/** `schema` without Jazz's system tables: what an author's migration covers. */
-function authoredTables(schema: WasmSchema): WasmSchema {
-  return Object.fromEntries(
-    Object.entries(schema).filter(([name]) => !name.startsWith(SYSTEM_PREFIX)),
-  );
-}
-
 /** A migration witness table as a readable version table (references, no relations). */
 function witnessVersionTable(table: unknown): ReadableTable {
   const columns = witnessColumns(table as never);
