@@ -553,3 +553,48 @@ fn a_remote_read_whose_budget_ends_in_a_suspension_reads_the_answer_first() {
     turn(&server, &alice);
     assert_eq!(poll_read(read.as_mut()), Some(Ok(0)));
 }
+
+/// A host whose every wake comes late (an event loop blocked by sync
+/// work) is not taken to be suspended for good: each late wake still
+/// counts the probe it asked for, so a silent server fails the read after
+/// about one late wake per second of budget, not never.
+///
+/// ```text
+/// alice ──read──► server, silent
+///   alice wakes 3 s apart, asking for 1 s each time
+///   ── 16 wakes (48 s) ──► NotObserved
+/// ```
+#[test]
+fn a_host_whose_wakes_are_all_late_still_spends_the_budget() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = Rc::new(open(1, alice_id()));
+    let link = connect(&server, &alice);
+    link.allowance.set(0);
+    let clock = Clock::new();
+    let budget = {
+        let clock = clock.clone();
+        CoverageBudget::new(alice.clone(), REMOTE_READ_COVERAGE_BUDGET, move || {
+            clock.now()
+        })
+    };
+    let expired = || budget.spent();
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let opts = ReadOpts::for_read_tier(ReadTier::Remote);
+    let mut read = pin!(alice.all_serialized_query(&query, opts, None, None, Some(&expired)));
+    assert_eq!(poll_read(read.as_mut()), None);
+
+    let late = Duration::from_secs(3);
+    let mut wakes = 0;
+    let result = loop {
+        clock.advance(late);
+        wakes += 1;
+        block_on(alice.tick()).unwrap();
+        if let Some(result) = poll_read(read.as_mut()) {
+            break result;
+        }
+        assert!(wakes < 100, "the read never spent its budget");
+    };
+    assert_eq!(result, Err(ErrorCode::NotObserved));
+    // One probe per wake, and the 1 s after a suspension granted once.
+    assert_eq!(wakes, 16);
+}

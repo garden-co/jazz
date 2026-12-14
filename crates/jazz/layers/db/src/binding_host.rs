@@ -561,7 +561,9 @@ pub const REMOTE_READ_AFTER_SUSPEND: std::time::Duration = std::time::Duration::
 /// and counts only the time up to that wake: the server cannot be blamed
 /// for time this process was not running to hear it. After such a check
 /// the budget lasts at least [`REMOTE_READ_AFTER_SUSPEND`] more, so the
-/// messages that arrived meanwhile are read before it fails. On `wasm32`
+/// messages that arrived meanwhile are read before it fails. A host whose
+/// wakes all come late still spends it, one probe per wake, so it waits
+/// at most about one wake per second of budget. On `wasm32`
 /// (browsers) the budget is wall-clock: a hidden tab's timers are
 /// throttled by up to a minute, which would look like a suspension and
 /// stretch the budget many times over.
@@ -624,8 +626,15 @@ impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<
                 let gap = now.saturating_duration_since(clock.last);
                 if cfg!(not(target_arch = "wasm32")) && now > clock.wake + REMOTE_READ_LATE_WAKE {
                     // Suspended: count the time up to the wake it asked for.
+                    // The time after it is granted once, not again on each
+                    // late wake: a host whose every wake is late (an event
+                    // loop blocked by sync work) still spends the budget,
+                    // a probe per wake.
+                    let before = clock.awake;
                     clock.awake += clock.wake.saturating_duration_since(clock.last);
-                    clock.not_before = clock.awake + REMOTE_READ_AFTER_SUSPEND;
+                    if clock.not_before <= before {
+                        clock.not_before = clock.awake + REMOTE_READ_AFTER_SUSPEND;
+                    }
                 } else {
                     clock.awake += gap;
                 }
