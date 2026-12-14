@@ -2041,7 +2041,8 @@ pub(crate) const CLOSED_BEFORE_DELIVERY: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberDelivery {
     /// The authority accepted a delivery of every version this device
-    /// holds that the account lacked, or it already had them.
+    /// holds that the account lacked, or it already had them. A space with
+    /// no root has no key yet: nothing to deliver.
     Delivered,
     /// Not delivered now, with why, `"<code>: <message>"`: the runtime's
     /// passes, or another holder's, deliver later where they can (no

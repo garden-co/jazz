@@ -741,6 +741,15 @@ impl E2eeClient {
                 leave(error.describe());
                 return None;
             }
+            // No root: the space has no key yet, so there is nothing to
+            // deliver until a write creates one.
+            Ok(super::SpaceKeyState::NoRoot) => {
+                self.shared
+                    .added_members
+                    .borrow_mut()
+                    .settle_space(space, |_| MemberDelivery::Delivered);
+                return None;
+            }
             Ok(_) if !needs_pass => {
                 leave(
                     "not-a-holder: this device holds no key of the space; another holder delivers"

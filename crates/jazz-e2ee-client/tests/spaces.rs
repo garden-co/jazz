@@ -9444,6 +9444,33 @@ fn a_member_added_with_the_space_gets_the_key_when_the_creator_closes_after_the_
     });
 }
 
+/// Contract: a wait for a member added to a space no write has created a
+/// root for answers at once: the space has no key yet, so there is nothing
+/// to deliver, and the wait does not sit out the premature passes' retries.
+///
+/// ```text
+/// alice: project + members alice, bob (no root) ──acked──►
+///        membersDelivered: delivered, delivered
+/// ```
+#[test]
+fn a_wait_for_a_member_added_to_a_space_without_a_root_answers_at_once() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&answer), ["delivered", "delivered"], "{answer}");
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+    });
+}
+
 /// Contract: a wait for added members covers every account the write
 /// added, in batches of at most [`DELIVERY_BATCH`] deliveries, whatever
 /// else the space lacks: 1 and 100 added accounts take one batch, 101 take
