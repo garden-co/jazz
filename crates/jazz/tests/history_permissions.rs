@@ -1542,3 +1542,47 @@ fn a_policy_reads_a_frozen_bases_evidence_ungated() {
     assert_eq!(read(frozen()), Ok(vec!["shared".to_owned()]));
     assert_eq!(read(live()), Ok(vec!["shared".to_owned()]));
 }
+
+/// Bob reviewed Alice's note, then lost the reviewer role. A rule that
+/// lets anyone read the past of Alice's notes, at versions they reviewed,
+/// lists him the reviewed version only. His client must not also receive
+/// the current version, which neither his read policy nor the rule shows
+/// him.
+#[test]
+fn a_remote_history_read_does_not_ship_a_current_version_the_reader_cannot_see() {
+    let alices = PolicyExpr::eq_literal("owner", jazz::tools::Value::Text(subject(alice())));
+    let rule = HistoryPolicy::now_past(Some(alices), Some(is_me("reviewer")));
+    let (server, client) = synced(notes_schema(HistoryPolicy::Rule(rule)), bob());
+    write_versions(
+        &server,
+        &[
+            (alice(), Some(bob()), "reviewed"),
+            (alice(), None, "private"),
+        ],
+    );
+    assert_eq!(history(&server, bob()).unwrap(), ["reviewed"]);
+    assert!(current(&server, bob()).is_empty());
+
+    let local = |query: &Query| {
+        let prepared = client.prepare_query(query).unwrap();
+        let opts = ReadOpts {
+            tier: jazz::db::ReadTier::LocalOnly,
+            ..Default::default()
+        };
+        titles(&block_on(client.all(&prepared, opts)).unwrap())
+    };
+    let notes = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(note().0))));
+    pump(&server, &client);
+    assert!(local(&notes).is_empty(), "before the history read");
+    assert_eq!(
+        remote_read(&server, &client, &history_of(note())),
+        ["reviewed"]
+    );
+    // The private version never reaches his client. (Until it can be told a
+    // newer version exists, it takes the listed one for the current row.)
+    assert!(
+        !local(&notes).contains(&"private".to_owned()),
+        "the current note reached Bob's client"
+    );
+    assert_eq!(local(&history_of(note())), ["reviewed"]);
+}

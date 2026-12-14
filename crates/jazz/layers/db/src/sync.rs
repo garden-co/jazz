@@ -5715,13 +5715,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The images a history read ships for its result `versions` (row and
     /// seq, of `source`): each version, then the current image of its row
     /// in its branch, so a replica never takes an old version for its
-    /// current one. The versions' seqs go to `seqs`, for their tx ids.
+    /// current one, when `reader` may read it (see [`Self::readable_currents`]).
+    /// The versions' seqs go to `seqs`, for their tx ids.
     async fn history_versions(
         &self,
         source: &str,
         versions: impl IntoIterator<Item = (RowUuid, Pos)>,
         images: &mut Vec<Image>,
         seqs: &mut BTreeSet<u64>,
+        reader: Reader<'_>,
     ) -> Result<(), Error> {
         let versions: Vec<(RowUuid, Pos)> = versions.into_iter().collect();
         let found = self.version_images(source, &versions).await?;
@@ -5733,9 +5735,30 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             images.extend(found[version].iter().cloned());
         }
-        let currents = self.current_images(source, &current).await?;
+        let currents = self.readable_currents(source, &current, reader).await?;
         images.extend(current.iter().filter_map(|key| currents.get(key).cloned()));
         Ok(())
+    }
+
+    /// The current images of `keys` (rows of stored table `table`, with
+    /// their branch keys) that `reader` may read. A history or past read
+    /// ships them beside older versions it lists; one the reader may not
+    /// read is left out, as its content is not theirs to see.
+    async fn readable_currents(
+        &self,
+        table: &str,
+        keys: &BTreeSet<(RowUuid, Vec<u8>)>,
+        (policies, identity): Reader<'_>,
+    ) -> Result<HashMap<(RowUuid, Vec<u8>), Image>, Error> {
+        let mut currents = self.current_images(table, keys).await?;
+        for (row, key) in keys {
+            if currents.contains_key(&(*row, key.clone()))
+                && !readable(self, policies, table, *row, key, identity).await?
+            {
+                currents.remove(&(*row, key.clone()));
+            }
+        }
+        Ok(currents)
     }
 
     /// Beside the images of a read of the past, its rows' current images,
@@ -5749,6 +5772,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &str,
         versions: &[(RowUuid, Pos)],
         images: &mut Vec<Image>,
+        reader: Reader<'_>,
     ) -> Result<(), Error> {
         let rows: HashSet<RowUuid> = versions.iter().map(|(row, _)| *row).collect();
         let keys: BTreeSet<(RowUuid, Vec<u8>)> = images
@@ -5762,7 +5786,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .filter(|image| image.table == table)
             .map(|image| (RowUuid::from_bytes(image.id), image.key.clone(), image.at))
             .collect();
-        let currents = self.current_images(table, &keys).await?;
+        let currents = self.readable_currents(table, &keys, reader).await?;
         images.extend(keys.iter().filter_map(|key| {
             currents
                 .get(key)
@@ -5781,13 +5805,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         source: &str,
         versions: &[(RowUuid, Pos)],
         seqs: &mut BTreeSet<u64>,
+        reader: Reader<'_>,
     ) -> Result<HashMap<(RowUuid, Pos), Vec<Image>>, Error> {
         let found = self.version_images(source, versions).await?;
         let keys: BTreeSet<(RowUuid, Vec<u8>)> = found
             .iter()
             .flat_map(|((row, _), images)| images.iter().map(|image| (*row, image.key.clone())))
             .collect();
-        let currents = self.current_images(source, &keys).await?;
+        let currents = self.readable_currents(source, &keys, reader).await?;
         Ok(found
             .into_iter()
             .map(|((row, at), mut images)| {
@@ -5815,6 +5840,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         joined: &[(&str, &crate::values::JoinedRow)],
         seqs: &mut BTreeSet<u64>,
+        reader: Reader<'_>,
     ) -> Result<Vec<Vec<Image>>, Error> {
         // Each pair's version: `None` for its current images, or the
         // version's position (`None` inside: a version with no images).
@@ -5872,7 +5898,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         for (table, versions) in versions {
             versions_of.insert(
                 table,
-                self.history_versions_each(table, &versions, seqs).await?,
+                self.history_versions_each(table, &versions, seqs, reader)
+                    .await?,
             );
         }
         Ok(joined
@@ -16517,7 +16544,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         let stored =
                             names.stored_table(history_source_table(&table).unwrap_or(&table))?;
                         for ((row, at), found) in inner
-                            .history_versions_each(stored, &versions, &mut history_seqs)
+                            .history_versions_each(
+                                stored,
+                                &versions,
+                                &mut history_seqs,
+                                (&policies, policy),
+                            )
                             .await?
                         {
                             fresh.insert((table.clone(), row, at));
@@ -16525,7 +16557,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                     }
                     let mut joined_images = inner
-                        .joined_images(&joined_rows, &mut history_seqs)
+                        .joined_images(&joined_rows, &mut history_seqs, (&policies, policy))
                         .await?
                         .into_iter();
                     let mut leaving_images = HashMap::new();
@@ -18591,7 +18623,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .collect();
                 images.extend(
                     inner
-                        .joined_images(&joined, &mut seqs)
+                        .joined_images(&joined, &mut seqs, (&policies, policy))
                         .await?
                         .into_iter()
                         .flatten(),
@@ -18599,7 +18631,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if history.is_some() {
                     let versions = rows.iter().map(|row| (row.id, row.seq));
                     inner
-                        .history_versions(&table, versions, &mut images, &mut seqs)
+                        .history_versions(
+                            &table,
+                            versions,
+                            &mut images,
+                            &mut seqs,
+                            (&policies, policy),
+                        )
                         .await?;
                 } else {
                     let versions: Vec<(RowUuid, Pos)> =
@@ -18609,7 +18647,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         images.extend(found[version].iter().cloned());
                     }
                     if at.is_some() {
-                        inner.ship_present(&table, &versions, &mut images).await?;
+                        inner
+                            .ship_present(&table, &versions, &mut images, (&policies, policy))
+                            .await?;
                         // Related rows are read as of the cut too: what the
                         // authority nests is what the reader nests.
                         for (relation, versions) in inner
@@ -18621,7 +18661,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             for version in &versions {
                                 images.extend(found[version].iter().cloned());
                             }
-                            inner.ship_present(&table, &versions, &mut images).await?;
+                            inner
+                                .ship_present(&table, &versions, &mut images, (&policies, policy))
+                                .await?;
                         }
                     }
                 }
@@ -20663,6 +20705,10 @@ async fn last_position_current<Driver: SqlConnection + Send>(
         _ => None,
     })
 }
+
+/// Who a read ships rows to: the session's policies (see
+/// [`Store::session_policies`]) and identity (`None`: the system).
+type Reader<'a> = (&'a Schema, Option<AuthorSubject>);
 
 /// Whether `identity` may read a row of stored table `table`, by
 /// `policies`' policies (the session's: see [`Store::session_policies`]).
