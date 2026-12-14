@@ -72,7 +72,7 @@ Invariant digest: no `INV-*` ids are defined or cited by this chapter.
   the undominated versions; **argmax history** — current is the
   argmax-by-`TxId` version.
 - **current row** — visible content winner gated by the deletion register; **local
-  current** vs **global current** (`HistoryEntry::is_locally/globally_current`).
+  current** vs **global current**.
 - **deletion register** (`MergeAspect::Deletion`, `DeletionEvent::{Deleted,
   Restored}`) · **global-current overwrite table** — node-local derived current
   state · **merge version** — an upstream-created merge of concurrent heads.
@@ -84,8 +84,7 @@ Invariant digest: no `INV-*` ids are defined or cited by this chapter.
 - **shape** (`ShapeId`) — a validated, schema-stamped query; **binding**
   (`BindingId`) — its parameter assignment; **claim** (`claim(name)`) —
   server-injected identity data (ch. 7).
-- **result set** — typed `ResultMemberEntry` membership plus `ProgramFactEntry`
-  facts for matched include paths, relation edges, and join witnesses;
+- **result set** — typed result membership plus facts for matched include paths, relation edges, and join witnesses;
   real-row members expose `(table, row_uuid, tx_id)` only as their final/public
   row projection; **settled subscription result set** — the subscriber-side
   complete member/fact state and matched include material for one binding.

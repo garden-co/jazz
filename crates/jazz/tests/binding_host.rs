@@ -336,6 +336,50 @@ fn staging_many_unchecked_inserts_copies_nothing_per_stage() {
     assert_eq!(titles(&db).len(), N);
 }
 
+/// Each staged insert adds its row to the batch's fresh-insert set, which
+/// the next stage's check (`InsertedByThisTransaction`) reads. The check
+/// shares that set with the batch; merging the write's own insert into it
+/// would copy the whole set on every stage, so N inserts would cost O(N²).
+/// The backend's own writes are checked by no policy, so nothing reads the
+/// set at all.
+#[test]
+fn staging_many_unchecked_inserts_copies_no_inserted_set() {
+    let db = authority();
+    let tx = &OpenTransactionId::new().to_string();
+    db.begin_transaction(tx, "mergeable", None, None).unwrap();
+    const N: usize = 200;
+    for n in 0..N {
+        db.insert_in_transaction(tx, "notes", &title(&format!("note {n}")), &none())
+            .unwrap();
+    }
+    assert_eq!(db.db.inserted_copies_for_test(), 0);
+    assert!(db.commit_transaction(tx, None).unwrap().rejected.is_none());
+    assert_eq!(titles(&db).len(), N);
+}
+
+/// The same for a session's inserts, which each stage checks against the
+/// batch's earlier writes: the check reads the batch's fresh-insert set and
+/// its own write's inserts side by side, so neither is copied.
+#[test]
+fn staging_many_checked_inserts_copies_no_inserted_set() {
+    let db = authority();
+    let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice_bytes = alice.canonical();
+    let tx = &OpenTransactionId::new().to_string();
+    db.begin_transaction(tx, "mergeable", Some(alice_bytes.as_bytes()), None)
+        .unwrap();
+    const N: usize = 200;
+    for n in 0..N {
+        db.set_identity_claims(alice_bytes.as_bytes(), json!({ "role": "member" }))
+            .unwrap();
+        db.insert_in_transaction(tx, "notes", &title(&format!("note {n}")), &none())
+            .unwrap();
+    }
+    assert_eq!(db.db.inserted_copies_for_test(), 0);
+    assert!(db.commit_transaction(tx, None).unwrap().rejected.is_none());
+    assert_eq!(titles(&db).len(), N);
+}
+
 #[test]
 fn a_staged_write_refused_for_its_rows_state_rejects_the_commit() {
     let db = open(0xa2);
@@ -981,6 +1025,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     use jazz::db::{FrameJoiner, Image, SyncCell, SyncMessage, encode_frames};
     let image = |n: u8| Image {
         written: None,
+        floor: None,
+        purged: false,
         table: "todos".into(),
         id: [n; 16],
         key: Vec::new(),
@@ -993,6 +1039,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let frames = encode_frames(SyncMessage::Rows {
         images: images.clone(),
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     })
     .unwrap();
     assert!(frames.len() > 1);
@@ -1017,6 +1065,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let small = SyncMessage::Rows {
         images: vec![image(1)],
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     };
     assert_eq!(
         encode_frames(small.clone()).unwrap(),

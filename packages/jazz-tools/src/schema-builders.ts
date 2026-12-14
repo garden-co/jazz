@@ -118,6 +118,8 @@ export type {
   TableHandles,
   PolicyInput,
   ConditionsIn,
+  HistoryOnly,
+  NowPast,
   PermissionError,
   CheckPermissions,
   RuleFor,
@@ -137,6 +139,7 @@ export type {
   AllowedTarget,
   AllowedTo,
   AllowedPolicy,
+  HistoryPolicy,
   DefinePermissions,
   PermissionTools,
 } from "./permissions/dsl.js";

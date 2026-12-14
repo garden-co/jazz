@@ -515,12 +515,27 @@ pub fn validate_deployable_schema(schema: &[u8]) -> HostResult<JazzSchema> {
 
 /// How long a Remote one-shot read waits for the server to cover it
 /// without progress before failing with `NotObserved` (see
-/// [`CoverageBudget`]).
+/// [`CoverageBudget`]). It is awake time: time the process spent
+/// suspended does not count.
 pub const REMOTE_READ_COVERAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// A Remote read never waits for the server's coverage longer than this
 /// many budgets, however steadily the writes ahead of it settle.
 pub const REMOTE_READ_COVERAGE_CAP: u32 = 10;
+
+/// How often a waiting Remote read's budget asks to be woken to see that
+/// the process is still running (see [`CoverageBudget`]).
+pub const REMOTE_READ_AWAKE_PROBE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How late a wake may come before the budget takes the process to have
+/// been suspended (frozen between serverless requests, a stopped process,
+/// a backgrounded app).
+pub const REMOTE_READ_LATE_WAKE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How much awake time a budget still allows after a suspension, however
+/// little was left: the answer may be among the messages that arrived
+/// while the process was suspended, and the host reads them first.
+pub const REMOTE_READ_AFTER_SUSPEND: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A Remote read's wait for the server's coverage, spent once `budget`
 /// passes with no progress toward its answer: from its first wait, and
@@ -537,7 +552,21 @@ pub const REMOTE_READ_COVERAGE_CAP: u32 = 10;
 /// busy one. Commits staged after the read, and the sessions' commits a
 /// relay carries, are not ahead of it and do not count. With nothing
 /// settling (a silent server, a lost link, nothing ahead of the read) it
-/// is a plain wall-clock budget.
+/// is a plain budget of awake time.
+///
+/// Awake time: a waiting budget asks to be woken every
+/// [`REMOTE_READ_AWAKE_PROBE`]. A check that comes more than
+/// [`REMOTE_READ_LATE_WAKE`] after the wake it asked for finds the
+/// process was suspended (a serverless function frozen between requests),
+/// and counts only the time up to that wake: the server cannot be blamed
+/// for time this process was not running to hear it. After such a check
+/// the budget lasts at least [`REMOTE_READ_AFTER_SUSPEND`] more, so the
+/// messages that arrived meanwhile are read before it fails. A host whose
+/// wakes all come late still spends it, one probe per wake, so it waits
+/// at most about one wake per second of budget. On `wasm32`
+/// (browsers) the budget is wall-clock: a hidden tab's timers are
+/// throttled by up to a minute, which would look like a suspension and
+/// stretch the budget many times over.
 pub struct CoverageBudget<
     N,
     #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
@@ -546,11 +575,27 @@ pub struct CoverageBudget<
     db: Rc<Db<Driver>>,
     budget: std::time::Duration,
     now: N,
-    /// From the first check: when the read began, the settled count then,
-    /// and how many commits were ahead of it.
-    began: std::cell::Cell<Option<(web_time::Instant, u64, u64)>>,
-    /// When the wait last made progress, and the settled count then.
-    since: std::cell::Cell<Option<(web_time::Instant, u64)>>,
+    /// The awake clock, from the first check.
+    clock: std::cell::Cell<Option<AwakeClock>>,
+    /// From the first check: the awake time the read began at, the
+    /// settled count then, and how many commits were ahead of it.
+    began: std::cell::Cell<Option<(std::time::Duration, u64, u64)>>,
+    /// The awake time the wait last made progress at, and the settled
+    /// count then.
+    since: std::cell::Cell<Option<(std::time::Duration, u64)>>,
+}
+
+/// A budget's count of awake time (see [`CoverageBudget`]).
+#[derive(Clone, Copy)]
+struct AwakeClock {
+    /// When it last checked.
+    last: web_time::Instant,
+    /// The wake it asked for then.
+    wake: web_time::Instant,
+    /// Awake time counted so far.
+    awake: std::time::Duration,
+    /// The awake time it lasts at least until, after a suspension.
+    not_before: std::time::Duration,
 }
 
 impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<N, Driver> {
@@ -560,6 +605,7 @@ impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<
             db,
             budget,
             now,
+            clock: std::cell::Cell::new(None),
             began: std::cell::Cell::new(None),
             since: std::cell::Cell::new(None),
         }
@@ -568,33 +614,69 @@ impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<
     /// Whether the budget is spent; the first call starts it.
     pub fn spent(&self) -> bool {
         let now = (self.now)();
+        let mut clock = match self.clock.get() {
+            None => AwakeClock {
+                last: now,
+                wake: now,
+                awake: std::time::Duration::ZERO,
+                not_before: std::time::Duration::ZERO,
+            },
+            Some(clock) => {
+                let mut clock = clock;
+                let gap = now.saturating_duration_since(clock.last);
+                if cfg!(not(target_arch = "wasm32")) && now > clock.wake + REMOTE_READ_LATE_WAKE {
+                    // Suspended: count the time up to the wake it asked for.
+                    // The time after it is granted once, not again on each
+                    // late wake: a host whose every wake is late (an event
+                    // loop blocked by sync work) still spends the budget,
+                    // a probe per wake.
+                    let before = clock.awake;
+                    clock.awake += clock.wake.saturating_duration_since(clock.last);
+                    if clock.not_before <= before {
+                        clock.not_before = clock.awake + REMOTE_READ_AFTER_SUSPEND;
+                    }
+                } else {
+                    clock.awake += gap;
+                }
+                clock.last = now;
+                clock
+            }
+        };
+        let awake = clock.awake;
         let (began, base, ahead) = match self.began.get() {
             Some(began) => began,
             None => {
                 let (settled, pending) = self.db.own_upload_progress();
-                let began = (now, settled, pending);
+                let began = (awake, settled, pending);
                 self.began.set(Some(began));
                 began
             }
         };
-        let cap = began + self.budget * REMOTE_READ_COVERAGE_CAP;
-        if now >= cap {
-            return true;
-        }
         // Fates arrive in commit order: once as many have come as were
         // ahead of the read, later ones are for commits behind it.
         let settled = self.db.settled_upstream().min(base + ahead);
         let since = match self.since.get() {
             Some((since, seen)) if seen == settled => since,
             _ => {
-                self.since.set(Some((now, settled)));
-                now
+                self.since.set(Some((awake, settled)));
+                awake
             }
         };
-        if now.saturating_duration_since(since) >= self.budget {
+        let cap = began + self.budget * REMOTE_READ_COVERAGE_CAP;
+        let deadline = (since + self.budget).min(cap).max(clock.not_before);
+        if awake >= deadline {
+            self.clock.set(Some(clock));
             return true;
         }
-        self.db.wake_at((since + self.budget).min(cap));
+        let left = deadline - awake;
+        let wait = if cfg!(target_arch = "wasm32") {
+            left
+        } else {
+            left.min(REMOTE_READ_AWAKE_PROBE)
+        };
+        clock.wake = now + wait;
+        self.clock.set(Some(clock));
+        self.db.wake_at(clock.wake);
         false
     }
 }
@@ -627,17 +709,7 @@ fn untrusted_author(config: &OpenConfig) -> Result<(), AuthorSubjectError> {
     AuthorSubject::from_untrusted_canonical(config.identity.author.canonical()).map(|_| ())
 }
 
-/// Verify a Jazz self-signed client identity against the browser-safe
-/// clock (`std::time` panics on wasm32).
-pub fn verify_self_signed(
-    token: &str,
-    app_id: &str,
-    claimed_author: &str,
-) -> HostResult<AuthorSubject> {
-    verify_self_signed_founded(token, app_id, None, claimed_author)
-}
-
-/// [`verify_self_signed`] for a device account founded in `founding` (see
+/// Verify a self-signed proof for a device account founded in `founding` (see
 /// [`OpenAs::SelfSigned`]).
 pub fn verify_self_signed_founded(
     token: &str,
@@ -656,7 +728,7 @@ fn now_seconds() -> HostResult<u64> {
         .as_secs())
 }
 
-/// [`verify_self_signed`], with the proof's `exp` in Unix seconds.
+/// Verify the proof and return its expiration in Unix seconds.
 fn verify_self_signed_until(
     token: &str,
     app_id: &str,
@@ -807,7 +879,7 @@ pub async fn open_file(
 /// wakers; its waits complete when a later tick or write changes their
 /// state, so every tick and every local write wakes all of them.
 ///
-/// Closing the runtime closes its progress ([`Progress::close`]): a host
+/// Closing the runtime closes its progress (`Progress::close`): a host
 /// keeps a parked future until it settles (Node's queue of pending
 /// promises, the browser's executor), so a wait nothing will complete any
 /// more must end at close, not when the host's queue goes at thread exit.
@@ -822,7 +894,7 @@ struct ProgressState {
 
 impl Progress {
     /// Wake `context`'s task on the next progress.
-    pub fn park(&self, context: &Context<'_>) {
+    fn park(&self, context: &Context<'_>) {
         let mut wakers = self.0.wakers.borrow_mut();
         if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
             wakers.push(context.waker().clone());
@@ -840,18 +912,18 @@ impl Progress {
     /// The runtime closed: every parked future still pending fails
     /// "database is closed" at its next poll, dropping what it holds (the
     /// database among it), and every parked task is woken to poll.
-    pub fn close(&self) {
+    fn close(&self) {
         self.0.closed.set(true);
         self.wake_all();
     }
 
     /// Whether [`Self::close`] ran.
-    pub fn is_closed(&self) -> bool {
+    fn is_closed(&self) -> bool {
         self.0.closed.get()
     }
 
     /// `future`, parking its waker here whenever it is pending.
-    pub fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
+    fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
         Parked {
             future: Some(Box::pin(future)),
             progress: self.clone(),
@@ -866,7 +938,7 @@ fn closed_error() -> HostError {
 }
 
 /// A future that parks on [`Progress`] while pending, and fails once its
-/// progress closed (see [`Progress::close`]).
+/// progress closed (see `Progress::close`).
 pub struct Parked<F: Future> {
     /// `None` once it failed for a close.
     future: Option<Pin<Box<F>>>,
@@ -934,14 +1006,14 @@ pub struct Hooks {
 
 impl Hooks {
     /// Ask the host for a tick.
-    pub fn schedule_tick(&self) {
+    fn schedule_tick(&self) {
         if let Some(schedule) = self.schedule_tick.borrow().as_ref() {
             schedule();
         }
     }
 
     /// Ask the host for a tick after `ms` milliseconds.
-    pub fn schedule_tick_after(&self, ms: u64) {
+    fn schedule_tick_after(&self, ms: u64) {
         if let Some(schedule) = self.schedule_tick_after.borrow().as_ref() {
             schedule(ms);
         }
@@ -949,7 +1021,7 @@ impl Hooks {
 
     /// After a local write: subscriptions have new events, and the write
     /// has to go upstream.
-    pub fn after_write(&self) {
+    fn after_write(&self) {
         self.progress.wake_all();
         self.schedule_tick();
     }
@@ -1305,18 +1377,8 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         self.author
     }
 
-    /// Whether this is an explicit backend runtime.
-    pub fn trusted_backend(&self) -> bool {
-        self.trusted_backend
-    }
-
-    /// A typed schema view backed by the same runtime.
-    pub fn register_schema(&self, schema: &[u8]) -> HostResult<Self> {
-        self.register_schema_shipping(schema, crate::db::Migrations::default())
-    }
-
     /// A typed schema view of an app that ships `migrations` (see
-    /// [`crate::db::Db::add_migrations`]), backed by the same runtime.
+    /// `crate::db::Db::add_migrations`), backed by the same runtime.
     pub fn register_schema_shipping(
         &self,
         schema: &[u8],
@@ -2421,7 +2483,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     /// Close the database (a schema view leaves its owner open). A
     /// runtime's close also ends every wait still parked on it: each fails
     /// "database is closed" and lets go of the database (see
-    /// [`Progress::close`]). The close's last tick settles what it can
+    /// `Progress::close`). The close's last tick settles what it can
     /// first.
     pub async fn close(&self) -> HostResult<()> {
         let closed = self.db.close().await;

@@ -28,6 +28,17 @@ export declare class EncryptionRuntime {
    * outstanding (the answer is dropped).
    */
   replyStore(id: string, ok: boolean, payload: string): boolean
+  /**
+   * `takeStoreRequests` with each request's bytes beside its text: the
+   * text, then the bytes or `null`, for each request. A request that
+   * carries bytes names their field in `attached` and leaves it out.
+   */
+  takeStoreRequestsWithBytes(): Array<string | Uint8Array | null>
+  /**
+   * `replyStore` with byte arrays beside the payload: a number in the
+   * payload where bytes belong is an index into `bytes`.
+   */
+  replyStoreWithBytes(id: string, ok: boolean, payload: string, bytes: Array<Uint8Array>): boolean
 }
 
 export declare class JazzCore {

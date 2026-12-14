@@ -31,7 +31,7 @@ export type CoreJazzClient = {
   shutdown(options?: import("../runtime/db.js").ShutdownOptions): Promise<void>;
 };
 
-export type OpenJazzClient<TClient extends CoreJazzClient = CoreJazzClient> = (
+type OpenJazzClient<TClient extends CoreJazzClient = CoreJazzClient> = (
   config: DbConfig,
 ) => Promise<TClient>;
 

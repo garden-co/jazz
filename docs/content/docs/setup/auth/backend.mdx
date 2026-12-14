@@ -409,8 +409,11 @@ Your main backend has full access by default. To run code as a user instead:
   user's policies and authorship.
 - `await jazz.withAttribution(request)` keeps backend access but records the request's user as
   author. Use it only after your own code has made the authorization decision.
+- `await jazz.forUser(userId, { claims })` returns the same scope as `forReqUser` for a user your
+  own code has already verified (an OAuth or MCP token, a signed webhook). It doesn't call
+  `authenticate`; see [Act for a user you verified yourself](/docs/setup/deployment/own-server#act-for-a-user-you-verified-yourself).
 
-Both need the user to have a Jazz account already, from a client sign-in, a guest link or
+All three need the user to have a Jazz account already, from a client sign-in, a guest link or
 `jazz.createAccountFor(userId)`. Otherwise they throw `NoJazzAccountError` (`code: "no_account"`):
 your backend never creates an account on its own. See
 [Users without an account](/docs/setup/deployment/own-server#users-without-an-account).

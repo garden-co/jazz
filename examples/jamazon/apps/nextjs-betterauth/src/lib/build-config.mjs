@@ -1,4 +1,4 @@
-export const LOCAL_DEFAULTS = Object.freeze({
+const LOCAL_DEFAULTS = Object.freeze({
   origin: "http://127.0.0.1:3000",
   appId: "00000000-0000-0000-0000-0000000a3a20",
   // Local runs take card payments from the in-app sandbox provider, and say so

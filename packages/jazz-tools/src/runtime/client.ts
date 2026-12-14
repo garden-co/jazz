@@ -131,19 +131,6 @@ function encodeBranchViewBase(base: BranchViewBase | undefined): WireBranchViewB
       : undefined;
 }
 
-/**
- * Minimal request shape supported by backend request helpers.
- *
- * Works with common server frameworks (Express, Fastify, Hono, Web Request wrappers)
- * as long as Authorization headers are exposed through `header(name)` or `headers`.
- * Plain-record `headers` keys are matched case-insensitively; conflicting case variants
- * are rejected. Web `Headers` objects retain their native lookup behavior.
- */
-export interface RequestLike {
-  header?: (name: string) => string | undefined;
-  headers?: Headers | Record<string, string | string[] | undefined>;
-}
-
 export type AuthUpdate =
   | {
       mode: "bearer";
@@ -522,7 +509,7 @@ export interface BranchSelector {
 }
 
 /** A live or application-resolved frozen base underneath a branch head. */
-export type BranchViewBase =
+type BranchViewBase =
   | { kind: "current"; branch: BranchSelector }
   | { kind: "snapshot"; branch: BranchSelector; snapshot: SnapshotRef };
 

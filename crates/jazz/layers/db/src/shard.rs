@@ -259,7 +259,7 @@ impl ShardState {
 
     /// Whether a commit `by` writing `rows` waits: another part holds one
     /// of them.
-    pub(crate) fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
+    fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
         !self.rows.is_empty()
             && rows
                 .iter()
@@ -307,7 +307,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// While a reopened shard waits out its offset bound: the clock reading
     /// (ms) it waits to pass.
-    pub(crate) fn waits_out(&self) -> Option<u64> {
+    fn waits_out(&self) -> Option<u64> {
         let clock = &self.clock;
         self.resumes_after.get().filter(|&after| clock() <= after)
     }
@@ -357,14 +357,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             self.resumes_after
                 .set(Some(clock().saturating_add(HLC_MAX_OFFSET_MS)));
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }
@@ -591,7 +584,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// `commit`'s recorded fate here, as a decision.
-    pub(crate) async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
+    async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
         let Some(fate) = self.applied_fate(commit.node, commit.tx).await? else {
             return Ok(None);
         };
@@ -642,14 +635,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(());
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }

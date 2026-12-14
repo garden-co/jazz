@@ -719,7 +719,7 @@ fn stream_options(options: &serde_json::Value) -> Result<StreamOptions, ThinBody
 
 /// Whether request `op` belongs to a transaction, ignoring uploads (see
 /// [`ThinRouter`]): it begins, commits or rolls one back, or names one.
-pub fn names_transaction(op: &ThinOp) -> bool {
+fn names_transaction(op: &ThinOp) -> bool {
     match op {
         ThinOp::Begin { .. } | ThinOp::Commit { .. } | ThinOp::Rollback { .. } => true,
         ThinOp::Query { transaction, .. }

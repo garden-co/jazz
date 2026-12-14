@@ -1196,6 +1196,8 @@ fn an_account_check_due_while_offline_waits_for_the_connection() {
             block_on(db.tick()).unwrap();
         }
 
+        // The retry waits on the runtime clock, held from here.
+        client.advance_settle_clock(std::time::Duration::ZERO);
         runtime.set_online(false);
         runtime.drive();
         let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
@@ -1203,7 +1205,7 @@ fn an_account_check_due_while_offline_waits_for_the_connection() {
         };
         let _first = answer.unwrap();
         // Still offline: the check's retry (RETRY_FIRST, 250 ms) comes due.
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        client.advance_settle_clock(std::time::Duration::from_millis(600));
         for _ in 0..50 {
             runtime.drive();
             block_on(db.tick()).unwrap();

@@ -64,6 +64,7 @@ import { samePendingUploadRows, sameSyncStatus, type SyncStatus } from "./sync-s
 import type { TextAnchors } from "./text-anchors.js";
 import {
   type BrowserForegroundNodeLease,
+  type EarlyBrowserWorkerConnection,
   type RuntimeSource,
   type RuntimeTokenOptions,
 } from "./runtime-source.js";
@@ -84,16 +85,11 @@ import {
   MissingComputedDependency,
   computedColumnValues,
   computedColumns,
-  type ColumnTransform,
   type ColumnTransformMap,
   type ColumnTransformRegistry,
 } from "./column-transforms.js";
 
-export type {
-  ColumnTransform,
-  ColumnTransformMap,
-  ColumnTransformRegistry,
-} from "./column-transforms.js";
+export type { ColumnTransformMap, ColumnTransformRegistry } from "./column-transforms.js";
 import { toValue, toWriteRecord } from "./value-converter.js";
 import {
   RowChangeKind,
@@ -128,11 +124,9 @@ import {
   setDbInternalSession,
   setTrustedReservedSession,
 } from "./db-internal-session.js";
-import { notifyLocalWrite } from "./local-write-observer.js";
 import { analyzeRelations } from "../codegen/relation-analyzer.js";
 import {
   normalizeBuiltQuery,
-  type BuiltRelation,
   type NormalizedBuiltQuery,
   type NormalizedIncludeSpec,
 } from "./query-builder-shape.js";
@@ -3027,9 +3021,14 @@ export class Db {
     config: DbConfig,
     runtimeSource: AnyRuntimeSource,
     earlyLease?: Promise<BrowserForegroundNodeLease>,
+    earlyConnection?: EarlyBrowserWorkerConnection,
   ): Promise<Db> {
     const db = new Db(config, runtimeSource);
-    const connection = new BrowserConnectionManager(db.dbForConnection(), earlyLease);
+    const connection = new BrowserConnectionManager(
+      db.dbForConnection(),
+      earlyLease,
+      earlyConnection,
+    );
     db.connection = connection;
     await connection.start();
     return db;
@@ -3082,11 +3081,6 @@ export class Db {
   ): Promise<void> {
     await this.connection.ensureReady(requirement, signal ?? this.shutdownAbort.signal);
     this.assertOpen();
-  }
-
-  private wrapWriteWait<THandle extends WriteHandle<unknown, unknown>>(handle: THandle): THandle {
-    notifyLocalWrite(this);
-    return this.readied(handle);
   }
 
   /** `result`, a write's handle, waits for this Db to be ready (see `setWriteWaitReadiness`). */
@@ -4022,7 +4016,7 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
+    return this.readied(
       inserted instanceof Promise
         ? this.heldBack(
             new WriteResult(
@@ -4058,7 +4052,6 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const id = options?.id;
     return this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
@@ -4100,7 +4093,6 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
     return this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
@@ -4133,7 +4125,6 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
     return this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
@@ -4195,7 +4186,7 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
+    return this.readied(
       restored instanceof Promise
         ? this.heldBack(
             new WriteResult(
@@ -4290,7 +4281,7 @@ export class Db {
         });
       }
     }
-    return this.wrapWriteWait(
+    return this.readied(
       result instanceof Promise
         ? this.heldBack(
             new WriteHandle(
@@ -4376,7 +4367,7 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
+    return this.readied(
       result instanceof Promise
         ? this.heldBack(
             new WriteHandle(
@@ -4440,7 +4431,6 @@ export class Db {
     prerequisite?: TransactionAdmission,
   ): Transaction<TKind> {
     this.assertOpen();
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
     const ownerClient = this.getCurrentClient();
     if (kind === "serializable" && !ownerClient) {
@@ -5777,6 +5767,43 @@ export function startBrowserWorkerLease(
   return lease;
 }
 
+/**
+ * Connect to the browser worker before the runtime loads, when the config
+ * already carries its credential (a token, as an account context resolves
+ * it) and its encrypted app's schema: the first client's connection. The
+ * connection manager adopts it only if that client would connect with the
+ * same request. Its config is the one the Db resolves for a token: no
+ * secret to mint from, no cookie, no admin secret.
+ *
+ * @internal Exported for tests.
+ */
+export function startBrowserWorkerConnection<RuntimeConfig extends DbConfig>(
+  config: RuntimeConfig,
+  runtimeSource: RuntimeSource<RuntimeConfig>,
+): EarlyBrowserWorkerConnection<RuntimeConfig> | undefined {
+  if (
+    !config.jwtToken ||
+    config.secret ||
+    config.cookieSession ||
+    config.adminSecret ||
+    !config.encryption
+  )
+    return undefined;
+  try {
+    const early: DbConfig = { ...config };
+    setTrustedReservedSession(early, getTrustedReservedSession(config));
+    copyAccountConfigAdmission(config, early);
+    runtimeSource.admitConfig(early as RuntimeConfig);
+    return runtimeSource.startBrowserWorkerConnection(
+      early as RuntimeConfig,
+      resolveSchemaSource(config.encryption.app),
+    );
+  } catch {
+    // The client connects as usual, and reports what fails then.
+    return undefined;
+  }
+}
+
 /** The worker realm, physical root and owner a lease was acquired for. */
 const leaseRoots = new WeakMap<Promise<BrowserForegroundNodeLease>, string | undefined>();
 
@@ -5869,7 +5896,17 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
   setTrustedReservedSession(resolvedConfig, getTrustedReservedSession(config));
   // Boot the worker while this page loads its own runtime.
   const earlyLease = startLease();
-  await runtimeSource.load(config);
+  // With the credential and the schema already known (an encrypted app's
+  // account context), the worker also opens the store and its link now.
+  let earlyConnection = earlyLease
+    ? startBrowserWorkerConnection(config, runtimeSource)
+    : undefined;
+  try {
+    await runtimeSource.load(config);
+  } catch (error) {
+    void earlyConnection?.shutdown();
+    throw error;
+  }
   const {
     secret: _secret,
     jwtToken: _jwtToken,
@@ -5929,6 +5966,10 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
     earlyLease && browserWorker && leaseMatches(earlyLease, resolvedConfig)
       ? earlyLease
       : undefined;
+  if (!adoptedLease || !browserWorker) {
+    void earlyConnection?.shutdown();
+    earlyConnection = undefined;
+  }
   if (adoptedLease) {
     leaseClaimed.add(adoptedLease);
   } else if (earlyLease) {
@@ -5936,13 +5977,20 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
     // so the two are never held, or queued behind each other, at once.
     await releaseUnusedLease(earlyLease);
   }
-  const db = browserWorker
-    ? await Db.createWithBrowserWorker(
-        resolvedConfig,
-        runtimeSource as AnyRuntimeSource,
-        adoptedLease,
-      )
-    : await Db.createWithDirectConnection(resolvedConfig, runtimeSource as AnyRuntimeSource);
+  let db: Db;
+  try {
+    db = browserWorker
+      ? await Db.createWithBrowserWorker(
+          resolvedConfig,
+          runtimeSource as AnyRuntimeSource,
+          adoptedLease,
+          earlyConnection,
+        )
+      : await Db.createWithDirectConnection(resolvedConfig, runtimeSource as AnyRuntimeSource);
+  } catch (error) {
+    void earlyConnection?.shutdown();
+    throw error;
+  }
 
   if (localFirstSecret) {
     db.initLocalFirstAuth(localFirstSecret, 3600, !config.jwtToken);
@@ -5952,7 +6000,7 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
 }
 
 /** Keep server-only admission credentials out of every client runtime factory. */
-export function assertNoClientBackendSecret(config: object): void {
+function assertNoClientBackendSecret(config: object): void {
   if (Object.hasOwn(config, "backendSecret")) {
     throw new Error(
       "DbConfig does not accept backendSecret. Run Jazz in your backend with createJazz() from jazz-tools/backend instead.",

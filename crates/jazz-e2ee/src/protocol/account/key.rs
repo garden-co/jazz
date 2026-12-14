@@ -16,15 +16,18 @@
 //! key it names is reported (`conflicting-account-key`) and ignored, and
 //! acquisition succeeds.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::agility::KeyPair;
+use crate::agility::{KeyPair, KeySealer};
+use crate::envelope::Mechanism;
 use crate::error::Error;
 use crate::registry::Registry;
 
-use super::super::derive::RecoveryKeys;
+use super::super::derive::{self, RecoveryKeys};
 use super::super::domain::AccountDomain;
 use super::super::error::{ProtocolError, ProtocolResult, RecoveryFailure, UnsupportedCapability};
 use super::super::json;
@@ -94,6 +97,52 @@ pub struct AccountEpochKeys {
     keys: Vec<(String, Zeroizing<[u8; 32]>)>,
     non_derived: Vec<NonDerivedSealingKey>,
     unsupported: Vec<UnsupportedSealingKey>,
+    /// The sealing key pairs derived from these epoch keys so far, by
+    /// mechanism and epoch key: a read derives the same pairs for every
+    /// space it opens. Dropped, and cleared, with the keys.
+    derived: RefCell<Vec<DerivedPair>>,
+}
+
+/// An account sealing key pair derived from one of the epoch keys. It
+/// names that key by its place in [`AccountEpochKeys::keys`], which never
+/// changes, so no copy of the key is kept with it.
+struct DerivedPair {
+    mechanism: Mechanism<'static>,
+    epoch_key: usize,
+    pair: KeyPair,
+}
+
+#[cfg(any(test, feature = "testing"))]
+std::thread_local! {
+    /// The [`DerivedPair`]s of this thread not yet dropped.
+    static LIVE_DERIVED_PAIRS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+impl DerivedPair {
+    fn new(mechanism: Mechanism<'static>, epoch_key: usize, pair: KeyPair) -> Self {
+        #[cfg(any(test, feature = "testing"))]
+        LIVE_DERIVED_PAIRS.set(LIVE_DERIVED_PAIRS.get() + 1);
+        Self {
+            mechanism,
+            epoch_key,
+            pair,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for DerivedPair {
+    fn drop(&mut self) {
+        LIVE_DERIVED_PAIRS.set(LIVE_DERIVED_PAIRS.get() - 1);
+    }
+}
+
+/// How many account sealing key pairs kept by [`AccountEpochKeys`] on this
+/// thread have not been dropped yet. Only for tests of when they are let go.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn live_derived_sealing_key_pairs() -> usize {
+    LIVE_DERIVED_PAIRS.get()
 }
 
 impl AccountEpochKeys {
@@ -136,6 +185,44 @@ impl AccountEpochKeys {
     /// Records skipped because this device cannot verify their signing mechanism.
     pub fn unsupported_sealing_keys(&self) -> &[UnsupportedSealingKey] {
         &self.unsupported
+    }
+
+    /// The account sealing key pair of `sealer`'s mechanism derived from
+    /// `epoch_key` (§2.12), derived once per mechanism for each of these
+    /// epoch keys. An epoch key not among them is derived from each time.
+    pub fn sealing_key_pair(
+        &self,
+        sealer: &dyn KeySealer,
+        epoch_key: &[u8; 32],
+    ) -> ProtocolResult<KeyPair> {
+        let mechanism = sealer.mechanism();
+        let Some(held) = self
+            .keys
+            .iter()
+            .position(|(_, key)| bool::from(key.ct_eq(epoch_key)))
+        else {
+            return derive::account_sealing_key_pair(sealer, epoch_key);
+        };
+        if let Some(derived) = self
+            .derived
+            .borrow()
+            .iter()
+            .find(|derived| derived.mechanism == mechanism && derived.epoch_key == held)
+        {
+            return Ok(derived.pair.clone());
+        }
+        let pair = derive::account_sealing_key_pair(sealer, epoch_key)?;
+        self.derived
+            .borrow_mut()
+            .push(DerivedPair::new(mechanism, held, pair.clone()));
+        Ok(pair)
+    }
+
+    /// How many sealing key pairs [`Self::sealing_key_pair`] keeps. Only
+    /// for tests of when they are let go.
+    #[doc(hidden)]
+    pub fn derived_sealing_key_pairs(&self) -> usize {
+        self.derived.borrow().len()
     }
 }
 
@@ -517,6 +604,7 @@ impl AccountKeyEvidence<'_> {
             keys,
             non_derived: Vec::new(),
             unsupported: Vec::new(),
+            derived: RefCell::new(Vec::new()),
         };
         if let Some(sealing) = self.replay.sealing_keys()? {
             keys.non_derived = sealing.check_derived(self.registry(), &keys)?;
@@ -715,5 +803,77 @@ fn delivery_error(unsupported: bool, unavailable: ProtocolError) -> ProtocolErro
         ProtocolError::Unsupported(UnsupportedCapability::AccountKeyEnvelope)
     } else {
         unavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mechanisms::{key_seal, xwing};
+
+    fn same(a: &KeyPair, b: &KeyPair) -> bool {
+        a.public == b.public && a.secret == b.secret
+    }
+
+    fn epoch_keys() -> AccountEpochKeys {
+        AccountEpochKeys {
+            account_id: "account".to_owned(),
+            generation: 1,
+            root_id: "root".to_owned(),
+            keys: vec![
+                ("epoch-1".to_owned(), Zeroizing::new([1; 32])),
+                ("epoch-2".to_owned(), Zeroizing::new([2; 32])),
+            ],
+            non_derived: Vec::new(),
+            unsupported: Vec::new(),
+            derived: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn sealing_key_pairs_are_derived_once_per_mechanism_and_epoch_key() {
+        let registry = Registry::builtin();
+        let classical = registry.key_sealer(key_seal::MECHANISM).unwrap();
+        let post_quantum = registry.key_sealer(xwing::MECHANISM).unwrap();
+        let keys = epoch_keys();
+        let fresh = |sealer: &dyn KeySealer, key: &[u8; 32]| {
+            derive::account_sealing_key_pair(sealer, key).unwrap()
+        };
+        let pair = keys.sealing_key_pair(post_quantum, &[1; 32]).unwrap();
+        assert!(same(&pair, &fresh(post_quantum, &[1; 32])));
+        assert_eq!(keys.derived_sealing_key_pairs(), 1);
+        // The same mechanism and key: kept, the same pair.
+        assert!(same(
+            &keys.sealing_key_pair(post_quantum, &[1; 32]).unwrap(),
+            &pair
+        ));
+        assert_eq!(keys.derived_sealing_key_pairs(), 1);
+        // Another mechanism of the same key, the same mechanism of another
+        // key: each its own pair.
+        let other_mechanism = keys.sealing_key_pair(classical, &[1; 32]).unwrap();
+        assert!(same(&other_mechanism, &fresh(classical, &[1; 32])));
+        assert!(other_mechanism.public != pair.public);
+        let other_key = keys.sealing_key_pair(post_quantum, &[2; 32]).unwrap();
+        assert!(same(&other_key, &fresh(post_quantum, &[2; 32])));
+        assert!(other_key.public != pair.public);
+        assert_eq!(keys.derived_sealing_key_pairs(), 3);
+        // A key these are not: derived, not kept.
+        let stranger = keys.sealing_key_pair(post_quantum, &[3; 32]).unwrap();
+        assert!(same(&stranger, &fresh(post_quantum, &[3; 32])));
+        assert_eq!(keys.derived_sealing_key_pairs(), 3);
+    }
+
+    #[test]
+    fn kept_sealing_key_pairs_are_not_printed() {
+        let registry = Registry::builtin();
+        let keys = epoch_keys();
+        let before = format!("{keys:?}");
+        let pair = keys
+            .sealing_key_pair(registry.key_sealer(key_seal::MECHANISM).unwrap(), &[1; 32])
+            .unwrap();
+        assert_eq!(keys.derived_sealing_key_pairs(), 1);
+        let after = format!("{keys:?}");
+        assert_eq!(after, before);
+        assert!(!after.contains(&format!("{:?}", pair.secret.as_bytes())));
     }
 }

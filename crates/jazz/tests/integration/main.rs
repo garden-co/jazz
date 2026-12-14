@@ -115,6 +115,10 @@ mod frozen_reference_column;
 mod gather_policy_double_ref;
 #[path = "../held_rows.rs"]
 mod held_rows;
+#[path = "../history_permissions.rs"]
+mod history_permissions;
+#[path = "../history_policy_encoding.rs"]
+mod history_policy_encoding;
 #[path = "../history_reads.rs"]
 mod history_reads;
 #[path = "../history_truncation.rs"]
@@ -237,10 +241,14 @@ mod reopened_admitted_versions;
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../row_erasure.rs"]
+mod row_erasure;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
 mod schema_activation;
+#[path = "../schema_object_reads.rs"]
+mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
 #[path = "../serializable_relay.rs"]
@@ -283,6 +291,8 @@ mod streaming_upload_ownership;
 mod structured_result_tree;
 #[path = "../subscription_backlog.rs"]
 mod subscription_backlog;
+#[path = "../subscription_cost.rs"]
+mod subscription_cost;
 #[path = "../subscription_scope_sharing.rs"]
 mod subscription_scope_sharing;
 #[path = "../sync_access_loss.rs"]

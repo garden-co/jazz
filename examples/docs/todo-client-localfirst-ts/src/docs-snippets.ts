@@ -47,10 +47,6 @@ const byTitle = openTodos.orderBy("title", "asc").limit(20);
 const urgent = openTodos.where({ title: { contains: "urgent" } });
 // #endregion reading-composing-queries-ts
 
-// #region reading-chained-query-ts
-const incompleteTodos = app.todos.where({ done: false }).orderBy("title", "asc").limit(50);
-// #endregion reading-chained-query-ts
-
 // #region reading-filters-ts
 export async function readTodosWithFilters(db: Db) {
   return db.all(app.todos.where({ done: false, title: { contains: "docs" } }));
@@ -238,18 +234,6 @@ export function buildTodoLineageQuery() {
 }
 // #endregion reading-recursive-ts
 
-// #region reading-seeding-ts
-export async function seedDefaultProject(db: Db) {
-  // Read from the server before seeding — prevents duplicate seeding
-  // from concurrent fresh clients on first visit.
-  const existing = await db.all(app.projects, { tier: "remote" });
-
-  if (existing.length === 0) {
-    db.insert(app.projects, { name: "Default" });
-  }
-}
-// #endregion reading-seeding-ts
-
 // #region writing-crud-ts
 export async function writeTodoCrud(db: Db, todoId: string) {
   db.insert(app.todos, {
@@ -424,29 +408,3 @@ export async function stageTodoAcrossSteps(db: Db, shouldCancel: boolean) {
   await result.wait({ tier: "global" });
 }
 // #endregion writing-manual-transaction-ts
-
-// #region chaining-ts
-export async function chainingExamples(db: Db) {
-  // Multiple where calls produce AND semantics
-  const results = await db.all(
-    app.todos.where({ done: false }).where({ title: { contains: "docs" } }),
-  );
-
-  return results;
-}
-// #endregion chaining-ts
-
-// #region combining-ts
-export async function combinedQuery(db: Db) {
-  const results = await db.all(
-    app.todos
-      .where({ done: false, title: { contains: "docs" } })
-      .include({ project: true, parent: true })
-      .orderBy("title", "asc")
-      .limit(20)
-      .offset(0),
-  );
-
-  return results;
-}
-// #endregion combining-ts

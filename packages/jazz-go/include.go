@@ -128,7 +128,7 @@ func JSONAt[R, V any](c Column[R, V], pointer string) Part[R] {
 // relations. A field of P that is none of these is refused when the query
 // runs.
 func Select[P, R any](q *Query[R], cols ...Named[R]) *Query[P] {
-	p := &Query[P]{table: q.table, raw: q.toJSON().cloneParts(), afterHop: q.afterHop}
+	p := derivedQuery[P](q, q.toJSON().cloneParts(), q.afterHop)
 	p.selected = []string{}
 	p.selectItems = []any{}
 	for _, c := range cols {

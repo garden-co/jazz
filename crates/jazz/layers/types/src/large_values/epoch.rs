@@ -42,7 +42,7 @@ pub struct Cursor {
 
 impl Cursor {
     /// The cursor before an epoch's first edit, over a tree of these lengths.
-    pub fn new(len: u64, utf16_len: Option<u64>) -> Self {
+    fn new(len: u64, utf16_len: Option<u64>) -> Self {
         Self {
             len,
             utf16_len: utf16_len.unwrap_or(0),
@@ -97,7 +97,7 @@ fn put_relative(out: &mut Vec<u8>, at: u64, from: u64) {
 }
 
 /// Append `edit`, applied after the edits `cursor` has seen, to `out`.
-pub fn encode_edit(
+fn encode_edit(
     kind: LargeValueKind,
     cursor: &mut Cursor,
     edit: &ReplaceEdit,
@@ -287,7 +287,7 @@ pub fn decode_edits(
 }
 
 /// Whether `edits` over a tree of these lengths fit one epoch.
-pub fn fits_epoch(
+pub(crate) fn fits_epoch(
     kind: LargeValueKind,
     len: u64,
     utf16_len: Option<u64>,

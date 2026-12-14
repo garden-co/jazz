@@ -1,5 +1,7 @@
 # jazz-napi
 
+## 2.0.0-beta.9
+
 ## 2.0.0-beta.8
 
 ### Patch Changes

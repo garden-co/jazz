@@ -72,6 +72,11 @@ impl Transport for Pipe {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    /// A broken pipe stopped for good, as a socket whose pump ended.
+    fn is_closed(&self) -> bool {
+        *self.broken.borrow()
+    }
 }
 
 /// (client side, server side, break the server's sends)
@@ -94,6 +99,42 @@ fn pipe() -> PipeEnds {
         }),
         broken,
     )
+}
+
+/// [`pipe`], with the client's sending side the one that can break.
+fn pipe_breaking_upstream() -> PipeEnds {
+    let (client_side, server_side, _) = pipe();
+    let broken = Rc::new(RefCell::new(false));
+    let client_side = Box::new(BreakingSend {
+        inner: client_side,
+        broken: broken.clone(),
+    });
+    (client_side, server_side, broken)
+}
+
+struct BreakingSend {
+    inner: Box<dyn Transport>,
+    broken: Rc<RefCell<bool>>,
+}
+
+impl Transport for BreakingSend {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if *self.broken.borrow() {
+            return Err(TransportError::Failed("websocket pump is closed".into()));
+        }
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        if *self.broken.borrow() {
+            return None;
+        }
+        self.inner.try_recv()
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.broken.borrow()
+    }
 }
 
 fn pump(server: &Db, clients: &[&Db]) {
@@ -283,4 +324,36 @@ fn churn_does_not_grow_the_server() {
     pump(&server, &[&stay]);
     assert_eq!(local(&stay), 300);
     assert_eq!(server.open_subscribers(), 1);
+}
+
+/// A client whose upstream socket closed before it detached the link (the
+/// server ended it; the client has not seen that yet) loses the link, not
+/// its store: the tick that fails to send succeeds, and what it meant to
+/// send goes up over the next link.
+#[test]
+fn a_send_on_a_closed_upstream_loses_the_link_and_the_next_link_resumes() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (client_side, server_side, closed) = pipe_breaking_upstream();
+    let _upstream = block_on(alice.connect_upstream(client_side));
+    let session = server.accept_subscriber(server_side, user(1)).unwrap();
+    pump(&server, &[&alice]);
+
+    *closed.borrow_mut() = true;
+    let cells: BTreeMap<String, Value> = [(
+        "body".to_owned(),
+        Value::String("sent on a closed socket".to_owned()),
+    )]
+    .into();
+    block_on(alice.insert("messages", cells, Default::default())).unwrap();
+    block_on(alice.tick()).expect("a closed upstream is a lost link, not a failed tick");
+    assert_eq!(local(&alice), 1, "local reads go on");
+    assert_eq!(local(&server), 0);
+
+    server.disconnect_subscriber(session);
+    let (client_side, server_side, _) = pipe();
+    let _upstream = block_on(alice.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    pump(&server, &[&alice]);
+    assert_eq!(local(&server), 1, "the write went up over the next link");
 }

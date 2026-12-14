@@ -70,7 +70,12 @@ const ROOMS_OPEN: usize = 100;
 /// One new message while 100 members each keep a different room open (one
 /// query shape, 100 bindings); only the busy room's view changes. Fixture
 /// setup and teardown are outside the timing (`skip_ext_time`).
-#[divan::bench(args = [ROOMS_OPEN], sample_count = 3, skip_ext_time)]
+///
+/// The first message after the views open, so each sample gets its own
+/// freshly seeded fixture (`with_inputs`, one run per sample). A sample is
+/// under a millisecond, and with 3 samples one slow sample moved the result
+/// by up to 40%; seeding is cheap, so it takes 100.
+#[divan::bench(args = [ROOMS_OPEN], sample_count = 100, sample_size = 1, skip_ext_time)]
 fn band_chat_new_message_rooms_open(bencher: divan::Bencher<'_, '_>, rooms: usize) {
     bencher
         .with_inputs(|| LiveRoomsFixture::seeded(rooms).open_all())
@@ -86,7 +91,12 @@ const ANNOUNCEMENTS_POSTED: usize = 10;
 /// have open. Reading needs a `member` or `admin` role claim and posting an
 /// `admin` one (session-claim-gated policies); the open view is the room's
 /// whole history, unbounded, so every post updates a 10,000-message view.
-#[divan::bench(args = [10_000], sample_count = 10, sample_size = 1)]
+///
+/// Each sample posts into its own freshly seeded room (`with_inputs`, one
+/// run per sample). Seeding 20,000 messages dominates the run, so it takes
+/// 20 samples rather than more: enough that one slow sample no longer
+/// moves the result by 10%, within the workload's time on CodSpeed.
+#[divan::bench(args = [10_000], sample_count = 20, sample_size = 1)]
 fn band_chat_post_announcements(bencher: divan::Bencher<'_, '_>, messages: usize) {
     bencher
         .with_inputs(|| AnnouncementsFixture::new(messages))
@@ -106,7 +116,10 @@ fn band_chat_presence_on_nested_page(bencher: divan::Bencher<'_, '_>) {
 /// A member opens the same page: one full read of the 100 messages and their
 /// nested relations through the read policies, with no write. Each sample
 /// opens a freshly seeded store, so no earlier result is reused.
-#[divan::bench(sample_count = 20, sample_size = 1)]
+///
+/// Seeding the page is cheap, so it takes 100 samples (one run each):
+/// with 20, the result moved by up to 8% between runs.
+#[divan::bench(sample_count = 100, sample_size = 1)]
 fn band_chat_open_nested_page(bencher: divan::Bencher<'_, '_>) {
     bencher
         .with_inputs(NestedPageFixture::new)
@@ -133,7 +146,11 @@ fn band_chat_read_mark_chat_lists_open(bencher: divan::Bencher<'_, '_>, members:
 /// session })`, which evidence watches (#5341) key by the session: only the
 /// joiner's list and the chat's members' lists wake. The join is undone,
 /// untimed, before each sample.
-#[divan::bench(args = [MEMBERS], sample_count = 50, sample_size = 1)]
+///
+/// Every sample joins the same open lists (a steady state), one join each.
+/// Joins have occasional slow ones, which moved the result by up to 35%
+/// between runs at 50 samples, so it takes 200.
+#[divan::bench(args = [MEMBERS], sample_count = 200, sample_size = 1)]
 fn band_chat_membership_change_chat_lists_open(bencher: divan::Bencher<'_, '_>, members: usize) {
     membership_change(bencher, members, Access::Exists);
 }
