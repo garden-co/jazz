@@ -1109,6 +1109,20 @@ h6 {
   height: 1.25rem;
   border-radius: 9999px;
   object-fit: cover;
+  filter: grayscale(1);
+}
+/* A post's own byline: 1.5x the supporting text, 2x the avatar. */
+.blog-post-byline {
+  font-size: calc(var(--text-supporting-size) * 1.5);
+  line-height: 1.4;
+}
+.blog-post-byline .blog-author {
+  gap: 0.625rem;
+  vertical-align: middle;
+}
+.blog-post-byline .blog-author-avatar {
+  width: 2.5rem;
+  height: 2.5rem;
 }
 .blog-list {
   border-top: 1px solid var(--color-border-emphasized);

@@ -81,12 +81,12 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
   }
 
   const byline = (
-    <>
+    <span className="blog-post-byline">
       <BlogAuthor name={page.data.author} /> ·{" "}
       <time dateTime={new Date(page.data.date).toISOString().slice(0, 10)}>
         {dateFormatter.format(new Date(page.data.date))}
       </time>
-    </>
+    </span>
   );
 
   return (
