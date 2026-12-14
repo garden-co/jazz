@@ -21,6 +21,7 @@ use jazz::ids::RowUuid;
 use jazz::query::{Operand, Predicate, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::OpenTransactionId;
+use jazz::tools::deployment::artifact::system_tables::ROTATE_KEYS_SYSTEM_POLICIES;
 use jazz::tx::DurabilityTier;
 use jazz_e2ee::agility::KeyPair;
 use jazz_e2ee::envelope::Mechanism;
@@ -1057,7 +1058,9 @@ impl E2eeClient {
     /// Starts a `rotate-keys` epoch when the account's key should move to
     /// post-quantum keys (§2.13), if the core knows the stage. Returns
     /// whether it published. A rotation some device cannot be sealed to yet
-    /// is left for a later read.
+    /// is left for a later read. Under system policies that don't allow the
+    /// action (version 1) nothing is written: that is reported once per
+    /// run, naming the version the app must move to.
     async fn rotate_to_post_quantum(
         &self,
         db: &Db,
@@ -1073,6 +1076,17 @@ impl E2eeClient {
             || replay.device_keys(&device.id)?.is_frozen(&state.stage)
             || !replay.needs_key_rotation(state)?
         {
+            return Ok(false);
+        }
+        let policies = self.system_policies();
+        if !policies.rotates_keys() {
+            self.shared.event(
+                "post-quantum-rotation-needs-system-policies".to_owned(),
+                Report::PostQuantumRotationNeedsSystemPolicies {
+                    version: policies.number(),
+                    required: ROTATE_KEYS_SYSTEM_POLICIES,
+                },
+            );
             return Ok(false);
         }
         let records = match rotate(

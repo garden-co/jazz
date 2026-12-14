@@ -54,8 +54,13 @@ export type MigrateOpJson =
 export interface AppJson {
   format: 1;
   tables: Record<string, TableJson>;
-  history?: Record<string, { tables: Record<string, TableJson>; $comment?: string }>;
+  history?: Record<
+    string,
+    { tables: Record<string, TableJson>; systemTablesVersion?: number; $comment?: string }
+  >;
   migrations?: MigrationJson[];
+  /** The current version's system tables version; left out at the first. */
+  systemTablesVersion?: number;
   transforms?: Record<string, { stored: ColumnJson; view: ColumnJson }>;
   /** App-wide encryption settings from the app file. */
   encryption?: Record<string, unknown>;
