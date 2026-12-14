@@ -119,6 +119,10 @@ harness = false
 name = "open_lineage"
 harness = false
 
+[[bench]]
+name = "ordered_window_through_cut"
+harness = false
+
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
