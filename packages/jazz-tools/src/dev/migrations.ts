@@ -842,6 +842,11 @@ export const SYSTEM_POLICIES_FILE = "system-policies.ts";
  */
 const UNSUPPORTED_SYSTEM_POLICIES = "JAZZ_UNSUPPORTED_SYSTEM_POLICIES";
 
+/** The newest system policies version this Jazz derives. */
+export async function latestSystemPolicies(): Promise<number> {
+  return (await jazzNapi()).latestSystemPolicies();
+}
+
 /** `migrations/system-policies.ts`'s text for `version`. */
 export function systemPoliciesText(version: number): string {
   return [

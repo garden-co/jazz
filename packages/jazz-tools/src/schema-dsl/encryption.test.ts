@@ -14,6 +14,7 @@ import {
   writeAppFiles,
 } from "../dev/codegen-napi.js";
 import { createAppMigration, generateApp } from "../dev/project.js";
+import { SYSTEM_POLICIES_FILE, systemPoliciesText } from "../dev/migrations.js";
 import { printTs } from "../printer/cli.js";
 import { loadNapiModule } from "../runtime/testing/napi-runtime-test-utils.js";
 
@@ -147,7 +148,7 @@ export const permissions = schema.definePermissions({
     expect((await generated(root)).app).toBe(files.app);
   });
 
-  it("leaves a new app's system policies to migrations create, so generate writes the same files twice", async () => {
+  it("starts a new encrypted app on the newest system policies, so generate writes the same files twice", async () => {
     const root = await project(`
 import { schema as s } from "jazz-tools";
 export const schema = s.defineSchema({
@@ -158,14 +159,17 @@ export const permissions = schema.definePermissions({
 });
 `);
     const files = await generated(root);
-    expect(JSON.parse(files.app).encryption).toBeUndefined();
+    expect(JSON.parse(files.app).encryption).toEqual({ systemPolicies: 2 });
+    expect(readFileSync(join(root, "migrations", SYSTEM_POLICIES_FILE), "utf8")).toBe(
+      systemPoliciesText(2),
+    );
     await generateApp({ cwd: root, check: true });
     expect(await generated(root)).toEqual(files);
 
-    const moved = await createAppMigration({ cwd: root, name: "newest-policies" });
-    expect(moved.note).toMatch(/system policies version/);
-    const policies = JSON.parse((await generated(root)).app).encryption?.systemPolicies;
-    expect(policies).toBeGreaterThan(1);
+    const unchanged = await createAppMigration({ cwd: root, name: "newest-policies" });
+    expect(unchanged.changed).toBe(false);
+    expect(unchanged.note).toBeUndefined();
+    expect(await generated(root)).toEqual(files);
   });
 
   it("stores every type the example app encrypts as bytes, its plaintext type in the entry", async () => {

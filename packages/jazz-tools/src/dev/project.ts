@@ -8,7 +8,7 @@
  * the `jazz-tools` binary. Node only.
  */
 import { existsSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { APP_FILE, PERMISSIONS_FILE, readAppProject } from "./app-files.js";
 import {
@@ -90,6 +90,9 @@ async function coverageWarnings(app: string, permissions: string): Promise<strin
  */
 export async function generateApp(options: GenerateOptions): Promise<GenerateResult> {
   const app = await loadTsApp(options.cwd, { loadModule: options.loadModule });
+  const startsOn = await newAppSystemPolicies(app);
+  if (startsOn !== undefined)
+    app.app.encryption = { ...app.app.encryption, systemPolicies: startsOn };
   await refuseOlderSystemPolicies(app);
   const files = await writtenFiles(app);
   const warnings = [...app.warnings, ...(await coverageWarnings(files.app, files.permissions))];
@@ -145,9 +148,11 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
   // without `migrations create` is refused there), so it is written first;
   // if the bindings refuse, both files go back to what they were.
   let outcome: Awaited<ReturnType<typeof generateForDir>>;
+  let policiesFile: string | undefined;
   try {
     for (const { file, text } of stale) await writeFile(join(app.dir, file), text);
     outcome = await generateForDir(app.dir, { ...bindingsOptions, check: false });
+    if (startsOn !== undefined) policiesFile = await writeSystemPolicies(app, startsOn);
     await ensureFirstSnapshot(app, options.loadModule);
   } catch (error) {
     for (const { file, previous } of stale) {
@@ -155,6 +160,7 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
       if (previous === null) await rm(path, { force: true });
       else await writeFile(path, previous);
     }
+    if (policiesFile) await rm(policiesFile, { force: true });
     throw error;
   }
   return {
@@ -164,6 +170,35 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
     bindings: [...outcome.current, ...outcome.written],
     warnings: [...outcome.warnings, ...warnings],
   };
+}
+
+/**
+ * The system policies version a brand-new encrypted app starts on: the
+ * newest, when it has no snapshots and no `migrations/system-policies.ts`
+ * yet. A new app has no rows to keep compatible with older clients, so it
+ * starts where `migrations create` would move it. An app whose `migrations/`
+ * was deleted counts as new, and moves forwards. Undefined: the app keeps the
+ * version it records.
+ */
+async function newAppSystemPolicies(app: TsApp): Promise<number | undefined> {
+  const tooling = await migrationsTooling();
+  const migrationsDir = join(app.dir, MIGRATIONS_DIR);
+  if (existsSync(join(migrationsDir, tooling.SYSTEM_POLICIES_FILE))) return undefined;
+  if ((await tooling.listSnapshots(migrationsDir)).length > 0) return undefined;
+  if (Object.keys(tooling.encryptionEntries(app.app.tables as never)).length === 0)
+    return undefined;
+  const latest = await tooling.latestSystemPolicies();
+  return latest > 1 ? latest : undefined;
+}
+
+/** Writes `migrations/system-policies.ts` for `version`, returning its path. */
+async function writeSystemPolicies(app: TsApp, version: number): Promise<string> {
+  const tooling = await migrationsTooling();
+  const migrationsDir = join(app.dir, MIGRATIONS_DIR);
+  const path = join(migrationsDir, tooling.SYSTEM_POLICIES_FILE);
+  await mkdir(migrationsDir, { recursive: true });
+  await writeFile(path, tooling.systemPoliciesText(version));
+  return path;
 }
 
 /** The system policies version an app file names: 1, the first release's, when it names none. */
@@ -218,7 +253,8 @@ function sameJson(left: string, right: string): boolean {
  * An app without snapshots gets one of its current schema, as alpha.64's
  * `validate` wrote it: the baseline the first `migrations create` diffs
  * against, so a schema change can always be migrated. It records no system
- * policies version: `generate` never moves an app (`migrations create` does),
+ * policies version: `generate` moves no existing app (`migrations create`
+ * does; a brand-new one starts on the newest, {@link newAppSystemPolicies}),
  * so the app file it just wrote stays current.
  */
 async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise<void> {

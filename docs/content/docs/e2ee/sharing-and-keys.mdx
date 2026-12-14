@@ -205,12 +205,20 @@ Jazz deletes the older deliveries. This is called compaction.
 
 Compaction needs `encryption.systemPolicies` 2 in `jazz.app.json`. An app without that setting is
 on 1, which keeps every delivery. On 1, Jazz doesn't compact, and `compact` throws an error that
-says what to do. `generate` never changes the version. Version 1 is exactly what 2.0.0-beta.9 and
-earlier derive. Version 2 also lets an account move its existing key to a post-quantum key under a
-stricter `encryption.classicalKeys` setting
-([post-quantum keys](/docs/e2ee/devices-and-recovery#post-quantum-keys)).
+says what to do. Version 1 is exactly what 2.0.0-beta.9 and earlier derive. Version 2 also lets an
+account move its existing key to a post-quantum key under a stricter `encryption.classicalKeys`
+setting ([post-quantum keys](/docs/e2ee/devices-and-recovery#post-quantum-keys)).
 
-To move your app to 2:
+A new app with `schema.ts` and encrypted tables starts on 2. Its first `generate`, before it has
+any migration snapshots, writes the newest version to `migrations/system-policies.ts`; commit that
+file with your migrations. After that, `generate` doesn't change the version. Apps that write
+`jazz.app.json` by hand or generate it from Rust start on 1, and stay on 1 until you run
+`migrations create`. Only then can their first accounts move to a post-quantum key.
+
+If you delete `migrations/` (its snapshots and `system-policies.ts`), the next `generate` treats
+the app as new and moves it to 2. An app never moves back, so this can't be undone.
+
+To move an existing app to 2:
 
 1. Upgrade your Jazz server.
 2. Run `npx jazz-tools migrations create --name <name>`, even if your schema hasn't changed. It
