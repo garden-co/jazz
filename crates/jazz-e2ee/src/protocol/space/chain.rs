@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agility::MechanismId;
+use crate::protocol::post_quantum::StageHistory;
 
 use super::super::domain::AccountDomain;
 use super::super::error::{ProtocolError, ProtocolResult, UnsupportedCapability};
@@ -125,6 +126,8 @@ struct Source {
     address: SpaceAddress,
     through: Position,
     signers: Vec<MechanismId>,
+    /// The stages the accounts were replayed under.
+    stage: StageHistory,
 }
 
 /// The root's own checks; `None` when it is valid.
@@ -222,14 +225,15 @@ pub struct Unresolved {
 
 /// A prefix of a space's chain this device verified (§3.3, "Resuming from
 /// a verified prefix"): the root and the successors to some depth, with
-/// their positions, the signing mechanisms the verifier routed, and the
-/// domain the chain is signed in. Made only from a replayed chain
+/// their positions, the signing mechanisms the verifier routed, the stages
+/// it judged accounts under, and the domain the chain is signed in. Made only from a replayed chain
 /// ([`SpaceChain::verified_prefix`]) or from a record this device signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedPrefix {
     root: Accepted<SpaceRoot>,
     successors: Vec<Accepted<SpaceSuccessor>>,
     signers: Vec<MechanismId>,
+    stage: StageHistory,
     application: AccountDomain,
 }
 
@@ -241,6 +245,7 @@ impl VerifiedPrefix {
         root: Accepted<SpaceRoot>,
         successors: Vec<Accepted<SpaceSuccessor>>,
         signers: Vec<MechanismId>,
+        stage: StageHistory,
         application: AccountDomain,
     ) -> Option<Self> {
         let mut previous = (&root.row.epoch_id, root.position);
@@ -254,6 +259,7 @@ impl VerifiedPrefix {
             root,
             successors,
             signers,
+            stage,
             application,
         })
     }
@@ -280,6 +286,11 @@ impl VerifiedPrefix {
     /// The signing mechanisms the verifier routed, by ID then version.
     pub fn signing_mechanisms(&self) -> &[MechanismId] {
         &self.signers
+    }
+
+    /// The stages the verifier judged accounts under (§2.13).
+    pub fn stage(&self) -> &StageHistory {
+        &self.stage
     }
 
     pub fn application(&self) -> &AccountDomain {
@@ -350,6 +361,7 @@ impl SpaceChain {
                 address: ledger.address.clone(),
                 through: ledger.through,
                 signers: accounts.registry().signing_mechanisms(),
+                stage: accounts.stage_history().clone(),
             },
         };
         chain.extend(ledger, accounts)?;
@@ -391,7 +403,7 @@ impl SpaceChain {
             return Err(ProtocolError::InconsistentEvidence);
         }
         let signers = accounts.registry().signing_mechanisms();
-        if signers != prefix.signers {
+        if signers != prefix.signers || *accounts.stage_history() != prefix.stage {
             return Ok(None);
         }
         let mut roots: Vec<_> = ledger.address_roots().collect();
@@ -438,6 +450,7 @@ impl SpaceChain {
                 address: ledger.address.clone(),
                 through: ledger.through,
                 signers,
+                stage: prefix.stage.clone(),
             },
         };
         chain.extend(ledger, accounts)?;
@@ -514,6 +527,7 @@ impl SpaceChain {
                 .map(|version| version.successor.clone())
                 .collect::<Option<_>>()?,
             signers: self.source.signers.clone(),
+            stage: self.source.stage.clone(),
             application: self.application.clone(),
         })
     }
@@ -725,6 +739,7 @@ mod tests {
             address: scope.address.clone(),
             through: Position(101),
             signers: Vec::new(),
+            stage: StageHistory::default(),
         };
         let versions = (0..=100)
             .map(|depth: usize| {

@@ -42,6 +42,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::agility::{KeyPair, MechanismId, PublicKey, SecretKey};
+use crate::protocol::post_quantum::{ClassicalKeys, EarlierStage, StageHistory};
 use crate::protocol::records::space::{SpaceRoot, SpaceSuccessor};
 use crate::protocol::space::VerifiedPrefix;
 use crate::registry::Registry;
@@ -498,7 +499,83 @@ pub struct HeldChainRecord {
     pub positions: Vec<Position>,
     /// The signing mechanisms the verifier routed, by ID then version.
     pub mechanisms: Vec<MechanismId>,
+    /// The stages the verifier judged accounts under (§2.13).
+    pub stage: StageHistory,
     pub signature: Vec<u8>,
+}
+
+/// A stage as a held-chain record stores it: its name, and its cuts as
+/// decimal strings.
+fn stage_value(stage: &ClassicalKeys) -> Value {
+    let name = ("name", Some(Value::string(stage.as_str())));
+    match *stage {
+        ClassicalKeys::Accept => Value::object(vec![name]),
+        ClassicalKeys::UnpublishedOnly { from } => {
+            Value::object(vec![name, ("from", Some(decimal(from.0)))])
+        }
+        ClassicalKeys::Refuse {
+            unpublished_from,
+            from,
+        } => Value::object(vec![
+            name,
+            ("unpublishedFrom", Some(decimal(unpublished_from.0))),
+            ("from", Some(decimal(from.0))),
+        ]),
+    }
+}
+
+fn parse_stage(value: &Value) -> ProtocolResult<ClassicalKeys> {
+    let fields = Fields::new(value)?;
+    let at = |name: &str| Ok::<_, ProtocolError>(Position(parse_decimal(fields.get(name)?)?));
+    Ok(match fields.string("name")?.as_str() {
+        "accept" => ClassicalKeys::Accept,
+        "unpublished-only" => ClassicalKeys::UnpublishedOnly { from: at("from")? },
+        "refuse" => ClassicalKeys::Refuse {
+            unpublished_from: at("unpublishedFrom")?,
+            from: at("from")?,
+        },
+        _ => return invalid("an unknown classical-keys stage"),
+    })
+}
+
+fn stage_history_value(stage: &StageHistory) -> Value {
+    Value::object(vec![
+        ("current", Some(stage_value(&stage.current))),
+        (
+            "earlier",
+            Some(Value::Array(
+                stage
+                    .earlier
+                    .iter()
+                    .map(|earlier| {
+                        Value::object(vec![
+                            ("stage", Some(stage_value(&earlier.stage))),
+                            ("until", Some(decimal(earlier.until.0))),
+                        ])
+                    })
+                    .collect(),
+            )),
+        ),
+    ])
+}
+
+fn parse_stage_history(value: &Value) -> ProtocolResult<StageHistory> {
+    let fields = Fields::new(value)?;
+    Ok(StageHistory {
+        current: parse_stage(fields.get("current")?)?,
+        earlier: fields
+            .get("earlier")?
+            .as_array()?
+            .iter()
+            .map(|earlier| {
+                let fields = Fields::new(earlier)?;
+                Ok(EarlierStage {
+                    stage: parse_stage(fields.get("stage")?)?,
+                    until: Position(parse_decimal(fields.get("until")?)?),
+                })
+            })
+            .collect::<ProtocolResult<_>>()?,
+    })
 }
 
 impl HeldChainRecord {
@@ -532,6 +609,7 @@ impl HeldChainRecord {
                         .collect(),
                 )),
             ),
+            ("stage", Some(stage_history_value(&self.stage))),
             (
                 "signature",
                 signature.then(|| Value::bytes(&self.signature)),
@@ -578,6 +656,7 @@ impl HeldChainRecord {
                     ))
                 })
                 .collect::<ProtocolResult<_>>()?,
+            stage: parse_stage_history(fields.get("stage")?)?,
             signature: fields.bytes("signature")?,
         };
         ensure_canonical(&value, &record.value(true))?;
@@ -614,6 +693,7 @@ impl StoreOwner<'_> {
                 )
                 .collect(),
             mechanisms: prefix.signing_mechanisms().to_vec(),
+            stage: prefix.stage().clone(),
             signature: Vec::new(),
         };
         record.signature = self.sign(&record.signed_bytes()?)?;
@@ -665,6 +745,7 @@ impl StoreOwner<'_> {
                 .map(|(successor, position)| Accepted::new(*position, successor.clone()))
                 .collect(),
             record.mechanisms.clone(),
+            record.stage.clone(),
             self.domain.account(&root.creator_account_id)?,
         );
         Ok(prefix.ok_or(Rejection::Malformed))
@@ -767,6 +848,18 @@ mod tests {
                 })
                 .collect(),
             alice.registry.signing_mechanisms(),
+            // A stage lowered back to `accept`, so the record holds each
+            // kind of stage field.
+            StageHistory {
+                current: ClassicalKeys::Accept,
+                earlier: vec![EarlierStage {
+                    stage: ClassicalKeys::Refuse {
+                        unpublished_from: Position(2),
+                        from: Position(4),
+                    },
+                    until: Position(8),
+                }],
+            },
             alice.domain.account(&root.creator_account_id).unwrap(),
         )
         .unwrap()

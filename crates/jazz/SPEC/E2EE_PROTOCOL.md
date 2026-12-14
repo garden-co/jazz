@@ -2468,7 +2468,9 @@ creators of the roots ordered before the recorded root, and of the authors
 of the successors after the recorded ones. The resume needs the recorded
 root and last successor read unchanged (row and position), every root
 ordered before the root still invalid, the reader routing the signing
-mechanisms the record names, and the record's application domain; the
+mechanisms the record names, the reader judging accounts under the stages
+the record names (§2.13: the current stage and the earlier stages, the same
+on both), and the record's application domain; the
 chain rule then runs from the last recorded version. The result is the
 chain a full replay of the same rows gives, except for rows the resume does
 not read (§8, "A device checks only what follows the chain it verified").
@@ -4022,13 +4024,20 @@ that space's chain (§3.3, "Resuming from a verified prefix").
   binding: { application: Dₐ(self), device: deviceId, keys: <device hash> },
   rootId, depth: "<decimal>", prefix: <lineage prefix hash>,
   positions: [ "<decimal>", … ], mechanisms: [ { id, version }, … ],
+  stage: { current: <stage>, earlier: [ { stage: <stage>, until: "<decimal>" }, … ] },
   signature: [..] }
+
+<stage>: { name: "accept" }
+       | { name: "unpublished-only", from: "<decimal>" }
+       | { name: "refuse", unpublishedFrom: "<decimal>", from: "<decimal>" }
 ```
 
 `prefix` is the lineage prefix hash of the root and the first `depth`
 successors of the held lineage, `positions` the position of the root and of
-each of them, and `mechanisms` the signing mechanisms the reader routed, by
-ID then version. A device uses a record only if its binding is this
+each of them, `mechanisms` the signing mechanisms the reader routed, by
+ID then version, and `stage` the stages it replayed accounts under (§2.13):
+the current one and the earlier ones, oldest first, cuts as the accepted
+positions the client applies them from. A device uses a record only if its binding is this
 device's, its signature verifies, the held lineage has root `rootId` and
 its first `depth` successors hash to `prefix`, and the positions strictly
 increase, one per version; a longer held lineage is fine (a runtime that
@@ -4038,8 +4047,8 @@ a new one. One that passes binding, signature and root but is deeper than
 the held lineage was written by another runtime of the device: it is kept
 and checked again later. After each acquisition the device writes a record
 as deep as the held lineage the chain shows, only when deeper than the
-record kept, or as deep when that record names other signing mechanisms: a
-record is never replaced by a shallower one. A record of another format is
+record kept, or as deep when that record names other signing mechanisms
+or stages: a record is never replaced by a shallower one. A record of another format is
 never overwritten (§6.1). A byte fixture pins the encoding
 (`content/fixtures/held-chain-v1.json`). The held-key document is
 unchanged, and a runtime that loads only held-key and floor documents never

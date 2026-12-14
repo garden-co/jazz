@@ -407,3 +407,53 @@ fn a_prefix_resumes_only_in_the_domain_it_was_verified_in() {
         Some(chain)
     );
 }
+
+/// Contract: a prefix resumes only under the stage it was verified under
+/// (§2.13, §3.3). One verified under `accept` is not resumed by a reader
+/// under a stricter stage, whose full replay refuses what that stage
+/// refuses.
+///
+/// ```text
+/// alice: create, rotate ×2 ──► verified under accept (depth 2)
+/// reader under refuse from the start: resume ──► None; replay ──► refuses
+/// ```
+#[test]
+fn a_prefix_verified_under_another_stage_replays_in_full() {
+    use jazz_e2ee::protocol::post_quantum::ClassicalKeys;
+    let mut world = World::new(31);
+    world.account(ALICE);
+    world.account(BOB);
+    world.add_member(ALICE);
+    world.add_member(BOB);
+    world.create(ALICE);
+    world.rotate(ALICE);
+    world.rotate(BOB);
+    let read = world.read();
+    let registry = Registry::builtin();
+    let lax = directory(&world, &read, &registry);
+    let verified = SpaceChain::replay(&read.space, &lax)
+        .unwrap()
+        .unwrap()
+        .verified_prefix(2)
+        .unwrap();
+
+    let strict = directory(&world, &read, &registry).with_stage(ClassicalKeys::Refuse {
+        unpublished_from: Position(0),
+        from: Position(0),
+    });
+    // The stricter stage refuses every classical signature: no root is
+    // valid, so the space has no chain under it.
+    assert_eq!(SpaceChain::replay(&read.space, &strict).unwrap(), None);
+    let suffix = suffix_read(&read.space, &verified);
+    assert_eq!(
+        SpaceChain::resume(&verified, &suffix, &strict).unwrap(),
+        None,
+        "resumed under another stage"
+    );
+    // Under the stage it was verified under, it resumes.
+    assert!(
+        SpaceChain::resume(&verified, &suffix, &lax)
+            .unwrap()
+            .is_some()
+    );
+}

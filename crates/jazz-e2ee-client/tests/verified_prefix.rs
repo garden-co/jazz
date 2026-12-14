@@ -68,6 +68,37 @@ impl Device {
         )
     }
 
+    /// [`Self::open`], over a link that negotiated `features`.
+    fn open_over(
+        server: &Db,
+        who: AuthorSubject,
+        store: MemoryStore,
+        node: u8,
+        features: jazz::wire::WireFeatures,
+    ) -> Self {
+        let settings = EncryptionSettings::default();
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: Rc::new(store.clone()),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(who),
+            registry: Registry::builtin(),
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link, _) =
+            session_with_features(&client, server, who, &settings, node, None, features);
+        let device = Self {
+            who,
+            client,
+            db,
+            store,
+            _link: link,
+        };
+        device.activate(server);
+        device
+    }
+
     /// A device of an application with `settings`, on a host registry.
     fn open_with(
         server: &Db,
@@ -1111,5 +1142,63 @@ fn an_acquisition_of_a_rootless_space_notices_a_wipe() {
         assert!(matches!(closed, Err(ClientError::Closed)), "{closed:?}");
         assert!(matches!(bob.client.device(), Err(ClientError::Closed)));
         assert!(bob.store.scopes().is_empty(), "recreated");
+    });
+}
+
+/// Contract: a record names the stages it was verified under, and resumes
+/// only under them (§2.13, §3.3). Once the core moves to a stricter stage,
+/// the next acquisition replays in full and records again under the new
+/// stage; the ones after it resume.
+///
+/// ```text
+/// bob (stage accept): acquire ──► recorded under accept
+/// core ──► unpublished-only; bob: acquire (full replay, recorded again)
+///   ──► acquire (resumed)
+/// ```
+#[test]
+fn a_record_from_another_stage_is_replayed_in_full_and_recorded_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+        let (alice, bob, space) = shared_space_with(&server, &|who, store, node| {
+            Device::open_over(
+                &server,
+                who,
+                store,
+                node,
+                jazz::wire::FEATURE_ENCRYPTION_STAGE,
+            )
+        });
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, before) = bob.record();
+        let before = HeldChainRecord::decode(&before).unwrap();
+        assert_eq!(
+            before.stage.current,
+            jazz_e2ee::protocol::post_quantum::ClassicalKeys::Accept
+        );
+
+        let cut = server.accepted_through();
+        server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+        pump(&server, &bob.db);
+        counts(&bob);
+        for _ in 0..2 {
+            assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        }
+        let read = counts(&bob);
+        assert_eq!(
+            (read.replayed, read.resumed, read.records_written),
+            (1, 1, 1),
+            "{read:?}"
+        );
+        let (_, _, after) = bob.record();
+        let after = HeldChainRecord::decode(&after).unwrap();
+        assert_eq!(after.depth, before.depth);
+        assert_ne!(after.stage, before.stage);
+        assert!(matches!(
+            after.stage.current,
+            jazz_e2ee::protocol::post_quantum::ClassicalKeys::UnpublishedOnly { .. }
+        ));
     });
 }

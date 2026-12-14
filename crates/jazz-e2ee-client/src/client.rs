@@ -583,7 +583,8 @@ impl E2eeClient {
     /// Records how far this device verified `chain`: as deep as the held
     /// lineage of its root that the chain shows (§6.2). Written only when
     /// deeper than the record kept, or as deep when that record names other
-    /// signing mechanisms: never over a deeper record of this device.
+    /// signing mechanisms or stages: never over a deeper record of this
+    /// device.
     pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
         let root_id = &chain.root.row.id;
         let depth = {
@@ -623,7 +624,8 @@ impl E2eeClient {
                 Some(kept) => {
                     kept.depth() > depth
                         || (kept.depth() == depth
-                            && kept.signing_mechanisms() == prefix.signing_mechanisms())
+                            && kept.signing_mechanisms() == prefix.signing_mechanisms()
+                            && kept.stage() == prefix.stage())
                 }
             };
             if deeper {

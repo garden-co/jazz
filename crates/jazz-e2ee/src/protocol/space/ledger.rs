@@ -236,6 +236,8 @@ pub struct AccountDirectory<'a> {
     domain: AppDomain,
     registry: &'a Registry,
     replays: BTreeMap<String, AccountReplay<'a>>,
+    /// The stages every account is replayed under.
+    stage: crate::protocol::post_quantum::StageHistory,
 }
 
 impl<'a> AccountDirectory<'a> {
@@ -262,6 +264,7 @@ impl<'a> AccountDirectory<'a> {
             domain: domain.clone(),
             registry,
             replays,
+            stage: Default::default(),
         })
     }
 
@@ -289,7 +292,16 @@ impl<'a> AccountDirectory<'a> {
         for replay in self.replays.values_mut() {
             replay.set_stage_history(stage, earlier);
         }
+        self.stage = crate::protocol::post_quantum::StageHistory {
+            current: stage,
+            earlier: earlier.to_vec(),
+        };
         self
+    }
+
+    /// The stages the accounts are replayed under (§2.13).
+    pub fn stage_history(&self) -> &crate::protocol::post_quantum::StageHistory {
+        &self.stage
     }
 
     pub fn registry(&self) -> &'a Registry {
