@@ -507,3 +507,67 @@ fn shutdown_ends_live_subscriptions_with_on_error() {
     assert_eq!(end, Err("closed: the app is closed".to_owned()));
     assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
 }
+
+/// Swift and Kotlin filter and sort rows by their author's account (and
+/// login); a whole author, ranges on an account and ordering by a login are
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_filter_and_sort_by_their_author() {
+    let app_id = jazz_app_support::AppId::random();
+    let server = jazz_server::JazzServer::builder()
+        .with_app_id(app_id)
+        .start()
+        .await
+        .expect("start a Jazz server");
+    let config = backend_config(&server, &app_id.to_string(), "alice");
+    let result = tokio::task::spawn_blocking(move || {
+        let alice = JazzHandle::open(config).unwrap();
+        let account = alice.account().unwrap().expect("alice's account");
+        alice.insert("shows".into(), show(&account)).unwrap();
+        let count = |query: Value| {
+            parse(&alice.all(query.to_string()).unwrap())
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let by = |column: &str, op: &str, value: Value| {
+            json!({ "table": "shows", "where": [{ "column": column, "op": op, "value": value }] })
+        };
+        let login = json!({ "issuer": "jazz:backend", "subject": "alice" });
+        assert_eq!(count(by("$createdBy.account", "eq", json!(account))), 1);
+        assert_eq!(count(by("$updatedBy.account", "ne", json!(account))), 0);
+        assert_eq!(count(by("$createdBy.account", "in", json!([nil_uuid()]))), 0);
+        assert_eq!(count(by("$createdBy.identity", "eq", login.clone())), 1);
+        assert_eq!(
+            count(by("$createdBy.identity", "eq", json!({ "issuer": "jazz:backend", "subject": "bob" }))),
+            0
+        );
+        assert_eq!(
+            count(json!({
+                "table": "shows",
+                "orderBy": [{ "column": "$updatedBy.account", "direction": "desc" }],
+            })),
+            1
+        );
+
+        // UniFFI reports what isn't supported yet as Refused, saying so.
+        let reason = refused(alice.all(by("$updatedBy", "eq", json!(account)).to_string()));
+        assert!(
+            reason.starts_with("not supported yet: conditions on the whole $updatedBy")
+                && reason.contains("$updatedBy.account or $updatedBy.identity"),
+            "{reason}"
+        );
+        let reason = refused(alice.all(by("$createdBy.account", "lte", json!(account)).to_string()));
+        assert!(reason.contains("\"lte\" doesn't apply to $createdBy.account"), "{reason}");
+        let reason = refused(alice.all(by("$createdBy.identity", "contains", login).to_string()));
+        assert!(reason.contains("\"contains\" doesn't apply to $createdBy.identity"), "{reason}");
+        let reason = refused(alice.all(
+            json!({ "table": "shows", "orderBy": [{ "column": "$createdBy.identity" }] }).to_string(),
+        ));
+        assert!(reason.contains("$createdBy.identity can't be ordered by"), "{reason}");
+        alice.shutdown().unwrap();
+    })
+    .await;
+    server.shutdown().await;
+    result.unwrap();
+}
