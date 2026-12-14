@@ -40,6 +40,12 @@ which compiles the generated Kotlin (with JNA) and Swift sources together
 with small smoke programs ([`tests/kotlin`](tests/kotlin),
 [`tests/swift`](tests/swift)) and runs them against the library.
 
+To run a binding's historical-read tests against a real server, set
+`JAZZ_AS_OF_TEST_RUNNER` to an executable that runs the package's tests, then
+run `cargo test -p jazz-ffi --test as_of`. The Rust test launches the
+executable with `JAZZ_AS_OF_TEST_FIXTURE` set while its server is running.
+Point the package's test command at the FFI library from the same build.
+
 ## Config
 
 ```json

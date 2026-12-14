@@ -101,6 +101,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  * Calls method with args_json and returns its result as JSON:
  *   "all"     {"query": Q}                    -> [row, ...]
  *   "one"     {"query": Q}                    -> row | null
+ *   "allAsOf" {"query": Q, "asOf": ms}        -> {"rows": [row, ...], "asOf": ms}
+ *   "oneAsOf" {"query": Q, "asOf": ms}        -> {"row": row | null, "asOf": ms}
+ * The historical methods take Unix milliseconds and return the time the
+ * server answered at. They refuse local reads and transaction scopes.
  *   "insert"  {"table": T, "row": R}          -> the inserted row, with "id"
  *   "update"  {"table": T, "id": I, "patch": P} -> null
  *   "delete"  {"table": T, "id": I}           -> null

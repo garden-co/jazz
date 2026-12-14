@@ -19,6 +19,32 @@ of. `db.oneAsOf()` returns the first matching row, or `null`:
 const { row } = await db.oneAsOf(app.tasks.where({ id: taskId }), version.$acceptedAt);
 ```
 
+Swift, Kotlin and Go take Unix milliseconds and return the server's answered time in milliseconds.
+
+```swift
+let query = JazzApp.tasks.query().where(JazzApp.tasks.projectId.eq(projectId))
+let (rows, answeredMs) = try await db.allAsOf(query, at: requestedMs)
+let (row, _) = try await db.oneAsOf(query, at: requestedMs)
+```
+
+```kotlin
+val query = Tasks.where(Tasks.projectId eq projectId)
+val (rows, answeredMs) = db.allAsOf(query, requestedMs)
+val (row, _) = db.oneAsOf(query, requestedMs)
+```
+
+```go
+query := jazzapp.Tasks.Query().Where(jazzapp.Tasks.ProjectID.Eq(projectID))
+rows, answeredMs, err := query.AllAsOf(ctx, db, requestedMs)
+if err != nil {
+    return err
+}
+row, _, err := query.OneAsOf(ctx, db, requestedMs)
+if err != nil {
+    return err
+}
+```
+
 A time reads the state after every commit the server accepted up to the end of that
 millisecond. So passing a version's `$acceptedAt` from [history](/docs/reading/history) reads
 that version, plus any later commit accepted in the same millisecond, to that row or any
