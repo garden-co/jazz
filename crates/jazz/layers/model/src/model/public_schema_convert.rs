@@ -1854,6 +1854,22 @@ fn policy_requires_branch(expr: &PolicyExpr) -> bool {
     }
 }
 
+/// Whether `expr` may stand under a `not`: the rows it reads are reached
+/// only through table `exists` (`Exists`), never a relation (`ExistsRel`)
+/// or inheritance, which stay refused there.
+fn negatable(expr: &PolicyExpr) -> bool {
+    match expr {
+        PolicyExpr::Exists { condition, .. } => negatable(condition),
+        PolicyExpr::And(exprs) | PolicyExpr::Or(exprs) => exprs.iter().all(negatable),
+        PolicyExpr::Not(expr) => negatable(expr),
+        PolicyExpr::ExistsRel { .. }
+        | PolicyExpr::Inherits { .. }
+        | PolicyExpr::InheritsReferencing { .. }
+        | PolicyExpr::InheritsFrom { .. } => false,
+        _ => true,
+    }
+}
+
 fn append_policy_clause(
     schema: &Schema,
     table_schema: &TableSchema,
@@ -1968,6 +1984,26 @@ fn append_policy_clause(
             tables,
             expansion_path,
         ),
+        // A `not` around table `exists` (`not exists t(…)`): the lowered
+        // form has no anti-join, so the clause is left out of it, which only
+        // widens it, as with a `branch_column` below. No engine enforces a
+        // policy from the lowered form: SQLite compiles the node itself
+        // (`NOT EXISTS`), and sync and the write checks walk the node. Its
+        // operand is still lowered on its own, so the refusals a positive
+        // `exists` gets (an unknown table, an unsupported shape) reach it too.
+        // A negated relation or inheritance stays refused (below).
+        PolicyExpr::Not(inner) if policy_requires_branch(inner) && negatable(inner) => {
+            convert_policy_with_native_select_inherits(
+                schema,
+                table_schema,
+                table,
+                &format!("{path}.Not"),
+                inner,
+                false,
+                expansion_path,
+            )?;
+            Ok(query)
+        }
         PolicyExpr::Or(exprs) if exprs.iter().any(policy_requires_branch) => {
             let existing_branches = PolicyBranch::alternatives_from_query(query);
             let mut query = Query::from(table.as_str()).filter(Predicate::Any(Vec::new()));

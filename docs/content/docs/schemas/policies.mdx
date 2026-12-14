@@ -777,6 +777,62 @@ too. A hop takes a relation declared with `s.rel` or `s.reverse`, and the condit
 filter the rows it reaches. An `exists` takes one hop: chaining a second one is not supported yet;
 for longer paths, see [Relation queries](#relation-queries).
 
+#### When no matching row may exist
+
+Wrap an `exists` in `not` to allow a row only while no matching row exists. For example, a
+status is readable by everyone unless its owner has opted out, and its owner always reads it:
+
+<Tabs groupId="app-source" items={["schema.ts", "Generated JSON"]} persist>
+<Tab value="schema.ts">
+
+```ts title="schema.ts"
+const { definePermissions, session, exists, anyOf, not } = schema;
+
+export const permissions = definePermissions({
+  statuses: {
+    read: (status) =>
+      anyOf({ owner: session.identity.subject }, not(exists.optOuts({ owner: status.owner }))),
+  },
+  optOuts: {
+    // Only the owner reads their own opt-out.
+    read: { owner: session.identity.subject },
+  },
+});
+```
+
+</Tab>
+<Tab value="Generated JSON">
+
+```json title="jazz.permissions.json"
+{
+  "tables": {
+    "optOuts": {
+      "read": "owner = session.identity.subject"
+    },
+    "statuses": {
+      "read": {
+        "anyOf": ["owner = session.identity.subject", "not exists optOuts(owner = this.owner)"]
+      }
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+The `exists` looks at every row of `optOuts`, including rows the reader can't read: other users
+never see an opt-out row, but it still hides the status from them. Access follows the other
+table live: when an opt-out row is added, the status leaves every other client's results, and
+when it is deleted, the status comes back. `not exists` combines with `allOf` and `anyOf` like
+any other condition, and costs the same index lookup as the `exists` it negates (on
+`optOuts.owner` here; if the table uses `indexOnly`, keep the columns the `exists` matches on).
+
+In an `insert` or `update` rule, a write the same transaction makes counts: a transaction that
+inserts a row the rule's `not exists` looks for is refused. Its deletes don't count yet: a write
+that is allowed only because the same transaction deletes the matching row is refused, and passes
+once that delete has committed.
+
 <Accordions type="single">
 <Accordion title="Recursive inheritance">
 

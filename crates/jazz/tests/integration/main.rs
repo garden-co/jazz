@@ -171,6 +171,8 @@ mod maybe_conflicting;
 mod mirrored_lens_defaults;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
+#[path = "../negated_exists_policies.rs"]
+mod negated_exists_policies;
 #[path = "../nested_exists_outer_row.rs"]
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
