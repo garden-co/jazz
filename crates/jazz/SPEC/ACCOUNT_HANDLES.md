@@ -291,15 +291,20 @@ Copied handles and SYSTEM identity objects confer no authority. Ordinary JWT
 registration, login, linking, and token extraction cannot mint or use backend
 handles. Logout fences late admissions and invalidates all issued handles.
 
-The backend's `db` already carries backend authority. `jazz.forReqUser(request)`
-asks the app's `authenticate` who the request's user is, resolves (or creates)
-that user's account through the core registry, and creates an immutable policy
-scope; the backend does not verify external JWTs itself (an app can use
+A backend client of the app's Jazz (`jazz.createClient()`) carries
+backend authority in its `db`. `jazz.sessionFor(request)` asks the app's
+`authenticate` who the request's user is and resolves that user's account
+through the core registry; `client.forUser(session)` creates an immutable
+policy scope for it; the backend does not verify external JWTs itself (an app can use
 `fromJWT` as its `authenticate`). External JWT claims cannot choose an account.
 It creates no separate runtime and does not change the backend's selected
 account. These operations do not switch the shared owner to serve concurrent
-requests. `jazz.withAttribution(request)` retains backend permissions with that
-user's authorship. Raw session objects and
+requests. `await client.withAttribution(session)` retains backend permissions with
+that user's authorship. A trusted remote client can use the same original
+request session in the process that verified it. The app ID returned on
+backend admission must match the session's app. A separate process can
+resolve an external user ID or an account ID for attribution through the
+same trusted lookup as `forUser`. Raw session objects and
 arbitrary issuer/subject arguments are not public impersonation capabilities.
 
 Backend selection follows the same detach, sync, shutdown, retry and logout

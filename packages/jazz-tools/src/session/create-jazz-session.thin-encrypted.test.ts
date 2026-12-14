@@ -65,6 +65,13 @@ afterEach(async () => {
 const serve = () => serveThinTestApp(app, permissions, cleanups);
 type Host = Awaited<ReturnType<typeof serve>>;
 
+/** The keyless backend's own database: a client of `host`'s Jazz, closed before it. */
+async function backendDb(host: Host) {
+  const client = await host.jazz.createClient();
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client.db;
+}
+
 /**
  * Hold the sync connections `host` is asked for from now on until `release()`:
  * a client that connects meanwhile syncs nothing, not even the catalogue.
@@ -306,7 +313,9 @@ describe("a thin session of an app with encrypted columns", () => {
       .wait({ tier: "global" });
     expect(disabledGate.calls).toBe(0);
     expect(isThinDb(other)).toBe(true);
-    expect(await host.jazz.db.encryption.members.list(app.projects, otherProject.id)).toEqual([]);
+    expect(
+      await (await backendDb(host)).encryption.members.list(app.projects, otherProject.id),
+    ).toEqual([]);
   }, 90_000);
 
   it("keeps an opted-out streamed space insert thin, without a creator member", async () => {
@@ -327,7 +336,9 @@ describe("a thin session of an app with encrypted columns", () => {
     );
     await streamed.wait({ tier: "global" });
     expect(isThinDb(thin)).toBe(true);
-    expect(await host.jazz.db.encryption.members.list(app.projects, streamed.value.id)).toEqual([]);
+    expect(
+      await (await backendDb(host)).encryption.members.list(app.projects, streamed.value.id),
+    ).toEqual([]);
 
     // Without the opt-out, creating the space needs the local-first client.
     const refused = await settled(

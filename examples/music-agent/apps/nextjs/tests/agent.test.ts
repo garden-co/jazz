@@ -24,8 +24,8 @@ afterAll(async () => {
   await server?.stop();
 });
 
-// A second server process: its own backend client, which sees the first
-// one's writes only through the Jazz server.
+// A second server process: its own Jazz and backend client, which see the
+// first one's writes only through the Jazz server.
 let second: Db | undefined;
 let secondSession: { close(): Promise<void> } | undefined;
 async function secondBackend(): Promise<Db> {
@@ -36,8 +36,14 @@ async function secondBackend(): Promise<Db> {
     permissions,
     store: remote({ url: server.url, appId: server.appId, secret: server.adminSecret }),
   });
-  secondSession = jazz;
-  second = jazz.db;
+  const client = await jazz.createClient();
+  secondSession = {
+    async close() {
+      await client.close();
+      await jazz.close();
+    },
+  };
+  second = client.db;
   return second;
 }
 

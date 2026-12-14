@@ -259,14 +259,14 @@ describe("the server holds no plaintext of an encrypted column", () => {
 
     const backendApp = keyless(app);
     const messages = await until(async () => {
-      const rows = await host.jazz.db.all(backendApp.messages);
+      const rows = await host.db.all(backendApp.messages);
       return rows.length > 0 ? rows : undefined;
     }, "the backend to see the message");
     expect(messages[0]!.attachmentType).toBe("application/pdf");
     expect(messages[0]).not.toHaveProperty("text");
     expect(messages[0]).not.toHaveProperty("attachmentName");
     const markers = await until(async () => {
-      const rows = await host.jazz.db.all(backendApp.readMarkers);
+      const rows = await host.db.all(backendApp.readMarkers);
       return rows.length > 0 ? rows : undefined;
     }, "the backend to see the marker");
     expect(markers[0]!.reader).toBe(alice.account);

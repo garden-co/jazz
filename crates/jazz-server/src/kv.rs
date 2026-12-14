@@ -28,6 +28,10 @@ pub(crate) type KvResult<T> = Result<T, String>;
 pub(crate) trait CommittedReader: Send + Sync {
     fn close(&self);
     fn catalogue(&self) -> Result<jazz::catalogue::CatalogueRows, Error>;
+    fn resolve_for_backend(
+        &self,
+        principal: &Principal,
+    ) -> Result<Result<Assignment, RegistryError>, Error>;
     fn login(&self, principal: &Principal) -> Result<Result<Assignment, RegistryError>, Error>;
     fn sessions_revoked_before(
         &self,
@@ -59,6 +63,16 @@ impl<C: jazz::storage::SqlConnection + Send> CommittedReader for HostReader<C> {
     }
     fn catalogue(&self) -> Result<jazz::catalogue::CatalogueRows, Error> {
         HostReader::catalogue(self)
+    }
+    fn resolve_for_backend(
+        &self,
+        principal: &Principal,
+    ) -> Result<Result<Assignment, RegistryError>, Error> {
+        self.sql(|s| {
+            Ok(jazz::db::block_on(accounts::resolve_for_backend(
+                s, principal,
+            )))
+        })
     }
     fn login(&self, principal: &Principal) -> Result<Result<Assignment, RegistryError>, Error> {
         self.sql(|s| Ok(jazz::db::block_on(accounts::login(s, principal))))

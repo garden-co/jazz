@@ -5,7 +5,9 @@ export {
   type BackendClientCloseOptions,
   type BackendClientSession,
   type JazzClientConfig,
+  type HostedClientConfig,
   type JazzClient,
+  type UserContext,
 } from "./create-jazz-session.js";
 export {
   type BackendQuerySchemaSource,
@@ -34,7 +36,6 @@ export {
   type JazzUser,
   type DeviceAccountsAnswer,
   type DeviceAccountsOption,
-  type ForUserOptions,
   type HistoryTruncation,
   type RowErasure,
   acceptDeviceAccounts,

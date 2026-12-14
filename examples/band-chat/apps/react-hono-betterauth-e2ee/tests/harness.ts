@@ -15,8 +15,15 @@ export function cleanUp(): Promise<void> {
   return cleanUpTestApp(cleanups);
 }
 
-export function serve() {
-  return serveEncryptedTestApp({ app, permissions }, cleanups);
+/**
+ * The backend, and its `db`: a client of it with backend authority, which
+ * reads what BandChat's keyless server reads. Cleaned up before the backend.
+ */
+export async function serve() {
+  const host = await serveEncryptedTestApp({ app, permissions }, cleanups);
+  const client = await host.jazz.createClient();
+  cleanups.push(() => client.close());
+  return { ...host, db: client.db };
 }
 
 type Host = Awaited<ReturnType<typeof serve>>;

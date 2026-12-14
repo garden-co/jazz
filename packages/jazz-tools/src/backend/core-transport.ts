@@ -139,8 +139,9 @@ export async function bindingCredential(binding: CoreBinding): Promise<string> {
 }
 
 export function bindingTransport(binding: CoreBinding): CoreTransport {
-  const stub = coreStub(binding);
-  return workerdTransport((input, init) => stub.fetch(input, init));
+  // A stub per call: in a Worker, every request is its own, and a stub one
+  // request got must not carry another's I/O.
+  return workerdTransport((input, init) => coreStub(binding).fetch(input, init));
 }
 
 /** Workerd opens authenticated sockets with a fetch upgrade. */

@@ -9,6 +9,7 @@ import { startLocalJazzServer } from "../dev/dev-server.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { testApp, testPermissions } from "../testing/index.js";
 import {
+  acceptDeviceAccounts,
   createJazz,
   createJazzClient,
   isNoJazzAccountError,
@@ -121,6 +122,13 @@ async function appWith(backendClients: Parameters<typeof createJazz>[0]["backend
   return { appId: jazz.appId, jazz, origin: await serve(jazz) };
 }
 
+/** The database of a client of `jazz` in this process (backend authority), closed after the test. */
+async function backendDb(jazz: Jazz) {
+  const client = await jazz.createClient();
+  cleanups.push(() => client.close());
+  return client.db;
+}
+
 const signIn = (origin: string, appId: string, headers: Record<string, string>) =>
   fetch(`${origin}/jazz/apps/${appId}/accounts/backend-sign-in`, { method: "POST", headers });
 
@@ -228,9 +236,9 @@ describe("scoped backend clients", () => {
     const row = await client!.db
       .insert(app.todos, { title: "from the worker", owner: account })
       .wait({ tier: "global" });
-    expect((await jazz.db.all(app.todos.where({ id: row.id }))).map((t) => t.title)).toEqual([
-      "from the worker",
-    ]);
+    expect(
+      (await (await backendDb(jazz)).all(app.todos.where({ id: row.id }))).map((t) => t.title),
+    ).toEqual(["from the worker"]);
     // Its permissions are the user's: a row for someone else is refused.
     await expect(
       client!.db
@@ -284,9 +292,9 @@ describe("trusted backend clients", () => {
     const row = await client!.db
       .insert(app.todos, { title: "from ops", owner })
       .wait({ tier: "global" });
-    const [written] = await jazz.db.all(
-      app.todos.where({ id: row.id }).select("owner", "$createdBy"),
-    );
+    const [written] = await (
+      await backendDb(jazz)
+    ).all(app.todos.where({ id: row.id }).select("owner", "$createdBy"));
     expect(written?.owner).toBe(owner);
     // Its writes are the system's, never a user's.
     expect(written?.$createdBy).toMatchObject({
@@ -385,13 +393,13 @@ describe("trusted backend clients", () => {
     });
     cleanups.push(() => session.close());
     const { client } = session.getSnapshot();
-    const asAlice = await client!.forUser("alice");
+    const asAlice = await client!.forUser({ userId: "alice" });
     const row = await asAlice
       .insert(app.todos, { title: "as alice", owner: alice! })
       .wait({ tier: "global" });
-    const [written] = await jazz.db.all(
-      app.todos.where({ id: row.id }).select("title", "$createdBy"),
-    );
+    const [written] = await (
+      await backendDb(jazz)
+    ).all(app.todos.where({ id: row.id }).select("title", "$createdBy"));
     expect(written?.$createdBy).toMatchObject({ account: alice });
     await expect(
       asAlice
@@ -413,6 +421,62 @@ describe("trusted backend clients", () => {
       bare.addEventListener("close", (event) => resolve(event.code)),
     );
     expect(code).toBe(1008);
+  });
+
+  it("uses the same verified sessions and attribution locally and over HTTP", async () => {
+    const { jazz, appId, origin } = await appWith([
+      trustWorkload({ issuer, audience: AUDIENCE, claims: { sub: "ops" }, as: "backend" }),
+    ]);
+    await jazz.createAccountFor("alice");
+    const session = await createJazzClient({
+      appId,
+      app,
+      permissions,
+      serverUrl: `${origin}/jazz`,
+      driver: { type: "memory" },
+      credential: () => sign({ sub: "ops" }),
+    });
+    cleanups.push(() => session.close());
+    const alice = await jazz.sessionFor(
+      new Request("http://app/x", { headers: { "x-test-user": "alice" } }),
+    );
+    expect(alice).toMatchObject({ identity: { subject: "alice" }, authMode: "external" });
+    const local = await jazz.createClient();
+    cleanups.push(() => local.close());
+    const other = await appWith([]);
+    await other.jazz.createAccountFor("alice");
+    const foreign = await other.jazz.sessionFor(
+      new Request("http://app/x", { headers: { "x-test-user": "alice" } }),
+    );
+    for (const client of [local, session]) {
+      const scoped = await client.forUser(alice!);
+      await expect(
+        scoped.insert(app.todos, { title: "denied", owner: randomUUID() }).wait({ tier: "global" }),
+      ).rejects.toThrow();
+      await expect(client.forUser(foreign!)).rejects.toThrow(/different Jazz app/);
+      await expect(client.withAttribution(foreign!)).rejects.toThrow(/different Jazz app/);
+      await expect(client.forUser({ ...alice! })).rejects.toThrow(/pass a session/);
+      await expect(client.withAttribution({ userId: "unknown" })).rejects.toMatchObject({
+        code: "no_account",
+      });
+      await expect(client.withAttribution({ accountId: randomUUID() })).rejects.toMatchObject({
+        code: "no_account",
+      });
+      for (const writer of [
+        await client.withAttribution(alice!),
+        await client.withAttribution({ userId: "alice" }),
+        await client.withAttribution({ userId: "alice", claims: { role: "editor" } }),
+      ]) {
+        const row = await writer
+          .insert(app.todos, { title: "attributed", owner: randomUUID() })
+          .wait({ tier: "global" });
+        const [written] = await local.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+        expect(written?.$createdBy).toEqual({
+          account: alice!.user,
+          identity: { issuer: "jazz:backend", subject: "alice" },
+        });
+      }
+    }
   });
 
   it("acts for users only with the permissions the main backend publishes (jazz#5808)", async () => {
@@ -441,20 +505,116 @@ describe("trusted backend clients", () => {
     };
     // The same jazz.permissions.json: the bundles agree.
     const current = await open(permissionsFile);
-    await expect(current.forUser("alice")).resolves.toBeDefined();
+    await expect(current.forUser({ userId: "alice" })).resolves.toBeDefined();
     // A laxer copy would widen what alice's reads return: refused, naming both bundles.
     const lax = await open({
       format: 1,
       tables: { todos: { read: "true", insert: "owner = session.user" } },
     });
-    const refusal = await lax.forUser("alice").catch((error: unknown) => error);
+    const refusal = await lax.forUser({ userId: "alice" }).catch((error: unknown) => error);
     expect(refusal).toMatchObject({ code: "bundle_mismatch" });
     expect((refusal as Error).message).toMatch(
       /^forUser: this client's permissions \(bundle [0-9a-f]+\) are not the ones the main backend publishes \(bundle [0-9a-f]+\)/,
     );
+    await expect(lax.withAttribution({ userId: "alice" })).rejects.toMatchObject({
+      code: "bundle_mismatch",
+    });
+    await expect(lax.forUser({ accountId: randomUUID() })).rejects.toMatchObject({
+      code: "bundle_mismatch",
+    });
     // The client itself still syncs with backend authority.
     await expect(lax.db.all(app.todos)).resolves.toBeDefined();
   });
+
+  it("acts for a device account locally and remotely after the device disconnects", async () => {
+    const jazz = await createJazz({
+      app,
+      permissions: permissionsFile,
+      store: memory(),
+      authenticate: acceptDeviceAccounts,
+      backendClients: [
+        trustWorkload({ issuer, audience: AUDIENCE, claims: { sub: "ops" }, as: "backend" }),
+      ],
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const origin = await serve(jazz);
+    const config = {
+      app,
+      permissions,
+      serverUrl: `${origin}/jazz`,
+      driver: { type: "memory" as const },
+    };
+    const device = await createJazzClient({ ...config, initial: "device" });
+    const guest = device.getSnapshot().client!;
+    const account = guest.session!.user!;
+    const deviceIdentity = guest.session!.identity;
+    const deviceSession = await jazz.sessionFor(
+      new Request(origin, {
+        headers: { authorization: `Bearer ${guest.db.getDeviceAccountProof()}` },
+      }),
+      { deviceAccounts: true },
+    );
+    expect(deviceSession?.authMode).toBe("device-account");
+    try {
+      await guest.db
+        .insert(app.todos, { title: "device", owner: account })
+        .wait({ tier: "global" });
+    } finally {
+      await device.close();
+    }
+    const local = await jazz.createClient();
+    cleanups.push(() => local.close());
+    const other = await jazz.createAccountFor("alice");
+    await local.db.insert(app.todos, { title: "private", owner: other }).wait({ tier: "global" });
+    const remote = await createJazzClient({
+      ...config,
+      appId: jazz.appId,
+      credential: () => sign({ sub: "ops" }),
+    });
+    cleanups.push(() => remote.close());
+    for (const actor of [local, remote]) {
+      await expect(actor.forUser({ accountId: randomUUID() })).rejects.toMatchObject({
+        code: "no_account",
+      });
+      await expect(actor.forUser({ accountId: other })).resolves.toBeDefined();
+      for (const attributed of [
+        await actor.forUser(deviceSession!),
+        await actor.withAttribution(deviceSession!),
+      ]) {
+        const deviceRow = await attributed
+          .insert(app.todos, { title: "verified", owner: account })
+          .wait({ tier: "global" });
+        const [written] = await local.db.all(
+          app.todos.where({ id: deviceRow.id }).select("$createdBy"),
+        );
+        expect(written?.$createdBy).toEqual({ account, identity: deviceIdentity });
+      }
+      const writer = await actor.withAttribution({ accountId: account });
+      const onBehalf = await writer
+        .insert(app.todos, { title: "delegated", owner: other })
+        .wait({ tier: "global" });
+      const [stamp] = await local.db.all(app.todos.where({ id: onBehalf.id }).select("$createdBy"));
+      expect(stamp?.$createdBy).toEqual({
+        account,
+        identity: { issuer: "jazz:impersonation", subject: account },
+      });
+      const db = await actor.forUser({ accountId: account });
+      const visible = await db.all(app.todos);
+      expect(visible.map((row) => row.title)).toContain("device");
+      expect(visible.map((row) => row.title)).not.toContain("private");
+      const row = await db
+        .insert(app.todos, { title: "delegated", owner: account })
+        .wait({ tier: "global" });
+      const [written] = await local.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+      expect(written?.$createdBy).toEqual({
+        account,
+        identity: { issuer: "jazz:impersonation", subject: account },
+      });
+      await expect(
+        db.insert(app.todos, { title: "denied", owner: other }).wait({ tier: "global" }),
+      ).rejects.toThrow();
+    }
+  }, 60000);
 
   it("acts for a user with no account only once one is created", async () => {
     const { jazz, appId, origin } = await appWith([
@@ -470,7 +630,7 @@ describe("trusted backend clients", () => {
     });
     cleanups.push(() => session.close());
     const { client } = session.getSnapshot();
-    const refusal = await client!.forUser("bob").catch((error: unknown) => error);
+    const refusal = await client!.forUser({ userId: "bob" }).catch((error: unknown) => error);
     expect(isNoJazzAccountError(refusal)).toBe(true);
     expect((refusal as Error).message).toMatch(/^forUser: user "bob" has no Jazz account yet/);
     // The lookup made none.
@@ -478,16 +638,18 @@ describe("trusted backend clients", () => {
       await jazz.accountFor(new Request("http://app/x", { headers: { "x-test-user": "bob" } })),
     ).toBeNull();
     const bob = await jazz.createAccountFor("bob");
-    const asBob = await client!.forUser("bob");
+    const asBob = await client!.forUser({ userId: "bob" });
     const row = await asBob
       .insert(app.todos, { title: "as bob", owner: bob })
       .wait({ tier: "global" });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+    const [written] = await (
+      await backendDb(jazz)
+    ).all(app.todos.where({ id: row.id }).select("$createdBy"));
     expect(written?.$createdBy).toMatchObject({
       account: bob,
       identity: { issuer: "jazz:backend", subject: "bob" },
     });
-    await expect(client!.forUser("")).rejects.toThrow(/pass the user's id/);
+    await expect(client!.forUser({ userId: "" })).rejects.toThrow(/pass the user's id/);
   });
 
   it("gives a user's session to its trusted machines only", async () => {
@@ -533,7 +695,25 @@ describe("trusted backend clients", () => {
       credential: () => sign({ sub: "worker" }),
     });
     cleanups.push(() => worker.close());
-    await expect(worker.getSnapshot().client!.forUser("alice")).rejects.toThrow(
+    await expect(worker.getSnapshot().client!.forUser({ accountId: randomUUID() })).rejects.toThrow(
+      /only on a trusted backend client/,
+    );
+    expect(
+      (
+        await fetch(url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await sign({ sub: "worker" })}` },
+          body: JSON.stringify({ accountId: await jazz.createAccountFor("alice") }),
+        })
+      ).status,
+    ).toBe(401);
+    await expect(worker.withAttribution({ userId: "alice" })).rejects.toThrow(
+      /only on a trusted backend client/,
+    );
+    await expect(worker.withAttribution({ accountId: randomUUID() })).rejects.toThrow(
+      /only on a trusted backend client/,
+    );
+    await expect(worker.getSnapshot().client!.forUser({ userId: "alice" })).rejects.toThrow(
       /only on a trusted backend client/,
     );
   });
@@ -579,7 +759,7 @@ describe("trusted backend clients", () => {
       credential: () => sign({ sub: "ops" }),
     });
     cleanups.push(() => session.close());
-    await expect(session.getSnapshot().client!.forUser("alice")).rejects.toMatchObject({
+    await expect(session.getSnapshot().client!.forUser({ userId: "alice" })).rejects.toMatchObject({
       status: 403,
       message: expect.stringMatching(/identity_not_authorized/),
     });
@@ -633,7 +813,7 @@ describe("a backend client's close()", () => {
     // A script's import: writes, none waited for, then close() and exit.
     for (let i = 0; i < 200; i++) client!.db.insert(app.todos, { title: `row ${i}`, owner });
     await session.close();
-    expect(await jazz.db.all(app.todos.where({ owner }))).toHaveLength(200);
+    expect(await (await backendDb(jazz)).all(app.todos.where({ owner }))).toHaveLength(200);
   }, 60_000);
 
   it("closes a guest the backend refused, saying the writes it couldn't upload are lost", async () => {

@@ -2,7 +2,7 @@ import { app } from "@/jazz.generated";
 import { agentLabel } from "@/src/agent/config";
 import { queueAssistantTurn, runTurn } from "@/src/agent/runner";
 import { auth } from "@/src/lib/auth";
-import { backendJazzClient } from "@/src/lib/backend-jazz-client";
+import { backendJazz, backendJazzClient } from "@/src/lib/backend-jazz-client";
 import { errorResponse, requireTurn, userDb } from "./access";
 import { bootstrapWorkspace } from "./bootstrap";
 
@@ -29,7 +29,7 @@ export function config(): Response {
 export async function bootstrap(request: Request): Promise<Response> {
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session?.user) return Response.json({ error: "sign in required" }, { status: 401 });
-  const account = await (await backendJazzClient()).accountFor(request);
+  const account = await (await backendJazz()).accountFor(request);
   if (!account) return Response.json({ error: "account required" }, { status: 401 });
   const firstReply = await bootstrapWorkspace(account, session.user.id, session.user.name);
   if (firstReply) inBackground(firstReply);

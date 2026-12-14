@@ -34,6 +34,15 @@ impl StoredAccountRegistry {
         Ok(Self { storage })
     }
 
+    pub(crate) fn resolve_for_backend(
+        &self,
+        principal: &Principal,
+    ) -> Result<Assignment, RegistryError> {
+        self.storage
+            .read(|reader| reader.resolve_for_backend(principal))
+            .map_err(unavailable)?
+    }
+
     /// Resolve current admission from committed state.
     pub(crate) fn login(&mut self, principal: &Principal) -> Result<Assignment, RegistryError> {
         self.storage

@@ -7,8 +7,9 @@ import { createJazz, keyless, memory } from "./index.js";
 
 it("adds, lists and removes members on a backend without keys", async () => {
   const jazz = await createJazz({ app, permissions, store: memory() }).ready();
+  const client = await jazz.createClient();
   try {
-    const { db } = jazz;
+    const { db } = client;
     const accountId = crypto.randomUUID();
     const otherAccountId = crypto.randomUUID();
     const project = await db
@@ -38,6 +39,7 @@ it("adds, lists and removes members on a backend without keys", async () => {
     expect(() => db.encryption.recovery.create()).toThrow(EncryptionError);
     expect(() => db.encryption.onReport(() => {})).toThrow(EncryptionError);
   } finally {
+    await client.close();
     await jazz.close();
   }
 });
