@@ -175,6 +175,8 @@ mod nested_relation_reuse;
 mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
 mod order_by_unselected_column;
+#[path = "../ordered_window_through_cut.rs"]
+mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
 #[path = "../pending_commit_reopen.rs"]
