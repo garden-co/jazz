@@ -929,6 +929,9 @@ impl LinkKeeper {
         }
         // Status readers (`JazzClient::status_changes`) re-read it.
         if changed {
+            // Before anything reads the new status: a write that follows it
+            // must not wait for the next tick to be online or offline.
+            shared.tell_encryption_link();
             shared.progress.send_modify(|generation| *generation += 1);
         }
     }
@@ -4140,6 +4143,135 @@ mod tests {
 
     fn note(title: &str) -> HashMap<String, Value> {
         HashMap::from([("title".to_owned(), Value::Text(title.to_owned()))])
+    }
+
+    /// An encryption runtime that only records what it is told of the link.
+    #[cfg(feature = "e2ee-client")]
+    mod link_notices {
+        use super::*;
+        use crate::e2ee::{
+            E2eeDeclarations, E2eeHooks, EncryptionSettings, OpenOutcome, QueryPlan, ReadSite,
+            SealError, StreamSealer, StreamTarget, WriteCells,
+        };
+
+        struct PlainHooks(E2eeDeclarations);
+
+        impl E2eeHooks for PlainHooks {
+            fn declarations(&self) -> &E2eeDeclarations {
+                &self.0
+            }
+            fn seal_write(&self, _: &mut WriteCells<'_>) -> std::result::Result<(), SealError> {
+                Ok(())
+            }
+            fn open_rows(
+                &self,
+                _: &ReadSite<'_>,
+                _: &mut Vec<crate::db::CurrentRow>,
+            ) -> std::result::Result<OpenOutcome, CoreError> {
+                Ok(OpenOutcome::default())
+            }
+            fn plan_query(&self, _: &Query) -> std::result::Result<QueryPlan, CoreError> {
+                Ok(QueryPlan::Plain)
+            }
+            fn seal_stream(
+                &self,
+                _: &StreamTarget<'_>,
+            ) -> std::result::Result<Box<dyn StreamSealer>, SealError> {
+                Err(SealError::Refused(CoreError::new(
+                    crate::db::ErrorCode::Query,
+                    "no streams",
+                )))
+            }
+        }
+
+        struct Heard(Rc<RefCell<Vec<bool>>>);
+
+        impl EncryptionRuntime for Heard {
+            fn after_tick(&self) {}
+            fn begin_streaming_upload<'a>(
+                &self,
+                begin: &'a mut dyn FnMut() -> futures::future::LocalBoxFuture<
+                    'a,
+                    Result<crate::db::StreamingValueUpload>,
+                >,
+                _ended: futures::future::LocalBoxFuture<'a, ()>,
+            ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>
+            {
+                begin()
+            }
+            fn link_changed(&self, online: bool) {
+                self.0.borrow_mut().push(online);
+            }
+            fn stop(&self) {}
+        }
+
+        /// A client whose runtime records what it hears, over `connector`.
+        async fn hearing(
+            connector: Arc<ScriptedConnector>,
+        ) -> (JazzClient, Rc<RefCell<Vec<bool>>>) {
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            let context = notes_context();
+            let declarations = E2eeDeclarations {
+                app_id: context.app_id,
+                environment: "test".to_owned(),
+                settings: EncryptionSettings::default(),
+                tables: BTreeMap::new(),
+            };
+            let runtime = Rc::clone(&heard);
+            let encryption = ClientEncryption {
+                hooks: Rc::new(PlainHooks(declarations)),
+                start: Some(Box::new(move |_, _| {
+                    Rc::new(Heard(runtime)) as Rc<dyn EncryptionRuntime>
+                })),
+                add_creator_as_member: false,
+            };
+            let client = JazzClient::connect_with(context, Some(connector), None, Some(encryption))
+                .await
+                .expect("open succeeds");
+            (client, heard)
+        }
+
+        /// The link going live as the keeper reports it: `publish` with the
+        /// status of an admitted attempt.
+        fn publish_live(shared: &Shared) {
+            let mut keeper = LinkKeeper::new(false);
+            let attempt = keeper
+                .actions
+                .iter()
+                .find_map(|action| match action {
+                    LinkAction::Connect { attempt, .. } => Some(*attempt),
+                    _ => None,
+                })
+                .expect("a configured server is connected to");
+            keeper.handle(LinkInput::Admitted(attempt));
+            keeper.publish(shared);
+        }
+
+        /// A link that comes back is told when its status is published, not
+        /// at the next tick: a write between the two is an online write, and
+        /// checks its space again after the reconnect. All synchronous here,
+        /// so no tick runs between the steps.
+        #[tokio::test]
+        async fn a_link_back_live_is_told_when_its_status_is_published() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (_hold, first) = oneshot::channel::<Outcome>();
+                    let (connector, _) = scripted(vec![first]);
+                    let (client, heard) = hearing(connector).await;
+                    // Startup, the first attempt connecting: nothing told.
+                    assert_eq!(*heard.borrow(), Vec::<bool>::new());
+                    publish_live(&client.shared);
+                    // Live for the first time: as the runtime took it already.
+                    assert_eq!(*heard.borrow(), Vec::<bool>::new());
+
+                    client.disconnect();
+                    assert_eq!(*heard.borrow(), [false]);
+                    client.shared.upstream_paused.send_replace(false);
+                    publish_live(&client.shared);
+                    assert_eq!(*heard.borrow(), [false, true]);
+                })
+                .await;
+        }
     }
 
     /// Re-read the link's status on each change until `ready` holds.
