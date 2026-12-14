@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
  * Cross-release smoke for E2EE delivery compaction: a released jazz-tools
- * (2.0.0-beta.6 by default, installed from npm) shares an encrypted space
+ * (2.0.0-beta.9 by default, installed from npm) shares an encrypted space
  * with the candidate's client and backend after the app moves to system
  * policies 2.
  *
  *   node dev/release-acceptance/e2ee-compaction-mixed.mjs
- *     [--old <version>]        released jazz-tools to install (2.0.0-beta.6)
+ *     [--old <version>]        released jazz-tools to install (2.0.0-beta.9)
  *     [--old-project <dir>]    reuse a project that installs it
  *     [--new-project <dir>]    a project that installs the candidate's
  *                              packages (default: this checkout's
@@ -81,7 +81,7 @@ const option = (name, fallback) => {
   const at = args.indexOf(name);
   return at >= 0 ? args[at + 1] : fallback;
 };
-const oldVersion = option("--old", "2.0.0-beta.6");
+const oldVersion = option("--old", "2.0.0-beta.9");
 const direction = option("--direction", "both");
 if (!["both", "candidate-server", "released-server"].includes(direction))
   throw new Error(

@@ -193,7 +193,7 @@ matching edits to `mixed-version.mjs` and `mixed-version-client.mjs`.
 `e2ee-compaction-mixed.mjs` checks that clients of a released version keep
 working in an encrypted app whose backend moved to system policies 2, where
 newer clients delete superseded key deliveries. It installs the released
-`jazz-tools` from npm (`--old`, default `2.0.0-beta.6`) and uses this
+`jazz-tools` from npm (`--old`, default `2.0.0-beta.9`) and uses this
 checkout's `packages/jazz-tools` as the candidate, so build it first:
 
 ```sh
