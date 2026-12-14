@@ -101,6 +101,12 @@ pub enum Report {
     /// rotation that moves its key to them (protocol §2.13): the account
     /// carries on with classical keys, and this runtime does not try again.
     PostQuantumKeysRefused { reason: String },
+    /// The core's stage asks this account to move its key to post-quantum
+    /// keys (protocol §2.13), but the app's system policies `version` does
+    /// not allow the `rotate-keys` rotation that moves it: the app must move
+    /// to system policies `required` or later. Nothing is written; the
+    /// account keeps its classical key until then.
+    PostQuantumRotationNeedsSystemPolicies { version: u32, required: u32 },
     /// The post-quantum key that counts for this device or one of this
     /// account's recovery roots (protocol §2.13) is not the one it
     /// derives: it publishes nothing more for that mechanism, and while

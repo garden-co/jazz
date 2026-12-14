@@ -195,6 +195,14 @@ export type EncryptionReport =
    */
   | { type: "post-quantum-keys-refused"; reason: string }
   /**
+   * The core's `encryption.classicalKeys` setting asks this account to move
+   * its key to a post-quantum key, but the app's system policies `version`
+   * doesn't allow that rotation: the app must move to `required` or later
+   * (`jazz-tools migrations create`). Nothing is written, and the account
+   * keeps its classical key until then.
+   */
+  | { type: "post-quantum-rotation-needs-system-policies"; version: number; required: number }
+  /**
    * The post-quantum key of `mechanism` that counts for this device or one of
    * this account's recovery roots is not the one it derives. It publishes no
    * other key for that mechanism, and while its post-quantum signing key

@@ -465,6 +465,70 @@ fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
     assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
 }
 
+/// Contract: on an app on system policies 1, the first release's, whose
+/// rules allow no `rotate-keys` successor, a stricter stage moves nothing:
+/// the client writes no successor, reports once that the app must move to
+/// system policies 2, and keeps the device's post-quantum keys published.
+/// The core refuses nothing, since nothing is sent. On version 2 the same
+/// account moves ([`the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage`]).
+///
+/// ```text
+/// laptop (policies 1) ──bootstrap──► root epoch, X25519 account key
+/// core ──stage: unpublished-only──► laptop: no successor,
+///      report post-quantum-rotation-needs-system-policies (1 → 2)
+/// ```
+#[test]
+fn on_system_policies_1_the_account_reports_that_its_key_cannot_move() {
+    use jazz_e2ee_client::Report;
+
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xb5);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    let reports = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = reports.clone();
+    laptop
+        .client
+        .on_report(move |report| seen.borrow_mut().push(report.clone()));
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
+
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+    pump(&server, &laptop.db);
+    for _ in 0..2 {
+        assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+        laptop.client.flush_reports();
+    }
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
+    assert!(laptop.published(&laptop.id()), "its device keys still count");
+    let reports = reports.borrow();
+    let needs: Vec<_> = reports
+        .iter()
+        .filter(|report| matches!(report, Report::PostQuantumRotationNeedsSystemPolicies { .. }))
+        .collect();
+    assert_eq!(
+        needs,
+        [&Report::PostQuantumRotationNeedsSystemPolicies {
+            version: 1,
+            required: 2,
+        }],
+        "reported once"
+    );
+    assert!(
+        !reports
+            .iter()
+            .any(|report| matches!(report, Report::PostQuantumKeysRefused { .. })),
+        "{reports:?}"
+    );
+}
+
 /// Contract: a core that predates the stage (its link did not negotiate
 /// it) reads as `accept`, and gets no `rotate-keys` successor: its policy
 /// may predate the action.

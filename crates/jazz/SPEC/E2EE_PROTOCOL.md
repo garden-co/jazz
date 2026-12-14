@@ -656,7 +656,10 @@ Account and device tables (fixed policies):
   recovery approval's `recoveryRootId` names a recovery root of that account.
   Both successor tables: `accountId = session account`; the signer request
   and the removed device's request belong to that account; the target
-  columns match `action` (§1.2). The server does not check that a retired
+  columns match `action` (§1.2). `action` may be `remove-device` or
+  `retire-recovery-root`, and from system policies version 2 also
+  `rotate-keys` (§2.13): version 1, the first release's, refuses a
+  `rotate-keys` successor. The server does not check that a retired
   recovery root belongs to the account: the target is an ID in a list column,
   which no policy reads. Clients check it on replay (§2.4 step 3: the target
   must be a valid, earlier, unretired recovery root of the account's own
@@ -2207,7 +2210,17 @@ is written under `accept`: older releases do not know the action and would
 stop following the account's chain. A client writes it only when its core
 sent the stage: an older core's derived policy refuses the action (R8);
 derived policies are rebuilt at every deploy, so the app's next deploy
-admits it.
+admits it. And only on an app on system policies version 2 or later, whose
+R8 admits the action: on version 1 the client writes no successor and
+reports once per run that the app must move to version 2
+(`post-quantum-rotation-needs-system-policies`, with the app's version and
+the one required). The account keeps its classical key until the app moves
+and a client runs again; its devices still publish their keys, and accounts
+founded under `refuse` start with an X-Wing key and need no rotation. Under
+`refuse` a frozen device stays in such an account's epoch, and members
+seal no new space key version to a classical account key, so an operator
+moving a version-1 app to a stricter stage should move it to version 2
+first.
 A recovery root publishes its keys in its registration's transaction (§2.9
 "Register", including a device account's start), whose delivery is then
 sealed to the root's X-Wing key: under `refuse` a new root has no other way

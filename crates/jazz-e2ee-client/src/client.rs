@@ -10,7 +10,7 @@ use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
 use jazz::tools::deployment::artifact::system_tables::{
-    LATEST_RELEASED_SYSTEM_POLICIES, UnsupportedSystemPolicies,
+    LATEST_RELEASED_SYSTEM_POLICIES, ROTATE_KEYS_SYSTEM_POLICIES, UnsupportedSystemPolicies,
 };
 use jazz_e2ee::RandomSource;
 use jazz_e2ee::agility::SecretKey;
@@ -105,6 +105,12 @@ impl SystemPolicies {
     /// Whether members may delete a superseded key delivery.
     pub(crate) fn compacts(self) -> bool {
         matches!(self, Self::Compaction)
+    }
+
+    /// Whether an account may write a `rotate-keys` successor, which moves
+    /// its key to post-quantum keys (protocol §2.13).
+    pub(crate) fn rotates_keys(self) -> bool {
+        self.number() >= ROTATE_KEYS_SYSTEM_POLICIES
     }
 }
 
