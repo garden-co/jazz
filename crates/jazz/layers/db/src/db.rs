@@ -210,6 +210,18 @@ impl PreparedQuery {
         }
     }
 
+    /// A query built from parts of this one, already planned: prepared as
+    /// this one was (its schema view and binding), without this one's
+    /// encryption residual, which applies to its own rows. Without it an
+    /// encrypted equality filter matches by token only, so it can admit
+    /// more rows, never fewer.
+    fn derived(&self, query: Query, tag: &str) -> PreparedQuery {
+        PreparedQuery {
+            planned: None,
+            ..self.with_query(query, tag)
+        }
+    }
+
     /// The same query with its `clause`th gather seeded from rows `ids`
     /// instead of its seed filters: what the gather reaches from them.
     fn reseeded(&self, clause: usize, ids: &[[u8; 16]]) -> PreparedQuery {
@@ -14931,7 +14943,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             if let Some(rows) = staged.get(schema.stored_table(&seed.table)?) {
                 let mut seeds = Query::from(seed.table.as_str()).filter(in_rows(rows));
                 seeds.filters.extend(seed.filters.iter().cloned());
-                let seeds = self.db.prepare_query(&seeds)?;
+                let seeds = prepared.derived(seeds, "staged seeds");
                 let seeds = self
                     .overlay_rows(&seeds, identity, prefix, snapshot, base)
                     .await?;
@@ -14940,9 +14952,10 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             // Where the staged step rows hop to, as the overlay has them.
             let steps = match staged.get(schema.stored_table(&via.edge_table)?) {
                 Some(rows) => {
-                    let steps = self.db.prepare_query(
-                        &Query::from(via.edge_table.as_str()).filter(in_rows(rows)),
-                    )?;
+                    let steps = prepared.derived(
+                        Query::from(via.edge_table.as_str()).filter(in_rows(rows)),
+                        "staged steps",
+                    );
                     self.overlay_rows(&steps, identity, prefix, snapshot, base)
                         .await?
                 }

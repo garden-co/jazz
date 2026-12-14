@@ -18,7 +18,7 @@ use std::task::{Context, Poll, Waker};
 use duplex_transport::duplex;
 use jazz::db::{Db, DbConfig, DbIdentity, RemoteLinkHint, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{Gather, Query, col, eq, lit};
+use jazz::query::{Gather, Operand, Query, col, eq, lit, param};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
@@ -84,39 +84,58 @@ fn team_cells(name: &str, parent: Option<RowUuid>) -> BTreeMap<String, Value> {
 }
 
 /// Teams named `seed`, and all their ancestors.
-fn with_ancestors(seed: &str) -> Query {
-    Query::from("teams")
-        .filter(eq(col("name"), lit(seed)))
-        .gather(
-            Gather::from("teams")
-                .where_current("id")
-                .hop_to("parent_id")
-                .max_depth(10),
-        )
+fn with_ancestors(seed: Operand) -> Query {
+    Query::from("teams").filter(eq(col("name"), seed)).gather(
+        Gather::from("teams")
+            .where_current("id")
+            .hop_to("parent_id")
+            .max_depth(10),
+    )
 }
 
 /// Teams named `seed`, and all their descendants.
-fn with_descendants(seed: &str) -> Query {
-    Query::from("teams")
-        .filter(eq(col("name"), lit(seed)))
-        .gather(
-            Gather::from("teams")
-                .where_current("parent_id")
-                .hop_to("id")
-                .max_depth(10),
-        )
+fn with_descendants(seed: Operand) -> Query {
+    Query::from("teams").filter(eq(col("name"), seed)).gather(
+        Gather::from("teams")
+            .where_current("parent_id")
+            .hop_to("id")
+            .max_depth(10),
+    )
 }
 
 /// Teams named `seed`, and every team they reach through `links`.
-fn linked_from(seed: &str) -> Query {
-    Query::from("teams")
-        .filter(eq(col("name"), lit(seed)))
-        .gather(
-            Gather::from("links")
-                .where_current("from_team")
-                .hop_to("to_team")
-                .max_depth(10),
-        )
+fn linked_from(seed: Operand) -> Query {
+    Query::from("teams").filter(eq(col("name"), seed)).gather(
+        Gather::from("links")
+            .where_current("from_team")
+            .hop_to("to_team")
+            .max_depth(10),
+    )
+}
+
+/// How a read names its seed team: in the query text, or as a parameter
+/// bound when it is prepared.
+#[derive(Clone, Copy)]
+enum Seed {
+    Literal,
+    Bound,
+}
+
+/// `query` of the teams named `name`, prepared on `db` as `seed` says.
+fn prepare(
+    db: &Db,
+    query: fn(Operand) -> Query,
+    name: &str,
+    seed: Seed,
+) -> jazz::db::PreparedQuery {
+    match seed {
+        Seed::Literal => db.prepare_query(&query(lit(name))),
+        Seed::Bound => db.prepare_query_bound(
+            &query(param("name")),
+            BTreeMap::from([("name".to_owned(), Value::String(name.to_owned()))]),
+        ),
+    }
+    .unwrap()
 }
 
 fn names(rows: &[jazz::db::CurrentRow]) -> Vec<String> {
@@ -247,7 +266,13 @@ impl Net {
 
     /// In a transaction on `db`, stage team `leaf` under the existing team
     /// `parent`, then read `leaf` with its ancestors.
-    fn stage_leaf_and_read(&self, db: &Db, open: OpenTransactionId, parent: u8) -> Vec<String> {
+    fn stage_leaf_and_read(
+        &self,
+        db: &Db,
+        open: OpenTransactionId,
+        parent: u8,
+        seed: Seed,
+    ) -> Vec<String> {
         self.drive(db.tx_ref(open).insert(
             "teams",
             team_cells("leaf", Some(team_id(parent))),
@@ -257,7 +282,7 @@ impl Net {
             },
         ))
         .unwrap();
-        let query = db.prepare_query(&with_ancestors("leaf")).unwrap();
+        let query = prepare(db, with_ancestors, "leaf", seed);
         names(&self.drive(db.tx_ref(open).all_prepared(&query)).unwrap())
     }
 
@@ -283,13 +308,19 @@ impl Net {
             Default::default(),
         ))
         .unwrap();
-        let query = db.prepare_query(&with_descendants("top")).unwrap();
+        let query = prepare(db, with_descendants, "top", Seed::Literal);
         names(&self.drive(db.tx_ref(open).all_prepared(&query)).unwrap())
     }
 
     /// In a transaction on `db`, rename the existing team `n` to `leaf`,
     /// then read `leaf` with the teams it links to.
-    fn stage_rename_and_read(&self, db: &Db, open: OpenTransactionId, n: u8) -> Vec<String> {
+    fn stage_rename_and_read(
+        &self,
+        db: &Db,
+        open: OpenTransactionId,
+        n: u8,
+        seed: Seed,
+    ) -> Vec<String> {
         let row = db
             .prepare_query(&Query::from("teams").filter(eq(col("id"), lit(team_id(n).0))))
             .unwrap();
@@ -301,7 +332,7 @@ impl Net {
             Default::default(),
         ))
         .unwrap();
-        let query = db.prepare_query(&linked_from("leaf")).unwrap();
+        let query = prepare(db, linked_from, "leaf", seed);
         names(&self.drive(db.tx_ref(open).all_prepared(&query)).unwrap())
     }
 
@@ -321,14 +352,14 @@ impl Net {
 /// core: root ◄── x ─────── snapshot ─────────────────────────────────────
 /// alice:          begin ── stage leaf→x ── read leaf+ancestors ⇒ {leaf, x, root}
 /// ```
-fn reads_an_unlisted_ancestor_through_a_staged_row(alice: impl Fn(&Net) -> &Db) {
+fn reads_an_unlisted_ancestor_through_a_staged_row(alice: impl Fn(&Net) -> &Db, seed: Seed) {
     let net = Net::new();
     net.seed_team(2, "root", None);
     net.seed_team(1, "x", Some(2));
     let alice = alice(&net);
     let open = net.begin_pinned(alice);
     assert_eq!(
-        net.stage_leaf_and_read(alice, open, 1),
+        net.stage_leaf_and_read(alice, open, 1, seed),
         ["leaf", "root", "x"]
     );
     net.finish(alice, open).expect("nothing changed x");
@@ -336,12 +367,12 @@ fn reads_an_unlisted_ancestor_through_a_staged_row(alice: impl Fn(&Net) -> &Db) 
 
 #[test]
 fn a_clients_gather_reaches_an_unlisted_row_through_a_staged_row() {
-    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.direct);
+    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.direct, Seed::Literal);
 }
 
 #[test]
 fn a_tabs_gather_reaches_an_unlisted_row_through_a_staged_row() {
-    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.tab);
+    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.tab, Seed::Literal);
 }
 
 /// The row reached through the staged row is part of the read: bob renames
@@ -357,7 +388,10 @@ fn a_change_to_the_reached_row_conflicts(alice: impl Fn(&Net) -> &Db) {
     net.seed_team(1, "x", None);
     let alice = alice(&net);
     let open = net.begin_pinned(alice);
-    assert_eq!(net.stage_leaf_and_read(alice, open, 1), ["leaf", "x"]);
+    assert_eq!(
+        net.stage_leaf_and_read(alice, open, 1, Seed::Literal),
+        ["leaf", "x"]
+    );
     net.rename_team(1, "x2");
     assert_conflict(net.finish(alice, open));
 }
@@ -423,24 +457,49 @@ fn a_tabs_descendants_gather_reaches_unlisted_rows_through_a_staged_move() {
 /// alice:      begin ── stage a=leaf ── read leaf+linked ⇒ {b, leaf} ── commit ✗
 /// bob:                                                   rename b ──►
 /// ```
-fn reads_through_a_staged_seed(alice: impl Fn(&Net) -> &Db) {
+fn reads_through_a_staged_seed(alice: impl Fn(&Net) -> &Db, seed: Seed) {
     let net = Net::new();
     net.seed_team(1, "a", None);
     net.seed_team(2, "b", None);
     net.seed_link(1, 2);
     let alice = alice(&net);
     let open = net.begin_pinned(alice);
-    assert_eq!(net.stage_rename_and_read(alice, open, 1), ["b", "leaf"]);
+    assert_eq!(
+        net.stage_rename_and_read(alice, open, 1, seed),
+        ["b", "leaf"]
+    );
     net.rename_team(2, "b2");
     assert_conflict(net.finish(alice, open));
 }
 
 #[test]
 fn a_clients_gather_reaches_unlisted_rows_from_a_staged_seed() {
-    reads_through_a_staged_seed(|net| &net.direct);
+    reads_through_a_staged_seed(|net| &net.direct, Seed::Literal);
 }
 
 #[test]
 fn a_tabs_gather_reaches_unlisted_rows_from_a_staged_seed() {
-    reads_through_a_staged_seed(|net| &net.tab);
+    reads_through_a_staged_seed(|net| &net.tab, Seed::Literal);
+}
+
+/// The same reads with the seed's name a bound parameter: the reads the
+/// transaction derives from them keep its binding.
+#[test]
+fn a_clients_bound_gather_reaches_an_unlisted_row_through_a_staged_row() {
+    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.direct, Seed::Bound);
+}
+
+#[test]
+fn a_tabs_bound_gather_reaches_an_unlisted_row_through_a_staged_row() {
+    reads_an_unlisted_ancestor_through_a_staged_row(|net| &net.tab, Seed::Bound);
+}
+
+#[test]
+fn a_clients_bound_gather_reaches_unlisted_rows_from_a_staged_seed() {
+    reads_through_a_staged_seed(|net| &net.direct, Seed::Bound);
+}
+
+#[test]
+fn a_tabs_bound_gather_reaches_unlisted_rows_from_a_staged_seed() {
+    reads_through_a_staged_seed(|net| &net.tab, Seed::Bound);
 }
