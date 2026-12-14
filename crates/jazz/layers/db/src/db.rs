@@ -212,9 +212,9 @@ impl PreparedQuery {
 
     /// A query built from parts of this one, already planned: prepared as
     /// this one was (its schema view and binding), without this one's
-    /// encryption residual, which applies to its own rows. Without it an
-    /// encrypted equality filter matches by token only, so it can admit
-    /// more rows, never fewer.
+    /// encryption residual, which applies to its own rows. The parts taken
+    /// are a gather's seed filters and step table, which are never
+    /// encrypted: such a gather is refused when it is prepared.
     fn derived(&self, query: Query, tag: &str) -> PreparedQuery {
         PreparedQuery {
             planned: None,
