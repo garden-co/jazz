@@ -142,6 +142,43 @@ impl KeyCounts {
     }
 }
 
+/// What a backend that keeps device-key admissions needs of the stage
+/// (`found-local-first` answers it beside the account): the stage, and,
+/// under `refuse` only, whether a device account that never published a
+/// composite key remains. Cheaper than [`KeyCounts`]: one row, and under
+/// `refuse` a lookup that stops at the first unpublished account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageSummary {
+    pub classical_keys: ClassicalKeys,
+    pub unpublished_remain: bool,
+}
+
+pub async fn stage_summary(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<StageSummary, RegistryError> {
+    let classical_keys = classical_keys(storage).await?;
+    let unpublished_remain = if classical_keys == ClassicalKeys::Refuse {
+        let mut statement = storage
+            .prepare(
+                "SELECT EXISTS (SELECT 1 FROM _jazz_host_account_identities AS i \
+                 WHERE i.issuer = ?1 AND NOT EXISTS \
+                 (SELECT 1 FROM _jazz_host_device_account_keys AS k WHERE k.subject = i.subject))",
+                true,
+            )
+            .map_err(unavailable)?;
+        statement
+            .query_row([DEVICE_ACCOUNT_ISSUER], |row| row.get(0))
+            .await
+            .map_err(unavailable)?
+    } else {
+        false
+    };
+    Ok(StageSummary {
+        classical_keys,
+        unpublished_remain,
+    })
+}
+
 /// What a verified publish did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
@@ -1186,12 +1223,12 @@ mod tests {
 
     /// The account commands an app's backend sends about device-account keys,
     /// and the 426 refusal, answer byte for byte as
-    /// `fixtures/device-account-admin-commands-v1.json` pins them, on a native
+    /// `fixtures/device-account-admin-commands-v2.json` pins them, on a native
     /// core and a Durable Object's.
     #[test]
     fn admin_command_bodies_match_the_pinned_file() {
         let pinned: serde_json::Value = serde_json::from_str(include_str!(
-            "../../fixtures/device-account-admin-commands-v1.json"
+            "../../fixtures/device-account-admin-commands-v2.json"
         ))
         .unwrap();
         fn check(

@@ -12,8 +12,10 @@ import {
   createJazzClient,
   memory,
   remote,
+  type CreateJazzOptions,
   type Jazz,
 } from "./index.js";
+import { signCompositeToken, signKeyPublication } from "../local-first-auth/composite.js";
 
 // `forReqUser`, `withAttribution` and `accountFor` on a plain HTTP request
 // from a device account (#5500): the request carries the account's
@@ -74,6 +76,57 @@ function route(origin: string, headers: Record<string, string> = {}): Request {
 }
 
 const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+/**
+ * A backend on its own core behind a proxy that counts the core's device-key
+ * admissions (`found-local-first`), with `more` options.
+ */
+async function countedCore(more: Partial<CreateJazzOptions> = {}) {
+  const appId = randomUUID();
+  const core = await startLocalJazzServer({ appId, inMemory: true });
+  cleanups.push(() => core.stop());
+  let admissions = 0;
+  let stageReads = 0;
+  const proxy = createServer((request, response) => {
+    if (request.url?.endsWith("/admin/accounts/found-local-first")) admissions += 1;
+    if (request.url?.endsWith("/admin/accounts/device-account-keys")) stageReads += 1;
+    const target = new URL(request.url ?? "/", core.url);
+    const upstream = httpRequest(
+      target,
+      { method: request.method, headers: { ...request.headers, host: target.host } },
+      (reply) => {
+        response.writeHead(reply.statusCode ?? 502, reply.headers);
+        reply.pipe(response);
+      },
+    );
+    request.pipe(upstream);
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        proxy.closeAllConnections();
+        proxy.close(() => resolve());
+      }),
+  );
+  const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  const jazz = await createJazz({
+    app,
+    permissions,
+    store: remote({ url, appId, secret: core.adminSecret }),
+    authenticate,
+    deviceAccounts: { classicalKeys: "accept" },
+    ...more,
+  }).ready();
+  cleanups.push(() => jazz.close());
+  return {
+    jazz,
+    appId,
+    admissions: () => admissions,
+    stageReads: () => stageReads,
+    origin: await serve(jazz),
+  };
+}
 
 describe("forReqUser for a device account", () => {
   it("acts as the device account a browser's proof names, under its policies", async () => {
@@ -326,6 +379,78 @@ describe("forReqUser for a device account", () => {
     );
   });
 
+  it("asks the core to admit a device key once, not on every request", async () => {
+    const { jazz, appId, admissions, stageReads } = await countedCore();
+    const token = signToken(generateSecret(), { audience: appId });
+    const request = () => route("http://app", bearer(token));
+
+    const account = await jazz.accountFor(request(), opt);
+    expect(account).toEqual(expect.any(String));
+    const before = admissions();
+    for (let i = 0; i < 50; i += 1) {
+      await expect(jazz.accountFor(request(), opt)).resolves.toBe(account);
+    }
+    expect(admissions() - before).toBe(0);
+    // The core answered its stage with the admission: no separate read.
+    expect(stageReads()).toBe(0);
+
+    // Each request's proof is still checked: a tampered one is refused.
+    await expect(
+      jazz.accountFor(route("http://app", bearer(`${token}x`)), opt),
+    ).rejects.toMatchObject({ name: "RequestAuthenticationError" });
+  }, 30_000);
+
+  it("asks the core every time where a key may be retired elsewhere: guestKeyAfterLink revoke", async () => {
+    const { jazz, appId, admissions } = await countedCore({ guestKeyAfterLink: "revoke" });
+    const token = signToken(generateSecret(), { audience: appId });
+    const before = admissions();
+    for (let i = 0; i < 5; i += 1) {
+      await jazz.accountFor(route("http://app", bearer(token)), opt);
+    }
+    expect(admissions() - before).toBe(5);
+  }, 30_000);
+
+  it("asks the core every time while classicalKeys refuses accounts that haven't published", async () => {
+    const { jazz, appId, admissions, origin } = await countedCore();
+    // An older client's device account: Ed25519 only, never published.
+    await jazz.accountFor(
+      route("http://app", bearer(signToken(generateSecret(), { audience: appId }))),
+      opt,
+    );
+    await jazz.deviceAccounts.setClassicalKeys("refuse");
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      unpublished: 1,
+      classicalKeys: "refuse",
+    });
+    // An updated client publishes its post-quantum key and signs in with it.
+    const secret = generateSecret();
+    const published = await fetch(`${origin}/jazz/apps/${appId}/accounts/device-account-key`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify(signKeyPublication(secret, { audience: appId })),
+    });
+    expect(published.ok).toBe(true);
+    const proof = signCompositeToken(secret, { audience: appId });
+    const before = admissions();
+    for (let i = 0; i < 5; i += 1) {
+      await expect(jazz.accountFor(route("http://app", bearer(proof)), opt)).resolves.toEqual(
+        expect.any(String),
+      );
+    }
+    expect(admissions() - before).toBe(5);
+
+    // Set explicitly, reuse wins over the default.
+    const reusing = await countedCore({
+      deviceAccountReuseSeconds: 60,
+      guestKeyAfterLink: "revoke",
+    });
+    const token = signToken(generateSecret(), { audience: reusing.appId });
+    await reusing.jazz.accountFor(route("http://app", bearer(token)), opt);
+    const settled = reusing.admissions();
+    await reusing.jazz.accountFor(route("http://app", bearer(token)), opt);
+    expect(reusing.admissions()).toBe(settled);
+  }, 60_000);
+
   it("reads only the core's identity_not_authorized refusal as a revoked key", async () => {
     // A core whose account admission answers what the test says, as a
     // misconfigured core (or a proxy in front of it) may.
@@ -365,6 +490,8 @@ describe("forReqUser for a device account", () => {
       store: remote({ url, appId, secret: core.adminSecret }),
       authenticate,
       deviceAccounts: { classicalKeys: "accept" },
+      // Each request asks the core, so each sees the answer set below.
+      deviceAccountReuseSeconds: 0,
     }).ready();
     cleanups.push(() => jazz.close());
     const token = signToken(generateSecret(), { audience: appId });

@@ -337,7 +337,10 @@ pub(super) async fn found_device_account_for_admin(
         })
         .await
         .map_err(failure)?;
-    Ok(response(request.identity, accounts::assignment_of(result)))
+    let stage = registry.device_account_stage().await.map_err(failure)?;
+    Ok(Json(
+        AccountResponse::new(request.identity, accounts::assignment_of(result)).with_stage(stage),
+    ))
 }
 
 /// The app's backend vouches for both identities: link `to` to the account
