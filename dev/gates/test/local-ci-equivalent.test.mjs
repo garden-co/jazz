@@ -680,23 +680,3 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
     /unresolved question lacks a GitHub issue link/,
   );
 });
-
-test("the nightly gate-on Clippy covers the lint and e2ee-text-merge gate features", () => {
-  const nightly = parse(
-    fs.readFileSync(path.join(root, ".github/workflows/nightly-tests.yml"), "utf8"),
-  );
-  const job = nightly.jobs["e2ee-text-merge-clippy"];
-  assert.ok(job, "nightly-tests.yml runs Clippy with the e2ee-text-merge gate on");
-  assert.ok(
-    nightly.jobs.report.needs.includes("e2ee-text-merge-clippy"),
-    "its failure is reported",
-  );
-  const run = job.steps.at(-1).run.trim().split(/\s+/);
-  assert.deepEqual(run.slice(0, 4), ["cargo", "clippy", "--workspace", "--all-targets"]);
-  assert.deepEqual(run.slice(-3), ["--", "-D", "warnings"]);
-  const features = new Set(run[run.indexOf("--features") + 1].split(","));
-  // The gate-on command it once mirrored is gone with the gate (its
-  // features are no-ops); the job goes in the PR stacked on the removal.
-  for (const feature of RUST_CI_FEATURES.split(","))
-    assert.ok(features.has(feature), `nightly gate-on Clippy omits ${feature}`);
-});
