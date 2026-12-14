@@ -441,3 +441,101 @@ fn a_replica_commit_keeps_its_overlay_and_uploads() {
     assert_eq!(count(&core, "boards"), 1);
     assert_eq!(count(&core, "members"), 1);
 }
+
+/// A fast-path commit lands at the position its overlay drew when it
+/// opened, so no other commit may land after that draw and before it: a
+/// reader would see the later position before the earlier one. Every other
+/// use of the store undoes the overlay first, so any commit in between
+/// leaves the batch to replay at a fresh position after it. Each case puts
+/// another commit between alice's first stage and her commit, with the
+/// clock moving on, and checks the commits land in the order they
+/// happened.
+///
+/// ```text
+/// clock   1000            2000                       3000
+/// alice ──stage A (draws P)─────────────────────────── commit A ─► after bob
+/// bob                     ──stage B──commit B (P'>P)
+/// ```
+#[test]
+fn a_commit_between_the_overlay_s_draw_and_its_commit_lands_first() {
+    let clock = std::rc::Rc::new(std::cell::Cell::new(1_000_u64));
+    let db = {
+        let clock = clock.clone();
+        block_on(Db::open_history_complete(
+            DbConfig::new(schema(), identity(0xee, AuthorSubject::SYSTEM))
+                .with_clock(move || clock.get()),
+        ))
+        .unwrap()
+    };
+    let mut last = 0;
+    let mut landed = |seq: u64, what: &str| {
+        assert!(seq > last, "{what} landed at {seq}, not after {last}");
+        last = seq;
+    };
+
+    // Another transaction stages and commits in between.
+    clock.set(1_000);
+    let alice = begin(&db);
+    stage_board(&db, alice, "open");
+    clock.set(2_000);
+    let bob = begin(&db);
+    stage_board(&db, bob, "open");
+    landed(block_on(db.commit_mergeable_handle(bob)).unwrap().0, "bob");
+    clock.set(3_000);
+    let before = db.commit_replays_for_test();
+    landed(
+        block_on(db.commit_mergeable_handle(alice)).unwrap().0,
+        "alice",
+    );
+    assert_eq!(db.commit_replays_for_test(), before + 1, "alice replays");
+
+    // The same, with alice staging again after bob's commit.
+    clock.set(4_000);
+    let alice = begin(&db);
+    stage_board(&db, alice, "open");
+    clock.set(5_000);
+    let bob = begin(&db);
+    stage_board(&db, bob, "open");
+    landed(block_on(db.commit_mergeable_handle(bob)).unwrap().0, "bob");
+    clock.set(6_000);
+    stage_board(&db, alice, "open");
+    landed(
+        block_on(db.commit_mergeable_handle(alice)).unwrap().0,
+        "alice",
+    );
+
+    // A standalone write commits in between.
+    clock.set(7_000);
+    let alice = begin(&db);
+    stage_board(&db, alice, "open");
+    clock.set(8_000);
+    let carol = block_on(db.insert(
+        "boards",
+        BTreeMap::from([("state".to_owned(), Value::String("open".to_owned()))]),
+        InsertOptions::default(),
+    ))
+    .unwrap();
+    landed(carol.mergeable_tx_id(), "carol");
+    clock.set(9_000);
+    landed(
+        block_on(db.commit_mergeable_handle(alice)).unwrap().0,
+        "alice",
+    );
+
+    // Nothing in between: alice keeps her overlay, after everything before.
+    clock.set(10_000);
+    let alice = begin(&db);
+    stage_board(&db, alice, "open");
+    clock.set(11_000);
+    let before = db.commit_replays_for_test();
+    landed(
+        block_on(db.commit_mergeable_handle(alice)).unwrap().0,
+        "alice",
+    );
+    assert_eq!(
+        db.commit_replays_for_test(),
+        before,
+        "alice keeps her overlay"
+    );
+    assert_eq!(count(&db, "boards"), 8);
+}
