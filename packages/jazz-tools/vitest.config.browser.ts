@@ -127,6 +127,10 @@ const realisticBrowserBenchReportDir = resolve(__dirname, ".vitest-browser-bench
 const sealedWasmPackage = process.env.JAZZ_CORRECTNESS_WASM_PACKAGE;
 if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
   throw new Error("sealed correctness consumer is missing its admitted WASM package");
+// The plain build (no end-to-end encryption) is sealed beside the full one.
+const sealedWasmPlainPackage = process.env.JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE;
+if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPlainPackage)
+  throw new Error("sealed correctness consumer is missing its admitted plain WASM package");
 const correctnessSnapshot =
   sealedWasmPackage || performanceArtifactRun
     ? null
@@ -136,8 +140,25 @@ const jazzWasmTestEntry = sealedWasmPackage
   : correctnessSnapshot
     ? resolve(correctnessSnapshot.wasmPackage, "jazz_wasm.js")
     : resolve(__dirname, "../../crates/jazz-wasm");
+const sealedPlainDir = sealedWasmPlainPackage ?? correctnessSnapshot?.wasmPlainPackage;
+const jazzWasmPlainTestEntry = sealedPlainDir
+  ? resolve(sealedPlainDir, "jazz_wasm_plain.js")
+  : resolve(__dirname, "../../crates/jazz-wasm/plain/pkg/jazz_wasm_plain.js");
+// Every WASM request the dev server gets, from pages and their workers, for
+// tests that check which build a worker loaded.
+const wasmRequests: string[] = [];
+const wasmRequestLog = {
+  name: "jazz-wasm-request-log",
+  configureServer(server: { middlewares: { use(handler: Function): void } }) {
+    server.middlewares.use((request: { url?: string }, _response: unknown, next: () => void) => {
+      if ((request.url ?? "").split("?")[0]!.endsWith(".wasm")) wasmRequests.push(request.url!);
+      next();
+    });
+  },
+};
 const workerFaultBundle = createWorkerFaultBundleFixture(
   sealedWasmPackage ?? correctnessSnapshot?.wasmPackage,
+  sealedPlainDir,
 );
 
 export default defineConfig({
@@ -157,12 +178,14 @@ export default defineConfig({
   },
   plugins: [
     jazzBrowserServerLifecycle,
+    wasmRequestLog,
     workerFaultBundle.plugin,
     ...(sealedWasmPackage || correctnessSnapshot
       ? [
           testWasmDelivery(
             resolve(sealedWasmPackage ?? correctnessSnapshot!.wasmPackage, "jazz_wasm_bg.wasm"),
           ),
+          testWasmDelivery(resolve(sealedPlainDir!, "jazz_wasm_plain_bg.wasm")),
         ]
       : []),
     wasm(),
@@ -188,6 +211,9 @@ export default defineConfig({
       // Point Vite at the workspace package, rather than its generated
       // directory. The package manifest selects pkg/jazz_wasm.js; wasm-pack's
       // web target intentionally does not emit a second manifest in pkg/.
+      // The plain build's glue first: the `jazz-wasm` entry would also
+      // rewrite `jazz-wasm/plain`.
+      { find: "jazz-wasm/plain", replacement: jazzWasmPlainTestEntry },
       { find: "jazz-wasm", replacement: jazzWasmTestEntry },
       // Committed test apps' jazz.generated.ts import "jazz-tools": the
       // source, as the tests themselves use it.
@@ -238,6 +264,7 @@ export default defineConfig({
           return JSON.parse(readFileSync(resolve(directory, file), "utf8"));
         },
         workerFaultBundleUrl: async () => workerFaultBundle.url(),
+        wasmRequests: async () => [...wasmRequests],
         // Chromium only: caps (or, with `null`, restores) the storage quota of
         // `origin` through CDP, so a test can run IndexedDB out of space.
         overrideStorageQuota: async ({ page }, origin: string, quotaSize: number | null) =>

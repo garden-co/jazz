@@ -1,8 +1,6 @@
 //! Ordinary transaction reads retain their lifetime, snapshot and admitted staging.
 use crate::common;
-use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 use duplex_transport::duplex;
 use jazz::db::{
     CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, ReadTier, RemoteLinkHint, block_on,
@@ -12,6 +10,7 @@ use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 use jazz::tx::DurabilityTier;
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::{Pin, pin};

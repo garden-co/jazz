@@ -148,6 +148,31 @@ pub trait E2eeHooks {
         false
     }
 
+    /// Whether the stored `merged` resolution of the mark at (`key`, `at`)
+    /// of `table`'s row `row`, column `column`, did not open under the
+    /// hooks' keys (protocol §5.7): the store then gathers the mark's
+    /// inputs as for a pending mark, and fetches what it lacks, so the
+    /// hooks derive it instead. The default: every resolution opens.
+    fn merge_resolution_unopened(
+        &self,
+        _table: &str,
+        _row: RowUuid,
+        _column: &str,
+        _key: &[u8],
+        _at: u64,
+    ) -> bool {
+        false
+    }
+
+    /// The marks whose stored resolution a read just found does not open
+    /// ([`Self::merge_resolution_unopened`]), each once, as (table, row,
+    /// column, branch key, at): the store fetches their inputs, which a
+    /// resolved mark's gather does not ask for, and re-runs the reads
+    /// waiting on them when they arrive. The default: none.
+    fn take_unopened_merges(&self) -> Vec<(String, RowUuid, String, Vec<u8>, u64)> {
+        Vec::new()
+    }
+
     /// Begin sealing a streamed large value into `target`. Called before
     /// any source byte is read.
     fn seal_stream(&self, target: &StreamTarget<'_>) -> Result<Box<dyn StreamSealer>, SealError>;
@@ -315,6 +340,16 @@ pub struct MergeMark {
     pub at: u64,
     /// The mark's resolution, once one is stored.
     pub resolution: Option<MergeResolution>,
+    /// A resolution stored after the cut of the read (a serializable
+    /// transaction's snapshot), which the read does not see: the hooks use
+    /// it only when they cannot derive the mark from what the device holds
+    /// (an input not held, which is then not fetched, or one they lack the
+    /// key or format for). A mark at or before the cut has
+    /// one effective value whenever its resolution arrives (E2EE §5.7
+    /// "Branches"), so a reader that could show no value at the cut shows
+    /// it, and one that derives keeps its snapshot's value (SPEC 3
+    /// `INV-TX-14`). Always `None` with `resolution` set.
+    pub after_cut: Option<MergeResolution>,
     /// The mark's inputs. `None` for a resolved mark whose inputs this
     /// store does not hold (a resolution needs none), and for a mark the
     /// hooks said they hold the value of ([`E2eeHooks::merge_derived`]).
@@ -590,6 +625,17 @@ impl CurrentRow {
     pub fn set_cell(&mut self, column: &str, value: Option<Value>, ty: ValueType) {
         let at = self.cells.iter().position(|(name, _)| name == column);
         let cells = std::sync::Arc::make_mut(&mut self.cells);
+        // A row that already owns its types (an earlier cell of it was set)
+        // retypes the cell in place; one sharing them copies them first.
+        if let Some(at) = at
+            && let Some(types) = std::sync::Arc::get_mut(&mut self.types)
+        {
+            cells[at].1 = value;
+            if let Some(slot) = types.get_mut(at) {
+                *slot = ty;
+            }
+            return;
+        }
         let mut types = self.types.to_vec();
         match at {
             Some(at) => {
@@ -652,4 +698,53 @@ pub(crate) fn refuse_stored_defaults(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod set_cell_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn sealed_row(id: u8, types: &Arc<[ValueType]>) -> CurrentRow {
+        CurrentRow {
+            table: Arc::from("notes"),
+            id: RowUuid::from_bytes([id; 16]),
+            seq: crate::db::Pos::at(u64::from(id)),
+            writer: None,
+            deleted: false,
+            cells: Arc::new(vec![
+                ("title".to_owned(), Some(Value::Bytes(vec![id]))),
+                ("body".to_owned(), Some(Value::Bytes(vec![id]))),
+            ]),
+            types: Arc::clone(types),
+            joined: Arc::from([]),
+            version: None,
+            union_arm: None,
+        }
+    }
+
+    /// Opening the cells of rows that share one read's types retypes each
+    /// row's own cells and never another row's: the first opened cell of a
+    /// row copies the shared types, later ones retype that copy.
+    #[test]
+    fn opening_a_rows_cells_leaves_the_other_rows_types_alone() {
+        let shared: Arc<[ValueType]> = Arc::from([ValueType::Bytes, ValueType::Bytes]);
+        let mut opened = sealed_row(1, &shared);
+        let untouched = sealed_row(2, &shared);
+        opened.set_cell("title", Some(Value::String("a".into())), ValueType::String);
+        opened.set_cell("body", Some(Value::String("b".into())), ValueType::String);
+        opened.set_cell("title", Some(Value::String("c".into())), ValueType::String);
+        opened.set_cell("extra", Some(Value::Bool(true)), ValueType::Bool);
+        assert_eq!(
+            &*opened.types,
+            [ValueType::String, ValueType::String, ValueType::Bool]
+        );
+        assert_eq!(opened.cell("title"), Some(Value::String("c".into())));
+        assert_eq!(opened.cell("body"), Some(Value::String("b".into())));
+        assert_eq!(opened.cell("extra"), Some(Value::Bool(true)));
+        assert_eq!(&*untouched.types, [ValueType::Bytes, ValueType::Bytes]);
+        assert_eq!(&*shared, [ValueType::Bytes, ValueType::Bytes]);
+        assert_eq!(untouched.cell("title"), Some(Value::Bytes(vec![2])));
+    }
 }

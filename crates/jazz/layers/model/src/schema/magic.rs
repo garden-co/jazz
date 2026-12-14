@@ -43,7 +43,7 @@ pub enum MagicColumn {
 
 impl MagicColumn {
     /// Resolve a public name, rejecting unknown fields and paths.
-    pub fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "$acceptedAt" => return Some(Self::AcceptedAt),
             "$transactionId" => return Some(Self::TransactionId),
@@ -65,7 +65,7 @@ impl MagicColumn {
     }
 
     /// Public column name.
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         use AuthorField::*;
         use ProvenanceEvent::*;
         use ProvenanceValue::*;
@@ -148,12 +148,12 @@ impl MagicColumn {
     }
 
     /// Whether this column is row provenance rather than history-only metadata.
-    pub fn is_provenance(self) -> bool {
+    pub(crate) fn is_provenance(self) -> bool {
         matches!(self, Self::Provenance { .. })
     }
 
     /// Whether this column describes the current deletion winner.
-    pub fn is_deletion(self) -> bool {
+    pub(crate) fn is_deletion(self) -> bool {
         matches!(
             self,
             Self::Provenance {
@@ -163,44 +163,8 @@ impl MagicColumn {
         )
     }
 
-    /// Whether this column needs content-version provenance.
-    pub fn is_content_provenance(self) -> bool {
-        matches!(
-            self,
-            Self::Provenance {
-                event: ProvenanceEvent::Creation | ProvenanceEvent::Update,
-                ..
-            }
-        )
-    }
-
-    /// Whole timestamp or author needed to supply this column.
-    pub fn root(self) -> Self {
-        match self {
-            Self::Provenance {
-                event,
-                value: ProvenanceValue::Author(_),
-            } => Self::Provenance {
-                event,
-                value: ProvenanceValue::Author(AuthorField::Whole),
-            },
-            _ => self,
-        }
-    }
-
-    /// Nonempty author path, if this column selects a nested author field.
-    pub fn author_path(self) -> Option<&'static [&'static str]> {
-        match self {
-            Self::Provenance {
-                value: ProvenanceValue::Author(field),
-                ..
-            } if field != AuthorField::Whole => Some(field.path()),
-            _ => None,
-        }
-    }
-
     /// Executable value type, including deletion nullability.
-    pub fn value_type(self) -> &'static ValueType {
+    pub(crate) fn value_type(self) -> &'static ValueType {
         match self {
             Self::Provenance {
                 value: ProvenanceValue::Author(_),

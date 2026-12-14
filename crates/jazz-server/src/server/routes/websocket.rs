@@ -681,10 +681,19 @@ async fn ws_admission(
         });
     }
 
-    let session =
-        crate::middleware::auth::extract_session(&headers, state.app_id, &state.auth_config)
-            .await
-            .map_err(super::accounts::AdmissionError::from)?;
+    // A composite proof is checked against the key its subject published.
+    let published_key = match crate::middleware::auth::bearer_composite_subject(&headers) {
+        Some(subject) => super::accounts::published_device_account_key(state, subject).await?,
+        None => None,
+    };
+    let session = crate::middleware::auth::extract_session_with_key(
+        &headers,
+        state.app_id,
+        &state.auth_config,
+        published_key.as_deref(),
+    )
+    .await
+    .map_err(super::accounts::AdmissionError::from)?;
 
     let Some(mut session) = session else {
         return Err(super::accounts::AdmissionError::refused(
@@ -708,6 +717,9 @@ async fn ws_admission(
             })?;
         let principal = crate::portable::guest::principal_of(&session);
         if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+            // Before anything is founded: an Ed25519-only proof the stage
+            // no longer accepts founds nothing.
+            super::accounts::admit_stage(state, &principal, published_key.is_some()).await?;
             super::accounts::admit_local_founder(state, &principal, &headers).await?;
         }
         let assignment = super::accounts::resolve_assignment(state, principal).await?;
@@ -716,6 +728,11 @@ async fn ws_admission(
         crate::portable::guest::bind_account(&mut session, account, assignment).map_err(
             |message| super::accounts::AdmissionError::refused(message, WireErrorReason::Revoked),
         )?;
+    } else if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+        // A backend can state a device account's session, but not what
+        // proved it on a socket: the stage takes it as Ed25519.
+        let principal = crate::portable::guest::principal_of(&session);
+        super::accounts::admit_stage(state, &principal, false).await?;
     }
     ws_validate_session_identity(&session, peer_identity).map_err(|message| {
         super::accounts::AdmissionError::refused(message, WireErrorReason::Invalid)
@@ -973,6 +990,13 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         let _ = socket.close().await;
         return;
     }
+    // A client that offered `FEATURE_EARLY_ACCEPT` hears from the core
+    // before anything waits on its store, and again while it does: it can
+    // tell a busy core from one it cannot reach.
+    let early = EarlyFrames::new(client_features);
+    if early.send_accepted(&mut socket).await.is_err() {
+        return;
+    }
     let prelude = match serde_json::from_slice::<WebSocketPrelude>(&auth_bytes)
         .map_err(|error| format!("invalid websocket prelude: {error}"))
     {
@@ -989,7 +1013,10 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         }
     };
     let bootstrap_catalogue = prelude.bootstrap_catalogue;
-    let admission = match ws_admission(prelude, &request_headers, &state).await {
+    let admission = match early
+        .reporting(&mut socket, ws_admission(prelude, &request_headers, &state))
+        .await
+    {
         Ok(admission) => admission,
         Err(error) => {
             send_ws_error(&mut socket, client_features, error.into_wire()).await;
@@ -1064,24 +1091,30 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
     let thin = link.thin;
     let mut thin_reader = ThinReader::default();
     let opened = if thin {
-        core_server_shell
-            .open_thin_session(
-                admission.identity,
-                admission.claims,
-                admission.bundle,
-                admission.trust,
+        early
+            .reporting(
+                &mut socket,
+                core_server_shell.open_thin_session(
+                    admission.identity,
+                    admission.claims,
+                    admission.bundle,
+                    admission.trust,
+                ),
             )
             .await
     } else {
-        core_server_shell
-            .open_with_session_context(
-                admission.identity,
-                admission.claims,
-                admission.bundle,
-                admission.trust,
-                hello.features,
-                link.session_context,
-                link.link_admission,
+        early
+            .reporting(
+                &mut socket,
+                core_server_shell.open_with_session_context(
+                    admission.identity,
+                    admission.claims,
+                    admission.bundle,
+                    admission.trust,
+                    hello.features,
+                    link.session_context,
+                    link.link_admission,
+                ),
             )
             .await
     };
@@ -1627,6 +1660,84 @@ impl Outgoing {
     }
 }
 
+/// How often a core that has accepted a connection says what it still waits on.
+const EARLY_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long the wait runs before the core calls itself busy rather than opening.
+const EARLY_BUSY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The frames a core sends a client that offered `FEATURE_EARLY_ACCEPT`
+/// (encoding `wire-early-accept-v1`) between reading its `Hello` and sending
+/// its own: `Accepted` at once, then `Progress` while store-dependent work
+/// (credential check, session open) is pending. Inert for any other client.
+struct EarlyFrames {
+    enabled: bool,
+    accepted_at: tokio::time::Instant,
+}
+
+impl EarlyFrames {
+    fn new(client_features: jazz::wire::WireFeatures) -> Self {
+        Self {
+            enabled: client_features & jazz::wire::FEATURE_EARLY_ACCEPT != 0,
+            accepted_at: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn send<S: SyncSocket>(&self, socket: &mut S, frame: WireFrame) -> Result<(), ()> {
+        let frame = encode_frame(&frame).expect("an early frame encodes");
+        send_ws_encoded_frames(socket, &[frame])
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn send_accepted<S: SyncSocket>(&self, socket: &mut S) -> Result<(), ()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.send(socket, WireFrame::Accepted).await
+    }
+
+    /// Await `work`, sending `Progress` on a cadence until it finishes. A
+    /// failed send leaves `work` to finish: the connection's own next write
+    /// reports the broken socket.
+    async fn reporting<S: SyncSocket, T>(
+        &self,
+        socket: &mut S,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        if !self.enabled {
+            return work.await;
+        }
+        tokio::pin!(work);
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + EARLY_PROGRESS_INTERVAL,
+            EARLY_PROGRESS_INTERVAL,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                out = &mut work => return out,
+                _ = tick.tick() => {
+                    let waited = self.accepted_at.elapsed();
+                    let stage = if waited >= EARLY_BUSY_AFTER {
+                        jazz::wire::WireProgressStage::CoreBusy
+                    } else {
+                        jazz::wire::WireProgressStage::OpeningSession
+                    };
+                    let _ = self
+                        .send(
+                            socket,
+                            WireFrame::Progress(jazz::wire::WireProgress {
+                                stage,
+                                waited_ms: waited.as_millis() as u64,
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+}
+
 fn keepalive_beat(heartbeat: bool) -> Vec<Message> {
     let mut beat = vec![Message::Ping(Default::default())];
     if heartbeat {
@@ -1709,6 +1820,10 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         SessionOpenError::Runtime(message) => {
             WireError::new(WireErrorCode::Internal, WireRetry::Later, message.clone())
         }
+        // The app's encryption stage needs a newer client: update.
+        SessionOpenError::UpdateRequired => error
+            .update_required()
+            .expect("an update refusal names its reason"),
         // Reconnects after a schema change are paced, alike on every host.
         SessionOpenError::Busy(_) => error.retry_later().expect("a busy refusal retries later"),
     }
@@ -2385,6 +2500,7 @@ mod tests {
             })
             .with_storage(StorageBackend::InMemory)
             .with_schema(Schema::new())
+            .with_classical_keys(crate::portable::device_account_keys::ClassicalKeys::Accept)
             .build()
             .await
             .expect("build websocket test state")
@@ -3281,9 +3397,11 @@ mod tests {
         let parts = jazz::protocol_limits::MAX_UNTRUSTED_MESSAGE_BYTES / (part.len() - 1) + 1;
         assert_eq!(parts, 5);
         for _ in 0..parts {
-            ws.send(WsMessage::Binary(ws_frame_batch(&[part.clone()]).into()))
-                .await
-                .expect("send a leading part");
+            ws.send(WsMessage::Binary(
+                ws_frame_batch(std::slice::from_ref(&part)).into(),
+            ))
+            .await
+            .expect("send a leading part");
         }
         let error = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -3313,7 +3431,9 @@ mod tests {
         let mut trusted = open_negotiated_ws(addr, &state, AuthorSubject::SYSTEM).await;
         for _ in 0..parts {
             trusted
-                .send(WsMessage::Binary(ws_frame_batch(&[part.clone()]).into()))
+                .send(WsMessage::Binary(
+                    ws_frame_batch(std::slice::from_ref(&part)).into(),
+                ))
                 .await
                 .expect("send a leading part");
         }
@@ -3471,7 +3591,7 @@ mod tests {
         let hash = jazz::tools::public_schema::SchemaHash::compute(&structural).to_string();
         let permissions = source
             .iter()
-            .map(|(name, table)| (name.clone(), table.policies.clone()))
+            .map(|(name, table)| (*name, table.policies.clone()))
             .collect();
         let response = deploy_body(
             state.clone(),
@@ -4932,6 +5052,162 @@ mod tests {
         core.shutdown().await;
     }
 
+    /// The native socket applies the stage to a relayed device-account
+    /// guest's own proof. Under `accept` its Ed25519-only proof is admitted;
+    /// after the stage is raised to `refuse` on the running core, the same
+    /// guest is refused as `PostQuantumRequired` (tag 6), and its composite
+    /// proof, checked against its published key, is admitted.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn a_native_socket_stages_a_device_account_guest() {
+        use crate::server::testing::JazzServer;
+        use jazz::tools::identity::{
+            DEVICE_ACCOUNT_ISSUER, derive_user_id, mint_jazz_composite_token_at,
+            mint_jazz_self_signed_token, sign_device_account_key_publish,
+        };
+        let schema = SchemaBuilder::new()
+            .table(
+                PublicTableSchema::builder("todos")
+                    .column("title", ColumnType::Text)
+                    .policies(public_table_policies()),
+            )
+            .build();
+        let core = JazzServer::start_with_schema(schema)
+            .await
+            .expect("start test server");
+        let seed = [0x6b; 32];
+        let app = core.app_id().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let subject = derive_user_id(&seed).to_string();
+        let identity = AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+            .unwrap()
+            .with_account(jazz::account_registry::device_account_id(
+                *core.app_id().uuid(),
+                &subject,
+            ));
+        let client = crate::http_client();
+        let admin = |operation: &str, body: serde_json::Value| {
+            client
+                .post(format!(
+                    "{}/apps/{}/admin/accounts/{operation}",
+                    core.base_url(),
+                    core.app_id()
+                ))
+                .header("x-jazz-admin-secret", JazzServer::ADMIN_SECRET)
+                .json(&body)
+                .send()
+        };
+        let published = admin(
+            "publish-device-account-key",
+            serde_json::to_value(sign_device_account_key_publish(&seed, &app, now).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(published.status(), reqwest::StatusCode::OK);
+
+        let first_frames = |auth: serde_json::Value| {
+            let prelude = serde_json::json!({
+                "peer_identity": identity.canonical(),
+                "bundle": core.latest_bundle(),
+                "auth": auth,
+            });
+            let url = format!("ws://127.0.0.1:{}/apps/{}/ws", core.port(), core.app_id());
+            async move {
+                let (mut ws, _) = connect_async(url).await.expect("connect");
+                ws.send(WsMessage::Binary(prelude.to_string().into_bytes().into()))
+                    .await
+                    .expect("send prelude");
+                ws.send(WsMessage::Binary(
+                    ws_client_hello_batch_with_features(
+                        current_wire_features() | jazz::wire::FEATURE_TYPED_ERROR_REASON,
+                    )
+                    .into(),
+                ))
+                .await
+                .expect("send hello");
+                match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                    // As a client that offered typed reasons reads them.
+                    Ok(Some(Ok(WsMessage::Binary(bytes)))) => {
+                        postcard::from_bytes::<Vec<Vec<u8>>>(&bytes)
+                            .expect("frame batch")
+                            .iter()
+                            .map(|frame| {
+                                jazz::wire::decode_frame_with_error_reason(frame).expect("frame")
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+        };
+        let admitted = |frames: &[WireFrame]| matches!(frames, [WireFrame::Hello(_), ..]);
+        let relayed = |token: String| serde_json::json!({ "jwt_token": token, "backend_secret": JazzServer::BACKEND_SECRET });
+        let ed25519 = || {
+            relayed(mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, &app, 3600).unwrap())
+        };
+        // A session the backend states for the device account: no proof of
+        // its own, so the stage takes it as Ed25519.
+        let stated = || {
+            serde_json::json!({
+                "backend_secret": JazzServer::BACKEND_SECRET,
+                "backend_session": {
+                    "account_id": identity.account_id(),
+                    "issuer": DEVICE_ACCOUNT_ISSUER,
+                    "user_id": subject,
+                    "claims": {},
+                    "authMode": "device-account",
+                },
+            })
+        };
+        let reason_of = |frames: &[WireFrame]| {
+            frames.iter().find_map(|frame| match frame {
+                WireFrame::Error(error) => Some(error.reason),
+                _ => None,
+            })
+        };
+
+        let before = first_frames(ed25519()).await;
+        assert!(admitted(&before), "accept admits Ed25519: {before:?}");
+        let stated_before = first_frames(stated()).await;
+        assert!(
+            admitted(&stated_before),
+            "accept admits a stated session: {stated_before:?}"
+        );
+
+        let raised = admin(
+            "device-account-settings",
+            serde_json::json!({ "classicalKeys": "refuse" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(raised.status(), reqwest::StatusCode::OK);
+
+        for (name, auth) in [
+            ("relayed Ed25519 proof", ed25519()),
+            ("stated session", stated()),
+        ] {
+            let refused = first_frames(auth).await;
+            assert_eq!(
+                reason_of(&refused),
+                Some(Some(jazz::wire::WireErrorReason::PostQuantumRequired)),
+                "{name}: {refused:?}"
+            );
+        }
+        let composite = first_frames(relayed(
+            mint_jazz_composite_token_at(&seed, &app, 3600, now).unwrap(),
+        ))
+        .await;
+        assert!(
+            admitted(&composite),
+            "refuse admits the composite: {composite:?}"
+        );
+        core.shutdown().await;
+    }
+
     /// A browser guest founded under its endpoint (any bundle before the
     /// app-id founding) keeps that account: its client keeps stating no
     /// founding, and is admitted as the same account every time. Stating the
@@ -5267,15 +5543,21 @@ mod tests {
         }
     }
 
-    /// Wait times of host-table work (account logins, catalogue writes) on
-    /// a durable store while sessions upload as fast as the server ingests.
-    /// Host work shares the store's thread with the runtime, so it must not
-    /// queue behind more than one tick of it.
+    /// How long host-table work (account logins, catalogue writes) on a
+    /// durable store waits while sessions upload as fast as the server
+    /// ingests. Host work shares the store's thread with the runtime, so it
+    /// must not queue behind more than one tick of it.
+    ///
+    /// Counted, not timed: each host job records how many sessions the
+    /// runtime's ticks served between its enqueue and its run. The store's
+    /// slice clock is held and serving a session is taken to cost a whole
+    /// slice, so a sized tick serves one session whatever the machine's
+    /// speed or load; unsized ticks serve every session with input.
     #[test]
     fn host_work_waits_at_most_one_tick_under_write_load() {
         const WRITERS: u8 = 6;
         const ROWS_PER_ROUND: usize = 64;
-        const LOAD: Duration = Duration::from_secs(4);
+        const PROBES: usize = 40;
         let server = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -5301,12 +5583,8 @@ mod tests {
         });
         let addr = server.block_on(start_ws_test_server(state.clone()));
         let accounts = state.accounts.as_ref().unwrap();
-        let probe = state
-            .store
-            .as_ref()
-            .unwrap()
-            .kv(jazz::host::HostTable::new("load_probe"))
-            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let probe = store.kv(jazz::host::HostTable::new("load_probe")).unwrap();
         let principal = jazz::account_registry::Principal {
             issuer: "https://issuer.example".into(),
             subject: "load-probe".into(),
@@ -5314,19 +5592,14 @@ mod tests {
         server
             .block_on(accounts.login_or_register(principal.clone()))
             .unwrap();
-        // This machine's cost of one durable host write (one fsync), before
-        // the writers connect: the bounds below are in units of it.
-        let mut idle = (0..20)
-            .map(|n: u32| {
-                let at = std::time::Instant::now();
-                probe
-                    .write_many(&[(b"idle-probe".to_vec(), n.to_le_bytes().to_vec())])
-                    .unwrap();
-                at.elapsed()
-            })
-            .collect::<Vec<_>>();
-        idle.sort();
-        let idle_write = idle[idle.len() / 2];
+        let waits = store.host_waits();
+        waits.hold_slices();
+        server.block_on(
+            state
+                .runtime()
+                .expect("runtime")
+                .fix_tick_cost_for_test(crate::runtime::TICK_SLICE),
+        );
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let written = Arc::new(AtomicU64::new(0));
         let writers: Vec<_> = (0..WRITERS)
@@ -5362,68 +5635,296 @@ mod tests {
             })
             .collect();
 
-        // Let the writers reach steady state before measuring.
-        std::thread::sleep(Duration::from_millis(500));
-        let mut logins = Vec::new();
+        // Measure while the runtime is serving the writers: after a round
+        // of ticks, and each probe queued while a tick is in progress, with
+        // a session served and 0 to 2 more ticks between probes.
+        // Each wait fails after a bounded number of store rounds without
+        // progress, or once the store thread stops.
+        let served_more = |sessions: u64| {
+            let served = waits.sessions_served();
+            waits.wait_until("sessions served under load", || {
+                waits.sessions_served() >= served + sessions
+            });
+        };
+        served_more(u64::from(WRITERS));
+        waits.take();
+        let mut login_jobs = Vec::new();
         let mut writes = Vec::new();
-        let started = std::time::Instant::now();
-        while started.elapsed() < LOAD {
-            let at = std::time::Instant::now();
+        for n in 0..PROBES {
+            served_more(1);
+            // Queued at every phase of the store's ticks, so host work
+            // skipped on some ticks and not others is seen.
+            let ticks = waits.ticks() + (n % 3) as u64;
+            waits.wait_until("ticks under load", || waits.ticks() >= ticks);
             server.block_on(accounts.login(principal.clone())).unwrap();
-            logins.push(at.elapsed());
-            let at = std::time::Instant::now();
+            login_jobs.push(waits.take().len());
+            waits.wait_for_tick();
             probe
-                .write_many(&[(
-                    b"probe".to_vec(),
-                    at.elapsed().as_nanos().to_le_bytes().to_vec(),
-                )])
+                .write_many(&[(b"probe".to_vec(), n.to_le_bytes().to_vec())])
                 .unwrap();
-            writes.push(at.elapsed());
-            std::thread::sleep(Duration::from_millis(5));
+            writes.extend(waits.take());
         }
         stop.store(true, Ordering::Release);
         for writer in writers {
             writer.join().unwrap();
         }
         let rows = written.load(Ordering::Relaxed);
-        let summary = |name: &str, samples: &mut Vec<Duration>| {
-            samples.sort();
-            let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize];
-            eprintln!(
-                "{name}: n={} p50={:?} p99={:?} max={:?}",
-                samples.len(),
-                at(0.5),
-                at(0.99),
-                samples[samples.len() - 1]
-            );
-            at(0.5)
-        };
-        eprintln!(
-            "rows uploaded under load: {rows} ({:.0}/s)",
-            rows as f64 / (LOAD.as_secs_f64() + 0.5)
-        );
-        let login = summary("login", &mut logins);
-        let write = summary("catalogue write", &mut writes);
+        eprintln!("rows uploaded under load: {rows}");
+        eprintln!("ticks and sessions ahead of each catalogue write: {writes:?}");
         assert!(rows > 0, "the writers must load the server");
         server.block_on(async {
             state.shutdown.request_shutdown();
             state.run_shutdown_finalization().await;
         });
-        // Measured (6 writers, durable store, one fsync per commit, release
-        // build): login p50 ~0.25ms (reads never queue behind the runtime),
-        // catalogue write p50 ~8ms: at most one tick slice (one session's
-        // commits, up to 16 fsyncs) ahead of it. Unsized ticks put every
-        // session's commits (6 x 16 fsyncs) ahead of it. The bound is in
-        // units of this machine's own fsync, with room for a slow CI disk
-        // and a busy scheduler, and still catches unsized ticks.
-        let bound = idle_write * 40 + Duration::from_millis(50);
-        eprintln!("idle catalogue write: {idle_write:?}; bound {bound:?}");
-        for (name, median) in [("login", login), ("catalogue write", write)] {
-            assert!(
-                median < bound,
-                "{name} waited {median:?} (median) behind the runtime; bound {bound:?}"
+        // Measured as time before (6 writers, durable store, one fsync per
+        // commit, release build): login p50 ~0.25ms, catalogue write p50
+        // ~8ms, at most one tick slice (one session's commits) ahead of it;
+        // unsized ticks put every session's commits ahead of it.
+        assert!(
+            login_jobs.iter().all(|&jobs| jobs == 0),
+            "a login queued behind the runtime: host jobs per login {login_jobs:?}"
+        );
+        assert_eq!(writes.len(), PROBES, "one host job per catalogue write");
+        // A tick that served no session still counts: host work runs before
+        // every tick, so it waits for at most the one in progress.
+        let ticks: Vec<_> = writes.iter().map(|ahead| ahead.ticks).collect();
+        assert!(
+            ticks.iter().all(|&ahead| ahead <= 1),
+            "a catalogue write waited for more than one tick: ticks finished ahead of each {ticks:?}"
+        );
+        let sessions: Vec<_> = writes.iter().map(|ahead| ahead.sessions).collect();
+        assert!(
+            sessions.iter().all(|&ahead| ahead <= 1),
+            "a catalogue write waited behind more than one tick: sessions served ahead of each {sessions:?}"
+        );
+    }
+
+    /// A core whose store thread is busy (a cold query stuck on storage IO)
+    /// still answers a WebSocket upgrade and `/health` at once, also while a
+    /// deployment waits on that thread, on a core with one request thread
+    /// (a one-vCPU Sandbox). Only the server's hello waits for the store.
+    ///
+    /// White-box, since only the server's own state can hold its store
+    /// thread: it stands in for the slow query.
+    ///
+    /// ```text
+    /// store thread ──held──────────────────────────────► released
+    /// deploy ───────── waits for the store ───────────────► applied
+    /// alice ──upgrade──► 101 (at once)
+    /// probe ──/health──► 200 (at once)
+    /// bob ──prelude+hello──── waits ───────────────────────► server hello
+    /// ```
+    #[test]
+    fn a_busy_store_thread_holds_back_no_upgrade_or_health_check() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PROMPT: Duration = Duration::from_secs(2);
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = server.block_on(async {
+            ServerBuilder::new(AppId::random())
+                .with_auth_config(AuthConfig {
+                    admin_secret: Some("admin-secret".to_owned()),
+                    backend_secret: Some("backend-secret".to_owned()),
+                    ..Default::default()
+                })
+                .with_storage(StorageBackend::Persistent {
+                    path: data_dir.path().to_path_buf(),
+                })
+                .with_schema(Schema::new())
+                .with_core_server_shell_schema(ws_public_schema_convert())
+                .build()
+                .await
+                .expect("build durable state")
+                .state
+        });
+        let addr = server.block_on(start_ws_test_server(state.clone()));
+        // The clients run on a runtime of their own: only the server's
+        // request thread is under test.
+        let client = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let release = state.runtime().expect("runtime").hold_owner_for_test();
+        // A deployment arriving now (a createJazz cold start publishing its
+        // bundle) reads its kept declarations on the held store thread.
+        let queued_rx = state.deploy_hooks.signal_kept_read_queued();
+        let deploy = server.spawn(crate::server::deployment::deploy_body(
+            state.clone(),
+            crate::server::deployment::DeployRequest {
+                target_schema_hash: String::new(),
+                schemas: Vec::new(),
+                migrations: Vec::new(),
+                permissions: Default::default(),
+                allow_dropping_history: false,
+            }
+            .into(),
+        ));
+        client
+            .block_on(queued_rx)
+            .expect("the deploy queues its read");
+        // Bob's handshake waits for his session, which the store opens.
+        let bob = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(open_negotiated_ws(
+                        addr,
+                        &state,
+                        AuthorSubject::for_test_bytes([0xb0; 16]),
+                    ))
+            })
+        };
+
+        let alice = client.block_on(async {
+            tokio::time::timeout(PROMPT, connect_async(ws_url(addr, state.app_id))).await
+        });
+        assert!(
+            matches!(alice, Ok(Ok(_))),
+            "Alice's upgrade is answered while the store thread is busy"
+        );
+        let health = client.block_on(async {
+            tokio::time::timeout(PROMPT, async {
+                let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                tcp.write_all(b"GET /health HTTP/1.1\r\nhost: core\r\nconnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut status = [0u8; 12];
+                tcp.read_exact(&mut status).await.unwrap();
+                status
+            })
+            .await
+        });
+        assert_eq!(
+            health.as_ref().map(|status| &status[..]),
+            Ok(&b"HTTP/1.1 200"[..]),
+            "/health answers while the store thread is busy"
+        );
+        assert!(!bob.is_finished(), "Bob's hello waits for the store");
+
+        release.send(()).unwrap();
+        bob.join().expect("Bob negotiates once the store is free");
+        let _ = server.block_on(deploy).expect("deploy task");
+        server.block_on(async {
+            state.shutdown.request_shutdown();
+            state.run_shutdown_finalization().await;
+        });
+    }
+
+    /// `wire-early-accept-v1`: a client that offered `FEATURE_EARLY_ACCEPT`
+    /// hears `Accepted` at once while the store thread is held, then
+    /// `Progress` that turns to `CoreBusy`, and finally the server hello. A
+    /// client that did not offer it hears nothing until the hello, as from
+    /// a core that predates the feature.
+    #[test]
+    fn a_core_with_a_busy_store_says_so_to_a_client_that_asked() {
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = server.block_on(async {
+            ServerBuilder::new(AppId::random())
+                .with_auth_config(AuthConfig {
+                    admin_secret: Some("admin-secret".to_owned()),
+                    ..Default::default()
+                })
+                .with_storage(StorageBackend::Persistent {
+                    path: data_dir.path().to_path_buf(),
+                })
+                .with_schema(Schema::new())
+                .with_core_server_shell_schema(ws_public_schema_convert())
+                .build()
+                .await
+                .expect("build durable state")
+                .state
+        });
+        let addr = server.block_on(start_ws_test_server(state.clone()));
+        let release = state.runtime().expect("runtime").hold_owner_for_test();
+        let identity = AuthorSubject::for_test_bytes([0xc0; 16]);
+        let client = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        client.block_on(async {
+            type Ws = tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >;
+            async fn next_frame(ws: &mut Ws, wait: Duration) -> Option<WireFrame> {
+                let message = tokio::time::timeout(wait, ws.next()).await.ok()?;
+                let WsMessage::Binary(batch) = message?.expect("websocket result") else {
+                    panic!("expected a binary frame batch");
+                };
+                let frames: Vec<Vec<u8>> = postcard::from_bytes(&batch).unwrap();
+                assert_eq!(frames.len(), 1);
+                Some(decode_frame(&frames[0]).expect("a wire frame"))
+            }
+            async fn send_hello(ws: &mut Ws, prelude: Vec<u8>, features: u64) {
+                ws.send(WsMessage::Binary(prelude.into())).await.unwrap();
+                ws.send(WsMessage::Binary(
+                    ws_client_hello_batch_with_features(features).into(),
+                ))
+                .await
+                .unwrap();
+            }
+            let (mut early, _) = connect_async(ws_url(addr, state.app_id)).await.unwrap();
+            send_hello(
+                &mut early,
+                ws_prelude(identity),
+                jazz::wire::FEATURE_EARLY_ACCEPT,
+            )
+            .await;
+            let (mut legacy, _) = connect_async(ws_url(addr, state.app_id)).await.unwrap();
+            send_hello(&mut legacy, ws_prelude(identity), 0).await;
+
+            assert_eq!(
+                next_frame(&mut early, Duration::from_secs(2)).await,
+                Some(WireFrame::Accepted),
+                "the core accepts at once, before the store is free"
             );
-        }
+            let mut stages = Vec::new();
+            while stages.last() != Some(&jazz::wire::WireProgressStage::CoreBusy) {
+                match next_frame(&mut early, Duration::from_secs(5)).await {
+                    Some(WireFrame::Progress(progress)) => stages.push(progress.stage),
+                    other => panic!("expected progress while the store is held, got {other:?}"),
+                }
+            }
+            assert_eq!(stages[0], jazz::wire::WireProgressStage::OpeningSession);
+            assert!(
+                next_frame(&mut legacy, Duration::from_millis(300))
+                    .await
+                    .is_none(),
+                "a client that did not ask hears nothing before the hello"
+            );
+
+            release.send(()).unwrap();
+            loop {
+                match next_frame(&mut early, Duration::from_secs(10)).await {
+                    Some(WireFrame::Progress(_)) => continue,
+                    Some(WireFrame::Hello(hello)) => {
+                        assert_eq!(hello.features & jazz::wire::FEATURE_EARLY_ACCEPT, 0);
+                        break;
+                    }
+                    other => panic!("expected the server hello, got {other:?}"),
+                }
+            }
+            assert!(matches!(
+                next_frame(&mut legacy, Duration::from_secs(10)).await,
+                Some(WireFrame::Hello(_))
+            ));
+        });
+        server.block_on(async {
+            state.shutdown.request_shutdown();
+            state.run_shutdown_finalization().await;
+        });
     }
 
     // Internal route-boundary guard: WebSocket message boundaries are not
@@ -7441,7 +7942,7 @@ mod tests {
             .await
             .unwrap();
         let mut stream = runtime.open_wire_stream(session).unwrap();
-        let mut send = |id: u64, op: ThinOp| {
+        let send = |id: u64, op: ThinOp| {
             let runtime = runtime.clone();
             async move {
                 let room = runtime
@@ -8912,6 +9413,29 @@ mod tests {
         }
     }
 
+    /// Rounds in a row that may send and receive nothing before a slow
+    /// upload counts as stuck.
+    const SLOW_UPLOAD_IDLE_ROUNDS: usize = 10;
+
+    /// Every batch the server has queued for the client, read on the paused
+    /// clock: the wait for the next one ends once nothing in this runtime
+    /// is left to run, not after real time. Server pings are answered as
+    /// they are read, so the link stays live.
+    async fn drain_ws_encoded_frames(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) -> Vec<Vec<u8>> {
+        tokio::time::pause();
+        let mut frames = Vec::new();
+        while let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(1), ws.next()).await
+        {
+            if let Ok(WsMessage::Binary(bytes)) = message {
+                frames.extend(postcard::from_bytes::<Vec<Vec<u8>>>(&bytes).unwrap_or_default());
+            }
+        }
+        tokio::time::resume();
+        frames
+    }
+
     /// The reason of the server's Close, read off the raw socket once the
     /// server has ended it. (Read through tungstenite, the client would
     /// answer the queued pings into a socket already gone.)
@@ -8968,19 +9492,27 @@ mod tests {
             .map(|index| client.write_todo(&format!("{index} {title}")))
             .collect::<Vec<_>>();
 
+        let runtime = state.runtime().expect("runtime");
         let mut largest = 0;
         let mut trickled = 0;
         let mut outbound = client.tick_take();
-        // Real time: the paused clock jumps minutes while trickling.
-        let deadline = std::time::Instant::now() + WS_SETTLE_DEADLINE;
+        // No real-time deadline: each round trickles what the client has to
+        // send on the paused clock, runs a server tick to completion (an
+        // explicit barrier, so what arrived has been taken), then reads
+        // every answer the server queued. An upload that does not land
+        // leaves rounds that send and receive nothing.
+        let mut idle_rounds = 0;
         while writes
             .iter()
             .any(|write| client.write_fate(write).is_none())
         {
-            assert!(std::time::Instant::now() < deadline, "the upload must land");
-            // Only the upload runs on the paused clock: the server's answers
-            // are awaited in real time, as its runtime works on its own.
+            assert!(
+                idle_rounds < SLOW_UPLOAD_IDLE_ROUNDS,
+                "the upload must land"
+            );
+            let mut sent = false;
             for message in encode_ws_frame_batches(&outbound).expect("encode client frames") {
+                sent = true;
                 largest = largest.max(message.len());
                 trickled += message.len();
                 tokio::time::pause();
@@ -8992,7 +9524,13 @@ mod tests {
                     "a link whose message is still arriving must stay open"
                 );
             }
-            let inbound = try_receive_ws_encoded_frames(&mut ws).await;
+            runtime.tick_for_test().await;
+            let inbound = drain_ws_encoded_frames(&mut ws).await;
+            idle_rounds = if sent || !inbound.is_empty() {
+                0
+            } else {
+                idle_rounds + 1
+            };
             outbound = if inbound.is_empty() {
                 client.tick_take()
             } else {
@@ -9008,6 +9546,68 @@ mod tests {
             assert!(
                 matches!(client.write_fate(write), Some(Ok(()))),
                 "every trickled row must land"
+            );
+        }
+    }
+
+    // Internal route-boundary test: whether the store ticks because input
+    // arrived, or only on its idle tick, is not observable through the
+    // public client. Idle ticks are held off, so only input can tick it, and
+    // each round waits until the store has taken what arrived and has
+    // nothing left to do: no real-time deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_slow_input_is_answered_without_an_explicit_tick() {
+        let state = make_ws_convergence_test_state().await;
+        let client = TestClient::new(ws_public_schema_convert(), 0xa4, 0xa400).await;
+        let mut ws =
+            open_negotiated_duplex_ws(&state, AuthorSubject::for_test_bytes([0xa4; 16])).await;
+        let (_, setup_attachment) = settle_ws_todos_query(&client, &mut ws).await;
+        client.detach_query(setup_attachment);
+        let waits = state.store.as_ref().expect("store").host_waits();
+        waits.hold_idle_ticks();
+
+        let writes = (0..3)
+            .map(|index| client.write_todo(&format!("slow {index}")))
+            .collect::<Vec<_>>();
+        let mut outbound = client.tick_take();
+        let mut idle_rounds = 0;
+        while writes
+            .iter()
+            .any(|write| client.write_fate(write).is_none())
+        {
+            assert!(
+                idle_rounds < SLOW_UPLOAD_IDLE_ROUNDS,
+                "the server must answer slow input on its own"
+            );
+            let mut receives = waits.receives();
+            let mut sent = false;
+            for message in encode_ws_frame_batches(&outbound).expect("encode client frames") {
+                sent = true;
+                receives += 1;
+                // Each message takes longer to arrive than the idle timeout.
+                tokio::time::pause();
+                trickle(&mut ws, &client_binary_frame(&message)).await;
+                tokio::time::resume();
+            }
+            waits
+                .idle_after_receives("the store taking the slow input", receives)
+                .await;
+            let inbound = drain_ws_encoded_frames(&mut ws).await;
+            idle_rounds = if sent || !inbound.is_empty() {
+                0
+            } else {
+                idle_rounds + 1
+            };
+            outbound = if inbound.is_empty() {
+                client.tick_take()
+            } else {
+                client.receive_tick_take(inbound)
+            };
+        }
+        for write in &writes {
+            assert!(
+                matches!(client.write_fate(write), Some(Ok(()))),
+                "every slow row must land"
             );
         }
     }
@@ -9040,5 +9640,301 @@ mod tests {
         );
         tokio::time::sleep(WS_IDLE_TIMEOUT + WS_KEEPALIVE_PING_INTERVAL * 2).await;
         assert_eq!(server_close_reason(&mut ws).await, "websocket idle timeout");
+    }
+
+    /// Set `encryption.classicalKeys` through the admin route to exactly
+    /// `stage`, lowering it if need be (as `jazz.encryption.setClassicalKeys`
+    /// does).
+    async fn set_classical_keys(addr: std::net::SocketAddr, state: &Arc<ServerState>, stage: &str) {
+        let answer = crate::http_client()
+            .post(format!(
+                "http://{addr}/apps/{}/admin/accounts/encryption-settings",
+                state.app_id
+            ))
+            .header("x-jazz-admin-secret", "admin-secret")
+            .json(&serde_json::json!({ "classicalKeys": stage, "allowLowering": true }))
+            .send()
+            .await
+            .expect("encryption-settings");
+        assert_eq!(answer.status(), axum::http::StatusCode::OK);
+    }
+
+    /// Accept a todo on the core itself; its accepted position after.
+    async fn accept_a_todo(state: &Arc<ServerState>) -> u64 {
+        state
+            .runtime()
+            .expect("runtime")
+            .with_db_for_test(|db| {
+                jazz::db::block_on(db.insert(
+                    "todos",
+                    BTreeMap::from([
+                        ("title".to_owned(), CoreValue::String("cut".to_owned())),
+                        ("done".to_owned(), CoreValue::Bool(false)),
+                    ]),
+                    Default::default(),
+                ))
+                .map_err(|error| error.to_string())?;
+                Ok(db.accepted_through())
+            })
+            .await
+            .expect("accept a todo")
+    }
+
+    /// Pump `client` until its encryption stage is `expected`.
+    async fn pump_until_stage(
+        client: &TestClient,
+        ws: &mut tokio_tungstenite::WebSocketStream<impl TestWsIo>,
+        expected: jazz::protocol::EncryptionStage,
+    ) {
+        let start = tokio::time::Instant::now();
+        while client.db.encryption_stage() != Some(expected) {
+            assert!(
+                start.elapsed() < WS_PUMP_DEADLINE,
+                "the client never got {expected:?}; it holds {:?}",
+                client.db.encryption_stage()
+            );
+            let _ = pump_core_websocket_transport_once(client, ws).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Alice's link negotiated the encryption stage. She is told the
+    /// core's stage once admitted, and each stage the app's backend sets
+    /// after: a stricter stage carries the core's accepted position when it
+    /// was set as its cut, setting the stage in force again keeps its cuts,
+    /// and a looser one drops the stricter cuts.
+    ///
+    /// ```text
+    /// backend ──encryption-settings──► core ──Welcome, EncryptionStage──► alice
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_the_encryption_stage_reaches_a_negotiated_client_and_records_its_cuts() {
+        use jazz::protocol::EncryptionStage;
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let schema = ws_public_schema_convert();
+        let alice = TestClient::new(schema, 0xa1, 0xa100).await;
+        let mut ws_alice = open_negotiated_ws_with_prelude_and_features(
+            addr,
+            &state,
+            ws_prelude(AuthorSubject::for_test_bytes([0xa1; 16])),
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        )
+        .await;
+
+        pump_until_stage(&alice, &mut ws_alice, EncryptionStage::Accept).await;
+
+        let unpublished_from = accept_a_todo(&state).await;
+        assert!(unpublished_from > 0);
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        let unpublished = EncryptionStage::UnpublishedOnly {
+            from: unpublished_from,
+        };
+        pump_until_stage(&alice, &mut ws_alice, unpublished).await;
+
+        let refuse_from = accept_a_todo(&state).await;
+        assert!(refuse_from > unpublished_from);
+        set_classical_keys(addr, &state, "refuse").await;
+        let refused = EncryptionStage::Refuse {
+            unpublished_from,
+            from: refuse_from,
+        };
+        pump_until_stage(&alice, &mut ws_alice, refused).await;
+
+        accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "refuse").await;
+        let held = state
+            .runtime()
+            .expect("runtime")
+            .with_db_for_test(|db| Ok(db.encryption_stage()))
+            .await
+            .unwrap();
+        assert_eq!(held, Some(refused), "the same stage again keeps its cuts");
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        pump_until_stage(&alice, &mut ws_alice, unpublished).await;
+        set_classical_keys(addr, &state, "accept").await;
+        pump_until_stage(&alice, &mut ws_alice, EncryptionStage::Accept).await;
+
+        let again = accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "refuse").await;
+        pump_until_stage(
+            &alice,
+            &mut ws_alice,
+            EncryptionStage::Refuse {
+                unpublished_from: again,
+                from: again,
+            },
+        )
+        .await;
+    }
+
+    /// The first frame a client offering `features` gets after its prelude
+    /// and Hello, read with its reason.
+    async fn ws_first_frame(
+        addr: std::net::SocketAddr,
+        state: &Arc<ServerState>,
+        identity: AuthorSubject,
+        features: u64,
+    ) -> WireFrame {
+        let (mut ws, _) = connect_async(ws_url(addr, state.app_id))
+            .await
+            .expect("connect");
+        ws.send(WsMessage::Binary(ws_prelude(identity).into()))
+            .await
+            .expect("send prelude");
+        ws.send(WsMessage::Binary(
+            ws_client_hello_batch_with_features(features).into(),
+        ))
+        .await
+        .expect("send hello");
+        let response = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("an answer")
+            .expect("a frame")
+            .expect("a websocket result");
+        let WsMessage::Binary(bytes) = response else {
+            panic!("expected a frame batch, got {response:?}")
+        };
+        let frames: Vec<Vec<u8>> = postcard::from_bytes(&bytes).expect("frame batch");
+        jazz::wire::decode_frame_with_error_reason(&frames[0]).expect("a frame")
+    }
+
+    /// Asserts `frame` is the refusal of a client too old for the app's
+    /// encryption stage: `post_quantum_required`, never retried.
+    fn assert_update_required(frame: &WireFrame) {
+        let WireFrame::Error(error) = frame else {
+            panic!("expected the update refusal, got {frame:?}")
+        };
+        assert_eq!(error.code, WireErrorCode::AuthFailed);
+        assert_eq!(error.retry, WireRetry::Never);
+        assert_eq!(
+            error.reason,
+            Some(jazz::wire::WireErrorReason::PostQuantumRequired)
+        );
+        assert!(
+            error.message.starts_with("post_quantum_required"),
+            "{error:?}"
+        );
+    }
+
+    /// A client whose link does not read the encryption stage (one from
+    /// before post-quantum keys) syncs under `accept`, and is refused under
+    /// `unpublished-only` and `refuse` with the update refusal; a current
+    /// client is admitted under every stage.
+    ///
+    /// ```text
+    /// accept:           older ──Hello──► core ──Hello──► older
+    /// unpublished-only: older ──Hello──► core ──Error(post_quantum_required)──► older
+    /// refuse:           older ──Hello──► core ──Error(post_quantum_required)──► older
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_a_client_without_the_encryption_stage_is_refused_under_the_stricter_stages() {
+        use jazz::wire::{FEATURE_ENCRYPTION_STAGE, FEATURE_TYPED_ERROR_REASON};
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let identity = AuthorSubject::for_test_bytes([0xc3; 16]);
+        let older =
+            (current_wire_features() & !FEATURE_ENCRYPTION_STAGE) | FEATURE_TYPED_ERROR_REASON;
+        let current = current_wire_features() | FEATURE_TYPED_ERROR_REASON;
+
+        set_classical_keys(addr, &state, "accept").await;
+        for features in [older, current] {
+            let frame = ws_first_frame(addr, &state, identity, features).await;
+            assert!(matches!(frame, WireFrame::Hello(_)), "{frame:?}");
+        }
+        for stage in ["unpublished-only", "refuse"] {
+            accept_a_todo(&state).await;
+            set_classical_keys(addr, &state, stage).await;
+            assert_update_required(&ws_first_frame(addr, &state, identity, older).await);
+            let frame = ws_first_frame(addr, &state, identity, current).await;
+            assert!(matches!(frame, WireFrame::Hello(_)), "{stage}: {frame:?}");
+        }
+    }
+
+    /// Once a stricter stage was stored, loosening to `accept` keeps older
+    /// clients refused: accounts may hold records they cannot follow. A
+    /// current client is admitted.
+    ///
+    /// ```text
+    /// backend ──unpublished-only, then accept──► core
+    /// older ──Hello──► core ──Error(post_quantum_required)──► older
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_loosening_to_accept_keeps_older_clients_refused() {
+        use jazz::wire::{FEATURE_ENCRYPTION_STAGE, FEATURE_TYPED_ERROR_REASON};
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let identity = AuthorSubject::for_test_bytes([0xc4; 16]);
+        let older =
+            (current_wire_features() & !FEATURE_ENCRYPTION_STAGE) | FEATURE_TYPED_ERROR_REASON;
+        accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        set_classical_keys(addr, &state, "accept").await;
+        assert_update_required(&ws_first_frame(addr, &state, identity, older).await);
+        let frame = ws_first_frame(
+            addr,
+            &state,
+            identity,
+            current_wire_features() | FEATURE_TYPED_ERROR_REASON,
+        )
+        .await;
+        assert!(matches!(frame, WireFrame::Hello(_)), "{frame:?}");
+    }
+
+    /// A client without the encryption stage that synced under `accept` is
+    /// ended with the update refusal once the stage becomes stricter.
+    ///
+    /// ```text
+    /// accept: older ◄──Welcome── core
+    /// backend ──unpublished-only──► core ──Error(post_quantum_required)──► older
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_a_stricter_stage_ends_a_synced_client_without_the_encryption_stage() {
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let older = TestClient::new(ws_public_schema_convert(), 0xb2, 0xb200).await;
+        let mut ws = open_negotiated_ws_with_prelude_and_features(
+            addr,
+            &state,
+            ws_prelude(AuthorSubject::for_test_bytes([0xb2; 16])),
+            jazz::wire::FEATURE_TYPED_ERROR_REASON,
+        )
+        .await;
+        let start = tokio::time::Instant::now();
+        while !older
+            .received
+            .borrow()
+            .iter()
+            .any(|message| matches!(message, SyncMessage::Welcome { .. }))
+        {
+            assert!(start.elapsed() < WS_PUMP_DEADLINE, "never welcomed");
+            let _ = pump_core_websocket_transport_once(&older, &mut ws).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        accept_a_todo(&state).await;
+        set_classical_keys(addr, &state, "unpublished-only").await;
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = ws
+                    .next()
+                    .await
+                    .expect("websocket ended before an error frame")
+                    .expect("websocket result");
+                let WsMessage::Binary(bytes) = message else {
+                    continue;
+                };
+                let frames: Vec<Vec<u8>> = postcard::from_bytes(&bytes).expect("frame batch");
+                for frame in frames {
+                    let frame = jazz::wire::decode_frame_with_error_reason(&frame).expect("frame");
+                    if matches!(frame, WireFrame::Error(_)) {
+                        return frame;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the update refusal");
+        assert_update_required(&error);
     }
 }

@@ -269,6 +269,8 @@ struct Recorded {
     /// Changes each message before it is sent, as another build would
     /// have sent it.
     rewrite: Option<Rewrite>,
+    /// The wire features both ends negotiated: none, unless a test asks.
+    features: jazz::wire::WireFeatures,
 }
 
 pub type Rewrite = fn(SyncMessage) -> SyncMessage;
@@ -302,6 +304,14 @@ impl Transport for Recorded {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.features
+    }
+
+    fn features_known(&self) -> bool {
+        true
+    }
 }
 
 /// `client` connected to `server`; every frame either sends is recorded.
@@ -320,7 +330,18 @@ pub fn link_as_refusing_reads(
     who: AuthorSubject,
     refusals: Option<ReadRefusals>,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
-    link_with(client, server, who, refusals, None)
+    link_with_features(client, server, who, refusals, jazz::wire::FEATURE_NONE)
+}
+
+/// [`link_as_refusing_reads`] over a link that negotiated `features`.
+pub fn link_with_features(
+    client: &Db,
+    server: &Db,
+    who: AuthorSubject,
+    refusals: Option<ReadRefusals>,
+    features: jazz::wire::WireFeatures,
+) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+    link_with(client, server, who, refusals, None, features)
 }
 
 fn link_with(
@@ -329,6 +350,7 @@ fn link_with(
     who: AuthorSubject,
     refusals: Option<ReadRefusals>,
     rewrite: Option<Rewrite>,
+    features: jazz::wire::WireFeatures,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
@@ -339,6 +361,7 @@ fn link_with(
         wire: wire.clone(),
         refusals,
         rewrite: None,
+        features,
     })));
     jazz::db::block_on(server.accept_subscriber(
         Box::new(Recorded {
@@ -347,6 +370,7 @@ fn link_with(
             wire: wire.clone(),
             refusals: None,
             rewrite,
+            features,
         }),
         who,
     ))
@@ -371,6 +395,7 @@ pub fn link_pinned(
         wire: wire.clone(),
         refusals: None,
         rewrite: None,
+        features: jazz::wire::FEATURE_NONE,
     })));
     block_on(server.accept_pinned_subscriber(
         Box::new(Recorded {
@@ -379,6 +404,7 @@ pub fn link_pinned(
             wire: wire.clone(),
             refusals: None,
             rewrite: None,
+            features: jazz::wire::FEATURE_NONE,
         }),
         who,
         None,
@@ -823,7 +849,37 @@ pub fn recorded_session(
     node: u8,
     path: Option<&Path>,
 ) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
-    session_with(client, server, who, settings, node, path, None)
+    session_with_features(
+        client,
+        server,
+        who,
+        settings,
+        node,
+        path,
+        jazz::wire::FEATURE_NONE,
+    )
+}
+
+/// [`recorded_session`] over a link that negotiated `features`.
+pub fn session_with_features(
+    client: &E2eeClient,
+    server: &Db,
+    who: AuthorSubject,
+    settings: &EncryptionSettings,
+    node: u8,
+    path: Option<&Path>,
+    features: jazz::wire::WireFeatures,
+) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
+    session_on(
+        client,
+        server,
+        who,
+        secure_schema_with(settings),
+        node,
+        path,
+        None,
+        features,
+    )
 }
 
 /// [`recorded_session`], with every message from `server` passed through
@@ -845,6 +901,7 @@ pub fn session_with(
         node,
         path,
         rewrite,
+        jazz::wire::FEATURE_NONE,
     )
 }
 
@@ -857,7 +914,16 @@ pub fn recorded_session_with(
     node: u8,
     path: Option<&Path>,
 ) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
-    session_on(client, server, who, schema, node, path, None)
+    session_on(
+        client,
+        server,
+        who,
+        schema,
+        node,
+        path,
+        None,
+        jazz::wire::FEATURE_NONE,
+    )
 }
 
 fn session_on(
@@ -868,6 +934,7 @@ fn session_on(
     node: u8,
     path: Option<&Path>,
     rewrite: Option<Rewrite>,
+    features: jazz::wire::WireFeatures,
 ) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
     let config = DbConfig::new(
         schema,
@@ -881,7 +948,7 @@ fn session_on(
         Some(path) => block_on(Db::open_at(config, path, FileOptions::default())).unwrap(),
         None => block_on(Db::open(config)).unwrap(),
     };
-    let (link, wire) = link_with(&db, server, who, None, rewrite);
+    let (link, wire) = link_with(&db, server, who, None, rewrite, features);
     pump(server, &db);
     assert!(
         jazz::db::block_on(client.prepare(&db)).unwrap(),

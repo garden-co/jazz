@@ -1,6 +1,6 @@
 import { createOpenTransactionId, type TxId } from "../runtime/client.js";
 import type { WasmDb } from "jazz-wasm";
-import { loadWasmModule, type WasmModule } from "../runtime/wasm-loader.js";
+import { loadWasmModule, type WasmModule, type WasmVariant } from "../runtime/wasm-loader.js";
 import { IndexedDbPageStore } from "../runtime/indexeddb-page-store.js";
 import {
   acquireBrowserPhysicalDatabaseEpoch,
@@ -27,7 +27,9 @@ import {
   type BrowserWorkerLifecycleTrace,
   type BrowserSharedWorkerConnectRequest,
   type BrowserSharedWorkerConnectResponse,
+  type BrowserSharedWorkerAttachRequest,
   type BrowserSharedWorkerBootstrapCancelRequest,
+  type BrowserSharedWorkerBootstrapLivenessRequest,
   type BrowserDeleteStoreRequest,
   type BrowserDeleteStoreResponse,
   type BrowserWorkerInitOptions,
@@ -245,6 +247,8 @@ const physicalDatabaseOwnerAdmissions = new Map<string, Promise<PhysicalDatabase
 const inspectorControlPorts = new Set<MessagePort>();
 let wasmModulePromise: Promise<WasmModule> | null = null;
 let wasmModuleSource: string | null = null;
+/** The build this realm loaded: one for its whole life, as its name says. */
+let wasmModuleVariant: WasmVariant | null = null;
 let contextInitializationTail: Promise<void> = Promise.resolve();
 let nextResetId = 1;
 // A port has joined this worker but has not yet completed its first durable
@@ -468,14 +472,38 @@ function attachBootstrapPort(
   let operationStarted = false;
   let runtimeAdmission = false;
   const parentLifetime = new AbortController();
+  // A tab that connected before its runtime existed asks to attach here.
+  // Until the worker watches that page's liveness lock, nothing tells it the
+  // page went away (the page posts the lock's name once it is granted), so a
+  // held admission expires as an idle bootstrap port does.
+  let askToAttach!: () => void;
+  let expireAttachHold!: (error: Error) => void;
+  const attachAsked = new Promise<void>((resolve, reject) => {
+    askToAttach = resolve;
+    expireAttachHold = reject;
+  });
+  attachAsked.catch(() => undefined);
+  let attachHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  let livenessWatched = false;
+  const attachHold: AttachHold = {
+    asked: attachAsked,
+    prepared() {
+      if (livenessWatched || bootstrapFinished) return;
+      attachHoldTimer = setTimeout(
+        () => expireAttachHold(new Error(BROWSER_ATTACH_HOLD_EXPIRED)),
+        BOOTSTRAP_IDLE_MS,
+      );
+    },
+  };
   // A vanished page or iframe may never deliver a close message. Probe-only
   // ports remain unclaimed; starting runtime admission or lease allocation
   // clears this timer and uses that operation's own cancellation protocol.
-  const idleTimer = setTimeout(() => closeBootstrapPort(), 30_000);
+  const idleTimer = setTimeout(() => closeBootstrapPort(), BOOTSTRAP_IDLE_MS);
   const finishBootstrap = () => {
     if (bootstrapFinished) return;
     bootstrapFinished = true;
     clearTimeout(idleTimer);
+    clearTimeout(attachHoldTimer);
     pendingBootstrapOperations -= 1;
     maybeCloseWorker();
     retireUnclaimedRuntimeOwners();
@@ -495,6 +523,8 @@ function attachBootstrapPort(
   function onBootstrapMessage(
     messageEvent: MessageEvent<
       | BrowserSharedWorkerConnectRequest
+      | BrowserSharedWorkerAttachRequest
+      | BrowserSharedWorkerBootstrapLivenessRequest
       | BrowserSharedWorkerBootstrapCancelRequest
       | BrowserForegroundNodeLeaseProbeRequest
       | BrowserForegroundNodeLeaseAcquireRequest
@@ -510,6 +540,28 @@ function attachBootstrapPort(
       post(port, { type: "runtime-bootstrap-cancelled" });
       detachBootstrapListeners();
       finishBootstrap();
+      return;
+    }
+    if (message?.type === "attach-runtime" && runtimeAdmission) {
+      clearTimeout(attachHoldTimer);
+      askToAttach();
+      return;
+    }
+    if (message?.type === "bootstrap-liveness-lock" && runtimeAdmission) {
+      // The page went away before it attached: fence the admission as a
+      // cancel does. Attaching (which detaches these listeners) or a cancel
+      // stops the watch, which from now on replaces the hold's expiry.
+      livenessWatched = true;
+      clearTimeout(attachHoldTimer);
+      const locks = (globalThis.navigator as Navigator | undefined)?.locks;
+      locks
+        ?.request(message.name, { signal: parentLifetime.signal }, () => {
+          if (bootstrapFinished) return;
+          parentLifetime.abort();
+          detachBootstrapListeners();
+          finishBootstrap();
+        })
+        .catch(() => undefined);
       return;
     }
     if (operationStarted) return;
@@ -604,10 +656,16 @@ function attachBootstrapPort(
         message.options.authSessionKey,
       );
       post(port, { type: "worker-alive" });
-      void connectTab(port, message, parentLifetime.signal, () => {
-        detachBootstrapListeners();
-        finishBootstrap();
-      });
+      void connectTab(
+        port,
+        message,
+        parentLifetime.signal,
+        () => {
+          detachBootstrapListeners();
+          finishBootstrap();
+        },
+        message.attachWhenAsked ? attachHold : null,
+      );
     } else {
       detachBootstrapListeners();
       if (probedLeaseAttemptId !== null && message.attemptId !== probedLeaseAttemptId) {
@@ -1052,11 +1110,26 @@ function retireUnclaimedRuntimeOwners(): void {
   }
 }
 
+/** How long a bootstrap port may sit without an operation, or a held admission without its page's liveness lock. */
+const BOOTSTRAP_IDLE_MS = 30_000;
+const BROWSER_ATTACH_HOLD_EXPIRED =
+  "The tab did not attach to its prepared runtime in time, and its page's liveness is not watched";
+
+/** A tab connecting before its runtime exists: the worker holds its admission until it asks to attach. */
+interface AttachHold {
+  /** Resolves when the tab asks to attach; rejects when the hold expires. */
+  asked: Promise<void>;
+  /** The worker answered `runtime-prepared`: the hold's expiry starts, unless the page's liveness is watched. */
+  prepared(): void;
+}
+
 async function connectTab(
   port: MessagePort,
   message: BrowserSharedWorkerConnectRequest,
   signal: AbortSignal,
   finishBootstrap: () => void,
+  /** Set when the tab connected before its runtime existed. */
+  attachHold: AttachHold | null = null,
 ): Promise<void> {
   const claim = Symbol("runtime-admission");
   let claimedContext: RuntimeContext | undefined;
@@ -1150,6 +1223,37 @@ async function connectTab(
       return configureServer(context, message.options);
     });
     assertAdmission();
+    if (attachHold) {
+      const admitted = context;
+      // The store is open and this tab admitted: dial the server now, as
+      // the tab's first message would, so the link is up when the tab's
+      // runtime comes. The claim stays held meanwhile, as for a connect in
+      // flight: the context is not released, and another sign-in or build
+      // is refused just as while this tab connects.
+      await enqueueTransportTransition(admitted, () => {
+        assertAdmission();
+        if (!admitted.explicitlyDisconnected) ensureServerConnection(admitted);
+      });
+      assertAdmission();
+      post(port, { type: "runtime-prepared" });
+      attachHold.prepared();
+      await new Promise<void>((resolve, reject) => {
+        const aborted = () => reject(signal.reason);
+        if (signal.aborted) return aborted();
+        signal.addEventListener("abort", aborted, { once: true });
+        attachHold.asked.then(
+          () => {
+            signal.removeEventListener("abort", aborted);
+            resolve();
+          },
+          (error: unknown) => {
+            signal.removeEventListener("abort", aborted);
+            reject(error);
+          },
+        );
+      });
+      assertAdmission();
+    }
     // No await between the final fence, peer publication and listener handoff.
     attachTab(context, message.tabId, port, message.options.author);
     releaseClaim();
@@ -1363,6 +1467,21 @@ async function initialize(context: RuntimeContext): Promise<void> {
     runtime.onRemoteLinkStateChange(publish, new AbortController().signal);
     runtime.onUpstreamLinkStatusChange(publish, new AbortController().signal);
     runtime.onServerTransportError(publish);
+    // The worker's own link is what its tabs' first loads wait on: tell its
+    // read gate, as a tab's connection manager tells the tab's. Untold, the
+    // gate sees no server until the upstream attaches, and serves a first
+    // load that reaches the worker while it dials from the worker's store
+    // (an empty or stale answer, just before the link connects).
+    let reportedLink: ReturnType<typeof runtime.remoteLinkState> | null = null;
+    const reportLink = () => {
+      if (context.runtime !== runtime) return;
+      const state = runtime.remoteLinkState();
+      if (state === reportedLink) return;
+      reportedLink = state;
+      runtime.setRemoteLinkHint(state);
+    };
+    runtime.onRemoteLinkStateChange(reportLink, new AbortController().signal);
+    reportLink();
     if (options.logLevel === "trace") {
       context.disposeAuxiliaryTrace = context.runtime.onAuxiliaryTrace((entries) => {
         broadcast(context, {
@@ -1405,24 +1524,40 @@ function prefetchWorkerWasmModule(
 async function loadWorkerWasmModule(
   runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
 ): Promise<WasmModule> {
+  const variant = workerWasmVariant(runtimeSources);
+  if (wasmModulePromise && wasmModuleVariant !== variant) {
+    throw new Error(
+      `this SharedWorker runs the ${wasmModuleVariant} WASM build, not the ${variant} one; start a worker scoped to the ${variant} build`,
+    );
+  }
   const source = workerWasmSource(runtimeSources);
   if (wasmModulePromise && (!source || wasmModuleSource !== source)) {
     throw new Error(
       "incompatible WASM asset source for this SharedWorker; start a worker scoped to the new asset URL",
     );
   }
+  // The sources name the build (`wasmVariant`).
   const load = wasmModulePromise ?? loadWasmModule(runtimeSources);
   wasmModulePromise = load;
   wasmModuleSource = source;
+  wasmModuleVariant = variant;
   try {
     return await load;
   } catch (error) {
     if (wasmModulePromise === load) {
       wasmModulePromise = null;
       wasmModuleSource = null;
+      wasmModuleVariant = null;
     }
     throw error;
   }
+}
+
+/** The build a page asked this worker for: plain (no end-to-end encryption) or full. */
+function workerWasmVariant(
+  runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
+): WasmVariant {
+  return runtimeSources?.wasmVariant === "plain" ? "plain" : "full";
 }
 
 function workerWasmSource(

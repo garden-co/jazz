@@ -23,13 +23,6 @@ use crate::ids::{PhysicalColumnId, RowUuid};
 use crate::object::ResultKey;
 use crate::records::{OwnedRecord, RecordDescriptor, Value, ValueType};
 
-/// Encode only the descriptor portion of the named-cell input role. This is
-/// also the owner for cross-language descriptor corpus generation.
-pub fn encode_named_cell_descriptor(descriptor: &RecordDescriptor) -> Result<Vec<u8>, String> {
-    postcard::to_allocvec(&publication_type::NativeDescriptor(descriptor))
-        .map_err(|error| error.to_string())
-}
-
 /// Encode the named-cell input ABI used by both native hosts. The descriptor
 /// contains names and recursive value types, never compiler field identities.
 pub fn encode_named_cells(record: &OwnedRecord) -> Result<Vec<u8>, String> {
@@ -106,80 +99,80 @@ pub enum RowDescriptorFieldName<'a> {
 
 /// One native binding descriptor entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct RowDescriptorField<'a> {
+struct RowDescriptorField<'a> {
     /// Explicit field provenance and exact descriptor name.
-    pub name: RowDescriptorFieldName<'a>,
+    name: RowDescriptorFieldName<'a>,
     /// Exact type used to decode this record slot.
     #[serde(serialize_with = "publication_type::serialize")]
-    pub value_type: ValueType,
+    value_type: ValueType,
 }
 
 /// A contiguous run of rows with one table and record descriptor.
 #[derive(Clone, Debug, Serialize)]
-pub struct RowBatch<'a> {
+struct RowBatch<'a> {
     /// Logical table name.
-    pub table: &'a str,
+    table: &'a str,
     /// Exact tagged descriptor required to decode `rows.raw`.
-    pub descriptor: Vec<RowDescriptorField<'a>>,
+    descriptor: Vec<RowDescriptorField<'a>>,
     /// Rows in producer order.
-    pub rows: Vec<Row<'a>>,
+    rows: Vec<Row<'a>>,
 }
 
 /// One packed row inside a [`RowBatch`].
 #[derive(Clone, Debug, Serialize)]
-pub struct Row<'a> {
+struct Row<'a> {
     /// Stable source row identity.
-    pub row_id: RowUuid,
+    row_id: RowUuid,
     /// Whether the row is an opt-in deleted historical row.
-    pub deleted: bool,
+    deleted: bool,
     /// Packed record bytes described by the enclosing batch.
-    pub raw: Cow<'a, [u8]>,
+    raw: Cow<'a, [u8]>,
 }
 
 /// Relation snapshot envelope used by both native hosts.
 #[derive(Clone, Debug, Serialize)]
-pub struct RelationSnapshotPayload<'a> {
+struct RelationSnapshotPayload<'a> {
     /// Number of root rows at the beginning of the flattened batch sequence.
-    pub root_count: u64,
+    root_count: u64,
     /// Root and related rows in producer order.
-    pub rows: Vec<RowBatch<'a>>,
+    rows: Vec<RowBatch<'a>>,
 }
 
 /// Incremental subscription envelope used by both native hosts.
 #[derive(Clone, Debug, Serialize)]
-pub struct SubscriptionDeltaPayload<'a> {
+struct SubscriptionDeltaPayload<'a> {
     /// Newly visible rows.
-    pub added: Vec<RowBatch<'a>>,
+    added: Vec<RowBatch<'a>>,
     /// Still-visible rows with changed bytes.
-    pub updated: Vec<RowBatch<'a>>,
+    updated: Vec<RowBatch<'a>>,
     /// Rows no longer visible.
-    pub removed: Vec<RemovedRowPayload>,
+    removed: Vec<RemovedRowPayload>,
     /// One opaque occurrence key per added row.
-    pub added_occurrence_keys: Vec<ResultKey>,
+    added_occurrence_keys: Vec<ResultKey>,
     /// One opaque occurrence key per updated row.
-    pub updated_occurrence_keys: Vec<ResultKey>,
+    updated_occurrence_keys: Vec<ResultKey>,
     /// One opaque occurrence key per removed row.
-    pub removed_occurrence_keys: Vec<ResultKey>,
+    removed_occurrence_keys: Vec<ResultKey>,
     /// Authoritative post-frame position for each added row.
-    pub added_indices: Vec<u64>,
+    added_indices: Vec<u64>,
     /// Authoritative pre-frame position for each updated row.
-    pub updated_previous_indices: Vec<u64>,
+    updated_previous_indices: Vec<u64>,
     /// Authoritative post-frame position for each updated row.
-    pub updated_indices: Vec<u64>,
+    updated_indices: Vec<u64>,
     /// Authoritative pre-frame position for each removed row.
-    pub removed_indices: Vec<u64>,
+    removed_indices: Vec<u64>,
     /// For each updated row, the opted-in columns' splices from its
     /// previous result ([`SubscriptionOutputRow::splices`]).
-    pub updated_splices: Vec<Vec<(String, Vec<crate::db::LargeValueDeltaSplice>)>>,
+    updated_splices: Vec<Vec<(String, Vec<crate::db::LargeValueDeltaSplice>)>>,
 }
 
 /// Removed-row wire identity.
 #[derive(Clone, Debug, Serialize)]
-pub struct RemovedRowPayload {
+struct RemovedRowPayload {
     /// Logical table name.
-    pub table: String,
+    table: String,
     /// Stable source row identity.
-    pub row_id: RowUuid,
+    row_id: RowUuid,
 }
 
 /// Encode a flat row sequence, preserving contiguous batch boundaries.
@@ -208,7 +201,7 @@ fn occurrence(
 }
 
 /// Encode an incremental subscription delta with aligned occurrence sidecars.
-pub fn encode_subscription_delta(
+pub(crate) fn encode_subscription_delta(
     added: &[SubscriptionOutputRow],
     updated: &[SubscriptionOutputRow],
     removed: &[RemovedRow],
@@ -345,7 +338,7 @@ fn published_record(row: &CurrentRow) -> Result<OwnedRecord, postcard::Error> {
 }
 
 /// Group only adjacent rows with equal table and tagged descriptor.
-pub fn row_batches(rows: &[CurrentRow]) -> Result<Vec<RowBatch<'_>>, postcard::Error> {
+fn row_batches(rows: &[CurrentRow]) -> Result<Vec<RowBatch<'_>>, postcard::Error> {
     let mut batches: Vec<RowBatch<'_>> = Vec::new();
     for row in rows {
         let record = published_record(row)?;
@@ -376,7 +369,7 @@ pub fn row_batches(rows: &[CurrentRow]) -> Result<Vec<RowBatch<'_>>, postcard::E
     Ok(batches)
 }
 
-/// One decoded [`RowBatch`]: what a host's reader sees.
+/// A decoded batch of rows from one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedRowBatch {
     /// Logical table name.
@@ -385,13 +378,13 @@ pub struct DecodedRowBatch {
     pub rows: Vec<DecodedRow>,
 }
 
-/// One decoded [`Row`] with its cells by result name.
+/// A decoded row with its cells keyed by result name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedRow {
     /// Stable source row identity.
     pub row_id: RowUuid,
     /// Whether the row is an opt-in deleted historical row.
-    pub deleted: bool,
+    deleted: bool,
     /// Cells by their descriptor name; metadata fields included.
     pub cells: BTreeMap<String, Value>,
 }
@@ -418,7 +411,7 @@ pub fn decode_relation_snapshot(bytes: &[u8]) -> Result<(usize, Vec<DecodedRowBa
     Ok((root_count as usize, batches))
 }
 
-/// Decode the added and updated rows of an [`encode_subscription_delta`]
+/// Decode the added and updated rows of an `encode_subscription_delta`
 /// payload.
 pub fn decode_subscription_delta_rows(
     bytes: &[u8],

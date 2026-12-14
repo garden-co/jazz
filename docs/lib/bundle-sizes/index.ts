@@ -4,7 +4,7 @@ import fallback from "./fallback.json";
 // (see dev/benchmarks/bundle-size/README.md) and uploaded next to the benchmark timeline.
 // The docs build reads them once; if they can't be fetched it uses the copy
 // committed here, so a build never fails for want of a number.
-export const bundleSizesUrl =
+const bundleSizesUrl =
   "https://github.com/garden-co/jazz/releases/download/perf-timeline-data/bundle-sizes.json";
 
 export type BundleSizes = {
@@ -13,8 +13,12 @@ export type BundleSizes = {
   measuredAt: string;
   /** Gzipped JS a Next.js page loads before first render, with `<JazzProvider>` minus without. */
   thinClientAddedGzipBytes: number;
+  /** The full Wasm engine, which apps with end-to-end encryption load. */
   wasmGzipBytes: number;
   wasmRawBytes: number;
+  /** The engine without end-to-end encryption, which every other app loads. */
+  wasmPlainGzipBytes: number;
+  wasmPlainRawBytes: number;
 };
 
 export function parseBundleSizes(value: unknown): BundleSizes | null {
@@ -27,7 +31,9 @@ export function parseBundleSizes(value: unknown): BundleSizes | null {
     typeof v.measuredAt !== "string" ||
     !positive(v.thinClientAddedGzipBytes) ||
     !positive(v.wasmGzipBytes) ||
-    !positive(v.wasmRawBytes)
+    !positive(v.wasmRawBytes) ||
+    !positive(v.wasmPlainGzipBytes) ||
+    !positive(v.wasmPlainRawBytes)
   )
     return null;
   return v as BundleSizes;
@@ -45,10 +51,12 @@ export function aboutMB(bytes: number) {
   return `about ${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} MB`;
 }
 
-export const bundleSizeTokens = {
+const bundleSizeTokens = {
   "%bundle.thin%": (s: BundleSizes) => aboutKB(s.thinClientAddedGzipBytes),
   "%bundle.wasm%": (s: BundleSizes) => aboutMB(s.wasmGzipBytes),
   "%bundle.wasmRaw%": (s: BundleSizes) => aboutMB(s.wasmRawBytes).replace(/^about /, ""),
+  "%bundle.wasmPlain%": (s: BundleSizes) => aboutMB(s.wasmPlainGzipBytes),
+  "%bundle.wasmPlainRaw%": (s: BundleSizes) => aboutMB(s.wasmPlainRawBytes).replace(/^about /, ""),
 } as const;
 
 /** Fills every `%bundle.…%` token; an unknown one fails the build rather than reaching a page. */

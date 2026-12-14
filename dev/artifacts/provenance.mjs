@@ -328,8 +328,17 @@ const sharedInputs = [
 
 const artifactRoots = {
   wasm: "crates/jazz-wasm/Cargo.toml",
+  "wasm-plain": "crates/jazz-wasm/Cargo.toml",
   napi: "crates/jazz-napi/Cargo.toml",
 };
+
+// The browser builds of jazz-wasm: the default one, and the plain one without
+// end-to-end encryption (dev/artifacts/build.mjs `wasmBuilds`).
+const wasmPackages = {
+  wasm: { dir: "crates/jazz-wasm/pkg", outName: "jazz_wasm" },
+  "wasm-plain": { dir: "crates/jazz-wasm/plain/pkg", outName: "jazz_wasm_plain" },
+};
+const isWasmKind = (kind) => kind in wasmPackages;
 
 export function workspaceDependencyInputs(root, rootManifest) {
   const result = spawnSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
@@ -438,30 +447,29 @@ export function workspaceDependencyInputs(root, rootManifest) {
 
 const inputsFor = {
   wasm: [...sharedInputs],
+  "wasm-plain": [...sharedInputs],
   napi: [...sharedInputs],
 };
 
 function artifactHashes(root, kind, options = {}) {
-  const paths =
-    kind === "wasm"
-      ? // Browser tests import the generated JS and declarations as well as the
-        // binary.  Hash the complete generated binding surface: a stale glue
-        // file can silently drop a new Rust argument while the `.wasm` itself is
-        // perfectly current.
-        [
-          join(options.wasmPackageDir ?? join(root, "crates/jazz-wasm/pkg"), "jazz_wasm_bg.wasm"),
-          join(options.wasmPackageDir ?? join(root, "crates/jazz-wasm/pkg"), "jazz_wasm.js"),
-          join(options.wasmPackageDir ?? join(root, "crates/jazz-wasm/pkg"), "jazz_wasm.d.ts"),
-          join(
-            options.wasmPackageDir ?? join(root, "crates/jazz-wasm/pkg"),
-            "jazz_wasm_bg.wasm.d.ts",
-          ),
-        ]
-      : (options.napiBindings ??
-        activeNapiBindings(root) ??
-        readdirSync(join(root, "crates/jazz-napi"), { withFileTypes: true })
-          .filter((entry) => entry.isFile() && entry.name.endsWith(".node"))
-          .map((entry) => join(root, "crates/jazz-napi", entry.name)));
+  const wasmPackage = wasmPackages[kind];
+  const wasmDir = wasmPackage && (options.wasmPackageDir ?? join(root, wasmPackage.dir));
+  const paths = wasmPackage
+    ? // Browser tests import the generated JS and declarations as well as the
+      // binary.  Hash the complete generated binding surface: a stale glue
+      // file can silently drop a new Rust argument while the `.wasm` itself is
+      // perfectly current.
+      [
+        join(wasmDir, `${wasmPackage.outName}_bg.wasm`),
+        join(wasmDir, `${wasmPackage.outName}.js`),
+        join(wasmDir, `${wasmPackage.outName}.d.ts`),
+        join(wasmDir, `${wasmPackage.outName}_bg.wasm.d.ts`),
+      ]
+    : (options.napiBindings ??
+      activeNapiBindings(root) ??
+      readdirSync(join(root, "crates/jazz-napi"), { withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".node"))
+        .map((entry) => join(root, "crates/jazz-napi", entry.name)));
   return paths
     .filter(existsSync)
     .sort()
@@ -513,9 +521,9 @@ function packageInputsFingerprint(root, kind) {
 export function artifactTools(root, kind) {
   return {
     rustc: toolVersion(root, "rustc", ["-Vv"]),
-    wasmPack: kind === "wasm" ? toolVersion(root, "wasm-pack") : "not-applicable",
-    wasmBindgen: kind === "wasm" ? wasmPackToolVersion(root, "wasm-bindgen") : "not-applicable",
-    wasmOpt: kind === "wasm" ? wasmPackToolVersion(root, "wasm-opt") : "not-applicable",
+    wasmPack: isWasmKind(kind) ? toolVersion(root, "wasm-pack") : "not-applicable",
+    wasmBindgen: isWasmKind(kind) ? wasmPackToolVersion(root, "wasm-bindgen") : "not-applicable",
+    wasmOpt: isWasmKind(kind) ? wasmPackToolVersion(root, "wasm-opt") : "not-applicable",
     napi: kind === "napi" ? toolVersion(root, "napi") : "not-applicable",
     ...(kind === "napi" && process.platform === "linux"
       ? {
@@ -555,7 +563,7 @@ export function expectedManifest(root, kind, profile, targetOverride, options = 
       dirtyDiff: injectedGit
         ? process.env.JAZZ_ARTIFACT_GIT_DIRTY_DIFF
         : sha256(
-            `${run(root, "git", ["diff", "--binary", "HEAD", "--", ".", ":(exclude)crates/jazz-wasm/pkg/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-wasm/.pkg-stage-*", ":(exclude)crates/jazz-wasm/.pkg-backup-*", ":(exclude)crates/jazz-wasm/.pkg-transaction.json*", ":(exclude)crates/jazz-wasm/.jazz-correctness-test-artifacts.json", ":(exclude)crates/jazz-napi/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-napi/native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/correctness-native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/native-binding.d.ts", ":(exclude)crates/jazz-napi/native-artifact-fingerprint.cjs", ":(exclude)crates/jazz-napi/native-loader.cjs", ":(exclude)crates/jazz-napi/.native-artifacts/**", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-napi.ts", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"])}\n${run(root, "git", ["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude)crates/jazz-wasm/pkg/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-wasm/.pkg-stage-*", ":(exclude)crates/jazz-wasm/.pkg-backup-*", ":(exclude)crates/jazz-wasm/.pkg-transaction.json*", ":(exclude)crates/jazz-wasm/.jazz-correctness-test-artifacts.json", ":(exclude)crates/jazz-napi/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-napi/native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/correctness-native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/native-binding.d.ts", ":(exclude)crates/jazz-napi/native-artifact-fingerprint.cjs", ":(exclude)crates/jazz-napi/native-loader.cjs", ":(exclude)crates/jazz-napi/.native-artifacts/**", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-napi.ts", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"])}`,
+            `${run(root, "git", ["diff", "--binary", "HEAD", "--", ".", ":(exclude)crates/jazz-wasm/pkg/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-wasm/.pkg-stage-*", ":(exclude)crates/jazz-wasm/.pkg-backup-*", ":(exclude)crates/jazz-wasm/.pkg-transaction.json*", ":(exclude)crates/jazz-wasm/plain/pkg/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-wasm/plain/.pkg-stage-*", ":(exclude)crates/jazz-wasm/plain/.pkg-backup-*", ":(exclude)crates/jazz-wasm/plain/.pkg-transaction.json*", ":(exclude)crates/jazz-wasm/.jazz-correctness-test-artifacts.json", ":(exclude)crates/jazz-napi/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-napi/native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/correctness-native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/native-binding.d.ts", ":(exclude)crates/jazz-napi/native-artifact-fingerprint.cjs", ":(exclude)crates/jazz-napi/native-loader.cjs", ":(exclude)crates/jazz-napi/.native-artifacts/**", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-napi.ts", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"])}\n${run(root, "git", ["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude)crates/jazz-wasm/pkg/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-wasm/.pkg-stage-*", ":(exclude)crates/jazz-wasm/.pkg-backup-*", ":(exclude)crates/jazz-wasm/.pkg-transaction.json*", ":(exclude)crates/jazz-wasm/plain/pkg/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-wasm/plain/.pkg-stage-*", ":(exclude)crates/jazz-wasm/plain/.pkg-backup-*", ":(exclude)crates/jazz-wasm/plain/.pkg-transaction.json*", ":(exclude)crates/jazz-wasm/.jazz-correctness-test-artifacts.json", ":(exclude)crates/jazz-napi/.jazz-artifact-manifest.json", ":(exclude)crates/jazz-napi/native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/correctness-native-binding.pointer.cjs", ":(exclude)crates/jazz-napi/native-binding.d.ts", ":(exclude)crates/jazz-napi/native-artifact-fingerprint.cjs", ":(exclude)crates/jazz-napi/native-loader.cjs", ":(exclude)crates/jazz-napi/.native-artifacts/**", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-napi.ts", ":(exclude)packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"])}`,
           ),
     },
     cargoLock: existsSync(cargoLock) ? sha256(readFileSync(cargoLock)) : "missing",
@@ -564,7 +572,7 @@ export function expectedManifest(root, kind, profile, targetOverride, options = 
     toolchainInputs: sha256(JSON.stringify(tools)),
     target:
       targetOverride ??
-      (kind === "wasm"
+      (isWasmKind(kind)
         ? "wasm32-unknown-unknown"
         : (toolVersion(root, "rustc", ["-vV"]).match(/^host: (.+)$/m)?.[1] ?? "unknown")),
     features: artifactFeatures(kind),
@@ -582,10 +590,32 @@ export function expectedManifest(root, kind, profile, targetOverride, options = 
  * post-build circular fingerprint.
  */
 export function artifactFeatures(kind) {
-  const enabled = process.env.JAZZ_RN_TEST_BRIDGE;
-  if (enabled !== undefined && enabled !== "0" && enabled !== "1")
-    throw new Error("JAZZ_RN_TEST_BRIDGE must be 0 or 1");
-  return kind === "napi" && enabled === "1" ? "default,rn-test-bridge" : "default";
+  const enabled = switchEnabled("JAZZ_RN_TEST_BRIDGE");
+  if (kind === "wasm-plain")
+    // dev/artifacts/build.mjs `wasmBuilds`: no default features, so no `e2ee-client`.
+    return "console_error_panic_hook,transport-compression-ruzstd";
+  if (kind !== "napi") return "default";
+  // Encrypted text merges, until they ship: the gate-on TypeScript job
+  // (dev/gates/local-ci-equivalent.mjs `e2ee-text-merge-napi`) builds
+  // jazz-napi with `e2ee-text-merge`, under its own fingerprint.
+  return [
+    "default",
+    ...(switchEnabled("JAZZ_E2EE_TEXT_MERGE") ? ["e2ee-text-merge"] : []),
+    ...(enabled ? ["rn-test-bridge"] : []),
+  ].join(",");
+}
+
+/** The cargo features `artifactFeatures(kind)` adds to the crate's defaults. */
+export function artifactExtraFeatures(kind) {
+  const [first, ...rest] = artifactFeatures(kind).split(",");
+  return first === "default" ? rest : [];
+}
+
+function switchEnabled(name) {
+  const value = process.env[name];
+  if (value !== undefined && value !== "0" && value !== "1")
+    throw new Error(`${name} must be 0 or 1`);
+  return value === "1";
 }
 
 export function nativeArtifactFingerprint(root, kind, profile, targetOverride) {
@@ -613,7 +643,7 @@ export function nativeArtifactFingerprint(root, kind, profile, targetOverride) {
 }
 
 export const manifestPath = (root, kind) => {
-  if (kind === "wasm") return join(root, "crates/jazz-wasm/pkg/.jazz-artifact-manifest.json");
+  if (isWasmKind(kind)) return join(root, wasmPackages[kind].dir, ".jazz-artifact-manifest.json");
   const packageDir = join(root, "crates/jazz-napi");
   const pointer = join(packageDir, "native-binding.pointer.cjs");
   if (existsSync(pointer)) {
@@ -700,8 +730,10 @@ function main(args) {
   const root = rootFlag === -1 ? here : resolve(args[rootFlag + 1]);
   const targetFlag = args.indexOf("--target");
   const target = targetFlag === -1 ? undefined : args[targetFlag + 1];
-  if (!command || !kind || !profile || !["wasm", "napi"].includes(kind))
-    throw new Error("usage: provenance.mjs <write|verify> <wasm|napi> <profile> [--root path]");
+  if (!command || !kind || !profile || !["wasm", "wasm-plain", "napi"].includes(kind))
+    throw new Error(
+      "usage: provenance.mjs <write|verify> <wasm|wasm-plain|napi> <profile> [--root path]",
+    );
   if (command === "write") {
     writeManifest(root, kind, profile, target);
     return;

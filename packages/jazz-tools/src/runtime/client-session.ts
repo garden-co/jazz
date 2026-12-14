@@ -1,4 +1,4 @@
-import { Utf8Decoder } from "./utf8.js";
+import { compareUtf8, Utf8Decoder } from "./utf8.js";
 import { runtimeRandomBytes } from "./runtime-entropy.js";
 import type { PublicSession, Session } from "./context.js";
 import { attachPublicSessionClaims, isUsableSubject, withCanonicalUser } from "./author-id.js";
@@ -15,7 +15,7 @@ export interface ClientSessionInput {
   trustedReservedSession?: Session;
 }
 
-export type ClientSessionTransport = "bearer" | "cookie";
+type ClientSessionTransport = "bearer" | "cookie";
 
 export interface ClientSessionState {
   transport: ClientSessionTransport | null;
@@ -144,16 +144,6 @@ function reservedJwtPayloadWithoutProof(payload: JwtPayload): Record<string, unk
   return policyPayload;
 }
 
-function compareUtf8([left]: [string, unknown], [right]: [string, unknown]): number {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  for (let index = 0; index < Math.min(leftBytes.length, rightBytes.length); index += 1) {
-    const difference = leftBytes[index]! - rightBytes[index]!;
-    if (difference !== 0) return difference;
-  }
-  return leftBytes.length - rightBytes.length;
-}
-
 interface BufferLike {
   from(input: string | Uint8Array, encoding?: string): { toString(encoding?: string): string };
 }
@@ -227,7 +217,7 @@ export function parseJwtPayload(jwtToken: string): JwtPayload | null {
   }
 }
 
-export function sessionFromJwtPayload(payload: JwtPayload): PublicSession | null {
+function sessionFromJwtPayload(payload: JwtPayload): PublicSession | null {
   const session = internalSessionFromJwtPayload(payload);
   return session ? withCanonicalUser(session) : null;
 }

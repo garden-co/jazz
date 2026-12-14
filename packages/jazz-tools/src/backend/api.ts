@@ -34,12 +34,18 @@ export {
   type JazzUser,
   type DeviceAccountsAnswer,
   type DeviceAccountsOption,
+  type ForUserOptions,
+  type HistoryTruncation,
+  type RowErasure,
   acceptDeviceAccounts,
   type WsLikeSocket,
   type InspectEvent,
   type InspectGrant,
   type InspectHook,
   type InspectorOptions,
+  type ClassicalKeys,
+  type DeviceAccountKeyCounts,
+  type EncryptionKeyCounts,
 } from "./create-jazz.js";
 export { rivet } from "./rivet-provider.js";
 export { durableObjects } from "./durable-objects-provider.js";

@@ -272,7 +272,8 @@ backend's `authenticate` names the user by.
   the client with the current `jazz.generated.ts` and `jazz.permissions.json`. The client's own
   system reads and writes are unaffected.
 - Only a trusted client has `forUser`. On a scoped client it throws, because that client already
-  acts as its user. In your main backend itself, use `jazz.forReqUser`.
+  acts as its user. In your main backend itself, use `jazz.forReqUser(request)`, or
+  `jazz.forUser(userId, { claims })` for a user your own code has already verified.
 
 ## Machines without an OIDC token
 

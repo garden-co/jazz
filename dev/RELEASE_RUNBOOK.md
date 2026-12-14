@@ -239,16 +239,16 @@ The published crates are exactly the dependency closure of `jazz-app-support`,
 `node dev/scripts/publish-crates.mjs --list` prints them in publish order:
 
 ```
-jazz-ruzstd  jazz-compression  jazz-text  jazz-types
-jazz-model  jazz-protocol  jazz-db  jazz-core  jazz-native-transport  jazz-app-support
+jazz-text  jazz-types
+jazz-model  jazz-protocol  jazz-db  jazz-core  jazz-e2ee  jazz-e2ee-client
+jazz-native-transport  jazz-app-support
 jazz-codegen  jazz-ffi  jazz-otel  jazz-server  jazz-rivet  jazz-tools  jazz-wasm-tracing
 ```
 
 `jazz-core` is the engine (`crates/jazz`, the package formerly named `jazz`;
 `jazz` on crates.io is an unrelated project), and its library is still named `jazz`.
 `jazz-tools` is the CLI (`crates/jazz-cli`, formerly package `jazz-cli`), so `cargo install jazz-tools`
-installs the `jazz-tools` binary. `jazz-ruzstd` is the patched ruzstd fork in
-`vendor/ruzstd` and keeps its upstream version (0.8.3). Every other workspace
+installs the `jazz-tools` binary. Every other workspace
 crate has `publish = false`, except `jazz-wasm-tracing` (the wasm-tracing
 fork jazz-wasm uses), which is published last, at its own version. Published crates resolve
 upstream `sqlite-wasm-rs`: the root `[patch.crates-io]` only applies inside
@@ -259,7 +259,19 @@ needs as crates.io will get them (`publish-crates.mjs --package <dir> jazz-rivet
 installs it from those files with `cargo install --locked`, offline and outside the
 workspace (`dev/scripts/install-packaged-crate.mjs`). Its `release-rivet` artifact holds
 the `.crate` files, that `jazz-rivet-linux-x64` and `SHA256SUMS-rivet`, and the adopter
-gate's `rivet` check runs that binary with the RC's `rivet()` backend.
+gate runs that binary with the RC backend on Node 24 Bookworm slim. The RC and final
+GitHub Releases attach the same binary and its standalone `jazz-rivet-linux-x64.sha256`.
+
+Before the approval, in dry runs and publishes alike, `release-publish.yml`'s
+`rivet-image` job builds the Linux x64 Node base image from that binary (checksum and
+attestation verified) and smoke-tests it with a real Rivet engine (`smoke.sh`); `ready`
+waits for it, so a failure blocks every publish leg. It saves that exact image as the
+run's `rivet-image` artifact. After the approval, `rivet-image-publish` loads it, checks
+its image ID, and, in publish mode only, pushes `ghcr.io/garden-co/jazz-rivet:<version>`
+(never `latest`) and attests it (`gh attestation verify oci://ghcr.io/garden-co/jazz-rivet:<version> --repo garden-co/jazz`).
+If that tag already exists, it is left alone and the job warns. After the first push,
+set the package visibility to public in GitHub Packages and verify that the image can be
+pulled without authentication.
 
 `release-publish.yml` publishes the crates (its `crates` leg, in the `publish`
 environment, with the other legs). Before the approval its `crates-verify` job
@@ -291,7 +303,7 @@ crates are published with a short-lived token the first time:
    for exactly the new crates. Store it as the `CRATES_IO_BOOTSTRAP_TOKEN`
    secret of the `publish` environment (Settings → Environments → publish).
    Don't paste it anywhere else. The new crates are:
-   jazz-ruzstd, jazz-compression, jazz-text, jazz-types, jazz-model,
+   jazz-text, jazz-types, jazz-model,
    jazz-protocol, jazz-db, jazz-core, jazz-native-transport, jazz-app-support,
    jazz-codegen, jazz-ffi, jazz-otel, jazz-server, jazz-rivet.
 3. **Publish:** `release-publish.yml`'s crates leg; the summary at the end of

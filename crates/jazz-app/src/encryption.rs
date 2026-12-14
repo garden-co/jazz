@@ -551,8 +551,9 @@ mod plan {
 /// and browser bindings make (`ready`, `devices`, `challenge`, `answer`,
 /// `approvalCode`, `approve`, `remove`, `requestRemoval`, `completeRemovals`,
 /// `recoveryRegister`, `recoveryRestore`, `recoveryRetire`, `recoveryList`,
-/// `keysDeliver`, `keysRotate`, `deviceId`); [`Encryption::ready`] also
-/// registers or uses the account secret's recovery.
+/// `keysDeliver`, `keysRotate`, `deviceId`, `mergeResolutionMetrics`);
+/// [`Encryption::ready`] also registers or uses the account secret's
+/// recovery.
 #[derive(Clone)]
 pub struct Encryption {
     pub(crate) jazz: Jazz,
@@ -633,10 +634,55 @@ impl Encryption {
     }
 
     /// The reports waiting, as JSON texts (`type`: `unreadable`,
-    /// `missing-key`, `challenged`, `ready-failed`, ...).
+    /// `missing-key`, `challenged`, `ready-failed`, `merge-fallback`,
+    /// `merge-mismatch`, `merge-resolution-refused`, ...).
     pub async fn take_reports(&self) -> Result<Vec<String>> {
         with_runtime!(self, (), |_| async { plan::take_reports() })
     }
+
+    /// How saving merged values of encrypted text columns is going on this
+    /// device since it opened (E2EE protocol §5.7). Memory only: it never
+    /// waits for the runtime's loop.
+    pub async fn merge_resolution_metrics(&self) -> Result<MergeResolutionMetrics> {
+        let value = self
+            .call("mergeResolutionMetrics", Value::Object(Default::default()))
+            .await?;
+        serde_json::from_value(value).map_err(|error| Error::Encryption {
+            code: "unsupported".to_owned(),
+            message: format!("the runtime answered metrics this client cannot read: {error}"),
+        })
+    }
+}
+
+/// How saving merged values of encrypted text columns is going on a
+/// device ([`Encryption::merge_resolution_metrics`]). Every device that
+/// reads an encrypted text cell edited on two devices at once computes the
+/// merge; one device that may update the row saves it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct MergeResolutionMetrics {
+    /// Merges this device computed that no device has saved yet, as far
+    /// as it knows.
+    pub unresolved: u64,
+    /// How long ago this device first saw the oldest of them, in
+    /// milliseconds; `None` when there is none.
+    pub oldest_unresolved_ms: Option<u64>,
+    /// Merged values this device sent whose outcome it doesn't know yet.
+    pub in_flight: u64,
+    /// Merges of this device's own edits that it saved right after writing.
+    pub resolved_by_writer: u64,
+    /// Merges this device saved because it wrote the row again.
+    pub resolved_by_write: u64,
+    /// Merges this device saved for another device, after a live query had
+    /// them unsaved for a while.
+    pub resolved_by_fallback: u64,
+    /// Merges another device saved first, which this device took instead.
+    pub adopted: u64,
+    /// Merges retried after the server found their inputs stale.
+    pub retried: u64,
+    /// Merges the server refused for another reason; not tried again.
+    pub refused: u64,
 }
 
 impl Jazz {

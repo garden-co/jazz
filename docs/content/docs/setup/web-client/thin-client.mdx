@@ -162,6 +162,11 @@ people change the same row at once:
   merges both people's edits (also inside transactions and branch views). A whole-value write
   without `editedFrom` replaces the text: the later write wins. See
   [collaborative text editing](/docs/recipes/data-patterns/collaborative-text-editing).
+  A text field must not take a value a subscription delivers as someone's edit just because it
+  differs from what the field shows: subscriptions show your own writes a round trip late, so
+  while someone types, they deliver older versions of the text. `textFieldSync` from
+  `jazz-tools/text-field` tells those echoes apart. `markdownSync` from `jazz-tools/prosemirror`
+  doesn't yet, so use it on the local-first client.
 - **Counter columns:** a write of a new total replaces the one there, so two concurrent `+1`s from
   thin clients count once. Use the local-first client for counters several people change at once.
   Set columns merge as they do everywhere.

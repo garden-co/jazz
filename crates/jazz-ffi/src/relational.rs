@@ -23,7 +23,7 @@ use jazz_app_support::jazz::tools::{QueryResult, Schema, TableSchema};
 use jazz_app_support::untyped::{self, GatherStep, Hop};
 use serde_json::{Map, Value as Json, json};
 
-use crate::convert::{self, Relations, Shape};
+use crate::convert::{self, QueryMetadata, Shape};
 use crate::error::{Result, refused, unsupported};
 
 /// What a relational query reads, and how its rows come back.
@@ -186,7 +186,7 @@ fn clauses(
     Ok(query)
 }
 
-pub(crate) fn lower(schema: &Schema, relations: &Relations, json: &Json) -> Result<Lowered> {
+pub(crate) fn lower(schema: &Schema, relations: &QueryMetadata, json: &Json) -> Result<Lowered> {
     let top = object(json, "the query")?;
     let include_deleted = match top.get("includeDeleted") {
         None | Some(Json::Null) | Some(Json::Bool(false)) => false,
@@ -433,7 +433,9 @@ pub(crate) fn lower(schema: &Schema, relations: &Relations, json: &Json) -> Resu
     plain.remove("includeDeleted");
     only(
         &plain,
-        &["table", "where", "orderBy", "limit", "offset", "select"],
+        &[
+            "table", "where", "orderBy", "limit", "offset", "select", "cursor",
+        ],
         "an includeDeleted query (includes and parts with includeDeleted are not supported yet)",
     )?;
     let mut query = clauses(
@@ -444,7 +446,9 @@ pub(crate) fn lower(schema: &Schema, relations: &Relations, json: &Json) -> Resu
         "",
     )?;
     query = query.include_deleted();
-    finish(query, Shape::of(table), false)
+    let mut lowered = finish(query, Shape::of(table), false)?;
+    convert::apply_cursor(&mut lowered.query, &lowered.shape.table, relations, top)?;
+    Ok(lowered)
 }
 
 fn finish(query: untyped::Query, shape: Shape, history: bool) -> Result<Lowered> {

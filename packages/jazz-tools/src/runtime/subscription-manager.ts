@@ -23,7 +23,6 @@ export const RowChangeKind = {
   Updated: 2 as const,
 } as const;
 export type RowChangeKind = typeof RowChangeKind;
-export type RowChangeKindValue = (typeof RowChangeKind)[keyof typeof RowChangeKind];
 
 /**
  * Per column, the sequential splices that turn a row's previous value into its

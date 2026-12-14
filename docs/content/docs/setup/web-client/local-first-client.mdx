@@ -66,8 +66,8 @@ first load). Use it when the app must work offline from the first render, or whe
 sooner. With `"now"`, a loader that fails makes the session fail (`status: "error"`) instead of
 running thin, and `"now"` without `client` is refused.
 
-The `import()` stays in your code, so the Wasm engine (%bundle.wasm% gzipped, %bundle.wasmRaw% uncompressed)
-downloads only when the client upgrades. After the first render, local storage keeps filling for a
+The `import()` stays in your code, so the Wasm engine downloads only when the client upgrades (see
+[its size](#two-wasm-builds)). After the first render, local storage keeps filling for a
 few seconds. Writes made on the thin client before the upgrade are kept offline only when a query
 the client subscribes to covers them. The local-first chunk and Wasm load lazily, so when you deploy
 a new build, keep the previous builds' hashed assets available for a while: tabs still open on the
@@ -244,6 +244,23 @@ version). Jazz adds that value to the asset URLs you configure and to the Shared
 a rolling deployment cannot reuse a long-lived SharedWorker with bytes fetched from an older build
 at the same URL. Without a bundler, also set `brokerWorkerUrl` or `baseUrl`, so the worker script URL
 is versioned too. Your asset host must serve these URLs with query strings intact.
+
+### Two Wasm builds
+
+Jazz ships two builds of its Wasm engine and picks one from your schema. You don't configure it.
+
+- An app without end-to-end encryption loads the smaller build: %bundle.wasmPlain% gzipped,
+  %bundle.wasmPlainRaw% uncompressed.
+- An app whose schema uses [end-to-end encryption](/docs/e2ee/getting-started), now or in an
+  earlier version, loads the full build: %bundle.wasm% gzipped, %bundle.wasmRaw% uncompressed.
+
+The page and its worker load the same build. Your build output contains both `.wasm` files, but a
+browser fetches only one. If your service worker caches the app shell, cache only the file your app
+loads: `jazz_wasm_plain_bg` without encryption, `jazz_wasm_bg` with it. Bundlers add a hash to these
+names.
+
+If you set `runtimeSources.wasmUrl`, `baseUrl`, `wasmSource`, `wasmModule` or `brokerWorkerUrl`, the
+app loads the full build, whatever its schema.
 
 ### Worker failures
 

@@ -8,9 +8,8 @@
 //! race.
 
 // Shared with jazz-testkit by path so Jazz needs no testkit dev-dependency.
+use crate::common::duplex_transport;
 use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;

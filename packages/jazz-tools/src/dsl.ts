@@ -7,8 +7,6 @@ import type {
   Column,
   ColumnMergeStrategy,
   ColumnMergeStrategyName,
-  Schema,
-  Table,
   SqlType,
   EnumCaseSqlType,
   EnumSqlType,
@@ -22,12 +20,6 @@ import type {
   TSTypeFromSqlType,
   TSInitFromSqlType,
 } from "./schema.js";
-import {
-  assertUserColumnNameAllowed,
-  assertUserTableColumnNameAllowed,
-  type NoExplicitIdColumn,
-} from "./magic-columns.js";
-
 const MAX_ENUM_VARIANTS = 256;
 
 function normalizeEnumVariants(variants: readonly string[]): string[] {
@@ -264,11 +256,6 @@ export function allowExternalProvenanceName<T extends AnyTypedColumnBuilder>(col
   return column;
 }
 
-export function hasExternalProvenanceNameAllowance(column: {
-  _allowExternalProvenanceName?: true;
-}): boolean {
-  return column._allowExternalProvenanceName === true;
-}
 /** A client-side, read-only field with no stored column. */
 /**
  * A field computed in code from stored columns of the same row (`s.computed`):
@@ -319,13 +306,7 @@ export type ColumnBuilderOptional<TBuilder extends AnyColumnDefinition> =
   TBuilder["__jazzOptional"];
 export type ColumnBuilderReferences<TBuilder extends AnyColumnDefinition> =
   TBuilder["__jazzReferences"];
-export type ColumnBuilderHasDefault<TBuilder extends AnyColumnDefinition> =
-  TBuilder["__jazzHasDefault"];
 export type ColumnBuilderValue<TBuilder extends AnyColumnDefinition> = TBuilder["__jazzValue"];
-
-/** Input values are explicit so even same-shape transforms retain their contract. */
-export type ColumnBuilderInitValue<TBuilder extends AnyColumnDefinition> =
-  TBuilder["__jazzInitValue"];
 
 /** A column's transform: its app-wide name and the type code sees. */
 export interface ColumnTransform {
@@ -496,7 +477,12 @@ function normalizeColumnMergeStrategy(
     return undefined;
   }
   if (strategy === "text" || strategy === "markdown" || strategy === "html") {
-    if (sqlType !== "TEXT") {
+    // The one exception: an encrypted text column as stored, a required
+    // `bytes` column that a migration witness spells `s.bytes().merge(...)`
+    // (E2EE protocol §1.5). In schema.ts, Rust refuses it on a plain
+    // column; a witness keeps it only on a column its version declares
+    // encrypted (dev/migrations.ts `checkWitnessTextMerges`).
+    if (sqlType !== "TEXT" && (sqlType !== "BYTEA" || nullable)) {
       throw new Error(`${strategy} merge strategy is only supported on TEXT columns.`);
     }
     return strategy;
@@ -610,12 +596,6 @@ class EnumBuilder extends BaseColumnBuilder {
     super();
     this._sqlType = { kind: "ENUM", variants: normalizeEnumVariants(variants) };
   }
-}
-
-function containsReference(sqlType: SqlType): boolean {
-  return (
-    typeof sqlType === "object" && sqlType.kind === "ARRAY" && containsReference(sqlType.element)
-  );
 }
 
 function isUuidArrayReference(builder: ColumnBuilder): boolean {

@@ -1,8 +1,11 @@
 import { clientScope } from "./client-scope.js";
+import { selfSignedClientProofFromConfig } from "./self-signed-client-proof.js";
 import { endsVerificationWait } from "./auth-state.js";
-import type { ClientMigrations } from "./client-migrations.js";
+import { shippedMigrations, type ClientMigrations } from "./client-migrations.js";
+import type { BrowserWorkerInitOptions } from "./native-runtime/browser-worker-protocol.js";
 import { JazzClient, type ConnectRuntimeOptions } from "./client.js";
 import { loadWasmModule, type WasmModule } from "./wasm-loader.js";
+import { wasmVariantFor, workerRuntimeSourcesFor } from "./wasm-variant.js";
 import { textAnchorsFrom, type TextAnchors } from "./text-anchors.js";
 import type { AppContext } from "./context.js";
 import { resolveDefaultPersistentDbName, type DbConfig } from "./db.js";
@@ -13,6 +16,7 @@ import {
   type BrowserWorkerConnectionContext,
   type BrowserFollowerConnection,
   type BrowserFollowerConnectionContext,
+  type EarlyBrowserWorkerConnection,
   type RuntimeClientContext,
   type RuntimeTelemetryContext,
   type RuntimeTokenOptions,
@@ -38,7 +42,7 @@ import {
 } from "./client-session.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { httpUrlToWs } from "./url.js";
-import { authorBytesForSession, canonicalAuthorSubject } from "./author-id.js";
+import { authorBytesForSession } from "./author-id.js";
 import {
   createBrowserAuthSessionKey,
   createBrowserStorageOwner,
@@ -121,24 +125,7 @@ function isBackendRuntime(config: DbConfig): boolean {
   return !sessionFromConfig(config) && Boolean(config.adminSecret);
 }
 
-export function selfSignedClientProofFromConfig(
-  config: DbConfig,
-  session: ReturnType<typeof sessionFromConfig>,
-): NativeSelfSignedClientProof | undefined {
-  if (
-    !session ||
-    !config.jwtToken ||
-    (session.issuer !== LOCAL_FIRST_JWT_ISSUER && session.issuer !== ANONYMOUS_JWT_ISSUER)
-  ) {
-    return undefined;
-  }
-  return {
-    token: config.jwtToken,
-    appId: clientScope(config),
-    claimedAuthor: canonicalAuthorSubject(session.issuer, session.user_id, session.account_id),
-    ...(config.localFirstFounding ? { founding: config.localFirstFounding } : {}),
-  };
-}
+export { selfSignedClientProofFromConfig };
 
 /**
  * The app id a client's end-to-end encryption domain and private-store scope
@@ -146,7 +133,7 @@ export function selfSignedClientProofFromConfig(
  * learned from its backend, so a browser shares keys with the app's Node
  * and native clients), else its client scope.
  */
-export function encryptionDomain(config: DbConfig): string {
+function encryptionDomain(config: DbConfig): string {
   return config.localFirstFounding ?? clientScope(config);
 }
 
@@ -159,16 +146,13 @@ function initialSyncFlushEvery(config: DbConfig): number {
 }
 
 function browserWorkerRuntimeSources(config: DbConfig): DbConfig["runtimeSources"] {
-  const sources = config.runtimeSources;
-  if (sources?.wasmModule || sources?.wasmSource || sources?.wasmUrl || sources?.baseUrl) {
-    return sources;
-  }
-  // The bundled SharedWorker contains wasm-bindgen glue and ships its matching
-  // binary beside that glue. Let wasm-bindgen resolve that worker-local pair.
-  // Passing the page bundle's `jazz-wasm` URL here can cross versions during a
-  // rebuild or cache transition, leaving a new binary to instantiate against
-  // old worker glue.
-  return sources;
+  // The bundled SharedWorker contains wasm-bindgen glue for both builds and
+  // ships each matching binary beside it. Let wasm-bindgen resolve that
+  // worker-local pair. Passing the page bundle's `jazz-wasm` URL here can
+  // cross versions during a rebuild or cache transition, leaving a new binary
+  // to instantiate against old worker glue. The sources name the build the
+  // page loads, so its worker loads the same one.
+  return workerRuntimeSourcesFor(config);
 }
 
 export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
@@ -194,7 +178,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     | undefined;
 
   override async load(config: DbConfig): Promise<void> {
-    this.module ??= await loadWasmModule(config.runtimeSources);
+    this.module ??= await loadWasmModule(config.runtimeSources, wasmVariantFor(config));
     if (config.encryption && !this.encryption) {
       if (!config.accountId) {
         throw new Error("End-to-end encryption needs an account: sign in before opening the app");
@@ -349,74 +333,150 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     });
   }
 
-  override createBrowserWorkerConnection({
-    config,
-    schema,
-    client,
-    onAuthFailure,
-    onAuthRestored,
-    onExplicitOfflineChange,
-    onRemoteLinkChange,
-    onFailure,
-    onStorageReset,
-    onStorageInvalidated,
-    onNewerBuild,
-  }: BrowserWorkerConnectionContext<DbConfig>): BrowserWorkerConnection {
+  override createBrowserWorkerConnection(
+    context: BrowserWorkerConnectionContext<DbConfig>,
+  ): BrowserWorkerConnection {
+    const { config, schema, client } = context;
     const runtime = client.getRuntime();
     if (!(runtime instanceof NativeRuntimeAdapter)) {
       throw new Error("Browser worker connections require the native runtime adapter");
     }
-    ({ onRemoteLinkChange, onFailure } = relayWorkerLink(runtime, onRemoteLinkChange, onFailure));
-    // The worker holds the link: what it says of the server's refusal reaches
-    // this tab's encryption handle too, so its ready() ends at once.
-    const reportAuthFailure = onAuthFailure;
-    const reportAuthRestored = onAuthRestored;
-    onAuthFailure = (reason, message) => {
-      if (endsVerificationWait(reason)) runtime.noteAuthRefused(message || reason);
-      reportAuthFailure(reason, message);
-    };
-    onAuthRestored = () => {
-      runtime.noteAuthRestored();
-      reportAuthRestored();
-    };
-    const session = sessionFromConfig(config);
-    const selfSignedClientProof = selfSignedClientProofFromConfig(config, session);
-    const backendMode = isBackendRuntime(config);
-    if (backendMode) {
+    const callbacks = workerConnectionCallbacks(runtime, context);
+    if (isBackendRuntime(config)) {
       throw new Error(
         "Persistent browser workers require a verified client session, not backend credentials",
       );
     }
     const dbName = resolveDefaultPersistentDbName(config);
-    const author = authorBytesForSession(runtimeAuthorFromConfig(config));
     if (config.runtimeSources?.browserWorkerPort) {
       return new AttachedBrowserWorkerConnection(
         runtime,
         config.runtimeSources.browserWorkerPort,
         sessionFromConfig(config)?.claims ?? {},
         dbName,
-        {
-          onAuthFailure,
-          onAuthRestored,
-          onExplicitOfflineChange,
-          onRemoteLinkChange,
-          onFailure,
-          onStorageReset,
-          onStorageInvalidated,
-        },
+        callbacks,
         config.runtimeSources.inspectorBinding,
       );
     }
+    const request = this.browserWorkerRequest(config, schema, runtime.migrations);
     return new SharedBrowserWorkerConnection(
       runtime,
-      {
+      request.options,
+      request.fingerprint,
+      callbacks,
+    );
+  }
+
+  /**
+   * Connect to the worker before this page's runtime exists: the worker
+   * admits the tab, opens the store and dials the server while the page
+   * loads its own runtime. `adopt` hands the connection to the client the
+   * page then makes, only if that client would connect with exactly the
+   * same request; otherwise it shuts this one down, and the client connects
+   * as usual.
+   */
+  override startBrowserWorkerConnection(
+    config: DbConfig,
+    schema: WasmSchema,
+  ): EarlyBrowserWorkerConnection<DbConfig> | undefined {
+    if (config.runtimeSources?.browserWorkerPort) return undefined;
+    const request = this.browserWorkerRequest(
+      config,
+      schema,
+      shippedMigrations(schema),
+      config.encryption && declaresEncryption(config.encryption.app)
+        ? config.encryption.app
+        : undefined,
+    );
+    let provide!: (runtime: NativeRuntimeAdapter) => void;
+    let refuse!: (error: Error) => void;
+    const runtime = new Promise<NativeRuntimeAdapter>((resolve, reject) => {
+      provide = resolve;
+      refuse = reject;
+    });
+    runtime.catch(() => undefined);
+    // The follower installs these once the runtime is attached: by then the
+    // adopting client's own are in place. A failure before then is kept by
+    // the connection and reported by its `ready()`.
+    let target: WorkerConnectionCallbacks | null = null;
+    const relay: WorkerConnectionCallbacks = {
+      onAuthFailure: (reason, message) => target?.onAuthFailure(reason, message),
+      onAuthRestored: () => target?.onAuthRestored(),
+      onExplicitOfflineChange: (offline) => target?.onExplicitOfflineChange?.(offline),
+      onRemoteLinkChange: (state, link) => target?.onRemoteLinkChange?.(state, link),
+      onFailure: (error) => target?.onFailure(error),
+      onStorageReset: (resetId) => target?.onStorageReset?.(resetId),
+      onStorageInvalidated: () => target?.onStorageInvalidated?.(),
+      onNewerBuild: () => target?.onNewerBuild?.(),
+    };
+    const connection = new SharedBrowserWorkerConnection(
+      runtime,
+      request.options,
+      request.fingerprint,
+      relay,
+    );
+    const schemaKey = getRuntimeSchemaCacheKey(schema);
+    let settled = false;
+    let adopted = false;
+    const shutdown = async () => {
+      if (adopted) return;
+      if (!settled) {
+        settled = true;
+        refuse(new Error("The early worker connection was not adopted"));
+      }
+      await connection.shutdown();
+    };
+    return {
+      schemaKey,
+      adopt: (context) => {
+        if (settled) return undefined;
+        const client = context.client.getRuntime();
+        if (
+          !(client instanceof NativeRuntimeAdapter) ||
+          getRuntimeSchemaCacheKey(context.schema) !== schemaKey ||
+          !sameWorkerRequest(
+            this.browserWorkerRequest(context.config, context.schema, client.migrations),
+            request,
+          )
+        ) {
+          void shutdown();
+          return undefined;
+        }
+        settled = true;
+        adopted = true;
+        target = workerConnectionCallbacks(client, context);
+        provide(client);
+        return connection;
+      },
+      shutdown,
+    };
+  }
+
+  /** What this tab sends the worker to connect: its options and their fingerprint. */
+  private browserWorkerRequest(
+    config: DbConfig,
+    schema: WasmSchema,
+    migrations: ClientMigrations | undefined,
+    encryptionApp = this.encryption?.app,
+  ): { options: BrowserWorkerInitOptions; fingerprint: string } {
+    const session = sessionFromConfig(config);
+    const selfSignedClientProof = selfSignedClientProofFromConfig(config, session);
+    if (isBackendRuntime(config)) {
+      throw new Error(
+        "Persistent browser workers require a verified client session, not backend credentials",
+      );
+    }
+    const dbName = resolveDefaultPersistentDbName(config);
+    const author = authorBytesForSession(runtimeAuthorFromConfig(config));
+    return {
+      options: {
         runtimeSources: browserWorkerRuntimeSources(config),
         schema,
         dbName,
         author,
         selfSignedClientProof,
         initialSyncFlushEvery: initialSyncFlushEvery(config),
-        migrations: runtime.migrations,
+        migrations,
         appId: clientScope(config),
         slowQueryThresholdMs: config.slowQueryThresholdMs,
         ...(config.subscriptionBacklogRows === undefined
@@ -428,32 +488,26 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
           ? httpUrlToWs(config.serverUrl, clientScope(config))
           : undefined,
         authJson: JSON.stringify(browserWorkerTransportAuth(config)),
-        sessionClaims: sessionFromConfig(config)?.claims ?? {},
+        sessionClaims: session?.claims ?? {},
         logLevel: config.logLevel,
         telemetryCollectorUrl: config.telemetryCollectorUrl,
         // The worker holds and relays sealed rows and no keys: the tabs hold them.
-        ...(this.encryption
+        ...(encryptionApp
           ? {
               keyless: {
-                bindings: compiledBindings(this.encryption.app),
+                bindings: compiledBindings(encryptionApp),
                 environment: config.env ?? "dev",
                 ...(config.localFirstFounding ? { domain: config.localFirstFounding } : {}),
               },
             }
           : {}),
       },
-      createBrowserWorkerFingerprint(config, dbName, getRuntimeSchemaCacheKey(schema)),
-      {
-        onAuthFailure,
-        onAuthRestored,
-        onExplicitOfflineChange,
-        onRemoteLinkChange,
-        onFailure,
-        onStorageReset,
-        onStorageInvalidated,
-        onNewerBuild,
-      },
-    );
+      fingerprint: createBrowserWorkerFingerprint(
+        { ...config, runtimeSources: browserWorkerRuntimeSources(config) },
+        dbName,
+        getRuntimeSchemaCacheKey(schema),
+      ),
+    };
   }
 
   override createBrowserFollowerConnection({
@@ -615,6 +669,74 @@ export function browserWorkerTransportAuth(config: DbConfig): Record<string, unk
  *
  * @internal Exported for tests.
  */
+type WorkerConnectionCallbacks = Omit<
+  BrowserWorkerConnectionContext<DbConfig>,
+  "config" | "schema" | "client"
+>;
+
+/** `context`'s callbacks, as the worker connection of `runtime` reports to them. */
+function workerConnectionCallbacks(
+  runtime: NativeRuntimeAdapter,
+  context: BrowserWorkerConnectionContext<DbConfig>,
+): WorkerConnectionCallbacks {
+  const { onRemoteLinkChange, onFailure } = relayWorkerLink(
+    runtime,
+    context.onRemoteLinkChange,
+    context.onFailure,
+  );
+  // The worker holds the link: what it says of the server's refusal reaches
+  // this tab's encryption handle too, so its ready() ends at once.
+  return {
+    onAuthFailure: (reason, message) => {
+      if (endsVerificationWait(reason)) runtime.noteAuthRefused(message || reason);
+      context.onAuthFailure(reason, message);
+    },
+    onAuthRestored: () => {
+      runtime.noteAuthRestored();
+      context.onAuthRestored();
+    },
+    onExplicitOfflineChange: context.onExplicitOfflineChange,
+    onRemoteLinkChange,
+    onFailure,
+    onStorageReset: context.onStorageReset,
+    onStorageInvalidated: context.onStorageInvalidated,
+    onNewerBuild: context.onNewerBuild,
+  };
+}
+
+/** Whether two worker requests are the same, as the worker receives them (structured clone). */
+function sameWorkerRequest(
+  a: { options: BrowserWorkerInitOptions; fingerprint: string },
+  b: { options: BrowserWorkerInitOptions; fingerprint: string },
+): boolean {
+  if (a.fingerprint !== b.fingerprint) return false;
+  try {
+    return stableJson(a.options) === stableJson(b.options);
+  } catch {
+    // A value JSON can't hold: not known to be the same.
+    return false;
+  }
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, inner: unknown) => {
+    if (inner instanceof Uint8Array) return { bytes: Array.from(inner) };
+    if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+      const prototype = Object.getPrototypeOf(inner);
+      if (prototype !== Object.prototype && prototype !== null) {
+        throw new Error("not plain data");
+      }
+      return Object.fromEntries(
+        Object.keys(inner)
+          .sort()
+          .map((key) => [key, (inner as Record<string, unknown>)[key]]),
+      );
+    }
+    if (typeof inner === "function") throw new Error("not plain data");
+    return inner;
+  });
+}
+
 export function relayWorkerLink(
   runtime: NativeRuntimeAdapter,
   onRemoteLinkChange: BrowserWorkerConnectionContext["onRemoteLinkChange"],

@@ -1,4 +1,4 @@
-//! Purged deletions (SPEC 4 §4.9, `INV-HIST-30`, `INV-HIST-31`): an
+//! Purged deletions (SPEC 4 §4.9, `INV-HIST-34`, `INV-HIST-35`): an
 //! authority removes a deleted space-key delivery whole, its tombstone and
 //! history, once the delete is older than its purge horizon and was fanned
 //! out. Reads that would need a purged row are answered another way: a

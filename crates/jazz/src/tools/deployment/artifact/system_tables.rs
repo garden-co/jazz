@@ -500,7 +500,7 @@ pub fn with_system_tables_version(schema: &Schema, version: usize) -> Result<Sch
 ///   cell's rows on every branch, and the lookup filters `branch` among
 ///   them (a row has few branches).
 /// - **Unique key.** Schemas declare no unique constraints. The key
-///   [`MERGE_RESOLUTIONS_KEY`] holds because nothing but Core inserts a
+///   `(tableId, branch, rowId, columnId, at, role)` holds because only Core inserts a
 ///   mark, once per merged write, and the resolution insert rule (R20)
 ///   refuses a second resolution (`already-resolved`).
 pub fn merge_resolutions_table() -> TableSchema {
@@ -524,11 +524,6 @@ pub fn merge_resolutions_table() -> TableSchema {
         &[&["tableId", "rowId", "columnId", "at"]],
     )
 }
-
-/// The columns of `__e2ee_merge_resolutions` that make a row unique: one
-/// mark and at most one resolution per merged write (protocol §1.3).
-pub const MERGE_RESOLUTIONS_KEY: [&str; 6] =
-    ["tableId", "branch", "rowId", "columnId", "at", "role"];
 
 // The versions of `__e2ee_merge_resolutions`, append-only like
 // [`FRAGMENTS`]: each successor may add optional columns or indexes to its
@@ -948,6 +943,7 @@ fn immutable(select: PolicyExpr, insert: PolicyExpr) -> TablePolicies {
         insert: OperationPolicy::with_check(insert),
         update: OperationPolicy::using_and_check(PolicyExpr::False, PolicyExpr::False),
         delete: OperationPolicy::using(PolicyExpr::False),
+        ..TablePolicies::default()
     }
 }
 
@@ -1116,6 +1112,7 @@ pub fn derive_e2ee_policies(
                 eq("accountId", me()),
                 manages.clone(),
             ])),
+            ..TablePolicies::default()
         },
     );
     let create_or_rotate = |author: &str| {
@@ -1311,6 +1308,14 @@ pub fn derive_e2ee_policies(
                 ]),
                 PolicyExpr::And(vec![
                     literal("action", Value::Text("retire-recovery-root".to_owned())),
+                    PolicyExpr::IsNull {
+                        column: "removedDeviceId".to_owned(),
+                    },
+                ]),
+                // A new epoch with no target, delivered to post-quantum keys
+                // (protocol §2.13).
+                PolicyExpr::And(vec![
+                    literal("action", Value::Text("rotate-keys".to_owned())),
                     PolicyExpr::IsNull {
                         column: "removedDeviceId".to_owned(),
                     },

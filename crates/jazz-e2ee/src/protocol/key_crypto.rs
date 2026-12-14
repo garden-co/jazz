@@ -122,14 +122,17 @@ pub(super) fn wrap(
     Ok(wrapped)
 }
 
-pub(super) fn seal(
-    suite: &Suite<'_>,
-    recipient: &PublicKey,
+/// Seals to the first mechanism of `preference` the recipient advertises
+/// (§2.13). None of them is a refusal, `unsupported-recipient`.
+pub(super) fn seal_preferring(
+    registry: &Registry,
+    advertised: &[PublicKey],
+    preference: &[crate::envelope::Mechanism<'_>],
     context: &[u8],
     key: &[u8; 32],
     rng: &mut dyn RandomSource,
 ) -> ProtocolResult<Vec<u8>> {
-    match suite.seal_to(core::slice::from_ref(recipient), context, key, rng) {
+    match registry.seal_preferring(advertised, preference, context, key, rng) {
         Err(Error::RecipientUnsupported) => refuse(RefusalCode::UnsupportedRecipient),
         other => Ok(other?),
     }
@@ -137,13 +140,12 @@ pub(super) fn seal(
 
 pub(super) fn check_sealed(
     registry: &Registry,
-    recipient: &KeyPair,
+    recipient: &[KeyPair],
     context: &[u8],
     envelope: &[u8],
     key: &[u8; 32],
 ) -> ProtocolResult<()> {
-    let opened =
-        read_back(registry.open_sealed(core::slice::from_ref(recipient), context, envelope))?;
+    let opened = read_back(registry.open_sealed(recipient, context, envelope))?;
     provider_check(*opened == *key)
 }
 

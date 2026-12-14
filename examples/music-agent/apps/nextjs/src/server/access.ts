@@ -4,7 +4,7 @@ import { app } from "@/jazz.generated";
 import { auth } from "@/src/lib/auth";
 import { backendJazzClient } from "@/src/lib/backend-jazz-client";
 
-export class AccessError extends Error {
+class AccessError extends Error {
   constructor(
     message: string,
     readonly status: 401 | 403 | 404 | 503,

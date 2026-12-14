@@ -1,5 +1,5 @@
 import { appendsEnumVariants } from "../encryption/sealed-enum.js";
-import { SYSTEM_PREFIX, hasSystemTables } from "../encryption/table-names.js";
+import { hasSystemTables, SYSTEM_PREFIX } from "../encryption/table-names.js";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { structuralBigInt } from "../runtime/structural-values.js";
@@ -16,6 +16,7 @@ import {
   type ReadableTable,
 } from "../schema-dsl/readable-app.js";
 import { compileApp } from "./codegen-napi.js";
+import { publishMigrationFiles } from "./migration-publication.js";
 
 /** The jazz-napi functions this module calls, on schemas in the engine's JSON form (`{ "tables": … }`). */
 async function jazzNapi(): Promise<{
@@ -294,10 +295,22 @@ async function migrationDiff(fromSchema: WasmSchema, toSchema: WasmSchema): Prom
   const napi = await jazzNapi();
   return JSON.parse(
     napi.migrationDiff(
-      JSON.stringify({ tables: fromSchema }),
-      JSON.stringify({ tables: toSchema }),
+      JSON.stringify({ tables: authoredTables(fromSchema) }),
+      JSON.stringify({ tables: authoredTables(toSchema) }),
     ),
   ) as MigrationDiff;
+}
+
+/**
+ * `schema` without Jazz's system tables, as the Rust writer's
+ * `migrations create` leaves them out: the loader adds them with the
+ * encryption declarations (`__e2ee_merge_resolutions` with the first
+ * encrypted text column, say), and a migration may not change them.
+ */
+function authoredTables(schema: WasmSchema): WasmSchema {
+  return Object.fromEntries(
+    Object.entries(schema).filter(([table]) => !table.startsWith(SYSTEM_PREFIX)),
+  );
 }
 
 /** A table's steps as stub lines: `// TODO:` where only the author can decide. */
@@ -1237,6 +1250,7 @@ export async function loadMigrationHistory(options: {
       const version = tablesVersions.get(hash) ?? 1;
       history[hash] = version > 1 ? { tables, systemTablesVersion: version } : { tables };
     }
+    checkWitnessTextMerges(entry, versions);
     migrations.push({
       from: entry.fromHash,
       ...(entry.toHash === currentShort ? {} : { to: entry.toHash }),
@@ -1251,6 +1265,44 @@ export async function loadMigrationHistory(options: {
     systemPolicies,
     systemTablesVersion,
   };
+}
+
+/**
+ * A witness may give a `bytes` column a text strategy only where that column
+ * is an encrypted text column as stored: a column the version it describes
+ * declares encrypted. On a plain `bytes` column it is refused, as Rust
+ * refuses it in a version's tables.
+ */
+function checkWitnessTextMerges(
+  entry: LoadedMigrationFile,
+  versions: ReadonlyMap<string, Record<string, ReadableTable>>,
+): void {
+  for (const [side, hash] of [
+    ["from", entry.fromHash],
+    ["to", entry.toHash],
+  ] as const) {
+    const witness = entry.migration[side] as Record<string, unknown>;
+    const version = versions.get(hash);
+    for (const [table, source] of Object.entries(witness ?? {})) {
+      const declared = (version?.[table] as { encryption?: { columns?: object } } | undefined)
+        ?.encryption?.columns;
+      for (const [name, column] of Object.entries(witnessColumns(source as never))) {
+        if (
+          column.sqlType !== "BYTEA" ||
+          (column.mergeStrategy !== "text" &&
+            column.mergeStrategy !== "markdown" &&
+            column.mergeStrategy !== "html")
+        )
+          continue;
+        if (declared && Object.hasOwn(declared, name)) continue;
+        throw new Error(
+          `migrations/${entry.file}: ${side}.${table}.${name}: a text merge strategy on a ` +
+            "`bytes` column is only for an encrypted text column; declare the column " +
+            "encrypted as a string",
+        );
+      }
+    }
+  }
 }
 
 // ============================================================================
@@ -1372,15 +1424,21 @@ export async function createMigration(options: {
   let timestamp = createTimestamp(options.now);
   if (latestTimestamp && timestamp <= latestTimestamp)
     timestamp = createTimestamp(new Date(timestampDate(latestTimestamp).getTime() + 1000));
-  const writeSnapshot = async () => {
+  const writeSnapshot = async (migration?: { file: string; stub: string }) => {
     const snapshotFile = `${timestamp}-${shortSchemaHash(current.hash)}.json`;
-    await mkdir(join(migrationsDir, "snapshots"), { recursive: true });
-    await writeFile(join(migrationsDir, "snapshots", snapshotFile), snapshotText(current.schema));
+    const snapshotsDir = join(migrationsDir, "snapshots");
+    const companions: { path: string; text: string }[] = [];
     if (Object.keys(currentEntries).length > 0)
-      await writeFile(
-        join(migrationsDir, "snapshots", entriesFile(snapshotFile)),
-        encryptionEntriesText(currentEntries),
-      );
+      companions.push({
+        path: join(snapshotsDir, entriesFile(snapshotFile)),
+        text: encryptionEntriesText(currentEntries),
+      });
+    if (migration)
+      companions.push({ path: join(migrationsDir, migration.file), text: migration.stub });
+    await publishMigrationFiles(companions, {
+      path: join(snapshotsDir, snapshotFile),
+      text: snapshotText(current.schema),
+    });
     return `snapshots/${snapshotFile}`;
   };
 
@@ -1489,9 +1547,7 @@ export async function createMigration(options: {
     },
     diff ?? (await migrationDiff(authoredTables(baseline.schema), authoredTables(current.schema))),
   );
-  await mkdir(migrationsDir, { recursive: true });
-  await writeFile(join(migrationsDir, file), stub);
-  const snapshot = await writeSnapshot();
+  const snapshot = await writeSnapshot({ file, stub });
   await movePolicies();
   return {
     changed: true,

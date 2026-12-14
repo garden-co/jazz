@@ -62,7 +62,7 @@ function shown(dir: string, file: string): string {
 }
 
 /** The files the app's TS makes, as the Rust writer prints them. */
-export async function writtenFiles(app: TsApp): Promise<{ app: string; permissions: string }> {
+async function writtenFiles(app: TsApp): Promise<{ app: string; permissions: string }> {
   try {
     return await writeAppFiles(
       `${JSON.stringify(app.app, null, 2)}\n`,

@@ -2,6 +2,7 @@
 //! device, the held keys, the catalogue identities the cell contexts name,
 //! and the reports reads leave for the runtime.
 
+use jazz_e2ee::protocol::post_quantum::ClassicalKeys;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
@@ -96,6 +97,28 @@ pub enum Report {
         signer_id: String,
         epoch_id: String,
     },
+    /// The core refused this device's post-quantum keys or the account
+    /// rotation that moves its key to them (protocol §2.13): the account
+    /// carries on with classical keys, and this runtime does not try again.
+    PostQuantumKeysRefused { reason: String },
+    /// The post-quantum key that counts for this device or one of this
+    /// account's recovery roots (protocol §2.13) is not the one it
+    /// derives: it publishes nothing more for that mechanism, and while
+    /// its composite key does not count it signs with its classical key.
+    PostQuantumKeyMismatch {
+        subject_kind: jazz_e2ee::protocol::records::roster::SubjectKind,
+        subject_id: String,
+        mechanism: String,
+    },
+    /// Under `refuse`, this device had not published its post-quantum
+    /// keys before the cut, and keys it publishes later never count
+    /// (protocol §2.13): nothing new is sealed to it, it cannot write key
+    /// records, approvals or rotations, and it cannot be removed. The
+    /// account's next read on another device rotates the account key
+    /// without it; this device then finds it is no longer active, wipes its
+    /// keys and enrols again as a new device
+    /// ([`crate::AccountStatus::Reenrolled`]).
+    DeviceFrozen { device_id: String },
     /// A sealing key record whose signature this device cannot verify.
     UnsupportedAccountKey {
         record_id: String,
@@ -194,6 +217,17 @@ pub enum Report {
     /// resolution wins"): the resolution is shown. Only with the mismatch
     /// check on. Once per mark.
     MergeMismatch {
+        table: String,
+        id: RowUuid,
+        column: String,
+    },
+    /// A stored `merged` resolution that does not open under the keys this
+    /// device holds for its cell (protocol §5.7, "The stored resolution
+    /// wins"): it is never an unreadable input, so the device derives the
+    /// mark from its inputs instead, and the row is `merge-pending` until
+    /// it holds them. Once per mark, as far as this client remembers (a
+    /// bounded set: past it, a mark may be told again).
+    MergeResolutionUnreadable {
         table: String,
         id: RowUuid,
         column: String,
@@ -1018,6 +1052,24 @@ pub(crate) struct MemberWatch {
     #[cfg(any(test, feature = "testing"))]
     pub work: Vec<(&'static str, SpaceAddress)>,
     pub by_account: BTreeMap<(&'static str, String), BTreeSet<SpaceAddress>>,
+    /// What [`Self::by_account`] was last built from: each watched space
+    /// with its members, holders and waiting accounts. A refresh whose
+    /// watched spaces and accounts are the same keeps it as built.
+    pub by_account_inputs: Option<BTreeMap<SpaceAddress, WatchedAccounts>>,
+    /// The accounts of [`Self::by_account`], one set per watched account
+    /// table, in the order of the account watch's tables.
+    pub accounts_by_table: std::rc::Rc<[BTreeSet<String>; 3]>,
+}
+
+/// A watched space's members, holders and waiting accounts, as
+/// [`WatchedMembers`] keeps them.
+pub(crate) type WatchedAccounts = [BTreeSet<String>; 3];
+
+impl WatchedMembers {
+    /// Its members, holders and waiting accounts, in that order.
+    pub(crate) fn accounts(&self) -> [&BTreeSet<String>; 3] {
+        [&self.members, &self.holders, &self.waiting]
+    }
 }
 
 /// The rest of a rotation this device made: the members it still delivers
@@ -1171,6 +1223,10 @@ pub(crate) struct Shared {
     /// that holds it), until each settle ends: a waiting read whose rows
     /// they are waits for them rather than fetch again.
     pub(crate) settling: RefCell<Vec<Missing>>,
+    /// The app's reads that wait for the server, in flight now
+    /// ([`crate::waiting`]): the session's background pass yields to them
+    /// as it does to the reads the runtime settles.
+    pub(crate) waiting_reads: std::cell::Cell<usize>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1195,6 +1251,20 @@ pub(crate) struct Shared {
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
+    /// The runtime clock while the host drives the runtime.
+    pub(crate) drive_clock: DriveClock,
+    /// The app's `encryption.classicalKeys` stage as the core last sent
+    /// it (protocol §2.13); `None` until it has: a core that predates the
+    /// setting, which means `accept`.
+    pub(crate) classical_keys: std::cell::Cell<Option<ClassicalKeys>>,
+    /// The stricter stages the core lowered `classical_keys` from, oldest
+    /// first, as it last sent them: records accepted while one was in
+    /// force keep its rules (protocol §2.13).
+    pub(crate) earlier_classical_keys:
+        RefCell<Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>>,
+    /// The core's stage version (`Db::encryption_stage_version`) when
+    /// `classical_keys` was last taken; `None` before it was.
+    pub(crate) classical_keys_version: std::cell::Cell<Option<u64>>,
     /// The collectors of the repair reads in flight, each registered for the
     /// duration of its read (protocol §3.2).
     pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
@@ -1244,12 +1314,17 @@ impl Shared {
             creations: Default::default(),
             missing: Default::default(),
             settling: Default::default(),
+            waiting_reads: Default::default(),
             settle_backoff: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             system_tables: Default::default(),
             held_clock: Default::default(),
+            drive_clock: Default::default(),
+            classical_keys: Default::default(),
+            earlier_classical_keys: Default::default(),
+            classical_keys_version: Default::default(),
             merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),
@@ -1456,7 +1531,10 @@ impl Shared {
     }
 
     pub(crate) fn now(&self) -> web_time::Instant {
-        self.held_clock.get().unwrap_or_else(web_time::Instant::now)
+        self.held_clock
+            .get()
+            .or(self.drive_clock.get())
+            .unwrap_or_else(web_time::Instant::now)
     }
 
     /// The random part of a live read's resolution delay: 0–2 s, in
@@ -1670,6 +1748,82 @@ mod watch_tests {
             reopened.rows = before.rows;
             assert_eq!(reopened.changes(owner), (BTreeSet::from(["bob"]), false));
         });
+    }
+}
+
+/// The runtime clock during one drive of the runtime by its host: read
+/// once when the drive starts and answered for all of it, so a turn's many
+/// checks of the time cost one clock read. A drive runs without waiting, so
+/// the instant is behind by at most the drive's own run: what the drive
+/// schedules, it schedules as if it ran at its start. That start is also no
+/// earlier than the instant from which the host keeps the deadlines the
+/// drive publishes (`JsStore::check_clock`), so none it publishes is
+/// dropped as past.
+#[derive(Debug, Default)]
+pub(crate) struct DriveClock(std::cell::Cell<Option<web_time::Instant>>);
+
+impl DriveClock {
+    /// The drive's instant, `None` outside a drive.
+    pub(crate) fn get(&self) -> Option<web_time::Instant> {
+        self.0.get()
+    }
+
+    /// Runs `drive` on one reading of the clock. A drive inside another
+    /// keeps the outer one's instant; the instant ends with the outermost
+    /// drive, also when it unwinds.
+    pub(crate) fn during<R>(&self, drive: impl FnOnce() -> R) -> R {
+        if self.0.get().is_some() {
+            return drive();
+        }
+        struct End<'a>(&'a std::cell::Cell<Option<web_time::Instant>>);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        self.0.set(Some(web_time::Instant::now()));
+        let _end = End(&self.0);
+        drive()
+    }
+}
+
+#[cfg(test)]
+mod drive_clock_tests {
+    use super::DriveClock;
+
+    /// Every check of the time in one drive answers the instant the drive
+    /// started at; a nested drive keeps it, and the instant ends with the
+    /// outermost drive, so the next drive reads the clock again.
+    #[test]
+    fn one_drive_reads_the_clock_once() {
+        let clock = DriveClock::default();
+        assert_eq!(clock.get(), None);
+        let before = web_time::Instant::now();
+        let (first, second, nested) = clock.during(|| {
+            let first = clock.get().expect("inside a drive");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let second = clock.get();
+            let nested = clock.during(|| clock.get());
+            (first, second, nested)
+        });
+        assert!(first >= before);
+        assert_eq!(second, Some(first));
+        assert_eq!(nested, Some(first));
+        assert_eq!(clock.get(), None);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let next = clock.during(|| clock.get()).expect("inside a drive");
+        assert!(next > first, "a new drive reads the clock again");
+    }
+
+    /// A drive that unwinds leaves no instant behind.
+    #[test]
+    fn an_unwinding_drive_ends_its_instant() {
+        let clock = DriveClock::default();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clock.during(|| panic!("the drive failed"))
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(clock.get(), None);
     }
 }
 

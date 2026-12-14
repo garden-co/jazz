@@ -8,6 +8,9 @@
 //! status as values and streams, and commands sent to the machine.
 
 use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
@@ -380,6 +383,11 @@ pub(crate) enum Credential {
     Device {
         key: DeviceKey,
         app: AppId,
+        /// Its composite key is published: it signs in with that only.
+        /// Until then each renewal publishes it again.
+        composite: Arc<AtomicBool>,
+        /// Where the store marks the key published, if it keeps files.
+        mark: Option<PathBuf>,
     },
     Bearer {
         provider: Bearer,
@@ -479,6 +487,7 @@ struct Linking {
     endpoint: String,
     app: AppId,
     key: DeviceKey,
+    composite: Arc<AtomicBool>,
     /// The client's runtime: the link's requests run there, whatever the
     /// caller's executor.
     runtime: tokio::runtime::Handle,
@@ -579,7 +588,14 @@ impl Session {
         let request = {
             let (linking, bearer) = (linking.clone(), bearer.to_owned());
             async move {
-                crate::backend::link(&linking.endpoint, linking.app, &bearer, &linking.key).await
+                crate::backend::link(
+                    &linking.endpoint,
+                    linking.app,
+                    &bearer,
+                    &linking.key,
+                    linking.composite.load(Ordering::Relaxed),
+                )
+                .await
             }
         };
         // Dropped with this call, which aborts the request.
@@ -655,10 +671,16 @@ pub(crate) fn start(
     stop: Stop,
 ) -> Session {
     let linking = match &credential {
-        Credential::Device { key, app } => Some(std::sync::Arc::new(Linking {
+        Credential::Device {
+            key,
+            app,
+            composite,
+            ..
+        } => Some(std::sync::Arc::new(Linking {
             endpoint: endpoint.to_owned(),
             app: *app,
             key: key.clone(),
+            composite: composite.clone(),
             runtime: tokio::runtime::Handle::current(),
         })),
         Credential::Bearer { .. } => None,
@@ -681,6 +703,7 @@ pub(crate) fn start(
         client,
         user,
         credential,
+        endpoint: endpoint.to_owned(),
         state,
         stop: Some(stop),
         renewal: None,
@@ -745,6 +768,8 @@ struct Machine {
     client: JazzClient,
     user: User,
     credential: Credential,
+    /// The app's backend, where a device publishes its key.
+    endpoint: String,
     state: watch::Sender<SessionState>,
     stop: Option<Stop>,
     renewal: Option<Scheduled>,
@@ -932,11 +957,59 @@ impl Machine {
     ) -> ControlFlow<()> {
         let replies = reply.into_iter().collect();
         match &self.credential {
-            Credential::Device { key, app } => {
+            Credential::Device {
+                key,
+                app,
+                composite,
+                ..
+            } if composite.load(Ordering::Relaxed) && reason != TokenReason::Expired => {
                 let renewed = key
-                    .mint(*app, DEVICE_TOKEN_TTL_SECS)
+                    .mint(*app, DEVICE_TOKEN_TTL_SECS, true)
                     .and_then(|token| Ok(self.client.update_auth_token(token)?));
                 self.renewed(reason, renewed, replies);
+                ControlFlow::Continue(())
+            }
+            // Its key isn't published (that publish failed), or its sign-in
+            // was refused (a composite one: the server may have lost the key,
+            // say on a new store): publish again, and sign in with the
+            // composite key once it takes. A failed one drops the mark and
+            // signs in with Ed25519 again; if the app refuses that, the
+            // refusal renews again, after the streak's backoff.
+            Credential::Device {
+                key,
+                app,
+                composite,
+                mark,
+            } => {
+                match &mut self.pending {
+                    Some(pending) => pending.replies.extend(replies),
+                    None => {
+                        let (key, app, composite, mark, endpoint) = (
+                            key.clone(),
+                            *app,
+                            composite.clone(),
+                            mark.clone(),
+                            self.endpoint.clone(),
+                        );
+                        let token: TokenFuture = Box::pin(async move {
+                            let published =
+                                crate::backend::publish_key(&endpoint, app, &key).await?;
+                            if let Some(mark) = &mark {
+                                let _ = match published {
+                                    true => std::fs::write(mark, b""),
+                                    false => std::fs::remove_file(mark),
+                                };
+                            }
+                            composite.store(published, Ordering::Relaxed);
+                            Ok(Some(key.mint(app, DEVICE_TOKEN_TTL_SECS, published)?))
+                        });
+                        self.pending = Some(Pending {
+                            reason,
+                            token,
+                            replies,
+                        });
+                    }
+                }
                 ControlFlow::Continue(())
             }
             Credential::Bearer { provider, .. } => {
@@ -976,19 +1049,23 @@ impl Machine {
                 return ControlFlow::Continue(());
             }
         };
-        let Credential::Bearer { token, .. } = &mut self.credential else {
-            unreachable!("only a bearer is requested");
+        let renewed = match &mut self.credential {
+            // A device's token, minted after it published its key again.
+            Credential::Device { .. } => self.client.update_auth_token(next).map_err(Error::from),
+            Credential::Bearer { token, .. } => {
+                // An unchanged bearer needs no new connection, unless it was
+                // asked for because the last one was refused.
+                let renewed = if reason.is_fresh() || next != *token {
+                    self.client.update_bearer(next.clone()).map_err(Error::from)
+                } else {
+                    Ok(())
+                };
+                if renewed.is_ok() {
+                    *token = next;
+                }
+                renewed
+            }
         };
-        // An unchanged bearer needs no new connection, unless it was asked
-        // for because the last one was refused.
-        let renewed = if reason.is_fresh() || next != *token {
-            self.client.update_bearer(next.clone()).map_err(Error::from)
-        } else {
-            Ok(())
-        };
-        if renewed.is_ok() {
-            *token = next;
-        }
         self.renewed(reason, renewed, replies);
         ControlFlow::Continue(())
     }

@@ -70,7 +70,110 @@ impl MergeExtras {
 /// everything).
 pub(crate) type Reader<'a> = (&'a Schema, Option<AuthorSubject>);
 
+/// A branch view over a base a session reads through, for its root table:
+/// the result rows it holds. A base row among them that no head row masks
+/// is read through the view (SPEC 11, the read policy over the effective
+/// view), not on its own key.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewBase {
+    /// The root table's stored name.
+    pub(crate) table: String,
+    pub(crate) head: Vec<u8>,
+    pub(crate) base: Vec<u8>,
+    /// The root rows the view's result holds.
+    pub(crate) rows: ViewRows,
+    /// A frozen base's cut: the view shows the base row as of it, so its
+    /// cell's origin is judged there, never at the base's current version.
+    pub(crate) cut: Option<Cut>,
+    /// The live read's result waits for large-value chunks, so it may hold
+    /// rows it no longer would: nothing is admitted through it until it
+    /// has run again (fan-out re-checks what it refused meanwhile).
+    pub(crate) awaiting: bool,
+}
+
+/// The rows a view's result holds: a live read's, looked up in its group
+/// only when asked (fan-out keeps no copy of them), or an answer's own.
+#[derive(Clone, Debug)]
+pub(crate) enum ViewRows {
+    Live(std::rc::Weak<fanout::GroupSlot>),
+    Answer(std::rc::Rc<HashSet<RowUuid>>),
+}
+
+impl ViewRows {
+    fn contains(&self, row: RowUuid) -> bool {
+        match self {
+            ViewRows::Live(group) => group
+                .upgrade()
+                .is_some_and(|group| group.borrow().rows.iter().any(|held| held.id == row)),
+            ViewRows::Answer(rows) => rows.contains(&row),
+        }
+    }
+}
+
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Whether the reader sees `stored`'s row `row` on `key` as the base
+    /// row of one of `views`: its result holds the row, and no head row
+    /// masks it there.
+    pub(crate) async fn seen_through_view(
+        &self,
+        (stored, row, key): (&str, RowUuid, &[u8]),
+        views: &[ViewBase],
+    ) -> Result<bool, Error> {
+        for view in views.iter().filter(|view| {
+            !view.awaiting
+                && view.table == stored
+                && view.base == key
+                && view.head != key
+                && view.rows.contains(row)
+        }) {
+            if self.current_image(stored, row, &view.head).await?.is_none()
+                && !self.is_withheld(stored, row, &view.head).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Whether one of the live `views` (a live base, not waiting for
+    /// chunks) shows `stored`'s row `row` on base key `key` now, at
+    /// `version`: the view's own query, narrowed to the row, run again
+    /// under its reader returns it at that version. What a row asked for
+    /// whole may ship through a view is exactly what the view shows.
+    pub(crate) async fn live_view_shows(
+        &self,
+        (stored, row, key): (&str, RowUuid, &[u8]),
+        version: Pos,
+        views: &[ViewBase],
+    ) -> Result<bool, Error> {
+        for view in views.iter().filter(|view| {
+            view.cut.is_none()
+                && !view.awaiting
+                && view.table == stored
+                && view.base == key
+                && view.head != key
+        }) {
+            let ViewRows::Live(group) = &view.rows else {
+                continue;
+            };
+            let Some(group) = group.upgrade() else {
+                continue;
+            };
+            let (prepared, reader, read) = group.borrow().rerun();
+            if self
+                .run(&prepared.narrowed(&[row]), reader, &read)
+                .await?
+                .iter()
+                .any(|shown| shown.id == row && shown.seq == version)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `extras` with the tx ids of its history versions.
     pub(crate) async fn with_tx_ids(&self, mut extras: MergeExtras) -> Result<MergeExtras, Error> {
         if !extras.history.is_empty() {
@@ -375,13 +478,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let Some(image) = self.current_image(table, row, &[]).await? else {
             return Ok(false);
         };
-        let cell = |name: &str| {
-            image
-                .cells
-                .iter()
-                .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
-        };
+        let cell = |name: &str| small_merge_cell(&merges, &image, name);
         let (
             Some(Sql::Blob(table_id)),
             Some(Sql::Blob(target)),
@@ -506,18 +603,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
-    /// The origin's mark and resolution rows the reader may read.
+    /// The origin's mark and resolution rows the reader may read (R19). An
+    /// inherited origin (on the base branch of `head`'s key) is read
+    /// through the head (R19, SPEC 11): its rows ship with `head` whenever
+    /// the reader may read `head`, even where it may not read the base
+    /// row; so do those of a base row the reader sees through one of
+    /// `views` (an uncopied inherited row). The base's versions, the
+    /// mark's inputs, stay under the base row's read policy, so such a
+    /// reader shows the base's resolution once there is one and the cell
+    /// is `merge-pending` until then.
     async fn origin_rows(
         &self,
-        (stored, row): (&str, RowUuid),
+        head: &Image,
         column: &str,
         origin: &CellOrigin,
         (policies, policy): Reader<'_>,
+        views: &[ViewBase],
         extras: &mut MergeExtras,
     ) -> Result<(), Error> {
         let (CellOrigin::Pending(key, at) | CellOrigin::Resolved(key, at)) = origin else {
             return Ok(());
         };
+        let (stored, row) = (head.table.as_str(), RowUuid::from_bytes(head.id));
         let rows = self
             .merge_rows_at((stored, row, key), column, *at, &["mark", "resolution"])
             .await?;
@@ -525,8 +632,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             extras.incomplete = true;
         }
         let merges = self.merge_table()?.stored;
+        // Found once, for the first row R19 does not admit on its own key.
+        let mut through_head = None;
         for image in rows {
-            if readable_existing(
+            let admitted = readable_existing(
                 self,
                 policies,
                 &merges,
@@ -534,8 +643,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 &image.key,
                 policy,
             )
-            .await?
-            {
+            .await?;
+            if !admitted && through_head.is_none() {
+                let through = (key != &head.key
+                    && readable_version(self, policies, stored, row, &head.key, head.at, policy)
+                        .await?)
+                    || self
+                        .seen_through_view((stored, row, &head.key), views)
+                        .await?;
+                through_head = Some(through);
+            }
+            if admitted || through_head == Some(true) {
                 extras.push_image(image);
             }
         }
@@ -546,10 +664,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// `Ok(false)`: this store cannot tell some cell's origin (a relay
     /// without the annotation): the cell ships annotated `Unknown`, and the
     /// row must be asked for again upstream and shipped once it is known.
-    pub(crate) async fn image_extras(
+    /// `views`: the branch views the reader reads `image` through.
+    async fn image_extras(
         &self,
         image: &Image,
         reader: Reader<'_>,
+        views: &[ViewBase],
         extras: &mut MergeExtras,
     ) -> Result<bool, Error> {
         if !image.at.accepted() {
@@ -580,7 +700,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // inherited cell's origin is on the base).
             self.entry_row(cell, &column, image.at.seq, reader, extras)
                 .await?;
-            self.origin_rows((&image.table, row), &column, &origin, reader, extras)
+            self.origin_rows(image, &column, &origin, reader, views, extras)
                 .await?;
             extras.push_merge(MergeAnnotation {
                 table: image.table.clone(),
@@ -595,16 +715,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// [`Self::image_extras`] for each of `images`: what they ship with,
-    /// and the positions of those with a cell of unknown origin.
+    /// and the positions of those with a cell of unknown origin. `views`:
+    /// the branch views the reader reads them through.
     pub(crate) async fn merge_extras(
         &self,
         images: &[Image],
         reader: Reader<'_>,
+        views: &[ViewBase],
     ) -> Result<(MergeExtras, Vec<usize>), Error> {
         let mut extras = MergeExtras::default();
         let mut held = Vec::new();
         for (i, image) in images.iter().enumerate() {
-            if !self.image_extras(image, reader, &mut extras).await? {
+            if !self.image_extras(image, reader, views, &mut extras).await? {
                 held.push(i);
             }
         }
@@ -613,6 +735,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Ship version `seq` of the row on `key` if the reader may read it
     /// there (its read policy over that version); with its annotations.
+    /// A merge input is a base, not history: the table's history rule does
+    /// not apply (SPEC 7.6, "Reading versus naming a base").
     async fn input_version(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),
@@ -641,7 +765,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// name with their annotations, recursing through each `Effective`
     /// input that is pending itself. Each version only as far as the
     /// reader may read it. `skip_own`: leave out the mark's own version
-    /// (`sent`), which its writer holds.
+    /// (`sent`), which its writer holds. `asked`: a session asked for
+    /// this mark (`FetchMergeInputs`), so its own inputs ship even when it
+    /// is resolved: a replica asks for a resolved mark only when its
+    /// resolution does not open there, and derives it instead (E2EE §5.7).
+    /// The walk still recurses through unresolved marks only. `views`: the session's branch
+    /// views; a mark or resolution of the walk R19 does not admit on its
+    /// own key is admitted read through a head
+    /// ([`Self::merge_row_through_head`]); the inputs never are.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn merge_inputs(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),
@@ -649,9 +781,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         at: u64,
         reader: Reader<'_>,
         skip_own: bool,
+        asked: bool,
+        views: &[ViewBase],
         extras: &mut MergeExtras,
     ) -> Result<(), Error> {
-        let mut todo = vec![(key.to_vec(), at)];
+        let asked_for = (key.to_vec(), at);
+        let mut todo = vec![asked_for.clone()];
         let mut seen = BTreeSet::new();
         let merges = self.merge_table()?;
         while let Some((key, at)) = todo.pop() {
@@ -675,11 +810,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 )
                 .await?
                 {
+                    // Read through a head (R19): a mark or resolution only,
+                    // never the base's versions it names, which stay
+                    // under their own read policy (`input_version`). The
+                    // predicate itself is the guard, whichever mark of
+                    // the walk this is.
+                    if self.merge_row_through_head(&image, views, reader).await? {
+                        extras.push_image(image);
+                    }
                     continue;
                 }
-                let role = image.cells.iter().find_map(|(name, cell)| {
-                    (name == merges.stored_name("role")).then(|| Sql::from(cell))
-                });
+                let role = small_merge_cell(&merges, &image, "role");
                 match role {
                     Some(Sql::Text(role)) if role == b"resolution" => resolved = true,
                     Some(Sql::Text(role)) if role == b"mark" => mark = Some(image.clone()),
@@ -687,24 +828,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
                 extras.push_image(image);
             }
-            // A resolved mark needs nothing more; one this reader may not
-            // read (or a relay lacks) ships nothing.
-            let Some(mark) = mark.filter(|_| !resolved) else {
-                if !resolved && !self.authority.get() {
+            // A resolved mark needs nothing more, unless it is the one asked
+            // for; one this reader may not read (or a relay lacks) ships
+            // nothing.
+            let wanted = !resolved || (asked && (key.clone(), at) == asked_for);
+            let Some(mark) = mark.filter(|_| wanted) else {
+                if wanted && !self.authority.get() {
                     extras.incomplete = true;
                 }
                 continue;
             };
-            let refs = ["base", "held", "sent"].map(|name| {
-                mark.cells.iter().find_map(|(cell_name, cell)| {
-                    (cell_name == merges.stored_name(name))
-                        .then(|| match Sql::from(cell) {
-                            Sql::Blob(bytes) => CellRef::decode(&bytes),
-                            _ => None,
-                        })
-                        .flatten()
-                })
-            });
+            let refs =
+                ["base", "held", "sent"].map(|name| match small_merge_cell(&merges, &mark, name) {
+                    Some(Sql::Blob(bytes)) => CellRef::decode(&bytes),
+                    _ => None,
+                });
             for cell in refs.into_iter().flatten() {
                 match cell {
                     CellRef::Sent(from, seq) => {
@@ -715,7 +853,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             .input_version((stored, row, &from), seq, reader, extras)
                             .await?
                         {
-                            Box::pin(self.image_extras(&image, reader, extras)).await?;
+                            Box::pin(self.image_extras(&image, reader, &[], extras)).await?;
                         }
                     }
                     CellRef::Effective(from, seq) => {
@@ -740,7 +878,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         else {
                             continue;
                         };
-                        if !Box::pin(self.image_extras(&image, reader, extras)).await? {
+                        if !Box::pin(self.image_extras(&image, reader, &[], extras)).await? {
                             extras.incomplete = true;
                             continue;
                         }
@@ -774,13 +912,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mine = self
             .images_where(&merges.stored, false, "_clock = ?1", &[&(seq as i64)])
             .await?;
-        let cell = |image: &Image, name: &str| {
-            image
-                .cells
-                .iter()
-                .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
-        };
+        let cell = |image: &Image, name: &str| small_merge_cell(&merges, image, name);
         let mut targets = BTreeSet::new();
         for image in &mine {
             let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row)), Some(Sql::Blob(column_id))) = (
@@ -811,6 +943,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     seq,
                     reader,
                     true,
+                    false,
+                    &[],
                     &mut extras,
                 )
                 .await?;
@@ -829,7 +963,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // they ship or the writer installs its own image.
         for (stored, row, key) in targets {
             if let Some(image) = self.version_image(&stored, row, &key, Pos::at(seq)).await? {
-                self.image_extras(&image, reader, &mut extras).await?;
+                self.image_extras(&image, reader, &[], &mut extras).await?;
             }
         }
         Ok(extras)
@@ -851,13 +985,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?;
         let mut out = Vec::new();
         for image in newer {
-            let cell = |name: &str| {
-                image
-                    .cells
-                    .iter()
-                    .find(|(cell, _)| cell == merges.stored_name(name))
-                    .map(|(_, cell)| Sql::from(cell))
-            };
+            let cell = |name: &str| small_merge_cell(&merges, &image, name);
             let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) =
                 (cell("tableId"), cell("rowId"))
             else {
@@ -889,13 +1017,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if image.table != merges.stored {
             return Ok(None);
         }
-        let cell = |name: &str| {
-            image
-                .cells
-                .iter()
-                .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
-        };
+        let cell = |name: &str| small_merge_cell(&merges, image, name);
         let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) = (cell("tableId"), cell("rowId"))
         else {
             return Ok(None);
@@ -911,6 +1033,138 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             "id".to_owned(),
             watch_key(&Sql::Blob(row)),
         ))))
+    }
+
+    /// Whether merge row `merge` (a mark or a resolution) belongs to the
+    /// origin of a cell the reader reads through a head (R19 read through
+    /// the head, SPEC 11): an inherited cell of a copy of the target row on
+    /// another branch key that it may read, or the cell of a base row it
+    /// sees through one of `views`. Looks only at the target row's current
+    /// images (one per branch key it is on), never a scan.
+    pub(crate) async fn merge_row_through_head(
+        &self,
+        merge: &Image,
+        views: &[ViewBase],
+        reader: Reader<'_>,
+    ) -> Result<bool, Error> {
+        if !cfg!(feature = "e2ee-text-merge") {
+            return Ok(false);
+        }
+        let Some(MergeRowOf {
+            table,
+            column,
+            row,
+            key,
+            at,
+            role,
+        }) = self.merge_row_of(merge).await?
+        else {
+            return Ok(false);
+        };
+        if role == "copy" {
+            return Ok(false);
+        }
+        let (policies, policy) = reader;
+        let inherits = async |head: &[u8]| -> Result<bool, Error> {
+            let Some(image) = self.current_image(&table, row, head).await? else {
+                return Ok(false);
+            };
+            Ok(image.at.accepted()
+                && matches!(
+                    self.shipped_origin((&table, row, head), &column, image.at.seq).await?,
+                    Some(CellOrigin::Pending(from, mark) | CellOrigin::Resolved(from, mark))
+                        if from == key && mark == at
+                ))
+        };
+        // A copy of the row on another key whose cell inherits the mark,
+        // readable there: the row's current images, one per branch key it
+        // has a copy on.
+        let id = row.0.as_bytes().to_vec();
+        for head in self.images_where(&table, false, "id = ?1", &[&id]).await? {
+            if head.key != key
+                && inherits(&head.key).await?
+                && readable(self, policies, &table, row, &head.key, policy).await?
+            {
+                return Ok(true);
+            }
+        }
+        // The base row as a view shows it: as of a frozen base's cut, else
+        // its current version; its cell's origin there.
+        let inherits_at = async |view: &ViewBase| -> Result<bool, Error> {
+            let Some(cut) = &view.cut else {
+                return inherits(&key).await;
+            };
+            let Some((version, _)) = self.version_at(&table, row, &key, cut).await? else {
+                return Ok(false);
+            };
+            Ok(version.accepted()
+                && matches!(
+                    self.shipped_origin((&table, row, &key), &column, version.seq).await?,
+                    Some(CellOrigin::Pending(from, mark) | CellOrigin::Resolved(from, mark))
+                        if from == key && mark == at
+                ))
+        };
+        for view in views.iter().filter(|view| view.table == table) {
+            // The base row itself, seen through the view: its own origin.
+            if view.base == key
+                && inherits_at(view).await?
+                && self
+                    .seen_through_view((&table, row, &key), std::slice::from_ref(view))
+                    .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What a merge row names: its target cell (stored table and column),
+    /// row, branch key, seq and role. `None` for a row that names no
+    /// encrypted text cell this store knows.
+    async fn merge_row_of(&self, merge: &Image) -> Result<Option<MergeRowOf>, Error> {
+        let Ok(merges) = self.merge_table() else {
+            return Ok(None);
+        };
+        if merge.table != merges.stored {
+            return Ok(None);
+        }
+        let cell = |name: &str| small_merge_cell(&merges, merge, name);
+        let (
+            Some(Sql::Blob(table_id)),
+            Some(Sql::Blob(column_id)),
+            Some(Sql::Blob(row)),
+            Some(Sql::Blob(key)),
+            Some(Sql::Integer(at)),
+            Some(Sql::Text(role)),
+        ) = (
+            cell("tableId"),
+            cell("columnId"),
+            cell("rowId"),
+            cell("branch"),
+            cell("at"),
+            cell("role"),
+        )
+        else {
+            return Ok(None);
+        };
+        let (Ok(table_id), Ok(column_id), Ok(row)) = (
+            uuid::Uuid::from_slice(&table_id),
+            uuid::Uuid::from_slice(&column_id),
+            uuid::Uuid::from_slice(&row),
+        ) else {
+            return Ok(None);
+        };
+        let Some((table, column)) = self.merge_target_cell(table_id, column_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(MergeRowOf {
+            table,
+            column,
+            row: RowUuid(row),
+            key,
+            at: at as u64,
+            role: String::from_utf8_lossy(&role).into_owned(),
+        }))
     }
 
     /// The stored table and column a merge row's `tableId` and `columnId`
@@ -932,6 +1186,42 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 }
 
+/// What a merge row names ([`Store::merge_row_of`]).
+struct MergeRowOf {
+    /// The target's stored table and column.
+    table: String,
+    column: String,
+    row: RowUuid,
+    /// The target's branch key.
+    key: Vec<u8>,
+    at: u64,
+    role: String,
+}
+
+/// A small cell of a merge row's `image` (an identity, `branch`, `role`,
+/// `at`, `kind` or a ref), as stored, by `merges`' column `name`. Never
+/// `value` or `chain`: those may be chunked, and an image carries a
+/// chunked cell as its descriptor, which `Sql::from` reads as NULL. They
+/// are read whole through `Store::merge_value` (jazz#6589; the class:
+/// jazz#6591). A chunked cell here is a corrupt row: absent, never NULL.
+fn small_merge_cell(merges: &Table, image: &Image, name: &str) -> Option<Sql> {
+    debug_assert!(
+        !matches!(name, "value" | "chain"),
+        "`{name}` may be chunked: read it through `Store::merge_value`"
+    );
+    let (_, cell) = image
+        .cells
+        .iter()
+        .find(|(cell, _)| cell == merges.stored_name(name))?;
+    match cell {
+        Cell::Large(_) | Cell::Delta(_) => {
+            debug_assert!(false, "a chunked `{name}` in a merge row");
+            None
+        }
+        cell => Sql::try_from(cell).ok(),
+    }
+}
+
 /// A `FetchMergeInputs` a relay could not answer whole from its store yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MergeFetch {
@@ -942,21 +1232,26 @@ pub(crate) struct MergeFetch {
     pub(crate) at: u64,
 }
 
-/// Each `Rows` of `messages` as a `MergeRows` with the annotations of its
-/// images among `merges`, where it has any (SPEC 8 §8.4.1). A message
-/// without them stays `Rows`, byte for byte.
+/// Attach the annotations for images in each row batch (SPEC 8 §8.4.1).
 pub(crate) fn with_merges(
-    messages: Vec<SyncMessage>,
+    mut messages: Vec<SyncMessage>,
     merges: Vec<MergeAnnotation>,
 ) -> Vec<SyncMessage> {
     if merges.is_empty() {
         return messages;
     }
-    messages
-        .into_iter()
-        .map(|message| match message {
-            SyncMessage::Rows { images, tx_ids } => {
-                let mine: Vec<MergeAnnotation> = merges
+    for message in &mut messages {
+        if let SyncMessage::Rows {
+            images,
+            merges: annotations,
+            fates,
+            ..
+        } = message
+            && annotations.is_empty()
+            && fates.is_empty()
+        {
+            annotations.extend(
+                merges
                     .iter()
                     .filter(|merge| {
                         images.iter().any(|image| {
@@ -966,27 +1261,14 @@ pub(crate) fn with_merges(
                                 && image.at == Pos::at(merge.at)
                         })
                     })
-                    .cloned()
-                    .collect();
-                if mine.is_empty() {
-                    SyncMessage::Rows { images, tx_ids }
-                } else {
-                    SyncMessage::MergeRows {
-                        images,
-                        merges: mine,
-                        tx_ids,
-                        fates: Vec::new(),
-                    }
-                }
-            }
-            other => other,
-        })
-        .collect()
+                    .cloned(),
+            );
+        }
+    }
+    messages
 }
 
-/// Each accepted fate with extras joined with the `Rows` just ahead of it
-/// (its merge rows and inputs) and their annotations into one
-/// `MergeRows` (SPEC 8 §8.3, `INV-SYNC-53`); every other message as it is.
+/// Join accepted fates with their preceding rows and annotations (SPEC 8 §8.3).
 pub(crate) fn with_fate_extras(
     messages: Vec<SyncMessage>,
     mut extras: HashMap<TxId, MergeExtras>,
@@ -1013,31 +1295,24 @@ pub(crate) fn with_fate_extras(
             });
             continue;
         };
-        // Its rows, if still just ahead (the relay drops an emptied one).
-        let (images, tx_ids, mut merges) = match out.pop() {
-            Some(SyncMessage::Rows { images, tx_ids }) => (images, tx_ids, Vec::new()),
-            Some(SyncMessage::MergeRows {
-                images,
-                merges,
-                tx_ids,
-                fates,
-            }) if fates.is_empty() => (images, tx_ids, merges),
-            other => {
-                out.extend(other);
-                (Vec::new(), Vec::new(), Vec::new())
-            }
+        // The relay may have dropped an emptied batch just ahead of this fate.
+        if !matches!(out.last(), Some(SyncMessage::Rows { fates, .. }) if fates.is_empty()) {
+            out.push(SyncMessage::Rows {
+                images: Vec::new(),
+                tx_ids: Vec::new(),
+                merges: Vec::new(),
+                fates: Vec::new(),
+            });
+        }
+        let Some(SyncMessage::Rows { merges, fates, .. }) = out.last_mut() else {
+            unreachable!("a row batch was inserted for this fate");
         };
         for merge in found.merges {
             if !merges.contains(&merge) {
                 merges.push(merge);
             }
         }
-        out.push(SyncMessage::MergeRows {
-            images,
-            merges,
-            tx_ids,
-            fates: vec![(id, outcome, global)],
-        });
+        fates.push((id, outcome, global));
     }
     out
 }
@@ -1047,6 +1322,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// `column` of `table`'s row `row` on branch key `key` (SPEC 8 §8.4,
     /// `FetchMergeInputs`); they arrive as rows. `false` when there is no
     /// upstream link that negotiated encrypted text merges.
+    #[cfg(any(test, feature = "testing"))]
     pub fn fetch_merge_inputs(
         &self,
         table: &str,
@@ -1110,8 +1386,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         *self.inner.without_overlay().origins.borrow_mut() = Default::default();
     }
 
-    /// How many cell origins this store keeps in memory.
-    pub fn origin_cache_len_for_test(&self) -> usize {
-        self.inner.without_overlay().origins.borrow().len()
+    /// Every branch view of this store's sessions reads as waiting for
+    /// large-value chunks (`on`), as a relay's can while chunks arrive:
+    /// nothing is admitted through them meanwhile (E2EE R19 through the
+    /// head).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn views_awaiting_chunks_for_test(&self, on: bool) {
+        self.inner.without_overlay().views_awaiting_for_test.set(on);
     }
 }

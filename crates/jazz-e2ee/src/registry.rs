@@ -151,11 +151,19 @@ impl Registry {
     /// A registry of the built-in mechanisms.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
-        let builtins: [Result<()>; 6] = [
+        let builtins = [
             insert(&mut registry.cells, Arc::new(cell::Builtin)),
             insert(&mut registry.wrappers, Arc::new(key_envelope::Builtin)),
             insert(&mut registry.sealers, Arc::new(key_seal::Builtin)),
+            insert(
+                &mut registry.sealers,
+                Arc::new(crate::mechanisms::xwing::Builtin),
+            ),
             insert(&mut registry.signers, Arc::new(signature::Builtin)),
+            insert(
+                &mut registry.signers,
+                Arc::new(crate::mechanisms::composite_signature::BUILTIN),
+            ),
             insert(&mut registry.taggers, Arc::new(equality::Builtin)),
             insert(&mut registry.streams, Arc::new(stream::Builtin)),
         ];
@@ -370,5 +378,36 @@ impl Suite<'_> {
             .find(|public| public.mechanism == mechanism)
             .ok_or(Error::RecipientUnsupported)?;
         self.key_seal.seal(recipient, context, key, rng)
+    }
+}
+
+impl Registry {
+    /// Seals `key` to the first mechanism of `preference` that the
+    /// recipient advertises a key of. If it advertises none of them, this
+    /// is [`Error::RecipientUnsupported`]. A preferred mechanism this
+    /// registry lacks is skipped.
+    pub fn seal_preferring(
+        &self,
+        advertised: &[PublicKey],
+        preference: &[Mechanism<'_>],
+        context: &[u8],
+        key: &[u8; 32],
+        rng: &mut dyn RandomSource,
+    ) -> Result<Vec<u8>> {
+        for mechanism in preference {
+            let Some(recipient) = advertised
+                .iter()
+                .find(|public| public.mechanism == *mechanism)
+            else {
+                continue;
+            };
+            let sealer = match self.key_sealer(*mechanism) {
+                Ok(sealer) => sealer,
+                Err(Error::UnknownMechanism) => continue,
+                Err(error) => return Err(error),
+            };
+            return sealer.seal(recipient, context, key, rng);
+        }
+        Err(Error::RecipientUnsupported)
     }
 }

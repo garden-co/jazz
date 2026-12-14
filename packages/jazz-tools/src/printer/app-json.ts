@@ -15,7 +15,7 @@ export interface ColumnObject {
   $comment?: string;
 }
 
-export type RelationJson =
+type RelationJson =
   | { rel: string; column: string; $comment?: string }
   | { reverse: string; relation: string; $comment?: string };
 
@@ -75,6 +75,8 @@ export type PolicyJson =
 
 export interface TablePoliciesJson {
   read?: PolicyJson;
+  /** Who may read past versions (SPEC 7.6): `"true"`, `"false"` or a rule. */
+  readHistory?: PolicyJson;
   insert?: PolicyJson;
   update?: PolicyJson | { old: PolicyJson; new: PolicyJson };
   delete?: PolicyJson;

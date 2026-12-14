@@ -42,8 +42,6 @@ export function useDb(): Db {
   return useCoreDb<Db>();
 }
 
-export type { JazzClientContextValue };
-
 /** @internal The provider shared by React Native and Expo, with native default views. */
 export function NativeJazzProvider<Config>(
   props: JazzSessionSourceProps<Config, CreatedJazzClient> &

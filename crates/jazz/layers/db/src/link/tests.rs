@@ -452,6 +452,32 @@ fn disabled_and_revoked_wait_like_other_refusals() {
     }
 }
 
+/// A device account refused for want of its post-quantum key (its publish
+/// failed) publishes again and signs in with that key: the refusal is not
+/// terminal for waits, and the new credential connects at once.
+#[test]
+fn a_post_quantum_refusal_waits_for_the_next_credential() {
+    use crate::wire::{WireError, WireErrorCode as C, WireErrorReason as W, WireRetry as R};
+    let mut error = WireError::new(
+        C::AuthFailed,
+        R::Never,
+        "post_quantum_required: this app accepts only post-quantum sign-in for this account; update the app",
+    );
+    error.reason = Some(W::PostQuantumRequired);
+    let mut alice = Host::configured();
+    alice.fail(LinkFailure::from_wire_error(&error, false));
+    assert!(matches!(
+        alice.link.phase(),
+        LinkPhase::AwaitingCredential(_)
+    ));
+    assert!(!alice.link.phase().is_terminal());
+    assert!(alice.timer.is_none(), "the same credential is not retried");
+    let attempts = alice.connects.len();
+    alice.send(LinkInput::CredentialUpdated);
+    assert_eq!(alice.connects.len(), attempts + 1);
+    assert_eq!(alice.connects.last().map(|(_, epoch)| *epoch), Some(1));
+}
+
 /// Waits for the server stay pending while the link can still recover on its
 /// own or with a refreshed token, and fail once it cannot (#3923).
 #[test]

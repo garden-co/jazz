@@ -30,6 +30,18 @@ let notesApp = #"""
 /// Linux in the repository's gate, macOS and the iOS simulator against the
 /// release's XCFramework in the mirror's check.
 final class RuntimeTests: XCTestCase {
+    func testAfterReadsNextRowAcrossTiedRanks() async throws {
+        let client = try await Client.open(app: notesApp, config: .local())
+        _ = try await client.insert(NewNote(text: "one", rank: 1))
+        _ = try await client.insert(NewNote(text: "two", rank: 1))
+        let ordered = Query<Note>().orderBy(Notes.rank.desc)
+        let rows = try await client.all(ordered)
+        let last = try XCTUnwrap(rows.first)
+        let next = try await client.all(ordered.limit(1).after(last))
+        XCTAssertEqual(next.map(\.id), Array(rows.dropFirst()).map(\.id))
+        try await client.close()
+    }
+
     /// The device list as the runtime's `devices` call answers it: a renamed
     /// or retyped field fails to decode here.
     func testDeviceListDecodesTheRuntimesFields() throws {

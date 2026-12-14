@@ -6,8 +6,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 
@@ -286,8 +285,8 @@ fn membership_write_cost_with_many_holders() {
         block_on(server.tick()).unwrap();
     }
     let mut times = Vec::new();
-    for round in 0..20usize {
-        membership(&server, &users[round], 19);
+    for user in &users[..20] {
+        membership(&server, user, 19);
         let started = std::time::Instant::now();
         block_on(server.tick()).unwrap();
         times.push(started.elapsed());

@@ -31,9 +31,9 @@ export {
   PrivateStoreConflictError,
   PrivateStoreWipedError,
 } from "./private-store.js";
-export type { PrivateStore, StoredDocument, StoreTarget } from "./private-store.js";
+export type { PrivateStore, StoredDocument } from "./private-store.js";
 export { unreadableRows } from "./unreadable.js";
-export type { UnreadableRow } from "./unreadable.js";
+export type { UnreadableCode, UnreadableRow } from "./unreadable.js";
 
 /** The account's state as this device sees it. */
 export type AccountStatus = "active" | "awaiting-approval" | "reenrolled";
@@ -104,7 +104,7 @@ export interface RemovalOutcome {
 }
 
 /** A reported space carries its stable scope ID and, when known in this schema, its table name. */
-export interface ReportSpace {
+interface ReportSpace {
   scopeId: string;
   id: string;
   table?: string;
@@ -156,14 +156,97 @@ export type EncryptionReport =
    */
   | { type: "compaction-failed"; space: ReportSpace; reason: string }
   /**
+   * Two devices edited encrypted text column `column` of row `id` at once,
+   * and merging the edits went past the merge budget, so the later write
+   * stands as written. The other edit stays in the row's history. A plain
+   * text column falls back the same way. Told once per merge.
+   */
+  | { type: "merge-fallback"; table: string; id: string; column: string }
+  /**
+   * The merged value a device saved for encrypted text column `column` of
+   * row `id` differs from the merge this device computes from the same
+   * edits. Jazz shows the saved value, as every device does. Only reported
+   * with the mismatch check on, as in Jazz's tests. Told once per merge.
+   */
+  | { type: "merge-mismatch"; table: string; id: string; column: string }
+  /**
+   * The server refused the merged value this device saved for encrypted
+   * text column `column` of row `id`, for `reason`, and Jazz won't try that
+   * merge again from this device. Devices still show the merged value; the
+   * next device that may update the row and has it open saves it instead.
+   */
+  | {
+      type: "merge-resolution-refused";
+      table: string;
+      id: string;
+      column: string;
+      reason: string;
+    }
+  /**
    * Reports Jazz kept for the app while nothing took them, past its limit:
    * `count` reports were dropped. Ordinary reports go first. If all queued
    * reports are challenges, only a new challenge can replace the oldest.
    */
   | { type: "reports-dropped"; count: number }
+  /**
+   * The core refused this device's post-quantum keys, or the rotation that
+   * moves the account's key to them, for `reason`. The account carries on
+   * with classical keys, and this client doesn't try again until it restarts.
+   */
+  | { type: "post-quantum-keys-refused"; reason: string }
+  /**
+   * The post-quantum key of `mechanism` that counts for this device or one of
+   * this account's recovery roots is not the one it derives. It publishes no
+   * other key for that mechanism, and while its post-quantum signing key
+   * doesn't count it signs with Ed25519 alone. Told once per subject and
+   * mechanism.
+   */
+  | {
+      type: "post-quantum-key-mismatch";
+      subjectKind: "device" | "recovery-root";
+      subjectId: string;
+      mechanism: string;
+    }
+  /**
+   * Under `encryption.classicalKeys` `"refuse"`, this device hadn't published
+   * its post-quantum keys before the stage began, and keys it publishes later
+   * never count. Nothing new is sealed to it, it can't write key records,
+   * approvals or rotations, and it can't be removed. The account's next read
+   * on another device moves the account to a new key without it; this device
+   * then finds it is no longer active, wipes its keys and enrolls again as a
+   * new device (`"reenrolled"`), for another device to approve.
+   */
+  | { type: "device-frozen"; deviceId: string }
   /** A new listener could not replay existing reports and will receive live reports. */
   | { type: "report-replay-failed"; code: string; message: string }
   | { type: string; [key: string]: unknown };
+
+/**
+ * How saving merged values of encrypted text columns is going on this
+ * device, since it opened (see {@link Encryption.mergeResolutionMetrics}).
+ * Every device that reads an encrypted text cell edited on two devices at
+ * once computes the merge; one device that may update the row saves it.
+ */
+export interface MergeResolutionMetrics {
+  /** Merges this device computed that no device has saved yet, as far as it knows. */
+  unresolved: number;
+  /** How long ago this device first saw the oldest of them, in milliseconds; `null` when none. */
+  oldestUnresolvedMs: number | null;
+  /** Merged values this device sent whose outcome it doesn't know yet. */
+  inFlight: number;
+  /** Merges of this device's own edits that it saved right after writing. */
+  resolvedByWriter: number;
+  /** Merges this device saved because it wrote the row again. */
+  resolvedByWrite: number;
+  /** Merges this device saved for another device, after a live query had them unsaved for a while. */
+  resolvedByFallback: number;
+  /** Merges another device saved first, which this device took instead of its own. */
+  adopted: number;
+  /** Merges retried after the server found their inputs stale. */
+  retried: number;
+  /** Merges the server refused for another reason; this device doesn't try them again. */
+  refused: number;
+}
 
 /** The native calls the handle is built on. */
 export interface EncryptionNative {
@@ -205,7 +288,10 @@ function takeSecretHex(bytes: Uint8Array): string {
 
 function failure(error: unknown, operation?: string): EncryptionError {
   // Only these calls hand the runtime the account secret's text.
-  const secretCall = operation === "recoveryRegister" || operation === "recoveryRestore";
+  const secretCall =
+    operation === "recoveryRegister" ||
+    operation === "recoveryRestore" ||
+    operation === "recoveryAtStart";
   if (secretCall && isOlderBuildSecretRefusal(error)) {
     return new EncryptionError("secret-format-mismatch", SECRET_FORMAT_MISMATCH);
   }
@@ -308,6 +394,16 @@ export class Encryption {
    */
   resetAccount(): Promise<AccountStatus> {
     return this.call("resetAccount", {});
+  }
+
+  /**
+   * How saving merged values of encrypted text columns is going on this
+   * device: merges it knows are still unsaved and the age of the oldest,
+   * and the merges it saved, by what made it save them. For dashboards and
+   * tests; reading it costs nothing.
+   */
+  mergeResolutionMetrics(): Promise<MergeResolutionMetrics> {
+    return this.call("mergeResolutionMetrics", {});
   }
 
   /** This installation's device ID. */
@@ -415,6 +511,36 @@ export class Encryption {
     }
   }
 
+  /**
+   * `recovering`, which waits for the loop's verification: up to the
+   * verification deadline while the loop has verified nothing, as
+   * {@link verified}, and then for as long as the recovery takes. A
+   * recovery still waiting at the deadline is withdrawn.
+   */
+  private readonly beforeVerificationDeadline = async <T>(recovering: Promise<T>): Promise<T> => {
+    let settled = false;
+    const done = recovering.finally(() => {
+      settled = true;
+    });
+    done.catch(() => undefined);
+    for (;;) {
+      this.assertOpen();
+      const state = JSON.parse(this.native.encryptionState()) as {
+        status: AccountStatus | null;
+        error: string | null;
+        stage?: string;
+      };
+      if (settled || state.status !== null) return recovering;
+      if (Date.now() >= this.verificationDeadline) {
+        this.call("recoveryWithdraw", {}).catch(() => undefined);
+        throw verificationTimeout(state);
+      }
+      await Promise.race([done, this.waitForStateChange(100, this.verificationDeadline)]).catch(
+        () => undefined,
+      );
+    }
+  };
+
   /** The loop's verification, once it has one (see {@link ready}). */
   private async verified(): Promise<AccountStatus> {
     for (;;) {
@@ -459,6 +585,21 @@ export class Encryption {
 
   private async verifyOnce(): Promise<AccountStatus> {
     const known = JSON.parse(this.native.encryptionState()) as { status: AccountStatus | null };
+    if (known.status === null && this.options.accountSecret) {
+      // Before the loop's first verification, the account secret is asked
+      // first and handed to the loop, which recovers in the turn that
+      // verifies rather than in a later one.
+      const secret = await this.options.accountSecret();
+      this.assertOpen();
+      if (secret === undefined) return this.verified();
+      const { status, restored } = await this.beforeVerificationDeadline(
+        this.call<{ status: AccountStatus; restored: AccountStatus | null }>("recoveryAtStart", {
+          secret,
+          automatic: true,
+        }),
+      );
+      return restored ?? status;
+    }
     const status =
       known.status === null ? await this.verified() : await this.call<AccountStatus>("ready", {});
     const secret = await this.options.accountSecret?.();
@@ -816,8 +957,11 @@ export class Recovery {
     return this.call("recoveryRestore", { secret: await this.phraseSecret(phrase) });
   }
 
-  /** The recovery credentials registered for this account. */
-  list(): Promise<{ id: string; device: string }[]> {
+  /**
+   * The recovery credentials registered for this account. `postQuantum` says
+   * whether the credential has published its post-quantum keys.
+   */
+  list(): Promise<{ id: string; device: string; postQuantum: boolean }[]> {
     return this.call("recoveryList");
   }
 
@@ -862,7 +1006,7 @@ export interface SpaceRef {
 }
 
 /** A generated table whose rows are encryption spaces. */
-export interface EncryptionSpaceTable {
+interface EncryptionSpaceTable {
   readonly _encryptionSpace: true;
   readonly _table: string;
   readonly _schema: WasmSchema;

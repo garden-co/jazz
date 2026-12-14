@@ -3,7 +3,10 @@
 use jazz::schema::JazzSchema;
 use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 
+pub mod duplex_transport;
+pub mod long_lineage;
 pub mod member_chat;
+pub mod store_file;
 
 pub fn compile_schema(source: &Schema) -> JazzSchema {
     jazz::schema::JazzSchema::new(source).expect("integration-test public schema compiles")
@@ -71,26 +74,6 @@ pub fn exists(table: &str, conditions: Vec<PolicyExpr>) -> PolicyExpr {
     PolicyExpr::Exists {
         table: table.to_owned(),
         condition: Box::new(PolicyExpr::and(conditions)),
-    }
-}
-
-/// Give each admitted fixture scope a distinct ordinary usage handle.
-pub fn direct_subscription(
-    schema: &JazzSchema,
-    table: &str,
-    identity: jazz::ids::AuthorSubject,
-) -> jazz::protocol::SubscriptionKey {
-    let shape = jazz::query::Query::from(table).validate(schema).unwrap();
-    jazz::protocol::SubscriptionKey {
-        shape_id: shape.shape_id(),
-        // Fixture handles are distinct for the upstream SYSTEM subscription
-        // and the downstream user's subscription, even with identical queries.
-        // These fixtures have one immutable claims snapshot per identity.
-        binding_id: jazz::query::BindingId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_OID,
-            identity.canonical().as_bytes(),
-        )),
-        read_view: Default::default(),
     }
 }
 

@@ -1,0 +1,5 @@
+# This example is installed on its own, not as part of Jazz's workspace (see
+# the root pnpm-workspace.yaml): NitroUI's toolchain brings React 19.3 and its
+# own bundler. It links jazz-tools and jazz-nitro-ui from this repository, so
+# run `pnpm install` at the repository root first.
+packages: []

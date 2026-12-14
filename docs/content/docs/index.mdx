@@ -65,7 +65,7 @@ new Hono()
   .all("/jazz/*", (c) => jazz.handle(c.req.raw));
 ```
 
-You can also query and write to the database right from your frontend. It is protected by the same auth as your backend, and the same permission policies apply. Pick a thin client (%bundle.thin% gzipped) or a full local-first client (its Wasm engine adds %bundle.wasm% gzipped).
+You can also query and write to the database right from your frontend. It is protected by the same auth as your backend, and the same permission policies apply. Pick a thin client (%bundle.thin% gzipped) or a full local-first client (its Wasm engine adds %bundle.wasmPlain% gzipped, or %bundle.wasm% for an app with end-to-end encryption).
 
 <Tabs groupId="client-framework" items={["JavaScript", "React", "Vue", "Svelte", "Solid", "Effect", "Swift", "Kotlin"]} persist updateAnchor>
   <Tab value="JavaScript">

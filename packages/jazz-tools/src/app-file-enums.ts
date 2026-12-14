@@ -4,7 +4,7 @@
  * TS readers of an app file refuse it, naming the column.
  */
 
-export const ENUM_CASES_ISSUE_URL = "https://github.com/garden-co/jazz/issues/5758";
+const ENUM_CASES_ISSUE_URL = "https://github.com/garden-co/jazz/issues/5758";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

@@ -878,9 +878,7 @@ fn open_subscription<C: jazz::storage::SqlConnection + Send>(
         return Err(argument("a live query with this id is already open"));
     }
     let opts = read_opts(&options_json(options)?).map_err(host_error)?;
-    let query = jazz::query::decode_client_query_postcard(query)
-        .map_err(|error| argument(format!("undecodable query: {error}")))?;
-    let mut prepared = db.prepare_query(&query).map_err(|e| error_body(&e))?;
+    let mut prepared = db.prepare_client_query(query).map_err(|e| error_body(&e))?;
     if let Some(claims) = &thin.claims {
         prepared = prepared.with_identity_claims(thin.identity, claims.clone());
     }

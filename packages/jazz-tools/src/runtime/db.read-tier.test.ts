@@ -74,6 +74,7 @@ function makeClient(initialLink: RemoteLinkState = "connected") {
     onMutationError: vi.fn(),
     query,
     queryInternal: query,
+    readingFromServer: () => () => undefined,
     subscribe,
     subscribeInternal: subscribe,
     unsubscribe: vi.fn((id: number) => {
@@ -613,5 +614,64 @@ describe("coalesced subscription backlogs", () => {
         /backlogRows must be a whole number of rows, at least 1/,
       );
     }
+  });
+});
+
+describe("Db reads count toward their client's server demand", () => {
+  async function dbWith(client: ReturnType<typeof makeClient>) {
+    const db = await createDbWithRuntimeSource(
+      {
+        appId: "read-tier-server-demand",
+        serverUrl: "https://example.test",
+        adminSecret: "test-admin-secret",
+      },
+      new TestRuntimeSource(client),
+    );
+    dbs.push(db);
+    return db;
+  }
+
+  function counting(client: ReturnType<typeof makeClient>) {
+    const calls: string[] = [];
+    (client as unknown as { readingFromServer: () => () => void }).readingFromServer = () => {
+      calls.push("start");
+      return () => calls.push("end");
+    };
+    return calls;
+  }
+
+  it("counts a remote read from before it waits for the connection until it answers", async () => {
+    const client = makeClient();
+    const calls = counting(client);
+    client.query.mockImplementation(async () => {
+      calls.push("query");
+      return [];
+    });
+    const db = await dbWith(client);
+
+    await db.all(query(), { tier: ReadTier.Remote });
+    expect(calls).toEqual(["start", "query", "end"]);
+  });
+
+  it("stops counting a remote read that fails", async () => {
+    const client = makeClient();
+    const calls = counting(client);
+    client.query.mockRejectedValue(new Error("read failed"));
+    const db = await dbWith(client);
+
+    await expect(db.all(query(), { tier: ReadTier.Remote })).rejects.toThrow("read failed");
+    expect(calls).toEqual(["start", "end"]);
+  });
+
+  it("counts a local-first read only when its first load may wait for the server", async () => {
+    const client = makeClient();
+    const calls = counting(client);
+    const db = await dbWith(client);
+
+    await db.all(query(), { tier: ReadTier.LocalFirst });
+    expect(calls).toEqual([]);
+
+    await db.all(query(), { tier: ReadTier.LocalFirst, firstLoadRemoteWaitMs: 50 });
+    expect(calls).toEqual(["start", "end"]);
   });
 });
