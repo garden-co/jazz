@@ -2448,7 +2448,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
                 // A connection that never reached the core counts toward
                 // recycling its session; a dropped one only wakes it: the
                 // client reconnects, and its next session finds it awake.
-                if (event.kind === "close" && inner?.opened && !reached) connectionUnreached();
+                // (A remote core's socket always has `opened`: what counts
+                // is whether it resolved, the core's 101.)
+                if (event.kind === "close" && !reached) connectionUnreached();
                 else if (event.kind === "close" && event.code === 1006) distrust();
                 onEvent(error, event);
               },
