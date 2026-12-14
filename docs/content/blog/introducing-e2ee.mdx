@@ -1,13 +1,13 @@
 ---
-title: Jazz 2.0 - E2EE and Post Quantum readiness
-description: Post-quantum end-to-end encryption in Jazz 2.0, from device accounts to encrypted columns
+title: Post-Quantum E2EE in Jazz v2
+description: Post-quantum end-to-end encryption in Jazz v2, from device accounts to encrypted columns
 author: Joe Innes
 date: "2026-12-09"
 ---
 
-This blog post introduces post-quantum device accounts and end-to-end encryption for Jazz 2.0. We're happy to answer questions on our [Discord](https://discord.gg/RN9UKh52be)!
+This blog post introduces post-quantum device accounts and end-to-end encryption for Jazz v2. We're happy to answer questions on our [Discord](https://discord.gg/RN9UKh52be)!
 
-We shipped end-to-end encryption in Jazz 2.0 on 30 November as part of 2.0.0-beta.6. Two days later, a group of the largest technology companies published a [joint statement on the transition to post-quantum cryptography](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography), backing government guidance to move to NIST's post-quantum standards, and to move faster.
+We shipped end-to-end encryption in Jazz v2 on 30 November as part of 2.0.0-beta.6. Two days later, a group of the largest technology companies published a [joint statement on the transition to post-quantum cryptography](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography), backing government guidance to move to NIST's post-quantum standards, and to move faster.
 
 We've been hard at work since then to make Jazz post-quantum by default. As of Jazz 2.0.0-beta.9, it is: a new app is post-quantum from its very first user. Existing apps have smooth upgrade paths; read on for more.
 
@@ -31,9 +31,9 @@ So, from beta.9, the same secret your device uses to generate the Ed25519 key pa
 
 A new app doesn't need to set anything: its device accounts are post-quantum from the very first one. As an attack on Ed25519 is, for now, theoretical, any app that already has device accounts will continue to accept Ed25519-only signatures, and will use them to vouch for each account's post-quantum key as its clients upgrade automatically. `jazz.deviceAccounts.keyCounts()`, and the Inspector's Sessions page, tell you how many accounts have published PQ keys so far.
 
-## What's still to do
+## Step-wise rollout
 
-For now, we're prioritising a smooth path for apps whose users already hold Ed25519 keys. That does leave a potential attack vector open. An existing app starts out accepting Ed25519-only sign-ins from every account, so your accounts are only as safe as Ed25519. This allows devices running older versions of Jazz to continue signing in while you update.
+For now, we're prioritising a smooth path for apps whose users already hold Ed25519 keys. That does leave a potential post-quantum attack vector open. An existing app starts out accepting Ed25519-only sign-ins from every account, so your accounts are only as safe as Ed25519. This allows devices running older versions of Jazz to continue signing in while you update.
 
 In a future update, we'll stop accepting Ed25519-only sign-ins in phases. To begin with (`"unpublished-only"`), we will refuse Ed25519-only sign-ins from accounts which have already published a PQ key. This will mean that a device still running a version of Jazz before beta.9 can't sign in to an account that has already published from another device until it updates.
 
@@ -41,13 +41,13 @@ The second stage (`"refuse"`) will be to refuse all Ed25519-only sign-ins. For a
 
 We don't have a timeline for this yet, but upgrading to beta.9 today means more of your users will have published a post-quantum key by the time this happens. If a plausible break of Ed25519 is disclosed, we'll bring our plans forward. You'll still be able to opt out of the tighter default if you need to, and if you need to accelerate your own PQ deployment, the options are in [the docs](/docs/setup/auth/device-accounts#post-quantum-sign-in).
 
-# How E2EE works in Jazz 2.0
+# How E2EE works in Jazz v2
 
 ## Jazz permissions govern access to ciphertext
 
 Controlling reads and writes of encrypted data is handled through Jazz's normal permissions model. E2EE layers on top of that, rather than replacing it.
 
-Encryption in Jazz 2.0 is organised around _spaces_. A space is a group of rows that share an encryption key, which means the same group of people can read all of them. For example, a space might hold all the `tasks` in a `project`. The `project` is the space. Every member of the project gets the project's key.
+Encryption in Jazz v2 is organised around _spaces_. A space is a group of rows that share an encryption key, which means the same group of people can read all of them. For example, a space might hold all the `tasks` in a `project`. The `project` is the space. Every member of the project gets the project's key.
 
 Space members decrypt values using their own copy of the space's key. Each copy is sealed to the member's account, so only that account can unlock it, and any device the account has approved can use it.
 
@@ -78,7 +78,7 @@ Every building block above is standard, widely reviewed, and taken from well-est
 
 ## Built for crypto-agility
 
-Post-quantum support didn't need a new format, because E2EE in Jazz 2.0 was built to change algorithms from the start. Every encrypted value and every published key records which algorithm, and which version, produced it. Each role (encrypting content, wrapping and sealing keys, signing, equality tokens, large values) sits behind its own small interface, so a new algorithm arrives alongside the old one, and data written under either stays readable.
+Post-quantum support didn't need a new format, because E2EE in Jazz v2 was built to change algorithms from the start. Every encrypted value and every published key records which algorithm, and which version, produced it. Each role (encrypting content, wrapping and sealing keys, signing, equality tokens, large values) sits behind its own small interface, so a new algorithm arrives alongside the old one, and data written under either stays readable.
 
 X-Wing and ML-DSA-65 came in exactly that way, and the next algorithm will too. If you need one we don't ship, adding it takes a custom build, and there's [an example of how you could do this](https://github.com/garden-co/jazz/blob/main/crates/jazz-e2ee/examples/custom_mechanism.rs) to get you (or your agent) going.
 
@@ -86,11 +86,11 @@ X-Wing and ML-DSA-65 came in exactly that way, and the next algorithm will too. 
 
 You choose which columns to encrypt in your schema, so plaintext and encrypted data can sit side by side in the same table. Where users have access, Jazz encrypts and decrypts automatically, with no extra code.
 
-Plain columns keep everything Jazz 2.0 can do with them: indexes, ordering, ranges, and backend reads and writes. You can also choose to store an equality token next to an encrypted column, which allows exact-match filtering within a space at a small cost to privacy: the server can see which rows share the same value. As the server can't read what's in the column, any other operation on an encrypted column (ordering, ranges, aggregates) returns an error.
+Plain columns keep everything Jazz v2 can do with them: indexes, ordering, ranges, and backend reads and writes. You can also choose to store an equality token next to an encrypted column, which allows exact-match filtering within a space at a small cost to privacy: the server can see which rows share the same value. As the server can't read what's in the column, any other operation on an encrypted column (ordering, ranges, aggregates) returns an error.
 
 ## Performance by design
 
-The key lesson from classic Jazz was that the cryptography itself was always fast. What hurt was work that kept growing as history piled up. So, in Jazz 2.0, reads never replay signed history. The server checks permissions with its ordinary indexes. A device checks a space's key history once, when it first opens the space, and from then on decrypts each value with a key it already holds.
+The key lesson from classic Jazz was that the cryptography itself was always fast. What hurt was work that kept growing as history piled up. So, in Jazz v2, reads never replay signed history. The server checks permissions with its ordinary indexes. A device checks a space's key history once, when it first opens the space, and from then on decrypts each value with a key it already holds.
 
 We measured these costs carefully as we built, both in a native client and in the browser.
 
