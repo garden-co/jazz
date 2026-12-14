@@ -232,6 +232,36 @@ describe("thin client", () => {
       .toEqual(["from the replica", "from thin"]);
   }, 60_000);
 
+  it("reads the server as of a past time, thin and local-first alike", async () => {
+    const server = await startServer();
+    const secret = formatAuthSecret(new Uint8Array(32).fill(5));
+    const thin = await thinDb(server, secret);
+    const written = thin.insert(app.notes, { text: "then", done: false });
+    await written.wait({ tier: "global" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const then = new Date();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await thin.update(app.notes, written.value.id, { text: "now" }).wait({ tier: "global" });
+
+    const local = await createLocalFirstDb(
+      await localAccountConfig(server.appId, server.url, secret),
+    );
+    opened.push(local);
+    for (const db of [thin, local]) {
+      const past = await db.allAsOf(app.notes, then);
+      expect(past.rows.map((row) => row.text)).toEqual(["then"]);
+      expect(past.asOf).toEqual(then);
+      const one = await db.oneAsOf(app.notes.where({ id: written.value.id }), then);
+      expect(one.row?.text).toBe("then");
+      expect((await db.all(app.notes, { tier: "remote" })).map((row) => row.text)).toEqual(["now"]);
+      // Before anything was written, and after the server's latest commit.
+      expect((await db.allAsOf(app.notes, 0)).rows).toEqual([]);
+      const later = await db.allAsOf(app.notes, Date.now() + 60_000);
+      expect(later.rows.map((row) => row.text)).toEqual(["now"]);
+      expect(later.asOf.getTime()).toBeLessThanOrEqual(Date.now());
+    }
+  }, 60_000);
+
   // A first visit offline (or an outage): there is nothing to prefetch, and
   // holding the upgrade would keep a guest's writes in memory only.
   it("doesn't hold the upgrade for a server that doesn't answer", async () => {

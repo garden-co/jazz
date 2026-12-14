@@ -490,6 +490,11 @@ pub fn foreground_response_corpus() -> Result<String> {
                         .into(),
             }],
         },
+        ForegroundDbCommandResponse::PastRows {
+            answered_at: 1_843_405_235_200_000,
+            rows: vec![9, 8],
+            unreadable_json: "[]".into(),
+        },
     ];
     let bytes = responses
         .iter()

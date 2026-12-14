@@ -19,6 +19,8 @@ const WRITES = new Set(["insert", "restore", "update", "upsert", "delete"]);
 const WAITS = new Set([
   "all",
   "one",
+  "allAsOf",
+  "oneAsOf",
   "canInsert",
   "canRead",
   "canUpdate",

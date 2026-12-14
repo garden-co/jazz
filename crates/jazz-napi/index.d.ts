@@ -456,6 +456,11 @@ export declare class PendingNativeRead {
    * when it left none out.
    */
   unreadable(): string | null
+  /**
+   * Once a read with `as_of_ms` is done: the authority position it was
+   * answered at (a hybrid-clock timestamp); `null` for other reads.
+   */
+  answeredAt(): number | null
 }
 
 /**

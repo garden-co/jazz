@@ -490,6 +490,31 @@ describe("trusted backend clients", () => {
     await expect(client!.forUser("")).rejects.toThrow(/pass the user's id/);
   });
 
+  it("refuses a read of the past for a user: the server would answer it as the client", async () => {
+    const { jazz, appId, origin } = await appWith([
+      trustWorkload({ issuer, audience: AUDIENCE, claims: { sub: "ops" }, as: "backend" }),
+    ]);
+    const alice = await jazz.createAccountFor("alice");
+    const session = await createJazzClient({
+      appId,
+      app,
+      permissions,
+      serverUrl: `${origin}/jazz`,
+      driver: { type: "memory" },
+      credential: () => sign({ sub: "ops" }),
+    });
+    cleanups.push(() => session.close());
+    const { client } = session.getSnapshot();
+    const asAlice = await client!.forUser("alice");
+    await asAlice.insert(app.todos, { title: "then", owner: alice }).wait({ tier: "global" });
+    await expect(asAlice.allAsOf(app.todos, Date.now())).rejects.toThrow(
+      /Reading `todos` as of a time for another identity on a client is not supported yet \(https:\/\/github\.com\/garden-co\/jazz\/issues\/6702\)/,
+    );
+    // The client's own read of the past is answered.
+    const own = await client!.db.allAsOf(app.todos, Date.now());
+    expect(own.rows.map((row) => row.title)).toEqual(["then"]);
+  });
+
   it("gives a user's session to its trusted machines only", async () => {
     const { jazz, appId, origin } = await appWith([
       trustWorkload({ issuer, audience: AUDIENCE, claims: { sub: "ops" }, as: "backend" }),

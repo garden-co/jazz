@@ -2208,8 +2208,8 @@ fn foreground_command(
             )?;
             client.pending_or_ready(
                 Box::pin(async move {
-                    let (rows, unreadable) = read.await?;
-                    Ok(rows_response(rows, &unreadable))
+                    let (rows, unreadable, answered) = read.await?;
+                    Ok(rows_response(rows, &unreadable, answered))
                 }),
                 None,
             )?
@@ -3544,13 +3544,21 @@ pub enum RelayError {
     NoHostCarriedUpstream,
 }
 
-/// A one-shot read's answer: `ReportedRows` when it left rows out because
-/// the encryption runtime could not open them, else `Rows`.
+/// A one-shot read's answer: `PastRows` for a read as of a past time,
+/// `ReportedRows` when it left rows out because the encryption runtime
+/// could not open them, else `Rows`.
 pub(crate) fn rows_response(
     rows: Vec<u8>,
     unreadable: &[jazz::db::UnreadableRow],
+    answered: Option<u64>,
 ) -> ForegroundDbCommandResponse {
-    if unreadable.is_empty() {
+    if let Some(answered_at) = answered {
+        ForegroundDbCommandResponse::PastRows {
+            answered_at,
+            rows,
+            unreadable_json: binding_host::unreadable_json(unreadable),
+        }
+    } else if unreadable.is_empty() {
         ForegroundDbCommandResponse::Rows { rows }
     } else {
         ForegroundDbCommandResponse::ReportedRows {

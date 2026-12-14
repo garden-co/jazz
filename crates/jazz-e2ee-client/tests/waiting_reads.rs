@@ -191,7 +191,7 @@ fn read(server: &Db, bob: &Bob, query: &[u8], opts: serde_json::Value) -> Answer
         .binding
         .all_reporting(query.to_vec(), &opts, None, None, None)
         .unwrap();
-    let (bytes, unreadable) = drive(server, &[&bob.binding.db], read).unwrap();
+    let (bytes, unreadable, _) = drive(server, &[&bob.binding.db], read).unwrap();
     answer(&bytes, &unreadable)
 }
 
@@ -204,7 +204,7 @@ fn read_offline(bob: &Bob, query: &[u8], opts: serde_json::Value) -> Answer {
     let mut read = std::pin::pin!(read);
     for _ in 0..200 {
         if let Some(result) = read.as_mut().now_or_never() {
-            let (bytes, unreadable) = result.unwrap();
+            let (bytes, unreadable, _) = result.unwrap();
             return answer(&bytes, &unreadable);
         }
         block_on(bob.binding.db.tick()).unwrap();
@@ -312,7 +312,7 @@ fn a_waiting_read_answers_at_its_deadline_without_the_key() {
             .all_reporting(notes_of(space), &waits(300), None, None, None)
             .unwrap();
         let mut read = std::pin::pin!(read);
-        let (bytes, unreadable) = loop {
+        let (bytes, unreadable, _) = loop {
             if let Some(result) = read.as_mut().now_or_never() {
                 break result.unwrap();
             }
@@ -382,7 +382,7 @@ fn a_local_only_read_answers_at_once() {
                 None,
             )
             .unwrap();
-        let (bytes, unreadable) = read
+        let (bytes, unreadable, _) = read
             .now_or_never()
             .expect("a local read answers in one poll")
             .unwrap();
@@ -596,7 +596,7 @@ fn a_remote_read_waits_for_keys_at_most_its_limit() {
             )
             .unwrap();
         let mut read = std::pin::pin!(read);
-        let (bytes, unreadable) = loop {
+        let (bytes, unreadable, _) = loop {
             if let Some(result) = read.as_mut().now_or_never() {
                 break result.unwrap();
             }
