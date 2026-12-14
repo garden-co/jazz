@@ -135,6 +135,7 @@ fn classical_only() -> EncryptionSettings {
                 "signature": [mechanism(signature::MECHANISM)],
             }
         })),
+        ..Default::default()
     }
 }
 
