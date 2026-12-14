@@ -2190,7 +2190,10 @@ fn an_account_successor_matches_its_action_and_its_public_half() {
 #[test]
 fn a_rotate_keys_successor_names_no_device() {
     use system_tables::{ACCOUNT_SUCCESSORS, PUBLIC_ACCOUNT_SUCCESSORS};
-    let world = World::new();
+    let world = World::with_settings(&jazz::tools::public_schema::EncryptionSettings {
+        system_policies: 2,
+        ..Default::default()
+    });
     let device = world.device(alice());
     let second = world.device(alice());
     let bobs_device = world.device(bob());
