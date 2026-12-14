@@ -830,6 +830,7 @@ fn open_with_another_signer(
             "allowed": {
                 "signature": [
                     mechanism("jazz.sodium.sign"),
+                    mechanism("jazz.sign.mldsa65-ed25519"),
                     mechanism(mechanisms::OTHER_SIGN.id),
                 ],
             },
