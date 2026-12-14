@@ -49,6 +49,10 @@ pub struct ServerResourceLimits {
     /// Bytes a second a client must read, on average, while its output
     /// waits (`None`: 1024).
     pub slow_reader_min_bytes_per_sec: Option<u64>,
+    /// Read the store into the page cache right after it opens, so a cold
+    /// cache doesn't slow the first minutes of queries
+    /// ([`crate::store_warmup`]).
+    pub warm_store: bool,
 }
 
 impl Default for ServerResourceLimits {
@@ -66,6 +70,7 @@ impl Default for ServerResourceLimits {
             slow_reader_timeout_secs: None,
             egress_stall_grace_secs: None,
             slow_reader_min_bytes_per_sec: None,
+            warm_store: true,
         }
     }
 }

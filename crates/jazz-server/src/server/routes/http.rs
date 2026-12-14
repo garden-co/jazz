@@ -287,6 +287,14 @@ pub(super) async fn health_handler(State(state): State<Arc<ServerState>>) -> imp
     }
     let mut phase = state.shutdown.phase();
     if !state.shutdown.is_shutting_down() && phase.is_running() {
+        // Healthy while it warms: it serves, only some reads are still cold.
+        if let Some((read, of)) = crate::store_warmup::progress() {
+            return Json(serde_json::json!({
+                "status": "healthy",
+                "warming": { "readBytes": read, "ofBytes": of }
+            }))
+            .into_response();
+        }
         return Json(serde_json::json!({
             "status": "healthy"
         }))

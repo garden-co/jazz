@@ -24,6 +24,9 @@ struct ServeCoreOptions {
     memory_limit_bytes: Option<u64>,
     /// Warn when the core's memory runs low ([`jazz_server::memory_warning`]).
     memory_warning: Option<ServeCoreMemoryWarning>,
+    /// Read the store into the page cache right after it opens
+    /// ([`jazz_server::store_warmup`]). Defaults to on.
+    warm_store: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +276,7 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
                 slow_reader_timeout_secs: None,
                 egress_stall_grace_secs: None,
                 slow_reader_min_bytes_per_sec: None,
+                warm_store: options.warm_store.unwrap_or(true),
             },
             options
                 .memory_warning

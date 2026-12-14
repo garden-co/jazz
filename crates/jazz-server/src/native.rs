@@ -393,6 +393,24 @@ pub async fn run_until(
             .await
     }
     .map_err(|error| format!("failed to build server: {error}"))?;
+    // Warms the store beside the listener: it never delays serving, and
+    // stops when this function returns.
+    let _store_warmup = if in_memory {
+        None
+    } else if limits.warm_store {
+        crate::store_warmup::spawn(
+            std::path::Path::new(data_dir),
+            crate::store_warmup::memory_budget(
+                limits.memory_limit_bytes,
+                memory_warning
+                    .as_ref()
+                    .map(|options| options.per_vcpu_bytes),
+            ),
+        )
+    } else {
+        info!("Store warm-up: off");
+        None
+    };
     // Serves until this function returns; its warning stops with it.
     let _memory_warning = match (memory_warning, built.state.store.clone()) {
         (Some(options), Some(store)) => {
