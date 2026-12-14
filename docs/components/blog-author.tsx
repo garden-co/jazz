@@ -1,7 +1,9 @@
-/** Photos of blog authors, from their GitHub profiles, in public/blog/authors. */
+/** Photos of blog authors: the team photos from the garden-co/homepage repo,
+    scaled down, in public/blog/authors. */
 const authorAvatars: Record<string, string> = {
-  "Anselm Eickhoff": "/blog/authors/anselm-eickhoff.jpg",
-  "Joe Innes": "/blog/authors/joe-innes.jpg",
+  "Anselm Eickhoff": "/blog/authors/anselm-eickhoff.png",
+  "Joe Innes": "/blog/authors/joe-innes.png",
+  "Nico Rainhart": "/blog/authors/nico-rainhart.png",
 };
 
 /** An author's name, after a small round photo when we have one. */
