@@ -16,7 +16,7 @@ export type ObserverFactory = (
 ) => Observer;
 
 /** Share of the video that must be visible before it plays. */
-export const VISIBLE_SHARE = 0.5;
+const VISIBLE_SHARE = 0.5;
 
 export function watchAutoplay(
   video: AutoplayVideo,

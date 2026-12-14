@@ -81,7 +81,7 @@ pub fn is_app_build(build: &str) -> bool {
 }
 
 /// The package the bindings declare.
-pub const PACKAGE: &str = "jazzapp";
+const PACKAGE: &str = "jazzapp";
 
 const FORMAT_PREFIX: &str = "// Bindings format ";
 const SOURCE_PREFIX: &str = "public const val SOURCE: kotlin.String = ";

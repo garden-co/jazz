@@ -58,8 +58,6 @@ pub(crate) type Decisions = BTreeMap<CellKey, Option<Decided>>;
 #[cfg(feature = "testing")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionRecord {
-    /// The stored table.
-    pub table: String,
     pub row: RowUuid,
     /// The written branch key.
     pub branch: Vec<u8>,
@@ -106,7 +104,7 @@ impl CellOrigin {
 }
 
 /// How many cell origins a store keeps in memory ([`OriginCache`]).
-pub(crate) const ORIGIN_CACHE_ENTRIES: usize = 262_144;
+const ORIGIN_CACHE_ENTRIES: usize = 262_144;
 
 /// Cell origins by (cell, image seq), at most [`ORIGIN_CACHE_ENTRIES`] of
 /// them: the oldest entry goes first. An origin for an image never
@@ -141,11 +139,6 @@ impl OriginCache {
         if !self.map.contains_key(&key) {
             self.insert(key, origin);
         }
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
     }
 }
 
@@ -186,7 +179,7 @@ pub fn copy_digest(base: &CellRef) -> [u8; 16] {
 /// The `chain` column's encoding (E2EE_CRYPTO_FORMAT, "Merge-input refs"):
 /// a four-byte count, then each value with its four-byte length, unsigned
 /// big-endian.
-pub fn encode_chain(values: &[Vec<u8>]) -> Vec<u8> {
+fn encode_chain(values: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(values.len() as u32).to_be_bytes());
     for value in values {
@@ -411,6 +404,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         for ((stored, row, key, column), decided) in decisions {
             let Some(decided) = decided else { continue };
             debug_assert_eq!(decided.at, seq, "an upload lands at one seq");
+            // A plaintext column's decision has no mark: its chain values are
+            // only for the test log, so a build without it never assembles
+            // them (each is a whole value, chunked ones read from storage).
+            if !decided.sealed && !cfg!(feature = "testing") {
+                continue;
+            }
             let chain = {
                 let mut chain = Vec::with_capacity(decided.chain.len());
                 for value in &decided.chain {
@@ -420,7 +419,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             };
             #[cfg(feature = "testing")]
             self.decision_log_pending.borrow_mut().push(DecisionRecord {
-                table: stored.clone(),
                 row,
                 branch: key.clone(),
                 column: column.clone(),
@@ -917,6 +915,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await
             .optional()
             .map_err(storage)?;
+        #[cfg(any(test, feature = "testing"))]
         self.origin_lookups.set(self.origin_lookups.get() + 1);
         let Some((at, role, base)) = newest else {
             return Ok(CellOrigin::Unmarked);
@@ -1109,9 +1108,64 @@ mod tests {
             // Stored again: no second place in the order.
             cache.insert(key(n), CellOrigin::Unmarked);
         }
-        assert_eq!(cache.len(), ORIGIN_CACHE_ENTRIES);
+        assert_eq!(cache.map.len(), ORIGIN_CACHE_ENTRIES);
         assert!(cache.get(&key(9)).is_none(), "the oldest went first");
         assert!(cache.get(&key(10)).is_some());
         assert!(cache.get(&key(ORIGIN_CACHE_ENTRIES + 9)).is_some());
+    }
+
+    /// A plaintext column's decision has no mark, so a build without the
+    /// test log never reads its chain: a chain value that isn't here is
+    /// neither an error nor a fetch. A build with the log reads it (and
+    /// fails on it, as before). jazz-db's own unit tests build without
+    /// `testing`, so this is the one Rust test of the production branch.
+    #[test]
+    fn a_plaintext_decision_reads_no_chain_values() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use jazz_model::model::public_schema::SchemaBuilder;
+        use jazz_types::large_values::{self as lv, LargeValueKind};
+
+        let schema = crate::schema::JazzSchema::new(&SchemaBuilder::new().build()).unwrap();
+        let db = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let store = db.inner.as_ref();
+        // Never stored here: reading it would need its nodes fetched.
+        let absent = lv::prepare(LargeValueKind::String, &[b'x'; 100_000])
+            .unwrap()
+            .value_ref;
+        let cell = CellRef::Effective(Vec::new(), 1);
+        store.decisions.borrow_mut().insert(
+            (
+                "docs".to_owned(),
+                RowUuid(Uuid::nil()),
+                Vec::new(),
+                "body".to_owned(),
+            ),
+            Some(Decided {
+                at: 7,
+                base: cell.clone(),
+                held: cell.clone(),
+                sent: CellRef::Sent(Vec::new(), 7),
+                sealed: false,
+                chain: vec![Value::Large(Box::new(absent))],
+                last: Value::String("last".to_owned()),
+            }),
+        );
+        let inserted = block_on(store.insert_marks(7, None));
+        if cfg!(feature = "testing") {
+            assert!(inserted.is_err(), "the test log reads the chain");
+        } else {
+            inserted.unwrap();
+            assert!(store.chunks.take_demand().is_empty(), "nothing was read");
+        }
+        assert!(store.decisions.borrow().is_empty());
     }
 }

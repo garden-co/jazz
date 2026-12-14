@@ -364,6 +364,8 @@ fn a_tab_refuses_an_unsettled_version_with_no_writer() {
         .send(SyncMessage::Rows {
             images: vec![Image {
                 written: None,
+                floor: None,
+                purged: false,
                 table: "notes".to_owned(),
                 id: [7; 16],
                 key: Vec::new(),
@@ -373,6 +375,8 @@ fn a_tab_refuses_an_unsettled_version_with_no_writer() {
                 cells: Vec::new(),
             }],
             tx_ids: Vec::new(),
+            merges: Vec::new(),
+            fates: Vec::new(),
         })
         .unwrap();
     let error = block_on(tab.tick()).expect_err("the tab refuses the version");

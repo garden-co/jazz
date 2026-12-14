@@ -57,7 +57,7 @@ export type MessageSummary = {
 };
 
 /** A room's newest messages, newest first. */
-export const roomMessagesQuery = (roomId: string) =>
+const roomMessagesQuery = (roomId: string) =>
   app.messages
     .where({ roomId })
     .select(
@@ -73,7 +73,7 @@ export const roomMessagesQuery = (roomId: string) =>
     )
     .orderBy("$createdAt", "desc")
     .limit(HISTORY_PAGE);
-export const roomReactionsQuery = (roomId: string) => app.reactions.where({ roomId });
+const roomReactionsQuery = (roomId: string) => app.reactions.where({ roomId });
 
 /**
  * Opens a room's queries before its view mounts. Queries are shared by key,

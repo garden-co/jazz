@@ -313,6 +313,12 @@ impl From<jazz_app_support::Error> for JazzErrorKind {
                 rejection(&reason, message)
             }
             E::Jazz(J::Write(reason)) => rejection(&reason, message),
+            // The store closed under the query (contract `closed`).
+            E::Jazz(J::QueryFailed(error))
+                if error.code == jazz_app_support::jazz::db::ErrorCode::Closed =>
+            {
+                Self::Closed
+            }
             E::Jazz(J::QueryFailed(error)) => Self::Refused(format!(
                 "query ({}): {}",
                 error.code.as_str(),
@@ -349,6 +355,18 @@ mod tests {
         let error = JazzError::from(JazzErrorKind::from(error));
         assert_eq!(error.kind(), "io");
         assert!(matches!(error, JazzError::Encryption { code, .. } if code == "store"));
+    }
+
+    /// Alice's query meets a store that closed under it: the contract's
+    /// `closed`, as every call a close ends, not a refusal.
+    #[test]
+    fn a_query_on_a_closed_store_is_closed() {
+        use jazz_app_support::jazz::{db, tools};
+
+        let error = db::Error::new(db::ErrorCode::Closed, "database is closing or closed");
+        let error = jazz_app_support::Error::Jazz(tools::JazzError::QueryFailed(error));
+        let error = JazzError::from(JazzErrorKind::from(error));
+        assert_eq!(error.kind(), "closed");
     }
 
     /// Alice's query cannot observe this catalogue version. The conversion

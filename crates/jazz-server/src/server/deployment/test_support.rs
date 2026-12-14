@@ -74,3 +74,29 @@ pub(super) async fn found_local_first(
         .unwrap()
         .status()
 }
+
+/// Store `accept` as the app's device-account stage, as its backend sets it
+/// before the core first opens: Ed25519-only device-account sign-ins then
+/// stay admitted, where a new app's core would otherwise start at `refuse`.
+#[allow(dead_code)]
+pub(super) async fn accept_ed25519_device_accounts(app_id: AppId, router: &Router) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/apps/{app_id}/admin/accounts/device-account-settings"
+                ))
+                .header("X-Jazz-Admin-Secret", "test-admin")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "classicalKeys": "accept", "allowLowering": true })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}

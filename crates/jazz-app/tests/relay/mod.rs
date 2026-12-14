@@ -4,7 +4,9 @@
 //! way `admitPrelude` does (`packages/jazz-tools/src/backend/create-jazz.ts`).
 //!
 //! It also links a device account to a user (`backend-link`, with its
-//! challenge). Its `authenticate` reads `Authorization: Bearer token-<user>`,
+//! challenge), and forwards a device account's post-quantum key publish to
+//! the core (`device-account-key`), as `createJazz` does: a client signs in
+//! with that key once published. Its `authenticate` reads `Authorization: Bearer token-<user>`,
 //! or a JWT ([`jwt`]) whose `sub` is `<user>`.
 
 use std::collections::HashMap;
@@ -31,6 +33,9 @@ struct Backend {
     challenges: Arc<Mutex<std::collections::HashMap<String, String>>>,
     links: Arc<Mutex<Links>>,
     events: Events,
+    /// How long, in milliseconds, what a client sends waits before it is
+    /// passed on ([`Relay::delay_uploads`]).
+    upload_delay: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// What the relay saw, with the time since it started: for a test to show
@@ -68,6 +73,9 @@ pub struct Links {
     pub revoke: bool,
     /// Links attempted so far.
     pub attempts: usize,
+    /// How long a link waits, once counted, before it is answered: a slow
+    /// backend, for what a client does meanwhile.
+    pub answer_delay: std::time::Duration,
     /// Users whose next `backend-sign-in` fails (`503`), once each.
     pub fail_sign_in: std::collections::HashSet<String>,
     /// Users `backend-sign-in` names no one for (`401`).
@@ -99,6 +107,7 @@ pub struct Relay {
     unreachable: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
     events: Events,
+    upload_delay: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Relay {
@@ -134,6 +143,21 @@ impl Relay {
         }
     }
 
+    /// Sets how long what clients send waits before it is passed on (a
+    /// slow uplink), from any thread: a socket that ends before its delay
+    /// passed has sent nothing, as a client that closes before its upload
+    /// went out. `ZERO` passes things on at once again.
+    #[allow(dead_code)]
+    pub fn upload_delay(&self) -> impl Fn(std::time::Duration) + Send + 'static {
+        let delay = self.upload_delay.clone();
+        move |to: std::time::Duration| {
+            delay.store(
+                u64::try_from(to.as_millis()).unwrap(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+
     pub fn refuse(&self, bearer: &str, message: &str) {
         self.refusing
             .lock()
@@ -166,9 +190,11 @@ pub async fn start(
         challenges: Arc::default(),
         links: Arc::default(),
         events: Events::new(),
+        upload_delay: Arc::default(),
     };
     let events = backend.events.clone();
     let links = backend.links.clone();
+    let upload_delay = backend.upload_delay.clone();
     let admitted = Arc::new(Mutex::new(Vec::new()));
     let refusing = Arc::new(Mutex::new(HashMap::new()));
     let connections = Arc::new(Mutex::new(Vec::new()));
@@ -207,6 +233,7 @@ pub async fn start(
         unreachable,
         task,
         events,
+        upload_delay,
     }
 }
 
@@ -392,6 +419,37 @@ async fn http(mut stream: TcpStream, head: &str, backend: Backend) {
                 Err(_) => ("502 Bad Gateway", String::new()),
             },
         }
+    } else if path.ends_with("/accounts/device-account-key") {
+        // Forwarded to the core, which checks the publish and stores the
+        // key; its answer goes back as it is.
+        let forwarded = jazz_native_transport::http_client_builder()
+            .build()
+            .unwrap()
+            .post(format!(
+                "{}/apps/{}/admin/accounts/publish-device-account-key",
+                backend.core, backend.app
+            ))
+            .header("X-Jazz-Backend-Secret", &backend.backend_secret)
+            .header("content-type", "application/json")
+            .body(body.clone())
+            .send()
+            .await;
+        match forwarded {
+            Ok(answer) => {
+                let status = answer.status().as_u16();
+                let text = answer.text().await.unwrap_or_default();
+                let line = match status {
+                    200 => "200 OK",
+                    400 => "400 Bad Request",
+                    404 => "404 Not Found",
+                    409 => "409 Conflict",
+                    426 => "426 Upgrade Required",
+                    _ => "503 Service Unavailable",
+                };
+                (line, text)
+            }
+            Err(_) => ("503 Service Unavailable", String::new()),
+        }
     } else if path.ends_with("/accounts/backend-link/challenge") {
         match user {
             None => ("401 Unauthorized", "signed_out".to_owned()),
@@ -505,25 +563,57 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
     if issued_for != user {
         return None;
     }
-    let subject = jazz_app_support::jazz::tools::identity::verify_device_account_challenge(
+    // An Ed25519 proof, or a composite one by the key the account published.
+    let verified = jazz_app_support::jazz::tools::identity::verify_device_account_challenge_any(
         body["proof"].as_str()?,
         challenge,
     )
-    .ok()?
-    .to_string();
+    .ok()?;
+    let subject = verified.user_id.to_string();
+    if let Some(key) = &verified.composite_public_key {
+        let published: Value = jazz_native_transport::http_client_builder()
+            .build()
+            .unwrap()
+            .post(format!(
+                "{}/apps/{}/admin/accounts/device-account-key",
+                backend.core, backend.app
+            ))
+            .header("X-Jazz-Backend-Secret", &backend.backend_secret)
+            .json(&json!({ "subject": subject }))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let published = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            published["publicKey"].as_str()?,
+        )
+        .ok()?;
+        if &published != key {
+            return None;
+        }
+    }
+    let mechanism = verified
+        .composite_public_key
+        .as_ref()
+        .map(|_| jazz_app_support::jazz::tools::identity::SignInMechanism::COMPOSITE);
     let guest = json!({
         "issuer": jazz_app_support::jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
         "subject": subject,
     });
-    let (refused, appears, revoke) = {
+    let (refused, appears, revoke, delay) = {
         let mut links = backend.links.lock().unwrap();
         links.attempts += 1;
         (
             links.refused.contains(user),
             links.appear.contains(user),
             links.revoke,
+            links.answer_delay,
         )
     };
+    tokio::time::sleep(delay).await;
     if appears {
         account_of(backend, user).await;
     }
@@ -542,20 +632,29 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
             .json(&body)
             .send()
     };
-    let founded = admin("found-local-first", json!({ "identity": guest }))
-        .await
-        .ok()?;
+    let with_mechanism = |mut body: Value| {
+        if let Some(mechanism) = mechanism {
+            body["proofMechanism"] = json!(mechanism);
+        }
+        body
+    };
+    let founded = admin(
+        "found-local-first",
+        with_mechanism(json!({ "identity": guest })),
+    )
+    .await
+    .ok()?;
     if !founded.status().is_success() {
         return None;
     }
     let linked = admin(
         "link",
-        json!({
+        with_mechanism(json!({
             "from": guest,
             "to": { "issuer": BACKEND_ISSUER, "subject": user },
             // The challenge's single-use intent, as createJazz passes it.
             "nonce": challenge.rsplit(':').next(),
-        }),
+        })),
     )
     .await
     .ok()?;
@@ -689,14 +788,41 @@ async fn relay_socket(
     let (mut to_client, mut from_client) = client.split();
     let (mut to_core, mut from_core) = core.split();
     let up = async {
-        while let Some(Ok(message)) = from_client.next().await {
-            // An aborted task runs on until it next waits: it passes
-            // nothing on meanwhile.
-            if unreachable.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
+        'socket: while let Some(Ok(message)) = from_client.next().await {
+            let mut held = vec![message];
+            let delay = backend
+                .upload_delay
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                // What arrives meanwhile waits too; a socket that ends
+                // before the delay passes has sent nothing.
+                let passed = tokio::time::sleep(std::time::Duration::from_millis(delay));
+                tokio::pin!(passed);
+                loop {
+                    tokio::select! {
+                        () = &mut passed => break,
+                        next = from_client.next() => match next {
+                            Some(Ok(message)) if !message.is_close() => held.push(message),
+                            _ => {
+                                backend.events.log(format_args!(
+                                    "socket ended with {} delayed message(s), dropped",
+                                    held.len()
+                                ));
+                                break 'socket;
+                            }
+                        },
+                    }
+                }
             }
-            if to_core.send(message).await.is_err() {
-                break;
+            for message in held {
+                // An aborted task runs on until it next waits: it passes
+                // nothing on meanwhile.
+                if unreachable.load(std::sync::atomic::Ordering::SeqCst) {
+                    break 'socket;
+                }
+                if to_core.send(message).await.is_err() {
+                    break 'socket;
+                }
             }
         }
         let _ = to_core.close().await;

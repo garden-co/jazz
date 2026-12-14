@@ -170,6 +170,44 @@ fn account_query(table: &str, accounts: &[String]) -> Query {
     Query::from(table).filter(Predicate::In(Operand::Column("accountId".to_owned()), ids))
 }
 
+/// The deliveries addressed to `account` that the runtime may still use:
+/// every one but those of a version a held root holds below the deepest
+/// version it holds (`settled`). The newest key of a root opens the
+/// versions before it, so such a delivery brings no key and no listing
+/// counts it; every delivery of a version not held, or of a root's
+/// deepest held version, is still asked for.
+fn own_deliveries_query(
+    account: jazz::records::Value,
+    settled: &BTreeMap<SpaceAddress, BTreeSet<String>>,
+) -> Query {
+    let query =
+        Query::from(rows::SPACE_DELIVERIES).filter(eq(col("recipientAccountId"), lit(account)));
+    let parts: Vec<Predicate> = settled
+        .iter()
+        .filter_map(|(space, epochs)| {
+            let scope = uuid_cell(&space.scope_id)?;
+            let identifier = uuid_cell(&space.identifier)?;
+            let epochs: Vec<Operand> = epochs
+                .iter()
+                .filter_map(|id| uuid_cell(id))
+                .map(Operand::Literal)
+                .collect();
+            (!epochs.is_empty()).then(|| {
+                Predicate::All(vec![
+                    eq(col("scopeId"), lit(scope)),
+                    eq(col("identifier"), lit(identifier)),
+                    Predicate::In(Operand::Column("keyEpochId".to_owned()), epochs),
+                ])
+            })
+        })
+        .collect();
+    if parts.is_empty() {
+        query
+    } else {
+        query.filter(Predicate::Not(Box::new(Predicate::Any(parts))))
+    }
+}
+
 async fn local_members(
     db: &Db,
     space: &SpaceAddress,
@@ -184,6 +222,54 @@ async fn local_members(
 }
 
 impl E2eeClient {
+    /// Per space, the versions its held roots hold below the deepest each
+    /// holds, less any root's deepest: the deliveries of these bring no key
+    /// this device lacks (see [`own_deliveries_query`]). Held keys only
+    /// grow while the client is open, so a set taken earlier is always
+    /// within the one a later listing holds.
+    pub(crate) fn settled_versions(&self) -> BTreeMap<SpaceAddress, BTreeSet<String>> {
+        let keys = self.shared.keys.borrow();
+        let mut older: BTreeMap<SpaceAddress, BTreeSet<String>> = BTreeMap::new();
+        let mut deepest: BTreeMap<SpaceAddress, BTreeSet<String>> = BTreeMap::new();
+        for root in keys.held.spaces() {
+            let depths: Vec<usize> = root.held().map(|(depth, _)| depth).collect();
+            let Some((&last, before)) = depths.split_last() else {
+                continue;
+            };
+            let address = root.address().clone();
+            if let Some(epoch) = root.epoch_at(last) {
+                deepest
+                    .entry(address.clone())
+                    .or_default()
+                    .insert(epoch.to_owned());
+            }
+            older.entry(address).or_default().extend(
+                before
+                    .iter()
+                    .filter_map(|depth| root.epoch_at(*depth))
+                    .map(str::to_owned),
+            );
+        }
+        for (space, epochs) in &mut older {
+            if let Some(kept) = deepest.get(space) {
+                epochs.retain(|epoch| !kept.contains(epoch));
+            }
+        }
+        older.retain(|_, epochs| !epochs.is_empty());
+        older
+    }
+
+    /// The query of the deliveries to this account the runtime watches and
+    /// lists: all but those of settled versions ([`Self::settled_versions`]).
+    /// Public only so that a test can compare it with every delivery.
+    #[doc(hidden)]
+    pub fn own_deliveries(&self) -> Result<Query, ClientError> {
+        Ok(own_deliveries_query(
+            account_id_cell(&self.shared.account_id)?,
+            &self.settled_versions(),
+        ))
+    }
+
     /// The current version of each of `spaces` as this device last read its
     /// chain: the deliveries of earlier versions are not watched, the newest
     /// key opens them (protocol §3.8).
@@ -270,9 +356,9 @@ impl E2eeClient {
     async fn refresh_accounts(&self, db: &Db, watch: &mut SpaceWatch) -> Result<(), ClientError> {
         let mut active = self.shared.recent_writes();
         self.shared.notice_member_changes();
-        let mut by_account = BTreeMap::<_, BTreeSet<_>>::new();
-        {
+        let accounts_by_table = {
             let mut members = self.shared.member_watch.borrow_mut();
+            let members = &mut *members;
             members.subscribed = watch.uses.keys().cloned().collect();
             active.extend(members.subscribed.iter().cloned());
             let mut keys = self.shared.keys.borrow_mut();
@@ -284,29 +370,53 @@ impl E2eeClient {
                 }
                 keep
             });
-            for space in active {
-                let deps = members.spaces.entry(space.clone()).or_default();
-                for (table, accounts) in WATCHED_ACCOUNT_TABLES.into_iter().zip([
-                    &deps.members,
-                    &deps.holders,
-                    &deps.waiting,
-                ]) {
-                    for account in accounts {
-                        by_account
-                            .entry((table, account.clone()))
-                            .or_default()
-                            .insert(space.clone());
+            for space in &active {
+                members.spaces.entry(space.clone()).or_default();
+            }
+            // The accounts to watch depend only on the watched spaces and
+            // their accounts: unchanged since the last refresh, they are
+            // what it built.
+            let unchanged = members.by_account_inputs.as_ref().is_some_and(|inputs| {
+                inputs.len() == members.spaces.len()
+                    && inputs.iter().zip(&members.spaces).all(
+                        |((space, accounts), (watched, deps))| {
+                            space == watched && deps.accounts() == accounts.each_ref()
+                        },
+                    )
+            });
+            if !unchanged {
+                let mut by_account = BTreeMap::<_, BTreeSet<_>>::new();
+                for (space, deps) in &members.spaces {
+                    for (table, accounts) in WATCHED_ACCOUNT_TABLES.into_iter().zip(deps.accounts())
+                    {
+                        for account in accounts {
+                            by_account
+                                .entry((table, account.clone()))
+                                .or_default()
+                                .insert(space.clone());
+                        }
                     }
                 }
+                let by_table = WATCHED_ACCOUNT_TABLES.map(|table| {
+                    by_account
+                        .keys()
+                        .filter(|(t, _)| *t == table)
+                        .map(|(_, account)| account.clone())
+                        .collect::<BTreeSet<_>>()
+                });
+                members.by_account = by_account;
+                members.accounts_by_table = std::rc::Rc::new(by_table);
+                members.by_account_inputs = Some(
+                    members
+                        .spaces
+                        .iter()
+                        .map(|(space, deps)| (space.clone(), deps.accounts().map(Clone::clone)))
+                        .collect(),
+                );
             }
-            members.by_account = by_account.clone();
-        }
-        for table in WATCHED_ACCOUNT_TABLES {
-            let accounts: BTreeSet<_> = by_account
-                .keys()
-                .filter(|(t, _)| *t == table)
-                .map(|(_, account)| account.clone())
-                .collect();
+            std::rc::Rc::clone(&members.accounts_by_table)
+        };
+        for (table, accounts) in WATCHED_ACCOUNT_TABLES.into_iter().zip(&*accounts_by_table) {
             if accounts.is_empty() {
                 self.shared.member_watch.borrow_mut().streams.remove(table);
                 continue;
@@ -317,7 +427,7 @@ impl E2eeClient {
                 .borrow()
                 .streams
                 .get(table)
-                .is_some_and(|stream| stream.accounts == accounts)
+                .is_some_and(|stream| stream.accounts == *accounts)
             {
                 continue;
             }
@@ -330,9 +440,13 @@ impl E2eeClient {
             if let Some(previous) = members.streams.remove(table) {
                 rows.rows = previous.rows.rows;
             }
-            members
-                .streams
-                .insert(table, crate::state::AccountStream { accounts, rows });
+            members.streams.insert(
+                table,
+                crate::state::AccountStream {
+                    accounts: accounts.clone(),
+                    rows,
+                },
+            );
         }
         Ok(())
     }
@@ -351,11 +465,14 @@ impl E2eeClient {
         }
         let account = account_id_cell(&self.shared.account_id)?;
         let mut own = Vec::new();
-        for (table, column) in [
-            (rows::SPACE_MEMBERS, "accountId"),
-            (rows::SPACE_DELIVERIES, "recipientAccountId"),
-        ] {
-            let query = Query::from(table).filter(eq(col(column), lit(account.clone())));
+        for table in [rows::SPACE_MEMBERS, rows::SPACE_DELIVERIES] {
+            // Deliveries of settled versions bring nothing: not asked for,
+            // so a page load does not take in every delivery ever made.
+            let query = if table == rows::SPACE_DELIVERIES {
+                self.own_deliveries()?
+            } else {
+                Query::from(table).filter(eq(col("accountId"), lit(account.clone())))
+            };
             // The rows already stored when the app opens are not changes:
             // only what arrives or changes after the opening triggers work.
             // The deliveries' opening is kept for the session's background
@@ -531,7 +648,10 @@ impl E2eeClient {
 
     /// The rest of each rotation of this device whose retry is due, as the
     /// sync serves it: the space's acquisition, then its batches. A failure
-    /// counts as a failed attempt and is told, as in the sync.
+    /// counts as a failed attempt and is told, as in the sync. A rotation
+    /// with every delivery sent keeps its author's step for the next sync,
+    /// and one whose rest is sent here leaves it to that sync too: no pass
+    /// follows.
     async fn serve_due_rotations(&self, db: &Db) {
         if !self.shared.keys.borrow().online {
             return;
@@ -543,12 +663,17 @@ impl E2eeClient {
             .borrow()
             .pending_deliveries
             .iter()
-            .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
+            .filter(|(_, pending)| {
+                !pending.accounts.is_empty() && pending.retry_at.is_none_or(|at| now >= at)
+            })
             .map(|(space, _)| space.clone())
             .collect();
         for space in due {
             let served = match self.acquire_full(db, &space).await {
-                Ok(_) => self.finish_rotation(db, &space).await.map(|_| ()),
+                Ok(_) => self
+                    .finish_rotation(db, &space)
+                    .await
+                    .map(|sent| self.queue_author_step(&space, sent)),
                 Err(error) => {
                     self.rotation_attempt_failed(&space);
                     Err(error)
@@ -649,21 +774,26 @@ impl E2eeClient {
         watch.interest.clone_from(&interest);
         watch.unserved.retain(|space| interest.contains(space));
         served.extend(members_changed.intersection(&interest).cloned());
-        // Rotations this device made with members left to deliver to,
-        // each due now or after its retry wait (protocol §3.5).
-        let pending_deliveries: BTreeSet<SpaceAddress> = if self.shared.keys.borrow().online {
-            let now = self.shared.now();
-            self.shared
-                .member_watch
-                .borrow()
-                .pending_deliveries
-                .iter()
-                .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
-                .map(|(space, _)| space.clone())
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        // Rotations this device made, each due now or after its retry wait
+        // (protocol §3.5): with members left to deliver to, or with all of
+        // them served and only the author's step left.
+        let (pending_deliveries, author_steps): (BTreeSet<SpaceAddress>, BTreeSet<SpaceAddress>) =
+            if self.shared.keys.borrow().online {
+                let now = self.shared.now();
+                let watch = self.shared.member_watch.borrow();
+                let due = watch
+                    .pending_deliveries
+                    .iter()
+                    .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at));
+                let (rest, done): (Vec<_>, Vec<_>) =
+                    due.partition(|(_, pending)| !pending.accounts.is_empty());
+                (
+                    rest.into_iter().map(|(space, _)| space.clone()).collect(),
+                    done.into_iter().map(|(space, _)| space.clone()).collect(),
+                )
+            } else {
+                Default::default()
+            };
         // A space served only because its rotation's retry came due runs
         // that batch alone, which reads only its accounts' histories: the
         // pass would read every member's (protocol §3.5).
@@ -721,8 +851,13 @@ impl E2eeClient {
             // would wait for the next sync trigger and never give up.
             if pending_deliveries.contains(&space) {
                 if state.is_ok() {
-                    if let Err(error) = self.finish_rotation(db, &space).await {
-                        state = Err(error);
+                    // The rest is sent: its author's step is queued, so a
+                    // step that completed before it does not count once the
+                    // rest sent a delivery. A pass that follows may run it;
+                    // one that ran alone leaves it to the next sync.
+                    match self.finish_rotation(db, &space).await {
+                        Err(error) => state = Err(error),
+                        Ok(sent) => self.queue_author_step(&space, sent),
                     }
                 } else {
                     self.rotation_attempt_failed(&space);
@@ -823,6 +958,53 @@ impl E2eeClient {
                 }
             }
             results.push((db_address(&space), state));
+        }
+        // Rotations with every delivery sent: the author's step, unless one
+        // completed since it was queued at the rotation's version or a later
+        // one (a pass over the space may just have run it). A pass that
+        // served the space without completing it (it skipped, failed or
+        // stopped at its bound) does not count, nor does a step completed
+        // for an earlier version or on another root or branch. It is not a
+        // delivery, so it is not in the results, and it runs once: a
+        // failure is reported and left to the next pass. The step stays
+        // queued while it runs, so a sync dropped meanwhile leaves it to
+        // the next one.
+        for space in author_steps {
+            let version = {
+                // A rotation since then has a rest of its own to keep.
+                let watch = self.shared.member_watch.borrow();
+                match watch.pending_deliveries.get(&space) {
+                    Some(pending) if pending.accounts.is_empty() => pending.version.clone(),
+                    _ => continue,
+                }
+            };
+            // A completion on another root or branch of the space never
+            // counts, nor one when the rotation's version is not known.
+            let (completed, seen) = {
+                let keys = self.shared.keys.borrow();
+                (
+                    version
+                        .as_ref()
+                        .is_some_and(|version| keys.author_step_covers(&space, version)),
+                    keys.author_step_seen(&space),
+                )
+            };
+            if !completed {
+                self.compact_after_rotation(db, &space, version.as_ref(), seen)
+                    .await;
+            }
+            // Taken off only now, and only while it is the same step: a
+            // newer rotation's entry, or one whose rest committed more
+            // deliveries meanwhile, stays queued.
+            let unchanged = self.shared.keys.borrow().author_step_seen(&space) == seen;
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if unchanged
+                && watch.pending_deliveries.get(&space).is_some_and(|pending| {
+                    pending.accounts.is_empty() && pending.version == version
+                })
+            {
+                watch.pending_deliveries.remove(&space);
+            }
         }
         // What was acquired may have moved a space's current version.
         self.refresh_shared(db, watch, &interest).await?;

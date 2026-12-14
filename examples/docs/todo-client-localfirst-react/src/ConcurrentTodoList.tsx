@@ -1,7 +1,6 @@
 import { Suspense, useDeferredValue, useState, useTransition } from "react";
 import { useAllSuspense, useDb } from "jazz-tools/react";
 import { app } from "../jazz.generated.js";
-import { type TodoQueryBuilder } from "../app-extras.js";
 
 // #region reading-concurrent-rendering-react
 export function ConcurrentTodoList() {
@@ -98,7 +97,7 @@ function ConcurrentTodoResults({
   page,
   onPageChange,
 }: {
-  query: TodoQueryBuilder;
+  query: ReturnType<typeof app.todos.limit>;
   page: number;
   onPageChange: (nextPage: number) => void;
 }) {

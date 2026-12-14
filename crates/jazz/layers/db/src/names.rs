@@ -8,7 +8,6 @@
 //! (`_jazz_names`), so a reopened store and its old-version views find the
 //! same columns again.
 
-use crate::storage::OptionalExtension;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -42,7 +41,7 @@ use crate::values::{Column, Schema, Sql, StoredNames, TagRegistry, storage, to_s
 ///   by versions that do not name them, one row per (stored table, stored
 ///   column, lens target version): `src` names the column a copy follows,
 ///   else `dflt` is a dropped column's backwards default.
-pub(crate) const DDL: &str = "\
+const DDL: &str = "\
     CREATE TABLE IF NOT EXISTS _jazz_versions (n INTEGER PRIMARY KEY, version BLOB NOT NULL UNIQUE, \
      confirmed BLOB);\
     CREATE TABLE IF NOT EXISTS _jazz_names (n INTEGER NOT NULL, tbl TEXT NOT NULL, col TEXT NOT NULL, \
@@ -106,13 +105,13 @@ pub(crate) enum LensCellRule {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LensEffects {
     /// Defaults for added columns, by (target table, column).
-    pub defaults: BTreeMap<(String, String), Value>,
+    pub(crate) defaults: BTreeMap<(String, String), Value>,
     /// Renamed tables: target name -> source name.
-    pub tables: BTreeMap<String, String>,
+    tables: BTreeMap<String, String>,
     /// Renamed columns: (target table, target name) -> source name.
-    pub columns: BTreeMap<(String, String), String>,
+    columns: BTreeMap<(String, String), String>,
     /// Copied columns: (target table, copy) -> source column.
-    pub copies: BTreeMap<(String, String), String>,
+    pub(crate) copies: BTreeMap<(String, String), String>,
 }
 
 impl LensEffects {
@@ -205,14 +204,14 @@ pub(crate) fn identity(namespace: [u8; 16], table: &str, column: Option<&str>) -
 /// without asking (SPEC 10.7). A column keeps its stored column across
 /// renames and later versions; only a new lineage (a column added or
 /// retyped) starts one.
-pub(crate) fn stored_column(version: &SchemaVersionId, name: &str) -> String {
+fn stored_column(version: &SchemaVersionId, name: &str) -> String {
     stored_name(b"column", version, name)
 }
 
 /// The stored table a table named `name` starts in when `version`, not
 /// the store's first, introduces it: as [`stored_column`]. The first
 /// version's tables keep their own names.
-pub(crate) fn stored_table(version: &SchemaVersionId, name: &str) -> String {
+fn stored_table(version: &SchemaVersionId, name: &str) -> String {
     stored_name(b"table", version, name)
 }
 
@@ -604,6 +603,10 @@ impl Names {
         schema: &Schema,
     ) -> Result<(), Error> {
         let owned = self.stored_tables();
+        // Each name is asked through pragmas, which read no stored row
+        // (`sqlite_master` has no index: a lookup there visits every
+        // object). Names match as SQLite matches identifiers, ASCII case
+        // folded.
         for table in schema
             .tables
             .values()
@@ -614,18 +617,9 @@ impl Names {
                 &format!("{}__h", table.stored),
                 &format!("{}__by_clock", table.stored),
             ] {
-                let existing: Option<String> = conn
-                    .query_row(
-                        "SELECT name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [name],
-                        |row| row.get(0),
-                    )
-                    .await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some(existing) = existing {
+                if crate::schema_objects::has_object(conn, name).await? {
                     return Err(schema_error(format!(
-                        "Cannot create Jazz table {}: SQLite object {existing} already exists outside Jazz's schema catalogue",
+                        "Cannot create Jazz table {}: SQLite object {name} already exists outside Jazz's schema catalogue",
                         table.stored
                     )));
                 }
@@ -634,23 +628,24 @@ impl Names {
         // Index DDL is idempotent on reopen, but an index on another table
         // must never satisfy it, including indexes added by later schemas.
         for table in schema.tables.values() {
+            // A catalogue-owned table's own indexes, asked once for all of
+            // its indexes: on reopen every index is found here.
+            let own = if owned.contains(&table.stored) && !table.indexes.is_empty() {
+                crate::schema_objects::indexes_of(conn, &table.stored).await?
+            } else {
+                Vec::new()
+            };
             for index in &table.indexes {
                 let name = table.index_name(index);
-                let existing: Option<(String, String, String)> = conn
-                    .query_row(
-                        "SELECT name, type, tbl_name FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-                        [&name],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    ).await
-                    .optional()
-                    .map_err(storage)?;
-                if let Some((existing, kind, owner)) = existing
-                    && !(owned.contains(&table.stored)
-                        && kind == "index"
-                        && owner.eq_ignore_ascii_case(&table.stored))
+                if own
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
                 {
+                    continue;
+                }
+                if crate::schema_objects::has_object(conn, &name).await? {
                     return Err(schema_error(format!(
-                        "Cannot create Jazz index {name}: SQLite object {existing} already exists outside its catalogue-owned table",
+                        "Cannot create Jazz index {name}: an SQLite object of that name already exists outside its catalogue-owned table",
                     )));
                 }
             }
@@ -1496,13 +1491,7 @@ async fn table_exists<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     name: &str,
 ) -> Result<bool, Error> {
-    conn.query_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE name = ?1",
-        [name],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+    crate::schema_objects::has_object(conn, name).await
 }
 
 async fn ddl_default<Driver: SqlConnection + Send>(

@@ -117,7 +117,7 @@ const SCHEMA_MAP_KEYWORD: Record<string, boolean> = {
 /** The native runtime's default base URI for schemas without an `$id`. */
 const INITIAL_BASE_URI = new URL("json-schema:///");
 
-export function encodePointer(pointer: string): string {
+function encodePointer(pointer: string): string {
   return encodeURI(pointer.replace(/~/g, "~0").replace(/\//g, "~1"));
 }
 

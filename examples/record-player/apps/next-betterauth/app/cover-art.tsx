@@ -17,7 +17,7 @@ const PLACEHOLDER_HUES = [
 ] as const;
 
 /** A stable token colour for albums without uploaded art. */
-export function placeholderHue(seed: string): (typeof PLACEHOLDER_HUES)[number] {
+function placeholderHue(seed: string): (typeof PLACEHOLDER_HUES)[number] {
   let hash = 0;
   for (const char of seed) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
   return PLACEHOLDER_HUES[hash % PLACEHOLDER_HUES.length]!;

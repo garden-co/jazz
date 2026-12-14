@@ -85,6 +85,8 @@ mod e2ee_text_merge_serializable;
 #[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
+#[path = "../encryption_stage.rs"]
+mod encryption_stage;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]
@@ -99,6 +101,8 @@ mod fanout_correlation;
 mod fanout_differential;
 #[path = "../fanout_policy_pins.rs"]
 mod fanout_policy_pins;
+#[path = "../first_release_pins.rs"]
+mod first_release_pins;
 #[path = "../flat_joins.rs"]
 mod flat_joins;
 #[path = "../follow_memo.rs"]
@@ -113,6 +117,10 @@ mod frozen_reference_column;
 mod gather_policy_double_ref;
 #[path = "../held_rows.rs"]
 mod held_rows;
+#[path = "../history_permissions.rs"]
+mod history_permissions;
+#[path = "../history_policy_encoding.rs"]
+mod history_policy_encoding;
 #[path = "../history_reads.rs"]
 mod history_reads;
 #[path = "../history_truncation.rs"]
@@ -193,6 +201,8 @@ mod pre_sync_writes;
 mod prepared_claim_routing;
 #[path = "../provenance.rs"]
 mod provenance;
+#[path = "../purged_deletions.rs"]
+mod purged_deletions;
 #[path = "../recheck_policies.rs"]
 mod recheck_policies;
 #[path = "../recheck_queries.rs"]
@@ -235,12 +245,18 @@ mod reopened_admitted_versions;
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../row_erasure.rs"]
+mod row_erasure;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
 mod schema_activation;
+#[path = "../schema_object_reads.rs"]
+mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
+#[path = "../serializable_gather.rs"]
+mod serializable_gather;
 #[path = "../serializable_relay.rs"]
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
@@ -281,6 +297,8 @@ mod streaming_upload_ownership;
 mod structured_result_tree;
 #[path = "../subscription_backlog.rs"]
 mod subscription_backlog;
+#[path = "../subscription_cost.rs"]
+mod subscription_cost;
 #[path = "../subscription_scope_sharing.rs"]
 mod subscription_scope_sharing;
 #[path = "../sync_access_loss.rs"]
@@ -319,6 +337,8 @@ mod sync_wire_corpus;
 mod sync_write_only;
 #[path = "../system_only_policy_nodes.rs"]
 mod system_only_policy_nodes;
+#[path = "../system_policies.rs"]
+mod system_policies;
 #[path = "../system_table_joins.rs"]
 mod system_table_joins;
 #[path = "../system_table_row_id_joins.rs"]

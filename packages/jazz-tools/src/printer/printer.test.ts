@@ -17,6 +17,7 @@ import { printTs } from "./cli.js";
 import { parseExpr } from "./expr.js";
 import { formatTs, layout, printPermissions, printSchemaTs } from "./index.js";
 import { printMigrations } from "./migrations.js";
+import { systemPoliciesText } from "../dev/migrations.js";
 import { expandDefs } from "./defs.js";
 
 const REPO = join(__dirname, "..", "..", "..", "..");
@@ -107,6 +108,54 @@ describe("the permissions printer", () => {
     expect(out.code).toContain("updateTo: (todo, old) => ({ size: gte(old.size) }),");
     expect(out.code).toContain("delete: { size: gt(5n) },");
     expect(out.code).toContain("read: true,\ninsert: false,");
+  });
+
+  it("prints readHistory in each form, past as { now, past }", () => {
+    const docs = app({
+      docs: { columns: { ownerId: "uuid", role: "string" } },
+      notes: { columns: { ownerId: "uuid" } },
+      tags: { columns: { ownerId: "uuid" } },
+      pins: { columns: { ownerId: "uuid" } },
+    });
+    const out = print(docs, {
+      docs: {
+        read: "true",
+        readHistory: { allOf: ["role = 'admin'", "past(role = 'admin')"] },
+      },
+      notes: {
+        read: "ownerId = session.user",
+        readHistory: { allOf: ["hasCurrentAccess()", "hasHistoricalAccess()"] },
+      },
+      tags: {
+        read: "true",
+        readHistory: {
+          anyOf: ["hasCurrentAccess()", "role = 'admin' and past(role = 'admin')"],
+        },
+      },
+      pins: { read: "true", readHistory: "false" },
+    });
+    expect(out.unsupported).toEqual([]);
+    expect(out.code).toContain('readHistory: { now: { role: "admin" }, past: { role: "admin" } },');
+    expect(out.code).toContain("readHistory: allOf(hasCurrentAccess(), hasHistoricalAccess()),");
+    expect(out.code).toContain(
+      'readHistory: anyOf(hasCurrentAccess(), { now: { role: "admin" }, past: { role: "admin" } }),',
+    );
+    expect(out.code).toContain("read: true,\nreadHistory: false,");
+    expect(out.code).toMatch(/hasCurrentAccess,\s*hasHistoricalAccess/);
+  });
+
+  it("prints a condition on a `now` / `past` column in readHistory so it compiles back", () => {
+    const docs = app({
+      notes: { columns: { now: "boolean", past: "boolean" } },
+      tasks: { columns: { past: "boolean" } },
+    });
+    const out = print(docs, {
+      notes: { read: "true", readHistory: { allOf: ["hasCurrentAccess()", "now = true"] } },
+      tasks: { read: "true", readHistory: { allOf: ["past = true", "past(past = false)"] } },
+    });
+    expect(out.unsupported).toEqual([]);
+    expect(out.code).toContain("readHistory: allOf(hasCurrentAccess(), { now: { now: true } }),");
+    expect(out.code).toContain("readHistory: { now: { past: true }, past: { past: false } },");
   });
 
   it("factors any repeated check into one helper, literals that differ as parameters", () => {
@@ -513,6 +562,89 @@ describe("the schema printer", () => {
     } finally {
       await rm(dir, { force: true, recursive: true });
     }
+  });
+
+  it("records the app's system policies in migrations/system-policies.ts, even without history", async () => {
+    const app = {
+      format: 1,
+      tables: {
+        rooms: {
+          columns: { name: "bytes" },
+          encryption: { space: "id", scope: "rooms", columns: { name: "string" } },
+        },
+      },
+      encryption: { systemPolicies: 2 },
+    } as unknown as AppJson;
+    const versions: number[] = [];
+    const out = await printMigrations(app, {
+      snapshot: (tables, systemTablesVersion) => {
+        versions.push(systemTablesVersion);
+        return { hash: "0".repeat(64), schema: { tables } };
+      },
+      start: new Date("2026-11-16T00:00:00Z"),
+    });
+    expect(out.unsupported).toEqual([]);
+    expect(versions).toEqual([1]);
+    expect(
+      JSON.parse(out.files["migrations/snapshots/20261116T000000-000000000000.encryption.json"]!),
+    ).toEqual({
+      tables: { rooms: { space: "id", scope: "rooms", columns: { name: "string" } } },
+    });
+    expect(out.files["migrations/system-policies.ts"]).toBe(systemPoliciesText(2));
+    expect(printSchemaTs(app, { format: 1, tables: {} } as PermissionsJson).unsupported).toEqual(
+      [],
+    );
+  });
+
+  it("snapshots each version at its own system tables version", async () => {
+    const tables = (column: string) => ({
+      rooms: {
+        columns: { [column]: "bytes" },
+        encryption: { space: "id", scope: "rooms", columns: { [column]: "string" } },
+      },
+    });
+    const app = {
+      format: 1,
+      tables: tables("title"),
+      systemTablesVersion: 3,
+      history: {
+        first: { tables: tables("name") },
+        second: { tables: tables("name"), systemTablesVersion: 2 },
+      },
+    } as unknown as AppJson;
+    const versions: number[] = [];
+    let n = 0;
+    const out = await printMigrations(app, {
+      snapshot: (snapshotTables, systemTablesVersion) => {
+        versions.push(systemTablesVersion);
+        return { hash: `${++n}`.padStart(64, "0"), schema: { tables: snapshotTables } };
+      },
+    });
+    expect(out.unsupported).toEqual([]);
+    expect(versions).toEqual([1, 2, 3]);
+  });
+
+  it("refuses a system tables or system policies version that isn't a positive integer", async () => {
+    const app = {
+      format: 1,
+      tables: {
+        rooms: {
+          columns: { name: "bytes" },
+          encryption: { space: "id", scope: "rooms", columns: { name: "string" } },
+        },
+      },
+      systemTablesVersion: 0,
+      encryption: { systemPolicies: "2" },
+    } as unknown as AppJson;
+    const out = await printMigrations(app, {
+      snapshot: (tables) => ({ hash: "0".repeat(64), schema: { tables } }),
+    });
+    expect(out.unsupported.map((u) => u.path)).toEqual(["systemTablesVersion"]);
+    expect(
+      printSchemaTs(app, { format: 1, tables: {} } as PermissionsJson).unsupported.map(
+        (u) => u.path,
+      ),
+    ).toEqual(["encryption.systemPolicies"]);
   });
 
   it("prints a migration stub per migration and a snapshot per version", async () => {

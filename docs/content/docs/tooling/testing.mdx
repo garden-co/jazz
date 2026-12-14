@@ -254,6 +254,9 @@ Close every client before `testJazz.stop()`: a client left open keeps the test p
 To share one core between suites, start it yourself with `startLocalJazzServer` and pass it as
 `startTestJazz({ core, app, permissions })`, or tune the core it starts with `coreOptions`.
 
+Test cores accept Ed25519 sign-in (`deviceAccounts.classicalKeys: "accept"`) unless you pass
+`jazz: { deviceAccounts: { classicalKeys } }`, for example `"refuse"` to test a new app's default.
+
 ### Testing sign-in
 
 To test your real `authenticate` instead of the stand-in, run `createJazz` with a `memory()`

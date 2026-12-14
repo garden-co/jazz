@@ -34,7 +34,7 @@ export type BackendSchemaSource = WasmSchemaSource;
 export type BackendQuerySchemaSource = QuerySchemaSource;
 export type BackendSchemaInput = SchemaSourceInput;
 
-export type BackendDriver =
+type BackendDriver =
   | {
       type: "persistent";
       /** Directory of the server runtime's SQLite store. */
@@ -228,7 +228,12 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     if (proof.appId !== this.config.appId || !(this.runtime instanceof NativeRuntimeAdapter)) {
       throw new Error("Device account request proof does not match the backend runtime");
     }
-    this.runtime.admitLocalFirstSession(session, proof.token, proof.audience ?? this.config.appId);
+    this.runtime.admitLocalFirstSession(
+      session,
+      proof.token,
+      proof.audience ?? this.config.appId,
+      proof.publishedKey,
+    );
   }
 
   override createClient({
@@ -425,7 +430,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     try {
       if (signal?.aborted) throw new Error("Graceful shutdown cancelled");
       if (this.runtime instanceof NativeRuntimeAdapter) {
-        await this.runtime.waitForPendingWrites("global");
+        await this.runtime.waitForPendingWrites("global", { signal });
       }
       // Success keeps the fence until shutdown; failure restores the live source.
     } catch (error) {

@@ -8,9 +8,9 @@
 //! content are not versions), it is no merged text write's value as sent
 //! ([`crate::values::STATE_AS_SENT`]) and the authority accepted it (`_clock`
 //! in the accepted band: a replica's pending writes are in its own). Access
-//! follows the current row: its read policy, in its branch, gates every
-//! version of it, and a deleted current row hides its history unless the
-//! read includes deleted rows.
+//! follows the current row: the table's history rule, evaluated on it in
+//! its branch, gates every version of it, and a deleted current row hides
+//! its history unless the read includes deleted rows.
 //!
 //! `$transactionId` is the `(tx, node)` the writer committed under, as
 //! `_jazz_transactions` records it for an upload. The authority's own commits
@@ -20,6 +20,11 @@
 //! as an HLC whose logical counter is the position's (distinct per commit,
 //! ordered as the authority accepted them), whatever `updatedAt` the
 //! writer named.
+//!
+//! A table's history rule (`readHistory`, SPEC 7.6) decides which versions
+//! a reader lists, in place of the current row's read policy: none, all,
+//! or a condition over the current row (and, for `past`, the version's
+//! span). Omitted, it is the read policy of the current row.
 
 use crate::schema::history::{ACCEPTED_AT_COLUMN, HistoryMetadataColumn, TRANSACTION_ID_COLUMN};
 
@@ -128,8 +133,9 @@ impl Ctx<'_> {
     }
     /// The versions of the rows of `source` that `bound` names, as a SQL
     /// source with the table's columns plus the history metadata, and the
-    /// table they read as. Every version is gated by its current row's
-    /// read policy in its branch (and liveness, unless `include_deleted`).
+    /// table they read as. Every version is gated by the history rule on
+    /// its current row in its branch (and liveness, unless
+    /// `include_deleted`).
     pub(super) fn history_source(
         &mut self,
         source: &str,
@@ -181,7 +187,7 @@ impl Ctx<'_> {
             gate.push(format!("(a._state & {STATE_DELETED}) = 0"));
         }
         if let Some(session) = self.policy {
-            gate.push(self.read_policy(table, "a", session)?);
+            gate.push(self.history_policy(table, "a", "v", session)?);
         }
         keep.push(format!(
             "EXISTS (SELECT 1 FROM {name} AS a WHERE {})",

@@ -20,6 +20,11 @@ describe("vercel() handover driver bundle", () => {
     const { source, id, sdkVersion } = await bundleHandoverDriver();
     expect(sdkVersion).toBe("3.9.1");
     expect(DRIVER_SANDBOX_SDK_VERSION).toBe("3.9.1");
+    // The licences of what it bundles go along with it.
+    const notices = source.slice(source.indexOf("/*! Bundled third-party code and its licences:"));
+    expect(notices).toContain("@vercel/sandbox@3.9.1 (Apache-2.0)");
+    expect(notices).toContain("Apache License");
+    expect(notices).toMatch(/undici@\S+ \(MIT\)/);
     // Its name is its content's.
     expect(id).toMatch(/^driver-[0-9a-f]{16}\.js$/);
     const dir = mkdtempSync(join(tmpdir(), "jazz-driver-bundle-"));

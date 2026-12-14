@@ -22,7 +22,7 @@ import {
   trustedReservedSessionToken,
 } from "./client-session.js";
 import { getTrustedReservedSession, setTrustedReservedSession } from "./db-internal-session.js";
-import { isRenewableAuthFailure, mapAuthReason } from "./auth-state.js";
+import { authFailureReasonOf, isRenewableAuthFailure } from "./auth-state.js";
 import { httpUrlToWs } from "./url.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
 import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
@@ -129,19 +129,6 @@ function encodeBranchViewBase(base: BranchViewBase | undefined): WireBranchViewB
     : base?.kind === "snapshot"
       ? { Snapshot: { branch: encodeBranchSelector(base.branch), snapshot: base.snapshot } }
       : undefined;
-}
-
-/**
- * Minimal request shape supported by backend request helpers.
- *
- * Works with common server frameworks (Express, Fastify, Hono, Web Request wrappers)
- * as long as Authorization headers are exposed through `header(name)` or `headers`.
- * Plain-record `headers` keys are matched case-insensitively; conflicting case variants
- * are rejected. Web `Headers` objects retain their native lookup behavior.
- */
-export interface RequestLike {
-  header?: (name: string) => string | undefined;
-  headers?: Headers | Record<string, string | string[] | undefined>;
 }
 
 export type AuthUpdate =
@@ -366,7 +353,7 @@ export interface Runtime {
   /** End waits held for a refused credential that nothing will renew. */
   endCredentialWait?(): void;
   /** Register a callback invoked when the Rust transport rejects the JWT. */
-  onAuthFailure(callback: (reason: string) => void): void;
+  onAuthFailure(callback: (reason: string, message?: string) => void): void;
   /** Register a callback invoked when the server admits this client's link again. */
   onAuthRestored?(callback: () => void): void;
 }
@@ -522,7 +509,7 @@ export interface BranchSelector {
 }
 
 /** A live or application-resolved frozen base underneath a branch head. */
-export type BranchViewBase =
+type BranchViewBase =
   | { kind: "current"; branch: BranchSelector }
   | { kind: "snapshot"; branch: BranchSelector; snapshot: SnapshotRef };
 
@@ -1441,8 +1428,10 @@ export class JazzClient {
     this.runtime.useSession?.(this.resolvedSession);
 
     const onAuthFailure = runtimeOptions?.onAuthFailure;
-    this.runtime.onAuthFailure((rawReason: string) => {
-      const reason = mapAuthReason(rawReason);
+    this.runtime.onAuthFailure((rawReason: string, message?: string) => {
+      // A refused sign-in mechanism reaches a native link as "disabled",
+      // named only in the server's message.
+      const reason = authFailureReasonOf(rawReason, message);
       this.handleCredentialRefusal(reason);
       onAuthFailure?.(reason);
     });
@@ -1764,7 +1753,10 @@ export class JazzClient {
    * remote subscriptions as a terminal failure (#3923).
    */
   handleCredentialRefusal(reason: AuthFailureReason): void {
-    if (isRenewableAuthFailure(reason) && credentialRenewal.get(this)?.(reason) === true) return;
+    // A device account refused for want of its post-quantum key renews too:
+    // it publishes the key again and signs in with it.
+    const renewable = isRenewableAuthFailure(reason) || reason === "update_required";
+    if (renewable && credentialRenewal.get(this)?.(reason) === true) return;
     this.runtime.endCredentialWait?.();
   }
 

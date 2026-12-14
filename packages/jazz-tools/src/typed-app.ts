@@ -537,67 +537,67 @@ type TableSelectableFromMeta<TMeta extends AnyTableMeta> =
   | "*";
 
 /** A half-open byte range `[from, to)` for a bytes column. */
-export interface BytePage {
+interface BytePage {
   from: number;
   to: number;
 }
 
 /** A half-open UTF-16 code-unit range `[from, to)` for a text column. */
-export interface TextPage {
+interface TextPage {
   from: number;
   to: number;
 }
 
 /** A half-open UTF-8 byte range `[fromUtf8, toUtf8)` for a text column. */
-export interface Utf8TextPage {
+interface Utf8TextPage {
   fromUtf8: number;
   toUtf8: number;
 }
 
 /** An RFC 6901 pointer selecting a JSON subtree. */
-export interface JsonPointer {
+interface JsonPointer {
   at: string;
 }
 
 export type LargeValuePage = BytePage | TextPage | Utf8TextPage | JsonPointer;
 
 /** A sequential, page-relative byte splice for a BYTEA field. */
-export interface ByteValueSplice {
+interface ByteValueSplice {
   at: number;
   delete: number;
   insert: Uint8Array;
 }
 
 /** A sequential, page-relative UTF-16 splice for a TEXT field. */
-export interface TextValueSplice {
+interface TextValueSplice {
   at: number;
   delete: number;
   insert: string;
 }
 
 /** A sequential, page-relative UTF-8 splice for a TEXT field. */
-export interface Utf8TextValueSplice {
+interface Utf8TextValueSplice {
   atUtf8: number;
   deleteUtf8: number;
   insert: string;
 }
 
-export interface ByteValueUpdate {
+interface ByteValueUpdate {
   within: BytePage;
   splices: readonly ByteValueSplice[];
 }
 
-export interface TextValueUpdate {
+interface TextValueUpdate {
   within: TextPage;
   splices: readonly TextValueSplice[];
 }
 
-export interface Utf8TextValueUpdate {
+interface Utf8TextValueUpdate {
   within: Utf8TextPage;
   splices: readonly Utf8TextValueSplice[];
 }
 
-export interface JsonSetValueUpdate {
+interface JsonSetValueUpdate {
   edits: readonly { op: "set"; at: string; value: unknown }[];
 }
 
@@ -610,7 +610,7 @@ type LargeValueUpdateForColumn<C extends ColumnTypes> = C["kind"] extends "bytes
       : never;
 
 /** Typed diff map accepted by the `applyDiffs` option of `Db.update`. */
-export type TableLargeValueUpdate<
+type TableLargeValueUpdate<
   TSchema extends SchemaLike,
   TTable extends TableName<TSchema>,
 > = Simplify<{
@@ -637,8 +637,7 @@ type TableLargeValueSelection<
 }>;
 
 /** Object-form partial projection accepted by `select`. */
-export type LargeValueSelection<TMeta extends AnyTableMeta> =
-  TableLargeValueSelectionFromMeta<TMeta>;
+type LargeValueSelection<TMeta extends AnyTableMeta> = TableLargeValueSelectionFromMeta<TMeta>;
 
 /**
  * One argument of `select(...)`: a column name, or an object-form partial
