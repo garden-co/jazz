@@ -82,7 +82,7 @@ function withoutPolicies(text: string): unknown {
 
 /**
  * `migrations create` then `generate` on a JSON app's directory accept the
- * app. When `migrations create` changes the file, it only moves
+ * app. `migrations create` changes the file, but only moves
  * `encryption.systemPolicies` (every `migrations create` moves an encrypted
  * app to the newest system policies), writing no history version or
  * migration, and regenerates the bindings itself.
@@ -93,10 +93,10 @@ async function acceptedByMigrationsCreate(dir: string, name: string): Promise<vo
   const created = await migrationsCreateForDir(dir, name);
   const after = await readFile(path, "utf8");
   expect(created.todos).toEqual([]);
-  if (created.changed) expect(withoutPolicies(after)).toEqual(withoutPolicies(before));
-  else expect(after).toBe(before);
-  const generated = await generateForDir(dir);
-  expect(created.changed ? generated.current : generated.written).toEqual(["jazz.generated.ts"]);
+  expect(created.changed).toBe(true);
+  expect(after).not.toBe(before);
+  expect(withoutPolicies(after)).toEqual(withoutPolicies(before));
+  expect((await generateForDir(dir)).current).toEqual(["jazz.generated.ts"]);
 }
 
 describe("declaring encryption in schema.ts", () => {
