@@ -1457,3 +1457,70 @@ fn a_chain_read_under_a_stage_the_core_has_left_is_not_recorded() {
         ));
     });
 }
+
+/// Contract: a held-chain record that is not JSON, or names no format, is
+/// damaged, not a newer runtime's: it is skipped and reported, bob's next
+/// acquisition replays in full and writes a new record over it, and the one
+/// after resumes (§6.2). A record that names another format is kept
+/// (`a_newer_runtime_s_chain_record_is_never_overwritten`).
+///
+/// ```text
+/// bob's store: chain record ──{not JSON, JSON with no format}──► reopen
+///   ──acquire──► full replay, record written ──acquire──► resumed
+/// ```
+#[test]
+fn a_chain_record_that_is_not_json_is_skipped_and_written_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, _) = bob.record();
+        let cases: [(&str, &[u8]); 2] = [
+            ("not JSON", b"\x00not a record"),
+            ("no format", br#"{"depth":"1"}"#),
+        ];
+        for (node, (case, damaged)) in (3..).zip(cases) {
+            let store = MemoryStore::new();
+            for doc in block_on(bob.store.list(&scope)).unwrap() {
+                let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+                let bytes = if doc == name {
+                    damaged.to_vec()
+                } else {
+                    stored.bytes
+                };
+                store.overwrite(&scope, &doc, bytes);
+            }
+            let reopened = Device::open(&server, bob.who, store, node);
+            let skipped = reopened
+                .client
+                .take_reports()
+                .into_iter()
+                .filter(|report| matches!(report, Report::SkippedRecord { document, .. } if *document == name))
+                .count();
+            assert_eq!(skipped, 1, "{case}");
+            counts(&reopened);
+            assert_eq!(
+                reopened.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "{case}"
+            );
+            let read = counts(&reopened);
+            assert_eq!(
+                (read.replayed, read.records_written),
+                (1, 1),
+                "{case}: {read:?}"
+            );
+            assert!(
+                HeldChainRecord::decode(&reopened.record().2).is_ok(),
+                "{case}: a new record"
+            );
+            assert_eq!(
+                reopened.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "{case}"
+            );
+            assert_eq!(counts(&reopened).resumed, 1, "{case}");
+        }
+    });
+}

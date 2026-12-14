@@ -482,8 +482,10 @@ impl E2eeClient {
     }
 
     /// Decodes a held-chain record; it is checked against the held lineage
-    /// when first needed. One of another format is a newer runtime's: it is
-    /// never written over.
+    /// when first needed. One that names another format is a newer
+    /// runtime's: it is never written over. One that does not decode and
+    /// names no other format (damaged, not JSON, no format) is skipped and
+    /// reported, and written over by the next record (§6.2).
     fn read_chain_record(
         &self,
         documents: &mut Documents,
@@ -493,7 +495,9 @@ impl E2eeClient {
     ) {
         let record = match HeldChainRecord::decode(&stored.bytes) {
             Ok(record) => Some(record),
-            Err(_) if floor_format(&stored.bytes).as_deref() == Some(HELD_CHAIN_FORMAT) => {
+            Err(_)
+                if floor_format(&stored.bytes).is_none_or(|format| format == HELD_CHAIN_FORMAT) =>
+            {
                 self.skipped(name, "a held-chain record that does not decode");
                 None
             }
