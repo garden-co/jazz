@@ -1949,9 +1949,12 @@ pub const CLIENT_CLOCK_TOO_FAR_AHEAD: &str = Reason::ClientClockTooFarAhead.as_s
 /// refused it (USING or WITH CHECK). Never a policy's clauses, which of
 /// its branches failed, or anything read from rows the writer can't read.
 /// A refused DELETE, and an update or upsert of a row the session may not
-/// read, read alike whether or not the row exists. Name the table as the
-/// writer's schema does: sync renames stored names back
-/// (`by_current_names`).
+/// read, read alike whether or not the row exists. The table is named as
+/// the schema the check ran through names it; on the sync path the
+/// authority then renames stored names to its own current schema's
+/// (`by_current_names`), so a writer on an older schema version may see
+/// the table's newer name. That is still the table it wrote, and apps ship
+/// every version and lens, so the name reveals nothing new.
 fn denied(detail: impl std::fmt::Display) -> Error {
     rejected_for(
         Reason::AuthorizationDenied,
