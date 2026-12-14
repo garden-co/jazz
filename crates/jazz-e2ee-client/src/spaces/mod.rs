@@ -1809,6 +1809,38 @@ impl E2eeClient {
             .any(|row| row.is_deleted()))
     }
 
+    /// Evaluates the rotation mark of `space` (§3.5) if this runtime has
+    /// not: one pass over the space, with the account verified. A pass
+    /// that fails marks the space (fail closed), as after a removal, and
+    /// is reported. Whether the pass found the space's current version
+    /// held and the mark evaluated.
+    pub(crate) async fn evaluate_mark(&self, db: &Db, space: &SpaceAddress) -> bool {
+        let unevaluated = || self.shared.keys.borrow().needs_evaluation(space);
+        let mut ready = false;
+        let unverified = self.account.borrow().is_none();
+        let checked = async {
+            if unverified {
+                self.ensure_account(db).await?;
+            }
+            if unevaluated() {
+                ready = self.check_write_version(db, space).await?;
+            }
+            Ok::<_, ClientError>(())
+        }
+        .await;
+        if let Err(error) = checked {
+            self.shared.flush(vec![Report::RotationCheckFailed {
+                space: db_address(space),
+                reason: error.to_string(),
+            }]);
+            let mut keys = self.shared.keys.borrow_mut();
+            if !keys.rotation_refused.contains(space) {
+                keys.mark_pending(space);
+            }
+        }
+        ready
+    }
+
     /// Gets a key ready for the host to retry a write to `space`. Rotation
     /// attempts use the preparation's mark.
     async fn make_ready(
@@ -1828,35 +1860,14 @@ impl E2eeClient {
         // closed), as after a removal.
         self.shared.note_write(space);
         self.shared.notice_member_changes();
-        let unevaluated = |keys: &crate::state::KeyState| keys.needs_evaluation(space);
         let mut ready = false;
-        if online && unevaluated(&self.shared.keys.borrow()) {
+        if online && self.shared.keys.borrow().needs_evaluation(space) {
             self.shared
                 .keys
                 .borrow_mut()
                 .rotation_tried
                 .insert((call, space.clone()));
-            let unverified = self.account.borrow().is_none();
-            let checked = async {
-                if unverified {
-                    self.ensure_account(db).await?;
-                }
-                if unevaluated(&self.shared.keys.borrow()) {
-                    ready = self.check_write_version(db, space).await?;
-                }
-                Ok::<_, ClientError>(())
-            }
-            .await;
-            if let Err(error) = checked {
-                self.shared.flush(vec![Report::RotationCheckFailed {
-                    space: db_address(space),
-                    reason: error.to_string(),
-                }]);
-                let mut keys = self.shared.keys.borrow_mut();
-                if !keys.rotation_refused.contains(space) {
-                    keys.mark_pending(space);
-                }
-            }
+            ready = self.evaluate_mark(db, space).await;
         }
         // A space that needs rotation is rotated before the write; refused,
         // offline or undecided, the write seals under the current version

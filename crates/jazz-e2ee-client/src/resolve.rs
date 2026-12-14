@@ -757,6 +757,22 @@ impl E2eeClient {
         // 3. Due marks.
         let now = self.shared.now();
         let due = self.shared.merges.borrow_mut().resolver.take_due(now);
+        // A space whose mark this runtime has not evaluated (one it has not
+        // written since it opened or came back online) waits for a
+        // rotation check before any write is given its key (§3.5). The pass
+        // reads it as a write would, once per space, so that its writer's
+        // resolution is sealed now rather than dropped.
+        let unevaluated: BTreeSet<SpaceAddress> = {
+            let keys = self.shared.keys.borrow();
+            due.iter()
+                .map(|(_, candidate, _)| &candidate.space)
+                .filter(|space| keys.online && keys.needs_evaluation(space))
+                .cloned()
+                .collect()
+        };
+        for space in &unevaluated {
+            self.evaluate_mark(db, space).await;
+        }
         for (key, candidate, trigger) in due {
             let Some(cells) = self.resolution_cells(&key, &candidate) else {
                 // No key to seal under yet: a later read notes it again.
