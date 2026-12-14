@@ -825,8 +825,10 @@ The `exists` looks at every row of `optOuts`, including rows the reader can't re
 never see an opt-out row, but it still hides the status from them. Access follows the other
 table live: when an opt-out row is added, the status leaves every other client's results, and
 when it is deleted, the status comes back. `not exists` combines with `allOf` and `anyOf` like
-any other condition, and costs the same index lookup as the `exists` it negates (on
-`optOuts.owner` here; if the table uses `indexOnly`, keep the columns the `exists` matches on).
+any other condition, and costs the same lookup as the `exists` it negates. That lookup is a
+seek only when the columns it matches on are indexed: reference columns are, other columns only
+when you declare them, here with `optOuts: s.table({ owner: s.string() }).indexOnly(["owner"])`.
+Without an index, each check reads every row of `optOuts`.
 
 In an `insert` or `update` rule, a write the same transaction makes counts: a transaction that
 inserts a row the rule's `not exists` looks for is refused. Its deletes don't count yet: a write

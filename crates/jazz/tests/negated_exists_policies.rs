@@ -448,7 +448,9 @@ fn a_negated_exists_in_an_insert_policy_refuses_banned_authors() {
     );
     block_on(server.insert("posts", post(carol), as_session(carol))).expect("carol may post");
 
-    // Post first, then the ban, in one unit.
+    // Post first, then ban herself, in one unit under her own session:
+    // each write passes on committed state, and only the post-state pass
+    // (which a `not exists` keeps, as it isn't monotone) sees the ban.
     let open = OpenTransactionId::new();
     block_on(server.begin_mergeable(open)).unwrap();
     block_on(
@@ -460,10 +462,7 @@ fn a_negated_exists_in_an_insert_policy_refuses_banned_authors() {
     block_on(server.tx_ref(open).insert(
         "bans",
         cells(&[("user", subject(carol))]),
-        InsertOptions {
-            identity: WriteIdentity::Database,
-            ..Default::default()
-        },
+        as_session(carol),
     ))
     .unwrap();
     let error = block_on(server.commit_mergeable_handle(open))
@@ -519,4 +518,56 @@ fn a_negated_exists_of_an_unknown_table_is_refused() {
     )
     .expect_err("no such table");
     assert!(format!("{error:?}").contains("nowhere"), "{error:?}");
+}
+
+/// A negated `exists` naming a column its table doesn't have is refused
+/// when the schema compiles, as the same plain `exists` is, in a read or
+/// a write rule, alone, combined, or negated twice.
+#[test]
+fn a_negated_exists_of_an_unknown_column_is_refused() {
+    let misspelled = || exists("opt_outs", vec![outer_eq("ownr", "owner")]);
+    let compile = |read: PolicyExpr, insert: PolicyExpr| {
+        JazzSchema::new(
+            &SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("statuses")
+                        .column("owner", ColumnType::Text)
+                        .policies(read_and_allow_all_writes(read).with_insert(insert)),
+                )
+                .table(
+                    TableSchemaBuilder::new("opt_outs")
+                        .column("owner", ColumnType::Text)
+                        .policies(allow_all_policies()),
+                )
+                .build(),
+        )
+    };
+    for (read, insert) in [
+        (misspelled(), PolicyExpr::True),
+        (PolicyExpr::not(misspelled()), PolicyExpr::True),
+        (
+            PolicyExpr::or(vec![
+                session_eq("owner", &ME),
+                PolicyExpr::not(PolicyExpr::and(vec![misspelled()])),
+            ]),
+            PolicyExpr::True,
+        ),
+        (
+            PolicyExpr::not(PolicyExpr::not(misspelled())),
+            PolicyExpr::True,
+        ),
+        (PolicyExpr::True, PolicyExpr::not(misspelled())),
+    ] {
+        let error =
+            compile(read.clone(), insert.clone()).expect_err("no column `ownr` in opt_outs");
+        assert!(
+            format!("{error:?}").contains("ownr"),
+            "{read:?} / {insert:?}: {error:?}"
+        );
+    }
+    compile(
+        PolicyExpr::not(exists("opt_outs", vec![outer_eq("owner", "owner")])),
+        PolicyExpr::True,
+    )
+    .expect("the spelled column compiles");
 }
