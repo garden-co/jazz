@@ -39,6 +39,20 @@ const DEVICE_KEY_FILE: &str = "device.key";
 /// server before its in-memory client closes (nothing else keeps them).
 const UPLOAD_BEFORE_LINK: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// What a link does about an in-memory device account's writes that
+/// haven't reached the server once it has waited for them.
+#[derive(Clone, Copy)]
+enum Unsent {
+    /// Refuse the link (`link_device_account`): the app asked for it, and
+    /// can ask again once they have synced.
+    Refuse,
+    /// Link anyway, and say what was lost (`unsynced`): a sign-in's link of
+    /// its guest (`linkGuest`), which would otherwise take a refusal as
+    /// final and sign the user in on a new account, losing the guest's
+    /// account with its writes.
+    LinkAnyway,
+}
+
 /// What a session is doing, as TypeScript's `JazzSessionSnapshot.status`
 /// (and spelled as it: `signed-out`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -867,7 +881,7 @@ impl JazzSession {
             );
             let refused_before = self.lock().refused_link.as_ref() == Some(&refusal);
             if !refused_before {
-                match self.link_with(&bearer, &token).await {
+                match self.link_with(&bearer, &token, Unsent::LinkAnyway).await {
                     Ok(()) => return Ok(()),
                     // Refused for good (a retired key, another app's guest,
                     // an account that appeared meanwhile): sign the user in
@@ -964,14 +978,14 @@ impl JazzSession {
             .await??
             .ok_or(Error::SignedOut)?;
         drop(jazz);
-        self.link_with(&bearer, &token).await
+        self.link_with(&bearer, &token, Unsent::Refuse).await
     }
 
     /// Links the signed-in device account to the user `token` names, then
     /// goes on as them: their account is the device's, and so is its store,
     /// reopened on the app's bearer (a backend may retire the device key on
     /// linking, `guestKeyAfterLink: "revoke"`).
-    async fn link_with(&self, bearer: &Bearer, token: &str) -> Result<()> {
+    async fn link_with(&self, bearer: &Bearer, token: &str, unsent: Unsent) -> Result<()> {
         let Some(jazz) = self.lock().jazz.clone() else {
             return Err(Error::Config(
                 "link_device_account needs a signed-in device account".into(),
@@ -985,15 +999,22 @@ impl JazzSession {
         // `waitForSync` on the way out), or don't link. A persistent store
         // keeps such writes for the linked user's client to upload.
         let in_memory = matches!(self.inner.config.storage, Storage::Memory);
-        if in_memory {
-            self.upload_before_link(&jazz).await?;
-        }
+        let uploaded = match in_memory {
+            true => match (self.upload_before_link(&jazz).await, unsent) {
+                (Ok(()), _) => true,
+                // Not uploaded in time (closing while waiting still fails).
+                (Err(Error::Refused(_)), Unsent::LinkAnyway) => false,
+                (Err(error), _) => return Err(error),
+            },
+            false => true,
+        };
         self.unless_closing(session.link_account(token)).await??;
         // Written while the link was asked for: the link stands either way,
-        // so this waits as long, and refuses nothing. What still hasn't
-        // reached the server is lost with the device's client: the session
-        // says so (`unsynced`) rather than nothing.
-        let lost = match in_memory && self.upload_before_link(&jazz).await.is_err() {
+        // so this waits as long, and refuses nothing (a sign-in that already
+        // waited in vain doesn't wait again). What still hasn't reached the
+        // server is lost with the device's client: the session says so
+        // (`unsynced`) rather than nothing.
+        let lost = match in_memory && (!uploaded || self.upload_before_link(&jazz).await.is_err()) {
             true => jazz.sync_status().pending_uploads,
             false => 0,
         };

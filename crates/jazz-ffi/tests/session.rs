@@ -498,6 +498,48 @@ async fn a_sessions_link_is_refused_while_its_writes_cant_upload() {
     app.backend.shutdown().await.unwrap();
 }
 
+/// A sign-in that links its in-memory guest (`linkGuest`) while the
+/// guest's writes can't reach the server in time links anyway: the user
+/// keeps the guest's account, and the session says the write was lost
+/// (`unsynced`). A refusal there would be final, and sign the user in on a
+/// new account of their own, losing the guest's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_links_its_guest_even_while_its_writes_cant_upload() {
+    let app = App::start().await;
+    let config = app.config(json!({ "auth": { "bearer": true }, "initial": "device",
+        "linkGuest": true, "storage": "memory" }));
+    let (slow_uplink, links) = (app.relay.upload_delay(), app.relay.links.clone());
+    tokio::task::spawn_blocking(move || {
+        let bearer = Arc::new(Bearer(Mutex::new(None)));
+        let session = Session::open(config, Some(bearer.clone())).unwrap();
+        snapshot_until(&session, |s| s["status"] == "ready");
+        let as_guest = session.jazz().unwrap();
+        let account = as_guest.account().unwrap().unwrap();
+        connected(&as_guest);
+        // Longer than a link waits for uploads (10 s).
+        slow_uplink(Duration::from_secs(13));
+        as_guest.insert("shows".into(), show(&account)).unwrap();
+
+        *bearer.0.lock().unwrap() = Some("token-carol".into());
+        session.refresh().unwrap();
+        slow_uplink(Duration::ZERO);
+        let linked = snapshot_until(&session, |s| {
+            s["status"] == "ready" && s["user"]["kind"] == "backend"
+        });
+        assert_eq!(links.lock().unwrap().attempts, 1, "{linked}");
+        assert_eq!(
+            session.jazz().unwrap().account().unwrap(),
+            Some(account),
+            "the user keeps the guest's account: {linked}"
+        );
+        assert_eq!(linked["error"]["kind"], "unsynced", "{linked}");
+        session.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.backend.shutdown().await.unwrap();
+}
+
 /// A write made while a session's link request runs, in memory, that
 /// can't reach the server in time: the link stands, the device's client
 /// closes, and the session says it lost the write (`unsynced`), not

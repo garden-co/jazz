@@ -388,6 +388,10 @@ JazzSession *jazz_session_open(const char *config_json, JazzTokenCallback token_
  *                     Writes made while the link runs and still unsent 10 s
  *                     after it are lost with the device's client: the
  *                     snapshot's "error" then says so (kind "unsynced").
+ *                     A sign-in that links its guest ("linkGuest") waits
+ *                     the same 10 s but links anyway, reporting unsent
+ *                     writes as "unsynced": its user keeps the guest's
+ *                     account.
  *   "exportDeviceKey" {} -> "jazz-auth-v1:..."
  *   "close" {} -> null (closes without freeing: see the top). May run
  *              beside any other call, and on a closed session; closing
