@@ -71,6 +71,15 @@ function withoutMarker(text: string): unknown {
   return rest;
 }
 
+/**
+ * A hand-written app file as `generate` writes it for a new app: on system
+ * policies 2, which a new encrypted `schema.ts` app starts on.
+ */
+function onSystemPolicies2(text: string): string {
+  const app = JSON.parse(text) as { encryption?: Record<string, unknown> };
+  return JSON.stringify({ ...app, encryption: { ...app.encryption, systemPolicies: 2 } });
+}
+
 /** `jazz.app.json` without its `encryption.systemPolicies`. */
 function withoutPolicies(text: string): unknown {
   const app = JSON.parse(text) as { encryption?: Record<string, unknown> };
@@ -127,9 +136,9 @@ export const permissions = definePermissions({
 `);
     const files = await generated(root);
     const handWritten = readFileSync(CODEGEN_FIXTURE, "utf8");
-    expect(files.app).toBe(await written(handWritten, files));
+    expect(files.app).toBe(await written(onSystemPolicies2(handWritten), files));
     // The same app as written by hand: the writer only orders an entry's columns.
-    expect(withoutMarker(files.app)).toEqual(JSON.parse(handWritten));
+    expect(withoutMarker(files.app)).toEqual(JSON.parse(onSystemPolicies2(handWritten)));
   });
 
   it("preserves account reset through generation and printing", async () => {
@@ -143,7 +152,10 @@ export const permissions = schema.definePermissions({
 });
 `);
     const files = await generated(root);
-    expect(JSON.parse(files.app).encryption).toEqual({ allowAccountReset: true });
+    expect(JSON.parse(files.app).encryption).toEqual({
+      allowAccountReset: true,
+      systemPolicies: 2,
+    });
     await printTs({ dir: root, force: true });
     expect((await generated(root)).app).toBe(files.app);
   });
@@ -206,6 +218,7 @@ export const permissions = definePermissions({
     const files = await generated(root);
     const handWritten = JSON.stringify({
       $schema: "https://jazz.tools/schemas/jazz.app.v1.json",
+      encryption: { systemPolicies: 2 },
       tables: {
         rooms: { columns: { name: "string" } },
         messages: {
