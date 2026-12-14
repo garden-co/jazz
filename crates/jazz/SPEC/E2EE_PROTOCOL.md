@@ -4050,8 +4050,8 @@ as deep as the held lineage the chain shows, only when deeper than the
 record kept, or as deep when that record names other signing mechanisms
 or stages: a record is never replaced by a shallower one. It writes none
 while the core has not sent its stage (the client then reads under
-`accept`, provisionally), nor when the stage changed since the read took
-it. A record of another format is
+`accept`, provisionally), nor when the stages the read checked the chain
+under are not the core's when the record is written. A record of another format is
 never overwritten (§6.1). A byte fixture pins the encoding
 (`content/fixtures/held-chain-v1.json`). The held-key document is
 unchanged, and a runtime that loads only held-key and floor documents never

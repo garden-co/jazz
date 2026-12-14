@@ -1342,3 +1342,118 @@ fn a_record_from_another_stage_is_replayed_in_full_and_recorded_again() {
         ));
     });
 }
+
+/// Contract: a chain is recorded only under the stages the core holds when
+/// the record is written, compared with those its own read checked it
+/// under (§2.13, §6.2), not with whatever stage the client took last. Here
+/// the core moves to a stricter stage after bob's read, and another call
+/// takes it, before bob records the chain: no record is written, and the
+/// next acquisition replays in full under the new stage and records it.
+///
+/// ```text
+/// bob: acquire ── read under accept ── (core ──► unpublished-only, taken)
+///   ── record? no ──► acquire: full replay, recorded under unpublished-only
+/// ```
+#[test]
+fn a_chain_read_under_a_stage_the_core_has_left_is_not_recorded() {
+    within(|| {
+        let server = Rc::new(secure_authority_with(&EncryptionSettings::default(), None));
+        server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+        let (alice, bob, space) = shared_space_with(&server, &|who, store, node| {
+            Device::open_over(
+                &server,
+                who,
+                store,
+                node,
+                jazz::wire::FEATURE_ENCRYPTION_STAGE,
+            )
+        });
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert!(!has_record(&bob.store));
+
+        // Bob's store, with a hook on the first held-key save, which falls
+        // between the chain's read and its record.
+        type Slot = Rc<std::cell::RefCell<Option<(Rc<Db>, Rc<E2eeClient>)>>>;
+        let slot: Slot = Rc::default();
+        let armed = Rc::new(std::cell::Cell::new(false));
+        let hooked = {
+            let (slot, armed, server) = (slot.clone(), armed.clone(), server.clone());
+            jazz_e2ee_client::testing::StoreWithSaveHook::new(
+                bob.store.clone(),
+                move |_scope, doc, _bytes, _expected| {
+                    let fire = doc.starts_with("held-") && armed.replace(false);
+                    let (slot, server) = (slot.clone(), server.clone());
+                    Box::pin(async move {
+                        if fire {
+                            let (db, client) = slot.borrow().clone().unwrap();
+                            let cut = server.accepted_through();
+                            server.set_encryption_stage(
+                                jazz::db::EncryptionStage::UnpublishedOnly { from: cut },
+                            );
+                            for _ in 0..10 {
+                                db.tick().await.unwrap();
+                                server.tick().await.unwrap();
+                            }
+                            db.tick().await.unwrap();
+                            assert!(matches!(
+                                db.encryption_stage(),
+                                Some(jazz::db::EncryptionStage::UnpublishedOnly { .. })
+                            ));
+                            // Another call takes the new stage.
+                            let _ = client.may_write_under_stage(&db);
+                        }
+                        Ok(())
+                    })
+                },
+            )
+        };
+        let settings = EncryptionSettings::default();
+        let client = Rc::new(
+            block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+                store: Rc::new(hooked),
+                declarations: declarations_with(settings.clone()),
+                account_id: account_id(bob.who),
+                registry: Registry::builtin(),
+                random: Box::new(OsRandom),
+                device_account: None,
+            }))
+            .unwrap(),
+        );
+        let (db, _link, _) = session_with_features(
+            &client,
+            &server,
+            bob.who,
+            &settings,
+            5,
+            None,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        );
+        let db = Rc::new(db);
+        *slot.borrow_mut() = Some((db.clone(), client.clone()));
+        let status = drive(&server, &[&db], client.ensure_account(&db));
+        assert_eq!(status.unwrap(), jazz_e2ee_client::AccountStatus::Active);
+        let address = bob.address(space);
+        client.take_chain_read_counts();
+
+        armed.set(true);
+        pump(&server, &db);
+        let acquired = drive(&server, &[&db], client.acquire(&db, &address));
+        assert_eq!(acquired.unwrap(), SpaceKeyState::Held);
+        assert!(!armed.get(), "the hook ran");
+        let read = client.take_chain_read_counts();
+        assert_eq!((read.replayed, read.records_written), (1, 0), "{read:?}");
+        assert!(!has_record(&bob.store));
+
+        pump(&server, &db);
+        let acquired = drive(&server, &[&db], client.acquire(&db, &address));
+        assert_eq!(acquired.unwrap(), SpaceKeyState::Held);
+        let read = client.take_chain_read_counts();
+        assert_eq!((read.replayed, read.records_written), (1, 1), "{read:?}");
+        let (_, _, recorded) = bob.record();
+        assert!(matches!(
+            HeldChainRecord::decode(&recorded).unwrap().stage.current,
+            jazz_e2ee::protocol::post_quantum::ClassicalKeys::UnpublishedOnly { .. }
+        ));
+    });
+}

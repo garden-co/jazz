@@ -536,6 +536,11 @@ impl SpaceChain {
         &self.scope.address
     }
 
+    /// The stages the accounts were replayed under (§2.13).
+    pub fn stage(&self) -> &StageHistory {
+        &self.source.stage
+    }
+
     /// The cut of the read this chain was replayed from.
     pub fn through(&self) -> Position {
         self.source.through
