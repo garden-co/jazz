@@ -293,6 +293,8 @@ impl<C: SqlConnection> Storage<C> {
     pub fn prepare(&self, sql: &str, cache: bool) -> SqlResult<Statement<'_, C>> {
         #[cfg(any(test, feature = "testing"))]
         crate::values::refuse_deferred_tables(self.key, sql);
+        #[cfg(any(test, feature = "testing"))]
+        crate::db::note_statement_for_test(sql);
         self.provider.prepare(sql, cache)
     }
 
