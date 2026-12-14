@@ -1,4 +1,4 @@
-import { signChallenge } from "../local-first-auth/index.js";
+import { signLinkChallenge } from "../runtime/local-first-sign-in.js";
 import { parseAuthSecret } from "../runtime/auth-secret-codec.js";
 import {
   AccountAuthError,
@@ -481,6 +481,9 @@ export function createAccountManagerWithRuntime(options: {
         const audience =
           material.founding ??
           (material.auth ? parseJwtPayload(await tokenFor(material.auth))?.aud : undefined);
+        // A guest that signs in with its published post-quantum key proves
+        // itself with it, so the stage the core applies lets it link.
+        const signInToken = material.auth ? await tokenFor(material.auth) : undefined;
         const linked = await backendAccount(async () => {
           const challenge = await requestBackendLinkChallenge(registry, backendFetch);
           if (credentials.get(account) !== material)
@@ -488,7 +491,7 @@ export function createAccountManagerWithRuntime(options: {
           return requestBackendSignIn(registry, backendFetch, {
             link: {
               challenge,
-              proof: signChallenge(secret, challenge),
+              proof: signLinkChallenge(secret, challenge, signInToken),
               ...(typeof audience === "string" ? { audience } : {}),
             },
           }).catch((error: unknown) => {

@@ -336,6 +336,50 @@ fn staging_many_unchecked_inserts_copies_nothing_per_stage() {
     assert_eq!(titles(&db).len(), N);
 }
 
+/// Each staged insert adds its row to the batch's fresh-insert set, which
+/// the next stage's check (`InsertedByThisTransaction`) reads. The check
+/// shares that set with the batch; merging the write's own insert into it
+/// would copy the whole set on every stage, so N inserts would cost O(N²).
+/// The backend's own writes are checked by no policy, so nothing reads the
+/// set at all.
+#[test]
+fn staging_many_unchecked_inserts_copies_no_inserted_set() {
+    let db = authority();
+    let tx = &OpenTransactionId::new().to_string();
+    db.begin_transaction(tx, "mergeable", None, None).unwrap();
+    const N: usize = 200;
+    for n in 0..N {
+        db.insert_in_transaction(tx, "notes", &title(&format!("note {n}")), &none())
+            .unwrap();
+    }
+    assert_eq!(db.db.inserted_copies_for_test(), 0);
+    assert!(db.commit_transaction(tx, None).unwrap().rejected.is_none());
+    assert_eq!(titles(&db).len(), N);
+}
+
+/// The same for a session's inserts, which each stage checks against the
+/// batch's earlier writes: the check reads the batch's fresh-insert set and
+/// its own write's inserts side by side, so neither is copied.
+#[test]
+fn staging_many_checked_inserts_copies_no_inserted_set() {
+    let db = authority();
+    let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice_bytes = alice.canonical();
+    let tx = &OpenTransactionId::new().to_string();
+    db.begin_transaction(tx, "mergeable", Some(alice_bytes.as_bytes()), None)
+        .unwrap();
+    const N: usize = 200;
+    for n in 0..N {
+        db.set_identity_claims(alice_bytes.as_bytes(), json!({ "role": "member" }))
+            .unwrap();
+        db.insert_in_transaction(tx, "notes", &title(&format!("note {n}")), &none())
+            .unwrap();
+    }
+    assert_eq!(db.db.inserted_copies_for_test(), 0);
+    assert!(db.commit_transaction(tx, None).unwrap().rejected.is_none());
+    assert_eq!(titles(&db).len(), N);
+}
+
 #[test]
 fn a_staged_write_refused_for_its_rows_state_rejects_the_commit() {
     let db = open(0xa2);
@@ -505,6 +549,116 @@ fn two_bindings_sync_over_frames_the_host_carries() {
     let mut upstream = upstream;
     assert!(upstream.close());
     assert!(!upstream.close());
+}
+
+/// Whether a task's waker was woken.
+#[derive(Default)]
+struct Woken(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A host keeps a parked wait until it settles (Node's promise queue,
+/// the browser's executor). Closing the runtime settles every wait still
+/// parked: it fails "database is closed", its task is woken to see that,
+/// and it lets go of the database. So the closed database is dropped
+/// with its last handle, not with the host's queue at thread exit.
+///
+/// ```
+/// alice ──insert──► wait global ──► parked (no upstream)
+/// alice ──close──► wait woken, fails "database is closed" ──► database dropped
+/// ```
+///
+/// The last check is white-box (a `Weak` on the database): that a closed
+/// database is released is not visible through the binding, and it is
+/// what keeps a host's queue from dropping it at thread exit (jazz#6598).
+#[test]
+fn closing_a_runtime_rejects_its_parked_waits_and_lets_go_of_the_database() {
+    let alice = open(0xa1);
+    let write = alice.insert("notes", &title("offline"), &none()).unwrap();
+    let mut parked = alice.wait_for(write.seq, "global").unwrap();
+    let woken = std::sync::Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    let mut context = Context::from_waker(&waker);
+    assert!(parked.as_mut().poll(&mut context).is_pending());
+
+    let db = Rc::downgrade(&alice.db);
+    block_on(alice.close()).unwrap();
+    assert!(
+        woken.0.load(std::sync::atomic::Ordering::SeqCst),
+        "close wakes the parked wait"
+    );
+    match parked.as_mut().poll(&mut context) {
+        Poll::Ready(Err(HostError::Engine(error))) => {
+            assert_eq!(error.code, ErrorCode::Closed, "{error}");
+            assert!(error.to_string().contains("database is closed"), "{error}");
+        }
+        other => panic!("expected the closed database's error, got {other:?}"),
+    }
+    // A wait asked for after the close fails at its first poll.
+    let mut late = alice.wait_for(write.seq, "global").unwrap();
+    assert!(matches!(
+        late.as_mut().poll(&mut context),
+        Poll::Ready(Err(HostError::Engine(_)))
+    ));
+    drop(late);
+
+    // The host still holds the settled wait; the database goes anyway.
+    drop(alice);
+    assert!(
+        db.upgrade().is_none(),
+        "a settled wait keeps the closed database alive"
+    );
+    drop(parked);
+}
+
+/// A binding's database dropped by a thread-local destructor at thread
+/// exit, after the thread's other thread-locals are gone (a host's promise
+/// queue initialized before the database first used them is torn down
+/// after them). Dropping it touches no destroyed thread-local: the
+/// process exits normally instead of aborting. Run in a child process,
+/// since a panic in a thread-local destructor aborts. White-box (a
+/// thread-local holding alice's binding stands in for the host's queue):
+/// the destructor order a host's queue meets at exit has no public API.
+#[test]
+fn a_database_dropped_at_thread_exit_after_other_thread_locals_does_not_abort() {
+    const CHILD: &str = "JAZZ_TEST_DROP_AT_THREAD_EXIT";
+    if std::env::var_os(CHILD).is_some() {
+        thread_local! {
+            static HOST_QUEUE: std::cell::RefCell<Vec<Binding>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        std::thread::spawn(|| {
+            // First on this thread: its destructor runs last.
+            HOST_QUEUE.with(|queue| queue.borrow_mut().clear());
+            let alice = open(0xa1);
+            alice.insert("notes", &title("x"), &none()).unwrap();
+            assert_eq!(titles(&alice), ["x"]);
+            HOST_QUEUE.with(|queue| queue.borrow_mut().push(alice));
+        })
+        .join()
+        .unwrap();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "binding_host::a_database_dropped_at_thread_exit_after_other_thread_locals_does_not_abort",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the child aborted: {stderr}");
+    assert!(!stderr.contains("Thread Local Storage"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the child ran the test"
+    );
 }
 
 #[test]
@@ -871,6 +1025,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     use jazz::db::{FrameJoiner, Image, SyncCell, SyncMessage, encode_frames};
     let image = |n: u8| Image {
         written: None,
+        floor: None,
+        purged: false,
         table: "todos".into(),
         id: [n; 16],
         key: Vec::new(),
@@ -883,6 +1039,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let frames = encode_frames(SyncMessage::Rows {
         images: images.clone(),
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     })
     .unwrap();
     assert!(frames.len() > 1);
@@ -907,6 +1065,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let small = SyncMessage::Rows {
         images: vec![image(1)],
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     };
     assert_eq!(
         encode_frames(small.clone()).unwrap(),
@@ -2273,4 +2433,26 @@ fn a_link_without_features_refuses_a_serializable_branch_read() {
             .contains("not supported yet by this server"),
         "{error}"
     );
+}
+
+/// A host-carried link whose host never reported its features
+/// ([`Link::set_features`]) does not read as an upstream that predates the
+/// encryption stage: after its `Welcome` the store still cannot tell
+/// (`None`), so neither a client nor a relay acts as if told `accept`.
+/// Once the host reports them, the store can tell either way.
+#[test]
+fn a_link_whose_host_never_reported_its_features_does_not_read_as_older() {
+    let server = authority();
+    let client = open(0xa1);
+    let upstream = client.connect_upstream();
+    let subscriber = server
+        .accept_subscriber(client.author(), Default::default())
+        .unwrap();
+    pump(&[(&upstream, &subscriber)]);
+    assert_eq!(client.db.upstream_sends_encryption_stage(), None);
+
+    upstream.set_features(jazz::wire::FEATURE_NONE);
+    assert_eq!(client.db.upstream_sends_encryption_stage(), Some(false));
+    upstream.set_features(jazz::wire::current_wire_features());
+    assert_eq!(client.db.upstream_sends_encryption_stage(), Some(true));
 }

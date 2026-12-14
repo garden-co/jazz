@@ -849,6 +849,32 @@ fn by_rank() -> Query {
     Query::from("todos").order_by("rank", OrderDirection::Asc)
 }
 
+/// Alice resumes her synced page between two branch copies of the same task.
+#[test]
+fn a_synced_cursor_distinguishes_branch_copies() {
+    let (server, client, _) = connected();
+    let id = RowUuid::from_bytes([7; 16]);
+    put(&server, &branch(1), 7, "main", 10);
+    put(&server, &branch(2), 7, "draft", 10);
+    put(&server, &branch(3), 7, "review", 10);
+    let query = by_rank().limit(2);
+    let cursor = BTreeMap::from([
+        ("id".into(), Value::Uuid(id.0)),
+        ("rank".into(), Value::I32(10)),
+        (
+            "branch_id".into(),
+            Value::Uuid(uuid::Uuid::from_bytes([1; 16])),
+        ),
+    ]);
+    let page = client.prepare_query(&query.clone().after(cursor)).unwrap();
+    let _stream = block_on(client.subscribe(&page, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        titles(&client, &Query::from("todos"), ReadOpts::default()),
+        ["draft", "review"]
+    );
+}
+
 /// The draft moves x to an owner Alice may not read: in her draft view x
 /// is hidden (not main's x, which the draft overrides), while her main
 /// view keeps main's x. The draft's version reaching her again, by a

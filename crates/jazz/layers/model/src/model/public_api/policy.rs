@@ -196,6 +196,20 @@ pub enum PolicyExpr {
     /// policy, a single write, outside an `Exists`) it is false.
     InsertedByThisTransaction,
 
+    /// This table's own read policy (`hasCurrentAccess()`), evaluated as
+    /// the expression it stands in is (over current state, or at a
+    /// version's span inside [`PolicyExpr::AtVersion`]). Valid only in a
+    /// history rule ([`super::types::HistoryPolicy::Rule`], SPEC 7.6).
+    SelfRead,
+
+    /// `expr` evaluated for a version at an end of the span it was current
+    /// over (SPEC 7.6, 19.9): its own position, the last position before
+    /// the version that superseded it, or now while it is current.
+    /// `AtVersion(SelfRead)` is `hasHistoricalAccess()`. Valid only in a
+    /// history rule, and never nested (no [`PolicyExpr::AtVersion`] or
+    /// [`PolicyExpr::SelfRead`] inside it but the latter alone).
+    AtVersion(#[serde(with = "expr_payload")] Box<PolicyExpr>),
+
     /// Logical AND of multiple expressions.
     And(#[serde(with = "exprs_payload")] Vec<PolicyExpr>),
 
@@ -252,16 +266,16 @@ one_field_payload!(exprs_payload, exprs: Vec<PolicyExpr>);
 one_field_payload!(expr_payload, expr: Box<PolicyExpr>);
 
 /// `session.authMode` for a device account.
-pub const DEVICE_ACCOUNT_AUTH_MODE: &str = "device-account";
+const DEVICE_ACCOUNT_AUTH_MODE: &str = "device-account";
 
 /// What `session.authMode` was for device accounts before they were renamed
 /// from local-first auth. No session has it any more, so a policy comparing
 /// with it is refused instead of silently never matching (which would turn a
 /// guard like `session.authMode != 'local-first'` into an allow).
-pub const REMOVED_LOCAL_FIRST_AUTH_MODE: &str = "local-first";
+const REMOVED_LOCAL_FIRST_AUTH_MODE: &str = "local-first";
 
 /// Whether `path` is `session.authMode` (or its `auth_mode` spelling).
-pub fn is_auth_mode_session_path(path: &[String]) -> bool {
+fn is_auth_mode_session_path(path: &[String]) -> bool {
     matches!(path, [segment] if segment == "authMode" || segment == "auth_mode")
 }
 
@@ -385,7 +399,7 @@ impl PolicyExpr {
 
     /// The refusal for a policy that compares `session.authMode` with the
     /// removed `"local-first"` value anywhere in it, if it does.
-    pub fn removed_auth_mode_error(&self) -> Option<String> {
+    pub(crate) fn removed_auth_mode_error(&self) -> Option<String> {
         match self {
             PolicyExpr::SessionCmp { path, value, .. }
             | PolicyExpr::SessionContains { path, value } => removed_auth_mode_literal(path, value),
@@ -395,7 +409,7 @@ impl PolicyExpr {
             PolicyExpr::And(exprs) | PolicyExpr::Or(exprs) => {
                 exprs.iter().find_map(PolicyExpr::removed_auth_mode_error)
             }
-            PolicyExpr::Not(expr) => expr.removed_auth_mode_error(),
+            PolicyExpr::Not(expr) | PolicyExpr::AtVersion(expr) => expr.removed_auth_mode_error(),
             PolicyExpr::Exists { condition, .. } => condition.removed_auth_mode_error(),
             // Relation predicates compare a column with a session value,
             // never a session value with a literal.
@@ -412,6 +426,7 @@ impl PolicyExpr {
             | PolicyExpr::InheritsReferencing { .. }
             | PolicyExpr::InheritsFrom { .. }
             | PolicyExpr::InsertedByThisTransaction
+            | PolicyExpr::SelfRead
             | PolicyExpr::True
             | PolicyExpr::False => None,
         }
@@ -743,7 +758,7 @@ mod tests {
                  `SessionIsNull`, `IsNotNull`, `SessionIsNotNull`, `Contains`, \
                  `SessionContains`, `In`, `InList`, `SessionInList`, `Exists`, `ExistsRel`, \
                  `Inherits`, `InheritsReferencing`, `InheritsFrom`, `InsertedByThisTransaction`, \
-                 `And`, `Or`, `Not`, `True`, `False` at line 1 column 14",
+                 `SelfRead`, `AtVersion`, `And`, `Or`, `Not`, `True`, `False` at line 1 column 14",
             ),
         ] {
             let actual = serde_json::from_str::<PolicyExpr>(input)

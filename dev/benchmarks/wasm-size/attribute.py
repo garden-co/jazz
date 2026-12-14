@@ -16,7 +16,6 @@ import sys
 
 WORKSPACE_CRATES = (
     "jazz",
-    "jazz_compression",
     "jazz_db",
     "jazz_model",
     "jazz_protocol",

@@ -73,7 +73,7 @@ export function correctnessArtifactProducerManifest(root) {
   return join(correctnessArtifactStore(root), "producer-manifest.json");
 }
 
-export function checkoutRevision(root) {
+function checkoutRevision(root) {
   try {
     const revision = checkedOutCommit(root);
     if (!shaPattern.test(revision)) throw new Error("not a full commit SHA");
@@ -187,7 +187,7 @@ export function verifyCorrectnessArtifactProducer(rootInput) {
 }
 
 /** Verify the immutable producer receipt and selected bytes, without re-admitting source. */
-export function verifyCorrectnessArtifactSnapshot(rootInput) {
+function verifyCorrectnessArtifactSnapshot(rootInput) {
   const root = resolve(rootInput);
   const manifestPath = correctnessArtifactProducerManifest(root);
   const manifest = parseManifest(manifestPath);

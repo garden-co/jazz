@@ -217,13 +217,6 @@ const typescriptPartitions = Object.freeze({
       "--target",
       "wasm32-unknown-unknown",
     ]),
-    // The WASM module and Node binding this partition produced link no
-    // lattice or SHA-3 code (the SLH-DSA dependency carries SHAKE variants
-    // that no build may use).
-    command("no lattice or SHA-3 symbols", "node", [
-      "dev/gates/check-no-lattice-sha3-symbols.mjs",
-      "--correctness-artifacts",
-    ]),
   ]),
 });
 
@@ -418,6 +411,14 @@ export const ciPartitions = Object.freeze({
       "-lc",
       "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --lib --test slh_dsa",
     ]),
+    command("jazz-e2ee X-Wing vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test xwing",
+    ]),
+    command("jazz-e2ee composite signature vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test composite_signature",
+    ]),
     // Run jazz-core's integration tests without the client encryption hooks,
     // which the workspace run above unifies on through its binding crates.
     command("jazz-core integration tests without e2ee-client", "node", [
@@ -512,8 +513,7 @@ export const ciPartitions = Object.freeze({
   ]),
   // The whole suite on native SQLite with Cloudflare Durable Object SQLite's
   // limits (100 bound parameters, 100 KB statements, expression depth 100,
-  // ...), so SQL that would fail there fails here. See
-  // dev/durable-objects/README.md.
+  // ...), so SQL that would fail there fails here.
   // This is `cargo test --workspace` in two commands. Nextest builds the
   // same targets and runs the unit, integration, bin and example tests, but
   // runs test binaries in parallel where cargo test ran them one after
@@ -561,10 +561,6 @@ export const ciPartitions = Object.freeze({
     command("Jazz Swift package, StagePlan Swift example and docs Swift snippets", "bash", [
       "dev/gates/jazz-swift.sh",
     ]),
-    // The native libraries link no lattice or SHA-3 code: jazz-ffi's (which
-    // jazz-kotlin and the Swift package load, built above) and the React
-    // Native relay linked as an app links it.
-    command("no lattice or SHA-3 native symbols", "bash", ["dev/gates/native-crypto-symbols.sh"]),
   ]),
   // Every crate release-publish.yml publishes packages and builds from its
   // .crate against the others, as crates.io will see them.

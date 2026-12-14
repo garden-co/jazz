@@ -75,3 +75,13 @@ export class Utf8Decoder {
     return output.join("");
   }
 }
+
+export function compareUtf8([left]: [string, unknown], [right]: [string, unknown]): number {
+  const leftBytes = new TextEncoder().encode(left);
+  const rightBytes = new TextEncoder().encode(right);
+  for (let index = 0; index < Math.min(leftBytes.length, rightBytes.length); index += 1) {
+    const difference = leftBytes[index]! - rightBytes[index]!;
+    if (difference !== 0) return difference;
+  }
+  return leftBytes.length - rightBytes.length;
+}

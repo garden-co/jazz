@@ -6,7 +6,6 @@
 //! in-process `JazzServer`.
 #![cfg(feature = "e2ee-client")]
 
-#[allow(dead_code)]
 #[path = "bindings/encrypted.rs"]
 mod bindings;
 #[path = "relay/encrypted_app.rs"]

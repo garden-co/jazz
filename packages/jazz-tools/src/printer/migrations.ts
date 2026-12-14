@@ -30,12 +30,12 @@ export interface PrintedMigrations {
   unsupported: Unsupported[];
 }
 
-export function shortHash(hash: string): string {
+function shortHash(hash: string): string {
   return hash.slice(0, 12);
 }
 
 /** `20261104T192647`, as `migrations create` names files. */
-export function stamp(date: Date): string {
+function stamp(date: Date): string {
   return date
     .toISOString()
     .replace(/[-:]/g, "")

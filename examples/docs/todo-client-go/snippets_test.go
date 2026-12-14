@@ -93,6 +93,19 @@ func ReadOpenTodosByTitle(ctx context.Context, db *jazz.DB) ([]jazzapp.Todo, err
 
 // #endregion reading-sorting-go
 
+// #region reading-cursor-pagination-go
+func ReadNextTodoPage(ctx context.Context, db *jazz.DB) ([]jazzapp.Todo, error) {
+	page := jazzapp.Todos.Query().OrderBy(jazzapp.Todos.Title.Asc()).Limit(20)
+	firstPage, err := page.All(ctx, db)
+	if err != nil || len(firstPage) == 0 {
+		return nil, err
+	}
+	lastRow := firstPage[len(firstPage)-1]
+	return page.After(lastRow).All(ctx, db)
+}
+
+// #endregion reading-cursor-pagination-go
+
 // #region reading-pagination-go
 func ReadTodoPage(ctx context.Context, db *jazz.DB, page, pageSize int) ([]jazzapp.Todo, error) {
 	// Pages count from 1.

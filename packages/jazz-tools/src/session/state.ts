@@ -42,7 +42,7 @@ function stillUsable(client: unknown, cause: unknown): boolean {
   if (usable !== undefined) return usable;
   return cause instanceof GracefulShutdownSyncError || cause instanceof SharedClientShutdownError;
 }
-export type SessionCoreOperation =
+type SessionCoreOperation =
   | "createLocalFirst"
   | "restoreLocalFirst"
   | "reopenLocalFirst"
@@ -59,7 +59,7 @@ export interface SessionCoreSnapshot<Client> {
   /** Whether recovery repeats an uncommitted action or only reopens the selected account. */
   readonly recovery?: "action" | "session";
 }
-export interface SessionCoreActions {
+interface SessionCoreActions {
   createLocalFirst(): Promise<void>;
   restoreLocalFirst(secret: string): Promise<void>;
   /**

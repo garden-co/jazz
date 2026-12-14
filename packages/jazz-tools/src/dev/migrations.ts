@@ -1,6 +1,6 @@
 import { appendsEnumVariants } from "../encryption/sealed-enum.js";
 import { hasSystemTables, SYSTEM_PREFIX } from "../encryption/table-names.js";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { structuralBigInt } from "../runtime/structural-values.js";
 import {
@@ -16,6 +16,7 @@ import {
   type ReadableTable,
 } from "../schema-dsl/readable-app.js";
 import { compileApp } from "./codegen-napi.js";
+import { publishMigrationFiles } from "./migration-publication.js";
 
 /** The jazz-napi functions this module calls, on schemas in the engine's JSON form (`{ "tables": … }`). */
 async function jazzNapi(): Promise<{
@@ -1268,14 +1269,20 @@ export async function createMigration(options: {
     timestamp = createTimestamp(new Date(timestampDate(latestTimestamp).getTime() + 1000));
   const toShort = shortSchemaHash(current.hash);
   const snapshotFile = `${timestamp}-${toShort}.json`;
-  const writeSnapshot = async () => {
-    await mkdir(join(migrationsDir, "snapshots"), { recursive: true });
-    await writeFile(join(migrationsDir, "snapshots", snapshotFile), snapshotText(current.schema));
+  const writeSnapshot = async (migration?: { file: string; stub: string }) => {
+    const snapshotsDir = join(migrationsDir, "snapshots");
+    const companions: { path: string; text: string }[] = [];
     if (Object.keys(currentEntries).length > 0)
-      await writeFile(
-        join(migrationsDir, "snapshots", entriesFile(snapshotFile)),
-        encryptionEntriesText(currentEntries),
-      );
+      companions.push({
+        path: join(snapshotsDir, entriesFile(snapshotFile)),
+        text: encryptionEntriesText(currentEntries),
+      });
+    if (migration)
+      companions.push({ path: join(migrationsDir, migration.file), text: migration.stub });
+    await publishMigrationFiles(companions, {
+      path: join(snapshotsDir, snapshotFile),
+      text: snapshotText(current.schema),
+    });
     return `snapshots/${snapshotFile}`;
   };
 
@@ -1329,9 +1336,7 @@ export async function createMigration(options: {
     },
     diff ?? (await migrationDiff(baseline.schema, current.schema)),
   );
-  await mkdir(migrationsDir, { recursive: true });
-  await writeFile(join(migrationsDir, file), stub);
-  const snapshot = await writeSnapshot();
+  const snapshot = await writeSnapshot({ file, stub });
   return {
     changed: true,
     migrationRequired: true,

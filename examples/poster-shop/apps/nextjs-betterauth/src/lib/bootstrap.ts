@@ -5,8 +5,8 @@ import { demoPoster } from "@/src/lib/demo-poster";
 import { authorForSession } from "@/src/lib/identity";
 import { withBoundedConflictRetry } from "@/src/lib/retry";
 
-export const POSTER_WIDTH = 1080;
-export const POSTER_HEIGHT = 1350;
+const POSTER_WIDTH = 1080;
+const POSTER_HEIGHT = 1350;
 
 // Concurrent first opens for one account in this process share one run; the
 // serializable transaction below covers races across processes.

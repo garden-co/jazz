@@ -417,6 +417,40 @@ describe("encryption on the browser-style client, end to end", () => {
     expect(rows[0]!.title).toBe("kept");
   }, 120_000);
 
+  it("a device and its recovery key publish post-quantum keys, and a restore on a new device publishes too", async () => {
+    const host = await serve();
+    const { first, project } = await firstDevice(host, "alice");
+    const phrase = first.db.encryption.recovery.create();
+    await first.db.encryption.recovery.register(phrase);
+    // The recovery key's post-quantum keys go in after its registration.
+    await until(async () => {
+      const [root] = await first.db.encryption.recovery.list();
+      return root?.postQuantum === true ? true : undefined;
+    }, "the recovery key to publish");
+    await until(async () => {
+      const counts = await host.jazz.encryption.keyCounts();
+      return counts.total === 1 && counts.published === 1 ? true : undefined;
+    }, "the first device to publish");
+
+    // Every device is gone; the phrase approves a new one, which publishes.
+    await first.session.close();
+    const fresh = await client(host, "alice");
+    expect(await fresh.db.encryption.ready({ timeoutMs: 30_000 })).toBe("awaiting-approval");
+    expect(await fresh.db.encryption.recovery.restore(phrase)).toBe("active");
+    expect(await fresh.db.encryption.recovery.list()).toEqual([
+      expect.objectContaining({ postQuantum: true }),
+    ]);
+    await until(async () => {
+      const counts = await host.jazz.encryption.keyCounts();
+      return counts.published >= 1 && counts.unpublished === 0 ? true : undefined;
+    }, "the restored device to publish");
+    const rows = await until(async () => {
+      const found = await fresh.db.all(app.tasks.where({ projectId: project }), { tier: "remote" });
+      return found.length > 0 ? found : undefined;
+    }, "the restored device to read");
+    expect(rows[0]!.title).toBe("kept");
+  }, 120_000);
+
   it("two tabs of one device share one identity and one state, and both read and write", async () => {
     const host = await serve();
     const privateStore = memoryPrivateStore();

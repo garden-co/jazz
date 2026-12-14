@@ -9,7 +9,7 @@ import { ANONYMOUS_JWT_ISSUER, LOCAL_FIRST_JWT_ISSUER } from "../runtime/client-
 import type { Session } from "../runtime/context.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { loadTestPermissions, type TestPermissionsFile } from "./test-app.js";
-import { deployApp } from "../dev/catalogue.js";
+import { deploy as deployApp } from "../dev/catalogue.js";
 import { startLocalJazzServer, type LocalJazzServerHandle } from "../dev/dev-server.js";
 
 // Node's engine, by direct reference (see node-native.ts).

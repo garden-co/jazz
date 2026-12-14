@@ -388,6 +388,7 @@ fn the_merge_table_reads_as_its_target_row_and_is_closed_to_writes() {
             insert: OperationPolicy::with_check(PolicyExpr::False),
             update: OperationPolicy::using_and_check(PolicyExpr::False, PolicyExpr::False),
             delete: OperationPolicy::using(PolicyExpr::False),
+            ..TablePolicies::default()
         }
     );
 }

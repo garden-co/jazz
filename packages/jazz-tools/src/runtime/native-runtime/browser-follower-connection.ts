@@ -1,4 +1,4 @@
-import type { AuthFailureReason } from "../auth-state.js";
+import { authFailureReasonOf } from "../auth-state.js";
 import type {
   BrowserFollowerConnection,
   BrowserFollowerConnectionContext,
@@ -579,7 +579,7 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
       // A connection's first fate also clears what a previous connection's
       // worker refused, if this one's no longer does.
       if (fate.authFailure !== null) {
-        const reason = fate.authFailure as AuthFailureReason;
+        const reason = authFailureReasonOf(fate.authFailure, fate.authFailureMessage);
         // The server's own words, where the worker had them.
         if (fate.authFailureMessage) this.callbacks.onAuthFailure(reason, fate.authFailureMessage);
         else this.callbacks.onAuthFailure(reason);

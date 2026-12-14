@@ -302,6 +302,39 @@ describe("createMigration", () => {
       '{"format":1,"tables":{}}',
     );
   });
+
+  it("does not advance the baseline without its declarations", async () => {
+    const migrationsDir = join(await tempDir(), "migrations");
+    const snapshotsDir = join(migrationsDir, "snapshots");
+    const now = new Date(Date.UTC(2026, 10, 16, 4, 0, 0));
+    const encrypted = s.defineSchema({
+      notes: s.table({ title: s.string().encrypted() }, {}, { space: "id" }),
+    });
+    const currentTables = tablesOf(encrypted);
+    const { hash } = await snapshotFromVersion(currentTables);
+    const stem = `20261116T040000-${hash.slice(0, 12)}`;
+    const sidecar = join(snapshotsDir, `${stem}.encryption.json`);
+    // Put a directory at the intended declarations path, so the create
+    // cannot publish this new version and must not overwrite old data.
+    await mkdir(sidecar, { recursive: true });
+    await expect(
+      createMigration({ migrationsDir, currentTables, loadModule, now }),
+    ).rejects.toThrow();
+    expect(await readdir(snapshotsDir)).toEqual([`${stem}.encryption.json`]);
+
+    await rm(sidecar, { recursive: true });
+    const retried = await createMigration({ migrationsDir, currentTables, loadModule, now });
+    expect(retried).toMatchObject({ changed: true, initial: true });
+    expect((await readdir(snapshotsDir)).sort()).toEqual([
+      `${stem}.encryption.json`,
+      `${stem}.json`,
+    ]);
+    expect(await loadMigrationHistory({ migrationsDir, currentTables, loadModule })).toMatchObject({
+      history: {},
+      migrations: [],
+      current: hash,
+    });
+  });
 });
 
 describe("schema.ts encrypted enums", () => {

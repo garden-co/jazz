@@ -145,7 +145,13 @@ describe("forReqUser for a device account", () => {
   }, 60_000);
 
   it("takes an app-id proof too, on the account sync founds for it", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     cleanups.push(() => jazz.close());
     const secret = generateSecret();
     const token = signToken(secret, { audience: jazz.appId });
@@ -158,7 +164,13 @@ describe("forReqUser for a device account", () => {
   });
 
   it("refuses a tampered, expired, foreign or missing proof", async () => {
-    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
     cleanups.push(() => jazz.close());
     const origin = "http://127.0.0.1:4000";
     const endpoint = `${origin}/jazz`;
@@ -251,6 +263,7 @@ describe("forReqUser for a device account", () => {
       store: memory(),
       authenticate,
       guestKeyAfterLink: "revoke",
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz);
@@ -351,6 +364,7 @@ describe("forReqUser for a device account", () => {
       permissions,
       store: remote({ url, appId, secret: core.adminSecret }),
       authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
     }).ready();
     cleanups.push(() => jazz.close());
     const token = signToken(generateSecret(), { audience: appId });
