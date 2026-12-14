@@ -4617,11 +4617,11 @@ impl ThreeVersions {
     }
 }
 
-/// Under a declared history rule a photo's chunks agree with its history:
-/// Bob, granted while V1 was current, pulls a superseded version's image
+/// Under every history rule a photo's chunks agree with its history: Bob,
+/// granted while V1 was current, pulls a superseded version's image
 /// exactly when `history.photos` lists that version to him. The current
-/// version (V2) is read under `read` alone. Omitted, rows still follow
-/// `hasCurrentAccess()` while chunks follow both checks, as before.
+/// version (V2) is read under `read` alone. The omitted rule is
+/// `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
 ///
 /// ```text
 /// V0 ── V1 ── grant(bob) ── V2
@@ -4629,6 +4629,7 @@ impl ThreeVersions {
 #[test]
 fn chunk_pulls_of_old_versions_follow_the_history_rule() {
     for (rule, readable) in [
+        (HistoryPolicy::Omitted, vec![1, 2]),
         (HistoryPolicy::None, vec![2]),
         (HistoryPolicy::All, vec![0, 1, 2]),
         (HistoryPolicy::Rule(PolicyExpr::SelfRead), vec![0, 1, 2]),
@@ -4647,12 +4648,6 @@ fn chunk_pulls_of_old_versions_follow_the_history_rule() {
         }
         assert_eq!(listed, readable, "rows and chunks agree under {rule:?}");
     }
-    let photo = three_versions(HistoryPolicy::Omitted);
-    assert_eq!(
-        (0..3).filter(|n| photo.pulls(*n)).collect::<Vec<_>>(),
-        [1, 2]
-    );
-    assert_eq!(photo.listed(), [0, 1, 2]);
 }
 
 /// Naming a base is not reading history (SPEC 7.6): under

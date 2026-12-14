@@ -9937,6 +9937,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if self.client().is_some()
             || request_claims
             || read.cut.is_some()
+            // A frozen base's superseded versions are gated by the history
+            // rule as things stand now, which the prior result can't replay.
+            || read.view.as_ref().is_some_and(|view| view.base_cut.is_some())
             || since > self.served_through()
             || query.flat_join.is_some()
             || query.aggregate.is_some()
