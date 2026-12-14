@@ -1023,6 +1023,7 @@ further, and may resume a replica's read across a purge, leaving it a
 cold live copy of a delivery the server deleted. That row was really
 delivered, and every E2EE decision reads only the current key version's
 deliveries, which compaction never deletes, so the copy is inert.
+
 ### 4.10 History truncation
 
 An app's backend can truncate the history of specific rows

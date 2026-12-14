@@ -475,7 +475,11 @@ fn concurrent_rotations_leave_the_current_versions_deliveries_and_every_row_read
         );
         assert_eq!(by_alice.unwrap(), 2);
         assert_eq!(by_bob.unwrap(), 2);
-        assert_eq!(versions(&server, space).len(), 3, "two rotations, in a line");
+        assert_eq!(
+            versions(&server, space).len(),
+            3,
+            "two rotations, in a line"
+        );
         alice.write(&server, space, "after both");
         for _ in 0..2 {
             for member in [&alice, &bob, &carol] {
@@ -486,7 +490,10 @@ fn concurrent_rotations_leave_the_current_versions_deliveries_and_every_row_read
         // The later rotation's author holds its version as the author;
         // the other two members hold it by a delivery.
         assert_eq!(live.last().map(BTreeSet::len), Some(2), "{live:?}");
-        assert!(live[..live.len() - 1].iter().all(BTreeSet::is_empty), "{live:?}");
+        assert!(
+            live[..live.len() - 1].iter().all(BTreeSet::is_empty),
+            "{live:?}"
+        );
 
         let every = BTreeSet::from(["under v1".to_owned(), "after both".to_owned()]);
         for member in [&alice, &bob, &carol] {
@@ -1888,7 +1895,9 @@ fn an_undecodable_successor_leaves_the_space_as_it_is() {
     within(|| {
         let mut schema = secure_schema_with(&compacting()).public_schema().clone();
         let successors = schema
-            .get_mut(&jazz::tools::public_schema::TableName::from(SPACE_SUCCESSORS))
+            .get_mut(&jazz::tools::public_schema::TableName::from(
+                SPACE_SUCCESSORS,
+            ))
             .unwrap();
         for column in &mut successors.columns.columns {
             if !matches!(column.name.as_str(), "scopeId" | "identifier") {
