@@ -33,10 +33,7 @@ use jazz::tools::deployment::{
 use jazz::tools::public_schema::{EncryptionSettings, TablePolicies};
 use jazz::tools::{Schema, SchemaHash};
 
-use crate::common;
-
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::{self, duplex_transport};
 
 const APP: &str = include_str!("fixtures/first_release/jazz.app.json");
 const PERMISSIONS: &[u8] = include_bytes!("fixtures/first_release/jazz.permissions.json");

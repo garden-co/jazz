@@ -926,6 +926,7 @@ pub fn recorded_session_with(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn session_on(
     client: &E2eeClient,
     server: &Db,
