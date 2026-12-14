@@ -2068,6 +2068,45 @@ fn failed_sync_does_not_wake_itself_to_retry_compaction() {
     });
 }
 
+/// On an app on system policies 1, a rotation that delivered to every
+/// member at once leaves nothing queued: there is no author's step to
+/// run, so it costs the next sync nothing. Version 2 queues the step (see
+/// the tests of queued author's steps).
+#[test]
+fn a_first_version_apps_rotation_queues_no_author_step() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let device = |who, node| {
+            let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+            let (db, link) = session(&client, &server, who, &settings, node, None);
+            let device = Device {
+                who,
+                client,
+                db,
+                _link: link,
+            };
+            assert_eq!(device.status(&server, &[]), AccountStatus::Active);
+            device
+        };
+        let alice = device(account(0xa1), 1);
+        let bob = device(account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(
+            alice
+                .client
+                .queued_rotation_version_for_test(&alice.address(space))
+                .unwrap(),
+            None
+        );
+    });
+}
+
 /// Contract: a client checks the app's system policies version itself, not
 /// only through the server's refusal. Alice's and Bob's clients read
 /// version 1 from the app's settings, while the authority and their own

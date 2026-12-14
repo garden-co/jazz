@@ -884,14 +884,20 @@ impl E2eeClient {
             // found it again meanwhile: that rest is the same, less the
             // members it served, and a batch of it may be in flight. A
             // rotation that delivered to every member at once is queued with
-            // no rest: the next sync runs only the author's step.
+            // no rest: the next sync runs only the author's step. An app
+            // whose system policies don't compact has no step to run, so
+            // such a rotation queues nothing.
             let mut watch = self.shared.member_watch.borrow_mut();
             let kept = watch
                 .pending_deliveries
                 .get(space)
                 .is_some_and(|queued| queued.depth >= rest.depth);
             if !kept {
-                watch.pending_deliveries.insert(space.clone(), rest.clone());
+                if rest.accounts.is_empty() && !self.compaction_allowed() {
+                    watch.pending_deliveries.remove(space);
+                } else {
+                    watch.pending_deliveries.insert(space.clone(), rest.clone());
+                }
             }
         }
         // Learn and keep the new version before returning. The mark is
@@ -1130,7 +1136,7 @@ impl E2eeClient {
     /// step, or a batch whose members were all skipped) changes nothing:
     /// what a completed step could delete is the same.
     pub(crate) fn queue_author_step(&self, space: &SpaceAddress, sent: usize) {
-        if sent == 0 {
+        if sent == 0 || !self.compaction_allowed() {
             return;
         }
         self.shared
