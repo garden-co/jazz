@@ -74,16 +74,9 @@ pub fn purge_rows_walked_for_test() -> usize {
 impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Read what this store has purged, at open and after a reset.
     pub(crate) async fn load_purged(&self) -> Result<(), Error> {
-        let exists: bool = self
-            .conn
-            .cached_row(
-                "SELECT count(*) > 0 FROM sqlite_master \
-                 WHERE type = 'table' AND name = '_jazz_purged_v1'",
-                [],
-                |r| r.get(0),
-            )
-            .await
-            .map_err(storage)?;
+        // A schema pragma, not a `sqlite_master` scan: it reads only the
+        // table's own row ([`crate::schema_objects`]).
+        let exists = crate::schema_objects::has_table(&self.conn, "_jazz_purged_v1").await?;
         let mut purged = BTreeMap::new();
         if exists {
             let mut statement = self
