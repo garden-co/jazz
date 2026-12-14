@@ -2323,7 +2323,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     const user = await authenticate(request);
     if (!user) return new Response("signed_out", { status: 401 });
     const account = await accountOf(user.userId);
-    const expiresAt = Math.floor(Date.now() / 1000) + (options.sessionTtlSeconds ?? 3600);
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    const expiresAt = sessionDeadline(now, user.expiresAt, options.sessionTtlSeconds) / 1000;
     return Response.json(
       { account, identity: identity(user.userId), claims: user.claims ?? {}, expiresAt },
       { headers: { "Cache-Control": "no-store" } },

@@ -198,6 +198,38 @@ describe("createJazz", () => {
     expect(probe.headers.get("x-jazz-stream")).toBeNull();
   }, 60_000);
 
+  it.each([
+    { name: "uses the earlier authenticate expiry", expiresIn: 300, expectedExpiryIn: 300 },
+    {
+      name: "caps a later authenticate expiry at the session TTL",
+      expiresIn: 900,
+      expectedExpiryIn: 600,
+    },
+  ])("backend sign-in $name", async ({ expiresIn, expectedExpiryIn }) => {
+    const now = Date.now();
+    const nowSeconds = Math.floor(now / 1000);
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate: () => ({ userId: "alice", expiresAt: nowSeconds + expiresIn }),
+      sessionTtlSeconds: 600,
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    cleanups.push(async () => clock.mockRestore());
+
+    const response = await jazz.handle(
+      new Request(`http://app.test/jazz/apps/${jazz.appId}/accounts/backend-sign-in`, {
+        method: "POST",
+      }),
+    );
+    expect(response?.status).toBe(200);
+    await expect(response?.json()).resolves.toMatchObject({
+      expiresAt: nowSeconds + expectedExpiryIn,
+    });
+  });
+
   // The backend reads a socket's credentials from its prelude's `auth`, and
   // forwards exactly those: a credential stated only beside an empty `auth`
   // is no credential.
