@@ -1,0 +1,59 @@
+name: React Native iOS Maven mirror
+description: >-
+  Fetch React Native's prebuilt iOS tarballs (ReactNativeDependencies,
+  ReactNativeCore, Hermes) into a verified local Maven mirror, cached per
+  React Native version, for dev/scripts/pod-install-retrying.sh to serve to
+  pod install instead of repo1.maven.org.
+
+inputs:
+  project-dir:
+    description: Directory whose node_modules resolve the app's react-native.
+    required: true
+  restore-cache:
+    description: "'false' never restores the tarballs from the Actions cache (an untrusted ref could have written it). Every tarball is checked against Maven Central's SHA-1 either way."
+    required: false
+    default: "true"
+
+outputs:
+  dir:
+    description: The mirror directory to pass to pod-install-retrying.sh.
+    value: ${{ steps.version.outputs.dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve the React Native version
+      id: version
+      shell: bash
+      working-directory: ${{ inputs.project-dir }}
+      run: |
+        version=$(node -p 'require(require.resolve("react-native/package.json", { paths: [process.cwd()] })).version')
+        echo "React Native ${version}"
+        echo "version=${version}" >> "${GITHUB_OUTPUT}"
+        echo "dir=${RUNNER_TEMP}/rn-maven-mirror" >> "${GITHUB_OUTPUT}"
+
+    # The tarballs are immutable per version: no restore keys.
+    - name: Restore React Native's iOS tarballs
+      id: cache
+      if: inputs.restore-cache == 'true'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.version.outputs.dir }}
+        key: rn-ios-maven-mirror-v1-${{ steps.version.outputs.version }}
+
+    - name: Fetch and verify React Native's iOS tarballs
+      shell: bash
+      run: '"${GITHUB_WORKSPACE}/dev/scripts/rn-ios-maven-mirror.sh" "${MIRROR_DIR}" "${RN_VERSION}"'
+      env:
+        MIRROR_DIR: ${{ steps.version.outputs.dir }}
+        RN_VERSION: ${{ steps.version.outputs.version }}
+
+    # Saved right away, so a later failure (pod install, the build) still
+    # leaves the next run a warm cache. Concurrent cold jobs converge: the
+    # second save finds the key taken.
+    - name: Save React Native's iOS tarballs
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.version.outputs.dir }}
+        key: rn-ios-maven-mirror-v1-${{ steps.version.outputs.version }}

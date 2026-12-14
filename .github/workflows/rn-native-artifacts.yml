@@ -184,8 +184,13 @@ jobs:
         run: JAZZ_NATIVE_RELAY_SOURCE_REVISION="$(git rev-parse HEAD)" JAZZ_NATIVE_RELAY_CARGO_NDK_VERSION="${JAZZ_RN_CARGO_NDK_VERSION}" node dev/artifacts/rn-packages.mjs stage ios
       - name: Generate the Expo iOS host with the staged relay package
         run: pnpm --filter todo-client-localfirst-expo verify:expo:ios
+      - name: Fetch React Native's iOS tarballs
+        id: rn-maven-mirror
+        uses: ./.github/actions/rn-ios-maven-mirror
+        with:
+          project-dir: examples/todo-client-localfirst-expo
       - name: Install the staged native pod
-        run: pod install
+        run: ../../../dev/scripts/pod-install-retrying.sh "${{ steps.rn-maven-mirror.outputs.dir }}"
         working-directory: examples/todo-client-localfirst-expo/ios
       - name: Link the relay through an iOS simulator app
         run: |
