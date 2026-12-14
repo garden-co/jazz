@@ -6283,6 +6283,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?
             .iter()
         {
+            if self.unheld_tombstone(table, found, floor, follow) {
+                continue;
+            }
             let row = RowUuid::from_bytes(found.id);
             // Just read, nothing written since: an existing row.
             let can = readable_existing(
@@ -6324,11 +6327,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if ship {
                 follow.out.push(found.clone());
             }
-            if !nested.is_empty() {
+            // A deleted row supports nothing: the walk stops at it.
+            if !nested.is_empty() && !found.deleted {
                 Box::pin(self.follow_support(nested, found, below, follow)).await?;
             }
         }
         Ok(())
+    }
+
+    /// Whether `found` is a tombstone the client cannot hold: a deleted
+    /// row supports nothing, so its tombstone ships only to delete a copy
+    /// the client may have (the session watches the row, or a resumed
+    /// client held it as of the floor), and nothing is reached through it.
+    fn unheld_tombstone(
+        &self,
+        table: &str,
+        found: &Image,
+        floor: Option<Floor>,
+        follow: &Follow<'_>,
+    ) -> bool {
+        found.deleted && floor.is_none() && !follow.watch.contains(&id_watch(table, found.id))
     }
 
     /// Ship the readable edges of a gather from `value` and, transitively,
@@ -6365,6 +6383,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .images_where(reach.edges, false, &filter, &[&value])
                 .await?
             {
+                if self.unheld_tombstone(reach.edges, &found, floor, follow) {
+                    continue;
+                }
                 let row = RowUuid::from_bytes(found.id);
                 let can = readable(
                     self,
@@ -6388,7 +6409,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                     continue;
                 }
-                frontier.extend(self.image_values(&found, reach.parent).await?);
+                // A deleted edge leads nowhere.
+                if !found.deleted {
+                    frontier.extend(self.image_values(&found, reach.parent).await?);
+                }
                 let row_key = follow.watch.row(reach.edges, found.id);
                 let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
                 if self

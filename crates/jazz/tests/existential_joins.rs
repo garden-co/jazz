@@ -267,6 +267,74 @@ fn a_synced_join_counts_only_readable_joined_rows() {
     assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 2)]);
 }
 
+/// A deleted team supports no org, so the server's walk stops at it: the
+/// client never held it, so neither its tombstone nor the memberships
+/// reached only through it ship.
+#[test]
+fn a_synced_join_does_not_walk_past_a_deleted_row() {
+    let server = server();
+    // Team 3 of org 1, with user 1's membership, deleted before she reads.
+    seed(
+        &server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1)],
+        "the membership under the deleted team is not shipped"
+    );
+    assert_eq!(
+        ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
+        [id(2, 1)]
+    );
+}
+
+/// A team deleted after its membership reached the client takes its org
+/// out of the result when no live path to the org remains.
+#[test]
+fn a_synced_join_drops_a_root_whose_only_path_is_deleted_later() {
+    let server = server();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1)]
+    );
+
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), []);
+    assert_eq!(ids(&client, &query, ReadTier::Remote), []);
+    assert_eq!(
+        ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
+        [],
+        "the tombstone of a team the client held ships"
+    );
+}
+
 #[test]
 fn a_synced_uncorrelated_join_is_refused() {
     let server = server();
