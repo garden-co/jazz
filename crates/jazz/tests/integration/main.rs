@@ -58,6 +58,8 @@ mod created_by_wake;
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]
 mod deleted_rows;
+#[path = "../denial_messages.rs"]
+mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
 #[path = "../dynamic_schema_views.rs"]

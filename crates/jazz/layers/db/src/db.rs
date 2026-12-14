@@ -1942,6 +1942,19 @@ const HLC_SKEW_MS: u64 = shard::HLC_MAX_OFFSET_MS;
 pub const CLIENT_CLOCK_TOO_FAR_AHEAD: &str = Reason::ClientClockTooFarAhead.as_str();
 
 /// A write a policy rejects.
+///
+/// The message reaches the writer (as a rejection's `detail`), so it stays
+/// within what the writer may know: the table its write names, the
+/// operation (INSERT, UPDATE, UPSERT, DELETE, RESTORE) and the check that
+/// refused it (USING or WITH CHECK). Never a policy's clauses, which of
+/// its branches failed, or anything read from rows the writer can't read.
+/// A refused DELETE, and an update or upsert of a row the session may not
+/// read, read alike whether or not the row exists. The table is named as
+/// the schema the check ran through names it; on the sync path the
+/// authority then renames stored names to its own current schema's
+/// (`by_current_names`), so a writer on an older schema version may see
+/// the table's newer name. That is still the table it wrote, and apps ship
+/// every version and lens, so the name reveals nothing new.
 fn denied(detail: impl std::fmt::Display) -> Error {
     rejected_for(
         Reason::AuthorizationDenied,
@@ -1971,8 +1984,10 @@ fn unreadable_target(verb: &str, table: &str) -> Error {
 
 /// A session's delete its DELETE policy refuses, or of a row that does not
 /// exist: the two read alike, so the answer reveals neither.
-fn delete_denied() -> Error {
-    denied("DELETE policy denied the target row, or it does not exist")
+fn delete_denied(table: &str) -> Error {
+    denied(format_args!(
+        "DELETE policy denied the target row in `{table}`, or it does not exist"
+    ))
 }
 
 impl Error {
@@ -11003,7 +11018,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .await?)
         {
             return Ok(if verb == "DELETE" {
-                delete_denied()
+                delete_denied(&table.name)
             } else {
                 unreadable_target(verb, &table.name)
             });
@@ -11072,7 +11087,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         } {
             return Err(denied(format_args!(
-                "{verb} policy (USING) denied the target row"
+                "{verb} policy (USING) denied the target row in `{}`",
+                table.name
             )));
         }
         Ok(())
@@ -11469,7 +11485,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         .await?;
                 }
                 if !allowed {
-                    return Err(delete_denied());
+                    return Err(delete_denied(table_name));
                 }
             }
             Ok(())
@@ -11574,7 +11590,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             // As for an update: a session can't tell a missing row from one
             // its DELETE policy refuses.
-            _ if self.checked(who).is_some() => return Err(delete_denied()),
+            _ if self.checked(who).is_some() => return Err(delete_denied(table_name)),
             _ => {
                 return Err(rejected(format!(
                     "DELETE target {} does not exist in `{table_name}`",
@@ -11783,10 +11799,14 @@ fn write_check_denied(check: &DeferredCheck) -> Error {
             check.table
         )),
         WriteCheck::WithCheck { upsert } => denied(format_args!(
-            "{} policy (WITH CHECK) denied the new row",
-            if upsert { "UPSERT" } else { "UPDATE" }
+            "{} policy (WITH CHECK) denied the new row in `{}`",
+            if upsert { "UPSERT" } else { "UPDATE" },
+            check.table
         )),
-        WriteCheck::Restore => denied("RESTORE policy denied the restored row"),
+        WriteCheck::Restore => denied(format_args!(
+            "RESTORE policy denied the restored row in `{}`",
+            check.table
+        )),
     }
 }
 
