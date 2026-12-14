@@ -149,6 +149,8 @@ struct Pipe {
     client: bool,
     /// Every message this end sent, when kept.
     sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+    /// The device's author, on a device's end.
+    author: Option<AuthorSubject>,
 }
 
 thread_local! {
@@ -156,6 +158,9 @@ thread_local! {
     /// accepted: a resolver's upload of it arrives with a wrong inputs
     /// digest, which the authority refuses (`stale-inputs`).
     static HELD_BACK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// While set, the device of this author sends no `FetchMergeInputs`:
+    /// the inputs of its merges never arrive.
+    static NO_FETCHES_FROM: std::cell::Cell<Option<AuthorSubject>> = const { std::cell::Cell::new(None) };
 }
 
 /// Spoil the inputs digest of each resolution of the mark at `at` that
@@ -192,6 +197,12 @@ impl Transport for Pipe {
             && let Some(at) = HELD_BACK.get()
         {
             spoil_resolutions_of(&mut message, at);
+        }
+        if self.author.is_some()
+            && self.author == NO_FETCHES_FROM.get()
+            && matches!(message, SyncMessage::FetchMergeInputs { .. })
+        {
+            return Ok(());
         }
         if let Some(sent) = &self.sent {
             sent.borrow_mut().push(message.clone());
@@ -233,6 +244,7 @@ fn link_logged(
         inbound: down.clone(),
         client: true,
         sent,
+        author: Some(who),
     })));
     let claims = BTreeMap::from([(
         jazz::query::provider_claim_key("role"),
@@ -244,6 +256,7 @@ fn link_logged(
             inbound: up,
             client: false,
             sent: None,
+            author: None,
         }),
         who,
         Some(claims.clone()),
@@ -1809,7 +1822,7 @@ fn edit(net: &Net, i: usize, row: RowUuid, edited_from: &str, text: &str) -> Res
 /// ```text
 /// device 0:  a b c ──► A b c ─┐
 /// device 1:  a b c ──► a B c ─┴─ mark, no resolution
-/// device 2:  (offline) ── back ──✗ edit: merge-pending ── inputs ── A B c ── edit ──► A B C
+/// device 2:  (offline) ── back, no inputs ──✗ edit: merge-pending ── inputs ── A B c ── edit ──► A B C
 /// ```
 #[test]
 fn an_edit_of_a_pending_merge_fails_merge_pending_then_edits_the_merge() {
@@ -1823,13 +1836,18 @@ fn an_edit_of_a_pending_merge_fails_merge_pending_then_edits_the_merge() {
     net.sync(&[1]);
     assert_eq!(net.rows("mark").len(), 1, "the writes merge");
     assert!(net.rows("resolution").is_empty(), "nobody saved the merge");
+    // Device 2 comes back, and everything the server sends arrives, but
+    // its requests for the merge's inputs go nowhere.
+    NO_FETCHES_FROM.set(Some(author(2)));
     net.online(2);
-    // The new image and its mark arrive; the inputs device 2 asks for
-    // don't yet.
-    for _ in 0..3 {
-        block_on(net.server.tick()).unwrap();
-        block_on(net.devices[2].db.tick()).unwrap();
-    }
+    net.sync(&[2]);
+    let db = &net.devices[2].db;
+    let strict = block_on(db.all_strict(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::for_read_tier(ReadTier::LocalOnly),
+    ));
+    let error = strict.expect_err("a strict read of a pending merge");
+    assert_eq!(error.reason.map(|r| r.as_str()), Some("merge-pending"));
     assert_eq!(net.read(2, row), None, "left out while pending");
     let error = edit(&net, 2, row, &large("a", "b", "c"), &large("a", "b", "C"))
         .expect_err("an edit of a pending merge");
@@ -1843,6 +1861,12 @@ fn an_edit_of_a_pending_merge_fails_merge_pending_then_edits_the_merge() {
         "the clients tell it from a missing row by this: {error}"
     );
 
+    // The inputs are let through. A fetch with no answer may be asked
+    // again once `REFETCH_AFTER` has passed, which forgetting it stands
+    // for; the next read that may ask the server asks.
+    NO_FETCHES_FROM.set(None);
+    net.devices[2].db.forget_merge_fetches_for_test();
+    assert_eq!(read_fetching(&net, row), None, "still pending");
     net.sync_all();
     let merged = large("A", "B", "c");
     assert!(
