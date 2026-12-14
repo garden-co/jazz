@@ -104,3 +104,29 @@ export function getRuntimeSchemaCacheKey(
   keysByPolicyBundle.set(loadedPolicyBundle, key);
   return key;
 }
+
+const workerAdmissionSchemaKeys = new WeakMap<WasmSchema, string>();
+
+/**
+ * The schema key a browser tab's shared-worker admission compares (the
+ * fingerprint's `schemaHash`, see `compareRuntimeAdmission`): the runtime
+ * schema without its single-column indexes (`indexed_columns`), which are
+ * not part of the schema version. Tabs of two builds that differ only in
+ * those indexes run the same version, so they share the worker's store
+ * (it keeps the indexes of the build that opened it) instead of one waiting
+ * for, or reloading away from, the other. Composite indexes are part of the
+ * version, so they stay in the key.
+ */
+export function getWorkerAdmissionSchemaKey(schema: WasmSchema): string {
+  const cached = workerAdmissionSchemaKeys.get(schema);
+  if (cached !== undefined) return cached;
+  const withoutSingleColumnIndexes = Object.fromEntries(
+    Object.entries(schema).map(([name, table]) => {
+      const { indexed_columns: _ignored, ...rest } = table;
+      return [name, rest];
+    }),
+  ) as WasmSchema;
+  const key = serializeRuntimeSchema(withoutSingleColumnIndexes);
+  workerAdmissionSchemaKeys.set(schema, key);
+  return key;
+}

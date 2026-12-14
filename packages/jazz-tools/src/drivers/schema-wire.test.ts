@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WasmSchema } from "./types.js";
-import { getRuntimeSchemaCacheKey, serializeRuntimeSchema } from "./schema-wire.js";
+import {
+  getRuntimeSchemaCacheKey,
+  getWorkerAdmissionSchemaKey,
+  serializeRuntimeSchema,
+} from "./schema-wire.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -164,5 +168,43 @@ describe("serializeRuntimeSchema", () => {
     expect(JSON.parse(unloaded)).toMatchObject({ loadedPolicyBundle: false });
     expect(JSON.parse(loaded)).toMatchObject({ loadedPolicyBundle: true });
     expect(stringify).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("getWorkerAdmissionSchemaKey", () => {
+  const notes = (table: Partial<WasmSchema[string]> = {}): WasmSchema => ({
+    notes: {
+      columns: [
+        { name: "title", column_type: { type: "Text" }, nullable: false },
+        { name: "rank", column_type: { type: "Integer" }, nullable: false },
+      ],
+      ...table,
+    },
+  });
+
+  it("ignores single-column indexes, which don't change the schema version", () => {
+    const plain = getWorkerAdmissionSchemaKey(notes());
+    expect(getWorkerAdmissionSchemaKey(notes({ indexed_columns: ["title"] }))).toBe(plain);
+    expect(getWorkerAdmissionSchemaKey(notes({ indexed_columns: ["title", "rank"] }))).toBe(plain);
+    // The full runtime key still tells them apart.
+    expect(getRuntimeSchemaCacheKey(notes({ indexed_columns: ["title"] }))).not.toBe(
+      getRuntimeSchemaCacheKey(notes()),
+    );
+  });
+
+  it("keeps composite indexes and columns, which are part of the schema version", () => {
+    const plain = getWorkerAdmissionSchemaKey(notes());
+    expect(getWorkerAdmissionSchemaKey(notes({ composite_indexes: [["title", "rank"]] }))).not.toBe(
+      plain,
+    );
+    const withColumn = notes();
+    withColumn.notes!.columns.push({ name: "body", column_type: { type: "Text" }, nullable: true });
+    expect(getWorkerAdmissionSchemaKey(withColumn)).not.toBe(plain);
+  });
+
+  it("leaves the schema it is given untouched", () => {
+    const schema = notes({ indexed_columns: ["title"] });
+    getWorkerAdmissionSchemaKey(schema);
+    expect(schema.notes!.indexed_columns).toEqual(["title"]);
   });
 });
