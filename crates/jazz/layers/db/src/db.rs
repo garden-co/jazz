@@ -86,6 +86,8 @@ mod e2ee_query;
 mod e2ee_read;
 #[path = "e2ee_write.rs"]
 mod e2ee_write;
+#[path = "purge.rs"]
+mod purge;
 #[path = "waiting_read.rs"]
 mod waiting_read;
 pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
@@ -105,6 +107,9 @@ use crate::values::{
     Schema, Sql, Table, author_key, cell_from_sql, column_from_sql, quote, storage, to_sql,
     unsupported,
 };
+pub use purge::DEFAULT_PURGE_HORIZON_MS;
+#[cfg(any(test, feature = "testing"))]
+pub use purge::purge_rows_walked_for_test;
 use row_history::row_erased;
 pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
@@ -495,6 +500,9 @@ struct ReadSpec {
     settled_only: bool,
     view: Option<View>,
     cut: Option<Cut>,
+    /// The cut is a serializable transaction's snapshot: a cut that cannot
+    /// be read is a conflict, which a retry at a newer snapshot resolves.
+    in_transaction: bool,
     /// The upstream position the read observes (see
     /// [`Store::visible_read`]).
     position: Position,
@@ -564,6 +572,7 @@ impl ReadSpec {
             settled_only: inner.client().is_some() && opts.tier == ReadTier::Remote,
             view,
             cut,
+            in_transaction: false,
             position: if inner.client().is_some() {
                 Position::Known
             } else {
@@ -1339,13 +1348,77 @@ pub fn take_vm_steps_for_test() -> u64 {
     VM_STEPS.with(|cell| cell.replace(0))
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static CHECK_VM_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: the SQLite virtual-machine steps this thread's policy check
+/// statements have run since the last call, then zero: the work a write's
+/// checks did, which grows with the rows they visit.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_check_vm_steps_for_test() -> u64 {
+    CHECK_VM_STEPS.with(|cell| cell.replace(0))
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static STATEMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: how many statements this thread prepared since the last
+/// call, then zero.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_statements_for_test() -> u64 {
+    STATEMENTS.with(|n| n.replace(0))
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static SCHEMA_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCHEMA_PRAGMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: note that `sql` is about to run, keeping it when it reads
+/// `sqlite_master`. SQLite has no index on that table, so each such
+/// statement visits every schema object; a Durable Object bills each row.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn note_statement_for_test(sql: &str) {
+    STATEMENTS.with(|n| n.set(n.get() + 1));
+    if sql.contains("sqlite_master") {
+        let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
+    }
+    if sql.contains("FROM pragma_") {
+        let _ = SCHEMA_PRAGMAS.try_with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// Tests only: how many schema pragmas ([`crate::schema_objects`]) this
+/// thread prepared since the last call. They read no stored row: a
+/// Durable Object bills only the rows each returns (0 or 1 for a name).
+#[cfg(any(test, feature = "testing"))]
+pub fn take_schema_pragmas_for_test() -> usize {
+    SCHEMA_PRAGMAS.with(|n| n.replace(0))
+}
+
+/// Tests only: the statements reading `sqlite_master` that this thread
+/// prepared since the last call, then none. Each one visits every row of
+/// `sqlite_master`, so a test can bound the schema rows an operation reads
+/// by the number of statements, whatever the schema's size.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_schema_reads_for_test() -> Vec<String> {
+    SCHEMA_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
+}
+
 /// The application tables a store holds, by their stored columns.
 async fn stored_schema<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     jazz: &JazzSchema,
     names: &BTreeSet<String>,
+    triggers: &[crate::schema_objects::Trigger],
 ) -> Result<Schema, Error> {
     let mut tables = BTreeMap::new();
+    let large = crate::large::stored_large_columns(triggers, names)?;
     for name in names {
         let columns: Vec<String> = (async {
             let mut statement =
@@ -1377,9 +1450,9 @@ async fn stored_schema<Driver: SqlConnection + Send>(
         // A large-capable column is one the large-value refcount triggers
         // watch (`large::triggers`): its kind comes from the schemas unioned
         // in.
-        let large = crate::large::stored_large_columns(conn, name).await?;
+        let large = large.get(name);
         for column in &mut table.columns {
-            if large.contains(&column.stored) {
+            if large.is_some_and(|large| large.contains(&column.stored)) {
                 column.ty = ValueType::Nullable(Box::new(ValueType::String));
             }
         }
@@ -1530,6 +1603,18 @@ pub trait AccountRegistryView<
 
 /// A write that would change or remove a row of a system table, which no
 /// writer may do (`verb` is "updated" or "deleted").
+/// Whether the policies governing `table` under `policies` name a DELETE
+/// rule other than `false`.
+fn derives_delete(policies: &Schema, table: &Table) -> bool {
+    let governing = match policies.policies_from.as_deref() {
+        Some(current) => current.by_stored(&table.stored),
+        None => Some(table),
+    };
+    governing
+        .and_then(|table| table.policy(Operation::Delete))
+        .is_some_and(|policy| *policy != PolicyExpr::False)
+}
+
 fn system_row_immutable(table: &str, verb: &str) -> Error {
     rejected(format!(
         "rows of `{table}` are never {verb}: it is one of Jazz's system tables"
@@ -2058,6 +2143,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             );
             inner.client.replace(None);
             inner.load_client().await?;
+            inner.load_purged().await?;
             db.inner
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
@@ -2170,6 +2256,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
         let mut deferred = None;
+        let mut triggers = None;
         let physical = if fresh {
             let mut physical = Schema {
                 tables: BTreeMap::new(),
@@ -2197,7 +2284,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // store's union grew: the opening schema is not always the
             // newest (a server core reopens under its genesis while later
             // versions' tables and columns take writes, #4769).
-            let mut physical = stored_schema(&conn, &config.schema, &owned_tables).await?;
+            // The store's triggers, read once (`sqlite_master` has no
+            // index): their large-value column lists here, and below the
+            // commit seq's, which only `commit_seq::recover` creates.
+            let read = crate::schema_objects::triggers(&conn).await?;
+            let mut physical = stored_schema(&conn, &config.schema, &owned_tables, &read).await?;
+            triggers = Some(read);
             let mut ddl = String::new();
             for (version, earlier) in &admitted {
                 if *version == config.schema.version_id() {
@@ -2225,13 +2317,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
             .await
             .map_err(storage)?;
-        let withheld: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_jazz_withheld'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let withheld = i64::from(crate::schema_objects::has_table(&conn, "_jazz_withheld").await?);
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
@@ -2241,6 +2327,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             &conn,
             physical.tables.keys().filter(|_| deferred.is_none()),
             crate::commit_seq::Cover::Read,
+            triggers.as_deref(),
         )
         .await?;
         let seq = recovered.seq;
@@ -2303,6 +2390,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 batches: RefCell::default(),
                 prior_seq: Cell::new(0),
                 prior_served: Cell::default(),
+                purged: RefCell::default(),
+                purge_horizon_ms: config.purge_horizon_ms,
+                purge_failures: Cell::default(),
+                purge_retry_at: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
+                failing_purges: Cell::default(),
                 prior_hold: Cell::default(),
                 prior_ack_point: Cell::default(),
                 released_reads: RefCell::default(),
@@ -2461,6 +2554,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
+            inner.load_purged().await?;
             // Validate persisted namespace metadata when opening the store.
             inner.stored_namespace().await?;
             // An open does no creator index work, not even reading the
@@ -2917,6 +3011,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
                 .await?;
+            // After `sync_tick`: every delete accepted so far was fanned
+            // out, so a session watching a row is sent its deleted image
+            // before the row is purged. This order is the guarantee. A
+            // failed pass is logged and backs off, and never fails the tick
+            // or holds up the rest of it.
+            self.inner.without_overlay().purge_step().await;
         }
         let pumped = self.pump_chunk_store().await;
         // Last, and never failing the tick: a creator index is an
@@ -3412,6 +3512,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     #[doc(hidden)]
     pub fn set_hlc_for_test(&self, hlc: u64) {
         self.inner.hlc_last.set(hlc);
+    }
+
+    /// Make the next `passes` purge passes fail, as a storage failure
+    /// would: the tick's handling of it is exercised without breaking the
+    /// store.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_next_purges_for_test(&self, passes: usize) {
+        self.inner.failing_purges.set(passes);
     }
 
     /// Make the next ticks fail with `codes`, in order, before doing any
@@ -5470,6 +5579,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             &self.conn,
             self.physical().tables.keys(),
             crate::commit_seq::Cover::Write,
+            None,
         )
         .await?;
         #[cfg(any(test, feature = "testing"))]
@@ -6289,8 +6399,65 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 namespace,
             )
             .compile_query(&prepared.query, read.include_deleted)?;
-        self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_unanswerable_read(&compiled, read)?;
         Ok(compiled)
+    }
+
+    /// Refuses a compiled read this store can't answer as asked, at a past
+    /// cut or over history: of a latest-only table, or of a table whose
+    /// deleted rows it purges. Every read path runs it after compiling, the
+    /// one-shot reads (`compile`) and the subscriptions alike
+    /// (`compile_tracked`), so a subscription is refused exactly as `all`
+    /// is and never misses what the store dropped.
+    pub(crate) fn refuse_unanswerable_read(
+        &self,
+        compiled: &Compiled,
+        read: &ReadSpec,
+    ) -> Result<(), Error> {
+        self.refuse_latest_only_cut(compiled, read)?;
+        self.refuse_purged_cut(compiled, read)
+    }
+
+    /// A read of a table whose deleted rows this authority purges, at a cut
+    /// below its newest purged delete, would show a row deleted after the
+    /// cut as never there; a history read of one would miss every purged
+    /// row. Both are refused rather than answered with another state
+    /// ([`purge`]). In a serializable transaction the cut is its snapshot,
+    /// and a retry reads a newer one. A history read is refused by a store
+    /// marked as the authority, which may purge at any tick, and by any
+    /// store that holds a purge: one an authority purged in, opened again
+    /// unmarked. A read below a purge is refused wherever the store holds
+    /// one, since those rows are gone.
+    fn refuse_purged_cut(&self, compiled: &Compiled, read: &ReadSpec) -> Result<(), Error> {
+        let tables = &compiled.tables;
+        if compiled.versioned
+            && let Some(stored) = tables.iter().find(|table| {
+                self.is_purged_table(table)
+                    && (self.authority.get() || self.purged_through(table).is_some())
+            })
+        {
+            let owner_schema = self.owner();
+            let name = owner_schema
+                .by_stored(stored)
+                .map_or(stored.as_str(), |t| &t.name);
+            return Err(unsupported(format!(
+                "reading the history of `{name}`, whose deleted rows the server purges"
+            )));
+        }
+        let Some(cut) = read.cut.as_ref().filter(|_| !read.settled_only) else {
+            return Ok(());
+        };
+        match self.purged_past(tables, cut.seq) {
+            Some(name) if read.in_transaction => Err(conflict(format!(
+                "the server purged deleted rows of `{name}` after the transaction's snapshot"
+            ))),
+            // Permanent, unlike a snapshot this store has not observed yet:
+            // the purged rows never come back, so a retry cannot succeed.
+            Some(name) => Err(crate::values::query_error(format!(
+                "this snapshot can't be read: the server purged deleted rows of `{name}` after it"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// A read at a past cut (a serializable snapshot, a snapshot reference,
@@ -7724,6 +7891,49 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Evaluate a policy SQL boolean against one stored row.
+    /// Run a policy check statement, as [`crate::values::CachedRow`] does,
+    /// counting its work for tests ([`take_check_vm_steps_for_test`]).
+    async fn check_row<T>(
+        &self,
+        sql: &str,
+        params: &[Sql],
+        f: impl FnOnce(&crate::storage::Row<'_, Driver>) -> crate::storage::SqlResult<T>,
+    ) -> crate::storage::SqlResult<T> {
+        let mut statement = self.conn.prepare(sql, true)?;
+        let value = statement
+            .query_row(params_from_iter(params.iter()), f)
+            .await;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+            CHECK_VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+        }
+        value
+    }
+
+    /// [`Store::check_row`] for a statement of any number of rows.
+    async fn check_rows<T>(
+        &self,
+        sql: &str,
+        params: &[Sql],
+        mut f: impl FnMut(&crate::storage::Row<'_, Driver>) -> crate::storage::SqlResult<T>,
+    ) -> crate::storage::SqlResult<Vec<T>> {
+        let mut statement = self.conn.prepare(sql, true)?;
+        let mut out = Vec::new();
+        {
+            let mut rows = statement.query(params_from_iter(params.iter())).await?;
+            while let Some(row) = rows.next().await? {
+                out.push(f(&row)?);
+            }
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+            CHECK_VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+        }
+        Ok(out)
+    }
+
     async fn holds(
         &self,
         active_schema: &Rc<Schema>,
@@ -7767,8 +7977,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .policy_check_in(active_schema, table, row, key, cut, policy)
             .await?;
         let value: i64 = self
-            .conn
-            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&sql, &params, |r| r.get(0))
             .await
             .map_err(storage)?;
         Ok((value != 0, read))
@@ -7932,8 +8141,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             params.len()
         );
         let value: Option<i64> = self
-            .conn
-            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&sql, &params, |r| r.get(0))
             .await
             .optional()
             .map_err(storage)?;
@@ -8073,8 +8281,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         params.push(Sql::Blob(row.0.as_bytes().to_vec()));
         params.push(Sql::Blob(key.to_vec()));
         let value: i64 = self
-            .conn
-            .cached_row(&plan.sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&plan.sql, &params, |r| r.get(0))
             .await
             .map_err(storage)?;
         Ok(value != 0)
@@ -8516,6 +8723,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         .await
     }
 
+    /// The table of `schema` that the admitted versions name `logical`:
+    /// one of Jazz's system tables, which a view of uploaded rows names by
+    /// its stored name.
+    fn system_table<'s>(
+        names: &crate::names::Names,
+        schema: &'s Schema,
+        logical: &str,
+    ) -> Result<&'s Table, Error> {
+        schema
+            .table(logical)
+            .ok()
+            .or_else(|| {
+                schema
+                    .tables
+                    .values()
+                    .find(|table| Self::logical_table_name(names, table) == logical)
+            })
+            .ok_or_else(|| crate::values::query_error(format!("unknown table {logical}")))
+    }
+
     /// The name the admitted versions give `table`. A write uploaded from a
     /// client is staged under the stored view, whose tables are named by
     /// their stored names: a table a later migration introduced is
@@ -8760,6 +8987,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         seq: u64,
         policy: impl FnOnce(&mut Ctx<'_>) -> Result<String, Error>,
     ) -> Result<Option<bool>, Error> {
+        let Some((key, cut)) = self.acted_row_cut(table, row, key, seq).await? else {
+            return Ok(None);
+        };
+        self.holds_as_of(active_schema, table, row, &key, Some(cut), policy)
+            .await
+            .map(Some)
+    }
+
+    /// The branch key and cut [`Store::holds_on_acted_row`] checks a write
+    /// of the unit at `seq` on: the row as it was before the unit, which is
+    /// the state the check reads. `None` outside a unit, or when the row
+    /// was not live before it.
+    async fn acted_row_cut(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+    ) -> Result<Option<(Vec<u8>, Cut)>, Error> {
         if self.deferred.borrow().is_none() {
             return Ok(None);
         }
@@ -8776,7 +9022,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => return Ok(None),
             }
         };
-        let key = &acted[..];
         let cut = Cut {
             prior_result: false,
             unsettled: false,
@@ -8786,9 +9031,171 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
         };
-        self.holds_as_of(active_schema, table, row, key, Some(cut), policy)
+        Ok(Some((acted, cut)))
+    }
+
+    /// Whether the space key delivery `row` of `deliveries`, on branch
+    /// `key`, is superseded for its recipient (E2EE protocol R1), on the
+    /// rows `cut` shows (current state without one): the recipient holds a
+    /// later version that a run of ordinary rotations reaches from the
+    /// delivery's version, or has no row in `members`.
+    ///
+    /// A rotation is a row of `successors` of the same space. It is
+    /// ordinary when its `predecessor` and `historyEpochId` are both the
+    /// version before, so a rotation whose `history` wraps an older version
+    /// (a recovery rotation) ends the run. The recipient holds the version
+    /// a rotation creates by a live delivery of it, or as its author.
+    ///
+    /// The run is walked one version at a time, nearest first: each step
+    /// seeks the successors' index on `(scopeId, identifier, predecessor)`,
+    /// and each version reached the deliveries' index on `(scopeId,
+    /// identifier, recipientAccountId, keyEpochId)`, so the work grows with
+    /// the versions walked, not with the rows stored. Each version is
+    /// visited once, so the walk ends.
+    #[allow(clippy::too_many_arguments)]
+    async fn delivery_superseded(
+        &self,
+        schema: &Schema,
+        deliveries: &Table,
+        successors: &Table,
+        members: &Table,
+        row: RowUuid,
+        key: &[u8],
+        cut: Option<Cut>,
+    ) -> Result<bool, Error> {
+        // A view of uploaded rows names a column a later migration
+        // introduced by its stored name (`name~hash`).
+        let column = |table: &Table, name: &str| -> Result<String, Error> {
+            if matches!(name, "id" | "_branch") {
+                return Ok(format!("x.{name}"));
+            }
+            table
+                .column(name)
+                .or_else(|| {
+                    table
+                        .stored()
+                        .find(|c| c.stored.split('~').next() == Some(name))
+                })
+                .map(|c| format!("x.{}", quote(&c.stored)))
+                .ok_or_else(|| {
+                    crate::values::query_error(format!("unknown column `{}.{name}`", table.name))
+                })
+        };
+        let namespace = self.identity_namespace(schema.policy_schema()).await?;
+        // `SELECT what` over the rows of `table` the cut shows that match
+        // `conditions`, each a column equal to a value: the statement and
+        // its parameters.
+        let select = |table: &Table,
+                      what: &[&str],
+                      conditions: &[(&str, Sql)]|
+         -> Result<(String, Vec<Sql>), Error> {
+            let binding = BTreeMap::new();
+            let claims = Session::default();
+            let mut ctx = Ctx::new(schema, None, &claims, &binding)
+                .with_cut(cut.clone(), false)
+                .with_namespace(namespace);
+            let source = ctx.source(table)?;
+            let mut params = std::mem::take(&mut ctx.params);
+            let mut wheres = Vec::new();
+            for (name, value) in conditions {
+                params.push(value.clone());
+                wheres.push(format!("{} = ?{}", column(table, name)?, params.len()));
+            }
+            let what = what
+                .iter()
+                .map(|name| column(table, name))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                format!(
+                    "SELECT {} FROM {source} AS x WHERE {}",
+                    what.join(", "),
+                    wheres.join(" AND ")
+                ),
+                params,
+            ))
+        };
+        let live = |sql: String| format!("{sql} AND (x._state & {STATE_DELETED}) = 0");
+        let exists = async |(sql, params): (String, Vec<Sql>)| -> Result<bool, Error> {
+            self.check_row(&format!("SELECT EXISTS ({})", live(sql)), &params, |r| {
+                r.get::<_, i64>(0)
+            })
             .await
-            .map(Some)
+            .map(|found| found != 0)
+            .map_err(storage)
+        };
+        let blob = |value: &[u8]| Sql::Blob(value.to_vec());
+
+        // The delivery as the check reads it.
+        let (sql, params) = select(
+            deliveries,
+            &["scopeId", "identifier", "keyEpochId", "recipientAccountId"],
+            &[("id", blob(row.0.as_bytes())), ("_branch", blob(key))],
+        )?;
+        let cells: Option<[Option<Vec<u8>>; 4]> = self
+            .check_row(&sql, &params, |r| {
+                Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])
+            })
+            .await
+            .optional()
+            .map_err(storage)?;
+        let Some(
+            [
+                Some(scope),
+                Some(identifier),
+                Some(version),
+                Some(recipient),
+            ],
+        ) = cells
+        else {
+            return Ok(false);
+        };
+        let space = |rest: &[(&'static str, &[u8])]| -> Vec<(&'static str, Sql)> {
+            [("scopeId", &scope[..]), ("identifier", &identifier[..])]
+                .iter()
+                .chain(rest)
+                .map(|(name, value)| (*name, blob(value)))
+                .collect()
+        };
+
+        if !exists(select(
+            members,
+            &["id"],
+            &space(&[("accountId", &recipient)]),
+        )?)
+        .await?
+        {
+            return Ok(true);
+        }
+        let mut seen = BTreeSet::from([version.clone()]);
+        let mut walk = std::collections::VecDeque::from([version]);
+        while let Some(epoch) = walk.pop_front() {
+            let (sql, params) = select(
+                successors,
+                &["epochId", "authorAccountId"],
+                &space(&[("predecessor", &epoch), ("historyEpochId", &epoch)]),
+            )?;
+            let rotations: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = self
+                .check_rows(&live(sql), &params, |r| Ok((r.get(0)?, r.get(1)?)))
+                .await
+                .map_err(storage)?;
+            for (next, author) in rotations {
+                let Some(next) = next else { continue };
+                if author.as_deref() == Some(&recipient[..])
+                    || exists(select(
+                        deliveries,
+                        &["id"],
+                        &space(&[("recipientAccountId", &recipient), ("keyEpochId", &next)]),
+                    )?)
+                    .await?
+                {
+                    return Ok(true);
+                }
+                if seen.insert(next.clone()) {
+                    walk.push_back(next);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `row`'s current version on branch `key` is a tombstone.
@@ -10887,16 +11294,37 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         who: Who,
         seq: u64,
     ) -> Result<WriteHandle, Error> {
+        use jazz_model::schema::{MEMBERS_TABLE, SPACE_DELIVERIES_TABLE, SPACE_SUCCESSORS_TABLE};
         let table = &write.table;
         let table_name = &write.source.name;
         // A system table's rows are never deleted by any writer, except
-        // member rows, which policies govern. The table may be named by its
-        // stored name (a client's upload), so compare the owner's name.
-        if jazz_model::schema::is_system_table(table_name)
-            && Self::logical_table_name(&self.names(), table) != jazz_model::schema::MEMBERS_TABLE
-        {
-            return Err(system_row_immutable(table_name, "deleted"));
+        // member rows, which policies govern, and key deliveries under a
+        // system policies version that derives a DELETE rule for them (the
+        // first release's is `false`). A replica evaluates no policy and
+        // its schema carries none, so it leaves a delivery's delete to the
+        // authority, which decides by the session's bundle. The table may
+        // be named by its stored name (a client's upload), so compare the
+        // owner's name.
+        let names = self.names();
+        let logical = Self::logical_table_name(&names, table);
+        if jazz_model::schema::is_system_table(table_name) {
+            let deletable = logical == MEMBERS_TABLE
+                || (logical == SPACE_DELIVERIES_TABLE
+                    && (self.client().is_some() || derives_delete(&write.policies, &write.source)));
+            if !deletable {
+                return Err(system_row_immutable(table_name, "deleted"));
+            }
         }
+        // Beside a delivery's policy, core checks its recipient: the
+        // delivery is superseded (E2EE protocol R1).
+        let superseded = if logical == SPACE_DELIVERIES_TABLE {
+            Some((
+                Self::system_table(&names, &write.policies, SPACE_SUCCESSORS_TABLE)?,
+                Self::system_table(&names, &write.policies, MEMBERS_TABLE)?,
+            ))
+        } else {
+            None
+        };
         // A delete by row id reads no user data (SPEC 7): its DELETE policy
         // alone decides, so a write-only principal may delete.
         let check = async |inner: &Self, key: &[u8]| -> Result<(), Error> {
@@ -10911,7 +11339,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         )
                     })
                     .await?;
-                if !match allowed {
+                let mut allowed = match allowed {
                     Some(allowed) => allowed,
                     None => {
                         inner
@@ -10925,7 +11353,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             )
                             .await?
                     }
-                } {
+                };
+                if allowed && let Some((successors, members)) = superseded {
+                    let (key, cut) = match inner.acted_row_cut(&write.source, row, key, seq).await?
+                    {
+                        Some((key, cut)) => (key, Some(cut)),
+                        None => (key.to_vec(), None),
+                    };
+                    allowed = inner
+                        .delivery_superseded(
+                            &write.policies,
+                            &write.source,
+                            successors,
+                            members,
+                            row,
+                            &key,
+                            cut,
+                        )
+                        .await?;
+                }
+                if !allowed {
                     return Err(delete_denied());
                 }
             }
@@ -12414,6 +12861,17 @@ struct Store<
     fanout_stats: Rc<RefCell<fanout::FanoutStats>>,
     coalesced: Rc<Cell<u64>>,
     prior_served: Cell<u64>,
+    /// What this store purged, by stored table ([`purge`]).
+    purged: RefCell<BTreeMap<String, purge::Purged>>,
+    /// How long a deleted row of a purged table is kept (ms).
+    purge_horizon_ms: u64,
+    /// Purge passes that failed in a row, and when the next may run (the
+    /// store's clock, ms): [`Store::purge_step`] backs off after a failure.
+    purge_failures: Cell<u32>,
+    purge_retry_at: Cell<Option<u64>>,
+    /// Purge passes that fail next, for tests of the backoff.
+    #[cfg(any(test, feature = "testing"))]
+    failing_purges: Cell<usize>,
     prior_hold: Cell<Option<u64>>,
     next_advice: Cell<u64>,
     upstream: RefCell<Option<Rc<sync::UpstreamPort>>>,
@@ -14429,6 +14887,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let read = ReadSpec {
             include_deleted,
             cut: Some(inner.serializable_cut(snapshot, &own).await?),
+            in_transaction: true,
             view: through.view.clone(),
             ..ReadSpec::default()
         };
@@ -14964,6 +15423,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                         let read = ReadSpec {
                             include_deleted,
                             cut,
+                            in_transaction: snapshot.is_some(),
                             view: through.view.clone(),
                             // A `LocalOnly` read asks for nothing, not even
                             // missing merge inputs (E2EE §4.6).

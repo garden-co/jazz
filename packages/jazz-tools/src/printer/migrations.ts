@@ -3,11 +3,18 @@
  * (`m.defineMigration`, the .64 stub shape) and `migrations/snapshots/*.json`
  * (the engine schema of each version, as `migrations create` writes them),
  * with `<snapshot>.encryption.json` beside the snapshot of each version that
- * declares encryption: a snapshot holds only what is stored.
+ * declares encryption (a snapshot holds only what is stored), and
+ * `migrations/system-policies.ts` for an app past the first system policies.
  */
-import { encryptionEntries, encryptionEntriesText } from "../dev/migrations.js";
+import {
+  SYSTEM_POLICIES_FILE,
+  encryptionEntries,
+  encryptionEntriesText,
+  systemPoliciesText,
+} from "../dev/migrations.js";
 import type { AppJson, ColumnJson, MigrateOpJson, MigrationJson, TableJson } from "./app-json.js";
 import { jsLiteral, member, propKey } from "./names.js";
+import { isVersion } from "./index.js";
 import type { Unsupported } from "./permissions.js";
 import { printColumn, printDefault, printTable } from "./schema.js";
 
@@ -18,8 +25,14 @@ export interface Snapshot {
 }
 
 export interface MigrationsPrintOptions {
-  /** The engine snapshot of a version's tables (`snapshotFromVersion`). */
-  snapshot: (tables: Record<string, TableJson>) => Snapshot | Promise<Snapshot>;
+  /**
+   * The engine snapshot of a version's tables with the given system tables
+   * version (`snapshotFromVersion`).
+   */
+  snapshot: (
+    tables: Record<string, TableJson>,
+    systemTablesVersion: number,
+  ) => Snapshot | Promise<Snapshot>;
   /** The time stamp of the first file; later files follow a second apart. Default: now. */
   start?: Date;
 }
@@ -55,7 +68,29 @@ export async function printMigrations(
       (column) => typeof column === "object" && column.sealedType !== undefined,
     ),
   );
-  if (!hasSealedType && Object.keys(versions).length === 0 && migrations.length === 0)
+  // The app's system policies version lives in `migrations/system-policies.ts`,
+  // and each version's system tables version in its snapshot: an app past
+  // the first needs them printed even without history.
+  const policies = app.encryption?.systemPolicies;
+  const systemPolicies = isVersion(policies) && policies > 1 ? policies : undefined;
+  const tablesVersion = (path: string, version: unknown): number => {
+    if (version === undefined) return 1;
+    if (isVersion(version)) return version;
+    unsupported.push({
+      path,
+      text: JSON.stringify(version),
+      reason: "systemTablesVersion must be a positive integer",
+    });
+    return 1;
+  };
+  const currentTablesVersion = tablesVersion("systemTablesVersion", app.systemTablesVersion);
+  if (
+    !hasSealedType &&
+    systemPolicies === undefined &&
+    currentTablesVersion === 1 &&
+    Object.keys(versions).length === 0 &&
+    migrations.length === 0
+  )
     return { files, unsupported };
 
   let time = (options.start ?? new Date()).getTime();
@@ -67,9 +102,15 @@ export async function printMigrations(
 
   const snapshots = new Map<string, Snapshot>();
   for (const [name, version] of Object.entries(versions)) {
-    snapshots.set(name, await options.snapshot(version.tables));
+    snapshots.set(
+      name,
+      await options.snapshot(
+        version.tables,
+        tablesVersion(`history.${name}.systemTablesVersion`, version.systemTablesVersion),
+      ),
+    );
   }
-  const current = await options.snapshot(app.tables);
+  const current = await options.snapshot(app.tables, currentTablesVersion);
   const tablesOf = (version: string | undefined) =>
     version === undefined ? app.tables : versions[version]?.tables;
 
@@ -80,6 +121,8 @@ export async function printMigrations(
     if (Object.keys(entries).length > 0)
       files[`${file}.encryption.json`] = encryptionEntriesText(entries);
   }
+  if (systemPolicies !== undefined)
+    files[`migrations/${SYSTEM_POLICIES_FILE}`] = systemPoliciesText(systemPolicies);
 
   migrations.forEach((migration, index) => {
     const path = `migrations[${index}]`;
