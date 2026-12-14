@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createCliFixtures } from "../../tests/cli/fixtures.js";
@@ -182,6 +182,28 @@ export const permissions = schema.definePermissions({
     expect(unchanged.changed).toBe(false);
     expect(unchanged.note).toBeUndefined();
     expect(await generated(root)).toEqual(files);
+  });
+
+  it("keeps an existing app on its system policies when its migrations are missing", async () => {
+    const root = await project(`
+import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  rooms: s.table({ name: s.string().encrypted() }, {}, { space: "id" }),
+});
+export const permissions = schema.definePermissions({
+  rooms: { read: (room) => schema.isMember("rooms", room.id) },
+});
+`);
+    // An app older tooling generated: on version 1, its jazz.app.json committed.
+    await mkdir(join(root, "migrations"));
+    await writeFile(join(root, "migrations", SYSTEM_POLICIES_FILE), systemPoliciesText(1));
+    const files = await generated(root);
+    expect(JSON.parse(files.app).encryption).toBeUndefined();
+
+    // A checkout without migrations/: generate doesn't take it for a new app.
+    await rm(join(root, "migrations"), { recursive: true });
+    expect(await generated(root)).toEqual(files);
+    expect(existsSync(join(root, "migrations", SYSTEM_POLICIES_FILE))).toBe(false);
   });
 
   it("stores every type the example app encrypts as bytes, its plaintext type in the entry", async () => {

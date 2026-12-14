@@ -209,14 +209,15 @@ says what to do. Version 1 is exactly what 2.0.0-beta.9 and earlier derive. Vers
 account move its existing key to a post-quantum key under a stricter `encryption.classicalKeys`
 setting ([post-quantum keys](/docs/e2ee/devices-and-recovery#post-quantum-keys)).
 
-A new app with `schema.ts` and encrypted tables starts on 2. Its first `generate`, before it has
-any migration snapshots, writes the newest version to `migrations/system-policies.ts`; commit that
-file with your migrations. After that, `generate` doesn't change the version. Apps that write
-`jazz.app.json` by hand or generate it from Rust start on 1, and stay on 1 until you run
-`migrations create`. Only then can their first accounts move to a post-quantum key.
+A new app with `schema.ts` and encrypted tables starts on 2. Its first `generate`, before the app
+has a `jazz.app.json` or any migration snapshots, writes the newest version to
+`migrations/system-policies.ts`; commit that file with your migrations. After that, `generate`
+doesn't change the version, even if `migrations/` is missing. Apps that write `jazz.app.json` by
+hand or generate it from Rust start on 1, and stay on 1 until you run `migrations create`. Only
+then can their first accounts move to a post-quantum key.
 
-If you delete `migrations/` (its snapshots and `system-policies.ts`), the next `generate` treats
-the app as new and moves it to 2. An app never moves back, so this can't be undone.
+A Jazz server rolled back to 2.0.0-beta.9 still starts and serves apps on 2. It refuses a new
+deploy of them, and jazz-tools and clients of 2.0.0-beta.9 refuse their `jazz.app.json`.
 
 To move an existing app to 2:
 

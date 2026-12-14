@@ -174,13 +174,16 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
 
 /**
  * The system policies version a brand-new encrypted app starts on: the
- * newest, when it has no snapshots and no `migrations/system-policies.ts`
- * yet. A new app has no rows to keep compatible with older clients, so it
- * starts where `migrations create` would move it. An app whose `migrations/`
- * was deleted counts as new, and moves forwards. Undefined: the app keeps the
- * version it records.
+ * newest, when it has no `jazz.app.json`, no snapshots and no
+ * `migrations/system-policies.ts` yet. A new app has no rows to keep
+ * compatible with older clients, so it starts where `migrations create`
+ * would move it. An app that already has a `jazz.app.json` is never new,
+ * even with its `migrations/` missing (deleted, or left out of a checkout):
+ * only `migrations create` moves it. Undefined: the app keeps the version it
+ * records.
  */
 async function newAppSystemPolicies(app: TsApp): Promise<number | undefined> {
+  if (existsSync(join(app.dir, APP_FILE))) return undefined;
   const tooling = await migrationsTooling();
   const migrationsDir = join(app.dir, MIGRATIONS_DIR);
   if (existsSync(join(migrationsDir, tooling.SYSTEM_POLICIES_FILE))) return undefined;
