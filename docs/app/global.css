@@ -1194,6 +1194,9 @@ h6 {
 }
 .blog-post-layout {
   display: grid;
+  /* minmax(0, …): wide code blocks scroll inside the column instead of
+     stretching it past the window. */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--spacing-12);
 }
 @media (min-width: 1280px) {
