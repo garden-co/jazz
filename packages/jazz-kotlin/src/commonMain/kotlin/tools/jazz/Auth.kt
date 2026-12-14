@@ -65,7 +65,17 @@ public data class JazzUser(
     val subject: String,
     /** The claims your backend gave the user (`{}` for a device account). */
     val claims: JsonElement,
-)
+) {
+    internal companion object {
+        fun parse(u: JsonObject): JazzUser = JazzUser(
+            account = u["account"]!!.jsonPrimitive.content,
+            kind = u["kind"]?.jsonPrimitive?.content ?: "",
+            issuer = u["issuer"]?.jsonPrimitive?.content ?: "",
+            subject = u["subject"]?.jsonPrimitive?.content ?: "",
+            claims = u["claims"] ?: JsonObject(emptyMap()),
+        )
+    }
+}
 
 /** An end user's session, as [Jazz.session] reports it. */
 public sealed interface SessionState {
@@ -83,15 +93,7 @@ public sealed interface SessionState {
     public companion object {
         internal fun parse(json: String): SessionState {
             val o = jazzJson.parseToJsonElement(json).jsonObject
-            fun user() = o["user"]!!.jsonObject.let { u ->
-                JazzUser(
-                    account = u["account"]!!.jsonPrimitive.content,
-                    kind = u["kind"]?.jsonPrimitive?.content ?: "",
-                    issuer = u["issuer"]?.jsonPrimitive?.content ?: "",
-                    subject = u["subject"]?.jsonPrimitive?.content ?: "",
-                    claims = u["claims"] ?: JsonObject(emptyMap()),
-                )
-            }
+            fun user() = JazzUser.parse(o["user"]!!.jsonObject)
             return when (o["status"]?.jsonPrimitive?.content) {
                 "signedIn" -> SignedIn(user())
                 "expired" -> Expired(user(), o["reason"]?.jsonPrimitive?.content ?: "")

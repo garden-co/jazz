@@ -342,6 +342,229 @@ fn open_file_db(path: &std::path::Path, schema: &JazzSchema) -> Db {
     .unwrap()
 }
 
+/// Alice pages through history after a single transaction writes her document on
+/// two branches. The clock orders versions and the branch orders same-clock copies.
+#[test]
+fn history_pages_order_same_clock_versions_by_branch() {
+    let (_, schema) = open_db();
+    let db = open_history_complete_db_with_schema(schema);
+    let id = RowUuid::from_bytes([77; 16]);
+    let tx = db.mergeable_tx().unwrap();
+    for branch in [2, 1] {
+        tx.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("original".into()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(selector(branch)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    db.update(
+        "todos",
+        id,
+        BTreeMap::from([("title".into(), Value::String("revised".into()))]),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: selector(1),
+                base: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (direction, expected) in [
+        (
+            OrderDirection::Asc,
+            [(1, "original"), (2, "original"), (1, "revised")],
+        ),
+        (
+            OrderDirection::Desc,
+            [(1, "revised"), (2, "original"), (1, "original")],
+        ),
+    ] {
+        let query = Query::from("history.todos")
+            .filter(eq(col("id"), lit(Value::Uuid(id.0))))
+            .order_by("id", direction)
+            .limit(1);
+        for (offset, (branch, title)) in expected.into_iter().enumerate() {
+            let page = db.prepare_query(&query.clone().offset(offset)).unwrap();
+            let rows = db.all(&page, ReadOpts::default()).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].cell("branch_id"),
+                Some(Value::Uuid(uuid::Uuid::from_bytes([branch; 16])))
+            );
+            assert_eq!(rows[0].cell("title"), Some(Value::String(title.into())));
+        }
+    }
+}
+
+/// Alice pages across two branch-local copies with the same ID and title.
+/// A draft view instead exposes one copy and inherits the base's other row.
+#[test]
+fn cursor_pages_use_the_branch_coordinate_after_id() {
+    let (db, _) = open_db();
+    let base = selector(1);
+    let draft = selector(2);
+    let shared = RowUuid::from_bytes([1; 16]);
+    let inherited = RowUuid::from_bytes([2; 16]);
+    for (id, branch) in [
+        (shared, draft.clone()),
+        (shared, base.clone()),
+        (inherited, base.clone()),
+    ] {
+        db.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("same".into()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(branch),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let cells = |r: &jazz::db::CurrentRow| {
+        r.cells()
+            .filter_map(|(k, v)| Some((k.to_owned(), v?.clone())))
+            .chain([("id".into(), Value::Uuid(r.row_uuid().0))])
+            .collect::<BTreeMap<_, _>>()
+    };
+    for direction in [OrderDirection::Asc, OrderDirection::Desc] {
+        let q = Query::from("todos")
+            .order_by("title", direction)
+            .order_by("id", direction);
+        let one = q.clone().limit(1);
+        for opts in [
+            ReadOpts::default(),
+            ReadOpts::default().branch_view(draft.clone(), None),
+            ReadOpts::default()
+                .branch_view(draft.clone(), Some(BranchViewBase::Current(base.clone()))),
+        ] {
+            let all = db
+                .all(&db.prepare_query(&q).unwrap(), opts.clone())
+                .unwrap();
+            let mut page = db
+                .all(&db.prepare_query(&one).unwrap(), opts.clone())
+                .unwrap();
+            for expected in &all {
+                assert_eq!(page.len(), 1);
+                let last = &page[0];
+                assert_eq!(
+                    (last.row_uuid(), last.cell("branch_id")),
+                    (expected.row_uuid(), expected.cell("branch_id"))
+                );
+                let next = db.prepare_query(&one.clone().after(cells(last))).unwrap();
+                page = db.all(&next, opts.clone()).unwrap();
+            }
+            assert!(page.is_empty());
+        }
+    }
+    let q = Query::from("todos")
+        .order_by("id", OrderDirection::Asc)
+        .order_by("branch_id", OrderDirection::Desc);
+    let all = db
+        .all(&db.prepare_query(&q).unwrap(), ReadOpts::default())
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        all[0].cell("branch_id"),
+        Some(Value::Uuid(uuid::Uuid::from_bytes([2; 16])))
+    );
+    let next = db.prepare_query(&q.limit(1).after(cells(&all[0]))).unwrap();
+    let rows = db.all(&next, ReadOpts::default()).unwrap();
+    assert_eq!(rows[0].cell("branch_id"), all[1].cell("branch_id"));
+
+    // The fixed title needs no cursor value, but its DESC direction still
+    // orders the two branch copies when their explicit IDs tie.
+    let q = Query::from("todos")
+        .filter(eq(col("title"), lit(Value::String("same".into()))))
+        .order_by("id", OrderDirection::Asc)
+        .order_by("title", OrderDirection::Desc)
+        .limit(1);
+    let first = db
+        .all(&db.prepare_query(&q).unwrap(), ReadOpts::default())
+        .unwrap();
+    let branch = |n| Value::Uuid(uuid::Uuid::from_bytes([n; 16]));
+    assert_eq!(first[0].cell("branch_id"), Some(branch(2)));
+    let next = db
+        .prepare_query(&q.clone().after(BTreeMap::from([
+            ("id".into(), Value::Uuid(first[0].row_uuid().0)),
+            ("branch_id".into(), branch(2)),
+        ])))
+        .unwrap();
+    let next = db.all(&next, ReadOpts::default()).unwrap();
+    assert_eq!(next[0].row_uuid(), shared);
+    assert_eq!(next[0].cell("branch_id"), Some(branch(1)));
+}
+
+/// Alice's live page contains two copies of a task. Removing one refills its
+/// position with the following task and keeps the other copy visible.
+#[test]
+fn a_live_cursor_page_refills_after_one_branch_copy_is_deleted() {
+    let (db, _) = open_db();
+    let first = RowUuid::from_bytes([1; 16]);
+    let shared = RowUuid::from_bytes([2; 16]);
+    let next = RowUuid::from_bytes([3; 16]);
+    for (id, branch) in [(first, 1), (shared, 1), (shared, 2), (next, 1)] {
+        db.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("task".into()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(selector(branch)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let coordinate = Value::Uuid(uuid::Uuid::from_bytes([1; 16]));
+    let cursor = BTreeMap::from([
+        ("id".into(), Value::Uuid(first.0)),
+        ("branch_id".into(), coordinate.clone()),
+    ]);
+    let page = db
+        .prepare_query(&Query::from("todos").limit(2).after(cursor))
+        .unwrap();
+    let mut stream = db.subscribe(&page, ReadOpts::default()).unwrap();
+    let Some(SubscriptionEvent::Delta { added, .. }) = stream.try_next_event() else {
+        panic!("expected opening page")
+    };
+    assert_eq!(
+        added.iter().map(|r| r.row.row_uuid()).collect::<Vec<_>>(),
+        [shared, shared]
+    );
+    db.delete(
+        "todos",
+        shared,
+        jazz::db::DeleteOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: selector(2),
+                base: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let Some(SubscriptionEvent::Delta {
+        reset: true, added, ..
+    }) = stream.try_next_event()
+    else {
+        panic!("expected refreshed page")
+    };
+    assert_eq!(
+        added
+            .iter()
+            .map(|r| (r.row.row_uuid(), r.row.cell("branch_id")))
+            .collect::<Vec<_>>(),
+        [(shared, Some(coordinate.clone())), (next, Some(coordinate))]
+    );
+}
+
 #[test]
 fn indexed_branch_view_masks_base_before_applying_the_predicate() {
     let (db, _schema) = open_db();

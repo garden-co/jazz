@@ -1,11 +1,13 @@
 //! `jazz.permissions.json` (SPEC §10.10): each table's read / insert /
-//! update / delete policies, as expression strings and anyOf / allOf
-//! objects.
+//! update / delete policies, and its history rule (`readHistory`, SPEC
+//! 7.6), as expression strings and anyOf / allOf objects.
 
 use std::collections::BTreeMap;
 
 use crate::catalogue::Permissions;
-use crate::tools::public_schema::{OperationPolicy, PolicyExpr, Schema, TableName, TablePolicies};
+use crate::tools::public_schema::{
+    HistoryPolicy, OperationPolicy, PolicyExpr, Schema, TableName, TablePolicies,
+};
 
 use super::CodegenRelation;
 use super::expr::{self, Ast, ComputedNames, Context};
@@ -119,6 +121,15 @@ pub fn read(
                         _ => policies.delete = operation,
                     }
                 }
+                // `"true"`, `"false"` or a rule over `hasCurrentAccess()`,
+                // `hasHistoricalAccess()` and `past(…)`.
+                "readHistory" => {
+                    policies.history = match compile(policy, &op_path, &context, table)? {
+                        PolicyExpr::True => HistoryPolicy::All,
+                        PolicyExpr::False => HistoryPolicy::None,
+                        rule => HistoryPolicy::Rule(rule),
+                    };
+                }
                 "update" => {
                     let old_new = policy
                         .as_object()
@@ -161,15 +172,31 @@ pub fn read(
                     return Err(refuse(
                         &path,
                         format!(
-                            "unknown operation `{other}`{}; a table takes read, insert, update and delete",
-                            expr::did_you_mean(other, ["read", "insert", "update", "delete"])
+                            "unknown operation `{other}`{}; a table takes read, insert, update, \
+                             delete and readHistory",
+                            expr::did_you_mean(
+                                other,
+                                ["read", "insert", "update", "delete", "readHistory"]
+                            )
                         ),
                     ));
                 }
             }
         }
-        for (op, policy) in super::policy_clauses(&policies) {
-            if let Some(system) = [&policy.using, &policy.with_check]
+        let history = match &policies.history {
+            HistoryPolicy::Rule(rule) => Some(rule),
+            _ => None,
+        };
+        if let Some(rule) = history {
+            jazz_model::model::public_schema_convert::check_history_rule_expr(rule, "")
+                .map_err(|error| refuse(format!("{path}.readHistory"), error.message()))?;
+        }
+        let clauses = super::policy_clauses(&policies)
+            .into_iter()
+            .map(|(op, policy)| (op, [policy.using.as_ref(), policy.with_check.as_ref()]))
+            .chain(history.map(|rule| ("readHistory", [Some(rule), None])));
+        for (op, exprs) in clauses {
+            if let Some(system) = exprs
                 .into_iter()
                 .flatten()
                 .find_map(super::encryption::reaches_system_table)
@@ -366,6 +393,15 @@ pub fn write(
             Ok(())
         };
         one_sided("read", &policies.select, true, &mut ops)?;
+        match &policies.history {
+            HistoryPolicy::Omitted => {}
+            HistoryPolicy::None => ops.push(("readHistory".into(), Json::String("false".into()))),
+            HistoryPolicy::All => ops.push(("readHistory".into(), Json::String("true".into()))),
+            HistoryPolicy::Rule(rule) => ops.push((
+                "readHistory".to_string(),
+                print(rule).map_err(|e| at("readHistory", e))?,
+            )),
+        }
         one_sided("insert", &policies.insert, false, &mut ops)?;
         match (&policies.update.using, &policies.update.with_check) {
             (None, None) => {}

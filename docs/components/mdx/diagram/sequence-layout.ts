@@ -14,7 +14,7 @@ export type SequenceStep =
     }
   | { kind: "note"; over: string | string[]; text: string };
 
-export type Actor = {
+type Actor = {
   cx: number;
   boxW: number;
   boxH: number;

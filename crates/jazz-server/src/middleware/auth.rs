@@ -902,6 +902,30 @@ pub async fn extract_session(
     app_id: AppId,
     config: &AuthConfig,
 ) -> Result<Option<Session>, UnauthenticatedResponse> {
+    extract_session_with_key(headers, app_id, config, None).await
+}
+
+/// The subject a composite bearer token on this request claims, for looking
+/// up the key [`extract_session_with_key`] verifies it against.
+pub fn bearer_composite_subject(headers: &HeaderMap) -> Option<String> {
+    let token = headers
+        .get(AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?
+        .trim();
+    crate::portable::guest::composite_subject(token)
+}
+
+/// [`extract_session`] that also takes a composite bearer token, verified
+/// against `published_key`, the key its subject published
+/// ([`bearer_composite_subject`]); refused as an unknown key without one.
+pub async fn extract_session_with_key(
+    headers: &HeaderMap,
+    app_id: AppId,
+    config: &AuthConfig,
+    published_key: Option<&[u8]>,
+) -> Result<Option<Session>, UnauthenticatedResponse> {
     // Priority 1: Backend impersonation
     if let Some(session_b64) = headers.get("X-Jazz-Session").and_then(|v| v.to_str().ok()) {
         let backend_secret = headers
@@ -963,11 +987,12 @@ pub async fn extract_session(
         // sockets its backend opens.
         if let Some(issuer) = crate::portable::guest::self_signed_issuer(token) {
             let audience = device_account_audience(headers, app_id, config)?;
-            return crate::portable::guest::self_signed_session(
+            return crate::portable::guest::self_signed_session_with_key(
                 token,
                 issuer,
                 &audience,
                 config.clock.now_seconds(),
+                published_key,
             )
             .map(Some);
         }

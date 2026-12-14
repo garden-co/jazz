@@ -76,15 +76,28 @@ pub fn try_merge3_within(
     incoming: &str,
     budget: u64,
 ) -> Option<String> {
+    try_merge3_tokenized(format, base, held, incoming, budget, &mut tokenize)
+}
+
+/// [`try_merge3_within`], with each value cut into its tokens by `tokens`,
+/// which must cut a value as [`tokenize`] does.
+pub(crate) fn try_merge3_tokenized<'a>(
+    format: TextFormat,
+    base: &'a str,
+    held: &'a str,
+    incoming: &'a str,
+    budget: u64,
+    tokens: &mut dyn FnMut(TextFormat, &'a str) -> Vec<&'a str>,
+) -> Option<String> {
     if held == base {
         return Some(incoming.to_owned());
     }
     if incoming == base || held == incoming {
         return Some(held.to_owned());
     }
-    let mut base_tokens = tokenize(format, base);
-    let mut held_tokens = tokenize(format, held);
-    let mut incoming_tokens = tokenize(format, incoming);
+    let mut base_tokens = tokens(format, base);
+    let mut held_tokens = tokens(format, held);
+    let mut incoming_tokens = tokens(format, incoming);
     let mut work = Work::new(budget);
     let (Ok(mut ours), Ok(mut theirs)) = (
         diff(&base_tokens, &held_tokens, &mut work),
@@ -702,6 +715,80 @@ pub(crate) struct OverBudget;
 
 /// The hunks that turn `old` into `new` (Myers, linear space), coalesced.
 fn diff(old: &[&str], new: &[&str], work: &mut Work) -> Result<Vec<Hunk>, OverBudget> {
+    // The tokens both share at the start and the end are no hunk's:
+    // [`diff_anchored`] strips them first, by id, so tokens it never looks
+    // at past that are not interned. On a large value with a few edits
+    // that is nearly all of them. The hunks are the same, shifted by the
+    // shared prefix, and so is the work spent (it is counted after the
+    // strip).
+    let prefix = old.iter().zip(new).take_while(|(x, y)| x == y).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (old, new) = (
+        &old[prefix..old.len() - suffix],
+        &new[prefix..new.len() - suffix],
+    );
+    // Tokens as small ids, so comparisons are integer compares.
+    // An anchoring token weighs its length; others cannot anchor.
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    let mut weights: Vec<u64> = Vec::new();
+    let mut a = Vec::with_capacity(old.len());
+    let mut b = Vec::with_capacity(new.len());
+    for (tokens, out) in [(old, &mut a), (new, &mut b)] {
+        for token in tokens {
+            let id = *ids.entry(token).or_insert_with(|| {
+                weights.push(if anchors(token) {
+                    token.chars().count() as u64
+                } else {
+                    0
+                });
+                (weights.len() - 1) as u32
+            });
+            out.push(id);
+        }
+    }
+    let mut hunks = Vec::new();
+    diff_anchored(
+        &a,
+        &b,
+        (0, a.len()),
+        (0, b.len()),
+        &weights,
+        &mut hunks,
+        work,
+        0,
+    )?;
+    // Coalesce touching hunks, back in the whole sequences' positions.
+    let mut out: Vec<Hunk> = Vec::with_capacity(hunks.len());
+    for hunk in hunks {
+        let hunk = Hunk {
+            old: (hunk.old.0 + prefix, hunk.old.1 + prefix),
+            new: (hunk.new.0 + prefix, hunk.new.1 + prefix),
+        };
+        match out.last_mut() {
+            Some(last) if last.old.1 == hunk.old.0 && last.new.1 == hunk.new.0 => {
+                last.old.1 = hunk.old.1;
+                last.new.1 = hunk.new.1;
+            }
+            _ => out.push(hunk),
+        }
+    }
+    Ok(out)
+}
+
+/// [`diff`] as it was before it skipped the shared ends: every token
+/// interned. The tests check the two agree, hunk for hunk and in the work
+/// they spend.
+#[cfg(test)]
+fn diff_interning_every_token(
+    old: &[&str],
+    new: &[&str],
+    work: &mut Work,
+) -> Result<Vec<Hunk>, OverBudget> {
     // Tokens as small ids, so comparisons are integer compares.
     // An anchoring token weighs its length; others cannot anchor.
     let mut ids: HashMap<&str, u32> = HashMap::new();
@@ -1055,7 +1142,7 @@ fn split(x0: i64, y0: i64, x1: i64, y1: i64, n: i64, m: i64) -> Option<(usize, u
 }
 
 /// `text` cut into the tokens a merge keeps whole.
-fn tokenize(format: TextFormat, text: &str) -> Vec<&str> {
+pub(crate) fn tokenize(format: TextFormat, text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut rest = text;
     let mut line_start = true;
@@ -1071,13 +1158,17 @@ fn tokenize(format: TextFormat, text: &str) -> Vec<&str> {
 
 /// How far a tag, link destination or entity is looked for (each search
 /// also stops at what cannot be inside one): an unclosed `<`, `](` or `&`
-/// is then one char, and cutting a value stays linear.
-const TAG_MAX_BYTES: usize = 512;
+/// is then one char, and cutting a value stays linear. No rule looks
+/// further past where its token starts, or more than a character or two
+/// past where it ends: [`crate::TokenCache`] reuses kept tokens that end
+/// well before an edit on that bound, so a rule that looks further must
+/// raise its `LOOKAHEAD` too.
+pub(crate) const TAG_MAX_BYTES: usize = 512;
 const ENTITY_MAX_BYTES: usize = 32;
 
 /// The byte length of the token `rest` starts with (at least one char),
 /// with the marks, joiners and modifiers that complete its last character.
-fn token_len(format: TextFormat, rest: &str, line_start: bool) -> usize {
+pub(crate) fn token_len(format: TextFormat, rest: &str, line_start: bool) -> usize {
     let mut len = base_token_len(format, rest, line_start);
     // Two regional indicators make one flag.
     let regional = |c: Option<char>| c.is_some_and(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c));
@@ -1287,6 +1378,73 @@ fn extends(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Skipping the shared ends changes nothing: random token sequences
+    /// and edits of them (repeated words, non-anchoring punctuation, moved
+    /// blocks, edits at either end, nothing shared, nothing changed) give
+    /// the same hunks as interning every token, spend the same work, and
+    /// run out of a tight budget at the same diffs.
+    #[test]
+    fn a_diff_that_skips_the_shared_ends_is_the_same_diff() {
+        let vocabulary = [
+            "alpha", "beta", "gamma", "delta", " ", " ", "\n", ".", ",", "**", "1.", "</li>", "x",
+            "y", "zeta", "eta",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for round in 0..4000 {
+            let len = next(300);
+            let old: Vec<&str> = (0..len)
+                .map(|_| vocabulary[next(vocabulary.len())])
+                .collect();
+            let mut new = old.clone();
+            for _ in 0..next(8) {
+                let at = next(new.len() + 1);
+                match next(4) {
+                    0 => new.insert(at, vocabulary[next(vocabulary.len())]),
+                    1 if at < new.len() => {
+                        new.remove(at);
+                    }
+                    2 if at < new.len() => new[at] = vocabulary[next(vocabulary.len())],
+                    _ if new.len() > 4 => {
+                        // A block moved elsewhere.
+                        let from = next(new.len() - 3);
+                        let block: Vec<&str> = new.drain(from..from + 3).collect();
+                        let to = next(new.len() + 1);
+                        new.splice(to..to, block);
+                    }
+                    _ => {}
+                }
+            }
+            if round % 50 == 0 {
+                new = (0..next(300))
+                    .map(|_| vocabulary[next(vocabulary.len())])
+                    .collect();
+            }
+            let budget = match round % 4 {
+                0 => MERGE_WORK_BUDGET,
+                _ => next(2000) as u64,
+            };
+            let (mut work, mut reference) = (Work::new(budget), Work::new(budget));
+            let skipped = diff(&old, &new, &mut work);
+            let every = diff_interning_every_token(&old, &new, &mut reference);
+            match (skipped, every) {
+                (Ok(skipped), Ok(every)) => {
+                    assert_eq!(skipped, every, "round {round}: {old:?} -> {new:?}");
+                    assert_eq!(work.left, reference.left, "round {round}");
+                }
+                (Err(OverBudget), Err(OverBudget)) => {}
+                (skipped, every) => {
+                    panic!("round {round}: {skipped:?} vs {every:?} at budget {budget}")
+                }
+            }
+        }
+    }
+
     use super::*;
 
     fn merge(base: &str, held: &str, incoming: &str) -> String {
