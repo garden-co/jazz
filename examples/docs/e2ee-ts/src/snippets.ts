@@ -1,6 +1,6 @@
 import type { Db } from "jazz-tools";
 import { keyless, type Jazz } from "jazz-tools/backend";
-import { unreadableRows } from "jazz-tools/client";
+import { KeyDeliveryPendingError, unreadableRows } from "jazz-tools/client";
 import { app } from "../jazz.generated.js";
 
 // #region e2ee-read-write-ts
@@ -66,6 +66,24 @@ export async function deliverKeysNow(db: Db) {
   return delivered;
 }
 // #endregion e2ee-deliver-keys-ts
+
+// #region e2ee-key-delivery-pending-ts
+export async function addMemberWithKey(db: Db, projectId: string, otherAccountId: string) {
+  try {
+    await db.encryption.members
+      .add(app.projects, projectId, otherAccountId)
+      .wait({ tier: "global" });
+  } catch (error) {
+    if (error instanceof KeyDeliveryPendingError) {
+      // The member was added; Jazz delivers the key later. Don't add again.
+      for (const { row, reason } of error.members)
+        console.warn("key pending", row.accountId, reason);
+      return;
+    }
+    throw error;
+  }
+}
+// #endregion e2ee-key-delivery-pending-ts
 
 // #region e2ee-remove-member-ts
 export async function removeMember(db: Db, projectId: string, otherAccountId: string) {

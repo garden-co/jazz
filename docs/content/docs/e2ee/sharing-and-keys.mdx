@@ -77,7 +77,9 @@ A backend has no device, so when it creates a space for a user, it must add that
 update the space row, so an update rule based on `$createdBy` won't let them.
 
 `members.add` returns the member row. Await it, or call `.wait({ tier })` on it as on an insert.
-Adding an account that's already a member does no harm.
+Adding an account that's already a member does no harm. `.wait({ tier: "global" })` also waits
+until the new member has the space's key (see [When members get the key](#when-members-get-the-key)),
+so the client can close straight after it.
 
 To add a member together with other writes, use `tx.encryption.members.add`. It returns a promise
 of the member row. Await it inside the transaction:
@@ -108,6 +110,35 @@ the space. To deliver straight away:
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-deliver-keys-ts
 </include>
+
+### Waiting for a new member's key
+
+A wait at the global tier for a write that added members also waits for their keys:
+`members.add(...).wait({ tier: "global" })`, and `.wait({ tier: "global" })` on a transaction
+that added members with `tx.encryption.members.add`, such as the one that creates a space with its
+members. It resolves once the server has accepted a key delivery to every account the write added.
+The device that adds the members delivers the keys itself, in batches of up to 100 members, so
+adding many members at once takes one batch per 100 of them. A `timeoutMs` covers the delivery
+too.
+
+When a delivery can't be made now, the wait rejects with `KeyDeliveryPendingError`. Its `members`
+lists each pending member row with the reason, for example:
+
+- the client is offline
+- the account has no key to receive it with yet
+- the account's history can't be read by this client
+- this device doesn't hold the space's key (another member's device delivers it)
+
+**The member was added**: the row reached the server, and only the key delivery is pending. Jazz
+keeps it queued and delivers it later, from this device or another member's. Don't retry the add.
+
+<include cwd lang="ts">
+  ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-key-delivery-pending-ts
+</include>
+
+A write that only waits at the local tier, or isn't waited for, doesn't wait for the keys. If
+the client closes before Jazz delivers them, the new members get them only once a device that
+holds the key starts again.
 
 ## Remove a member
 

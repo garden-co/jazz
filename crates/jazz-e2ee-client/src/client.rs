@@ -9,6 +9,7 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
+use jazz::ids::RowUuid;
 use jazz::tools::deployment::artifact::system_tables::{
     LATEST_RELEASED_SYSTEM_POLICIES, ROTATE_KEYS_SYSTEM_POLICIES, UnsupportedSystemPolicies,
 };
@@ -814,6 +815,88 @@ impl E2eeClient {
             client: self,
             id: None,
         }
+    }
+
+    /// The key delivery to the accounts the member rows `rows` of this
+    /// client's writes added, once each settled (protocol §3.4): what a
+    /// write's wait at the global tier waits for after its rows. A row this
+    /// client is not waiting for (it added no account, or its outcome was
+    /// taken) answers `None` at once. Each outcome is taken by the call
+    /// that answers it. Closing the client settles every row still pending.
+    pub async fn member_deliveries(
+        &self,
+        rows: &[RowUuid],
+    ) -> Vec<(RowUuid, Option<crate::state::MemberDelivery>)> {
+        let mut answered: BTreeMap<RowUuid, Option<crate::state::MemberDelivery>> = BTreeMap::new();
+        std::future::poll_fn(|context| {
+            let mut added = self.shared.added_members.borrow_mut();
+            for row in rows {
+                if answered.contains_key(row) {
+                    continue;
+                }
+                if let Some(outcome) = added.take(*row) {
+                    answered.insert(*row, outcome);
+                }
+            }
+            if answered.len() == rows.len() {
+                std::task::Poll::Ready(())
+            } else {
+                added.wait(context.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        rows.iter()
+            .map(|row| (*row, answered.remove(row).flatten()))
+            .collect()
+    }
+
+    /// The app waits for the key deliveries to the accounts the member rows
+    /// `rows` added, whose writes reached the authority: they get a targeted
+    /// pass of their own, and their spaces' passes are due now, so a pass
+    /// that ran too early (before the space's root was accepted) need not
+    /// wait for its retry. Rows nobody waits for are served by the spaces'
+    /// usual passes alone.
+    pub fn hurry_member_deliveries(&self, rows: &[RowUuid]) {
+        // Offline no pass can run: the wait is answered at once, and the
+        // deliveries stay queued for the passes after the reconnect.
+        if !self.shared.keys.borrow().online {
+            let reason = crate::spaces::offline().describe();
+            let mut added = self.shared.added_members.borrow_mut();
+            for row in rows {
+                added.settle_row(*row, crate::state::MemberDelivery::Pending(reason.clone()));
+            }
+            return;
+        }
+        let spaces = self.shared.added_members.borrow_mut().await_rows(rows);
+        let mut watch = self.shared.member_watch.borrow_mut();
+        for space in spaces {
+            // A space whose usual pass already ran gets one more, for the
+            // rows now waited for.
+            if !watch.member_passes.contains_key(&space) {
+                watch.member_pass_seq += 1;
+                let queued = watch.member_pass_seq;
+                watch.member_passes.insert(
+                    space.clone(),
+                    crate::state::PendingPass {
+                        queued,
+                        ..Default::default()
+                    },
+                );
+            }
+            let pending = watch.member_passes.get_mut(&space).expect("inserted above");
+            pending.retry_at = None;
+            pending.wake = true;
+            pending.hurried = true;
+        }
+    }
+
+    /// Tests: how many deliveries each batch of the targeted passes over
+    /// added members wrote, taken.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_targeted_batches_for_test(&self) -> Vec<usize> {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().targeted_batches)
     }
 
     /// How many staged member rows are still waited for.

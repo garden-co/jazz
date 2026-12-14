@@ -531,6 +531,13 @@ impl E2eeClient {
                 ready.insert(space);
                 done.push(row);
             } else if self.shared.now().duration_since(staged) >= MEMBER_CHANGE_WAIT {
+                // Never committed: nothing to deliver for it.
+                self.shared.added_members.borrow_mut().settle_row(
+                    row,
+                    crate::state::MemberDelivery::Pending(
+                        "database: the member row was not committed".to_owned(),
+                    ),
+                );
                 done.push(row);
             }
         }
@@ -863,10 +870,25 @@ impl E2eeClient {
                     self.rotation_attempt_failed(&space);
                 }
             }
+            // The accounts member rows of this client's writes added get a
+            // targeted pass of their own first, which settles whoever waits
+            // for those rows at the global tier; the full pass follows.
+            // Its failure is the space's pass failing: the full pass waits
+            // for the retry.
+            let mut targeted_failed = None;
+            if !retry_only.contains(&space)
+                && self.shared.added_members.borrow().has_targets(&space)
+            {
+                targeted_failed = self.serve_added(db, &space, &state, needs_pass).await;
+            }
             // The pass: members that lack a version this device holds.
             let pass = needs_pass && !retry_only.contains(&space);
             let mut passed = None;
-            if pass {
+            if pass && let Some(error) = targeted_failed {
+                if state.is_ok() {
+                    state = Err(error);
+                }
+            } else if pass {
                 match self.deliver_pass_served(db, &space).await {
                     Ok(outcome) => passed = Some(outcome),
                     Err(error) => {

@@ -1028,6 +1028,10 @@ pub(crate) struct MemberWatch {
     /// read, once, when it has this many outcomes.
     #[cfg(any(test, feature = "testing"))]
     pub fail_removal_read_after: Option<usize>,
+    /// Tests: how many deliveries each batch of the targeted passes over
+    /// added members wrote, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub targeted_batches: Vec<usize>,
     /// Tests: the bound of the member-change queue, in place of
     /// [`MAX_REPORTS`].
     #[cfg(any(test, feature = "testing"))]
@@ -1167,6 +1171,11 @@ pub(crate) struct PendingPass {
     /// How many members the last pass that served part of the space found
     /// lacking when it began: the next must find fewer to go on at once.
     pub lacking: Option<usize>,
+    /// The app waits for the key delivery to members this client added,
+    /// whose rows reached the authority: a pass that began before then and
+    /// ran too early (before the space's root was accepted) is tried again
+    /// at once, not after its retry wait, and not counted as a failure.
+    pub hurried: bool,
 }
 
 impl MemberWatch {
@@ -1256,6 +1265,10 @@ pub(crate) struct Shared {
     /// (`NeedsKey`) until the queue is served. A deleted row the local store
     /// does not show after [`MEMBER_CHANGE_WAIT`] is dropped.
     pub(crate) member_removals: RefCell<VecDeque<(RowUuid, web_time::Instant)>>,
+    /// Member rows this client's writes added, by row, until the key
+    /// delivery to each added account settles, and the outcomes the app has
+    /// not taken yet (see [`AddedMembers`]).
+    pub(crate) added_members: RefCell<AddedMembers>,
     /// The system tables version of the app's schema, as
     /// `E2eeClient::prepare` last read it from the database: `None` before
     /// then, or when the schema has none. Only the test fixture's later
@@ -1341,6 +1354,7 @@ impl Shared {
             next_offline_waiter: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
+            added_members: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             system_tables: Default::default(),
             held_clock: Default::default(),
@@ -1497,6 +1511,11 @@ impl Shared {
     /// Drops the device's secrets and approval nonce (each zeroed on drop)
     /// and every held key: the store was wiped (§6.4).
     pub(crate) fn forget_secrets(&self) {
+        // Nothing delivers once the client is closed: whoever waits for a
+        // member's key delivery is told so, not left waiting.
+        self.added_members
+            .borrow_mut()
+            .settle_all(|_| MemberDelivery::Pending(CLOSED_BEFORE_DELIVERY.to_owned()));
         let mut keys = self.keys.borrow_mut();
         keys.closed = true;
         keys.held = Default::default();
@@ -2009,5 +2028,159 @@ mod missing_queue_tests {
                 epoch_id: dropped.epoch_id,
             })
         );
+    }
+}
+
+/// Why a member's key delivery is left to later when the client closes
+/// before it settled.
+pub(crate) const CLOSED_BEFORE_DELIVERY: &str =
+    "closed: the client closed before the key delivery to the member settled";
+
+/// How the key delivery to an account a member row of this client's writes
+/// added settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberDelivery {
+    /// The authority accepted a delivery of every version this device
+    /// holds that the account lacked, or it already had them.
+    Delivered,
+    /// Not delivered now, with why, `"<code>: <message>"`: the runtime's
+    /// passes, or another holder's, deliver later where they can (no
+    /// sealing key yet, offline, a failed pass), or nothing can (an
+    /// account history this client cannot read).
+    Pending(String),
+}
+
+/// A member row this client's writes added, waiting for its key delivery.
+#[derive(Debug, Clone)]
+pub(crate) struct AddedMember {
+    pub space: SpaceAddress,
+    pub account: String,
+    /// The app waits for this row's delivery (its write reached the
+    /// authority): only then does the row get a targeted pass of its own.
+    /// A row nobody waits for is served by the space's usual passes.
+    pub awaited: bool,
+}
+
+/// The member rows this client's writes added (protocol §3.4): pending
+/// until the delivery to each account settles, then kept until the app
+/// takes the outcome, at most [`MAX_REPORTS`] of them, the oldest dropped.
+#[derive(Debug, Default)]
+pub(crate) struct AddedMembers {
+    pub pending: BTreeMap<RowUuid, AddedMember>,
+    pub settled: BTreeMap<RowUuid, MemberDelivery>,
+    settled_order: VecDeque<RowUuid>,
+    wakers: Vec<std::task::Waker>,
+}
+
+impl AddedMembers {
+    /// A member row a write staged. A queue already at its bound drops
+    /// its oldest pending row, settled as left to later.
+    pub(crate) fn add(&mut self, row: RowUuid, member: AddedMember, bound: usize) {
+        if !self.pending.contains_key(&row)
+            && self.pending.len() >= bound
+            && let Some(oldest) = self.pending.keys().next().cloned()
+        {
+            self.pending.remove(&oldest);
+            self.record(
+                oldest,
+                MemberDelivery::Pending(
+                    "database: too many member changes waited for at once".to_owned(),
+                ),
+            );
+        }
+        self.pending.insert(row, member);
+    }
+
+    /// The accounts of `space` the app waits for.
+    pub(crate) fn targets(&self, space: &SpaceAddress) -> BTreeSet<String> {
+        self.pending
+            .values()
+            .filter(|member| member.awaited && member.space == *space)
+            .map(|member| member.account.clone())
+            .collect()
+    }
+
+    pub(crate) fn has_targets(&self, space: &SpaceAddress) -> bool {
+        self.pending
+            .values()
+            .any(|member| member.awaited && member.space == *space)
+    }
+
+    /// Marks `rows` as waited for; the spaces they are in.
+    pub(crate) fn await_rows(&mut self, rows: &[RowUuid]) -> BTreeSet<SpaceAddress> {
+        let mut spaces = BTreeSet::new();
+        for row in rows {
+            if let Some(member) = self.pending.get_mut(row) {
+                member.awaited = true;
+                spaces.insert(member.space.clone());
+            }
+        }
+        spaces
+    }
+
+    /// Settles every pending row of `space` the app waits for with
+    /// `outcome(account)`.
+    pub(crate) fn settle_space(
+        &mut self,
+        space: &SpaceAddress,
+        outcome: impl Fn(&str) -> MemberDelivery,
+    ) {
+        let rows: Vec<RowUuid> = self
+            .pending
+            .iter()
+            .filter(|(_, member)| member.awaited && member.space == *space)
+            .map(|(row, _)| *row)
+            .collect();
+        for row in rows {
+            let member = self.pending.remove(&row).expect("listed above");
+            self.record(row, outcome(&member.account));
+        }
+    }
+
+    /// Settles one row, if it is pending.
+    pub(crate) fn settle_row(&mut self, row: RowUuid, outcome: MemberDelivery) {
+        if self.pending.remove(&row).is_some() {
+            self.record(row, outcome);
+        }
+    }
+
+    pub(crate) fn settle_all(&mut self, outcome: impl Fn(&AddedMember) -> MemberDelivery) {
+        for (row, member) in std::mem::take(&mut self.pending) {
+            self.record(row, outcome(&member));
+        }
+    }
+
+    fn record(&mut self, row: RowUuid, outcome: MemberDelivery) {
+        if self.settled.insert(row, outcome).is_none() {
+            self.settled_order.push_back(row);
+        }
+        while self.settled_order.len() > MAX_REPORTS {
+            if let Some(oldest) = self.settled_order.pop_front() {
+                self.settled.remove(&oldest);
+            }
+        }
+        for waker in self.wakers.drain(..) {
+            waker.wake();
+        }
+    }
+
+    /// `row`'s outcome, taken: `None` while it is pending, and
+    /// `Some(None)` for a row this client is not waiting for (it wrote no
+    /// such row, or the outcome was taken already).
+    pub(crate) fn take(&mut self, row: RowUuid) -> Option<Option<MemberDelivery>> {
+        if self.pending.contains_key(&row) {
+            return None;
+        }
+        let outcome = self.settled.remove(&row);
+        if outcome.is_some() {
+            self.settled_order.retain(|kept| *kept != row);
+        }
+        Some(outcome)
+    }
+
+    pub(crate) fn wait(&mut self, waker: &std::task::Waker) {
+        if !self.wakers.iter().any(|kept| kept.will_wake(waker)) {
+            self.wakers.push(waker.clone());
+        }
     }
 }

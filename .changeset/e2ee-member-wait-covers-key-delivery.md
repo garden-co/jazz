@@ -1,0 +1,5 @@
+---
+"jazz-tools": patch
+---
+
+A wait at the global tier for a write that added members to an encrypted space now also waits for their key deliveries: `db.encryption.members.add(...).wait({ tier: "global" })`, and `.wait({ tier: "global" })` on a transaction that added members with `tx.encryption.members.add` (such as the one creating a space with its members). Before, the wait settled once the member row reached the server, and the delivery followed in a later pass (or the next session of a device holding the key, if the client closed first). The adding device now delivers to exactly the accounts the write added, in batches of up to 100, before its usual pass over the space; `timeoutMs` covers the delivery too. When a delivery can't be made now (offline, an account without a sealing key yet, an account history this client can't read, or a device that doesn't hold the space's key) the wait rejects with the new `KeyDeliveryPendingError`, which lists each pending member row with its reason. The member was added all the same and its delivery stays queued: don't retry the add. A wait at the local tier is unchanged.
