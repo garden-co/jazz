@@ -14,12 +14,14 @@ export class NoJazzAccountError extends Error {
   readonly code = "no_account";
 
   constructor(
-    /** The user, as your `authenticate` names them. */
+    /** The requested user id, or the account id for `forAccount`. */
     readonly userId: string,
     caller: string,
   ) {
     super(
-      `${caller}: user ${JSON.stringify(userId)} has no Jazz account yet. They get one when they sign in from a client, or when your backend calls jazz.createAccountFor(userId).`,
+      caller === "forAccount"
+        ? `forAccount: no Jazz account with id ${JSON.stringify(userId)}.`
+        : `${caller}: user ${JSON.stringify(userId)} has no Jazz account yet. They get one when they sign in from a client, or when your backend calls jazz.createAccountFor(userId).`,
     );
   }
 }

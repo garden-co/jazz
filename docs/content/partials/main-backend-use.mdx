@@ -97,10 +97,20 @@ export async function POST(request: Request) {
 - Your permissions see exactly the `claims` you pass as `session.claims`, and `{}` when you pass
   none. If your policies read claims, pass what `authenticate` would return for that user.
 - Like `forReqUser`, it never creates an account: a user with none throws a `NoJazzAccountError`.
-- It acts for users your `authenticate` names, not for device accounts: for those, use
-  `forReqUser` with the device's proof.
+- For a request carrying a device account's proof, use `forReqUser`.
 - It is the main backend's counterpart of a trusted [backend client's](/docs/setup/backend-client#act-for-a-user)
   `client.forUser(userId, { claims })`, with the same signature.
+
+### Act for an account by ID
+
+If the verified grant above holds a Jazz account ID, use `await jazz.forAccount(grant.accountId)`.
+This also works for a device account after the device disconnects. Verify the grant on each
+request and take the ID from the grant. Knowing an account ID alone proves nothing.
+
+Permissions see the account as `session.user` and empty claims. The identity on the session
+and on writes is `{ issuer: "jazz:impersonation", subject: grant.accountId }`.
+An unknown account throws `NoJazzAccountError`. A trusted remote backend can use
+[`client.forAccount`](/docs/setup/backend-client#acting-for-a-jazz-account) the same way.
 
 ### Users without an account
 

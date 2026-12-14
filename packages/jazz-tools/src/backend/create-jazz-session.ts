@@ -42,6 +42,7 @@ import { JazzClient as RuntimeClient } from "../runtime/client.js";
 import { resolveClientInternalSessionSync } from "../runtime/client-session.js";
 import type { AppContext, PublicSession, Session } from "../runtime/context.js";
 import type { Db } from "../runtime/db.js";
+import { IMPERSONATION_ISSUER } from "./backend-issuer.js";
 import { NoJazzAccountError } from "./no-account-error.js";
 import {
   getTrustedReservedSession,
@@ -159,14 +160,18 @@ export interface JazzClient extends SharedJazzClient {
    * `jazz.forUser` with the same signature as this.
    */
   forUser(userId: string, options?: { claims?: Record<string, unknown> }): Promise<Db>;
+  /** As jazz.forAccount, for workloads explicitly trusted as "backend". */
+  forAccount(accountId: string): Promise<Db>;
 }
 
-const notTrusted = (where: string) => () =>
-  Promise.reject(
-    new Error(
-      `forUser() is only on a trusted backend client (trustWorkload as "backend"); ${where}`,
-    ),
-  );
+const notTrusted =
+  (where: string, method = "forUser") =>
+  () =>
+    Promise.reject(
+      new Error(
+        `${method}() is only on a trusted backend client (trustWorkload as "backend"); ${where}`,
+      ),
+    );
 
 function uuidBytes(uuid: string): Uint8Array {
   return Uint8Array.from(Buffer.from(uuid.replaceAll("-", ""), "hex"));
@@ -662,6 +667,7 @@ export async function openJazzSession(
           flush() {
             source.flush();
           },
+          forAccount: notTrusted("this client acts as its own user", "forAccount"),
           forUser: notTrusted("this client acts as its own user"),
         });
       }
@@ -710,6 +716,72 @@ export async function openJazzSession(
         getBackendAuth(account, registry);
       };
       const userSessionUrl = `${registry.slice(0, -"/accounts".length)}/backend/user-session`;
+      const scopedDb = async (
+        method: "forUser" | "forAccount",
+        userId: string,
+        claims?: Record<string, unknown>,
+      ) => {
+        if (!transport) return notTrusted(`on the main backend, use jazz.${method}()`, method)();
+        assertActive();
+        // A user's reads are evaluated here, against this client's
+        // permissions: refuse when they aren't the ones the main
+        // backend published (jazz#5808). Unchecked when either side
+        // names no bundle: an older main backend, or compiled
+        // engine policies instead of a jazz.permissions.json.
+        if (
+          servedBundle !== undefined &&
+          config.permissionsBundle !== undefined &&
+          servedBundle !== config.permissionsBundle
+        ) {
+          throw Object.assign(
+            new Error(
+              `${method}: this client's permissions (bundle ${config.permissionsBundle}) are not the ones the main backend publishes (bundle ${servedBundle}). Open it with the app's current jazz.app.json bindings and jazz.permissions.json.`,
+            ),
+            { code: "bundle_mismatch" },
+          );
+        }
+        if (typeof userId !== "string" || userId === "")
+          throw new Error(
+            method === "forAccount"
+              ? "forAccount: pass a Jazz account id"
+              : "forUser: pass the user's id, as the main backend's authenticate names it",
+          );
+        const response = await transport.fetch(userSessionUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(method === "forAccount" ? { accountId: userId } : { userId }),
+        });
+        if (response.status === 404) {
+          const body = (await response.json().catch(() => null)) as {
+            code?: unknown;
+          } | null;
+          if (body?.code === "no_account") throw new NoJazzAccountError(userId, method);
+        }
+        if (!response.ok) {
+          const reason =
+            response.status === 403 ? ` (identity_not_authorized: ${userId} was revoked)` : "";
+          throw Object.assign(
+            new Error(`${method}: the main backend answered ${response.status}${reason}`),
+            { status: response.status },
+          );
+        }
+        const { account, issuer } = (await response.json().catch(() => ({}))) as {
+          account?: unknown;
+          issuer?: unknown;
+        };
+        if (typeof account !== "string" || typeof issuer !== "string")
+          throw new Error(`${method}: the main backend's answer names no account`);
+        if (method === "forAccount" && (issuer !== IMPERSONATION_ISSUER || account !== userId))
+          throw new Error("forAccount: unexpected account or issuer from the main backend");
+        assertActive();
+        return context.forSession({
+          account_id: account,
+          issuer,
+          user_id: userId,
+          claims: { ...claims },
+          authMode: "external",
+        });
+      };
       const backendClient = attachSubscriptionStore(
         {
           db,
@@ -717,71 +789,9 @@ export async function openJazzSession(
             assertActive();
             context.flush();
           },
-          // Only a trusted machine: the main backend's own client acts for a
-          // user through `jazz.forReqUser`.
-          forUser: !transport
-            ? notTrusted(
-                "on the main backend, use jazz.forReqUser(request) or jazz.forUser(userId)",
-              )
-            : async (userId: string, options?: { claims?: Record<string, unknown> }) => {
-                assertActive();
-                // A user's reads are evaluated here, against this client's
-                // permissions: refuse when they aren't the ones the main
-                // backend published (jazz#5808). Unchecked when either side
-                // names no bundle: an older main backend, or compiled
-                // engine policies instead of a jazz.permissions.json.
-                if (
-                  servedBundle !== undefined &&
-                  config.permissionsBundle !== undefined &&
-                  servedBundle !== config.permissionsBundle
-                ) {
-                  throw Object.assign(
-                    new Error(
-                      `forUser: this client's permissions (bundle ${config.permissionsBundle}) are not the ones the main backend publishes (bundle ${servedBundle}). Open it with the app's current jazz.app.json bindings and jazz.permissions.json.`,
-                    ),
-                    { code: "bundle_mismatch" },
-                  );
-                }
-                if (typeof userId !== "string" || userId === "")
-                  throw new Error(
-                    "forUser: pass the user's id, as the main backend's authenticate names it",
-                  );
-                const response = await transport.fetch(userSessionUrl, {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({ userId }),
-                });
-                if (response.status === 404) {
-                  const body = (await response.json().catch(() => null)) as {
-                    code?: unknown;
-                  } | null;
-                  if (body?.code === "no_account") throw new NoJazzAccountError(userId, "forUser");
-                }
-                if (!response.ok) {
-                  const reason =
-                    response.status === 403
-                      ? ` (identity_not_authorized: ${userId} was revoked)`
-                      : "";
-                  throw Object.assign(
-                    new Error(`forUser: the main backend answered ${response.status}${reason}`),
-                    { status: response.status },
-                  );
-                }
-                const { account, issuer } = (await response.json().catch(() => ({}))) as {
-                  account?: unknown;
-                  issuer?: unknown;
-                };
-                if (typeof account !== "string" || typeof issuer !== "string")
-                  throw new Error("forUser: the main backend's answer names no account");
-                assertActive();
-                return context.forSession({
-                  account_id: account,
-                  issuer,
-                  user_id: userId,
-                  claims: { ...options?.claims },
-                  authMode: "external",
-                });
-              },
+          forUser: (userId: string, options?: { claims?: Record<string, unknown> }) =>
+            scopedDb("forUser", userId, options?.claims),
+          forAccount: (accountId: string) => scopedDb("forAccount", accountId),
           get session(): PublicSession | null {
             return client.session;
           },

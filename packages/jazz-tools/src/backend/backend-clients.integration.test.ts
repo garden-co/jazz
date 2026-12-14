@@ -9,6 +9,7 @@ import { startLocalJazzServer } from "../dev/dev-server.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { testApp, testPermissions } from "../testing/index.js";
 import {
+  acceptDeviceAccounts,
   createJazz,
   createJazzClient,
   isNoJazzAccountError,
@@ -452,9 +453,67 @@ describe("trusted backend clients", () => {
     expect((refusal as Error).message).toMatch(
       /^forUser: this client's permissions \(bundle [0-9a-f]+\) are not the ones the main backend publishes \(bundle [0-9a-f]+\)/,
     );
+    await expect(lax.forAccount(randomUUID())).rejects.toMatchObject({ code: "bundle_mismatch" });
     // The client itself still syncs with backend authority.
     await expect(lax.db.all(app.todos)).resolves.toBeDefined();
   });
+
+  it("acts for a device account locally and remotely after the device disconnects", async () => {
+    const jazz = await createJazz({
+      app,
+      permissions: permissionsFile,
+      store: memory(),
+      authenticate: acceptDeviceAccounts,
+      backendClients: [
+        trustWorkload({ issuer, audience: AUDIENCE, claims: { sub: "ops" }, as: "backend" }),
+      ],
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const origin = await serve(jazz);
+    const config = {
+      app,
+      permissions,
+      serverUrl: `${origin}/jazz`,
+      driver: { type: "memory" as const },
+    };
+    const device = await createJazzClient({ ...config, initial: "device" });
+    const guest = device.getSnapshot().client!;
+    const account = guest.session!.user!;
+    try {
+      await guest.db
+        .insert(app.todos, { title: "device", owner: account })
+        .wait({ tier: "global" });
+    } finally {
+      await device.close();
+    }
+    const other = await jazz.createAccountFor("alice");
+    await jazz.db.insert(app.todos, { title: "private", owner: other }).wait({ tier: "global" });
+    const remote = await createJazzClient({
+      ...config,
+      appId: jazz.appId,
+      credential: () => sign({ sub: "ops" }),
+    });
+    cleanups.push(() => remote.close());
+    for (const actor of [jazz, remote.getSnapshot().client!]) {
+      await expect(actor.forAccount(randomUUID())).rejects.toMatchObject({ code: "no_account" });
+      await expect(actor.forAccount(other)).resolves.toBeDefined();
+      const db = await actor.forAccount(account);
+      const visible = await db.all(app.todos);
+      expect(visible.map((row) => row.title)).toContain("device");
+      expect(visible.map((row) => row.title)).not.toContain("private");
+      const row = await db
+        .insert(app.todos, { title: "delegated", owner: account })
+        .wait({ tier: "global" });
+      const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+      expect(written?.$createdBy).toEqual({
+        account,
+        identity: { issuer: "jazz:impersonation", subject: account },
+      });
+      await expect(
+        db.insert(app.todos, { title: "denied", owner: other }).wait({ tier: "global" }),
+      ).rejects.toThrow();
+    }
+  }, 60000);
 
   it("acts for a user with no account only once one is created", async () => {
     const { jazz, appId, origin } = await appWith([
@@ -533,6 +592,18 @@ describe("trusted backend clients", () => {
       credential: () => sign({ sub: "worker" }),
     });
     cleanups.push(() => worker.close());
+    await expect(worker.getSnapshot().client!.forAccount(randomUUID())).rejects.toThrow(
+      /only on a trusted backend client/,
+    );
+    expect(
+      (
+        await fetch(url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await sign({ sub: "worker" })}` },
+          body: JSON.stringify({ accountId: await jazz.createAccountFor("alice") }),
+        })
+      ).status,
+    ).toBe(401);
     await expect(worker.getSnapshot().client!.forUser("alice")).rejects.toThrow(
       /only on a trusted backend client/,
     );

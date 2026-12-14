@@ -275,6 +275,25 @@ backend's `authenticate` names the user by.
   acts as its user. In your main backend itself, use `jazz.forReqUser(request)`, or
   `jazz.forUser(userId, { claims })` for a user your own code has already verified.
 
+### Acting for a Jazz account
+
+If your app issues its own access tokens, it can store the Jazz account ID with each grant.
+After verifying the token and checking that the grant is still valid, use the stored ID to
+act for the account. This also works for device accounts while the device is offline.
+
+```ts
+const db = await client.forAccount(grant.accountId);
+```
+
+Use `jazz.forAccount(grant.accountId)` inside the main backend. Remote clients need
+`as: "backend"` and the same permissions bundle as for `forUser`. Never take the account ID
+directly from an untrusted request.
+
+Permissions see the account ID as `session.user` and empty claims. Both `session.identity`
+and row authorship use `{ issuer: "jazz:impersonation", subject: accountId }`. This leaves
+the account's linked logins unchanged. Revoking a login does not revoke your app's grant.
+An unknown account throws `NoJazzAccountError`.
+
 ## Machines without an OIDC token
 
 Some machines can't get a platform OIDC token, such as a developer's laptop, an AWS workload signing

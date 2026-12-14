@@ -91,7 +91,7 @@ import {
   backendClientVerifier,
   type BackendClientTrust,
 } from "./backend-clients.js";
-import { BACKEND_USER_ISSUER } from "./backend-issuer.js";
+import { BACKEND_USER_ISSUER, IMPERSONATION_ISSUER } from "./backend-issuer.js";
 import { earlyDb, type EarlyDb } from "./early-db.js";
 import {
   createInspector,
@@ -778,6 +778,14 @@ export interface Jazz {
    * ```
    */
   forUser(userId: string, options?: ForUserOptions): Promise<Db>;
+
+  /**
+   * Act for an existing Jazz account (including a device account) after
+   * verifying your own grant. Permissions see the account as session.user,
+   * empty claims and identity { issuer: "jazz:impersonation", subject: accountId }.
+   * Writes record that identity. Throws NoJazzAccountError for an unknown account.
+   */
+  forAccount(accountId: string): Promise<Db>;
   /**
    * The Jazz account of the request's signed-in user, or null when
    * `authenticate` names no user or the user has no account yet. For a
@@ -2270,9 +2278,16 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   async function existingAccountOf(userId: string): Promise<string | null> {
     const cached = accounts.get(userId);
     if (cached && cached.until > Date.now()) return cached.account;
+    const account = await resolveIdentity(identity(userId));
+    return account === null ? null : remember(userId, account);
+  }
+
+  async function resolveIdentity(principal: {
+    issuer: string;
+    subject: string;
+  }): Promise<string | null> {
     try {
-      const { account } = await adminAccounts("resolve", { identity: identity(userId) });
-      return remember(userId, account);
+      return (await adminAccounts("resolve", { identity: principal })).account;
     } catch (error) {
       // Only the core's own "no account for this identity" answer: any other
       // 404 (an unknown app, a missing route) is a server error, not a user
@@ -2281,6 +2296,21 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (status === 404 && code === "identity_not_assigned") return null;
       throw error;
     }
+  }
+
+  async function impersonate(accountId: string): Promise<Session> {
+    if (typeof accountId !== "string" || !accountId)
+      throw new Error("forAccount: pass a Jazz account id");
+    const account = await resolveIdentity({ issuer: IMPERSONATION_ISSUER, subject: accountId });
+    if (account === null) throw new NoJazzAccountError(accountId, "forAccount");
+    if (account !== accountId) throw new Error("forAccount: the core returned a different account");
+    return {
+      account_id: account,
+      issuer: IMPERSONATION_ISSUER,
+      user_id: account,
+      claims: {},
+      authMode: "external",
+    };
   }
 
   /** The user's account, created if they have none (a sign-in, or `createAccountFor`). */
@@ -3733,29 +3763,37 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return new Response("not a trusted backend client", { status: 401 });
     }
     if (request.method !== "POST") return new Response(null, { status: 405 });
-    let userId: unknown;
+    let userId: unknown, accountId: unknown;
     try {
-      ({ userId } = (await request.json()) as { userId?: unknown });
+      ({ userId, accountId } = (await request.json()) as { userId?: unknown; accountId?: unknown });
     } catch {
       return new Response("expected a JSON body", { status: 400 });
     }
-    if (typeof userId !== "string" || userId === "") {
-      return new Response("userId must be a non-empty string", { status: 400 });
-    }
-    let account: string | null;
+    const noStore = { "Cache-Control": "no-store" };
     try {
-      account = await existingAccountOf(userId);
+      let session: Session;
+      if (accountId !== undefined) {
+        if (userId !== undefined || typeof accountId !== "string" || !accountId)
+          return new Response("expected only a non-empty accountId", { status: 400 });
+        session = await impersonate(accountId);
+      } else {
+        if (typeof userId !== "string" || !userId)
+          return new Response("userId must be a non-empty string", { status: 400 });
+        session = await sessionFor({ userId }, "forUser");
+      }
+      return Response.json(
+        { account: session.account_id, issuer: session.issuer },
+        { headers: noStore },
+      );
     } catch (error) {
+      if (error instanceof NoJazzAccountError)
+        return Response.json({ code: "no_account" }, { status: 404, headers: noStore });
       // The core refuses this identity (it was revoked): say so, as
       // `backendUser` does, rather than fail as a server error.
       if ((error as { status?: number }).status === 403)
         return Response.json({ code: "identity_not_authorized" }, { status: 403 });
       throw error;
     }
-    const noStore = { "Cache-Control": "no-store" };
-    if (account === null)
-      return Response.json({ code: "no_account" }, { status: 404, headers: noStore });
-    return Response.json({ account, issuer }, { headers: noStore });
   }
 
   /**
@@ -4359,6 +4397,9 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       const who = await requestSession(request, "forReqUser", true);
       if (!who) throw signedOut("forReqUser");
       return backendDbForSession(backend, who);
+    },
+    async forAccount(accountId) {
+      return backendDbForSession(backend, await impersonate(accountId));
     },
     async forUser(userId, options) {
       if (typeof userId !== "string" || userId === "")
@@ -5190,6 +5231,7 @@ function facade(entry: Entry): Jazz {
     },
     db,
     forReqUser: async (request) => (await use()).forReqUser(request),
+    forAccount: async (accountId) => (await use()).forAccount(accountId),
     forUser: async (userId, options) => (await use()).forUser(userId, options),
     withAttribution: async (request, options) => (await use()).withAttribution(request, options),
     accountFor: async (request, options) => (await use()).accountFor(request, options),
