@@ -667,3 +667,64 @@ async fn c_hosts_filter_and_sort_rows_by_author() {
     app.stop().await;
     result.unwrap();
 }
+
+/// After a device links to a sign-in, the same open app writes as the
+/// linked login, as TypeScript's `linkDeviceAccount()` does (its session
+/// moves to a client for the linked handle), and `session` reports that
+/// login. Today native keeps writing with the device's login until the app
+/// is reopened; only `session` changes.
+#[ignore = "known issue: a native link doesn't restamp writes on the open app (fix after beta.3)"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_after_a_link_carry_the_linked_login() {
+    let app = app().await;
+    let device = (app.config)(json!({ "deviceKey": "PLACEHOLDER" }));
+    let result = tokio::task::spawn_blocking(move || unsafe {
+        let mut err = ptr::null_mut();
+        let key = jazz_generate_device_key(&mut err);
+        let key_text = CStr::from_ptr(key).to_str().unwrap().to_owned();
+        jazz_string_free(key);
+        let phone = jazz_open(
+            c(&device.replace("PLACEHOLDER", &key_text)).as_ptr(),
+            &mut err,
+        );
+        assert!(!phone.is_null());
+        let account = call(phone, "session", json!({})).unwrap()["user"]["account"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let linked = call(phone, "link", json!({ "bearer": "token-carol" })).unwrap();
+        let login = json!({ "issuer": linked["issuer"], "subject": linked["subject"] });
+        assert_eq!(
+            login,
+            json!({ "issuer": "jazz:backend", "subject": "carol" })
+        );
+        let reported = call(phone, "session", json!({})).unwrap()["user"].clone();
+        assert_eq!(
+            json!({ "issuer": reported["issuer"], "subject": reported["subject"] }),
+            login,
+            "{reported}"
+        );
+
+        let mut row = parse(&show(&account));
+        row["name"] = json!("After");
+        call(phone, "insert", json!({ "table": "shows", "row": row })).unwrap();
+        let mine = call(
+            phone,
+            "all",
+            json!({ "query": {
+                "table": "shows",
+                "where": [{ "column": "$createdBy.identity", "op": "eq", "value": login }],
+            } }),
+        )
+        .unwrap();
+        assert_eq!(
+            mine.as_array().unwrap().len(),
+            1,
+            "the write after the link should carry {login}"
+        );
+        jazz_close(phone);
+    })
+    .await;
+    app.stop().await;
+    result.unwrap();
+}
