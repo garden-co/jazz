@@ -101,13 +101,10 @@ export class JazzBackend extends Context.Service<JazzBackend, JazzBackendService
           }),
           (jazz) => Effect.ignore(Effect.tryPromise(() => jazz.close())),
         );
-        const client = yield* Effect.acquireRelease(
-          Effect.tryPromise({
-            try: () => jazz.createClient(),
-            catch: toJazzError("open"),
-          }),
-          (client) => Effect.ignore(Effect.tryPromise(() => client.close())),
-        );
+        const client = yield* Effect.tryPromise({
+          try: () => jazz.createClient(),
+          catch: toJazzError("open"),
+        });
         return makeJazzBackend(jazz, client);
       }),
     );

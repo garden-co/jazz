@@ -23,7 +23,6 @@ describe("Better Auth storage boundary", () => {
   let client: Awaited<ReturnType<typeof createJazzClient>> | undefined;
 
   const closeBackend = async () => {
-    await backend?.client.close();
     await backend?.jazz.close();
     backend = undefined;
   };

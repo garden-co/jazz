@@ -84,15 +84,12 @@ runCleanupsAfterEach();
 
 type HostedClientInput = Parameters<typeof createJazzClient>[0];
 
-/** A client of `jazz` with backend authority, closed after the test (before `jazz`, if made after it). */
-async function clientOf(
+function clientOf(
   jazz: Jazz,
   schema: HostedClientInput["app"] = app,
   rules: HostedClientInput["permissions"] = permissions,
 ) {
-  const client = await jazz.createClient({ app: schema, permissions: rules });
-  cleanups.push(() => client.close());
-  return client;
+  return jazz.createClient({ app: schema, permissions: rules });
 }
 
 /** `request`'s session, for a test that knows someone signed in. */

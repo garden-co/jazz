@@ -156,7 +156,7 @@ if (!session) return new Response("Sign in first", { status: 401 });
 Trusted clients can now [act for an existing Jazz account by ID](/docs/setup/backend-client#acting-for-a-jazz-account),
 including a device account. Upgrade the core and main backend before using this feature remotely.
 
-Open one client per process on a long-lived server, and close it before `jazz.close()`. Its
+Open one client per process on a long-lived server. `jazz.close()` closes it for you. Its
 `app` and `permissions` must be the ones the Jazz publishes: after a reload with new permissions,
 open a new client. On Cloudflare (experimental), `jazzWorker` serves Jazz's routes in the Worker
 itself and only HTTP stream sessions in the `JazzBackend` object; open a client inside each route

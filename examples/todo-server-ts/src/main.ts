@@ -395,13 +395,7 @@ export async function createServer(
 
   serverLifecycles.set(app, lifecycle);
 
-  let shutdownPromise: Promise<void> | undefined;
-  const shutdown = async () => {
-    // The client before the Jazz it is a client of.
-    shutdownPromise ??= client.close().finally(() => jazz.close());
-    await shutdownPromise;
-  };
-
+  const shutdown = () => jazz.close();
   return { app, db, shutdown };
 }
 

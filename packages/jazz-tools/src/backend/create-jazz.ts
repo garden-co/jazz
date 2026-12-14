@@ -684,7 +684,8 @@ export interface Jazz {
   ready(): Promise<Jazz>;
   /**
    * Open a backend client using this Jazz's app, permissions and core.
-   * Defaults to an in-memory client. Close the client when finished.
+   * Defaults to memory. This Jazz closes the client on shutdown. Call
+   * `client.close()` to release it earlier, e.g. at the end of a request.
    */
   createClient(options?: HostedClientConfig): Promise<BackendClientSession>;
   /** Answer one request under `basePath` (sync, sign-in, the HTTP stream). */
@@ -884,7 +885,7 @@ export interface Jazz {
     table: { readonly _table: string } | string,
     ids: readonly string[],
   ): Promise<RowErasure>;
-  /** Close every session, the backend database and the core. */
+  /** Close sessions and drain clients opened by createClient() before closing the core. */
   close(): Promise<void>;
 }
 
@@ -4229,8 +4230,24 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     app: CreateJazzOptions["app"];
     schema: ReturnType<typeof resolveSchemaSource>;
   } | null = null;
+  // Track ownership from the start of open, before a runtime exists to link
+  // for demand. Failed opens clean themselves up and reject to their caller.
+  const hosted = new Set<Promise<BackendClientSession>>();
   function createClient(input: HostedClientConfig = {}) {
-    return openHostedClient(clientHost, input, options.app, compiledPermissionsOf(options));
+    if (closing) return Promise.reject(runtimeClosedError("createJazz: this Jazz was closed"));
+    const forget = () => {
+      hosted.delete(opening);
+    };
+    const opening = openHostedClient(
+      clientHost,
+      input,
+      options.app,
+      compiledPermissionsOf(options),
+      forget,
+    );
+    hosted.add(opening);
+    void opening.catch(forget);
+    return opening;
   }
 
   /**
@@ -4434,7 +4451,25 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           ws.close(1012, "server shutting down");
         }
         clientSockets.clear();
-        await core.close();
+        // Leave the core reachable until every client's pending writes settle.
+        const results = await Promise.allSettled(
+          [...hosted].map((opening) =>
+            opening.then(
+              (client) => client.close(),
+              () => undefined,
+            ),
+          ),
+        );
+        const failures = results
+          .filter((result) => result.status === "rejected")
+          .map((result) => result.reason);
+        try {
+          await core.close();
+        } catch (error) {
+          failures.push(error);
+        }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1) throw new AggregateError(failures, "Jazz shutdown failed");
       })();
       return closing;
     },
@@ -4788,9 +4823,12 @@ async function closeEntry(entry: Entry): Promise<void> {
   const gaveUp = new Promise<true>((resolve) => {
     timer = setTimeout(() => resolve(true), CLOSE_WAITS_FOR_OPEN_MS);
   });
-  const late = await Promise.race([stopped.then(() => false), gaveUp]);
-  clearTimeout(timer);
-  if (!late) return;
+  try {
+    const late = await Promise.race([stopped.then(() => false), gaveUp]);
+    if (!late || entry.opened) return await stopped;
+  } finally {
+    clearTimeout(timer);
+  }
   console.warn(
     `jazz: close() gave up after ${CLOSE_WAITS_FOR_OPEN_MS / 1000}s waiting for ${entry.key ?? "its store"} to open; it closes once it has`,
   );

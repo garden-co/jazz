@@ -124,9 +124,7 @@ async function appWith(backendClients: Parameters<typeof createJazz>[0]["backend
 
 /** The database of a client of `jazz` in this process (backend authority), closed after the test. */
 async function backendDb(jazz: Jazz) {
-  const client = await jazz.createClient();
-  cleanups.push(() => client.close());
-  return client.db;
+  return (await jazz.createClient()).db;
 }
 
 const signIn = (origin: string, appId: string, headers: Record<string, string>) =>
@@ -442,7 +440,6 @@ describe("trusted backend clients", () => {
     );
     expect(alice).toMatchObject({ identity: { subject: "alice" }, authMode: "external" });
     const local = await jazz.createClient();
-    cleanups.push(() => local.close());
     const other = await appWith([]);
     await other.jazz.createAccountFor("alice");
     const foreign = await other.jazz.sessionFor(
@@ -563,7 +560,6 @@ describe("trusted backend clients", () => {
       await device.close();
     }
     const local = await jazz.createClient();
-    cleanups.push(() => local.close());
     const other = await jazz.createAccountFor("alice");
     await local.db.insert(app.todos, { title: "private", owner: other }).wait({ tier: "global" });
     const remote = await createJazzClient({

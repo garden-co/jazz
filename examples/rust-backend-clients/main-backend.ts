@@ -205,8 +205,6 @@ export async function startMainBackend(
     },
     async close() {
       await shut(server);
-      // The client before the Jazz it is a client of.
-      await client.close();
       await jazz.close();
       await core?.stop();
       await shut(issuerServer);

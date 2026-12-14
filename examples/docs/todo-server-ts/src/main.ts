@@ -331,10 +331,7 @@ export async function createServer(config: TodoServerConfig = {}): Promise<TodoS
   return {
     app,
     db,
-    shutdown: async () => {
-      await client.close();
-      await jazz.close();
-    },
+    shutdown: () => jazz.close(),
   };
 }
 

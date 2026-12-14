@@ -24,7 +24,9 @@ It reuses the app and permissions from `createJazz` and defaults to an in-memory
 A remote client opens with `createJazzClient({ app, permissions, serverUrl, driver, credential })`.
 Both return a `BackendClientSession`.
 
-Reuse one client per process on a long-lived server. On Cloudflare Workers, open a client
+Reuse one client per process on a long-lived server. `await jazz.close()` closes all clients
+opened with `jazz.createClient()`. You can still close a client earlier. Close remote clients
+opened with `createJazzClient()` yourself. On Cloudflare Workers, open a client
 in the request that needs it and call `await client.close()` before returning.
 
 ## Trust the machine in your main backend

@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { testApp } from "../testing/index.js";
-import { createJazz, memory, trustWorkload, type BackendClientSession } from "./index.js";
+import { createJazz, memory, trustWorkload } from "./index.js";
 
 const CLIENT = process.env.RUST_CLIENT;
 const AUDIENCE = "https://app.example.test";
@@ -103,7 +103,6 @@ async function startBackend(options: { deleteDelayMs?: number } = {}) {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const clients: BackendClientSession[] = [];
   return {
     app,
     jazz,
@@ -112,12 +111,9 @@ async function startBackend(options: { deleteDelayMs?: number } = {}) {
     serverUrl: `${origin}/jazz`,
     /** The backend's own database: a client of `jazz`, closed with it. */
     async db() {
-      const client = await jazz.createClient();
-      clients.push(client);
-      return client.db;
+      return (await jazz.createClient()).db;
     },
     async close() {
-      for (const client of clients.splice(0)) await client.close();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
       await jazz.close();

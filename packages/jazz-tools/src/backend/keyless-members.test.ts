@@ -39,7 +39,6 @@ it("adds, lists and removes members on a backend without keys", async () => {
     expect(() => db.encryption.recovery.create()).toThrow(EncryptionError);
     expect(() => db.encryption.onReport(() => {})).toThrow(EncryptionError);
   } finally {
-    await client.close();
     await jazz.close();
   }
 });

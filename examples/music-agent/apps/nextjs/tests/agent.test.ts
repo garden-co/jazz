@@ -37,12 +37,7 @@ async function secondBackend(): Promise<Db> {
     store: remote({ url: server.url, appId: server.appId, secret: server.adminSecret }),
   });
   const client = await jazz.createClient();
-  secondSession = {
-    async close() {
-      await client.close();
-      await jazz.close();
-    },
-  };
+  secondSession = jazz;
   second = client.db;
   return second;
 }

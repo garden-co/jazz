@@ -302,12 +302,8 @@ it("signs in the user authenticate names", async () => {
     new Request("http://app/", { headers: { "x-test-user": "alice" } }),
   );
   const client = await jazz.createClient();
-  try {
-    const asAlice = await client.forUser(session!);
-    await asAlice.insert(app.todos, { title: "Buy milk", done: false }).wait({ tier: "local" });
-  } finally {
-    await client.close(); // before jazz.close()
-  }
+  const asAlice = await client.forUser(session!);
+  await asAlice.insert(app.todos, { title: "Buy milk", done: false }).wait({ tier: "local" });
 });
 ```
 

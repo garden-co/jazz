@@ -40,13 +40,6 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!().catch(() => undefined);
 });
 
-/** A client of `jazz` (backend authority), closed after the test, before `jazz`. */
-async function clientOf(jazz: Jazz) {
-  const client = await jazz.createClient();
-  cleanups.push(() => client.close());
-  return client;
-}
-
 /** The documented setup: the app's user (a header here), else a device account. */
 function authenticate(request: Request) {
   const userId = request.headers.get("x-test-user");
@@ -87,7 +80,7 @@ describe("sessionFor a device account", () => {
     const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz);
-    const backend = await clientOf(jazz);
+    const backend = await jazz.createClient();
     const device = await createJazzClient({
       app,
       permissions: clientPermissions,
@@ -196,7 +189,7 @@ describe("sessionFor a device account", () => {
     await expect(jazz.sessionFor(route("http://app", bearer(token)), opt)).resolves.toMatchObject({
       user: account,
     });
-    const backend = await clientOf(jazz);
+    const backend = await jazz.createClient();
     const db = await backend.forUser(
       (await jazz.sessionFor(route("http://app", bearer(token)), opt))!,
     );
@@ -291,7 +284,7 @@ describe("sessionFor a device account", () => {
     }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz);
-    const backend = await clientOf(jazz);
+    const backend = await jazz.createClient();
     const secret = generateSecret();
     const token = signToken(secret, { audience: jazz.appId });
     const guestAccount = (await jazz.sessionFor(route(origin, bearer(token)), opt))?.user;

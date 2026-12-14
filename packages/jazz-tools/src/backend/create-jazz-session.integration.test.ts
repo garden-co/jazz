@@ -246,7 +246,6 @@ describe("Node shared backend session", () => {
       await expect(client.forUser(user)).rejects.toThrow(/closed|shut down/);
       await expect(client.withAttribution(user)).rejects.toThrow(/closed|shut down/);
     } finally {
-      await client.close();
       await jazz.close();
     }
   }, 30_000);
@@ -297,7 +296,6 @@ describe("Node shared backend session", () => {
         });
       }
     } finally {
-      await client.close();
       await jazz.close();
     }
   }, 30_000);

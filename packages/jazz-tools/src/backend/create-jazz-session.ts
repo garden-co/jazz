@@ -64,6 +64,7 @@ import {
 } from "../web/registered-jazz-client.js";
 import {
   JazzContext,
+  pendingBackendUploads,
   type BackendContextConfig,
   type BackendNodeClock,
   type BackendSchemaInput,
@@ -460,6 +461,7 @@ export async function openHostedClient(
   input: HostedClientConfig,
   app: BackendSchemaInput,
   publishedPermissions: NonNullable<BackendContextConfig["permissions"]>,
+  onClose: () => void,
 ): Promise<BackendClientSession> {
   refuseInvalidSessionConfig(input, HOSTED_OPTIONS, "jazz.createClient");
   if ((input.app === undefined) !== (input.permissions === undefined))
@@ -495,7 +497,15 @@ export async function openHostedClient(
   );
   const client = session.getSnapshot().client;
   const unlink = client ? host.link(client) : () => undefined;
-  return backendClientSession(session, () => core, driver.type !== "memory", unlink);
+  return backendClientSession(
+    session,
+    () => core,
+    driver.type !== "memory",
+    () => {
+      unlink();
+      onClose();
+    },
+  );
 }
 
 /**
@@ -529,13 +539,18 @@ function backendClientSession(
   keeps: boolean,
   closed: () => void = () => undefined,
 ): BackendClientSession {
-  const close = async (options?: BackendClientCloseOptions) => {
-    try {
-      await closeAfterUploads(core(), keeps, options);
-      await session.close();
-    } finally {
-      closed();
+  let closing: Promise<void> | undefined;
+  const close = (options?: BackendClientCloseOptions) => {
+    if (closing) return closing;
+    const timeoutMs = options?.timeoutMs ?? CLOSE_WAITS_FOR_UPLOADS_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      return Promise.reject(new Error("close(): timeoutMs is a number of milliseconds, 0 or more"));
     }
+    // An explicit close and the host's shutdown share one drain and deadline.
+    closing = closeAfterUploads(core(), keeps, timeoutMs)
+      .finally(() => session.close())
+      .finally(closed);
+    return closing;
   };
   const client = (): JazzClient => {
     const open = session.getSnapshot().client;
@@ -574,12 +589,8 @@ const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
 async function closeAfterUploads(
   session: SessionCore<JazzClient>,
   keeps: boolean,
-  options: BackendClientCloseOptions = {},
+  timeoutMs: number,
 ): Promise<void> {
-  const timeoutMs = options.timeoutMs ?? CLOSE_WAITS_FOR_UPLOADS_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
-    throw new Error("close(): timeoutMs is a number of milliseconds, 0 or more");
-  }
   const db = session.getSnapshot().client?.db;
   let left: { pending: number; why: unknown } | undefined;
   if (db && timeoutMs > 0) {
@@ -660,7 +671,7 @@ function reasonOf(why: unknown): string {
 
 function pendingUploads(db: Db | undefined): number {
   try {
-    return db?.getSyncStatus().pendingUploads ?? 0;
+    return db ? pendingBackendUploads(db) : 0;
   } catch {
     // A db already shutting down has nothing left to upload.
     return 0;

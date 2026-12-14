@@ -38,11 +38,8 @@ async function tempDir(): Promise<string> {
   return join(dir, "store");
 }
 
-/** A client of `jazz`, closed after the test (before `jazz`, if it was made after it). */
-async function clientOf(jazz: Jazz, rules: AppPermissionsFile = permissions) {
-  const client = await jazz.createClient({ app, permissions: rules });
-  cleanups.push(() => client.close());
-  return client;
+function clientOf(jazz: Jazz, rules: AppPermissionsFile = permissions) {
+  return jazz.createClient({ app, permissions: rules });
 }
 
 const as = (userId: string) => (_request: Request) => ({
@@ -121,6 +118,81 @@ describe("createJazz, opened on first use", () => {
     expect(again).not.toBe(first);
     expect((await again.ready()).appId).toBe(appId);
   }, 60_000);
+
+  it("drains hosted clients before closing the core and joins an explicit close", async () => {
+    const path = await tempDir();
+    const open = () => createJazz({ app, permissions, store: sqlite({ path, blobs: files() }) });
+    const jazz = open();
+    cleanups.push(() => jazz.close());
+    const [first, second, early] = await Promise.all([
+      jazz.createClient(),
+      jazz.createClient(),
+      jazz.createClient(),
+    ]);
+    await early.close();
+    await expect(first.close({ timeoutMs: -1 })).rejects.toThrow(/timeoutMs/);
+    const owner = await jazz.createAccountFor("alice");
+    const scoped = await first.forUser({ userId: "alice" });
+    scoped.insert(app.todos, { title: "scoped", owner });
+    second.db.insert(app.todos, { title: "system", owner });
+    const closing = second.close();
+    expect(second.close()).toBe(closing);
+    await jazz.close();
+    await closing;
+    for (const client of [first, second, early]) {
+      expect(client.getSnapshot().status).toBe("closed");
+      await client.close();
+    }
+    expect(() => scoped.insert(app.todos, { title: "too late", owner })).toThrow(
+      /closed|shut down/,
+    );
+    await expect(jazz.createClient()).rejects.toThrow(/closed/);
+    const reopened = open();
+    cleanups.push(() => reopened.close());
+    const reader = await reopened.createClient();
+    const rows = await reader.db.all(app.todos.where({ owner }), { tier: "remote" });
+    expect(rows.map((row) => row.title).sort()).toEqual(["scoped", "system"]);
+  });
+
+  it("includes a client still opening when shutdown starts", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory() }).ready();
+    cleanups.push(() => jazz.close());
+    let started!: () => void;
+    const starting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const opening = jazz.createClient({
+      get driver() {
+        started();
+        return { type: "memory" as const };
+      },
+    });
+    await starting;
+    await jazz.close();
+    expect((await opening).getSnapshot().status).toBe("closed");
+  });
+
+  it("reports lost writes after closing the other clients and releasing the store", async () => {
+    const path = await tempDir();
+    const open = () => createJazz({ app, permissions, store: sqlite({ path, blobs: files() }) });
+    const jazz = open();
+    cleanups.push(() => jazz.close());
+    const offline = await jazz.createClient();
+    const online = await jazz.createClient();
+    await offline.db.disconnect();
+    const owner = randomUUID();
+    offline.db.insert(app.todos, { title: "lost", owner });
+    online.db.insert(app.todos, { title: "saved", owner });
+    await expect(jazz.close()).rejects.toThrow(/closed with 1 write/);
+    expect(offline.getSnapshot().status).toBe("closed");
+    expect(online.getSnapshot().status).toBe("closed");
+    const reopened = open();
+    cleanups.push(() => reopened.close());
+    const reader = await reopened.createClient();
+    expect(await reader.db.all(app.todos.where({ owner }), { tier: "remote" })).toMatchObject([
+      { title: "saved" },
+    ]);
+  }, 20_000);
 
   it("opens the store once for concurrent first uses, and once more after a close", async () => {
     const path = await tempDir();

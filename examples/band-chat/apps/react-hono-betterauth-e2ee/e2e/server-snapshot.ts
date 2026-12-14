@@ -15,7 +15,7 @@ export function storedBytes(): Promise<Buffer> {
   return readStoredBytes(serverDataPath());
 }
 
-type Backend = Omit<Awaited<ReturnType<typeof openSnapshot>>, "jazz" | "client">;
+type Backend = Omit<Awaited<ReturnType<typeof openSnapshot>>, "jazz">;
 
 /**
  * The server's own read of its data, as BandChat's keyless backend reads it:
@@ -34,12 +34,11 @@ export async function serverRead<R>(read: (backend: Backend) => Promise<R>): Pro
         await cp(`${source}${suffix}`, `${copy}${suffix}`).catch((error: NodeJS.ErrnoException) => {
           if (suffix === "" || error.code !== "ENOENT") throw error;
         });
-    const { jazz, client, ...backend } = await openSnapshot(copy);
+    const { jazz, ...backend } = await openSnapshot(copy);
     try {
       return await read(backend);
     } finally {
-      // The client before the Jazz it is a client of.
-      await client.close().finally(() => jazz.close());
+      await jazz.close();
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -66,7 +65,7 @@ async function openSnapshot(path: string) {
   const db = client.db;
   // Jazz's key-version table is not part of the app's typed bindings.
   const tables = app as unknown as Record<string, Parameters<typeof db.all>[0]>;
-  return { jazz, client, db, app, tables };
+  return { jazz, db, app, tables };
 }
 
 /** The server's count of `reader`'s read markers in a room. */
