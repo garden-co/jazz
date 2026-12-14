@@ -346,6 +346,13 @@ pub trait Transport {
     fn features_known(&self) -> bool {
         false
     }
+    /// Whether the carrier has stopped for good (see
+    /// [`crate::wire::WireTransport::is_closed`]): a send failing then
+    /// means the link is lost, not that the message is broken. False by
+    /// default.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 /// An in-process link (a worker and its tab, or tests): each side's sends
@@ -630,6 +637,10 @@ impl<W: WireTransport> Transport for WireTransportAdapter<W> {
 
     fn features_known(&self) -> bool {
         self.wire.features_known()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.wire.is_closed()
     }
 }
 
@@ -13693,7 +13704,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         let waiting = commits.split_off(pushes.len());
         let trusted = inner.identity.author == AuthorSubject::SYSTEM;
-        let client = &mut *inner.client_mut().expect("client");
+        let mut client_guard = inner.client_mut().expect("client");
+        let client = &mut *client_guard;
         if !hold {
             client.port.queues.unsent.replace(waiting);
         }
@@ -13842,7 +13854,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if !client.port.connected() {
                 return Ok(());
             }
-            match transport.borrow_mut().send(message.clone()) {
+            let sent = transport.borrow_mut().send(message.clone());
+            match sent {
                 Ok(()) => {
                     log_message("client→upstream", &message);
                     if let SyncMessage::Read {
@@ -13861,6 +13874,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     client.port.queues.outbox.replace(held);
                     break;
                 }
+                // The carrier stopped before its owner detached the link
+                // (a socket the server closed, its end not yet observed):
+                // the link is lost, not the store. What this tick meant to
+                // send goes again on the next link, as after any outage.
+                Err(TransportError::Failed(_)) if transport.borrow().is_closed() => {
+                    drop(client_guard);
+                    inner.detach_upstream();
+                    return Ok(());
+                }
                 Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
             }
         }
@@ -13869,8 +13891,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if !client.port.connected() {
             return Ok(());
         }
-        match transport.borrow_mut().flush() {
+        let flushed = transport.borrow_mut().flush();
+        match flushed {
             Ok(()) | Err(TransportError::Backpressure) => {}
+            Err(TransportError::Failed(_)) if transport.borrow().is_closed() => {
+                drop(client_guard);
+                inner.detach_upstream();
+                return Ok(());
+            }
             Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
         }
         if had_batch && !client.port.queues.owes() {
