@@ -215,6 +215,34 @@ impl PreparedQuery {
         }
     }
 
+    /// A query built from parts of this one, already planned: prepared as
+    /// this one was (its schema view and binding), without this one's
+    /// encryption residual, which applies to its own rows. The parts taken
+    /// are a gather's seed filters and step table, which are never
+    /// encrypted: such a gather is refused when it is prepared.
+    fn derived(&self, query: Query, tag: &str) -> PreparedQuery {
+        PreparedQuery {
+            planned: None,
+            ..self.with_query(query, tag)
+        }
+    }
+
+    /// The same query with its `clause`th gather seeded from rows `ids`
+    /// instead of its seed filters: what the gather reaches from them.
+    fn reseeded(&self, clause: usize, ids: &[[u8; 16]]) -> PreparedQuery {
+        use crate::query::{Operand, Predicate};
+        let mut query = self.query.clone();
+        if let Some(seed) = query.reachable[clause].seed.as_mut() {
+            seed.filters = vec![Predicate::In(
+                Operand::Column("id".to_owned()),
+                ids.iter()
+                    .map(|id| Operand::Literal(Value::Uuid(uuid::Uuid::from_bytes(*id))))
+                    .collect(),
+            )];
+        }
+        self.with_query(query, "reseeded")
+    }
+
     pub fn shape(&self) -> &Shape {
         &self.shape
     }
@@ -15248,6 +15276,154 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         })
     }
 
+    /// The reads a serializable read of `prepared` through its first
+    /// `prefix` staged writes needs besides itself, one per gather its
+    /// staged rows extend: that gather seeded from the rows its staged step
+    /// rows hop to and from its staged rows that match its seed filters.
+    /// `listed` is what the snapshot's answer listed, if there is one.
+    ///
+    /// The answer, and the read recorded for the commit check, run at the
+    /// snapshot without the overlay. A staged row can link the walk to an
+    /// existing row that nothing led to at the snapshot (a new team under an
+    /// existing one), or make an existing row a seed (renamed to match):
+    /// the answer does not list what the walk reaches from there, so the
+    /// replica drops it or never held it, and the recorded read does not
+    /// cover it, so a concurrent change to it would go unnoticed. Hydrating
+    /// and recording the gather from those rows covers them and what they
+    /// reach.
+    /// It costs what the staged rows touch, and may cover rows the app did
+    /// not see: that can add conflicts, never miss one.
+    async fn staged_continuations(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        prefix: BatchPrefix,
+        snapshot: Pos,
+        base: &ReadSpec,
+        listed: Option<&[[u8; 16]]>,
+    ) -> Result<Vec<PreparedQuery>, Error> {
+        use crate::query::{Operand, Predicate};
+        let query = &prepared.query;
+        if query.reachable.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owner_schema = self.db.inner.owner();
+        let schema = prepared.schema.as_deref().unwrap_or(&owner_schema);
+        // The rows each stored table's staged writes write.
+        let staged: BTreeMap<String, BTreeSet<RowUuid>> = {
+            let batches = self.db.inner.batches.borrow();
+            let Some(batch) = batches.get(&self.id) else {
+                return Ok(Vec::new());
+            };
+            let mut staged: BTreeMap<String, BTreeSet<RowUuid>> = BTreeMap::new();
+            for write in batch.ops.iter().take(prefix.ops) {
+                if let Some(row) = write.op.row() {
+                    staged
+                        .entry(write.op.table().to_owned())
+                        .or_default()
+                        .insert(row);
+                }
+            }
+            staged
+        };
+        let listed: Option<HashSet<[u8; 16]>> =
+            listed.map(|listed| listed.iter().copied().collect());
+        let mut continuations = Vec::new();
+        for (clause, via) in query.reachable.iter().enumerate() {
+            // Only a gather's seed is a set of rows of the gathered table.
+            let Some(seed) = &via.seed else { continue };
+            if seed.user_column.is_some() || seed.team_column != "id" {
+                continue;
+            }
+            let in_rows = |rows: &BTreeSet<RowUuid>| {
+                Predicate::In(
+                    Operand::Column("id".to_owned()),
+                    rows.iter()
+                        .map(|row| Operand::Literal(Value::Uuid(row.0)))
+                        .collect(),
+                )
+            };
+            // Staged rows of the gathered table that match the seed filters
+            // now: their reach at the snapshot is none of the answer's.
+            let mut targets: Vec<[u8; 16]> = Vec::new();
+            if let Some(rows) = staged.get(schema.stored_table(&seed.table)?) {
+                let mut seeds = Query::from(seed.table.as_str()).filter(in_rows(rows));
+                seeds.filters.extend(seed.filters.iter().cloned());
+                let seeds = prepared.derived(seeds, "staged seeds");
+                let seeds = self
+                    .overlay_rows(&seeds, identity, prefix, snapshot, base)
+                    .await?;
+                targets.extend(seeds.iter().map(|row| *row.id.0.as_bytes()));
+            }
+            // Where the staged step rows hop to, as the overlay has them.
+            let steps = match staged.get(schema.stored_table(&via.edge_table)?) {
+                Some(rows) => {
+                    let steps = prepared.derived(
+                        Query::from(via.edge_table.as_str()).filter(in_rows(rows)),
+                        "staged steps",
+                    );
+                    self.overlay_rows(&steps, identity, prefix, snapshot, base)
+                        .await?
+                }
+                None => Vec::new(),
+            };
+            let hop = via.edge_parent_column.as_str();
+            targets.extend(steps.iter().filter_map(|step| {
+                // A step that hops to its own row (a descendants
+                // gather) names it by id, which is not a cell.
+                if hop == "id" {
+                    return Some(*step.id.0.as_bytes());
+                }
+                step.cells().find_map(|(name, value)| match (name, value) {
+                    (name, Some(Value::Uuid(target))) if name == hop => Some(*target.as_bytes()),
+                    (name, Some(Value::Nullable(Some(target)))) if name == hop => {
+                        match target.as_ref() {
+                            Value::Uuid(target) => Some(*target.as_bytes()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+            }));
+            // A target the answer listed is covered by the read itself.
+            targets.retain(|target| {
+                listed
+                    .as_ref()
+                    .is_none_or(|listed| !listed.contains(target))
+            });
+            targets.sort_unstable();
+            targets.dedup();
+            if !targets.is_empty() {
+                continuations.push(prepared.reseeded(clause, &targets));
+            }
+        }
+        Ok(continuations)
+    }
+
+    /// The rows of `prepared` through the first `prefix` staged writes, at
+    /// the snapshot.
+    async fn overlay_rows(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        prefix: BatchPrefix,
+        snapshot: Pos,
+        base: &ReadSpec,
+    ) -> Result<Vec<CurrentRow>, Error> {
+        self.db
+            .in_overlay_prefix(self.id, prefix, async |inner, cut| {
+                let read = ReadSpec {
+                    cut: cut.map(|cut| Cut {
+                        seq: snapshot,
+                        ..cut
+                    }),
+                    ..base.clone()
+                };
+                inner.run_for_reader(prepared, identity, &read, true).await
+            })
+            .await
+    }
+
     async fn read_admitted(
         &self,
         prepared: &PreparedQuery,
@@ -15402,6 +15578,54 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             view,
             source: source.clone(),
         };
+        // Gathers its staged rows extend past the answer: hydrated at the
+        // answer's position, so the walk below finds and keeps the rows
+        // they reach, and recorded with the read ([`Self::staged_continuations`]).
+        let continuations = match snapshot {
+            Some(snapshot) => {
+                let base = ReadSpec {
+                    include_deleted,
+                    view: through.view.clone(),
+                    local_only: tier == ReadTier::LocalOnly,
+                    ..ReadSpec::default()
+                };
+                self.staged_continuations(
+                    prepared,
+                    identity,
+                    prefix,
+                    snapshot,
+                    &base,
+                    answer.as_ref().map(|(_, listed)| listed.as_slice()),
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+        if let Some((at, listed)) = &mut answer {
+            for continuation in &continuations {
+                self.db.remote_shape(&continuation.query)?;
+                let more = self
+                    .db
+                    .fetch(
+                        continuation,
+                        Some(*at),
+                        include_deleted,
+                        if tier == ReadTier::Remote {
+                            sync::RemoteReach::REMOTE
+                        } else {
+                            sync::RemoteReach::BEST_EFFORT
+                        },
+                        None,
+                        None,
+                        tier == ReadTier::Remote,
+                        source,
+                    )
+                    .await?;
+                if let Some((_, more)) = more {
+                    listed.extend(more);
+                }
+            }
+        }
         // Relations nest inside the overlay, so they see staged rows too.
         // Offloaded leaves are fetched as for any read.
         let (mut rows, prepared) = self
@@ -15470,6 +15694,17 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .db
                 .widened_read(self.id, prefix.ops, &prepared, identity)
                 .await?;
+            for continuation in &continuations {
+                self.db
+                    .record_read(
+                        self.id,
+                        continuation,
+                        include_deleted,
+                        snapshot,
+                        through.clone(),
+                    )
+                    .await?;
+            }
             self.db
                 .record_read(
                     self.id,
