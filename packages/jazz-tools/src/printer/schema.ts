@@ -36,6 +36,9 @@ export function printTable(table: TableJson, options: TablesPrintOptions): strin
     .filter(([name]) => !tokenColumns.has(name))
     .map(([name, stored]) => {
       const plaintext = Object.hasOwn(encryptedColumns, name) ? encryptedColumns[name] : undefined;
+      // An encrypted text column's pin is on its stored `bytes` column too.
+      if (typeof stored === "object")
+        checkMergeFn(stored, { ...options, path: `${options.path}.columns.${name}` });
       const column = plaintext ?? stored;
       const comment =
         typeof stored === "object" && stored.$comment ? lineComment(stored.$comment) : "";
@@ -228,6 +231,42 @@ function baseColumn(column: ColumnObject, options: TablesPrintOptions): string {
     reason: "unknown column",
   });
   return "s.string()";
+}
+
+/** The merge strategies a merge-function version applies to. */
+const TEXT_MERGES = new Set(["text", "markdown", "html"]);
+
+/**
+ * A stored column's `mergeFn`. The DSL has no way to declare one: version 1
+ * is the default, which `jazz-tools generate` (like the Rust writer) never
+ * writes, so it prints as nothing and loads to the same schema. Any other
+ * value would be lost, so it is reported rather than dropped.
+ */
+function checkMergeFn(column: ColumnObject, options: TablesPrintOptions): void {
+  const version = column.mergeFn;
+  if (version === undefined) return;
+  const report = (reason: string) =>
+    options.unsupported.push({
+      path: `${options.path}.mergeFn`,
+      text: JSON.stringify(version),
+      reason,
+    });
+  if (!isMergeFnVersion(version)) {
+    report("a merge-function version must be an integer from 1");
+  } else if (column.merge === undefined || !TEXT_MERGES.has(column.merge)) {
+    report(
+      'a merge-function version is only for a column with a text merge strategy ("text", "markdown" or "html")',
+    );
+  } else if (version !== 1) {
+    report(
+      "the TS DSL can't declare a merge-function version other than the default 1 yet, so it would be lost",
+    );
+  }
+}
+
+/** A merge-function version: an integer from 1. */
+export function isMergeFnVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }
 
 /** A default value: JSON as is; a `bigint` is a decimal string in JSON and a `bigint` in TS. */
