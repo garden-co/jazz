@@ -684,7 +684,8 @@ export interface MutationErrorEvent {
   /**
    * For a policy refusal (`code: "permission_denied"`), what the policy
    * check said: the table, the operation and the check that refused it,
-   * e.g. ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``.
+   * e.g. ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``, or
+   * why no policy ran (e.g. an anonymous writer); its wording may change.
    * It never includes a policy's conditions or anything read from rows the
    * writer may not read. A refused delete reads the same whether or not the
    * row exists. Meant for logs and diagnostics; match on `code`, not on it.

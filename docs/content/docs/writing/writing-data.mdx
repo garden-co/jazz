@@ -684,11 +684,16 @@ Besides `code` and `reason`, the event says what was refused:
   writes, so naming them reveals nothing new. The list is empty when Jazz can't tell, for example
   for a write refused locally before it got a row id.
 - `detail`: for a policy refusal (`code: "permission_denied"`), what the policy check said, e.g.
-  ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``. It names the table, the operation
-  (`INSERT`, `UPDATE`, `UPSERT`, `DELETE`, `RESTORE`) and the check that refused it (`USING` or
-  `WITH CHECK`), and nothing more. It never shows a policy's conditions, which part of a policy
-  failed, or anything read from rows the writer can't read. A refused delete reads the same whether
-  or not the row exists. Use `detail` for logs and diagnostics, and branch on `code`.
+  ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``. It can name the table, the
+  operation (`INSERT`, `UPDATE`, `UPSERT`, `DELETE`, `RESTORE`) and the check that refused it
+  (`USING` or `WITH CHECK`), or say why no policy ran, e.g. `anonymous identities cannot write`. An
+  update of a row the writer may not read says
+  `read policy denied UPDATE on table todos: the row does not exist or the session may not read it`,
+  and a refusal decided on the whole transaction adds
+  `, on the state the whole transaction leaves behind`. It never shows a policy's conditions,
+  which part of a policy failed, or anything read from rows the writer can't read. A refused delete
+  reads the same whether or not the row exists. Use `detail` for logs and diagnostics, and branch on
+  `code`: its wording may change.
 
 To trace every rejection, including those a `wait(...)` already handled, pass
 `{ includeHandled: true }`. Those events have `handled: true`. They go only to listeners that asked

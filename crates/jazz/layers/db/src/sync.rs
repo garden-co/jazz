@@ -14714,9 +14714,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         })
     }
 
-    /// `message` (about a replicated write, which names tables and
-    /// columns by stored names) with each stored name the current schema
-    /// gives another name spelled by that name, so it reads as the app's.
     /// The name the owner's schema gives the table stored as `stored`
     /// (itself when no table is stored under it).
     pub(crate) fn current_table_name(&self, stored: &str) -> String {
@@ -14742,6 +14739,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .collect()
     }
 
+    /// `message` (about a replicated write, which names tables and
+    /// columns by stored names) with each stored name the current schema
+    /// gives another name spelled by that name, so it reads as the app's.
     fn by_current_names(&self, message: &str) -> String {
         let mut message = message.to_owned();
         for table in self.owner().tables.values() {
