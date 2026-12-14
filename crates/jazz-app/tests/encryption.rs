@@ -2737,3 +2737,85 @@ async fn a_disconnected_member_writes_under_the_key_it_holds() {
     bob.shutdown().await.unwrap();
     app.stop().await;
 }
+
+/// A device that starts offline writes a space under the key it holds, as
+/// one that went offline does: the client tells its runtime the link is
+/// down once it has failed, not only after it was first live. Bob read
+/// Alice's task (his private store keeps its key and his directory the
+/// row), then opens again with the server unreachable; this run never
+/// evaluated the space's mark. The write is tried once, with no wait for
+/// a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_started_offline_writes_under_the_key_it_holds() {
+    use bindings::Project;
+    use jazz_app_support::jazz::link::LinkPhase;
+
+    let app = App::start().await;
+    let alice = app.device().await;
+    assert_eq!(ready(&alice).await, "active");
+    let dir = tempfile::tempdir().unwrap();
+    let store = shared_private_store(MemoryStore::new());
+    let key = DeviceKey::generate().unwrap();
+    let bob_at = |server: &str| {
+        Config::new(app.app_id)
+            .server(server)
+            .user(Auth::Device(key.clone()))
+            .storage(jazz_app_support::Storage::Dir(dir.path().into()))
+            .encryption(store.clone())
+    };
+    let bob = Jazz::open(client_files(), bob_at(&app.relay.endpoint))
+        .await
+        .unwrap();
+    assert_eq!(ready(&bob).await, "active");
+    let project = make_project(&alice, "notes").await;
+    alice
+        .add_member::<Project>(
+            ObjectId::from_uuid(project.parse().unwrap()),
+            bob.account().unwrap(),
+        )
+        .await
+        .unwrap();
+    deliver(&alice).await;
+    add_task(&alice, &project, "from alice").await.unwrap();
+    assert_eq!(titles(&bob, 1).await, ["from alice"]);
+    bob.shutdown().await.unwrap();
+
+    // Nothing listens on the discard port: every attempt fails.
+    let bob = Jazz::open(client_files(), bob_at("http://127.0.0.1:9"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let phase = bob
+                .with_client(|client| async move {
+                    Ok(client.upstream_status().map(|status| status.phase))
+                })
+                .await
+                .unwrap();
+            if phase == Some(LinkPhase::Backoff) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link fails and backs off");
+    let cells = HashMap::from([
+        ("projectId".to_owned(), uuid(&project)),
+        ("title".to_owned(), text("from bob, offline")),
+    ]);
+    let written = bob
+        .with_client(move |client| async move {
+            let (_, _, written) = client.insert("tasks", cells)?;
+            Ok(written)
+        })
+        .await;
+    assert!(
+        written.is_ok(),
+        "an offline write seals under the held key: {written:?}"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    app.stop().await;
+}

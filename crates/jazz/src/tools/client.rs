@@ -109,8 +109,10 @@ pub trait EncryptionRuntime {
     /// Called when the connection to the server goes away (`false`) or
     /// comes back (`true`): while it is down, a write seals under the key
     /// the device holds instead of waiting for a check that needs the
-    /// server (E2EE protocol §3.5). Told every change after the link was
-    /// first live; until then the runtime takes the connection for up.
+    /// server (E2EE protocol §3.5). Told as soon as the client sees the
+    /// change, and once at the start if the link is down then (not while
+    /// its first attempt is still connecting): a runtime never told takes
+    /// the connection for up.
     fn link_changed(&self, _online: bool) {}
     /// Called when the client shuts down: ends the loop.
     fn stop(&self);
@@ -186,8 +188,8 @@ struct Shared {
     /// layer above built ([`JazzClient::connect_with`]).
     encryption: Option<Rc<dyn EncryptionRuntime>>,
     /// Whether the link was up when the encryption runtime last heard
-    /// ([`EncryptionRuntime::link_changed`]); `None` before the link was
-    /// first live.
+    /// ([`EncryptionRuntime::link_changed`]); `None` while the first
+    /// attempt connects.
     encryption_online: Cell<Option<bool>>,
     encryption_declarations: Option<E2eeDeclarations>,
     /// The app, named in slow-query reports.
@@ -449,29 +451,32 @@ impl Shared {
     /// Tells the encryption runtime whether the link is up, when that
     /// changed since it was last told: up while it is live and not
     /// disconnected. A runtime that was never told takes the connection for
-    /// up, so the first time the link is live is only noted; every change
-    /// after it is told.
+    /// up, so while the first attempt connects nothing is told, and the
+    /// link first live is only noted; a link first seen down (disconnected,
+    /// failed, stopped, or no server) is told, as is every change after.
     fn tell_encryption_link(&self) {
+        use crate::link::LinkPhase;
         let Some(encryption) = &self.encryption else {
             return;
         };
-        let online = !*self.upstream_paused.borrow()
-            && self
-                .state
-                .borrow()
-                .link_status
-                .as_ref()
-                .is_some_and(|status| status.phase == crate::link::LinkPhase::Live);
+        let paused = *self.upstream_paused.borrow();
+        let phase = self
+            .state
+            .borrow()
+            .link_status
+            .as_ref()
+            .map(|status| status.phase.clone());
+        let online = !paused && phase == Some(LinkPhase::Live);
         match self.encryption_online.get() {
-            // Not live yet: nothing to tell.
-            None if !online => {}
             // First live: the runtime took the connection for up already.
-            None => self.encryption_online.set(Some(true)),
-            Some(told) if told != online => {
+            None if online => self.encryption_online.set(Some(true)),
+            // The first attempt is still on its way: as at any start.
+            None if !paused && matches!(phase, None | Some(LinkPhase::Connecting)) => {}
+            Some(told) if told == online => {}
+            _ => {
                 self.encryption_online.set(Some(online));
                 encryption.link_changed(online);
             }
-            Some(_) => {}
         }
     }
 
@@ -4269,6 +4274,30 @@ mod tests {
                     client.shared.upstream_paused.send_replace(false);
                     publish_live(&client.shared);
                     assert_eq!(*heard.borrow(), [false, true]);
+                })
+                .await;
+        }
+
+        /// A client whose first attempt fails starts offline, and its runtime
+        /// is told so: before, it was told nothing until the link was first
+        /// live, and took a device that never reached the server for online.
+        #[tokio::test]
+        async fn a_link_first_seen_down_is_told() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (fail, first) = oneshot::channel::<Outcome>();
+                    let (_hold, retry) = oneshot::channel::<Outcome>();
+                    fail.send(Err(NativeTransportError::Retryable(
+                        "server down".to_owned(),
+                    )))
+                    .unwrap();
+                    let (connector, _) = scripted(vec![first, retry]);
+                    let (client, heard) = hearing(connector).await;
+                    until_status(&client, |status| {
+                        status.phase == crate::link::LinkPhase::Backoff
+                    })
+                    .await;
+                    assert_eq!(*heard.borrow(), [false]);
                 })
                 .await;
         }
