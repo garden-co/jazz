@@ -399,6 +399,103 @@ fn the_issue_example_leaves_one_versions_deliveries_and_a_new_device_reads_every
     });
 }
 
+/// Bob has two devices before the space exists: his first reads the space
+/// under version 1, his second never opens it. Alice rotates, and her pass
+/// deletes version 1's delivery to Bob. Both of Bob's devices then read
+/// every row: the first from the keys it holds, the second from Bob's
+/// version-2 delivery and the successor's history.
+///
+/// ```text
+/// alice ──root v1, delivery→bob──► server ◄──reads v1── bob (device 1)
+/// alice ──successor v2, delivery→bob; delete v1→bob──► server
+/// bob (device 1), bob (device 2) ──► every row
+/// ```
+#[test]
+fn both_of_a_recipients_devices_read_every_version_after_compaction() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let bobs_second = new_device(&server, &bob, 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        alice.write(&server, space, "under v1");
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let v1 = BTreeSet::from(["under v1".to_owned()]);
+        assert_eq!(bob.bodies(&server, space), v1);
+
+        assert_eq!(alice.rotate(&server, space), 1);
+        alice.write(&server, space, "under v2");
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(live(&server, space), [BTreeSet::new(), ids(&[&bob])]);
+
+        let every = BTreeSet::from(["under v1".to_owned(), "under v2".to_owned()]);
+        assert_eq!(bob.bodies(&server, space), every);
+        assert_eq!(bobs_second.bodies(&server, space), every);
+    });
+}
+
+/// Alice and Bob rotate the space at the same time, each from version 1.
+/// Their rotations commit one after the other, so the chain stays linear,
+/// and their passes leave only the current version's deliveries. Every
+/// member, and a new device of Carol's, reads every row.
+///
+/// ```text
+/// alice ──rotate──┐
+/// bob   ──rotate──┴─► server: v1 → v2 → v3
+/// passes ──delete v1, v2 deliveries──► only v3's live
+/// ```
+#[test]
+fn concurrent_rotations_leave_the_current_versions_deliveries_and_every_row_readable() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &alice);
+        for member in [&bob, &carol] {
+            add_member(&server, &alice, space, &member.id());
+        }
+        alice.write(&server, space, "under v1");
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+        for member in [&bob, &carol] {
+            assert_eq!(
+                member.bodies(&server, space),
+                BTreeSet::from(["under v1".to_owned()])
+            );
+        }
+
+        let (by_alice, by_bob) = drive(
+            &server,
+            &[&alice.db, &bob.db],
+            futures::future::join(
+                alice.client.rotate(&alice.db, &alice.address(space)),
+                bob.client.rotate(&bob.db, &bob.address(space)),
+            ),
+        );
+        assert_eq!(by_alice.unwrap(), 2);
+        assert_eq!(by_bob.unwrap(), 2);
+        assert_eq!(versions(&server, space).len(), 3, "two rotations, in a line");
+        alice.write(&server, space, "after both");
+        for _ in 0..2 {
+            for member in [&alice, &bob, &carol] {
+                member.pass(&server, space).unwrap();
+            }
+        }
+        let live = live(&server, space);
+        // The later rotation's author holds its version as the author;
+        // the other two members hold it by a delivery.
+        assert_eq!(live.last().map(BTreeSet::len), Some(2), "{live:?}");
+        assert!(live[..live.len() - 1].iter().all(BTreeSet::is_empty), "{live:?}");
+
+        let every = BTreeSet::from(["under v1".to_owned(), "after both".to_owned()]);
+        for member in [&alice, &bob, &carol] {
+            assert_eq!(member.bodies(&server, space), every);
+        }
+        assert_eq!(new_device(&server, &carol, 4).bodies(&server, space), every);
+    });
+}
+
 /// Contract: an author that goes offline after its rotation's first batch
 /// finishes on its next start. Alice rotates a space of 101 other members:
 /// the rotation delivers to 100 and leaves one for the background pass, but
