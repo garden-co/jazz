@@ -16,6 +16,7 @@ import {
 import { createAppMigration, generateApp } from "../dev/project.js";
 import { SYSTEM_POLICIES_FILE, systemPoliciesText } from "../dev/migrations.js";
 import { printTs } from "../printer/cli.js";
+import { loadModule as loadSchemaModule } from "../schema-loader.js";
 import { loadNapiModule } from "../runtime/testing/napi-runtime-test-utils.js";
 
 const { createWorkspace } = createCliFixtures(import.meta.url);
@@ -204,6 +205,29 @@ export const permissions = schema.definePermissions({
     await rm(join(root, "migrations"), { recursive: true });
     expect(await generated(root)).toEqual(files);
     expect(existsSync(join(root, "migrations", SYSTEM_POLICIES_FILE))).toBe(false);
+  });
+
+  it("removes the system policies file a failed generate of a new app wrote", async () => {
+    const root = await project(`
+import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  rooms: s.table({ name: s.string().encrypted() }, {}, { space: "id" }),
+});
+export const permissions = schema.definePermissions({
+  rooms: { read: (room) => schema.isMember("rooms", room.id) },
+});
+`);
+    const policiesFile = join(root, "migrations", SYSTEM_POLICIES_FILE);
+    // The first snapshot, written after the system policies file, fails.
+    const loadModule = async (file: string) => {
+      if (file === policiesFile) throw new Error("the first snapshot failed");
+      return loadSchemaModule(file);
+    };
+    await expect(generateApp({ cwd: root, loadModule })).rejects.toThrow(
+      "the first snapshot failed",
+    );
+    expect(existsSync(policiesFile)).toBe(false);
+    expect(existsSync(join(root, "jazz.app.json"))).toBe(false);
   });
 
   it("stores every type the example app encrypts as bytes, its plaintext type in the entry", async () => {
