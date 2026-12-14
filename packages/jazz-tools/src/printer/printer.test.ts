@@ -592,6 +592,84 @@ describe("the schema printer", () => {
     }
   });
 
+  // A text column's merge-function pin (`mergeFn`) is on its stored column,
+  // the `bytes` one for an encrypted column. The DSL can't declare one: the
+  // default, 1, is never written back, so it prints as nothing; anything
+  // else would be lost, so it is reported.
+  const pinnedNotes = (title: unknown, body: unknown) =>
+    app({
+      notes: {
+        columns: {
+          title: { type: "string", merge: "text", mergeFn: title },
+          body: { type: "bytes", merge: "markdown", mergeFn: body },
+        },
+        encryption: { scope: "notes", space: "id", columns: { body: "string" } },
+      },
+    });
+  const notesPermissions: PermissionsJson = {
+    format: 1,
+    tables: {
+      notes: {
+        read: "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)",
+      },
+    },
+  };
+  const withoutMergeFn = (a: AppJson): AppJson =>
+    JSON.parse(JSON.stringify(a, (key, value) => (key === "mergeFn" ? undefined : value)));
+
+  it("round-trips the default merge-function pin on stored and encrypted text columns", () => {
+    const original = pinnedNotes(1, 1);
+    const out = printSchemaTs({ ...original, defaultMergeFn: 1 }, notesPermissions);
+    expect(out.unsupported).toEqual([]);
+    expect(out.files["schema.ts"]).toContain('title: s.string().merge("text")');
+    expect(out.files["schema.ts"]).toContain('body: s.string().merge("markdown").encrypted()');
+    const printed: { schema: unknown } = new Function(
+      "s",
+      out.files["schema.ts"]!.replace(/^import .*$/m, "").replaceAll("export const", "const") +
+        "\nreturn { schema, permissions };",
+    )(s);
+    expect({ format: 1, ...readableSchema(printed.schema) }).toEqual(withoutMergeFn(original));
+  });
+
+  it("reports a merge-function pin it would lose, stored or encrypted", () => {
+    const unsupported = (a: AppJson) =>
+      printSchemaTs(a, notesPermissions).unsupported.map(({ path, text }) => ({ path, text }));
+    expect(unsupported(pinnedNotes(undefined, undefined))).toEqual([]);
+    expect(unsupported(pinnedNotes(2, 3))).toEqual([
+      { path: "tables.notes.columns.title.mergeFn", text: "2" },
+      { path: "tables.notes.columns.body.mergeFn", text: "3" },
+    ]);
+    expect(unsupported(pinnedNotes(0, "1"))).toEqual([
+      { path: "tables.notes.columns.title.mergeFn", text: "0" },
+      { path: "tables.notes.columns.body.mergeFn", text: '"1"' },
+    ]);
+    // Only a text strategy has a merge function.
+    expect(
+      unsupported(
+        app({ counts: { columns: { n: { type: "int", merge: "counter", mergeFn: 1 } } } }),
+      ),
+    ).toEqual([{ path: "tables.counts.columns.n.mergeFn", text: "1" }]);
+    expect(unsupported({ ...pinnedNotes(1, 1), defaultMergeFn: 2 })).toEqual([
+      { path: "defaultMergeFn", text: "2" },
+    ]);
+  });
+
+  it("prints default merge-function pins and generates the same app", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jazz-print-merge-fn-"));
+    const path = join(dir, "jazz.app.json");
+    const original = pinnedNotes(1, 1);
+    try {
+      await writeFile(path, JSON.stringify(original));
+      await writeFile(join(dir, "jazz.permissions.json"), JSON.stringify(notesPermissions));
+      await printTs({ dir });
+      await generateApp({ cwd: dir, force: true });
+      // Version 1 is the default, which the Rust writer never writes.
+      expect(read(path).tables).toEqual(withoutMergeFn(original).tables);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
   it("records the app's system policies in migrations/system-policies.ts, even without history", async () => {
     const app = {
       format: 1,
