@@ -133,7 +133,7 @@ URL or credential (see
 const client = await jazz.createClient();
 ```
 
-In a request handler, check for a signed-out request before passing the session to either method.
+Check for a missing session before passing it to either method. Signed-out requests and users without a Jazz account both return `null`.
 
 ```ts
 const session = await jazz.sessionFor(request);
@@ -146,6 +146,7 @@ if (!session) return new Response("Sign in first", { status: 401 });
 | `await jazz.forUser(userId, { claims })`   | `await client.forUser({ userId, claims })`           |
 | `await client.forUser(userId, { claims })` | `await client.forUser({ userId, claims })`           |
 | `await client.forUser(userId)`             | `await client.forUser({ userId })`                   |
+| `await jazz.accountFor(request)`           | `session?.user ?? null`                              |
 | `await jazz.forReqUser(request)`           | `await client.forUser(session)`                      |
 | `await jazz.withAttribution(request)`      | `await client.withAttribution(session)`              |
 | a device account's request to `forReqUser` | `jazz.sessionFor(request, { deviceAccounts: true })` |

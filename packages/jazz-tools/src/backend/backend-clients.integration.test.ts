@@ -249,7 +249,7 @@ describe("scoped backend clients", () => {
     const request = new Request("http://app/x", {
       headers: { authorization: `Bearer ${await sign({ sub: "worker" })}` },
     });
-    expect(await jazz.accountFor(request)).toBe(account);
+    expect((await jazz.sessionFor(request))?.user).toBe(account);
     // Sign-in and the socket each asked for a token.
     expect(tokens).toBeGreaterThanOrEqual(2);
   });
@@ -635,7 +635,7 @@ describe("trusted backend clients", () => {
     expect((refusal as Error).message).toMatch(/^forUser: user "bob" has no Jazz account yet/);
     // The lookup made none.
     expect(
-      await jazz.accountFor(new Request("http://app/x", { headers: { "x-test-user": "bob" } })),
+      await jazz.sessionFor(new Request("http://app/x", { headers: { "x-test-user": "bob" } })),
     ).toBeNull();
     const bob = await jazz.createAccountFor("bob");
     const asBob = await client!.forUser({ userId: "bob" });

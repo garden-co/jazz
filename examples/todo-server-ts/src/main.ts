@@ -11,7 +11,6 @@ import { join } from "node:path";
 import {
   createJazz,
   fromJWT,
-  isNoJazzAccountError,
   memory,
   remote,
   files,
@@ -245,11 +244,6 @@ export async function createServer(
       res.locals.userId = session.user;
       next();
     } catch (e) {
-      // A signed-in caller who never signed in here (POST /sign-in) has no account yet.
-      if (isNoJazzAccountError(e)) {
-        res.status(401).json({ error: "Unauthorized" });
-        return;
-      }
       next(e);
     }
   });

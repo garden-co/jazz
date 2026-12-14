@@ -62,7 +62,7 @@ describe("createJazz, opened on first use", () => {
     });
     cleanups.push(() => first.close());
     const alice = await first.createAccountFor("alice");
-    await expect(first.accountFor(request)).resolves.toBe(alice);
+    await expect(first.sessionFor(request)).resolves.toMatchObject({ user: alice });
     const appId = first.appId;
 
     // A hot reload evaluates the module again: the same store, new options.
@@ -76,7 +76,7 @@ describe("createJazz, opened on first use", () => {
     expect(reloaded).toBe(first);
     expect(reloaded.basePath).toBe("/api/jazz");
     const bob = await reloaded.createAccountFor("bob");
-    await expect(reloaded.accountFor(request)).resolves.toBe(bob);
+    await expect(reloaded.sessionFor(request)).resolves.toMatchObject({ user: bob });
     expect(bob).not.toBe(alice);
     expect(reloaded.appId).toBe(appId);
     // A client opened on it reaches the same core.
@@ -146,7 +146,7 @@ describe("createJazz, opened on first use", () => {
     expect(other).toBe(ready);
     expect(await client.db.all(app.todos.where({ owner: randomUUID() }))).toEqual([]);
     expect(account).toBeTruthy();
-    await expect(jazz.accountFor(request)).resolves.toBe(account);
+    await expect(jazz.sessionFor(request)).resolves.toMatchObject({ user: account });
     await client.close();
     // A createJazz while the close runs waits for it, not for a held lock.
     const closing = jazz.close();

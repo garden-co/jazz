@@ -15,7 +15,7 @@ import {
   type Jazz,
 } from "./index.js";
 
-// `sessionFor` and `accountFor` on a plain HTTP request from a device
+// `sessionFor` on a plain HTTP request from a device
 // account (#5500): the request carries the device account's proof as
 // `Authorization: Bearer` (`db.getDeviceAccountProof()`), checked as a sync
 // socket's is, and admitted by the core. Only with `{ deviceAccounts: true }`,
@@ -109,10 +109,8 @@ describe("sessionFor a device account", () => {
     expect(client.db.getDeviceAccountProof({ audience: "https://other.example/jazz" })).toBe(null);
     const request = () => route(origin, bearer(proof!));
 
-    // Without the opt-in, sessionFor and accountFor take no device account.
+    // Without the opt-in, sessionFor takes no device account.
     await expect(jazz.sessionFor(request())).resolves.toBeNull();
-    await expect(jazz.accountFor(request())).resolves.toBeNull();
-    await expect(jazz.accountFor(request(), opt)).resolves.toBe(account);
     const session = await jazz.sessionFor(request(), opt);
     expect(session).toMatchObject({ user: account, authMode: "device-account" });
     const db = await backend.forUser(session!);
@@ -195,7 +193,9 @@ describe("sessionFor a device account", () => {
     const secret = generateSecret();
     const token = signToken(secret, { audience: jazz.appId });
     const account = localFirstAccountId(jazz.appId, identityOf(secret).subject);
-    await expect(jazz.accountFor(route("http://app", bearer(token)), opt)).resolves.toBe(account);
+    await expect(jazz.sessionFor(route("http://app", bearer(token)), opt)).resolves.toMatchObject({
+      user: account,
+    });
     const backend = await clientOf(jazz);
     const db = await backend.forUser(
       (await jazz.sessionFor(route("http://app", bearer(token)), opt))!,
@@ -218,9 +218,9 @@ describe("sessionFor a device account", () => {
     const endpoint = `${origin}/jazz`;
     const secret = generateSecret();
     const valid = signToken(secret, { audience: endpoint });
-    await expect(jazz.accountFor(route(origin, bearer(valid)), opt)).resolves.toEqual(
-      expect.any(String),
-    );
+    await expect(jazz.sessionFor(route(origin, bearer(valid)), opt)).resolves.toMatchObject({
+      user: expect.any(String),
+    });
 
     const [header, claims, signature] = valid.split(".") as [string, string, string];
     // Another subject under the same signature.
@@ -245,16 +245,10 @@ describe("sessionFor a device account", () => {
       "another app's proof": signToken(secret, { audience: randomUUID() }),
     };
     for (const [what, token] of Object.entries(refused)) {
-      const calls = [
-        (request: Request) => jazz.sessionFor(request, opt),
-        (request: Request) => jazz.accountFor(request, opt),
-      ];
-      for (const call of calls) {
-        await expect(call(route(origin, bearer(token))), what).rejects.toMatchObject({
-          name: "RequestAuthenticationError",
-          code: "invalid_device_proof",
-        });
-      }
+      await expect(jazz.sessionFor(route(origin, bearer(token)), opt), what).rejects.toMatchObject({
+        name: "RequestAuthenticationError",
+        code: "invalid_device_proof",
+      });
     }
     // The page's origin only counts when it is this host or an allowed one.
     await expect(
@@ -271,7 +265,6 @@ describe("sessionFor a device account", () => {
     for (const headers of [{}, { authorization: "Bearer not-a-jwt" }] as Record<string, string>[]) {
       await expect(jazz.sessionFor(route(origin, headers))).resolves.toBeNull();
       await expect(jazz.sessionFor(route(origin, headers), opt)).resolves.toBeNull();
-      await expect(jazz.accountFor(route(origin, headers), opt)).resolves.toBeNull();
     }
   });
 
@@ -285,7 +278,6 @@ describe("sessionFor a device account", () => {
     cleanups.push(() => jazz.close());
     const token = signToken(generateSecret(), { audience: jazz.appId });
     await expect(jazz.sessionFor(route("http://app", bearer(token)), opt)).resolves.toBeNull();
-    await expect(jazz.accountFor(route("http://app", bearer(token)), opt)).resolves.toBeNull();
   });
 
   it("lets the user authenticate names win, and refuses a key its link revoked", async () => {
@@ -302,14 +294,13 @@ describe("sessionFor a device account", () => {
     const backend = await clientOf(jazz);
     const secret = generateSecret();
     const token = signToken(secret, { audience: jazz.appId });
-    const guestAccount = await jazz.accountFor(route(origin, bearer(token)), opt);
+    const guestAccount = (await jazz.sessionFor(route(origin, bearer(token)), opt))?.user;
     expect(guestAccount).toEqual(expect.any(String));
 
     // Bob signs in elsewhere; a request carrying his credential and the
-    // device's proof is his, never the device account's, in all three.
+    // device's proof is his, never the device account's.
     const bob = await jazz.createAccountFor("bob");
     const bobWithProof = () => route(origin, { ...bearer(token), "x-test-user": "bob" });
-    await expect(jazz.accountFor(bobWithProof(), opt)).resolves.toBe(bob);
     const bobSession = await jazz.sessionFor(bobWithProof(), opt);
     expect(bobSession).toMatchObject({
       identity: { subject: "bob" },
@@ -353,13 +344,11 @@ describe("sessionFor a device account", () => {
     expect(((await linked.json()) as { account: string }).account).toBe(guestAccount);
     const revoked = { name: "RequestAuthenticationError", code: "device_account_revoked" };
     await expect(jazz.sessionFor(route(origin, bearer(token)), opt)).rejects.toMatchObject(revoked);
-    await expect(jazz.accountFor(route(origin, bearer(token)), opt)).rejects.toMatchObject(revoked);
-    // Without the opt-in, neither looks at the proof at all.
+    // Without the opt-in, sessionFor does not look at the proof at all.
     await expect(jazz.sessionFor(route(origin, bearer(token)))).resolves.toBeNull();
-    await expect(jazz.accountFor(route(origin, bearer(token)))).resolves.toBeNull();
     // alice herself still acts as the account.
-    await expect(jazz.accountFor(route(origin, { "x-test-user": "alice" }))).resolves.toBe(
-      guestAccount,
+    await expect(jazz.sessionFor(route(origin, { "x-test-user": "alice" }))).resolves.toMatchObject(
+      { user: guestAccount },
     );
   });
 
@@ -406,23 +395,20 @@ describe("sessionFor a device account", () => {
     cleanups.push(() => jazz.close());
     const token = signToken(generateSecret(), { audience: appId });
     const request = () => route("http://app", bearer(token));
-    await expect(jazz.accountFor(request(), opt)).resolves.toEqual(expect.any(String));
+    await expect(jazz.sessionFor(request(), opt)).resolves.toMatchObject({
+      user: expect.any(String),
+    });
 
     // Another 403 is the server's problem, not the caller's key.
     answer.status = 403;
     answer.body = "Admin auth not configured";
-    for (const call of [
-      () => jazz.sessionFor(request(), opt),
-      () => jazz.accountFor(request(), opt),
-    ]) {
-      const error = await call().then(
-        () => null,
-        (thrown: unknown) => thrown,
-      );
-      expect(error).toBeInstanceOf(Error);
-      expect(error).not.toMatchObject({ name: "RequestAuthenticationError" });
-      expect((error as Error).message).toMatch(/found-local-first failed \(403\)/);
-    }
+    const error = await jazz.sessionFor(request(), opt).then(
+      () => null,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toMatchObject({ name: "RequestAuthenticationError" });
+    expect((error as Error).message).toMatch(/found-local-first failed \(403\)/);
     // The core's own refusal of the identity is a revoked key.
     answer.body = "identity_not_authorized";
     await expect(jazz.sessionFor(request(), opt)).rejects.toMatchObject({

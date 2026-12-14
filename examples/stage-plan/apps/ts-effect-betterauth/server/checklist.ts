@@ -1,5 +1,4 @@
 import { Data, Effect, Option } from "effect";
-import { isNoJazzAccountError } from "jazz-tools/backend";
 import { Jazz } from "jazz-tools/effect";
 import { app } from "../jazz.generated";
 import { addChecklist } from "../src/model";
@@ -18,14 +17,10 @@ class RouteError extends Data.TaggedError("RouteError")<{
 export function checklistRoute(request: Request, showId: string): Promise<Response> {
   const program = Effect.gen(function* () {
     // Null when signed out, or signed in without a Jazz account yet.
-    const session = yield* Effect.promise(async () =>
-      (await jazz()).sessionFor(request).catch((error: unknown) => {
-        if (isNoJazzAccountError(error)) return null;
-        throw error;
-      }),
-    );
-    if (!session) return yield* new RouteError({ status: 401, message: "sign in required" });
-    const { account } = session;
+    const session = yield* Effect.promise(async () => (await jazz()).sessionFor(request));
+    const account = session?.user;
+    if (!session || !account)
+      return yield* new RouteError({ status: 401, message: "sign in required" });
     const client = yield* Effect.promise(() => jazzClient());
     const db = Jazz.fromDb(yield* Effect.promise(() => client.forUser(session)));
 

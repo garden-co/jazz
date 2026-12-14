@@ -22,11 +22,7 @@ export async function verifiedRequest(
   client: BackendClientSession,
   request: Request,
 ): Promise<VerifiedRequest | null> {
-  const session = await jazz.sessionFor(request).catch((error: unknown) => {
-    // A NoJazzAccountError, by its code: this module stays free of the backend's runtime.
-    if ((error as { code?: unknown } | null)?.code === "no_account") return null;
-    throw error;
-  });
+  const session = await jazz.sessionFor(request);
   if (!session?.user) return null;
   return {
     accountId: session.user,

@@ -29,7 +29,7 @@ export function config(): Response {
 export async function bootstrap(request: Request): Promise<Response> {
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session?.user) return Response.json({ error: "sign in required" }, { status: 401 });
-  const account = await (await backendJazz()).accountFor(request);
+  const account = (await (await backendJazz()).sessionFor(request))?.user;
   if (!account) return Response.json({ error: "account required" }, { status: 401 });
   const firstReply = await bootstrapWorkspace(account, session.user.id, session.user.name);
   if (firstReply) inBackground(firstReply);

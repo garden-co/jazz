@@ -14,7 +14,7 @@ export async function POST(request: Request) {
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session?.user) return Response.json({ error: "sign in required" }, { status: 401 });
   // The same session cookie names the operator's Jazz account.
-  const accountId = await (await jazz()).accountFor(request);
+  const accountId = (await (await jazz()).sessionFor(request))?.user;
   if (!accountId) return Response.json({ error: "account required" }, { status: 401 });
 
   const body = (await request.json().catch(() => ({}))) as { warehouseId?: unknown };

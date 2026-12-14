@@ -10,7 +10,7 @@ const client = await jazz.createClient();
 
 client.db; // was jazz.db
 await client.forUser({ userId, claims }); // was jazz.forUser(userId, { claims })
-const session = await jazz.sessionFor(request); // null when signed out
+const session = await jazz.sessionFor(request); // null when signed out or missing an account
 if (session) {
   await client.forUser(session); // was jazz.forReqUser(request)
   await client.withAttribution(session); // was jazz.withAttribution(request)
@@ -23,7 +23,9 @@ if (session) {
 
 `jazz.createClient()` uses the app and permissions already published by Jazz and defaults to memory. Remote clients keep the existing `createJazzClient({ serverUrl, app, permissions, driver, credential })` API. Both return a `BackendClientSession`. Trusted clients can now use `await client.withAttribution({ userId })` or `await client.withAttribution({ accountId })` to keep backend authority and record authorship. A verified request session preserves the exact login and stays local to its process and app.
 
-`jazz.sessionFor(request)` answers `null` for a signed-out request (where `forReqUser` threw `signed_out`) and throws `NoJazzAccountError` for a user without an account. It takes a device account's `Authorization: Bearer` proof only with `{ deviceAccounts: true }`, which `forReqUser` always did. A client of a Jazz needs no token or server URL, and checks that its permissions are the ones the Jazz publishes (`bundle_mismatch` otherwise). `jazz-tools/effect/backend` keeps `JazzBackend.forReqUser` and `withAttribution`; `JazzBackend.fromJazz` and `layerJazz` now take the client too, and `JazzBackend.layer` opens one.
+**Breaking:** Replace `await jazz.accountFor(request)` with `(await jazz.sessionFor(request))?.user ?? null`. A signed-out request and an authenticated user without a Jazz account both return `null`. Explicit user and account ID lookups still throw `NoJazzAccountError` for a missing account.
+
+`jazz.sessionFor(request)` takes a device account's `Authorization: Bearer` proof only with `{ deviceAccounts: true }`, which `forReqUser` always did. `jazz-tools/effect/backend` keeps `JazzBackend.forReqUser` and `withAttribution`; `JazzBackend.fromJazz` and `layerJazz` now take the client too, and `JazzBackend.layer` opens one.
 
 **Breaking provider imports:** Import `vercel`, `perBranch`, `vercelBlob` and their Vercel types from `jazz-tools/vercel`, `rivet` from `jazz-tools/rivet`, and `durableObjects` from `jazz-tools/cloudflare`. Import the Worker routing helpers (`jazzBackend`, `jazzWorkerFetch` and their types) from `jazz-tools/cloudflare` too. The `jazz-tools/durable-object` entry point has been removed. Its core, routing and blob helpers are available from `jazz-tools/cloudflare`. Shared APIs such as `createJazz`, `createJazzClient`, `remote`, `sqlite` and `s3` are still exported by `jazz-tools/backend`.
 

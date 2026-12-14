@@ -181,18 +181,16 @@ describe("createJazz", () => {
     expect(seen.map((todo) => todo.title)).toEqual(["from alice"]);
     // Bob never signed in: looking him up or asking who he is makes no account.
     const bobRequest = () => new Request("http://app/x", { headers: { "x-test-user": "bob" } });
-    await expect(jazz.accountFor(bobRequest())).resolves.toBeNull();
-    await expect(jazz.sessionFor(bobRequest())).rejects.toMatchObject({
+    await expect(jazz.sessionFor(bobRequest())).resolves.toBeNull();
+    await expect(client.forUser({ userId: "bob" })).rejects.toMatchObject({
       name: "NoJazzAccountError",
       code: "no_account",
       userId: "bob",
     });
-    await expect(client.forUser({ userId: "bob" })).rejects.toMatchObject({ code: "no_account" });
-    await expect(jazz.accountFor(bobRequest())).resolves.toBeNull();
+    await expect(jazz.sessionFor(bobRequest())).resolves.toBeNull();
     // The backend creates his account on purpose, and then acts as him.
     const bobAccount = await jazz.createAccountFor("bob");
     await expect(jazz.createAccountFor("bob")).resolves.toBe(bobAccount);
-    await expect(jazz.accountFor(bobRequest())).resolves.toBe(bobAccount);
     const bob = await sessionOf(jazz, bobRequest());
     expect(bob).toMatchObject({
       identity: { subject: "bob" },
@@ -203,9 +201,9 @@ describe("createJazz", () => {
     expect(await asBob.all(app.todos)).toEqual([]);
     // API routes can name the request's account without a client credential.
     await expect(
-      jazz.accountFor(new Request("http://app/x", { headers: { "x-test-user": "alice" } })),
-    ).resolves.toBe(alice.session!.user!);
-    await expect(jazz.accountFor(new Request("http://app/x"))).resolves.toBeNull();
+      jazz.sessionFor(new Request("http://app/x", { headers: { "x-test-user": "alice" } })),
+    ).resolves.toMatchObject({ user: alice.session!.user! });
+    await expect(jazz.sessionFor(new Request("http://app/x"))).resolves.toBeNull();
     // Server actions: backend authority, writes stamped as the request's user.
     const onBehalf = await client.withAttribution(
       await sessionOf(jazz, new Request("http://app/x", { headers: { "x-test-user": "alice" } })),
@@ -644,13 +642,15 @@ describe("createJazz", () => {
         },
       });
     // The token names the user; they have no account until one is made.
-    await expect(jazz.accountFor(await bearer("user_01"))).resolves.toBeNull();
+    await expect(jazz.sessionFor(await bearer("user_01"))).resolves.toBeNull();
     const account = await jazz.createAccountFor("user_01");
     expect(account).toEqual(expect.any(String));
     // A fresh token for the same user opens the same account.
-    await expect(jazz.accountFor(await bearer("user_01"))).resolves.toBe(account);
-    await expect(jazz.accountFor(await bearer("user_02"))).resolves.toBeNull();
-    await expect(jazz.accountFor(new Request("http://app/x"))).resolves.toBeNull();
+    await expect(jazz.sessionFor(await bearer("user_01"))).resolves.toMatchObject({
+      user: account,
+    });
+    await expect(jazz.sessionFor(await bearer("user_02"))).resolves.toBeNull();
+    await expect(jazz.sessionFor(new Request("http://app/x"))).resolves.toBeNull();
   }, 60_000);
 
   it("links only a guest whose proof is for this app or this endpoint", async () => {
@@ -1293,7 +1293,7 @@ describe("createJazz", () => {
       method: "POST",
     });
     expect(await backendUser.json()).toEqual({ user: null });
-    await expect(jazz.accountFor(new Request("http://app/x"))).resolves.toBeNull();
+    await expect(jazz.sessionFor(new Request("http://app/x"))).resolves.toBeNull();
 
     // And its sync session is let in.
     const guestSession = await createJazzClient({
@@ -1334,12 +1334,12 @@ describe("createJazz", () => {
       ["secret-token", /returned a string$/],
     ] as const) {
       answer = wrong;
-      await expect(jazz.accountFor(request())).rejects.toThrow(
+      await expect(jazz.sessionFor(request())).rejects.toThrow(
         /^createJazz: authenticate must return \{ userId: string, expiresAt: number \}, acceptDeviceAccounts\(request\) or null/,
       );
-      await expect(jazz.accountFor(request())).rejects.toThrow(shown);
+      await expect(jazz.sessionFor(request())).rejects.toThrow(shown);
       // It names the answer's shape, never its values: a wrong answer may be a token.
-      const error = await jazz.accountFor(request()).catch((caught: Error) => caught);
+      const error = await jazz.sessionFor(request()).catch((caught: Error) => caught);
       expect(String(error)).not.toMatch(/secret-token/);
       const response = await fetch(`${origin}/jazz/apps/${jazz.appId}/accounts/backend-user`, {
         method: "POST",
@@ -1349,9 +1349,9 @@ describe("createJazz", () => {
     }
     // A user and no one still work as before.
     answer = { userId: "alice", expiresAt: inAnHour() };
-    await expect(jazz.accountFor(request())).resolves.toBeNull();
+    await expect(jazz.sessionFor(request())).resolves.toBeNull();
     answer = undefined;
-    await expect(jazz.accountFor(request())).resolves.toBeNull();
+    await expect(jazz.sessionFor(request())).resolves.toBeNull();
   }, 30_000);
 
   // An Expo app is a CommonJS package: an ESM backend importing its
@@ -1494,7 +1494,7 @@ describe("createJazz", () => {
       .poll(() => remembered.db.getSyncStatus().link, { timeout: 20_000, interval: 100 })
       .toMatchObject({ state: "offline", reason: "auth" });
     const asAlice = new Request("http://app/x", { headers: { "x-test-user": "alice" } });
-    await expect(second.accountFor(asAlice)).resolves.toBeNull();
+    await expect(second.sessionFor(asAlice)).resolves.toBeNull();
 
     // Her sign-in gives her an account on the new core, and syncs.
     const again = await createJazzClient({
@@ -1507,7 +1507,7 @@ describe("createJazz", () => {
     await again.refresh();
     const account = again.getSnapshot().client!.session!.user!;
     expect(account).not.toBe(firstAccount);
-    await expect(second.accountFor(asAlice)).resolves.toBe(account);
+    await expect(second.sessionFor(asAlice)).resolves.toMatchObject({ user: account });
     await again
       .getSnapshot()
       .client!.db.insert(app.todos, { title: "after the reset", owner: account })
@@ -1819,9 +1819,8 @@ describe("createJazz", () => {
     // route that asks for her account, or acts as her, before her browser's
     // guest links leaves the link open.
     const asAlice = () => new Request("http://app/x", { headers: { "x-test-user": "alice" } });
-    await expect(jazz.accountFor(asAlice())).resolves.toBeNull();
+    await expect(jazz.sessionFor(asAlice())).resolves.toBeNull();
     const client = await clientOf(jazz);
-    await expect(jazz.sessionFor(asAlice())).rejects.toMatchObject({ code: "no_account" });
     await expect(client.forUser({ userId: "alice" })).rejects.toMatchObject({ code: "no_account" });
     // createAccountFor needs the user's id, and rejects without one.
     await expect(jazz.createAccountFor("")).rejects.toThrow(/pass the user's id/);
@@ -1842,7 +1841,7 @@ describe("createJazz", () => {
     const { account } = (await linked.json()) as { account: string };
     const after = (await (await post("backend-user", "alice")).json()) as { account: string };
     expect(after.account).toBe(account);
-    await expect(jazz.accountFor(asAlice())).resolves.toBe(account);
+    await expect(jazz.sessionFor(asAlice())).resolves.toMatchObject({ user: account });
     const alice = await sessionOf(jazz, asAlice());
     expect(alice.user).toBe(account);
     await expect(client.forUser(alice)).resolves.toBeDefined();
@@ -3454,7 +3453,7 @@ describe("createJazz", () => {
     // An account one instance creates is the account every instance finds.
     const bobAccount = await jazz.createAccountFor("bob");
     const bobRequest = new Request("http://app/x", { headers: { "x-test-user": "bob" } });
-    await expect(other.accountFor(bobRequest)).resolves.toBe(bobAccount);
+    await expect(other.sessionFor(bobRequest)).resolves.toMatchObject({ user: bobAccount });
     const asBob = await otherClient.forUser(await sessionOf(other, bobRequest));
     expect(await asBob.all(app.todos)).toEqual([]);
 
@@ -4290,8 +4289,10 @@ describe("clients of a createJazz", () => {
     }).ready();
     cleanups.push(() => jazz.close());
     await expect(jazz.sessionFor(new Request("http://app/x"))).resolves.toBeNull();
-    // No account yet: an error of its own, which apps match across copies of jazz-tools.
-    const error = await jazz.sessionFor(as("alice")).catch((caught: unknown) => caught);
+    await expect(jazz.sessionFor(as("alice"))).resolves.toBeNull();
+    // Explicit lookups still report a missing account across copies of jazz-tools.
+    const client = await clientOf(jazz);
+    const error = await client.forUser({ userId: "alice" }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(NoJazzAccountError);
     expect(isNoJazzAccountError(error)).toBe(true);
     expect(error).toMatchObject({ code: "no_account", userId: "alice" });

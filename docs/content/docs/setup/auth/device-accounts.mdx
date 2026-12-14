@@ -171,14 +171,12 @@ returns `null`, as before. When `authenticate` names a user for the request (a s
 the proof.
 
 Anyone can make a device account, so a device account's `forUser` database is only as
-restricted as your permissions make it, exactly as its own sync is. That's why `sessionFor` and
-`accountFor` don't take device accounts unless you ask, as above, and
-`jazz.accountFor(request, { deviceAccounts: true })`. Without it, they answer as if no one were
-signed in. Use `session.authMode === "device-account"` to identify a device login.
+restricted as your permissions make it, exactly as its own sync is. By default, `sessionFor` returns
+`null` for a device login. Pass `{ deviceAccounts: true }` to accept a device proof.
+Use `session.authMode === "device-account"` to identify a device login.
 Check authorization yourself before calling `await client.withAttribution(session)`,
-which keeps backend permissions. With the option,
-`sessionFor` and `accountFor` create the device account on the backend if the device never
-synced, as its first sync would; don't read its answer as "a signed-in user".
+which keeps backend permissions. If the device has never synced, accepting its proof
+creates the device account on the backend just as its first sync would.
 
 <Callout type="warn">
   The proof opens this account's sync until it expires. Don't log it or forward it to other
@@ -289,7 +287,7 @@ await jazz.deviceAccounts.setClassicalKeys("unpublished-only"); // resolves with
 ```
 
 Once an account has published, `db.getDeviceAccountProof()` returns a post-quantum proof too, and only
-`createJazz` from this version on checks it (`sessionFor`, `accountFor`). If more
+`createJazz` from this version on checks it (`sessionFor`). If more
 than one backend checks these proofs, update all of them before your clients. A device keeps a mark
 that its key is published on your server. If the server no longer has the key (a reset or restored
 core, an app re-imported under the same id), the device's next refused sign-in drops the mark and

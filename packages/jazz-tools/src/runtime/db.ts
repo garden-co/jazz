@@ -3569,8 +3569,7 @@ export class Db {
    *
    * Once the account has published its post-quantum key, the proof is a
    * post-quantum (ML-DSA-65 + Ed25519) token, checked against that key. Only
-   * `createJazz` from this version on checks it (`sessionFor`,
-   * `accountFor`): update every backend that checks these
+   * `createJazz` from this version on checks it (`sessionFor`): update every backend that checks these
    * proofs before your clients. There is no Ed25519 fallback on purpose: under
    * `deviceAccounts.classicalKeys` `"unpublished-only"` or `"refuse"` the core
    * refuses a published account's Ed25519 proof anyway.

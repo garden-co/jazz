@@ -208,11 +208,11 @@ in TypeScript, `jazz.all_with(query, ReadTier::LocalFirst)` in Rust.
 
 The session opens as whatever your main backend trusts the token as: with backend authority for a
 trusted machine, or signed in as its user for a scoped one. Your main backend's API routes see the
-same identity, so `jazz.sessionFor(request)` and `jazz.accountFor(request)` work for requests that
+same identity, so `jazz.sessionFor(request)` works for requests that
 carry the token as `Authorization: Bearer …`.
 
 A scoped client's user gets an account when the client first signs in, like any client sign-in.
-Before that, `accountFor` and `sessionFor` in your API routes find no account for that user; call
+Before that, `sessionFor` returns `null`. Call
 `jazz.createAccountFor(userId)` in your main backend if a route needs it earlier. A trusted client
 uses the system identity and needs no user account.
 

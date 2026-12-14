@@ -3,6 +3,7 @@ import { Context, Effect, Layer } from "effect";
 import { HttpServerRequest } from "effect/http";
 import {
   createJazz,
+  requireRequestAccount,
   type CreateJazzOptions,
   type Jazz as AppJazz,
 } from "../backend/create-jazz.js";
@@ -182,7 +183,8 @@ function makeJazzBackend(jazz: AppJazz, client: BackendClientSession): JazzBacke
     }).pipe(Effect.map(Jazz.fromDb));
   /** The request's session, or the `signed_out` refusal for a request that names no one. */
   const sessionOf = async (operation: string, request: Request, deviceAccounts: boolean) => {
-    const session = await jazz.sessionFor(request, { deviceAccounts });
+    const options = { deviceAccounts, [requireRequestAccount]: true };
+    const session = await jazz.sessionFor(request, options);
     if (!session)
       throw new RequestAuthenticationError(`${operation}: the request has no signed-in user`, {
         code: "signed_out",

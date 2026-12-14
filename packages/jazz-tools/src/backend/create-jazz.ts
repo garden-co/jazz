@@ -227,8 +227,8 @@ function withoutCredentials(request: Request): Request {
  * account is let in as it would be on its own.
  *
  * This gates device accounts' sync, and their requests to your own routes:
- * `jazz.sessionFor(request, { deviceAccounts: true })` and `accountFor`
- * take the device's proof (`Authorization: Bearer`).
+ * `jazz.sessionFor(request, { deviceAccounts: true })`
+ * takes the device's proof (`Authorization: Bearer`).
  * Linking one to a user who signs up
  * (`linkDeviceAccount()`) is authorised by your sign-in (`authenticate`
  * naming that user) plus the device key's proof of a one-time challenge, so
@@ -238,7 +238,10 @@ export function acceptDeviceAccounts(_request: Request): DeviceAccountsAnswer {
   return LOCAL_FIRST_GUEST;
 }
 
-/** Whether `sessionFor` and `accountFor` take a device account's request. */
+/** @internal Effect exposes a typed JazzNoAccount failure with the external user ID. */
+export const requireRequestAccount = Symbol.for("jazz-tools.backend.requireRequestAccount");
+
+/** Whether `sessionFor` takes a device account's request. */
 export interface DeviceAccountsOption {
   /**
    * Act for (or name) the device account whose proof the request carries,
@@ -716,9 +719,9 @@ export interface Jazz {
   /**
    * Who sent `request`, as Jazz's own routes decide it: the user your
    * `authenticate` names (with its claims), or a scoped backend client's
-   * user. Null when no one is signed in; a user who has no Jazz account yet
-   * throws a {@link NoJazzAccountError} (`code: "no_account"`, see
-   * {@link createAccountFor}). It opens no database: hand it to a
+   * user. Returns null when signed out or when an external user has no
+   * Jazz account yet (see {@link createAccountFor}). Read `session.user`
+   * for the account ID. It opens no database. Pass the session to a
    * client of this Jazz, `jazz.createClient()`, as
    * `await client.forUser(session)` (the database as that user, judged by your
    * permissions) or `await client.withAttribution(session)`.
@@ -735,22 +738,10 @@ export interface Jazz {
    * Ed25519 proof). Anyone can make a device account, so its session is only
    * as restricted as your permissions make it; it holds while the proof is
    * unexpired (at most an hour): use it for the request. Without the option
-   * such a request answers null.
+   * such a request answers null. With the option, a valid proof can create
+   * the device account on the core, as its first sync would.
    */
   sessionFor(request: Request, options?: DeviceAccountsOption): Promise<PublicSession | null>;
-  /**
-   * The Jazz account of the request's signed-in user, or null when
-   * `authenticate` names no user or the user has no account yet. For a
-   * user, it never creates one (see {@link createAccountFor}).
-   *
-   * A device account's request (see {@link sessionFor}) answers null, as
-   * anyone can make a device account, unless you pass
-   * `{ deviceAccounts: true }`: then it names that device account. That
-   * creates the account on the core if the device never synced (as its
-   * first sync would), and throws for an invalid or revoked proof as
-   * `sessionFor` does. Don't treat that answer as "a signed-in user".
-   */
-  accountFor(request: Request, options?: DeviceAccountsOption): Promise<string | null>;
   /**
    * Create the Jazz account of `userId` (the id your `authenticate` returns
    * for them), or return the one they have. Jazz never creates accounts on
@@ -1593,7 +1584,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   /**
    * {@link authenticate}, telling apart a request `authenticate` let in as a
    * device account (`acceptDeviceAccounts`) from one it names no one for.
-   * Only the backend's own API (`sessionFor`, `accountFor`) needs that: a
+   * Only `sessionFor` needs that: a
    * socket's guest is decided from its prelude instead (`admitPrelude`).
    */
   async function requestAnswer(
@@ -2207,8 +2198,14 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
 
   /** The user's session, on the account they already have. */
   async function userSession(user: JazzUser, caller: string): Promise<Session> {
+    const session = await existingUserSession(user);
+    if (!session) throw new NoJazzAccountError(user.userId, caller);
+    return session;
+  }
+
+  async function existingUserSession(user: JazzUser): Promise<Session | null> {
     const account = await existingAccountOf(user.userId);
-    if (account === null) throw new NoJazzAccountError(user.userId, caller);
+    if (account === null) return null;
     return {
       account_id: account,
       issuer,
@@ -3273,13 +3270,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     if (!user || user.userId !== stated.user_id) return null;
     // A browser states a user's session only once its sign-in (or link)
     // gave them an account; this never makes one.
-    let session: Session;
-    try {
-      session = await userSession(user, "a sync session");
-    } catch (error) {
-      if (error instanceof NoJazzAccountError) return null;
-      throw error;
-    }
+    const session = await existingUserSession(user);
+    if (!session) return null;
     const vouched = {
       backend_secret: core.backendSecret,
       backend_session: { ...session, authenticatedAt },
@@ -3762,13 +3754,15 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
    */
   async function requestSession(
     request: Request,
-    caller: string,
-    deviceAccounts: boolean,
+    options?: DeviceAccountsOption & { [requireRequestAccount]?: boolean },
   ): Promise<Session | null> {
     const answer = await requestAnswer(request);
     if (answer === null) return null;
-    if (answer !== "device-account") return userSession(answer, caller);
-    if (!deviceAccounts) return null;
+    if (answer !== "device-account")
+      return options?.[requireRequestAccount]
+        ? userSession(answer, "sessionFor")
+        : existingUserSession(answer);
+    if (options?.deviceAccounts !== true) return null;
     const device = await deviceAccountOf(request);
     return device && deviceAccountSession(device, appId, device.audience);
   }
@@ -4368,18 +4362,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     createClient,
     linkIdentity,
     async sessionFor(request, options) {
-      const session = await requestSession(request, "sessionFor", options?.deviceAccounts === true);
+      const session = await requestSession(request, options);
       return session && requestSessionOf(appId, session);
-    },
-    async accountFor(request, options) {
-      const answer = await requestAnswer(request);
-      if (answer === null) return null;
-      if (answer === "device-account") {
-        if (options?.deviceAccounts !== true) return null;
-        const device = await deviceAccountOf(request);
-        return device?.account ?? null;
-      }
-      return existingAccountOf(answer.userId);
     },
     async createAccountFor(userId) {
       if (typeof userId !== "string" || userId === "")
@@ -5143,7 +5127,6 @@ function facade(entry: Entry): Jazz {
     },
     createClient: async (input) => (await use()).createClient(input),
     sessionFor: async (request, options) => (await use()).sessionFor(request, options),
-    accountFor: async (request, options) => (await use()).accountFor(request, options),
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
     revokeUser: async (userId) => (await use()).revokeUser(userId),
     deviceAccounts: {

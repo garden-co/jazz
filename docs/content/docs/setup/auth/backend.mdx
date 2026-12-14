@@ -406,7 +406,7 @@ account and issuer can't be registered or linked, and they grant no way around y
 Your main backend reads and writes through a client of its Jazz,
 `jazz.createClient()`, whose `db` has full access. To run code as a user
 instead, `await jazz.sessionFor(request)` runs `authenticate` on the request and names its user (or
-returns `null` when no one is signed in). Then:
+returns `null` when signed out or missing a Jazz account).
 
 - `await client.forUser(session)` returns a scope with that user's policies and authorship.
 - `await client.withAttribution(session)` keeps backend access but records the request's user as
@@ -418,10 +418,10 @@ returns `null` when no one is signed in). Then:
   using the [impersonation identity](/docs/setup/deployment/own-server#act-for-an-account-by-id).
   Your backend must verify the caller's grant first.
 
-All four need the user to have a Jazz account already, from a client sign-in, a guest link or
-`jazz.createAccountFor(userId)`. Otherwise `sessionFor`, `client.forUser({ userId })` and `client.forUser({ accountId })` throw `NoJazzAccountError` (`code: "no_account"`):
-your backend never creates an account on its own. See
-[Users without an account](/docs/setup/deployment/own-server#users-without-an-account).
+An external user gets a Jazz account from a client sign-in, a guest link or
+`jazz.createAccountFor(userId)`. If the account is missing, `sessionFor` returns `null`.
+Explicit user or account ID lookups throw `NoJazzAccountError` (`code: "no_account"`).
+See [Users without an account](/docs/setup/deployment/own-server#users-without-an-account).
 
 See [Backend Client](/docs/setup/backend-client) for background jobs and other machines.
 
