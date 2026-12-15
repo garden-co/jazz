@@ -3392,7 +3392,7 @@ test("release, preview, and labeled platform gates seal and link the staged rela
   assert.match(rnWorkflow, /Android relay linked AAR/);
   assert.match(rnWorkflow, /:app:assembleDebug/);
   assert.match(rnWorkflow, /iOS relay linked app/);
-  assert.match(rnWorkflow, /pod install/);
+  assert.match(rnWorkflow, /pod-install-retrying\.sh/);
   assert.match(rnWorkflow, /xcodebuild/);
   assert.match(artifactScript, /sourceRevision/);
   assert.match(verifier, /JAZZ_NATIVE_RELAY_SOURCE_REVISION/);
