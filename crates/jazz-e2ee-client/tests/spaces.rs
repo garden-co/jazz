@@ -9649,6 +9649,72 @@ fn members_added_before_the_first_write_get_the_key_though_the_row_was_written_a
     members_added_before_the_first_write_get_the_key(true);
 }
 
+/// `membersDelivered` for `rows`, written in alice's commit `tx`, with the
+/// server silent: only the call is polled, neither store ticks nor the
+/// runtime's loop runs. `None` if it is not answered within 2,000 polls.
+fn members_delivered_with_the_server_silent(
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    tx: u64,
+) -> Option<serde_json::Value> {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let mut call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows, "tx": alices_tx(tx) }),
+    );
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..2_000 {
+        if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+            return Some(answer.unwrap());
+        }
+    }
+    None
+}
+
+/// Contract: the wait for a key-creating write reads whether its
+/// transaction stored the root from the local store: with the server
+/// silent, it still answers, delivered for that write (its member's
+/// delivery was made) and nothing to wait for with another transaction.
+#[test]
+fn a_root_writes_wait_answers_from_the_local_store_with_the_server_silent() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        let row = written.row_uuid().0;
+        let tx = written.mergeable_tx_id();
+
+        // The server is silent: the first wait, naming another transaction,
+        // reads the root's history for the first time from the local store.
+        let answer = members_delivered_with_the_server_silent(&runtime, &[row], tx + 1_000)
+            .expect("answered without the server");
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+
+        // The server answers: the member's delivery is made.
+        let answer = members_delivered_in(&server, &db, &runtime, &[row], tx);
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+
+        // Silent again: the write's wait answers from what this client holds.
+        let answer = members_delivered_with_the_server_silent(&runtime, &[row], tx)
+            .expect("answered without the server");
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        runtime.stop();
+    });
+}
+
 /// Contract: a write to a space whose root exists stages none: a wait for
 /// it has no deliveries to wait for, as before.
 #[test]

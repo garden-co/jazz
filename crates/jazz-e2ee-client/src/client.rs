@@ -964,8 +964,14 @@ impl E2eeClient {
             ),
             root_id,
         )?;
+        // From the local store alone, as the space's members are: the wait
+        // runs after the write reached the authority, so the root's version
+        // is here, and the answer needs no round trip.
         let versions = db
-            .all(&db.prepare_query(&query)?, Default::default())
+            .all(
+                &db.prepare_query(&query)?,
+                jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly),
+            )
             .await?;
         Ok(versions.iter().any(|version| {
             matches!(
