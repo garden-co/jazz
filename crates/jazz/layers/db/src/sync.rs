@@ -6283,7 +6283,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?
             .iter()
         {
-            if self.unheld_tombstone(table, found, floor, follow) {
+            if Self::unheld_tombstone(table, found, floor, follow, (key, fresh)) {
                 continue;
             }
             let row = RowUuid::from_bytes(found.id);
@@ -6337,16 +6337,27 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Whether `found` is a tombstone the client cannot hold: a deleted
     /// row supports nothing, so its tombstone ships only to delete a copy
-    /// the client may have (the session watches the row, or a resumed
-    /// client held it as of the floor), and nothing is reached through it.
+    /// the client may have (the session watched the row before this walk,
+    /// or a resumed client held it as of the floor), and nothing is
+    /// reached through it. `key` was just held for the walk, `fresh` if the
+    /// session did not watch it before: a follow by `id` holds the row's
+    /// own watch, so that tells whether it was watched.
     fn unheld_tombstone(
-        &self,
         table: &str,
         found: &Image,
         floor: Option<Floor>,
         follow: &Follow<'_>,
+        (key, fresh): (u64, bool),
     ) -> bool {
-        found.deleted && floor.is_none() && !follow.watch.contains(&id_watch(table, found.id))
+        if !found.deleted || floor.is_some() {
+            return false;
+        }
+        let row = id_watch(table, found.id);
+        if row == key {
+            fresh
+        } else {
+            !follow.watch.contains(&row)
+        }
     }
 
     /// Ship the readable edges of a gather from `value` and, transitively,
@@ -6370,7 +6381,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 reach.member.to_owned(),
                 watch_key(&value),
             );
-            let (_, new) = follow.watch.hold(follow.owner, wk(key));
+            let key = wk(key);
+            let (fresh, new) = follow.watch.hold(follow.owner, key);
             if !new {
                 continue;
             }
@@ -6383,7 +6395,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .images_where(reach.edges, false, &filter, &[&value])
                 .await?
             {
-                if self.unheld_tombstone(reach.edges, &found, floor, follow) {
+                if Self::unheld_tombstone(reach.edges, &found, floor, follow, (key, fresh)) {
                     continue;
                 }
                 let row = RowUuid::from_bytes(found.id);

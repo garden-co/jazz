@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use duplex_transport::duplex;
 use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::protocol::ReadViewSpec;
 use jazz::query::{JoinCorrelation, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
@@ -333,6 +334,55 @@ fn a_synced_join_drops_a_root_whose_only_path_is_deleted_later() {
         [],
         "the tombstone of a team the client held ships"
     );
+}
+
+/// An include of a row deleted before the client read it sends the client
+/// nothing: it never held the row, so it has no copy for a tombstone to
+/// delete.
+#[test]
+fn a_synced_include_of_a_deleted_row_the_client_never_held_sends_nothing() {
+    let server = server();
+    block_on(server.delete("orgs", id(1, 1), Default::default())).unwrap();
+    let client = connect(&server, user(1));
+    let query = Query::from("teams").include("org_id");
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
+        [id(2, 1), id(2, 2)]
+    );
+    let orgs = client.prepare_query(&Query::from("orgs")).unwrap();
+    let held = || {
+        let mut held: Vec<RowUuid> = block_on(client.all(
+            &orgs,
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                read_view: ReadViewSpec {
+                    include_deleted: true,
+                    ..Default::default()
+                },
+                ..ReadOpts::default()
+            },
+        ))
+        .unwrap()
+        .iter()
+        .map(|row| row.row_uuid())
+        .collect();
+        held.sort();
+        held
+    };
+    assert_eq!(
+        held(),
+        [id(1, 2)],
+        "no tombstone of org 1 reaches the client"
+    );
+
+    // Org 2, which the client holds, is deleted: its tombstone still ships.
+    block_on(server.delete("orgs", id(1, 2), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(held(), [id(1, 2)]);
+    assert_eq!(ids(&client, &Query::from("orgs"), ReadTier::LocalOnly), []);
 }
 
 #[test]
