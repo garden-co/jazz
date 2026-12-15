@@ -267,6 +267,126 @@ fn a_synced_join_counts_only_readable_joined_rows() {
     assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 2)]);
 }
 
+/// Team 3 of org 1, with user 1's membership, on `server`.
+fn team_three(server: &Db) {
+    seed(
+        server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    seed(
+        server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+}
+
+/// A team added under an org the client already holds brings its own
+/// support: a membership added under it later reaches the client, so the
+/// org stays when the team that first brought it is deleted.
+#[test]
+fn a_synced_join_follows_the_support_of_a_new_row() {
+    let server = server();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+
+    seed(
+        &server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    pump(&server, &client);
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&server, &query, ReadTier::LocalOnly),
+        [id(1, 1), id(1, 2)]
+    );
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::Remote), [id(1, 1)]);
+}
+
+/// The same when the new team arrives with its membership in one tick:
+/// the membership already exists when the team's support is followed.
+#[test]
+fn a_synced_join_ships_the_support_a_new_row_arrives_with() {
+    let server = server();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    team_three(&server);
+    // User 2's membership of team 3 is hidden from user 1.
+    seed(
+        &server,
+        "memberships",
+        id(3, 7),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(2)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "the new team's support ships as the reader may read it"
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// A team deleted before the opening and restored later supports its org
+/// again: the org stays when the team that brought it is deleted.
+#[test]
+fn a_synced_join_follows_the_support_of_a_restored_row() {
+    let server = server();
+    team_three(&server);
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+
+    block_on(server.restore("teams", id(2, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&server, &query, ReadTier::LocalOnly),
+        [id(1, 1), id(1, 2)]
+    );
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::Remote), [id(1, 1)]);
+}
+
 #[test]
 fn a_synced_uncorrelated_join_is_refused() {
     let server = server();
