@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -16,9 +17,21 @@ class AsOfTest {
     @Serializable
     private data class Show(val id: String, val venue: String)
 
+    /**
+     * Run by dev/gates/as-of/kotlin.sh with JAZZ_AS_OF_TEST_FIXTURE: a show
+     * Alice moved from Main Hall to Annex on a live server, and a time before
+     * the edit. Without the fixture it returns early, so the gate also sets
+     * JAZZ_AS_OF_TEST_PROOF and checks this test wrote it: the file is
+     * written only after both reads returned the rows they should.
+     */
     @Test
     fun reads_the_show_before_its_edit() = runBlocking {
-        val raw = System.getenv("JAZZ_AS_OF_TEST_FIXTURE") ?: return@runBlocking
+        val proof = System.getenv("JAZZ_AS_OF_TEST_PROOF")
+        val raw = System.getenv("JAZZ_AS_OF_TEST_FIXTURE")
+        if (raw == null) {
+            check(proof == null) { "JAZZ_AS_OF_TEST_PROOF is set without JAZZ_AS_OF_TEST_FIXTURE" }
+            return@runBlocking
+        }
         withTimeout(20_000) {
             val fixture = jazzJson.parseToJsonElement(raw).jsonObject
             val config = JazzConfig(
@@ -33,6 +46,12 @@ class AsOfTest {
                 val query = Query("shows", Show.serializer())
                 assertEquals(AsOfRows(listOf(show), before), db.allAsOf(query, before))
                 assertEquals(AsOfRow(show, before), db.oneAsOf(query, before))
+                // The same query later answers with the edit: the read above
+                // was of the past, not of the latest state.
+                val latest = db.allAsOf(query, before + 60_000)
+                assertEquals(listOf(show.copy(venue = "Annex")), latest.rows)
+                assertTrue(latest.asOf in (before + 1) until (before + 60_000), "asOf ${latest.asOf}")
+                proof?.let { File(it).writeText("${show.id} ${before} ${show.venue} -> ${latest.rows.single().venue}\n") }
             }
         }
     }
