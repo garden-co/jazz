@@ -88,6 +88,8 @@ export default defineConfig({
 
       // Stored-format byte fixtures: the exact bytes the encoder writes.
       "crates/jazz-e2ee/src/protocol/content/fixtures/**",
+      // The policy corpus, byte for byte what its test writes (JAZZ_UPDATE_FIXTURES).
+      "crates/jazz/fixtures/app-artifact/policy-corpus.json",
 
       // Pristine upstream copy; jazz.patch must record every change to it.
       "vendor/sqlite-wasm-rs/**",

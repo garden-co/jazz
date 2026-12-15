@@ -336,6 +336,50 @@ fn staging_many_unchecked_inserts_copies_nothing_per_stage() {
     assert_eq!(titles(&db).len(), N);
 }
 
+/// Each staged insert adds its row to the batch's fresh-insert set, which
+/// the next stage's check (`InsertedByThisTransaction`) reads. The check
+/// shares that set with the batch; merging the write's own insert into it
+/// would copy the whole set on every stage, so N inserts would cost O(N²).
+/// The backend's own writes are checked by no policy, so nothing reads the
+/// set at all.
+#[test]
+fn staging_many_unchecked_inserts_copies_no_inserted_set() {
+    let db = authority();
+    let tx = &OpenTransactionId::new().to_string();
+    db.begin_transaction(tx, "mergeable", None, None).unwrap();
+    const N: usize = 200;
+    for n in 0..N {
+        db.insert_in_transaction(tx, "notes", &title(&format!("note {n}")), &none())
+            .unwrap();
+    }
+    assert_eq!(db.db.inserted_copies_for_test(), 0);
+    assert!(db.commit_transaction(tx, None).unwrap().rejected.is_none());
+    assert_eq!(titles(&db).len(), N);
+}
+
+/// The same for a session's inserts, which each stage checks against the
+/// batch's earlier writes: the check reads the batch's fresh-insert set and
+/// its own write's inserts side by side, so neither is copied.
+#[test]
+fn staging_many_checked_inserts_copies_no_inserted_set() {
+    let db = authority();
+    let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice_bytes = alice.canonical();
+    let tx = &OpenTransactionId::new().to_string();
+    db.begin_transaction(tx, "mergeable", Some(alice_bytes.as_bytes()), None)
+        .unwrap();
+    const N: usize = 200;
+    for n in 0..N {
+        db.set_identity_claims(alice_bytes.as_bytes(), json!({ "role": "member" }))
+            .unwrap();
+        db.insert_in_transaction(tx, "notes", &title(&format!("note {n}")), &none())
+            .unwrap();
+    }
+    assert_eq!(db.db.inserted_copies_for_test(), 0);
+    assert!(db.commit_transaction(tx, None).unwrap().rejected.is_none());
+    assert_eq!(titles(&db).len(), N);
+}
+
 #[test]
 fn a_staged_write_refused_for_its_rows_state_rejects_the_commit() {
     let db = open(0xa2);
@@ -981,6 +1025,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     use jazz::db::{FrameJoiner, Image, SyncCell, SyncMessage, encode_frames};
     let image = |n: u8| Image {
         written: None,
+        floor: None,
+        purged: false,
         table: "todos".into(),
         id: [n; 16],
         key: Vec::new(),
@@ -993,6 +1039,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let frames = encode_frames(SyncMessage::Rows {
         images: images.clone(),
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     })
     .unwrap();
     assert!(frames.len() > 1);
@@ -1017,6 +1065,8 @@ fn a_message_larger_than_one_wire_frame_travels_in_parts() {
     let small = SyncMessage::Rows {
         images: vec![image(1)],
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     };
     assert_eq!(
         encode_frames(small.clone()).unwrap(),
@@ -1639,6 +1689,91 @@ fn a_refusal_nobody_heard_is_kept_until_a_listener_takes_it() {
     pump(&links);
     assert_eq!(*heard.borrow(), [update.tx_id]);
     assert!(client.db.rejected_transactions().unwrap().is_empty());
+}
+
+/// A refused upload's report names the rows the refused commit wrote and
+/// says what the policy check said, both when it arrives and when it is
+/// reported again from the retry store (from the stored payload).
+///
+/// ```text
+/// client ──update notes/row──► server ──✗ no UPDATE policy
+///    └── rejection hook: rows [notes/row], detail "UPDATE policy … in `notes`"
+/// ```
+#[test]
+fn a_refusal_report_names_its_rows_and_its_policy_detail() {
+    // Notes may be inserted and read, never changed.
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        jazz::tools::TablePolicies::new()
+                            .with_select(jazz::tools::PolicyExpr::True)
+                            .with_insert(jazz::tools::PolicyExpr::True),
+                    ),
+            )
+            .build(),
+    );
+    let server = {
+        let identity = DbIdentity {
+            node: NodeUuid::from_bytes([0xee; 16]),
+            author: AuthorSubject::SYSTEM,
+        };
+        let db = block_on(Db::open_history_complete(DbConfig::new(
+            schema.clone(),
+            identity,
+        )))
+        .unwrap();
+        jazz::db::block_on(Binding::new(db, identity, true))
+    };
+    let identity = identity(0xe3);
+    let client = jazz::db::block_on(Binding::new(
+        block_on(Db::open(DbConfig::new(schema, identity))).unwrap(),
+        identity,
+        false,
+    ));
+    type Heard = (Vec<(String, jazz::ids::RowUuid)>, Option<String>, bool);
+    let listening = std::rc::Rc::new(std::cell::Cell::new(false));
+    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Heard>::new()));
+    let (on, seen) = (std::rc::Rc::clone(&listening), std::rc::Rc::clone(&heard));
+    *client.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+        seen.borrow_mut().push((
+            report
+                .rows
+                .iter()
+                .map(|row| (row.table.clone(), row.row))
+                .collect(),
+            jazz::binding_host::mutation_error_detail(report.error),
+            report.handled,
+        ));
+        on.get()
+    }));
+    client.set_remote_link_hint("live").unwrap();
+    let up = client.connect_upstream();
+    let down = server
+        .accept_subscriber(client.author(), Default::default())
+        .unwrap();
+    let links = [(&up, &down)];
+    let write = client.insert("notes", &title("kept"), &none()).unwrap();
+    drive(&links, client.wait_for(write.seq, "global").unwrap()).unwrap();
+    let row = *write.row_id.0.as_bytes();
+
+    client
+        .update("notes", &row, &title("changed"), &none())
+        .unwrap();
+    pump(&links);
+    listening.set(true);
+    client.redeliver_rejections();
+    pump(&links);
+
+    let expected: Heard = (
+        vec![("notes".to_owned(), write.row_id)],
+        Some("UPDATE policy (USING) denied the target row in `notes`".to_owned()),
+        false,
+    );
+    // Once as it arrived (nobody listened), once again from the retry store.
+    assert_eq!(*heard.borrow(), [expected.clone(), expected]);
 }
 
 #[test]

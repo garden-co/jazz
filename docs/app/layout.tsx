@@ -4,14 +4,10 @@ import { Analytics } from "@vercel/analytics/next";
 import { CopyTracker } from "@/components/site/copy-tracker";
 import "@garden-co/design/jazz/fonts.css";
 import "./global.css";
+import { siteUrl } from "@/lib/site-url";
 
 export const metadata: Metadata = {
-  metadataBase: new URL(
-    process.env.NEXT_PUBLIC_SITE_URL ??
-      (process.env.VERCEL_PROJECT_PRODUCTION_URL
-        ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
-        : "http://localhost:3000"),
-  ),
+  metadataBase: new URL(siteUrl),
   alternates: {
     types: {
       "application/rss+xml": [

@@ -2,6 +2,8 @@ export {
   type AuthConfig,
   type LocalTransactionRecord,
   type MutationErrorEvent,
+  type MutationErrorListenerOptions,
+  type RejectedRow,
   type TransactionFate,
   type PermissionAdvice,
   PersistedWriteRejectedError,

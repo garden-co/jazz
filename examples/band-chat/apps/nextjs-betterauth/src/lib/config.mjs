@@ -2,7 +2,7 @@
 // the pre-build check. It fails closed: local defaults apply only to a
 // non-production process on a loopback origin, and no secret is checked in.
 
-export const LOCAL_ORIGIN = "http://127.0.0.1:3000";
+const LOCAL_ORIGIN = "http://127.0.0.1:3000";
 /** The Jazz app id a local run uses when none is set. */
 export const LOCAL_APP_ID = "00000000-0000-0000-0000-0000000b0c4a";
 

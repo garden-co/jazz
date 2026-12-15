@@ -155,7 +155,8 @@ export interface JazzClient extends SharedJazzClient {
    * who has no account yet: the main backend's `jazz.createAccountFor`
    * creates one, and an `Error` with `status: 403` for a user whose identity
    * was revoked. Any other client throws: a scoped machine already acts as
-   * its own user, and the main backend itself uses `jazz.forReqUser`.
+   * its own user, and the main backend itself uses `jazz.forReqUser`, or
+   * `jazz.forUser` with the same signature as this.
    */
   forUser(userId: string, options?: { claims?: Record<string, unknown> }): Promise<Db>;
 }
@@ -395,7 +396,7 @@ export async function createJazzClient(input: JazzClientConfig): Promise<Backend
 }
 
 /** How long a backend client's `close()` waits for its writes to reach the server. */
-export const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
+const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
 
 /**
  * A backend client's `close()`: its writes live only in this process (or
@@ -719,7 +720,9 @@ export async function openJazzSession(
           // Only a trusted machine: the main backend's own client acts for a
           // user through `jazz.forReqUser`.
           forUser: !transport
-            ? notTrusted("on the main backend, use jazz.forReqUser(request)")
+            ? notTrusted(
+                "on the main backend, use jazz.forReqUser(request) or jazz.forUser(userId)",
+              )
             : async (userId: string, options?: { claims?: Record<string, unknown> }) => {
                 assertActive();
                 // A user's reads are evaluated here, against this client's

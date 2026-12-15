@@ -31,7 +31,7 @@ export {
   PrivateStoreConflictError,
   PrivateStoreWipedError,
 } from "./private-store.js";
-export type { PrivateStore, StoredDocument, StoreTarget } from "./private-store.js";
+export type { PrivateStore, StoredDocument } from "./private-store.js";
 export { unreadableRows } from "./unreadable.js";
 export type { UnreadableCode, UnreadableRow } from "./unreadable.js";
 
@@ -104,7 +104,7 @@ export interface RemovalOutcome {
 }
 
 /** A reported space carries its stable scope ID and, when known in this schema, its table name. */
-export interface ReportSpace {
+interface ReportSpace {
   scopeId: string;
   id: string;
   table?: string;
@@ -147,6 +147,14 @@ export type EncryptionReport =
    * Told at most once per space in a round of the runtime's passes.
    */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
+  /** Compaction retained deliveries for this reason, reported once per space and reason. */
+  | { type: "compaction-skipped"; space: ReportSpace; reason: string }
+  /**
+   * Removing the key deliveries a space no longer needs failed or was
+   * refused after this device rotated it, for `reason`. Keys are unaffected;
+   * the next delivery pass tries again unless the server refused.
+   */
+  | { type: "compaction-failed"; space: ReportSpace; reason: string }
   /**
    * Two devices edited encrypted text column `column` of row `id` at once,
    * and merging the edits went past the merge budget, so the later write
@@ -161,6 +169,13 @@ export type EncryptionReport =
    * with the mismatch check on, as in Jazz's tests. Told once per merge.
    */
   | { type: "merge-mismatch"; table: string; id: string; column: string }
+  /**
+   * The merged value a device saved for encrypted text column `column` of
+   * row `id` doesn't decrypt on this device, so it computes the merge from
+   * the earlier versions instead; the row is `merge-pending` until it holds
+   * them.
+   */
+  | { type: "merge-resolution-unreadable"; table: string; id: string; column: string }
   /**
    * The server refused the merged value this device saved for encrypted
    * text column `column` of row `id`, for `reason`, and Jazz won't try that
@@ -186,6 +201,14 @@ export type EncryptionReport =
    * with classical keys, and this client doesn't try again until it restarts.
    */
   | { type: "post-quantum-keys-refused"; reason: string }
+  /**
+   * The core's `encryption.classicalKeys` setting asks this account to move
+   * its key to a post-quantum key, but the app's system policies `version`
+   * doesn't allow that rotation: the app must move to `required` or later
+   * (`jazz-tools migrations create`). Nothing is written, and the account
+   * keeps its classical key until then.
+   */
+  | { type: "post-quantum-rotation-needs-system-policies"; version: number; required: number }
   /**
    * The post-quantum key of `mechanism` that counts for this device or one of
    * this account's recovery roots is not the one it derives. It publishes no
@@ -280,7 +303,10 @@ function takeSecretHex(bytes: Uint8Array): string {
 
 function failure(error: unknown, operation?: string): EncryptionError {
   // Only these calls hand the runtime the account secret's text.
-  const secretCall = operation === "recoveryRegister" || operation === "recoveryRestore";
+  const secretCall =
+    operation === "recoveryRegister" ||
+    operation === "recoveryRestore" ||
+    operation === "recoveryAtStart";
   if (secretCall && isOlderBuildSecretRefusal(error)) {
     return new EncryptionError("secret-format-mismatch", SECRET_FORMAT_MISMATCH);
   }
@@ -500,6 +526,36 @@ export class Encryption {
     }
   }
 
+  /**
+   * `recovering`, which waits for the loop's verification: up to the
+   * verification deadline while the loop has verified nothing, as
+   * {@link verified}, and then for as long as the recovery takes. A
+   * recovery still waiting at the deadline is withdrawn.
+   */
+  private readonly beforeVerificationDeadline = async <T>(recovering: Promise<T>): Promise<T> => {
+    let settled = false;
+    const done = recovering.finally(() => {
+      settled = true;
+    });
+    done.catch(() => undefined);
+    for (;;) {
+      this.assertOpen();
+      const state = JSON.parse(this.native.encryptionState()) as {
+        status: AccountStatus | null;
+        error: string | null;
+        stage?: string;
+      };
+      if (settled || state.status !== null) return recovering;
+      if (Date.now() >= this.verificationDeadline) {
+        this.call("recoveryWithdraw", {}).catch(() => undefined);
+        throw verificationTimeout(state);
+      }
+      await Promise.race([done, this.waitForStateChange(100, this.verificationDeadline)]).catch(
+        () => undefined,
+      );
+    }
+  };
+
   /** The loop's verification, once it has one (see {@link ready}). */
   private async verified(): Promise<AccountStatus> {
     for (;;) {
@@ -544,6 +600,21 @@ export class Encryption {
 
   private async verifyOnce(): Promise<AccountStatus> {
     const known = JSON.parse(this.native.encryptionState()) as { status: AccountStatus | null };
+    if (known.status === null && this.options.accountSecret) {
+      // Before the loop's first verification, the account secret is asked
+      // first and handed to the loop, which recovers in the turn that
+      // verifies rather than in a later one.
+      const secret = await this.options.accountSecret();
+      this.assertOpen();
+      if (secret === undefined) return this.verified();
+      const { status, restored } = await this.beforeVerificationDeadline(
+        this.call<{ status: AccountStatus; restored: AccountStatus | null }>("recoveryAtStart", {
+          secret,
+          automatic: true,
+        }),
+      );
+      return restored ?? status;
+    }
     const status =
       known.status === null ? await this.verified() : await this.call<AccountStatus>("ready", {});
     const secret = await this.options.accountSecret?.();
@@ -950,7 +1021,7 @@ export interface SpaceRef {
 }
 
 /** A generated table whose rows are encryption spaces. */
-export interface EncryptionSpaceTable {
+interface EncryptionSpaceTable {
   readonly _encryptionSpace: true;
   readonly _table: string;
   readonly _schema: WasmSchema;
@@ -1086,6 +1157,26 @@ export class Keys {
   async recoverRotation(space: SpaceRef): Promise<number> {
     const done = await this.call<{ delivered: number }>("keysRecoverRotation", { ...space });
     return done.delivered;
+  }
+
+  /**
+   * Deletes the key deliveries of a space's older versions that nobody
+   * needs any more, oldest version first (any member can). The device that
+   * rotates a space already does this after delivering the new key; call it
+   * for spaces that existed before, or whose rotation's author never
+   * finished. Deliveries of the current version, and of a member that holds
+   * nothing newer, are kept. `skipped` lists recipients whose account histories
+   * could not be evaluated and the protocol reason for each. `complete` is false when the call stopped at
+   * its bound and another call can delete more. Needs
+   * `encryption.systemPolicies` 2 in `jazz.app.json`: on 1 it throws,
+   * touching nothing, and Jazz never compacts.
+   */
+  compact(space: SpaceRef): Promise<{
+    deleted: number;
+    complete: boolean;
+    skipped: { accountId: string; reason: string }[];
+  }> {
+    return this.call("keysCompact", { ...space });
   }
 }
 

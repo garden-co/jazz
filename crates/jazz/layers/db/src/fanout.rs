@@ -128,7 +128,7 @@ impl EventQueue {
         }
     }
 
-    pub(super) fn push_back(&mut self, event: SubscriptionEvent, table: &str) {
+    fn push_back(&mut self, event: SubscriptionEvent, table: &str) {
         if let SubscriptionEvent::Delta { settled, tier, .. } = &event
             && let Some(stale) = &mut self.stale
         {
@@ -726,7 +726,7 @@ impl HeldRows {
 }
 
 /// Rows of a result whose sizes estimate its bytes.
-pub(super) const HELD_BYTES_SAMPLE: usize = 8;
+const HELD_BYTES_SAMPLE: usize = 8;
 
 /// A result's held rows and their estimated bytes, from up to
 /// [`HELD_BYTES_SAMPLE`] rows spread over it.
@@ -1558,7 +1558,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 namespace,
             )
             .compile_query(&prepared.query, read.include_deleted)?;
-        self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_unanswerable_read(&compiled, read)?;
         let used = claims.used.get() || policy.as_ref().is_some_and(|p| p.used.get());
         Ok((compiled, used))
     }
@@ -1658,7 +1658,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // What the read policies of every table read (the root's, applied
         // by its SQL; the relations', applied by `compile_children`; the
         // joins'), and how each `EXISTS` bounds the rows it can see.
+        // A history read is gated by the table's history rule (SPEC 7.6;
+        // omitted, `allOf(hasCurrentAccess(), hasHistoricalAccess())`), not
+        // the root's read policy: neither the read policy's evidence nor its
+        // pin bounds which changes move it, so every table the rule reads
+        // (`compiled.tables`) is watched whole.
+        let history_rule = history_source_table(&query.table).is_some();
         let readers: BTreeSet<String> = std::iter::once(root.stored.clone())
+            .filter(|_| !history_rule)
             .chain(related.iter().cloned())
             .chain(structural.iter().cloned())
             .collect();
@@ -1682,6 +1689,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // result.
             let policies = schema.policy_schema();
             let policy_root_key = identity
+                .filter(|_| !history_rule)
                 .and_then(|author| self.read_sessions(prepared, Some(author)).0)
                 .filter(|s| !s.system)
                 .and_then(|session| {
@@ -4525,6 +4533,7 @@ pub(crate) fn view_masks<'t>(
             base_cut: None,
         }),
         cut: view.base_cut.clone(),
+        in_transaction: read.in_transaction,
         splices: Vec::new(),
         local_only: read.local_only,
     };
@@ -5009,6 +5018,8 @@ impl EvidenceWalk<'_> {
                 list.iter().all(|p| self.walk(p, table, own, outer))
             }
             PolicyExpr::Not(inner) => self.walk(inner, table, own, outer),
+            // History-rule nodes: no read policy holds them.
+            PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => false,
             PolicyExpr::Cmp {
                 column: c,
                 value: v,

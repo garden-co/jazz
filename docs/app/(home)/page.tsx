@@ -27,6 +27,7 @@ import { FrameworkLogos } from "@/components/home/framework-logos";
 import { ExampleReel, type ReelItem } from "@/components/home/example-reel";
 import { heroExamples } from "@/lib/showcase/catalogue";
 import { adopterQuotes } from "@/lib/home-quotes";
+import { BlogAuthor } from "@/components/blog-author";
 import { blogSource } from "@/lib/source";
 import { quickstart, quickstartDisplay } from "@/lib/quickstart";
 
@@ -534,7 +535,7 @@ export default function HomePage() {
                     <time dateTime={new Date(post.data.date).toISOString().slice(0, 10)}>
                       {dateFormatter.format(new Date(post.data.date))}
                     </time>{" "}
-                    · {post.data.author}
+                    · <BlogAuthor name={post.data.author} />
                   </Text>
                   <Heading level={3} className="mt-3">
                     <a href={post.url} className="home-post-link">

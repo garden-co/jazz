@@ -253,11 +253,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         true
     }
 
-    /// Whether this build and session `index`'s link take part in
-    /// encrypted text merges.
+    /// Whether session `index`'s link takes part in encrypted text merges.
     pub(crate) fn merges_on_link(&self, features: crate::wire::WireFeatures) -> bool {
-        cfg!(feature = "e2ee-text-merge")
-            && features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE != 0
+        features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE != 0
             && self.owner().tables.contains_key(MERGE_RESOLUTIONS_TABLE)
     }
 
@@ -466,7 +464,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// this store holds an image of: it may not be dropped while the
     /// target stays (`INV-E2EE-MERGE-7`). A resolution row may.
     pub(crate) async fn merge_target_held(&self, table: &str, row: RowUuid) -> Result<bool, Error> {
-        if !cfg!(feature = "e2ee-text-merge") || self.authority.get() {
+        if self.authority.get() {
             return Ok(false);
         }
         let Ok(merges) = self.merge_table() else {
@@ -514,7 +512,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         key: &[u8],
     ) -> Result<Vec<RowUuid>, Error> {
-        if !cfg!(feature = "e2ee-text-merge") || self.sealed_columns(stored).is_empty() {
+        if self.sealed_columns(stored).is_empty() {
             return Ok(Vec::new());
         }
         let merges = self.merge_table()?;
@@ -665,7 +663,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// without the annotation): the cell ships annotated `Unknown`, and the
     /// row must be asked for again upstream and shipped once it is known.
     /// `views`: the branch views the reader reads `image` through.
-    pub(crate) async fn image_extras(
+    async fn image_extras(
         &self,
         image: &Image,
         reader: Reader<'_>,
@@ -735,6 +733,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Ship version `seq` of the row on `key` if the reader may read it
     /// there (its read policy over that version); with its annotations.
+    /// A merge input is a base, not history: the table's history rule does
+    /// not apply (SPEC 7.6, "Reading versus naming a base").
     async fn input_version(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),
@@ -972,9 +972,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// resumed from `since` (SPEC 8 §8.4, §8.11). Nothing without the
     /// table.
     pub(crate) async fn merged_since(&self, since: u64) -> Result<Vec<(String, RowUuid)>, Error> {
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(Vec::new());
-        }
         let Ok(merges) = self.merge_table() else {
             return Ok(Vec::new());
         };
@@ -1006,9 +1003,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// `__e2ee_merge_resolutions`: the target's id watch, which every read
     /// holding the target row holds (SPEC 8 §8.4).
     pub(crate) async fn merge_row_target(&self, image: &Image) -> Result<Option<u64>, Error> {
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(None);
-        }
         let Ok(merges) = self.merge_table() else {
             return Ok(None);
         };
@@ -1045,9 +1039,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         views: &[ViewBase],
         reader: Reader<'_>,
     ) -> Result<bool, Error> {
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(false);
-        }
         let Some(MergeRowOf {
             table,
             column,
@@ -1119,7 +1110,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// What a merge row names: its target cell (stored table and column),
     /// row, branch key, seq and role. `None` for a row that names no
     /// encrypted text cell this store knows.
-    pub(crate) async fn merge_row_of(&self, merge: &Image) -> Result<Option<MergeRowOf>, Error> {
+    async fn merge_row_of(&self, merge: &Image) -> Result<Option<MergeRowOf>, Error> {
         let Ok(merges) = self.merge_table() else {
             return Ok(None);
         };
@@ -1185,15 +1176,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 }
 
 /// What a merge row names ([`Store::merge_row_of`]).
-pub(crate) struct MergeRowOf {
+struct MergeRowOf {
     /// The target's stored table and column.
-    pub(crate) table: String,
-    pub(crate) column: String,
-    pub(crate) row: RowUuid,
+    table: String,
+    column: String,
+    row: RowUuid,
     /// The target's branch key.
-    pub(crate) key: Vec<u8>,
-    pub(crate) at: u64,
-    pub(crate) role: String,
+    key: Vec<u8>,
+    at: u64,
+    role: String,
 }
 
 /// A small cell of a merge row's `image` (an identity, `branch`, `role`,
@@ -1202,7 +1193,7 @@ pub(crate) struct MergeRowOf {
 /// chunked cell as its descriptor, which `Sql::from` reads as NULL. They
 /// are read whole through `Store::merge_value` (jazz#6589; the class:
 /// jazz#6591). A chunked cell here is a corrupt row: absent, never NULL.
-pub(crate) fn small_merge_cell(merges: &Table, image: &Image, name: &str) -> Option<Sql> {
+fn small_merge_cell(merges: &Table, image: &Image, name: &str) -> Option<Sql> {
     debug_assert!(
         !matches!(name, "value" | "chain"),
         "`{name}` may be chunked: read it through `Store::merge_value`"
@@ -1230,21 +1221,26 @@ pub(crate) struct MergeFetch {
     pub(crate) at: u64,
 }
 
-/// Each `Rows` of `messages` as a `MergeRows` with the annotations of its
-/// images among `merges`, where it has any (SPEC 8 §8.4.1). A message
-/// without them stays `Rows`, byte for byte.
+/// Attach the annotations for images in each row batch (SPEC 8 §8.4.1).
 pub(crate) fn with_merges(
-    messages: Vec<SyncMessage>,
+    mut messages: Vec<SyncMessage>,
     merges: Vec<MergeAnnotation>,
 ) -> Vec<SyncMessage> {
     if merges.is_empty() {
         return messages;
     }
-    messages
-        .into_iter()
-        .map(|message| match message {
-            SyncMessage::Rows { images, tx_ids } => {
-                let mine: Vec<MergeAnnotation> = merges
+    for message in &mut messages {
+        if let SyncMessage::Rows {
+            images,
+            merges: annotations,
+            fates,
+            ..
+        } = message
+            && annotations.is_empty()
+            && fates.is_empty()
+        {
+            annotations.extend(
+                merges
                     .iter()
                     .filter(|merge| {
                         images.iter().any(|image| {
@@ -1254,27 +1250,14 @@ pub(crate) fn with_merges(
                                 && image.at == Pos::at(merge.at)
                         })
                     })
-                    .cloned()
-                    .collect();
-                if mine.is_empty() {
-                    SyncMessage::Rows { images, tx_ids }
-                } else {
-                    SyncMessage::MergeRows {
-                        images,
-                        merges: mine,
-                        tx_ids,
-                        fates: Vec::new(),
-                    }
-                }
-            }
-            other => other,
-        })
-        .collect()
+                    .cloned(),
+            );
+        }
+    }
+    messages
 }
 
-/// Each accepted fate with extras joined with the `Rows` just ahead of it
-/// (its merge rows and inputs) and their annotations into one
-/// `MergeRows` (SPEC 8 §8.3, `INV-SYNC-53`); every other message as it is.
+/// Join accepted fates with their preceding rows and annotations (SPEC 8 §8.3).
 pub(crate) fn with_fate_extras(
     messages: Vec<SyncMessage>,
     mut extras: HashMap<TxId, MergeExtras>,
@@ -1301,31 +1284,24 @@ pub(crate) fn with_fate_extras(
             });
             continue;
         };
-        // Its rows, if still just ahead (the relay drops an emptied one).
-        let (images, tx_ids, mut merges) = match out.pop() {
-            Some(SyncMessage::Rows { images, tx_ids }) => (images, tx_ids, Vec::new()),
-            Some(SyncMessage::MergeRows {
-                images,
-                merges,
-                tx_ids,
-                fates,
-            }) if fates.is_empty() => (images, tx_ids, merges),
-            other => {
-                out.extend(other);
-                (Vec::new(), Vec::new(), Vec::new())
-            }
+        // The relay may have dropped an emptied batch just ahead of this fate.
+        if !matches!(out.last(), Some(SyncMessage::Rows { fates, .. }) if fates.is_empty()) {
+            out.push(SyncMessage::Rows {
+                images: Vec::new(),
+                tx_ids: Vec::new(),
+                merges: Vec::new(),
+                fates: Vec::new(),
+            });
+        }
+        let Some(SyncMessage::Rows { merges, fates, .. }) = out.last_mut() else {
+            unreachable!("a row batch was inserted for this fate");
         };
         for merge in found.merges {
             if !merges.contains(&merge) {
                 merges.push(merge);
             }
         }
-        out.push(SyncMessage::MergeRows {
-            images,
-            merges,
-            tx_ids,
-            fates: vec![(id, outcome, global)],
-        });
+        fates.push((id, outcome, global));
     }
     out
 }
@@ -1335,6 +1311,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// `column` of `table`'s row `row` on branch key `key` (SPEC 8 §8.4,
     /// `FetchMergeInputs`); they arrive as rows. `false` when there is no
     /// upstream link that negotiated encrypted text merges.
+    #[cfg(any(test, feature = "testing"))]
     pub fn fetch_merge_inputs(
         &self,
         table: &str,
@@ -1405,10 +1382,5 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     #[cfg(any(test, feature = "testing"))]
     pub fn views_awaiting_chunks_for_test(&self, on: bool) {
         self.inner.without_overlay().views_awaiting_for_test.set(on);
-    }
-
-    /// How many cell origins this store keeps in memory.
-    pub fn origin_cache_len_for_test(&self) -> usize {
-        self.inner.without_overlay().origins.borrow().len()
     }
 }

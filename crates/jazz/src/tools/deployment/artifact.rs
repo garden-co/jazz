@@ -81,6 +81,11 @@ pub enum ArtifactErrorKind {
     /// The input is fine, but the files can't express it (yet): the writer
     /// refuses rather than write something that reads back differently.
     Unsupported,
+    /// The file asks for system policies newer than this Jazz derives
+    /// (`encryption.systemPolicies`): upgrade Jazz. Bindings give it
+    /// `error.code`
+    /// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`](system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE).
+    UnsupportedSystemPolicies,
 }
 
 /// The JavaScript `error.code` bindings give an
@@ -396,6 +401,7 @@ pub fn load(app: &[u8], permissions: &[u8]) -> Result<LoadedApp, ArtifactError> 
     )
     .map_err(|refusal| ArtifactError::at(PERMISSIONS_FILE, refusal))?;
     let (bundled, encryption_warnings) = with_system_policies(&history, &permissions)?;
+    let history_warnings = history_warnings(&permissions);
     let bundle = compute_bundle(history.current_schema(), &bundled, &computed)?;
     let stranded = history.stranded.clone();
     let mut codegen = app_file.codegen;
@@ -411,8 +417,29 @@ pub fn load(app: &[u8], permissions: &[u8]) -> Result<LoadedApp, ArtifactError> 
             .map(|w| format!("{APP_FILE}: {w}"))
             .chain(stranded)
             .chain(encryption_warnings)
+            .chain(history_warnings)
             .collect(),
     })
+}
+
+/// A warning for each table whose `readHistory` is `true` while its `read`
+/// isn't: every version of every row is readable to anyone (SPEC 7.6).
+fn history_warnings(permissions: &Permissions) -> Vec<String> {
+    permissions
+        .iter()
+        .filter(|(_, policies)| {
+            policies.history == crate::tools::HistoryPolicy::All
+                && policies.select.using != Some(crate::tools::PolicyExpr::True)
+        })
+        .map(|(table, _)| {
+            format!(
+                "{PERMISSIONS_FILE}: tables.{}.readHistory: `true` makes this table's history \
+                 public: anyone can read every version of every row, though `read` limits who \
+                 can read the rows now",
+                table.as_str()
+            )
+        })
+        .collect()
 }
 
 /// `permissions` with the policies Jazz derives for its system tables
@@ -543,6 +570,7 @@ pub fn load_backend(bound: &[u8], permissions: &[u8]) -> Result<LoadedApp, Artif
         return Err(refuse(format!("no schema {current}, the current one")));
     }
     let encryption = bound.schema.encryption.unwrap_or_default();
+    check_system_policies(&encryption.settings)?;
     // A version after one that has the system tables keeps them whether or
     // not it declares encryption, as the loaders of the app file add them.
     let follows_carrier: Vec<SchemaHash> = bound
@@ -975,6 +1003,14 @@ pub fn schema_hash(schema_json: &[u8]) -> Result<SchemaHash, ArtifactError> {
     Ok(SchemaHash::compute(&structural(schema)))
 }
 
+/// [`system_tables::system_tables_version`] of a schema in the engine's JSON
+/// form, as [`schema_hash`] reads it.
+pub fn system_tables_version_json(schema_json: &[u8]) -> Result<Option<usize>, ArtifactError> {
+    let schema: Schema = serde_json::from_slice(schema_json)
+        .map_err(|error| ArtifactError::new(format!("not an engine schema: {error}")))?;
+    system_tables::system_tables_version(&schema).map_err(ArtifactError::new)
+}
+
 /// [`super::schemas_are_compatible`] of two schemas in the engine's JSON
 /// form, as [`schema_hash`] reads them.
 pub fn schemas_are_compatible(left_json: &[u8], right_json: &[u8]) -> Result<bool, ArtifactError> {
@@ -1131,28 +1167,12 @@ fn client_declarations(
     })
 }
 
-/// The relations `jazz.app.json` declares, resolved against its current
-/// schema ([`relations::resolve_relations`]), and nothing else checked: what
-/// a client that follows relations itself (the FFI) needs at open.
-pub fn load_relations(json: &[u8]) -> Result<relations::Relations, ArtifactError> {
-    Ok(load_query_metadata(json)?.0)
-}
-
 /// Relation targets and column declarations used by language bindings to lower queries.
 pub fn load_query_metadata(json: &[u8]) -> Result<(relations::Relations, Codegen), ArtifactError> {
     let app_file = read_app(json)?;
     let relations = relations::resolve_relations(&app_file.codegen, &app_file.current)
         .map_err(|(path, message)| ArtifactError::at(APP_FILE, (path, message)))?;
     Ok((relations, app_file.codegen))
-}
-
-/// The current schema of `jazz.app.json`, read as the file states it and
-/// nothing else checked: no lens is checked against its endpoints. What
-/// `migrations create` diffs against, since an edit of `tables` can leave
-/// an earlier migration (one without `to`) aimed at the edited version
-/// until the tool names its target.
-pub fn read_current_schema(json: &[u8]) -> Result<Schema, ArtifactError> {
-    Ok(read_app(json)?.current)
 }
 
 /// The edited schema with its recorded fragment, for deciding whether a
@@ -1214,10 +1234,47 @@ fn declarations_for_versions(
     }
 }
 
+/// Refuses a system policies version newer than this loader derives, as
+/// unsupported: the loader is older than the app.
+fn check_system_policies(
+    settings: &crate::tools::public_schema::EncryptionSettings,
+) -> Result<(), ArtifactError> {
+    system_tables::supports_system_policies(settings.system_policies).map_err(|unsupported| {
+        ArtifactError {
+            kind: ArtifactErrorKind::UnsupportedSystemPolicies,
+            ..ArtifactError::new(format!(
+                "encryption.systemPolicies: {}",
+                unsupported.message("loader")
+            ))
+        }
+    })
+}
+
 fn read_app(json: &[u8]) -> Result<app_file::AppFile, ArtifactError> {
     let root = read_version(APP_FILE, json)?;
     refuse_todos(&root)?;
-    app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))
+    let file = app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))?;
+    if let Some(settings) = &file.settings {
+        check_system_policies(settings)?;
+    }
+    // As the deploy refuses it: system policies apply to Jazz's system
+    // tables, which only an app with encrypted tables has.
+    if let Some(settings) = &file.settings
+        && settings.system_policies
+            != crate::tools::public_schema::EncryptionSettings::default().system_policies
+        && file.current_encryption.is_empty()
+        && file
+            .history_encryption
+            .iter()
+            .all(|entries| entries.is_empty())
+    {
+        return Err(ArtifactError::new(format!(
+            "encryption.systemPolicies: {} applies to Jazz's system tables, which an app \
+             without encrypted tables doesn't have: leave it out",
+            settings.system_policies
+        )));
+    }
+    Ok(file)
 }
 
 /// A string value starting with this is a decision `jazz-tools migrations
@@ -1949,6 +2006,9 @@ fn compute_bundle(
 /// `read`, `update.new`, `read.withCheck`, as [`permissions_file::read`]
 /// reads them.
 fn rule_path(policies: &TablePolicies, slot: &str) -> Option<String> {
+    if slot == "history" {
+        return Some("readHistory".to_string());
+    }
     let (operation, side) = slot.split_once('.')?;
     let two_sided = |policy: &OperationPolicy, usual_using: bool| {
         if usual_using {

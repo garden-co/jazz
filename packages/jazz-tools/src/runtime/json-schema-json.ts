@@ -11,7 +11,7 @@
  */
 
 /** A whole number written with a fraction or exponent, or too large for `i64`/`u64`. */
-export class IntegralFloat {
+class IntegralFloat {
   constructor(readonly value: number) {}
 }
 

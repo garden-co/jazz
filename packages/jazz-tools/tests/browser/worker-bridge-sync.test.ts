@@ -948,6 +948,9 @@ describe("SharedWorker bridge with IndexedDB", () => {
     expect(mutationErrorSpy).toHaveBeenCalledWith({
       code: "permission_denied",
       reason: "Write rejected by server authorization",
+      detail: "INSERT policy denied the new row in `todos`",
+      rows: [{ table: "todos", id: insertResult.value.id }],
+      handled: false,
       transaction: {
         transactionId: txId,
         kind: "mergeable",
@@ -1031,6 +1034,9 @@ describe("SharedWorker bridge with IndexedDB", () => {
     expect(mutationErrorSpy).toHaveBeenCalledWith({
       code: "permission_denied",
       reason: "Write rejected by server authorization",
+      detail: "INSERT policy denied the new row in `todos`",
+      rows: [{ table: "todos", id: insertResult.value.id }],
+      handled: false,
       transaction: {
         transactionId: txId,
         kind: "mergeable",

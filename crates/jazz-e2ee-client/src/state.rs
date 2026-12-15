@@ -101,6 +101,12 @@ pub enum Report {
     /// rotation that moves its key to them (protocol §2.13): the account
     /// carries on with classical keys, and this runtime does not try again.
     PostQuantumKeysRefused { reason: String },
+    /// The core's stage asks this account to move its key to post-quantum
+    /// keys (protocol §2.13), but the app's system policies `version` does
+    /// not allow the `rotate-keys` rotation that moves it: the app must move
+    /// to system policies `required` or later. Nothing is written; the
+    /// account keeps its classical key until then.
+    PostQuantumRotationNeedsSystemPolicies { version: u32, required: u32 },
     /// The post-quantum key that counts for this device or one of this
     /// account's recovery roots (protocol §2.13) is not the one it
     /// derives: it publishes nothing more for that mechanism, and while
@@ -167,6 +173,20 @@ pub enum Report {
     /// space per round of these. `reason` is `"<code>: <message>"`, as an
     /// explicit pass answers it (see `ClientError::describe`).
     DeliveryFailed {
+        space: DbSpaceAddress,
+        reason: String,
+    },
+    /// Compaction retained deliveries because a recipient's account history
+    /// could not be evaluated. Reported once per space and protocol reason.
+    CompactionSkipped {
+        space: DbSpaceAddress,
+        reason: &'static str,
+    },
+    /// The compaction this device runs after a delivery pass over a space
+    /// whose current version it rotated to failed or was refused, with its
+    /// reason. Keys and deliveries are unaffected; the next pass tries again
+    /// unless the authority refused.
+    CompactionFailed {
         space: DbSpaceAddress,
         reason: String,
     },
@@ -600,6 +620,25 @@ pub(crate) struct KeyState {
     /// Spaces whose rotation by this device was refused while the client
     /// runs: no automatic rotation, and no evaluation of the mark.
     pub(crate) rotation_refused: BTreeSet<SpaceAddress>,
+    /// Spaces whose delivery compaction by this device was refused while
+    /// the client runs: the author's step after a pass stops compacting
+    /// them; an explicit call always attempts.
+    pub(crate) compaction_refused: BTreeSet<SpaceAddress>,
+    /// For each space, the chain through the current version whose
+    /// author's step completed while the client runs, as the step's last
+    /// transaction read it, after a pass or after a rotation's deliveries
+    /// were all sent: later passes skip the step until the space has a
+    /// later current version or another chain, and a queued step is done
+    /// once one completed at its rotation's version or a later one of the
+    /// same chain. An explicit `compact` always runs. Skipping only saves
+    /// reads: a racing or repeated step may still delete what the rule
+    /// allows at its own transaction's cut.
+    pub(crate) compacted_at: BTreeMap<SpaceAddress, ChainVersion>,
+    /// For each space, how many times a committed batch of this device's
+    /// rest made its author's step due again. A step records its
+    /// completion only if this did not change while it ran: deliveries
+    /// committed after its reads may let it delete more.
+    pub(crate) author_step_resets: BTreeMap<SpaceAddress, u64>,
     /// Set once the store is wiped: nothing more is sealed or opened.
     pub(crate) closed: bool,
 }
@@ -644,6 +683,50 @@ impl KeyState {
         match self.space_reads.get(space) {
             Some((_, false)) => UnreadableCode::KeyUnavailable,
             _ => UnreadableCode::KeyPending,
+        }
+    }
+
+    /// The author's step of `space` as a step starting now sees it: pass
+    /// it to [`KeyState::record_author_step`] once the step completes.
+    pub(crate) fn author_step_seen(&self, space: &SpaceAddress) -> u64 {
+        self.author_step_resets.get(space).copied().unwrap_or(0)
+    }
+
+    /// Whether a step of `space` completed at `version` or at a later
+    /// version of its chain.
+    pub(crate) fn author_step_covers(&self, space: &SpaceAddress, version: &ChainVersion) -> bool {
+        self.compacted_at
+            .get(space)
+            .is_some_and(|done| done.covers(version))
+    }
+
+    /// A batch of this device's rest of the rotation to `version` (`None`:
+    /// not known) committed deliveries: a step completed at that version or
+    /// a later one of its chain no longer counts, and a step running now
+    /// records nothing.
+    pub(crate) fn reset_author_step(
+        &mut self,
+        space: &SpaceAddress,
+        version: Option<&ChainVersion>,
+    ) {
+        if version.is_none_or(|version| self.author_step_covers(space, version)) {
+            self.compacted_at.remove(space);
+        }
+        *self.author_step_resets.entry(space.clone()).or_default() += 1;
+    }
+
+    /// Records a step of `space` that completed at `current`, the version
+    /// its last transaction read, if nothing reset the step since `seen`
+    /// ([`KeyState::author_step_seen`]) and no step completed at it or a
+    /// later version of its chain meanwhile.
+    pub(crate) fn record_author_step(
+        &mut self,
+        space: &SpaceAddress,
+        seen: u64,
+        current: ChainVersion,
+    ) {
+        if self.author_step_seen(space) == seen && !self.author_step_covers(space, &current) {
+            self.compacted_at.insert(space.clone(), current);
         }
     }
 
@@ -901,6 +984,20 @@ pub(crate) struct MemberWatch {
     /// Tests: a pass is waiting there now.
     #[cfg(any(test, feature = "testing"))]
     pub pass_held: bool,
+    /// Tests: a delivery pass's author's step waits after the pass decided
+    /// to run it, before its first transaction, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_pass_author_steps: bool,
+    /// Tests: a pass's author's step is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub author_step_held: bool,
+    /// Tests: the author's step a sync runs for a queued rotation waits
+    /// before its first transaction, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_queued_author_steps: bool,
+    /// Tests: a queued rotation's author's step is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub queued_author_step_held: bool,
     /// Tests: the held clock moves on by this right after the next failed
     /// pass over a space whose members this client changed, or failed
     /// attempt at the rest of a rotation, as when the rest of its turn
@@ -961,6 +1058,24 @@ pub(crate) struct MemberWatch {
     #[cfg(any(test, feature = "testing"))]
     pub work: Vec<(&'static str, SpaceAddress)>,
     pub by_account: BTreeMap<(&'static str, String), BTreeSet<SpaceAddress>>,
+    /// What [`Self::by_account`] was last built from: each watched space
+    /// with its members, holders and waiting accounts. A refresh whose
+    /// watched spaces and accounts are the same keeps it as built.
+    pub by_account_inputs: Option<BTreeMap<SpaceAddress, WatchedAccounts>>,
+    /// The accounts of [`Self::by_account`], one set per watched account
+    /// table, in the order of the account watch's tables.
+    pub accounts_by_table: std::rc::Rc<[BTreeSet<String>; 3]>,
+}
+
+/// A watched space's members, holders and waiting accounts, as
+/// [`WatchedMembers`] keeps them.
+pub(crate) type WatchedAccounts = [BTreeSet<String>; 3];
+
+impl WatchedMembers {
+    /// Its members, holders and waiting accounts, in that order.
+    pub(crate) fn accounts(&self) -> [&BTreeSet<String>; 3] {
+        [&self.members, &self.holders, &self.waiting]
+    }
 }
 
 /// The rest of a rotation this device made: the members it still delivers
@@ -981,11 +1096,49 @@ pub(crate) struct PendingRotation {
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
+    /// The rotation's version: its author's step is done only once a step
+    /// completed at it or at a later version of the same chain. `None`
+    /// when not known: no completion counts.
+    pub version: Option<ChainVersion>,
     /// The claim of the finisher whose batch of this rest is in flight
     /// (see [`MemberWatch::rest_claims`]): no other finisher sends a batch
     /// of it meanwhile, since that batch's members are taken off the rest
     /// only once it has committed.
     pub sending: Option<u64>,
+}
+
+/// A version of a space by identity: the root of its chain and the epoch
+/// of every version from the root through it. Depth orders versions only
+/// within one chain: another root, or another branch of a fork, at the
+/// same depth is another version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChainVersion {
+    /// The root record's ID.
+    pub root: String,
+    /// The epochs, root first, through this version.
+    pub epochs: Vec<String>,
+}
+
+impl ChainVersion {
+    /// `chain`'s current version.
+    pub fn current(
+        chain: &jazz_e2ee::protocol::space::SpaceChain,
+    ) -> Result<Self, jazz_e2ee::protocol::ProtocolError> {
+        chain.current()?;
+        Ok(Self {
+            root: chain.root.row.id.clone(),
+            epochs: chain
+                .versions
+                .iter()
+                .map(|version| version.epoch_id.clone())
+                .collect(),
+        })
+    }
+
+    /// Whether this is `version` or a later version of its chain.
+    pub fn covers(&self, version: &ChainVersion) -> bool {
+        self.root == version.root && self.epochs.starts_with(&version.epochs)
+    }
 }
 
 /// A space whose members this client changed, waiting for a pass over it
@@ -1076,6 +1229,10 @@ pub(crate) struct Shared {
     /// that holds it), until each settle ends: a waiting read whose rows
     /// they are waits for them rather than fetch again.
     pub(crate) settling: RefCell<Vec<Missing>>,
+    /// The app's reads that wait for the server, in flight now
+    /// ([`crate::waiting`]): the session's background pass yields to them
+    /// as it does to the reads the runtime settles.
+    pub(crate) waiting_reads: std::cell::Cell<usize>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1091,9 +1248,17 @@ pub(crate) struct Shared {
     /// (`NeedsKey`) until the queue is served. A deleted row the local store
     /// does not show after [`MEMBER_CHANGE_WAIT`] is dropped.
     pub(crate) member_removals: RefCell<VecDeque<(RowUuid, web_time::Instant)>>,
+    /// The system tables version of the app's schema, as
+    /// `E2eeClient::prepare` last read it from the database: `None` before
+    /// then, or when the schema has none. Only the test fixture's later
+    /// table reads it.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) system_tables: std::cell::Cell<Option<usize>>,
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
+    /// The runtime clock while the host drives the runtime.
+    pub(crate) drive_clock: DriveClock,
     /// The app's `encryption.classicalKeys` stage as the core last sent
     /// it (protocol §2.13); `None` until it has: a core that predates the
     /// setting, which means `accept`.
@@ -1155,10 +1320,14 @@ impl Shared {
             creations: Default::default(),
             missing: Default::default(),
             settling: Default::default(),
+            waiting_reads: Default::default(),
             settle_backoff: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            system_tables: Default::default(),
             held_clock: Default::default(),
+            drive_clock: Default::default(),
             classical_keys: Default::default(),
             earlier_classical_keys: Default::default(),
             classical_keys_version: Default::default(),
@@ -1368,7 +1537,10 @@ impl Shared {
     }
 
     pub(crate) fn now(&self) -> web_time::Instant {
-        self.held_clock.get().unwrap_or_else(web_time::Instant::now)
+        self.held_clock
+            .get()
+            .or(self.drive_clock.get())
+            .unwrap_or_else(web_time::Instant::now)
     }
 
     /// The random part of a live read's resolution delay: 0–2 s, in
@@ -1582,6 +1754,82 @@ mod watch_tests {
             reopened.rows = before.rows;
             assert_eq!(reopened.changes(owner), (BTreeSet::from(["bob"]), false));
         });
+    }
+}
+
+/// The runtime clock during one drive of the runtime by its host: read
+/// once when the drive starts and answered for all of it, so a turn's many
+/// checks of the time cost one clock read. A drive runs without waiting, so
+/// the instant is behind by at most the drive's own run: what the drive
+/// schedules, it schedules as if it ran at its start. That start is also no
+/// earlier than the instant from which the host keeps the deadlines the
+/// drive publishes (`JsStore::check_clock`), so none it publishes is
+/// dropped as past.
+#[derive(Debug, Default)]
+pub(crate) struct DriveClock(std::cell::Cell<Option<web_time::Instant>>);
+
+impl DriveClock {
+    /// The drive's instant, `None` outside a drive.
+    pub(crate) fn get(&self) -> Option<web_time::Instant> {
+        self.0.get()
+    }
+
+    /// Runs `drive` on one reading of the clock. A drive inside another
+    /// keeps the outer one's instant; the instant ends with the outermost
+    /// drive, also when it unwinds.
+    pub(crate) fn during<R>(&self, drive: impl FnOnce() -> R) -> R {
+        if self.0.get().is_some() {
+            return drive();
+        }
+        struct End<'a>(&'a std::cell::Cell<Option<web_time::Instant>>);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        self.0.set(Some(web_time::Instant::now()));
+        let _end = End(&self.0);
+        drive()
+    }
+}
+
+#[cfg(test)]
+mod drive_clock_tests {
+    use super::DriveClock;
+
+    /// Every check of the time in one drive answers the instant the drive
+    /// started at; a nested drive keeps it, and the instant ends with the
+    /// outermost drive, so the next drive reads the clock again.
+    #[test]
+    fn one_drive_reads_the_clock_once() {
+        let clock = DriveClock::default();
+        assert_eq!(clock.get(), None);
+        let before = web_time::Instant::now();
+        let (first, second, nested) = clock.during(|| {
+            let first = clock.get().expect("inside a drive");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let second = clock.get();
+            let nested = clock.during(|| clock.get());
+            (first, second, nested)
+        });
+        assert!(first >= before);
+        assert_eq!(second, Some(first));
+        assert_eq!(nested, Some(first));
+        assert_eq!(clock.get(), None);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let next = clock.during(|| clock.get()).expect("inside a drive");
+        assert!(next > first, "a new drive reads the clock again");
+    }
+
+    /// A drive that unwinds leaves no instant behind.
+    #[test]
+    fn an_unwinding_drive_ends_its_instant() {
+        let clock = DriveClock::default();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clock.during(|| panic!("the drive failed"))
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(clock.get(), None);
     }
 }
 

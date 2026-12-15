@@ -295,7 +295,7 @@ const READS_OUT_OF_TURN_PER_TICK: usize = 8;
 /// ticks cost no throughput: each message commits on its own either way.
 /// A session with nothing but reads queued does not wait for its turn: its
 /// reads are taken out of turn, up to [`READS_OUT_OF_TURN_PER_TICK`] a tick.
-const TICK_SLICE: Duration = Duration::from_millis(4);
+pub(crate) const TICK_SLICE: Duration = Duration::from_millis(4);
 
 /// Room for one thin request, in its session's and the server's ingress
 /// budgets, held from before its bytes are buffered until the owner has
@@ -708,6 +708,13 @@ struct TickSlice {
     /// Where the next tick's out-of-turn grants start among the sessions
     /// that may have them, so the first sessions do not always get them.
     cursor: std::cell::Cell<usize>,
+    /// Tests: sessions served by ticks so far.
+    #[cfg(test)]
+    served: std::cell::Cell<u64>,
+    /// Tests: a fixed cost of serving one session, used instead of the
+    /// measured one, so tick sizes do not depend on the machine's speed.
+    #[cfg(test)]
+    fixed_cost: std::cell::Cell<Option<Duration>>,
 }
 
 impl Default for TickSlice {
@@ -718,6 +725,10 @@ impl Default for TickSlice {
             per_session: std::cell::Cell::new(None),
             early: std::cell::Cell::new(0),
             cursor: std::cell::Cell::new(0),
+            #[cfg(test)]
+            served: std::cell::Cell::new(0),
+            #[cfg(test)]
+            fixed_cost: std::cell::Cell::new(None),
         }
     }
 }
@@ -737,6 +748,13 @@ impl TickSlice {
         if taken == 0 {
             return;
         }
+        #[cfg(test)]
+        let elapsed = {
+            self.served.set(self.served.get() + taken as u64);
+            self.fixed_cost
+                .get()
+                .map_or(elapsed, |cost| cost * taken as u32)
+        };
         let sample = elapsed / taken as u32;
         let average = match self.per_session.get() {
             Some(average) => (average * 3 + sample) / 4,
@@ -854,15 +872,18 @@ impl SessionQueues {
 
     /// Queue `message` for the socket, encoded, counting it in the backlog.
     fn queue(&self, message: SyncMessage) -> Result<(), TransportError> {
-        let (frames, bytes) = encode_outbound(message)?;
+        let (frames, bytes) = encode_outbound(message, self.features.get())?;
         self.backlog.queued(bytes);
         self.outbound.borrow_mut().push_back((frames, bytes));
         Ok(())
     }
 }
 
-fn encode_outbound(message: SyncMessage) -> Result<(Vec<AbiBytes>, usize), TransportError> {
-    let frames = jazz::db::encode_frames(message).map_err(|error| {
+fn encode_outbound(
+    message: SyncMessage,
+    features: jazz::wire::WireFeatures,
+) -> Result<(Vec<AbiBytes>, usize), TransportError> {
+    let frames = jazz::db::encode_frames_for_peer(message, features).map_err(|error| {
         tracing::error!(%error, "encode outbound sync message");
         TransportError::Failed(format!("encode outbound sync message: {error}"))
     })?;
@@ -1289,13 +1310,40 @@ impl Catalogue {
     }
 }
 
-fn config(schema: JazzSchema) -> DbConfig {
-    DbConfig::new(
+fn config(schema: JazzSchema) -> Result<DbConfig, String> {
+    Ok(DbConfig::new(
         schema,
         DbIdentity {
             node: NodeUuid::from_bytes([0x5e; 16]),
             author: AuthorSubject::SYSTEM,
         },
+    )
+    .with_purge_horizon_ms(purge_horizon_ms()?))
+}
+
+/// How long the server keeps a deleted row of a table whose deleted rows
+/// it purges, such as superseded space-key deliveries: `JAZZ_PURGE_HORIZON_MS`,
+/// else [`jazz::db::DEFAULT_PURGE_HORIZON_MS`] (30 days). A device offline
+/// for longer rereads those rows in full when it returns. A value that is
+/// not a whole number of milliseconds is refused: the server does not
+/// start rather than keep deleted rows for another time than was asked.
+pub(crate) fn purge_horizon_ms() -> Result<u64, String> {
+    match std::env::var("JAZZ_PURGE_HORIZON_MS") {
+        Err(std::env::VarError::NotPresent) => Ok(jazz::db::DEFAULT_PURGE_HORIZON_MS),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            Err(purge_horizon_refusal(&format!("{value:?}")))
+        }
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| purge_horizon_refusal(&format!("{value:?}"))),
+    }
+}
+
+fn purge_horizon_refusal(value: &str) -> String {
+    format!(
+        "JAZZ_PURGE_HORIZON_MS must be a whole number of milliseconds (30 days is {}), not {value}",
+        jazz::db::DEFAULT_PURGE_HORIZON_MS
     )
 }
 
@@ -1316,6 +1364,19 @@ fn with_permissions(
 }
 
 impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
+    /// Tests: sessions served by ticks so far.
+    #[cfg(all(test, feature = "native"))]
+    pub(super) fn sessions_served_for_test(&self) -> u64 {
+        self.slice.served.get()
+    }
+
+    /// Tests: size ticks as if serving one session cost `cost`, instead of
+    /// what it measured.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn fix_tick_cost_for_test(&self, cost: Duration) {
+        self.slice.fixed_cost.set(Some(cost));
+    }
+
     /// Tests: the core holds nothing open between the pieces of work it
     /// serves, so that it also runs where storage cannot keep a
     /// transaction open across calls (Durable Objects' `transactionSync`).
@@ -1482,7 +1543,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             (None, Some(genesis)) => compile(&genesis.hash)?,
             (None, None) => schema,
         };
-        let config = configure(config(current));
+        let config = configure(config(current)?);
         let db = match initial {
             Some((change, kept)) => block_on(Db::open_file_with_catalogue_checked(
                 config,
@@ -2293,6 +2354,7 @@ mod tests {
         HostSender {
             host: store.inner.host.clone(),
             wake: store.sender().unwrap(),
+            waits: store.inner.host_waits.clone(),
         }
     }
 

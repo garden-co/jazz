@@ -170,9 +170,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// hooks as [`MergeMark::after_cut`]: they derive the mark as the cut
     /// shows it (E2EE §5.7 "Serializable transactions", SPEC 3
     /// `INV-TX-14`), and take that resolution only where they cannot,
-    /// rather than leave the cell `merge-pending`. Empty
-    /// without the `e2ee-text-merge` gate, for a table with no encrypted
-    /// text column, and for an aggregate.
+    /// rather than leave the cell `merge-pending`. Empty for a table with no
+    /// encrypted text column and for an aggregate.
     pub(crate) async fn merge_cells(
         &self,
         prepared: &PreparedQuery,
@@ -182,11 +181,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         fetch: bool,
     ) -> Result<MergeCells, Error> {
         let mut out = MergeCells::new();
-        if !cfg!(feature = "e2ee-text-merge")
-            || rows.is_empty()
-            || prepared.query.aggregate.is_some()
-            || self.merge_table().is_err()
-        {
+        if rows.is_empty() || prepared.query.aggregate.is_some() || self.merge_table().is_err() {
             return Ok(out);
         }
         let owner = self.owner();

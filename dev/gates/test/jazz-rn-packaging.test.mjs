@@ -2682,7 +2682,6 @@ test("relay verification rejects a manifest-sealed XCFramework without its devic
       "Cargo.lock",
       "Cargo.toml",
       "crates/jazz",
-      "crates/jazz-compression",
       "crates/jazz-e2ee",
       "crates/jazz-e2ee-client",
       "crates/jazz-native-relay",
@@ -2895,7 +2894,6 @@ ${
 
     for (const transitiveInput of [
       "crates/jazz/layers/db/",
-      "crates/jazz-compression/",
       "crates/jazz-e2ee/",
       "crates/jazz-e2ee-client/",
       "crates/jazz-native-transport/",
@@ -3404,7 +3402,6 @@ test("release, preview, and labeled platform gates seal and link the staged rela
     "Cargo.lock",
     "Cargo.toml",
     "crates/jazz",
-    "crates/jazz-compression",
     "crates/jazz-e2ee",
     "crates/jazz-e2ee-client",
     "crates/jazz-native-relay",

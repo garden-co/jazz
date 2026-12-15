@@ -11,7 +11,7 @@ import { JazzServer } from "jazz-napi";
 import { encodeSchema } from "../runtime/native-runtime/schema-codec.js";
 import { resolveSchemaSource, type SchemaSourceInput } from "../schema-source.js";
 import { shippedMigrations } from "../runtime/client-migrations.js";
-import { deployApp } from "./catalogue.js";
+import { deploy as deployApp } from "./catalogue.js";
 import { enginePermissions, isPermissionsFile, type PermissionsFile } from "./codegen-napi.js";
 
 export { deploy, type DeployOptions } from "./catalogue.js";

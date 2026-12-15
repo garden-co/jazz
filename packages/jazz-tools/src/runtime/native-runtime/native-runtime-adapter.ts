@@ -60,6 +60,7 @@ import type {
   TxId,
   InsertResult,
   MutationErrorEvent,
+  MutationErrorListenerOptions,
   MutationResult,
   OpenTransactionId,
   ExplainedRows,
@@ -403,6 +404,8 @@ type NativeDb = {
     authRejected?: string | null;
   };
   registerSchema(schema: Uint8Array, migrations?: Uint8Array): NativeDb;
+  /** Browser WASM only: see `NativeRuntimeAdapter.admitSiblingBuild`. */
+  admitSiblingBuild?(schema: Uint8Array, migrations?: Uint8Array): void;
   beginTransaction(
     openTransactionId: string,
     kind: TransactionKind,
@@ -751,6 +754,8 @@ type ServerConnectionAttempt = {
   transport: Transport | null;
   retirement: Promise<void> | null;
   admission: Promise<Transport> | null;
+  /** The attempt ended because its socket dropped, not on anything the server said. */
+  socketDropped: boolean;
 };
 
 /**
@@ -1064,7 +1069,7 @@ export type SlowQueryLogOptions = {
 };
 
 /** @internal Split a slow-query report line into its summary and its plan and SQL. */
-export function slowQuerySummary(line: string): string {
+function slowQuerySummary(line: string): string {
   // `SlowQuery::line` ends every line with ". Plan: <plan>. SQL: <sql>".
   const plan = line.indexOf(". Plan: ");
   return plan === -1 ? line : line.slice(0, plan);
@@ -1155,6 +1160,8 @@ export class NativeRuntimeAdapter implements Runtime {
   private authFailureCallback: ((reason: string, message?: string) => void) | null = null;
   private authRestoredCallback: (() => void) | null = null;
   private mutationErrorCallback: ((event: MutationErrorEvent) => void) | null = null;
+  /** Whether {@link mutationErrorCallback} takes handled rejections too. */
+  private mutationErrorsIncludeHandled = false;
   private serverTransportErrorCallback:
     | ((error: Error, state: { retrying: boolean }) => void)
     | null = null;
@@ -1445,6 +1452,24 @@ export class NativeRuntimeAdapter implements Runtime {
 
   /** The migrations this runtime's app ships (see {@link ClientMigrations}). */
   readonly migrations: ClientMigrations | undefined;
+
+  /**
+   * Admit another build of the app (`schema`, shipping `migrations`) into
+   * this open store beside its current schema, when the two differ only in
+   * indexes: the store builds that build's indexes, and sessions of its
+   * version are served. Throws, admitting nothing, when the store refuses
+   * it (they differ in more, the lens to its version isn't empty, or this
+   * runtime can't).
+   */
+  admitSiblingBuild(schema: WasmSchema, migrations?: ClientMigrations): void {
+    if (!this.db.admitSiblingBuild) {
+      throw new Error("This Jazz runtime can't admit another build into an open store");
+    }
+    this.db.admitSiblingBuild(
+      encodeSchema(schema),
+      migrations ? clientMigrationsBytes(migrations) : undefined,
+    );
+  }
 
   /** A view of `schema`, whose app ships `migrations` (see {@link ClientMigrations}). */
   registerSchemaView(schema: WasmSchema, migrations?: ClientMigrations): NativeRuntimeAdapter {
@@ -3742,6 +3767,7 @@ export class NativeRuntimeAdapter implements Runtime {
         this.serverTransportError && !this.linkStatus?.outagePublished
           ? { kind: "fatal" as const, message: error.message }
           : upstreamLinkFailure(error, attempt.carrier.hasNegotiated);
+      if (!attempt.finished) attempt.socketDropped = isSocketDropWireError(error);
       this.endLinkAttempt(attempt, new Error(error.message), failure);
     };
     const carrier = new WebSocketCarrier({
@@ -3775,7 +3801,8 @@ export class NativeRuntimeAdapter implements Runtime {
           isReconnectLaterWireError(error) ||
           error.code === "websocket_closed" ||
           error.code === "websocket_error" ||
-          error.code === "websocket_silent"
+          error.code === "websocket_silent" ||
+          error.code === "core_busy"
         ) {
           return;
         }
@@ -3794,6 +3821,7 @@ export class NativeRuntimeAdapter implements Runtime {
       transport: null,
       retirement: null,
       admission: null,
+      socketDropped: false,
     };
     this.serverConnectionAttempt = attempt;
     this.serverCarrier = carrier;
@@ -4033,9 +4061,13 @@ export class NativeRuntimeAdapter implements Runtime {
     this.authRestoredCallback = callback;
   }
 
-  onMutationError(callback: (event: MutationErrorEvent) => void): void {
-    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback);
+  onMutationError(
+    callback: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback, options);
     this.mutationErrorCallback = callback;
+    this.mutationErrorsIncludeHandled = options?.includeHandled === true;
     this.db.onMutationError((event) => this.deliverMutationError(event));
   }
 
@@ -4226,6 +4258,8 @@ export class NativeRuntimeAdapter implements Runtime {
     const transactionId = event.transaction.transactionId;
     if (this.deliveredMutationErrors.has(transactionId)) return;
     this.deliveredMutationErrors.add(transactionId);
+    // A rejection a wait handled goes only to a callback that asked for it.
+    if (event.handled && !this.mutationErrorsIncludeHandled) return;
     this.mutationErrorCallback?.(event);
   }
 
@@ -4648,8 +4682,16 @@ export class NativeRuntimeAdapter implements Runtime {
           continue;
         }
         // A first attempt the server is not ready for yet is retried; the
-        // read follows it like any other first attempt.
-        if (this.linkStatus?.phase === "connecting" && this.serverCarrierPromise !== null) {
+        // read follows it like any other first attempt. So does one whose
+        // socket dropped before the server said anything, as a process frozen
+        // while connecting sees at its thaw: the link retries it at once. A
+        // published outage rejects the read at the top of the loop; a stop
+        // or a refused credential settles the pending connection.
+        const phase = this.linkStatus?.phase;
+        if (
+          this.serverCarrierPromise !== null &&
+          (phase === "connecting" || (phase === "backoff" && attempt?.socketDropped))
+        ) {
           continue;
         }
         throw terminal;
@@ -5850,7 +5892,7 @@ export function txIdFromContext(writeContext?: string | null): OpenTransactionId
 export type EncodedBranchView = { head: unknown; base?: unknown };
 
 /** Options of a view-aware partial-value update (`updateLargeValuesWithOptions`). */
-export type LargeValueUpdateOptions = {
+type LargeValueUpdateOptions = {
   head?: unknown;
   base?: unknown;
   updatedAtMs?: number;
@@ -6823,6 +6865,8 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // A text-merge or chunked write over a version a history truncation
   // removed: refused by the authority, a write's fate.
   base_truncated: "write_rejected",
+  // A write to a row `jazz.eraseRows` erased: refused by the authority.
+  row_erased: "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

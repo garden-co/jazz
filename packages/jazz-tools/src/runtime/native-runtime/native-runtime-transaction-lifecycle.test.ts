@@ -1734,3 +1734,86 @@ it.each([
     runtime.rollbackTransaction(id);
   },
 );
+
+/** A runtime whose binding's mutation-error callback the test drives. */
+function runtimeWithBindingEvents(): {
+  runtime: NativeRuntimeAdapter;
+  emit: (event: MutationErrorEvent) => void;
+} {
+  let callback: ((event: MutationErrorEvent) => void) | undefined;
+  const runtime = new NativeRuntimeAdapter(
+    {
+      openMemory: () =>
+        fakeDb({
+          onMutationError: (registered: (event: MutationErrorEvent) => void) => {
+            callback = registered;
+          },
+        }),
+    } as never,
+    testSchema,
+    new Uint8Array(16),
+    TEST_RUNTIME_AUTHOR,
+    1,
+    true,
+  );
+  return { runtime, emit: (event) => callback?.(event) };
+}
+
+function refusal(txId: TxId, extra: Partial<MutationErrorEvent>): MutationErrorEvent {
+  return {
+    code: "permission_denied",
+    reason: "Write rejected by server authorization",
+    transaction: {
+      transactionId: txId,
+      kind: "mergeable",
+      sealed: true,
+      latestSettlement: {
+        kind: "rejected",
+        transactionId: txId,
+        code: "permission_denied",
+        reason: "Write rejected by server authorization",
+      },
+    },
+    ...extra,
+  };
+}
+
+it("passes a refusal's detail and rows through to onMutationError", () => {
+  const { runtime, emit } = runtimeWithBindingEvents();
+  const listener = vi.fn();
+  runtime.onMutationError(listener);
+  const txId = "00000000000070008000000000000051" as TxId;
+  const event = refusal(txId, {
+    detail: "UPDATE policy (WITH CHECK) denied the new row in `todos`",
+    rows: [{ table: "todos", id: "00000000-0000-0000-0000-000000000051" }],
+    handled: false,
+  });
+
+  emit(event);
+
+  expect(listener).toHaveBeenCalledExactlyOnceWith(event);
+});
+
+it("gives a refusal a wait handled only to a callback that asked for handled ones", () => {
+  const handled = (txId: TxId) =>
+    refusal(txId, {
+      rows: [{ table: "todos", id: "00000000-0000-0000-0000-000000000052" }],
+      handled: true,
+    });
+
+  const fallback = runtimeWithBindingEvents();
+  const fallbackListener = vi.fn();
+  fallback.runtime.onMutationError(fallbackListener);
+  fallback.emit(handled("00000000000070008000000000000052" as TxId));
+  expect(fallbackListener).not.toHaveBeenCalled();
+
+  const tracing = runtimeWithBindingEvents();
+  const tracingListener = vi.fn();
+  tracing.runtime.onMutationError(tracingListener, { includeHandled: true });
+  const event = handled("00000000000070008000000000000053" as TxId);
+  tracing.emit(event);
+  expect(tracingListener).toHaveBeenCalledExactlyOnceWith(event);
+  // Each transaction is reported once, handled or not.
+  tracing.emit(refusal("00000000000070008000000000000053" as TxId, { handled: false }));
+  expect(tracingListener).toHaveBeenCalledTimes(1);
+});

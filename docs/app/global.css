@@ -119,6 +119,12 @@ h6 {
   border-radius: 0.5rem;
 }
 
+/* Astryx links are inline-flex (room for an icon), so a long link moves to
+   the next line as one box instead of wrapping with the text around it. */
+.docs-body .astryx-link {
+  display: inline !important;
+}
+
 /* The outline follows the reader; it needs the width of a wide screen. */
 .docs-toc-panel {
   position: sticky;
@@ -1092,6 +1098,35 @@ h6 {
 }
 
 /* Blog index and posts (app/(home)/blog). */
+.blog-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  vertical-align: bottom;
+}
+.blog-author-avatar {
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 9999px;
+  object-fit: cover;
+  filter: grayscale(1);
+}
+/* A post's own byline: 1.5x the supporting text, 2x the avatar. */
+.blog-post-byline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 0.375rem;
+  font-size: calc(var(--text-supporting-size) * 1.5);
+  line-height: 1.4;
+}
+.blog-post-byline .blog-author {
+  gap: 0.625rem;
+}
+.blog-post-byline .blog-author-avatar {
+  width: 2.5rem;
+  height: 2.5rem;
+}
 .blog-list {
   border-top: 1px solid var(--color-border-emphasized);
 }
@@ -1162,6 +1197,9 @@ h6 {
 }
 .blog-post-layout {
   display: grid;
+  /* minmax(0, …): wide code blocks scroll inside the column instead of
+     stretching it past the window. */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--spacing-12);
 }
 @media (min-width: 1280px) {

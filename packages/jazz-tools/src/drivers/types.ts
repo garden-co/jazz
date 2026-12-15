@@ -1,11 +1,4 @@
-/**
- * Shared TS value and FFI boundary types used by the Jazz runtimes.
- *
- * `Value` is the logical runtime-facing value shape used throughout the TS client.
- * `FFIValue` names that same shape when values are crossing into a specific runtime
- * adapter or native binding. These are naming aliases only; runtime adapters can
- * translate them at transport boundaries without forcing client-side copies.
- */
+/** Shared value and FFI boundary types used by the Jazz runtimes. */
 
 import type { UnreadableRow } from "../encryption/unreadable.js";
 
@@ -26,8 +19,6 @@ export type Value =
   | { type: "Null" };
 
 export type InsertValues = Record<string, Value>;
-export type FFIValue = Value;
-export type FFIRecord = InsertValues;
 
 export interface WasmRow {
   id: string;
@@ -35,15 +26,13 @@ export interface WasmRow {
   valuesByColumn?: Map<string, Value>;
 }
 
-export type FFIRow = WasmRow;
-
 /**
  * Terminal byte strings as a binding hands them over: NAPI and WASM pass one
  * `Uint8Array` each; React Native's JSON carrier yields number arrays.
  */
 export type NativeTerminalBytes = Uint8Array | number[];
-export type NativeTerminalPathSegment = { Collection: string } | { Key: NativeTerminalBytes };
-export type NativeTerminalEdit =
+type NativeTerminalPathSegment = { Collection: string } | { Key: NativeTerminalBytes };
+type NativeTerminalEdit =
   | { Insert: { index: number; key: NativeTerminalBytes; value: NativeTerminalBytes } }
   | { Update: { key: NativeTerminalBytes; value: NativeTerminalBytes } }
   | { Remove: { key: NativeTerminalBytes } }
@@ -133,7 +122,7 @@ export type ColumnType =
   | { type: "Array"; element: ColumnType }
   | { type: "Row"; columns: ColumnDescriptor[] };
 
-export type ColumnMergeStrategy = "Counter" | "GSet" | "Text" | "Markdown" | "Html";
+type ColumnMergeStrategy = "Counter" | "GSet" | "Text" | "Markdown" | "Html";
 
 export interface ColumnDescriptor {
   name: string;
@@ -146,14 +135,12 @@ export interface ColumnDescriptor {
   merge_strategy?: ColumnMergeStrategy;
 }
 
-export type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
-export type PolicyCmpOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge";
+type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
+type PolicyCmpOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge";
 
-export type PolicyValue =
-  | { type: "Literal"; value: Value }
-  | { type: "SessionRef"; path: string[] };
+type PolicyValue = { type: "Literal"; value: Value } | { type: "SessionRef"; path: string[] };
 
-export type PolicyLiteralValue = Value;
+type PolicyLiteralValue = Value;
 
 export type PolicyExpr =
   | { type: "Cmp"; column: string; op: PolicyCmpOp; value: PolicyValue }
@@ -183,7 +170,7 @@ export type PolicyExpr =
   | { type: "True" }
   | { type: "False" };
 
-export interface OperationPolicy {
+interface OperationPolicy {
   using?: PolicyExpr;
   with_check?: PolicyExpr;
 }
@@ -208,7 +195,7 @@ export interface TableSchema {
   history?: "latest";
 }
 
-export type Schema = Record<string, TableSchema>;
+type Schema = Record<string, TableSchema>;
 
 export type WasmSchema = Schema;
 

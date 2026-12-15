@@ -80,6 +80,7 @@ Invariant digest:
   (including recursively object-containing arrays) remain visible through the
   structured session surface but are omitted, without rejecting authentication,
   from the non-recursive Groove policy identity.
+- `INV-RLS-27`: Reading a superseded version of a row (a `history.<table>` row, a chunk pull of its large values) MUST pass the table's history rule (`readHistory`): none, all, or a condition whose every way to pass includes a check of current state. `past` conditions hold at an end of the version's own span and never refer to other history; a writer may still name, as the base of its own edit, a version it could read while it was current.
 - `INV-RLS-24`: Client mutation staging MUST NOT issue a definitive read- or write-policy verdict from partial local state. Update/upsert read visibility and write policy are enforced by the fate authority against its complete admitted policy inputs.
 
 ## Details
@@ -330,10 +331,13 @@ reachability, inheritance through a schema whose policies are all monotone,
 and row-level filters without `NOT`. A policy is treated as non-monotone, and
 keeps the full post-state pass, if any part of it uses `NOT` (on any operand),
 a non-inner relation join, an aggregate, or a limit or offset, or anything else
-that could grant on the absence of a row. Public schemas cannot currently
-express `NOT` around `exists` or non-inner relation joins, so the conservative
-rules only cost an extra pass; they are what keeps the narrowed pass sound if
-such constructs are ever admitted.
+that could grant on the absence of a row. Public schemas express `NOT` around
+`exists` (`not exists t(…)`: a row is allowed while no matching row exists), and
+such a policy always keeps the full post-state pass, so a unit that inserts the
+row a `not exists` looks for refuses its own write. A unit's deletes are not
+evidence in the grounding rounds, so a write that passes only once the unit has
+deleted a matching row is refused (the safe side); it passes once the delete has
+committed.
 
 The unit is accepted exactly when grounding passes every write and every write
 passes against the post-state. So no write is accepted on evidence the
@@ -631,7 +635,104 @@ it governs only read/view shipping.
 
 Historical/as-of reads served for a link evaluate read policy **at the requested
 cut**. An ownership change across cuts therefore changes visibility at those
-cuts (`INV-RLS-13`, ch. 5, ch. 11).
+cuts (`INV-RLS-13`, ch. 5, ch. 11). A table with a history rule (§7.6,
+`INV-RLS-27`) also gates its superseded versions by that rule (§7.6).
+
+### 7.6 History access (`readHistory`)
+
+Each table has a history rule, `readHistory`, beside its read policy. It
+decides who may read the table's superseded versions: `history.<table>` rows
+and the chunks of their large values (ch. 19). The current version of a row is
+read under `read` alone; `readHistory` adds nothing to it in a plain read
+(`INV-RLS-27`).
+
+A history rule is one of:
+
+- **omitted**: the default (below);
+- **none** (`false`): no superseded version is readable, and `history.<table>`
+  lists no version, current or superseded;
+- **all** (`true`): every version of every row is listed, whatever `read`
+  says of the row now;
+- **a condition**, built from current-state checks and `past` checks:
+  - `now: cond` holds when `cond` holds for the row as it stands;
+  - `past: cond` holds when `cond` held for the version at an end of the
+    span it was current over: its own position, the last position before
+    the version that superseded it, or, while it is current, now. These are
+    the span ends ch. 19.9 checks; a grant that came and went within the
+    span is not seen;
+  - `hasCurrentAccess()` is the table's own `read` policy as `now`, and
+    `hasHistoricalAccess()` is the same policy as `past`. They name the
+    policy, not a copy of it: changing `read` changes what they allow;
+  - conditions compose with `allOf` and `anyOf`. `{ now: X, past: Y }` is
+    `allOf(X, past Y)`.
+
+The default is `allOf(hasCurrentAccess(), hasHistoricalAccess())`: a reader
+sees a version when it may read the row now and could read it while that
+version was current, for `history.<table>` rows and their chunks alike (ch.
+19.9). `readHistory: hasCurrentAccess()` keeps the earlier default, under
+which whoever may read the row now sees all of its history.
+
+Every way a history rule can pass must include a check of current state, so
+losing read access to a row takes effect at once for its history too. A
+deployment computes whether a rule requires current state: `now: cond` with
+`cond` not literally `true`, and `hasCurrentAccess()`, do; `past` and
+`hasHistoricalAccess()` do not; `allOf` does when any part does, and `anyOf`
+only when every part does. A rule that does not is refused, as is
+`hasHistoricalAccess()` on its own. Apps that need history without current
+access (an audit, a compliance export) read it with a backend handle, which is
+not subject to `readHistory` (`INV-RLS-2`).
+
+History is never a condition of a permission. A deployment refuses:
+
+- a policy that reads a `history.*` table;
+- `now`, `past`, `hasCurrentAccess()` or `hasHistoricalAccess()` outside a
+  history rule;
+- `hasCurrentAccess()`, `hasHistoricalAccess()` or a nested `now` / `past`
+  inside a `past`;
+- `not` around `hasCurrentAccess()` or `hasHistoricalAccess()`;
+- inheriting a history rule (`allowedTo.readHistory` does not exist).
+
+So a history rule is evaluated over current state and, for `past`, the
+version's own span; no evaluation recurses into another version's history.
+
+**Reads of the past.** A read as of a snapshot or a pinned position, or
+through a frozen branch base, reaches the version of each row current at that
+cut. When a later accepted write has superseded it, that version is history:
+it is shown only when the table's history rule passes for it as it would in
+`history.<table>` (`now` over current state, `past` at its span), on top of
+the read policy at the cut. With the rule omitted, that is the default,
+`allOf(hasCurrentAccess(), hasHistoricalAccess())`: a reader who has since lost
+access to a row reads none of its old versions this way either. The version no
+later write superseded needs only the read policy. A frozen base's versions
+are judged by the base's own branch. The rule gates only the rows the read
+returns: rows a policy reads as evidence (an `exists` over another table, a
+relation's read policy) are taken as of the cut, ungated. A resumed read that rebuilds its prior
+result as of the position it was served at is not a read of the past: those
+versions were current then and read live, so no history rule gates the
+rebuild; a read through a frozen base opens afresh instead of resuming.
+
+**Reading versus naming a base.** A history rule governs reading. A writer's
+delta base, access proof or inherited merge base (ch. 19.4, ch. 19.9) names a
+version as the base of its own edit; the authority accepts that base when the
+history rule allows the writer to read it, or when the writer could read it
+while it was current (the span check of ch. 19.9 under `read`). The second
+case discloses nothing the writer did not already hold, and keeps concurrent
+edits of large values working under every history rule: two writers editing
+the same version, one of whom lands first, still merge without a retry. A
+pull of that version's chunks by anyone else is a read, and follows the rule.
+
+The merge inputs of an encrypted text merge (`FetchMergeInputs`, ch. 8 §8.4)
+are bases in the same sense: the versions a mark's refs name, which the
+replica merging that mark needs to resolve it. They ship to a reader that may
+read each such version at its own position (`read` over that version), under
+every history rule, so concurrent encrypted-text edits merge the same whatever
+`readHistory` says. They are not a way to list history: only the versions a
+mark the reader receives names are sent, never a row's other versions.
+
+The authority checks history rules from its own store. A relay judges by its
+own store and its upstream judges again when the relay forwards the read, as
+for any read (ch. 19.9); the rule travels in the permissions bundle relays
+already hold.
 
 ### 7.9 Subsumed provenance and permission notes
 
@@ -748,9 +849,11 @@ verified route/request correlation precede this internal receipt application.
   explicitly mapped or tombstoned by the lineage publication. The decision must
   preserve deterministic authorization for old authored versions, live clients
   on older schemas, historical reads, and operation-specific permission advice.
-- **History visibility rule.** Decide whether current-row readability should
-  imply visibility for all historical versions of that row, or whether history
-  sync/read must evaluate read policy per historical cut.
+- ✅ **History visibility rule.** Each table decides with its history rule
+  (§7.6, `INV-RLS-27`): from current readability alone (`hasCurrentAccess()`)
+  to the read policy at each version's own span (`hasHistoricalAccess()`,
+  `past`), always with a check of current state. A table without one keeps
+  current-row visibility.
 - **Write-denial surfacing to clients.** A permission-denied write currently
   never reaches global durability and `AsyncWriteHandle.wait({ tier })` hangs
   instead of rejecting. Clients need a deterministic rejection signal (analogous

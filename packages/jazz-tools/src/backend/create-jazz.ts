@@ -41,6 +41,7 @@ import {
   decodeWireError,
   encodeAuthFailedBatch,
   encodeWebSocketFrameBatch,
+  isEarlyCoreMessage,
   REAUTHENTICATE_WIRE_MESSAGE_PREFIX,
   type WireErrorReasonName,
 } from "../runtime/native-runtime/websocket.js";
@@ -246,6 +247,15 @@ export interface DeviceAccountsOption {
    * anyone can make a device account.
    */
   deviceAccounts?: boolean;
+}
+
+/** Options of `jazz.forUser`. */
+export interface ForUserOptions {
+  /**
+   * The session claims your permissions see (`session.claims`), and only
+   * these: `authenticate` is not asked. `{}` when omitted.
+   */
+  claims?: Record<string, unknown>;
 }
 
 /** Who the request's user is, as the app's own auth decides. */
@@ -637,13 +647,21 @@ function streamCredentials(request: Request): string {
 
 /** What {@link Jazz.truncateHistory} did. */
 export interface HistoryTruncation {
-  /** The operation's id, recorded on the core with each truncated row. */
-  operation: string;
-  /** The position below which the rows' history is now missing. */
-  floor: number;
+  /** The core's position of the version each truncated row got. */
+  at: number;
   /** The rows truncated: those of `ids` the table holds. */
   rows: string[];
   /** Superseded versions deleted, over every row and branch. */
+  versionsDeleted: number;
+}
+
+/** What {@link Jazz.eraseRows} did. */
+export interface RowErasure {
+  /** The core's position of each erased row's tombstone. */
+  at: number;
+  /** The rows erased: those of `ids` the table holds and had not erased. */
+  rows: string[];
+  /** Versions deleted, over every row and branch. */
   versionsDeleted: number;
 }
 /** A WebSocket as the `ws` package (and Vercel's `upgradeWebSocket`) hands it over. */
@@ -727,6 +745,39 @@ export interface Jazz {
    * request.
    */
   forReqUser(request: Request): Promise<Db>;
+  /**
+   * The database as `userId`, judged by your permissions, for a user your
+   * own code has already verified: what {@link forReqUser} gives for a
+   * request of theirs, without a request. `userId` is the id your
+   * `authenticate` names the user by. Writes carry the user's identity and
+   * are checked against their permissions, as their own would be.
+   *
+   * **`authenticate` is not called.** Jazz takes `userId` and `claims` as
+   * you pass them: checking that the caller really is that user (an OAuth or
+   * MCP access token you verified and can revoke, a signed webhook) is
+   * yours to do first, and so is honouring a sign-out or `revokeUser`. Never
+   * pass a user id taken unverified from a request.
+   *
+   * `claims` are the session claims your permissions see, and only these
+   * (`{}` when you pass none): pass what `authenticate` would return for the
+   * user if your policies read `session.claims`. It is the same call as a
+   * trusted backend client's `client.forUser(userId, { claims })`.
+   *
+   * Throws a {@link NoJazzAccountError} (`code: "no_account"`) for a user
+   * who has no account yet (see {@link createAccountFor}); it never creates
+   * one. A user whose identity the core refuses (revoked) throws an `Error`
+   * with `status: 403`. Device accounts aren't users your `authenticate`
+   * names: act for one with {@link forReqUser} and its proof.
+   *
+   * @example
+   * ```ts
+   * // An MCP route whose access token your own auth server issued.
+   * const grant = await verifyAccessToken(bearerOf(request)); // yours: throws if revoked
+   * const db = await jazz.forUser(grant.userId, { claims: { scope: grant.scope } });
+   * await db.insert(app.todos, { title: "from the assistant" }); // checked as that user's write
+   * ```
+   */
+  forUser(userId: string, options?: ForUserOptions): Promise<Db>;
   /**
    * The Jazz account of the request's signed-in user, or null when
    * `authenticate` names no user or the user has no account yet. For a
@@ -850,19 +901,21 @@ export interface Jazz {
   linkIdentity(link: { from: string; to: string }): Promise<{ account: string }>;
   /**
    * Truncate the history of rows `ids` of `table`: each row keeps its current
-   * version (live or deleted) on every branch, and every version it
-   * superseded is deleted on the core, with the large values only those
-   * versions referenced. For retention limits and redaction: update the
+   * content (live or deleted) on every branch, and every older version is
+   * deleted on the core, with the large values only those versions
+   * referenced. For retention limits and redaction: update the
    * row to blank what must go (a soft delete alone keeps the values), then
    * truncate its history.
    *
    * Afterwards, reads at a point in the past before the truncation leave
    * the row out, and a client's text edit or large-value edit made over a
-   * removed version is refused with reason `base_truncated`. Clients keep
-   * the history they already synced, and until the store scrubs freed
-   * pages the removed versions may remain on the core's disk.
+   * removed version is refused with reason `base_truncated`. Compatible
+   * clients discard removed versions when they sync the truncation.
+   * Older or offline clients can keep their copies, and removed versions
+   * may remain on the core's disk until it scrubs freed pages.
    *
-   * Ids the table doesn't hold are skipped; at most 1000 per call. Throws
+   * Ids the table doesn't hold are skipped. All rows go in one transaction
+   * on the core. Throws
    * for an unknown table, a system table, or one that isn't supported yet:
    * a table with `branchBy` (its drafts read frozen bases from history) or
    * with encrypted text-merge columns. A row that stays busy (written
@@ -873,6 +926,32 @@ export interface Jazz {
     table: { readonly _table: string } | string,
     ids: readonly string[],
   ): Promise<HistoryTruncation>;
+  /**
+   * Erase rows `ids` of `table`, for a request to delete a person's data:
+   * every version of each row is deleted on the core, on every branch, with
+   * the large values only those versions referenced, and the row is left as
+   * a tombstone with no content. An erased row is never written again: an
+   * update, delete, restore or insert of its id is refused with reason
+   * `row_erased`. Encrypted text-merge columns take their merge records
+   * with the row.
+   *
+   * Afterwards, reads at a point in the past leave the row out. Clients
+   * that sync the erasure drop the row's current content. Compatible
+   * clients also discard its history. Older or offline clients can keep
+   * their copies, and removed versions may remain on the core's disk until
+   * it scrubs freed pages. A backup taken before the erasure can still hold
+   * the rows.
+   *
+   * Ids the table doesn't hold, or erased already, are skipped. All rows go
+   * in one transaction on the core. Throws for an unknown table, a system
+   * table, or a table with `branchBy` (not supported yet). A row that stays
+   * busy (written moments ago, or held by a cross-shard commit) throws with
+   * `status` 503 after a few tries: retry later.
+   */
+  eraseRows(
+    table: { readonly _table: string } | string,
+    ids: readonly string[],
+  ): Promise<RowErasure>;
   /** Close every session, the backend database and the core. */
   close(): Promise<void>;
 }
@@ -2244,7 +2323,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     const user = await authenticate(request);
     if (!user) return new Response("signed_out", { status: 401 });
     const account = await accountOf(user.userId);
-    const expiresAt = Math.floor(Date.now() / 1000) + (options.sessionTtlSeconds ?? 3600);
+    const expiresAt = reportedExpiry(user.expiresAt);
     return Response.json(
       { account, identity: identity(user.userId), claims: user.claims ?? {}, expiresAt },
       { headers: { "Cache-Control": "no-store" } },
@@ -2432,6 +2511,16 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     return claims.nonce;
   }
 
+  /**
+   * The expiry a sign-in or link reports, in whole seconds since the epoch:
+   * the earlier of the app's `authenticate` expiry and the session limit,
+   * the same deadline the sync connection keeps.
+   */
+  function reportedExpiry(expiresAtSeconds: number): number {
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    return Math.floor(sessionDeadline(now, expiresAtSeconds, options.sessionTtlSeconds) / 1000);
+  }
+
   /** A challenge for the guest to sign before it links to the signed-in user. */
   async function backendLinkChallenge(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response(null, { status: 405 });
@@ -2578,7 +2667,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         return new Response("guest_key_revoke_failed", { status: 500 });
       }
     }
-    const expiresAt = Math.floor(Date.now() / 1000) + (options.sessionTtlSeconds ?? 3600);
+    const expiresAt = reportedExpiry(user.expiresAt);
     return Response.json(
       { account, identity: identity(user.userId), claims: user.claims ?? {}, expiresAt },
       { headers: { "Cache-Control": "no-store" } },
@@ -2884,7 +2973,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       }
       // A guest's session the core refuses because it admits no device
       // accounts at all: the client only goes offline, so say why here.
-      // The core refuses in its first message, so only that one is looked at.
+      // The core refuses in its first message after any early frames, so
+      // only that one is looked at.
       let firstFromCore = admitted.guest === true;
       // A user's session the core ends because `revokeUser` ran, on this
       // instance or another: refused here as `revokeUser` refuses it, and
@@ -2902,7 +2992,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           clientSession.revoke("revokeUser");
           return;
         }
-        if (firstFromCore && event.kind === "message" && event.data) {
+        // A core's early frames (`Accepted`, `Progress`) come ahead of its
+        // hello or refusal, to a client that asked for them: what follows
+        // waits for the first message that isn't one.
+        const early = event.kind === "message" && !!event.data && isEarlyCoreMessage(event.data);
+        if (firstFromCore && event.kind === "message" && event.data && !early) {
           firstFromCore = false;
           const { buffer, byteOffset, byteLength } = event.data;
           if (Buffer.from(buffer, byteOffset, byteLength).includes(CORE_REFUSES_GUESTS))
@@ -2910,7 +3004,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         }
         onEvent(error, event);
         if (thin && event.kind === "message" && event.data) thin.fromCore(event.data);
-        if (renewal && !renewal.told && event.kind === "message") tellRenewal(renewalAt);
+        // Only behind the core's hello: a client reads nothing else before it.
+        if (renewal && !renewal.told && event.kind === "message" && !early) tellRenewal(renewalAt);
       };
       socket = core.openSocket(headerPairs(request.headers), relay, admitted.access);
       return socket.send(admitted.prelude);
@@ -4202,6 +4297,50 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
 
   const nextHandler = (request: Request) => handle(request, "next");
   let closing: Promise<void> | undefined;
+  /** `truncateHistory` and `eraseRows`: an admin route of the core. */
+  async function removeRows(
+    name: string,
+    route: string,
+    table: { readonly _table: string } | string,
+    ids: readonly string[],
+  ): Promise<unknown> {
+    const tableName = typeof table === "string" ? table : table?._table;
+    if (typeof tableName !== "string" || tableName === "")
+      throw new Error(`${name}: pass a table of your app, as in \`app.todos\``);
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
+      throw new Error(`${name}: pass the ids of the rows, as strings`);
+    const request = () =>
+      core.handle(
+        "POST",
+        `/apps/${encodeURIComponent(accountAppId(appId))}/admin/${route}`,
+        [
+          ["x-jazz-admin-secret", core.adminSecret],
+          ["content-type", "application/json"],
+        ],
+        new TextEncoder().encode(JSON.stringify({ table: tableName, ids })),
+        "admin",
+      );
+    // A row written moments ago is busy until the core has sent the
+    // change to its sessions (a tick away): try a few times.
+    let response = await request();
+    for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+      response = await request();
+    }
+    const text = new TextDecoder().decode(response.body);
+    if (response.status !== 200) {
+      let message = text;
+      try {
+        message = (JSON.parse(text) as { error?: string }).error ?? text;
+      } catch {
+        // Not JSON: the body as it is.
+      }
+      throw Object.assign(new Error(`${name} failed (${response.status}): ${message}`), {
+        status: response.status,
+      });
+    }
+    return JSON.parse(text);
+  }
   return {
     appId,
     get basePath() {
@@ -4229,6 +4368,27 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     async forReqUser(request) {
       const who = await requestSession(request, "forReqUser", true);
       if (!who) throw signedOut("forReqUser");
+      return backendDbForSession(backend, who);
+    },
+    async forUser(userId, options) {
+      if (typeof userId !== "string" || userId === "")
+        throw new Error("forUser: pass the user's id, as your authenticate names it");
+      const claims = options?.claims;
+      if (claims !== undefined && !isPlainClaims(claims))
+        throw new TypeError("forUser: claims must be a plain object (what authenticate returns)");
+      // `authenticate` is not asked: the caller vouches for `userId` and its
+      // claims (see the interface). Copy them deeply, so a later change by
+      // the caller (nested values included) doesn't change what the
+      // session's policies see.
+      let copied: Record<string, unknown>;
+      try {
+        copied = structuredClone(claims ?? {});
+      } catch {
+        throw new TypeError(
+          "forUser: claims must hold plain data (what authenticate returns), not functions or symbols",
+        );
+      }
+      const who = await sessionFor({ userId, claims: copied }, "forUser");
       return backendDbForSession(backend, who);
     },
     async withAttribution(request, options) {
@@ -4261,43 +4421,15 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       setClassicalKeys: setEncryptionClassicalKeys,
     },
     async truncateHistory(table, ids) {
-      const name = typeof table === "string" ? table : table?._table;
-      if (typeof name !== "string" || name === "")
-        throw new Error("truncateHistory: pass a table of your app, as in `app.todos`");
-      if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
-        throw new Error("truncateHistory: pass the ids of the rows, as strings");
-      if (ids.length > 1000) throw new Error("truncateHistory: pass at most 1000 ids per call");
-      const request = () =>
-        core.handle(
-          "POST",
-          `/apps/${encodeURIComponent(accountAppId(appId))}/admin/history/truncate`,
-          [
-            ["x-jazz-admin-secret", core.adminSecret],
-            ["content-type", "application/json"],
-          ],
-          new TextEncoder().encode(JSON.stringify({ table: name, ids })),
-          "admin",
-        );
-      // A row written moments ago is busy until the core has sent the
-      // change to its sessions (a tick away): try a few times.
-      let response = await request();
-      for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
-        response = await request();
-      }
-      const text = new TextDecoder().decode(response.body);
-      if (response.status !== 200) {
-        let message = text;
-        try {
-          message = (JSON.parse(text) as { error?: string }).error ?? text;
-        } catch {
-          // Not JSON: the body as it is.
-        }
-        throw Object.assign(new Error(`truncateHistory failed (${response.status}): ${message}`), {
-          status: response.status,
-        });
-      }
-      return JSON.parse(text) as HistoryTruncation;
+      return (await removeRows(
+        "truncateHistory",
+        "history/truncate",
+        table,
+        ids,
+      )) as HistoryTruncation;
+    },
+    async eraseRows(table, ids) {
+      return (await removeRows("eraseRows", "rows/erase", table, ids)) as RowErasure;
     },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
@@ -4548,13 +4680,13 @@ interface Entry {
 /** How long a session a reload replaced stays open for the requests still using it. */
 const RETIRED_SESSION_GRACE_MS = 60_000;
 /** How long `close()` waits for a store still opening before it gives up on it. */
-export const CLOSE_WAITS_FOR_OPEN_MS = 30_000;
+const CLOSE_WAITS_FOR_OPEN_MS = 30_000;
 /** A failed open is tried again after this, doubling up to `MAX_OPEN_RETRY_MS`. */
 const FIRST_OPEN_RETRY_MS = 1_000;
 const MAX_OPEN_RETRY_MS = 30_000;
 /** At most this many sockets wait for the store to open, each holding at most this much. */
-export const MAX_HELD_SOCKETS = 1_000;
-export const MAX_HELD_SOCKET_BYTES = 4 * 1024 * 1024;
+const MAX_HELD_SOCKETS = 1_000;
+const MAX_HELD_SOCKET_BYTES = 4 * 1024 * 1024;
 
 const REGISTRY = Symbol.for("jazz-tools.createJazz.stores");
 
@@ -5068,6 +5200,7 @@ function facade(entry: Entry): Jazz {
     },
     db,
     forReqUser: async (request) => (await use()).forReqUser(request),
+    forUser: async (userId, options) => (await use()).forUser(userId, options),
     withAttribution: async (request, options) => (await use()).withAttribution(request, options),
     accountFor: async (request, options) => (await use()).accountFor(request, options),
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
@@ -5081,6 +5214,7 @@ function facade(entry: Entry): Jazz {
       setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
     },
     truncateHistory: async (table, ids) => (await use()).truncateHistory(table, ids),
+    eraseRows: async (table, ids) => (await use()).eraseRows(table, ids),
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();
@@ -5149,6 +5283,13 @@ function renewalTicketIn(batch: Uint8Array): string | null {
   } catch {
     return null;
   }
+}
+
+/** Claims as `authenticate` returns them: a plain object, not an array or class instance. */
+function isPlainClaims(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /** JSON with object keys sorted, so equal claims always digest alike. */

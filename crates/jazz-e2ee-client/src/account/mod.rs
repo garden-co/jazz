@@ -14,12 +14,14 @@ pub(crate) mod rows;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use jazz::db::{Db, ErrorCode, InsertOptions, SubscriptionStream};
 use jazz::ids::RowUuid;
 use jazz::query::{Operand, Predicate, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::OpenTransactionId;
+use jazz::tools::deployment::artifact::system_tables::ROTATE_KEYS_SYSTEM_POLICIES;
 use jazz::tx::DurabilityTier;
 use jazz_e2ee::agility::KeyPair;
 use jazz_e2ee::envelope::Mechanism;
@@ -251,7 +253,7 @@ pub(crate) fn has_removed_devices(state: &AccountState) -> bool {
 }
 
 /// The account's rows of one read.
-struct AccountRead {
+pub(crate) struct AccountRead {
     public: PublicAccountLedger,
     private: PrivateAccountLedger,
     /// Rows of the account that are not records of their tables: evidence
@@ -639,6 +641,7 @@ impl E2eeClient {
     ///
     /// Needs the authority: every read is a ledger read.
     pub async fn ensure_account(&self, db: &Db) -> Result<AccountStatus, ClientError> {
+        self.awaiting_read.borrow_mut().take();
         let mut reenrolled = false;
         for _ in 0..ATTEMPTS {
             self.ensure_open()?;
@@ -740,6 +743,8 @@ impl E2eeClient {
         let floor = state.floor(through, Some(&device.id));
         if !state.is_active(&device.id) {
             self.advance_floor(&self.shared.account_id, &floor).await?;
+            drop(replay);
+            *self.awaiting_read.borrow_mut() = Some(Rc::new(read));
             return Ok(Step::Done(AccountStatus::AwaitingApproval));
         }
         let evidence = verify_private(&replay, &state, &read.private)?;
@@ -778,6 +783,7 @@ impl E2eeClient {
             epoch_keys,
             public: read.public.clone(),
         });
+        *self.verified_read.borrow_mut() = Some(Rc::new(read));
         for conflict in &conflicts {
             self.shared.conflicting_account_key(conflict);
         }
@@ -863,10 +869,7 @@ impl E2eeClient {
     /// disconnected, nothing is written, as an account write waits for the
     /// authority in any case.
     pub(crate) fn check_stage(&self, db: &Db) -> Result<(), jazz::db::Error> {
-        if db.encryption_stages().is_none()
-            && !db.is_authority()
-            && db.upstream_sends_encryption_stage() != Some(false)
-        {
+        if self.stage_awaited(db) {
             return Err(jazz::db::Error::new(
                 ErrorCode::NotObserved,
                 "the core's encryption stage has not arrived yet",
@@ -880,6 +883,24 @@ impl E2eeClient {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a write would be refused now for want of the core's
+    /// encryption stage, which the link may still send: the `not-observed`
+    /// case of [`Self::check_stage`].
+    pub(crate) fn stage_awaited(&self, db: &Db) -> bool {
+        db.encryption_stages().is_none()
+            && !db.is_authority()
+            && db.upstream_sends_encryption_stage() != Some(false)
+    }
+
+    /// Whether this device ever verified its account on this store (it
+    /// stores a floor when it does): one that never did writes its request
+    /// in its first verification. A floor record that was skipped (damaged,
+    /// failing its checks, or of a format this runtime does not read) still
+    /// shows a verification ran, so it counts.
+    pub(crate) async fn verified_before(&self) -> bool {
+        self.has_floor_record(&self.shared.account_id).await
     }
 
     /// The stricter stages the core lowered [`Self::classical_keys`] from.
@@ -1037,7 +1058,9 @@ impl E2eeClient {
     /// Starts a `rotate-keys` epoch when the account's key should move to
     /// post-quantum keys (§2.13), if the core knows the stage. Returns
     /// whether it published. A rotation some device cannot be sealed to yet
-    /// is left for a later read.
+    /// is left for a later read. Under system policies that don't allow the
+    /// action (version 1) nothing is written: that is reported once per
+    /// run, naming the version the app must move to.
     async fn rotate_to_post_quantum(
         &self,
         db: &Db,
@@ -1053,6 +1076,17 @@ impl E2eeClient {
             || replay.device_keys(&device.id)?.is_frozen(&state.stage)
             || !replay.needs_key_rotation(state)?
         {
+            return Ok(false);
+        }
+        let policies = self.system_policies();
+        if !policies.rotates_keys() {
+            self.shared.event(
+                "post-quantum-rotation-needs-system-policies".to_owned(),
+                Report::PostQuantumRotationNeedsSystemPolicies {
+                    version: policies.number(),
+                    required: ROTATE_KEYS_SYSTEM_POLICIES,
+                },
+            );
             return Ok(false);
         }
         let records = match rotate(
@@ -1181,6 +1215,8 @@ impl E2eeClient {
             )
         ) {
             *self.account.borrow_mut() = None;
+            *self.verified_read.borrow_mut() = None;
+            *self.awaiting_read.borrow_mut() = None;
         }
         error
     }

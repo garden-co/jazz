@@ -16,6 +16,9 @@ default = ["os-random"]
 os-random = ["dep:getrandom"]
 # `jazz_e2ee::conformance`, the test kit every mechanism implementation runs.
 conformance = []
+# Test-only hooks: counts of kept key material, for tests of when it is
+# let go.
+testing = []
 
 [dependencies]
 jazz-types.workspace = true
@@ -65,9 +68,16 @@ getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 # bundles libsodium 1.0.22, the one `crates/jazz/SPEC/fixtures/e2ee-vectors.c`
 # is built against and checks for.
 libsodium-sys-stable = "=1.24.0"
+# Wall-clock benches (`benches/`), native only.
+divan = { workspace = true }
 
 [[example]]
 name = "custom_mechanism"
 required-features = ["conformance"]
 # Its test runs with the crate's tests.
 test = true
+
+# Measured by CodSpeed (dev/benchmarks/codspeed-artifact.mjs).
+[[bench]]
+name = "post_quantum"
+harness = false

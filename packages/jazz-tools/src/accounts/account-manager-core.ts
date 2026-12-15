@@ -415,7 +415,7 @@ function keepsBrowserStorage(): boolean {
  * @internal What sign-in requests of a host without cookies get (Node, Deno,
  * Bun, a CLI) without a bearer: a clear refusal, naming `bearer`.
  */
-export const cookielessFetch: typeof fetch = () =>
+const cookielessFetch: typeof fetch = () =>
   Promise.reject(
     new Error(
       "refresh() and linkDeviceAccount() need a browser: the app's backend names the signed-in user by the cookie a browser sends on Jazz's sync connection, and this host sends none. Pass the app's token as bearer instead (on createJazzClient, from jazz-tools/react-native or jazz-tools/expo on React Native). A server acts for its users through jazz-tools/backend (jazz.forReqUser).",

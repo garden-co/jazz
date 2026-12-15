@@ -131,19 +131,6 @@ function encodeBranchViewBase(base: BranchViewBase | undefined): WireBranchViewB
       : undefined;
 }
 
-/**
- * Minimal request shape supported by backend request helpers.
- *
- * Works with common server frameworks (Express, Fastify, Hono, Web Request wrappers)
- * as long as Authorization headers are exposed through `header(name)` or `headers`.
- * Plain-record `headers` keys are matched case-insensitively; conflicting case variants
- * are rejected. Web `Headers` objects retain their native lookup behavior.
- */
-export interface RequestLike {
-  header?: (name: string) => string | undefined;
-  headers?: Headers | Record<string, string | string[] | undefined>;
-}
-
 export type AuthUpdate =
   | {
       mode: "bearer";
@@ -312,7 +299,14 @@ export interface Runtime {
     objectId: string,
     session?: Session,
   ): Promise<PermissionAdvice>;
-  onMutationError(callback: (event: MutationErrorEvent) => void): void;
+  /**
+   * Set the one mutation-error callback. Without `includeHandled` it is
+   * given only rejections no active wait handled.
+   */
+  onMutationError(
+    callback: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void;
   waitForTransaction(
     txId: TxId | Promise<TxId>,
     tier: string,
@@ -522,7 +516,7 @@ export interface BranchSelector {
 }
 
 /** A live or application-resolved frozen base underneath a branch head. */
-export type BranchViewBase =
+type BranchViewBase =
   | { kind: "current"; branch: BranchSelector }
   | { kind: "snapshot"; branch: BranchSelector; snapshot: SnapshotRef };
 
@@ -671,16 +665,55 @@ export interface LocalTransactionRecord {
   encodedRecord?: Uint8Array;
 }
 
+/** A row a rejected transaction wrote: its table and row id. */
+export interface RejectedRow {
+  table: string;
+  id: string;
+}
+
 /**
  * A rejected write emitted by {@link JazzClient.onMutationError}.
  *
- * The event is a fallback for writes whose rejection was not handled by an
- * active {@link WriteHandle.wait} call.
+ * By default the event is a fallback for writes whose rejection was not
+ * handled by an active {@link WriteHandle.wait} call. A listener registered
+ * with `{ includeHandled: true }` also receives those, with `handled: true`.
  */
 export interface MutationErrorEvent {
   code: string;
   reason: string;
+  /**
+   * For a policy refusal (`code: "permission_denied"`), what the policy
+   * check said: the table, the operation and the check that refused it,
+   * e.g. ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``, or
+   * why no policy ran (e.g. an anonymous writer); its wording may change.
+   * It never includes a policy's conditions or anything read from rows the
+   * writer may not read. A refused delete reads the same whether or not the
+   * row exists. Meant for logs and diagnostics; match on `code`, not on it.
+   */
+  detail?: string;
+  /**
+   * The rows the rejected transaction wrote (the writer's own), once each.
+   * Empty when the runtime can't tell, for example for a write refused
+   * locally before it got a row id.
+   */
+  rows?: RejectedRow[];
+  /**
+   * Whether an active {@link WriteHandle.wait} already reported this
+   * rejection to its caller. Only listeners registered with
+   * `{ includeHandled: true }` receive events where it is `true`.
+   */
+  handled?: boolean;
   transaction: LocalTransactionRecord;
+}
+
+/** Options of `onMutationError`. */
+export interface MutationErrorListenerOptions {
+  /**
+   * Also receive rejections an active {@link WriteHandle.wait} handled,
+   * marked `handled: true`: for tracing every rejection, not only the
+   * unhandled ones. Default `false`.
+   */
+  includeHandled?: boolean;
 }
 
 export interface InsertOptions extends TimestampOverrideOptions {
@@ -1452,7 +1485,7 @@ export class JazzClient {
     if (onAuthRestored) this.runtime.onAuthRestored?.(onAuthRestored);
 
     this.runtime.onMutationError((event) => {
-      console.error("Unhandled Jazz mutation error", event);
+      if (!event.handled) console.error("Unhandled Jazz mutation error", event);
     });
   }
 
@@ -1557,8 +1590,11 @@ export class JazzClient {
     return this.runtime.preparationOwner ?? this.runtime;
   }
 
-  onMutationError(listener: (event: MutationErrorEvent) => void): void {
-    this.runtime.onMutationError(listener);
+  onMutationError(
+    listener: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void {
+    this.runtime.onMutationError(listener, options);
   }
 
   /**

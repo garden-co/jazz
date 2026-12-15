@@ -18,22 +18,12 @@ function localJazzToolsEntry(): string {
   return existsSync(source) ? source : fileURLToPath(new URL("./authoring.js", import.meta.url));
 }
 
-async function removeTempDirectory(tempDir: string): Promise<void> {
-  await rm(tempDir, { force: true, recursive: true });
-}
-
-export const schemaLoaderTestHooks: {
-  removeTempDirectory: (tempDir: string) => Promise<void>;
-} = {
-  removeTempDirectory,
-};
-
 /**
  * `jazz-tools` resolves to this copy of the package's authoring DSL, so
  * `npx jazz-tools generate` works in a project without node_modules, and
  * the app's TS and the CLI share one DSL.
  */
-export function localJazzToolsPlugin(): Plugin {
+function localJazzToolsPlugin(): Plugin {
   return {
     name: "local-jazz-tools",
     setup(build) {
@@ -101,7 +91,7 @@ export async function loadModule(filePath: string): Promise<Record<string, unkno
     throw error;
   } finally {
     try {
-      await schemaLoaderTestHooks.removeTempDirectory(tempDir);
+      await rm(tempDir, { force: true, recursive: true });
     } catch (cleanupError) {
       if (!loadFailed) throw cleanupError;
     }
