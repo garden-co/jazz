@@ -124,7 +124,10 @@ Once no browser is connected, no request is running, and your code holds no subs
 transaction on `jazz.db`, the backend object closes its Jazz after 30 seconds, including its own
 socket to the core, so Cloudflare can evict it and stops billing it. The next request opens a new
 Jazz with the function you pass to `jazzWorker`: create the Jazz, and anything that uses it, inside
-that function.
+that function. Only requests in flight count as use: work a route leaves running after its response
+returns (a streamed body that still reads `jazz.db`, a promise it didn't await) may find that Jazz
+closed, so finish it before the response returns, or hold a subscription while it runs. To change
+the delay, pass `idleCloseSeconds` to `jazzWorker` next to `blobs`.
 
 The core can hibernate even while your backend's socket to it is open: give the store `lifecycle: "hibernate"`. On wake, the core restores
 live query watches, and each subscription sends its full current result on its first matching

@@ -24,7 +24,7 @@
  * with the bindings `JAZZ` (class `JazzCore`), `JAZZ_BACKEND` (class
  * `JazzBackend`) and the secret `JAZZ_CORE_SECRET`.
  */
-import { jazzBusy, type Jazz } from "./create-jazz.js";
+import { jazzBusy, jazzClosing, type Jazz } from "./create-jazz.js";
 
 /** What the app's backend object runs: its Jazz, and its own routes. */
 export interface JazzBackendApp {
@@ -112,7 +112,7 @@ export function jazzBackend<Env>(
       this.#inFlight += 1;
       try {
         // A close under way finishes first: its Jazz is gone either way.
-        while (this.#closing) await this.#closing;
+        while (this.#closing || this.#closedByApp()) await this.#closing;
         const app = (this.#app ??= make(this.env));
         if (underBasePath(new URL(request.url).pathname, app.jazz.basePath)) {
           return await serveJazz(app.jazz, request);
@@ -135,15 +135,39 @@ export function jazzBackend<Env>(
       }, checkEveryMs);
     }
 
+    /**
+     * The app closed its Jazz itself: forget it, as after an idle close, so
+     * the next request waits for that close and gets a new one.
+     */
+    #closedByApp(): boolean {
+      const app = this.#app;
+      const closed = app && jazzClosing(app.jazz);
+      if (!closed) return false;
+      this.#forget(closed);
+      return true;
+    }
+
     #closeIfIdle(): void {
       const app = this.#app;
-      if (!app || this.#closing) return;
+      if (!app || this.#closing || this.#closedByApp()) return;
       const now = Date.now();
-      if (this.#inFlight > 0 || jazzBusy(app.jazz) !== undefined) this.#lastBusy = now;
+      let busy: boolean;
+      try {
+        busy = this.#inFlight > 0 || jazzBusy(app.jazz) !== undefined;
+      } catch (error) {
+        // Can't tell: keep the Jazz, and look again.
+        console.error("jazz: could not tell whether the backend is idle", error);
+        busy = true;
+      }
+      if (busy) this.#lastBusy = now;
       if (now - this.#lastBusy < idleCloseMs) return this.#watch();
+      this.#forget(app.jazz.close());
+    }
+
+    /** Drop the app, and hold requests until `close` (its Jazz's) has finished. */
+    #forget(close: Promise<void>): void {
       this.#app = undefined;
-      const closing = app.jazz
-        .close()
+      const closing = close
         .catch((error: unknown) => console.error("jazz: the idle backend did not close", error))
         .finally(() => {
           if (this.#closing === closing) this.#closing = undefined;

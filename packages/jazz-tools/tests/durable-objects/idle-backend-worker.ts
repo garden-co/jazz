@@ -31,6 +31,10 @@ export class JazzCore extends createJazzCore({ blobs: "sqlite" }) {
 
 /** How many Jazzes `make` opened, in this isolate. */
 let opened = 0;
+/** Opens and (slowed) closes, in order: no open may fall inside a close. */
+const timeline: string[] = [];
+/** How long each close is held back, so a request can arrive during it. */
+const CLOSE_DELAY_MS = 500;
 
 const Backend = jazzBackend(
   (env: Env) => {
@@ -41,6 +45,17 @@ const Backend = jazzBackend(
       store: durableObjects({ binding: env.JAZZ, secret: env.JAZZ_CORE_SECRET }),
       authenticate: (request) => acceptDeviceAccounts(request),
     });
+    timeline.push("open");
+    const close = jazz.close.bind(jazz);
+    jazz.close = async () => {
+      timeline.push("close-start");
+      try {
+        await new Promise((resolve) => setTimeout(resolve, CLOSE_DELAY_MS));
+        await close();
+      } finally {
+        timeline.push("close-end");
+      }
+    };
     let stop: (() => void) | undefined;
     let tx: ReturnType<typeof jazz.db.beginTransaction> | undefined;
     return {
@@ -67,6 +82,10 @@ const Backend = jazzBackend(
             stop = undefined;
             return new Response("unsubscribed");
           }
+          if (url.pathname === "/test/close") {
+            await jazz.close();
+            return new Response("closed");
+          }
           if (url.pathname === "/test/begin") {
             await jazz.ready();
             tx = jazz.db.beginTransaction();
@@ -92,7 +111,7 @@ export class JazzBackend extends Backend {
   readonly generation = crypto.randomUUID();
   override async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === "/test/backend") {
-      return Response.json({ generation: this.generation, opened });
+      return Response.json({ generation: this.generation, opened, timeline });
     }
     return super.fetch(request);
   }

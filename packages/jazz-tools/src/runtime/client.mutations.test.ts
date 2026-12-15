@@ -3,6 +3,7 @@ import { testApp } from "../testing/test-app.js";
 import { beginDbTransactionAfter, Db, type DbConfig, runInTransaction, Transaction } from "./db.js";
 import { RuntimeSource } from "./runtime-source.js";
 import { ownerPreparation } from "./write-preparation.js";
+import { uploadStatusFromCount } from "./sync-status.js";
 import { SerializableWriteResult } from "./client.js";
 import {
   JazzClient,
@@ -643,5 +644,41 @@ describe("JazzClient write attribution", () => {
       attribution: "alice",
     });
     expect(insertCalls[0]?.[3]).toBeUndefined();
+  });
+});
+
+describe("JazzClient.holdsLiveWork", () => {
+  // What keeps an idle backend (jazzBackend) from closing its Jazz.
+  it("is false with no subscription, transaction or unsent write", () => {
+    const { client } = makeClient({ uploadStatus: () => uploadStatusFromCount(0) });
+    expect(client.holdsLiveWork()).toBe(false);
+  });
+
+  it("holds a committed write the server hasn't answered yet", () => {
+    let pending = 1;
+    const { client } = makeClient({ uploadStatus: () => uploadStatusFromCount(pending) });
+    expect(client.holdsLiveWork()).toBe(true);
+    pending = 0;
+    expect(client.holdsLiveWork()).toBe(false);
+  });
+
+  it("holds an open transaction until it commits or rolls back", async () => {
+    const { client } = makeClient();
+    const committed = client.beginTransaction("mergeable");
+    expect(client.holdsLiveWork()).toBe(true);
+    client.commitTransaction(committed);
+    expect(client.holdsLiveWork()).toBe(false);
+    const rolledBack = client.beginTransaction("mergeable");
+    expect(client.holdsLiveWork()).toBe(true);
+    await client.rollbackTransaction(rolledBack);
+    expect(client.holdsLiveWork()).toBe(false);
+  });
+
+  it("holds a live subscription until it is released", () => {
+    const { client } = makeClient({ createSubscription: () => 7 });
+    const handle = client.subscribe("{}", () => {});
+    expect(client.holdsLiveWork()).toBe(true);
+    client.unsubscribe(handle);
+    expect(client.holdsLiveWork()).toBe(false);
   });
 });

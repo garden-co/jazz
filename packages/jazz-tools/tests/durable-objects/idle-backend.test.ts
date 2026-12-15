@@ -38,7 +38,11 @@ describe.skipIf(!hostBuilt && !process.env.CI)("a backend object with no one con
   const coreSockets = async (url: string) =>
     (await (await fetch(`${url}/test/core-sockets`)).json()) as number;
   const backend = async (url: string) =>
-    (await (await fetch(`${url}/test/backend`)).json()) as { generation: string; opened: number };
+    (await (await fetch(`${url}/test/backend`)).json()) as {
+      generation: string;
+      opened: number;
+      timeline: string[];
+    };
   async function ok(url: string, path: string, body?: string) {
     const response = await fetch(`${url}${path}`, {
       method: body === undefined ? "GET" : "POST",
@@ -81,7 +85,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("a backend object with no one con
       // No request reaches the object while we wait: any, even a probe,
       // would keep it resident.
       await sleep(EVICTION_WAIT_MS);
-      expect(await backend(url)).toEqual({ generation, opened: 1 });
+      expect(await backend(url)).toMatchObject({ generation, opened: 1 });
       expect(await coreSockets(url)).toBeGreaterThan(0);
 
       // Without the subscription the Jazz closes, and then the object goes.
@@ -150,6 +154,40 @@ describe.skipIf(!hostBuilt && !process.env.CI)("a backend object with no one con
     expect(await (await ok(url, "/todos")).json()).toEqual(["in a transaction"]);
   });
 
+  /** No Jazz opened while another was still closing. */
+  function noOpenDuringClose(timeline: string[]) {
+    let closing = 0;
+    for (const event of timeline) {
+      if (event === "close-start") closing += 1;
+      else if (event === "close-end") closing -= 1;
+      else expect(closing, timeline.join(" ")).toBe(0);
+    }
+  }
+
+  it("holds a request that arrives during a close until the close has finished", async () => {
+    const { url } = await worker();
+    await ok(url, "/todos", "first");
+    // The worker holds each close back for half a second.
+    await vi.waitFor(async () => expect((await backend(url)).timeline.at(-1)).toBe("close-start"), {
+      timeout: 10_000,
+      interval: 20,
+    });
+    expect(await (await ok(url, "/todos")).json()).toEqual(["first"]);
+    const { timeline } = await backend(url);
+    expect(timeline).toEqual(["open", "close-start", "close-end", "open"]);
+  });
+
+  it("opens a new Jazz after the app closed its own", async () => {
+    const { url } = await worker();
+    await ok(url, "/todos", "kept");
+    await ok(url, "/test/close", "");
+    expect(await (await ok(url, "/todos")).json()).toEqual(["kept"]);
+    const { opened, timeline } = await backend(url);
+    expect(opened).toBe(2);
+    noOpenDuringClose(timeline);
+    await linkClosed(url);
+  });
+
   it("serves requests that arrive while it closes", async () => {
     const { url } = await worker();
     const titles: string[] = [];
@@ -162,7 +200,9 @@ describe.skipIf(!hostBuilt && !process.env.CI)("a backend object with no one con
       titles.push(title);
       expect(await (await ok(url, "/todos")).json()).toEqual(titles);
     }
-    expect((await backend(url)).opened).toBeGreaterThan(1);
+    const { opened, timeline } = await backend(url);
+    expect(opened).toBeGreaterThan(1);
+    noOpenDuringClose(timeline);
     await linkClosed(url);
   });
 });
