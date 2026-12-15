@@ -117,12 +117,18 @@ A wait at the global tier for a write that added members also waits for their ke
 `members.add(...).wait({ tier: "global" })`, and `.wait({ tier: "global" })` on a transaction
 that added members with `tx.encryption.members.add`, such as the one that creates a space with its
 members. It resolves once the server has accepted a key delivery to every account the write added.
-The device that adds the members delivers the keys itself, in batches of up to 100 members, so
-adding many members at once takes one batch per 100 of them. A `timeoutMs` covers the delivery
-too.
+The device that adds the members delivers the keys itself, in batches of up to 100 deliveries (one
+per member and key version the member lacks), so adding many members at once takes several
+batches. A `timeoutMs` covers the delivery too.
+
+If the space has no key yet (nothing encrypted has been written to it), there is nothing to
+deliver, and the wait resolves. The first encrypted write creates the key, and the members get it
+from a device that holds it, as described above; that write's wait doesn't wait for their
+deliveries.
 
 When a delivery can't be made now, the wait rejects with `KeyDeliveryPendingError`. Its `members`
-lists each pending member row with the reason, for example:
+lists each pending member row with the reason, and its `value` is what the wait would have resolved
+with (the member row, or the transaction's result). Reasons include, for example:
 
 - the client is offline
 - the account has no key to receive it with yet
@@ -131,6 +137,7 @@ lists each pending member row with the reason, for example:
 
 **The member was added**: the row reached the server, and only the key delivery is pending. Jazz
 keeps it queued and delivers it later, from this device or another member's. Don't retry the add.
+Waiting on the same write again waits for the delivery again, so you can retry the wait.
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-key-delivery-pending-ts
