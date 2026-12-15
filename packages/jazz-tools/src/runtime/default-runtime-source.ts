@@ -48,7 +48,7 @@ import {
   createBrowserStorageOwner,
   createBrowserWorkerFingerprint,
 } from "./browser-worker-config.js";
-import { getRuntimeSchemaCacheKey } from "../drivers/schema-wire.js";
+import { getRuntimeSchemaCacheKey, getWorkerAdmissionSchemaKey } from "../drivers/schema-wire.js";
 import { randomNodeUuidBytes } from "./runtime-entropy.js";
 import { buildEncryption, compiledBindings } from "../encryption/build.js";
 import { browserPrivateStore } from "../encryption/browser-store.js";
@@ -505,7 +505,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
       fingerprint: createBrowserWorkerFingerprint(
         { ...config, runtimeSources: browserWorkerRuntimeSources(config) },
         dbName,
-        getRuntimeSchemaCacheKey(schema),
+        getWorkerAdmissionSchemaKey(schema),
       ),
     };
   }

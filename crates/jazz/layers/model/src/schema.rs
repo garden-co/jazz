@@ -209,6 +209,25 @@ impl JazzSchema {
         *self.ids.version.get_or_init(|| self.runtime.version_id())
     }
 
+    /// This schema with each table's single-column indexes joined with those
+    /// of `other`'s table of the same name: what a store that admitted two
+    /// builds of one version serves, since it keeps every index either
+    /// declares. Single-column indexes are outside the version id, so the
+    /// result has this schema's version. Only the compiled tables change; the
+    /// retained public schema stays this one's.
+    pub fn with_single_column_indexes_of(&self, other: &JazzSchema) -> JazzSchema {
+        let mut joined = self.clone();
+        joined.ids = SchemaIds::default();
+        for table in &mut joined.runtime.tables {
+            if let Some(theirs) = other.tables().iter().find(|t| t.name == table.name) {
+                table
+                    .indexed_columns
+                    .extend(theirs.indexed_columns.iter().cloned());
+            }
+        }
+        joined
+    }
+
     /// `RuntimeSchema::compatibility_id`, computed once per schema.
     pub fn compatibility_id(&self) -> SchemaVersionId {
         *self
@@ -343,8 +362,7 @@ impl RuntimeSchema {
                     MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html => {
                         assert!(
                             is_text_column_type(&column.column_type)
-                                || cfg!(feature = "e2ee-text-merge")
-                                    && matches!(column.column_type, StorageColumnType::Bytes),
+                                || matches!(column.column_type, StorageColumnType::Bytes),
                             "text merge strategies require a string column: {}.{}",
                             table.name,
                             column.name

@@ -48,8 +48,8 @@ from `jazz-tools/client`, without a `client` loader.
     }
     ```
 
-    Server components and route handlers read through
-    [`jazz.forReqUser`](/docs/setup/deployment/own-server#user-scoped-use) instead.
+    In server components and route handlers, check that `await jazz.sessionFor(request)` returns a session before reading through
+    [`await client.forUser(session)`](/docs/setup/deployment/own-server#user-scoped-use).
 
   </Tab>
   <Tab value="Vue">

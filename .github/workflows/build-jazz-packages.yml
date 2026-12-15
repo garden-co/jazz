@@ -1297,17 +1297,14 @@ jobs:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
           rust-toolchain: ""
 
-      # pod install's downloads: React Native's prebuilt tarballs (which
-      # pod-install-retrying.sh copies in and out) and CocoaPods' own caches.
-      # Its version is pinned by the lockfile; an older entry is harmless,
-      # since the tarballs are named by version.
+      # CocoaPods' own caches. React Native's prebuilt tarballs come from
+      # the rn-ios-maven-mirror action below, cached per React Native version.
       - if: env.JAZZ_TRUSTED_CACHE == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/Library/Caches/CocoaPods
             ~/.cocoapods/repos
-            ${{ runner.temp }}/rn-pod-artifacts
           key: rn-ios-pods-macos-15-v3-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: rn-ios-pods-macos-15-v3-
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -1342,8 +1339,15 @@ jobs:
         env:
           JAZZ_RN_REQUIRE_RUBY: "1"
 
+      - name: Fetch React Native's iOS tarballs
+        id: rn-maven-mirror
+        uses: ./.github/actions/rn-ios-maven-mirror
+        with:
+          project-dir: ${{ env.JAZZ_RN_CONSUMER_FIXTURE }}
+          restore-cache: ${{ env.JAZZ_TRUSTED_CACHE }}
+
       - name: Install the packed native pod
-        run: '"${GITHUB_WORKSPACE}/dev/scripts/pod-install-retrying.sh" "${RUNNER_TEMP}/rn-pod-artifacts"'
+        run: '"${GITHUB_WORKSPACE}/dev/scripts/pod-install-retrying.sh" "${{ steps.rn-maven-mirror.outputs.dir }}"'
         working-directory: ${{ env.JAZZ_RN_CONSUMER_FIXTURE }}/ios
 
       - name: Link the packed relay through an iOS simulator application

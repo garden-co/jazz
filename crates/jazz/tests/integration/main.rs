@@ -58,6 +58,8 @@ mod created_by_wake;
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]
 mod deleted_rows;
+#[path = "../denial_messages.rs"]
+mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
 #[path = "../dynamic_schema_views.rs"]
@@ -71,18 +73,14 @@ mod e2ee_client_hooks;
 mod e2ee_declarations;
 #[path = "../e2ee_system_tables.rs"]
 mod e2ee_system_tables;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_marks.rs"]
 mod e2ee_text_merge_marks;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_resolutions.rs"]
 mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_serializable.rs"]
 mod e2ee_text_merge_serializable;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
 #[path = "../encryption_stage.rs"]
@@ -171,6 +169,8 @@ mod maybe_conflicting;
 mod mirrored_lens_defaults;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
+#[path = "../negated_exists_policies.rs"]
+mod negated_exists_policies;
 #[path = "../nested_exists_outer_row.rs"]
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
@@ -179,6 +179,8 @@ mod nested_relation_reuse;
 mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
 mod order_by_unselected_column;
+#[path = "../ordered_window_through_cut.rs"]
+mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
 #[path = "../pending_commit_reopen.rs"]
@@ -277,6 +279,8 @@ mod session_write_checks;
 mod shard_role;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
+#[path = "../sibling_builds.rs"]
+mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
 #[path = "../snapshots.rs"]
@@ -359,6 +363,8 @@ mod thin_origin_entry_ages;
 mod thin_origin_writes;
 #[path = "../thin_transactions.rs"]
 mod thin_transactions;
+#[path = "../time_travel.rs"]
+mod time_travel;
 #[path = "../transaction_commit_kind.rs"]
 mod transaction_commit_kind;
 #[path = "../transaction_handles.rs"]

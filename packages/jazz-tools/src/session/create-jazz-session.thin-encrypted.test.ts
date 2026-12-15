@@ -16,6 +16,7 @@ import { DbReplacedError } from "../runtime/db-replaced-error.js";
 import { DbClosedError } from "../runtime/graceful-shutdown-error.js";
 import { RuntimeClosedError } from "../runtime/runtime-closed-error.js";
 import { EncryptionNeedsLocalFirstError } from "../runtime/encryption-needs-local-first.js";
+import { KeyDeliveryPendingError } from "../encryption/key-delivery-pending.js";
 import {
   isThinDb,
   setLocalFirstUpgrader,
@@ -64,6 +65,13 @@ afterEach(async () => {
 
 const serve = () => serveThinTestApp(app, permissions, cleanups);
 type Host = Awaited<ReturnType<typeof serve>>;
+
+/** The keyless backend's own database: a client of `host`'s Jazz, closed before it. */
+async function backendDb(host: Host) {
+  const client = await host.jazz.createClient();
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client.db;
+}
 
 /**
  * Hold the sync connections `host` is asked for from now on until `release()`:
@@ -306,7 +314,9 @@ describe("a thin session of an app with encrypted columns", () => {
       .wait({ tier: "global" });
     expect(disabledGate.calls).toBe(0);
     expect(isThinDb(other)).toBe(true);
-    expect(await host.jazz.db.encryption.members.list(app.projects, otherProject.id)).toEqual([]);
+    expect(
+      await (await backendDb(host)).encryption.members.list(app.projects, otherProject.id),
+    ).toEqual([]);
   }, 90_000);
 
   it("keeps an opted-out streamed space insert thin, without a creator member", async () => {
@@ -327,7 +337,9 @@ describe("a thin session of an app with encrypted columns", () => {
     );
     await streamed.wait({ tier: "global" });
     expect(isThinDb(thin)).toBe(true);
-    expect(await host.jazz.db.encryption.members.list(app.projects, streamed.value.id)).toEqual([]);
+    expect(
+      await (await backendDb(host)).encryption.members.list(app.projects, streamed.value.id),
+    ).toEqual([]);
 
     // Without the opt-out, creating the space needs the local-first client.
     const refused = await settled(
@@ -675,7 +687,15 @@ describe("a thin session of an app with encrypted columns", () => {
 
     const { value, error } = await result;
     expect(error).toBeUndefined();
-    const added = await value!.wait({ tier: "global" });
+    // The account has no sealing key, so its key delivery is left to later:
+    // the global wait rejects, and the member was added all the same.
+    const waited = await value!.wait({ tier: "global" }).catch((error: unknown) => error);
+    expect(waited).toBeInstanceOf(KeyDeliveryPendingError);
+    const pending = waited as KeyDeliveryPendingError;
+    const added = pending.value as NonNullable<typeof value>["value"];
+    expect(added).toEqual(value!.value);
+    expect(pending.members[0]!.row).toEqual(added);
+    expect(pending.members[0]!.reason).toMatch(/^no-sealing-key/);
     expect(runs).toBe(2);
     expect(isThinDb(thin)).toBe(false);
     expect(await thin.encryption.members.list(app.projects, project)).toContainEqual(added);

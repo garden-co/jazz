@@ -7,6 +7,10 @@ export {
   type UnreadableCode,
   type UnreadableRow,
 } from "../encryption/unreadable.js";
+export {
+  KeyDeliveryPendingError,
+  type PendingKeyDelivery,
+} from "../encryption/key-delivery-pending.js";
 
 export * from "../accounts/exports.js";
 export {

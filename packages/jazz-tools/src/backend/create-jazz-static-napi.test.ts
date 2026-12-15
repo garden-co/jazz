@@ -38,8 +38,13 @@ describe("createJazz where the bare jazz-napi specifier doesn't resolve", () => 
     const jazz = createJazz({ app, permissions, store: memory() });
     try {
       await jazz.ready();
-      const { value } = jazz.db.insert(app.notes, { body: "hi" });
-      expect(value.body).toBe("hi");
+      const client = await jazz.createClient();
+      try {
+        const { value } = client.db.insert(app.notes, { body: "hi" });
+        expect(value.body).toBe("hi");
+      } finally {
+        await client.close();
+      }
     } finally {
       await jazz.close();
     }

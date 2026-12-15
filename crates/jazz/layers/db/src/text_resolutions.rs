@@ -174,9 +174,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         seq: u64,
     ) -> Result<MergeInsert, Error> {
         let table = &write.table;
-        if !cfg!(feature = "e2ee-text-merge")
-            || Self::logical_table_name(&self.names(), table) != MERGE_RESOLUTIONS_TABLE
-        {
+        if Self::logical_table_name(&self.names(), table) != MERGE_RESOLUTIONS_TABLE {
             return Ok(MergeInsert::Other);
         }
         if self.core_merge_write.get() {
@@ -367,7 +365,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // is refused whatever this sees. The cut keeps check 1 from ever
         // depending on that order.
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),
@@ -531,9 +529,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             table: op.table().to_owned(),
             row: op.write.row(),
         };
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(own);
-        }
         let Ok(merges) = self.merge_table() else {
             return Ok(own);
         };

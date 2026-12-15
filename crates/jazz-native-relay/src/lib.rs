@@ -850,6 +850,15 @@ pub enum ForegroundDbCommandResponse {
         scope_id: String,
         identifier: String,
     },
+    /// [`Self::ReportedRows`] for a read as of a past time: the authority
+    /// position it was answered at (a hybrid-clock timestamp), then its rows
+    /// and the rows it left out (`"[]"` when none). Appended last so the
+    /// earlier responses keep their bytes.
+    PastRows {
+        answered_at: u64,
+        rows: Vec<u8>,
+        unreadable_json: String,
+    },
 }
 
 /// One already-materialized subscription event.  The byte payload deliberately

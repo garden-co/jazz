@@ -31,10 +31,6 @@
 //! and `JAZZ_E2EE_EDITORS_SECS`: the nightly runs more seeds, more writers,
 //! larger notes and longer typing.
 
-// Behind the `e2ee-text-merge` gate (this crate's feature): CI runs it in its
-// own gate-on step, so the workspace build keeps testing the gate off.
-#![cfg(feature = "e2ee-text-merge")]
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;

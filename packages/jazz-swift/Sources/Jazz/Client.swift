@@ -288,6 +288,51 @@ public final class Client: Sendable {
         }
     }
 
+    /// Reads all matching rows as of Unix milliseconds, returning the server's answered time.
+    public func allAsOf<Q: ReadQuery>(_ query: Q, at milliseconds: UInt64)
+        async throws -> (rows: [Q.Row], asOf: UInt64)
+    {
+        try await Self.typed {
+            let json = try historicalQueryJSON(query)
+            let result = try await self.controlled { handle in
+                try handle.allAsOf(queryJson: json, asOfMs: milliseconds)
+            }
+            let decoded = try Coding.decode(AsOfRows<Q.Row>.self, result, userInfo)
+            return (decoded.rows, decoded.asOf)
+        }
+    }
+
+    /// Reads the first matching row as of Unix milliseconds, returning the server's answered time.
+    public func oneAsOf<Q: ReadQuery>(_ query: Q, at milliseconds: UInt64)
+        async throws -> (row: Q.Row?, asOf: UInt64)
+    {
+        try await Self.typed {
+            let json = try historicalQueryJSON(query)
+            let result = try await self.controlled { handle in
+                try handle.oneAsOf(queryJson: json, asOfMs: milliseconds)
+            }
+            let decoded = try Coding.decode(AsOfRow<Q.Row>.self, result, userInfo)
+            return (decoded.row, decoded.asOf)
+        }
+    }
+
+    private func historicalQueryJSON<Q: ReadQuery>(_ query: Q) throws -> String {
+        if let query = query as? Query<Q.Row> {
+            return try query.json(userInfo)
+        }
+        return try Coding.json(JSONValue.object(query.object()))
+    }
+
+    private struct AsOfRows<R: Decodable>: Decodable {
+        let rows: [R]
+        let asOf: UInt64
+    }
+
+    private struct AsOfRow<R: Decodable>: Decodable {
+        let row: R?
+        let asOf: UInt64
+    }
+
     /// Inserts `row`, returning it as stored (with its `id`).
     @discardableResult
     public func insert<I: Insert>(_ row: I, tier: WriteTier? = nil) async throws -> I.Row {

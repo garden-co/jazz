@@ -106,8 +106,10 @@ it("opens an encrypted device from the public React Native session over the app'
     .toEqual(write.value);
   await expect(reopened.db.one(app.tasks.where({ id: local.value.id }))).resolves.toBeNull();
 
+  const backendClient = await backend.jazz.createClient();
+  cleanups.push(() => backendClient.close());
   await expect(async () => {
-    const write = backend.jazz.db.insert(app.tasks, {
+    const write = backendClient.db.insert(app.tasks, {
       projectId: randomUUID(),
       title: "only a device can write this",
     });

@@ -1540,7 +1540,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
-    fn compile_tracked(
+    pub(super) fn compile_tracked(
         &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
