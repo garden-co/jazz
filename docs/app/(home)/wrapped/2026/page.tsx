@@ -12,12 +12,12 @@ import { quickstart, quickstartDisplay } from "@/lib/quickstart";
 export const metadata: Metadata = {
   title: "Jazz Wrapped 2026",
   description:
-    "Jazz's 2026 in one page: a rebuilt relational database, 3,959 merged pull requests and the first 2.0 beta.",
+    "Jazz's 2026 in one page: a rebuilt relational database, 4,020 merged pull requests and the first 2.0 beta.",
 };
 
 /*
  * Every figure on this page comes from garden-co/jazz (git history and the
- * GitHub API), counted on 9 December 2026 for 1 January to 9 December 2026.
+ * GitHub API), counted on 15 December 2026 for 1 January to 15 December 2026.
  * Release dates follow /docs/changelog and the GitHub releases.
  */
 
@@ -25,9 +25,9 @@ const pr = (n: number) => `https://github.com/garden-co/jazz/pull/${n}`;
 const nf = new Intl.NumberFormat("en-GB");
 
 const stats = [
-  { value: 3959, label: "pull requests merged" },
-  { value: 73, label: "versions of jazz-tools published" },
-  { value: 220, label: "pull requests just for performance" },
+  { value: 4020, label: "pull requests merged" },
+  { value: 75, label: "versions of jazz-tools published" },
+  { value: 231, label: "pull requests just for performance" },
   { value: 5, label: "client languages: TypeScript, Rust, Swift, Kotlin and Go" },
   { value: 4, label: "ways to host your backend" },
   { value: 33, label: "example apps in the repo" },
@@ -45,7 +45,7 @@ const months = [
   ["Sep", 718],
   ["Oct", 290],
   ["Nov", 1165],
-  ["Dec", 122],
+  ["Dec", 183],
 ] as const;
 const busiest = Math.max(...months.map(([, count]) => count));
 
@@ -281,7 +281,7 @@ const hosts = [
   { label: "Rivet", href: "/docs/setup/deployment/rivet" },
 ];
 
-const releaseCount = { alphas: 64, betas: 9 };
+const releaseCount = { alphas: 64, betas: 11 };
 
 const milestones = [
   { version: "alpha.7", date: "26 Feb", body: "The first release in the changelog." },
@@ -318,7 +318,7 @@ export default function Wrapped2026Page() {
         <div aria-hidden className="home-hero-fade" />
         <div className="home-container relative flex h-full items-end">
           <div className="w-full max-w-[52rem] space-y-6 pb-2 sm:space-y-10">
-            <p className="wrapped-kicker">1 January to 9 December 2026</p>
+            <p className="wrapped-kicker">1 January to 15 December 2026</p>
             <Heading level={1} type="display-1">
               <span className="block">jazz</span>
               <span className="block -ml-[0.04em]">wrapped</span>
@@ -331,7 +331,7 @@ export default function Wrapped2026Page() {
             >
               This year Jazz was rebuilt from an empty repository into a relational database that
               runs in your own cloud: reactive, permissioned, post-quantum encrypted end to end,
-              and fast on every platform. 3,959 merged pull requests and a beta later, here&apos;s
+              and fast on every platform. 4,020 merged pull requests and a beta later, here&apos;s
               how it went.
             </Text>
           </div>
@@ -364,7 +364,7 @@ export default function Wrapped2026Page() {
             role="img"
             aria-label={`Merged pull requests per month in 2026: ${months
               .map(([month, count]) => `${month} ${nf.format(count)}`)
-              .join(", ")} (December to the 9th).`}
+              .join(", ")} (December to the 15th).`}
           >
             {months.map(([month, count]) => (
               <div key={month} className="wrapped-month" data-hot={count > 700 || undefined}>
@@ -523,9 +523,9 @@ export default function Wrapped2026Page() {
 
       <section className="wrapped-band wrapped-band-ink" aria-labelledby="releases">
         <div className="home-container">
-          <SectionTitle id="releases" kicker="Releases" title="73 versions later" />
+          <SectionTitle id="releases" kicker="Releases" title="75 versions later" />
           <p className="wrapped-lede">
-            From 2.0.0-alpha.7 in February to 2.0.0-beta.8 in December. Each bar is one version;
+            From 2.0.0-alpha.7 in February to 2.0.0-beta.10 in December. Each bar is one version;
             the mint ones are betas.
           </p>
           <div
@@ -589,8 +589,8 @@ export default function Wrapped2026Page() {
             color="secondary"
             className="lg:col-span-12"
           >
-            Figures come from the garden-co/jazz repository and the GitHub API, counted on 9
-            December 2026 for pull requests merged from 1 January to 9 December 2026.
+            Figures come from the garden-co/jazz repository and the GitHub API, counted on 15
+            December 2026 for pull requests merged from 1 January to 15 December 2026.
           </Text>
         </div>
       </section>
