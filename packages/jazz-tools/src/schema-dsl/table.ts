@@ -100,7 +100,12 @@ export class DefinedTable<
       throw new Error(`table.${method}(...) references unknown column "${column}".`);
   }
 
-  /** Index only these columns (by default every column has a single-column index). */
+  /**
+   * Give each of these columns a single-column index. Without it, a table has
+   * no single-column indexes beyond its reference columns, which are always
+   * indexed. Declare an index on a column that filters or policies match on
+   * (an `exists` check, say), or each check scans the table.
+   */
   indexOnly<
     const TColumnsForIndex extends readonly [
       StoredColumnKeys<TColumns>,

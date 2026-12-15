@@ -88,8 +88,7 @@ pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
 /// and `FetchMergeInputs` (tag 22). A client whose app declares an
 /// encrypted text column refuses to open on a link without it, and the
 /// authority refuses a commit that authors such a column from one
-/// (`encrypted-text-merge-unsupported`). Advertised only by builds with the
-/// `e2ee-text-merge` gate, until the feature ships.
+/// (`encrypted-text-merge-unsupported`). Every build advertises it.
 pub const FEATURE_ENCRYPTED_TEXT_MERGE: WireFeatures = 1 << 17;
 
 /// The peer reads the encryption stage message (tag 24,
@@ -698,17 +697,8 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_ENCRYPTION_STAGE
         | FEATURE_ROWS_V1
         | FEATURE_HIDDEN_CURRENT
-        | encrypted_text_merge_feature()
+        | FEATURE_ENCRYPTED_TEXT_MERGE
         | runtime_transport_compression_features()
-}
-
-/// [`FEATURE_ENCRYPTED_TEXT_MERGE`], in a build with the gate.
-fn encrypted_text_merge_feature() -> WireFeatures {
-    if cfg!(feature = "e2ee-text-merge") {
-        FEATURE_ENCRYPTED_TEXT_MERGE
-    } else {
-        FEATURE_NONE
-    }
 }
 
 fn cfg_lz4_feature() -> WireFeatures {

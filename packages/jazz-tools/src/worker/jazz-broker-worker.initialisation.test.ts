@@ -22,6 +22,7 @@ import {
   isAuthorityChangedError,
 } from "../runtime/authority-changed-error.js";
 import {
+  BROWSER_STORE_HELD_BY_ANOTHER_BUILD,
   BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN,
   deserializeBrowserRelayError,
   type BrowserRelayError,
@@ -164,6 +165,7 @@ const mocks = vi.hoisted(() => {
           updateAuth: vi.fn(async () => undefined),
           assertCredentialKeepsPrincipal: vi.fn(),
           waitForUpstreamServerConnection: vi.fn(async () => undefined),
+          admitSiblingBuild: vi.fn(),
         };
         runtimes.push(runtime);
         return runtime;
@@ -2510,6 +2512,70 @@ describe("broker worker context initialization", () => {
     } finally {
       early.dispose();
     }
+  });
+
+  describe("tabs of builds that differ only in indexes", () => {
+    const tasks = (extra: Record<string, unknown> = {}) =>
+      ({
+        tasks: {
+          columns: [{ name: "owner", column_type: { type: "Text" }, nullable: false }],
+          ...extra,
+        },
+      }) as unknown as BrowserWorkerInitOptions["schema"];
+    // Both builds' fingerprints carry the same index-free schema key.
+    const fingerprint = JSON.stringify({ schemaHash: "index-free", dbName: "siblings" });
+    const build = (schema: BrowserWorkerInitOptions["schema"], migrations?: unknown) =>
+      ({
+        ...options("siblings"),
+        schema,
+        ...(migrations ? { migrations } : {}),
+      }) as BrowserWorkerInitOptions;
+
+    it("share the store once it admits the joining build's schema beside its own", async () => {
+      const older = await connect(build(tasks()), "older-tab", fingerprint);
+      expect(older.outcome.type).toBe("runtime-ready");
+      const runtime = mocks.runtimes[0]!;
+      expect(runtime.admitSiblingBuild).not.toHaveBeenCalled();
+
+      const lineage = { schemas: [], migrations: [] };
+      const newerSchema = tasks({ composite_indexes: [["owner"]] });
+      const newer = await connect(build(newerSchema, lineage), "newer-tab", fingerprint);
+      expect(newer.outcome.type).toBe("runtime-ready");
+      expect(runtime.admitSiblingBuild).toHaveBeenCalledExactlyOnceWith(newerSchema, lineage);
+      expect(mocks.runtimes).toHaveLength(1);
+
+      // Another tab of either build joins without admitting anything again.
+      const again = await connect(
+        build(tasks({ composite_indexes: [["owner"]] })),
+        "third",
+        fingerprint,
+      );
+      const same = await connect(build(tasks()), "fourth", fingerprint);
+      expect([again.outcome.type, same.outcome.type]).toEqual(["runtime-ready", "runtime-ready"]);
+      expect(runtime.admitSiblingBuild).toHaveBeenCalledOnce();
+    });
+
+    it("wait as another build when the store refuses the joining build", async () => {
+      const older = await connect(build(tasks()), "older-tab", fingerprint);
+      expect(older.outcome.type).toBe("runtime-ready");
+      mocks.runtimes[0]!.admitSiblingBuild!.mockImplementationOnce(() => {
+        throw new Error("another build shares this store only through an empty lens");
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const newer = await connect(
+          build(tasks({ composite_indexes: [["owner"]] })),
+          "newer-tab",
+          fingerprint,
+        );
+        expect(newer.outcome).toMatchObject({
+          type: "runtime-error",
+          error: { message: BROWSER_STORE_HELD_BY_ANOTHER_BUILD },
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
   });
 
   it("holds a tab's admission until it attaches, as a connect in flight, and lets go when it cancels", async () => {

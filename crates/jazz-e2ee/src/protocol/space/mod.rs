@@ -13,11 +13,13 @@
 //!   not open (§3.3, §3.4).
 //! - [`members`]: key holders, who lacks a version, the needs-rotation mark
 //!   and a rotation's recipients (§1.1, §3.4, §3.5).
+//! - [`compact`]: which deliveries of a superseded version may be deleted.
 //! - [`build`]: roots, successors (ordinary and recovery) and deliveries
 //!   (§3.1, §3.2, §3.4, §3.5).
 
 pub mod build;
 pub mod chain;
+pub mod compact;
 pub mod keys;
 pub mod ledger;
 pub mod members;
