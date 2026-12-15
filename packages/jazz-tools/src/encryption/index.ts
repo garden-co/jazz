@@ -381,7 +381,12 @@ export class Encryption {
     this.recovery = new Recovery(call, options, this.assertOpen);
     this.keys = new Keys(call);
     this.members = new Members((space) => call("spaceRow", { ...space }));
-    keyDeliveries.set(this, (rows) => call<MembersDelivered>("membersDelivered", { rows }));
+    keyDeliveries.set(this, (rows, timeoutMs) =>
+      call<MembersDelivered>(
+        "membersDelivered",
+        timeoutMs === undefined ? { rows } : { rows, timeoutMs },
+      ),
+    );
     this.stopStateChanges = options.stateChanges?.(() => this.stateChanged());
   }
 
@@ -1029,11 +1034,22 @@ export type MemberRow = MemberAddress & { id: string };
 export { KeyDeliveryPendingError, type PendingKeyDelivery };
 
 /** How the key deliveries to the members of `rows` settled, as the runtime answers. */
-type MembersDelivered = {
-  members: Array<{ id: string; status: "delivered" | "pending" | "none"; reason?: string }>;
-};
+type MembersDelivered =
+  | {
+      /**
+       * Per row: `delivered`; `nothing-to-deliver-yet` when its space has no
+       * key yet; `pending` with why, left to later; `none` when this client
+       * has nothing to wait for on it.
+       */
+      members: Array<{
+        id: string;
+        status: "delivered" | "nothing-to-deliver-yet" | "pending" | "none";
+        reason?: string;
+      }>;
+    }
+  | { timedOut: true };
 
-type KeyDeliveries = (rows: string[]) => Promise<MembersDelivered>;
+type KeyDeliveries = (rows: string[], timeoutMs: number | undefined) => Promise<MembersDelivered>;
 
 /** The runtime call that answers how the key deliveries to added members settled, by handle. */
 const keyDeliveries = new WeakMap<object, KeyDeliveries>();
@@ -1049,25 +1065,20 @@ export function keyDeliveriesOf(encryption: object): KeyDeliveries | undefined {
 
 /** @internal Waits for the key deliveries to the accounts `rows` added; rejects with {@link KeyDeliveryPendingError} for those left to later. */
 export async function waitForKeyDeliveries(
-  delivered: (rows: string[]) => Promise<MembersDelivered>,
+  delivered: KeyDeliveries,
   rows: MemberRow[],
   timeoutMs: number | undefined,
 ): Promise<void> {
   if (rows.length === 0) return;
-  const asked = delivered(rows.map((row) => row.id));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const answer =
-    timeoutMs === undefined
-      ? await asked
-      : await Promise.race([
-          asked,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new WriteWaitTimeoutError("global", timeoutMs)),
-              timeoutMs,
-            );
-          }),
-        ]).finally(() => clearTimeout(timer));
+  // Nothing is left of the wait: it timed out, whatever the runtime would answer.
+  if (timeoutMs !== undefined && timeoutMs <= 0)
+    throw new WriteWaitTimeoutError("global", timeoutMs);
+  const answer = await delivered(
+    rows.map((row) => row.id),
+    timeoutMs,
+  );
+  // The runtime ends the wait at the limit, and stops waiting for its rows.
+  if ("timedOut" in answer) throw new WriteWaitTimeoutError("global", timeoutMs ?? 0);
   const byId = new Map(rows.map((row) => [row.id, row]));
   const pending = answer.members
     .filter((member) => member.status === "pending")

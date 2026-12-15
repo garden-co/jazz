@@ -29,6 +29,7 @@ import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
 import { toError } from "./util.js";
 import { parseUuidBytes } from "./hex.js";
 import { cloneRowData } from "./structural-values.js";
+import { KeyDeliveryPendingError } from "../encryption/key-delivery-pending.js";
 
 /** @internal Runtime operations bound to the currently executing preparation. */
 export type TransactionPreparationIO = Pick<
@@ -1019,15 +1020,19 @@ export function setAfterGlobalWait<T extends WriteHandle<unknown, unknown>>(
 
 /** Runs the global-tier work `handle` waits for, if any, in what is left of `timeoutMs`. */
 async function runAfterGlobalWait(
-  handle: object,
+  handle: WriteHandle<unknown, unknown>,
   started: number,
   timeoutMs: number | undefined,
 ): Promise<void> {
   const after = afterGlobalWaits.get(handle);
   if (!after) return;
-  await after(
-    timeoutMs === undefined ? undefined : Math.max(0, timeoutMs - (Date.now() - started)),
-  );
+  try {
+    await after(timeoutMs === undefined ? undefined : timeoutMs - (Date.now() - started));
+  } catch (error) {
+    // The write is done: the rejection carries what the wait resolves with.
+    if (error instanceof KeyDeliveryPendingError) throw error.withValue(handle.value);
+    throw error;
+  }
 }
 
 /** @internal Give `target` the global-tier work `source` waits for. */

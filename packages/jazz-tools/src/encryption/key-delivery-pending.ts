@@ -25,11 +25,27 @@ export class KeyDeliveryPendingError extends Error {
   readonly name = "KeyDeliveryPendingError";
   readonly code = "key-delivery-pending";
 
-  constructor(readonly members: PendingKeyDelivery[]) {
+  /**
+   * What the wait resolves with otherwise: the added member's row for
+   * `members.add(...).wait(...)`, or the transaction callback's result for
+   * a transaction's wait.
+   */
+  readonly value: unknown;
+
+  constructor(
+    readonly members: PendingKeyDelivery[],
+    value?: unknown,
+  ) {
     super(
       `The member was added, but the key delivery to ${members.length === 1 ? "it" : `${members.length} of the added members`} ` +
         `is pending (${members[0]?.reason ?? "unknown"}); it stays queued, so don't retry the add`,
     );
+    this.value = value;
+  }
+
+  /** @internal This error, carrying the wait's `value`. */
+  withValue(value: unknown): KeyDeliveryPendingError {
+    return new KeyDeliveryPendingError(this.members, value);
   }
 
   /** The first pending member's row. */

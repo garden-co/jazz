@@ -28,7 +28,7 @@ describe("waitForKeyDeliveries", () => {
       members: rows.map((id) => ({ id, status: "delivered" as const })),
     }));
     await waitForKeyDeliveries(delivered, [row("r1", "bob"), row("r2", "carol")], undefined);
-    expect(delivered).toHaveBeenCalledWith(["r1", "r2"]);
+    expect(delivered).toHaveBeenCalledWith(["r1", "r2"], undefined);
   });
 
   it("rejects with each pending member's row and reason", async () => {
@@ -60,20 +60,34 @@ describe("waitForKeyDeliveries", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("rejects with a timeout once what is left of the wait passes", async () => {
-    vi.useFakeTimers();
-    try {
-      const never = () => new Promise<never>(() => {});
-      const waited = waitForKeyDeliveries(never, [row("r1", "bob")], 50).catch(
+  it("resolves when a space has nothing to deliver yet", async () => {
+    const delivered = async () => ({
+      members: [{ id: "r1", status: "nothing-to-deliver-yet" as const }],
+    });
+    await expect(
+      waitForKeyDeliveries(delivered, [row("r1", "bob")], undefined),
+    ).resolves.toBeUndefined();
+  });
+
+  it("passes what is left of the wait to the runtime and rejects when it timed out", async () => {
+    const delivered = vi.fn(async () => ({ timedOut: true as const }));
+    const error = await waitForKeyDeliveries(delivered, [row("r1", "bob")], 50).catch(
+      (error: unknown) => error,
+    );
+    expect(delivered).toHaveBeenCalledWith(["r1"], 50);
+    expect(error).toBeInstanceOf(WriteWaitTimeoutError);
+    expect((error as WriteWaitTimeoutError).tier).toBe("global");
+  });
+
+  it("treats nothing left of the wait as timed out without asking the runtime", async () => {
+    const delivered = vi.fn(async () => ({ members: [] }));
+    for (const left of [0, -5]) {
+      const error = await waitForKeyDeliveries(delivered, [row("r1", "bob")], left).catch(
         (error: unknown) => error,
       );
-      await vi.advanceTimersByTimeAsync(50);
-      const error = await waited;
       expect(error).toBeInstanceOf(WriteWaitTimeoutError);
-      expect((error as WriteWaitTimeoutError).tier).toBe("global");
-    } finally {
-      vi.useRealTimers();
     }
+    expect(delivered).not.toHaveBeenCalled();
   });
 });
 
@@ -92,5 +106,22 @@ describe("a write's wait and the added members' deliveries", () => {
     const result = setAfterGlobalWait(new WriteResult(1, 1 as never, client()), after);
     await expect(result.mapValue((value) => value + 1).wait({ tier: "global" })).resolves.toBe(2);
     expect(after).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects with the pending members and the wait's value", async () => {
+    const pending = new KeyDeliveryPendingError([{ row: row("r1", "bob"), reason: "offline" }]);
+    const result = setAfterGlobalWait(
+      new WriteResult({ created: "space-1" }, 1 as never, client()),
+      async () => {
+        throw pending;
+      },
+    );
+    const error = await result
+      .mapValue((value) => value.created)
+      .wait({ tier: "global" })
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(KeyDeliveryPendingError);
+    expect((error as KeyDeliveryPendingError).value).toBe("space-1");
+    expect((error as KeyDeliveryPendingError).members).toEqual(pending.members);
   });
 });
