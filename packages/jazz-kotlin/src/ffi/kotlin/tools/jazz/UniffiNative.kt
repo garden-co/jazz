@@ -188,6 +188,8 @@ public class UniffiNative internal constructor(private val root: JazzHandle) : N
         }
     }
 
+    override fun allAsOf(queryJson: String, asOfMs: Long): String = live { handle.allAsOf(queryJson, asOfMs.toULong()) }
+    override fun oneAsOf(queryJson: String, asOfMs: Long): String = live { handle.oneAsOf(queryJson, asOfMs.toULong()) }
     override fun allAt(queryJson: String, tier: String): String = live { handle.allAt(queryJson, tier) }
     override fun oneAt(queryJson: String, tier: String): String? = live { handle.oneAt(queryJson, tier) }
     override fun insertAt(table: String, rowJson: String, tier: String): String = live { handle.insertAt(table, rowJson, tier) }
