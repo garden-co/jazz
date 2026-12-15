@@ -13,6 +13,7 @@ import type { RuntimeSubscriptionDelta, WasmSchema } from "../drivers/types.js";
 import type { DbSubscriptionCallbacks as PublicDbSubscriptionCallbacks } from "../index.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
 import { positionMs, withAnsweredAt } from "./as-of.js";
+import { unreadableRows, withUnreadable } from "../encryption/unreadable.js";
 
 const schema: WasmSchema = {
   todos: {
@@ -734,6 +735,23 @@ describe("Db reads as of a past time", () => {
 
     expect(row?.title).toBe("then");
     expect(asOf).toEqual(new Date(answeredMs));
+  });
+
+  it("names the rows it left out as undecryptable, as any read does", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    const left = {
+      table: "todos",
+      id: "33333333-3333-3333-3333-333333333333",
+      column: "title",
+      code: "key-unavailable",
+    } as const;
+    client.query.mockResolvedValueOnce(withAnsweredAt(withUnreadable([], [left]), position));
+
+    const { rows } = await db.allAsOf(query(), answeredMs);
+
+    expect(rows).toEqual([]);
+    expect(unreadableRows(rows)).toEqual([left]);
   });
 
   it("refuses an answer that names no time: the server read the present", async () => {
