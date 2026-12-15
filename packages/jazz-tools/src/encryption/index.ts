@@ -1088,7 +1088,15 @@ export async function waitForKeyDeliveries(
     timeoutMs = 0;
   }
   const ids = [...new Set([...rows.map((row) => row.id), ...written])];
-  const answer = await delivered(ids, timeoutMs);
+  let answer: Awaited<ReturnType<KeyDeliveries>>;
+  try {
+    answer = await delivered(ids, timeoutMs);
+  } catch (error) {
+    // A wait for written rows alone resolved at the global tier before it
+    // asked the runtime: an encryption handle closed since keeps that.
+    if (rows.length === 0 && error instanceof EncryptionError && error.code === "closed") return;
+    throw error;
+  }
   // The runtime ends the wait at the limit, and stops waiting for its rows.
   if ("timedOut" in answer) throw new WriteWaitTimeoutError("global", timeoutMs ?? 0);
   const byId = new Map(rows.map((row) => [row.id, row]));

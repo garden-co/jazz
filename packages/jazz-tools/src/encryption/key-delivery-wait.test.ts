@@ -6,7 +6,12 @@ import {
   WriteWaitTimeoutError,
   type JazzClient,
 } from "../runtime/client.js";
-import { KeyDeliveryPendingError, waitForKeyDeliveries, type MemberRow } from "./index.js";
+import {
+  EncryptionError,
+  KeyDeliveryPendingError,
+  waitForKeyDeliveries,
+  type MemberRow,
+} from "./index.js";
 
 const row = (id: string, accountId: string): MemberRow => ({
   id,
@@ -77,6 +82,29 @@ describe("waitForKeyDeliveries", () => {
     expect(delivered).toHaveBeenCalledWith(["r1"], 50);
     expect(error).toBeInstanceOf(WriteWaitTimeoutError);
     expect((error as WriteWaitTimeoutError).tier).toBe("global");
+  });
+
+  it("resolves a wait for written rows alone if the encryption handle closed", async () => {
+    const closed = new EncryptionError("closed", "The encryption handle is closed");
+    const delivered = vi.fn(async () => {
+      throw closed;
+    });
+    await expect(waitForKeyDeliveries(delivered, [], undefined, ["w1"])).resolves.toBeUndefined();
+    expect(delivered).toHaveBeenCalledWith(["w1"], undefined);
+    await expect(
+      waitForKeyDeliveries(delivered, [row("r1", "bob")], undefined, ["w1"]),
+    ).rejects.toBe(closed);
+    const other = new EncryptionError("error", "something else");
+    await expect(
+      waitForKeyDeliveries(
+        async () => {
+          throw other;
+        },
+        [],
+        undefined,
+        ["w1"],
+      ),
+    ).rejects.toBe(other);
   });
 
   it("treats nothing left of the wait as timed out without asking the runtime", async () => {
