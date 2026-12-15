@@ -2244,13 +2244,14 @@ fn classical_first_user(seed: u8) -> (Db, AuthorSubject, MemoryStore, String, u6
     assert_eq!(server.encryption_stages(), None, "provisional");
     let alice = account(seed);
     let store = MemoryStore::new();
+    let old_features = jazz::wire::WireFeatures::default();
     let old = Device::open_over(
         &server,
         alice,
         Rc::new(store.clone()),
         1,
         rotating(classical_only()),
-        jazz::wire::WireFeatures::default(),
+        old_features,
     );
     let status = drive_locking(&server, &[&old.db], old.client.ensure_account(&old.db));
     assert_eq!(status.unwrap(), AccountStatus::Active);
@@ -2259,7 +2260,6 @@ fn classical_first_user(seed: u8) -> (Db, AuthorSubject, MemoryStore, String, u6
         old.status(&server, &[]);
     }
     let id = old.id();
-    drop(old);
     let Some(jazz::protocol::EncryptionStages {
         current: jazz::db::EncryptionStage::Refuse { from: cut, .. },
         ..
@@ -2271,6 +2271,30 @@ fn classical_first_user(seed: u8) -> (Db, AuthorSubject, MemoryStore, String, u6
         );
     };
     assert_eq!(key_rows(&server, "device"), 0, "it published nothing");
+    // The old client is then refused. This harness has no link admission,
+    // so it asserts the two conditions the server's `admits_link`
+    // (jazz-server `runtime/mod.rs`) refuses a link on: the client didn't
+    // negotiate `FEATURE_ENCRYPTION_STAGE`, and the stored settings refuse
+    // older clients. The server tests
+    // `a_new_encrypting_app_locks_refuse_at_its_first_e2ee_row`
+    // (`server/routes/accounts.rs`) and
+    // `encryption_turned_on_by_a_later_deployment_locks_the_stage_at_its_first_row`
+    // (`server/deployment/encryption_tests.rs`) assert that refusal of an
+    // older link after the first E2EE row.
+    assert_eq!(
+        old_features & jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        0,
+        "the old client can't read the stage"
+    );
+    let stored = jazz::db::block_on(server.host_write("test_read", async |conn| {
+        jazz_server::portable::encryption_settings::read(conn).await
+    }))
+    .unwrap();
+    assert!(
+        stored.refuses_older_clients(),
+        "the locked settings refuse it: {stored:?}"
+    );
+    drop(old);
     (server, alice, store, id, cut)
 }
 
