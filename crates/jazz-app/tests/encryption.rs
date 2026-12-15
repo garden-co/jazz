@@ -2819,3 +2819,91 @@ async fn a_member_started_offline_writes_under_the_key_it_holds() {
     bob.shutdown().await.unwrap();
     app.stop().await;
 }
+
+/// A disconnected device creates a space and writes to it (E2EE protocol
+/// §3.2, §5.4): offline, its first write to a space with no root prepares
+/// the root and stages it with that write, so the root and the first row
+/// reach the server in one commit once the device reconnects, and another
+/// member reads the row. A runtime that took the device for online read the
+/// space's chain from the server first, which it couldn't reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_device_creates_a_space_and_writes_to_it() {
+    let app = App::start().await;
+    let alice = app.device().await;
+    let bob = app.device().await;
+    assert_eq!(ready(&alice).await, "active");
+    assert_eq!(ready(&bob).await, "active");
+    let (alice_account, bob_account) = (alice.account().unwrap().0, bob.account().unwrap().0);
+
+    bob.disconnect().await.unwrap();
+    // The project and its members, Bob first: written locally, unencrypted.
+    let project = bob
+        .with_client(move |client| async move {
+            let tx = client.begin_transaction()?;
+            let (id, _, _) = tx.insert(
+                "projects",
+                HashMap::from([
+                    ("name".to_owned(), text("made offline")),
+                    (
+                        "ownerId".to_owned(),
+                        Value::Uuid(ObjectId::from_uuid(bob_account)),
+                    ),
+                ]),
+            )?;
+            let at = client.table_identity("projects").await?;
+            for account in [bob_account, alice_account] {
+                tx.insert(
+                    "__e2ee_members",
+                    HashMap::from([
+                        ("scopeId".to_owned(), Value::Uuid(at)),
+                        ("identifier".to_owned(), Value::Uuid(id)),
+                        (
+                            "accountId".to_owned(),
+                            Value::Uuid(ObjectId::from_uuid(account)),
+                        ),
+                    ]),
+                )?;
+            }
+            tx.commit()?;
+            Ok(id.uuid().to_string())
+        })
+        .await
+        .unwrap();
+    // The space's first encrypted write: the root is created and staged with it.
+    let written = {
+        let cells = HashMap::from([
+            ("projectId".to_owned(), uuid(&project)),
+            ("title".to_owned(), text("from bob, offline")),
+        ]);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            bob.with_client(move |client| async move {
+                let (_, _, written) = jazz_app_support::with_key_wait(&client, || {
+                    client.insert("tasks", cells.clone())
+                })
+                .await?;
+                Ok(written)
+            }),
+        )
+        .await
+        .expect("an offline device creates the space without the server")
+        .expect("the write seals under the new space's key")
+        .expect("an encrypted write commits")
+    };
+
+    bob.reconnect().await.unwrap();
+    bob.with_client(move |client| async move {
+        client
+            .wait_for_transaction(written, jazz_app_support::DurabilityTier::GlobalServer)
+            .await?;
+        Ok(())
+    })
+    .await
+    .expect("the server accepts the root with the write");
+    deliver(&bob).await;
+    assert_eq!(titles(&alice, 1).await, ["from bob, offline"]);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    app.stop().await;
+}
