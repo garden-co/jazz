@@ -16398,7 +16398,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Support of rows that joined a watched correlation, found
                 // below: it ships with this tick's rows.
                 let mut joined_support = Vec::new();
-                let mut joined_followed = HashMap::new();
+                // Per subscription, as each opening keeps its own: one
+                // subscription's walk must not stand in for another's.
+                let mut joined_followed: HashMap<u64, HashMap<_, _>> = HashMap::new();
                 for ((table, row, key), keys) in &written_keys {
                     // Merge rows travel only over a link that takes part in
                     // encrypted text merges.
@@ -16493,7 +16495,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 watch: &mut watch,
                                 held: &mut held_rows,
                                 gone: &mut gone,
-                                followed: &mut joined_followed,
+                                followed: joined_followed.entry(owner).or_default(),
                             };
                             for support in nested {
                                 inner
