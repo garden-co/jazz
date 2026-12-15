@@ -1004,6 +1004,29 @@ pub type HostFuture<T> = Pin<Box<dyn Future<Output = HostResult<T>>>>;
 /// reached the application (a listener was there to take it).
 pub type RejectedHook = Box<dyn Fn(&TransactionId, &Error, bool, Option<Rc<Cell<bool>>>) -> bool>;
 
+/// A refused upload, as [`Hooks::rejection`] is told of it.
+pub struct RejectionReport<'a> {
+    /// The refused transaction.
+    pub tx_id: &'a TransactionId,
+    /// Why the authority refused it.
+    pub error: &'a Error,
+    /// Whether it was a serializable transaction.
+    pub serializable: bool,
+    /// The rows it wrote (the writer's own), once each.
+    pub rows: &'a [crate::db::RejectedRow],
+    /// The write's claim, if it has one: a wait the caller makes before the
+    /// host delivers the report still claims it.
+    pub claim: Option<Rc<Cell<bool>>>,
+    /// Whether a wait already reported the refusal to its caller: the
+    /// host passes it only to listeners that asked for handled refusals.
+    pub handled: bool,
+}
+
+/// See [`Hooks::rejection`]. Returns whether the refusal reached the
+/// application (a listener was there to take it); a handled one already
+/// did, whatever it returns.
+pub type RejectionHook = Box<dyn Fn(&RejectionReport<'_>) -> bool>;
+
 /// Hooks a host gives the database it binds.
 #[derive(Default)]
 pub struct Hooks {
@@ -1020,6 +1043,10 @@ pub struct Hooks {
     /// if it has one: a wait the caller makes before the host delivers the
     /// report (the task that wrote it ends) still claims it.
     pub rejected: RefCell<Option<RejectedHook>>,
+    /// Told of every upload the authority refused, with the rows it wrote,
+    /// including ones a wait already reported (`handled`). When set, it is
+    /// told instead of [`Hooks::rejected`].
+    pub rejection: RefCell<Option<RejectionHook>>,
     /// Each uploaded write's claim, by commit seq: a wait sets it, and a
     /// dropped receipt leaves no one to claim it.
     claims: RefCell<BTreeMap<u64, Weak<Cell<bool>>>>,
@@ -1076,7 +1103,19 @@ impl Hooks {
                 .then(|| self.claims.borrow_mut().remove(&seq))
                 .flatten()
                 .and_then(|claim| claim.upgrade());
-            let reached = if claim.as_ref().is_some_and(|claim| claim.get()) {
+            let handled = claim.as_ref().is_some_and(|claim| claim.get());
+            let reached = if let Some(hook) = self.rejection.borrow().as_ref() {
+                let tx_id = TransactionId::from_committed_tx(TxId::new(TxTime(seq), writer));
+                let told = hook(&RejectionReport {
+                    tx_id: &tx_id,
+                    error,
+                    serializable: rejection.serializable,
+                    rows: &rejection.rows,
+                    claim,
+                    handled,
+                });
+                handled || told
+            } else if handled {
                 true
             } else if let Some(rejected) = self.rejected.borrow().as_ref() {
                 let tx_id = TransactionId::from_committed_tx(TxId::new(TxTime(seq), writer));
@@ -1139,6 +1178,22 @@ pub fn mutation_error_parts(error: &Error, upstream: bool) -> (&'static str, Str
         (true, false) => ("permission_denied", error.message.clone()),
         (false, _) => (error.code.as_str(), error.message.clone()),
     }
+}
+
+/// What a policy refusal tells its writer beyond `reason`: the denial's
+/// own text, without its `authorization_denied: ` lead. The core keeps
+/// that text within what the writer may know (the table its write names,
+/// the operation and the check that refused it; see `db::denied`), so it
+/// may reach the writer whoever decided it. `None` for any other error.
+pub fn mutation_error_detail(error: &Error) -> Option<String> {
+    error.is_authorization_denied().then(|| {
+        let lead = format!("{}: ", crate::db::AUTHORIZATION_DENIED);
+        error
+            .message
+            .strip_prefix(&lead)
+            .unwrap_or(&error.message)
+            .to_owned()
+    })
 }
 
 // ---- writes ---------------------------------------------------------------------------

@@ -2739,11 +2739,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .iter()
                 .any(|r| r.writer == writer && r.seq == rejected.seq)
             {
+                let rows = inner.rejected_rows(
+                    rejected
+                        .ops
+                        .iter()
+                        .map(|op| (op.write.table(), RowUuid::from_bytes(op.write.row()))),
+                );
                 queued.push(UpstreamRejection {
                     writer,
                     seq: rejected.seq,
                     error: rejected.error,
                     serializable: rejected.serializable,
+                    rows,
                 });
             }
         }
@@ -13575,6 +13582,17 @@ pub struct UpstreamRejection {
     pub seq: u64,
     pub error: Error,
     pub serializable: bool,
+    /// The rows the refused commit wrote, once each, by the writer's
+    /// table names: the writer's own, so a report may name them.
+    pub rows: Vec<RejectedRow>,
+}
+
+/// A row a refused commit wrote: its table, by the name the schema gives
+/// it, and its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedRow {
+    pub table: String,
+    pub row: RowUuid,
 }
 
 fn conflict(message: impl Into<String>) -> Error {
@@ -16847,6 +16865,7 @@ mod independent_state_tests {
                 seq: 1,
                 error: rejected("refused"),
                 serializable: false,
+                rows: Vec::new(),
             });
         assert_eq!(db.take_upstream_rejections().len(), 1);
         assert!(db.take_upstream_rejections().is_empty());

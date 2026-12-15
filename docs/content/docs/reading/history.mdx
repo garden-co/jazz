@@ -157,6 +157,8 @@ import type { Jazz } from "jazz-tools/backend";
 import { app } from "./jazz.generated.js";
 
 declare const jazz: Jazz;
+const client = await jazz.createClient();
+
 // Your own check of who may see this record's history.
 declare function canAudit(request: Request, documentId: string): Promise<boolean>;
 
@@ -164,8 +166,8 @@ export async function documentHistory(request: Request, documentId: string) {
   if (!(await canAudit(request, documentId))) {
     return new Response("Forbidden", { status: 403 });
   }
-  // `jazz.db` reads with backend authority: readHistory doesn't apply.
-  const versions = await jazz.db.all(
+  // Backend reads bypass the readHistory policy
+  const versions = await client.db.all(
     app.$history.documents
       .where({ id: documentId })
       .orderBy("$acceptedAt", "desc")

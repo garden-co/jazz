@@ -8,7 +8,7 @@ import { CheckoutError } from "./orders";
  * browse and fill carts, but orders need a signed-in account.
  */
 export async function requireShopper(request: Request): Promise<{ account: string }> {
-  const account = await (await backend()).accountFor(request);
+  const account = (await (await backend()).sessionFor(request))?.user;
   if (!account) throw new CheckoutError("Sign in to check out.", 401);
   return { account };
 }

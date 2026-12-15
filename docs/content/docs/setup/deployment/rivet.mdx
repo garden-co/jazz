@@ -30,7 +30,7 @@ You run two processes:
 - **The Jazz core**, `jazz-rivet`: a Rust executable that registers a `jazz` actor with Rivet. Each
   actor hosts one Jazz core and keeps its data in the actor's SQLite database.
 - **Your TypeScript backend**: it signs users in, serves the usual `/jazz` endpoint to clients, and
-  connects to the actor with the `rivet()` store from `jazz-tools/backend`. It also publishes your
+  connects to the actor with the `rivet()` store from `jazz-tools/rivet`. It also publishes your
   app's schema and permissions to the actor.
 
 Browsers and apps talk only to your backend. The two processes share a secret, `JAZZ_CORE_SECRET`,
@@ -80,7 +80,8 @@ jazz-rivet
 
 ```ts
 import { createServer } from "node:http";
-import { createJazz, rivet } from "jazz-tools/backend";
+import { createJazz } from "jazz-tools/backend";
+import { rivet } from "jazz-tools/rivet";
 import { app } from "./jazz.generated.js";
 import permissions from "./jazz.permissions.json" with { type: "json" };
 
@@ -122,7 +123,7 @@ Choose where the core keeps large values with the required `blobs` option.
 - `s3({ bucket, region })` keeps chunks in an S3-compatible bucket.
 - `vercelBlob({ storeId })` keeps chunks in a private Vercel Blob store.
 
-Import `s3` and `vercelBlob` from `jazz-tools/backend`. The core reads and writes the chunks, so give it the credentials, not the backend: set the usual environment variables in the `jazz-rivet` environment (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or another AWS credential source, for S3; `BLOB_READ_WRITE_TOKEN` for Vercel Blob). `rivet()` refuses a `credentials` option.
+Import `s3` from `jazz-tools/backend` and `vercelBlob` from `jazz-tools/vercel`. The core reads and writes the chunks, so give it the credentials, not the backend: set the usual environment variables in the `jazz-rivet` environment (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or another AWS credential source, for S3; `BLOB_READ_WRITE_TOKEN` for Vercel Blob). `rivet()` refuses a `credentials` option.
 
 You can move from SQLite to an external store. Switching away from an external destination is refused because existing chunks live there.
 
