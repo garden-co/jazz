@@ -3900,6 +3900,29 @@ struct Watches {
     /// Per owner, the row watches whose support it followed: a held row
     /// the reader could not read when it joined is followed once it can.
     supported: HashMap<u64, HashSet<u64>>,
+    /// Per owner, what reached each key it holds through support (see
+    /// [`Reached`]): a deleted row's support is let go of where nothing
+    /// else reaches it ([`Watches::deleted`]).
+    reached: HashMap<u64, Reached>,
+}
+
+/// One owner's support as walked: which row reached each correlation key,
+/// and which correlation key (or, by id, row) each found row was reached
+/// under. A key with no edge left in, and not a root, is reached through
+/// nothing: a correlation then is released, a row's own support is let go
+/// of in turn, though the row stays watched (the replica holds it).
+#[derive(Default)]
+struct Reached {
+    /// Each key's edges out: a row's to the keys its support follows, a
+    /// correlation's to the rows found under it.
+    to: HashMap<u64, HashSet<u64>>,
+    /// Each key's edges in.
+    from: HashMap<u64, HashSet<u64>>,
+    /// Rows whose support the subscription follows as its own (its result
+    /// rows): reached whatever else lets go of them.
+    roots: HashSet<u64>,
+    /// The keys that are correlations, not rows: released once unreached.
+    correlations: HashSet<u64>,
 }
 
 impl Drop for Watches {
@@ -4105,6 +4128,19 @@ impl Watches {
             .collect();
         for &owner in &owners {
             self.hold(owner, key);
+            // Reached under each matched correlation the owner holds.
+            let held: Vec<u64> = matched
+                .iter()
+                .copied()
+                .filter(|k| {
+                    self.by_owner
+                        .get(&owner)
+                        .is_some_and(|keys| keys.contains(k))
+                })
+                .collect();
+            for from in held {
+                self.reach(owner, from, key, false);
+            }
         }
         owners
             .into_iter()
@@ -4120,6 +4156,87 @@ impl Watches {
     /// Record that `owner` followed the support of row watch `key`.
     fn supported(&mut self, owner: u64, key: u64) {
         self.supported.entry(owner).or_default().insert(key);
+    }
+
+    /// Record that `owner` reached `to` through `from`: a correlation
+    /// (`correlation`) through the row whose support follows it, or a
+    /// row through the correlation it was found under (or joined).
+    fn reach(&mut self, owner: u64, from: u64, to: u64, correlation: bool) {
+        if from == to {
+            return;
+        }
+        let reached = self.reached.entry(owner).or_default();
+        reached.to.entry(from).or_default().insert(to);
+        reached.from.entry(to).or_default().insert(from);
+        if correlation {
+            reached.correlations.insert(to);
+        }
+    }
+
+    /// Record that `owner` follows row watch `key`'s support as its own.
+    fn root(&mut self, owner: u64, key: u64) {
+        self.reached.entry(owner).or_default().roots.insert(key);
+    }
+
+    /// Row watch `key`'s row was deleted: it supports nothing, as the
+    /// opening walk does not follow a deleted row's support. For each
+    /// owner that followed it, what only it reached is let go of: each
+    /// correlation reached through nothing else is released, and so on
+    /// below the rows found under it. Those rows stay watched (the replica
+    /// holds them current). Its support is no longer recorded as followed,
+    /// so a restore follows it again ([`Watches::share`]). Costs what it
+    /// lets go of.
+    fn deleted(&mut self, key: u64) {
+        let owners: Vec<u64> = self
+            .reached
+            .iter()
+            .filter(|(_, reached)| reached.to.contains_key(&key))
+            .map(|(owner, _)| *owner)
+            .collect();
+        for owner in owners {
+            if let Some(rows) = self.supported.get_mut(&owner) {
+                rows.remove(&key);
+            }
+            let mut released = Vec::new();
+            let mut unsupported = Vec::new();
+            let Some(reached) = self.reached.get_mut(&owner) else {
+                continue;
+            };
+            let mut cut = vec![key];
+            while let Some(node) = cut.pop() {
+                for child in reached.to.remove(&node).unwrap_or_default() {
+                    let Some(from) = reached.from.get_mut(&child) else {
+                        continue;
+                    };
+                    from.remove(&node);
+                    if !from.is_empty() || reached.roots.contains(&child) {
+                        continue;
+                    }
+                    reached.from.remove(&child);
+                    if reached.correlations.remove(&child) {
+                        released.push(child);
+                    } else {
+                        unsupported.push(child);
+                    }
+                    cut.push(child);
+                }
+            }
+            if let Some(rows) = self.supported.get_mut(&owner) {
+                for row in unsupported {
+                    rows.remove(&row);
+                }
+            }
+            for correlation in released {
+                self.release_key(owner, correlation);
+            }
+        }
+    }
+
+    /// Whether some owner followed row watch `key`'s support.
+    fn reaches_from(&self, key: u64) -> bool {
+        self.reached
+            .values()
+            .any(|reached| reached.to.contains_key(&key))
     }
 
     /// Record that `owner` followed correlation `key` with `nested`.
@@ -4176,6 +4293,7 @@ impl Watches {
     fn release(&mut self, owner: u64) {
         self.nested.remove(&owner);
         self.supported.remove(&owner);
+        self.reached.remove(&owner);
         self.opened.remove(&owner);
         self.opening.remove(&owner);
         self.changes.remove(&owner);
@@ -5971,6 +6089,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         floor: Option<Floor>,
         follow: &mut Follow<'_>,
     ) -> Result<(), Error> {
+        // The keys below are reached through this row (see [`Reached`]).
+        let from = follow.watch.row(&image.table, image.id);
         for item in support {
             let (table, column, values, nested, policy_depth, contains) = match item {
                 Support::Reach {
@@ -5985,7 +6105,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         parent,
                     };
                     for value in self.image_values(image, frontier).await? {
-                        self.follow_edges(&reach, value, floor, follow).await?;
+                        self.follow_edges(&reach, from, value, floor, follow)
+                            .await?;
                     }
                     continue;
                 }
@@ -6056,6 +6177,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             [(column, _), ..] => (column, &parts[..]),
                         };
                         self.follow_value(
+                            from,
                             table,
                             column,
                             parts[0].1.clone(),
@@ -6101,6 +6223,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             };
             for value in values {
                 self.follow_value(
+                    from,
                     table,
                     column,
                     value,
@@ -6277,6 +6400,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     #[allow(clippy::too_many_arguments)]
     async fn follow_value(
         &self,
+        from: u64,
         table: &str,
         column: &str,
         value: Sql,
@@ -6311,6 +6435,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 follow.watch.hold_composite(follow.owner, key, table, set),
             )
         };
+        // Reached through `from`, however often it was followed before. A
+        // key by id is the watch on the row it names: a row, not a
+        // correlation.
+        let by_id = column == "id" && composite.is_empty() && !contains;
+        follow.watch.reach(follow.owner, from, key, !by_id);
         // A row that joins the correlation later is followed with the
         // same support (see [`Watches::share`]).
         let nested = match nested.filter(|nested| !nested.is_empty()) {
@@ -6382,6 +6511,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let row_key = follow.watch.row(table, found.id);
             let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
+            follow.watch.reach(follow.owner, key, row_key, false);
             // A deleted row's support is not walked (below), so it is not
             // recorded as followed: a restore follows it then.
             if !nested.is_empty() && !found.deleted {
@@ -6421,21 +6551,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     async fn follow_edges(
         &self,
         reach: &Reach<'_>,
+        from: u64,
         value: Sql,
         floor: Option<Floor>,
         follow: &mut Follow<'_>,
     ) -> Result<(), Error> {
-        let mut frontier = vec![value];
-        while let Some(value) = frontier.pop() {
+        // Each frontier value with the row it was reached through (see
+        // [`Reached`]).
+        let mut frontier = vec![(value, from)];
+        while let Some((value, from)) = frontier.pop() {
             if matches!(value, Sql::Null) {
                 continue;
             }
-            let key = (
+            let key = wk((
                 reach.edges.to_owned(),
                 reach.member.to_owned(),
                 watch_key(&value),
-            );
-            let (_, new) = follow.watch.hold(follow.owner, wk(key));
+            ));
+            let (_, new) = follow.watch.hold(follow.owner, key);
+            let by_id = reach.member == "id";
+            follow.watch.reach(follow.owner, from, key, !by_id);
             if !new {
                 continue;
             }
@@ -6473,11 +6608,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
                 // A deleted edge leads nowhere: its tombstone ships, but
                 // its parent joins no frontier.
-                if !found.deleted {
-                    frontier.extend(self.image_values(&found, reach.parent).await?);
-                }
                 let row_key = follow.watch.row(reach.edges, found.id);
+                if !found.deleted {
+                    frontier.extend(
+                        self.image_values(&found, reach.parent)
+                            .await?
+                            .into_iter()
+                            .map(|parent| (parent, row_key)),
+                    );
+                }
                 let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
+                follow.watch.reach(follow.owner, key, row_key, false);
                 if self
                     .ships(
                         reach.edges,
@@ -16409,6 +16550,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Per subscription, as each opening keeps its own: one
                 // subscription's walk must not stand in for another's.
                 let mut joined_followed: HashMap<u64, HashMap<_, _>> = HashMap::new();
+                // A deleted row supports nothing: what only its support
+                // reached is let go of first, as the opening walk would not
+                // reach it, so a row written under it in the same tick does
+                // not ship either. A restore joins again below.
+                for ((table, row, key), _) in &written_keys {
+                    let row_key = id_watch(table, *row.0.as_bytes());
+                    if watch.reaches_from(row_key)
+                        && inner
+                            .current_image(table, *row, key)
+                            .await?
+                            .is_none_or(|found| found.deleted)
+                    {
+                        watch.deleted(row_key);
+                    }
+                }
                 for ((table, row, key), keys) in &written_keys {
                     // Merge rows travel only over a link that takes part in
                     // encrypted text merges.
@@ -16887,16 +17043,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // its support is followed whole. A held one's changed
                         // since the floor.
                         for image in &shipped {
+                            let root = follow.watch.row(&image.table, image.id);
+                            follow.watch.root(id, root);
                             inner
                                 .follow_support(&support, image, None, &mut follow)
                                 .await?;
                         }
                         for image in &held {
+                            let root = follow.watch.row(&image.table, image.id);
+                            follow.watch.root(id, root);
                             inner
                                 .follow_support(&support, image, floor, &mut follow)
                                 .await?;
                         }
                         for image in &session_kept {
+                            let root = follow.watch.row(&image.table, image.id);
+                            follow.watch.root(id, root);
                             inner
                                 .follow_support(&support, image, None, &mut follow)
                                 .await?;

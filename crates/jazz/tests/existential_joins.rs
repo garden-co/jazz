@@ -654,6 +654,122 @@ fn a_synced_join_does_not_walk_past_a_deleted_row() {
     );
 }
 
+/// A membership of team 3 for user 1, on `server`.
+fn late_membership(server: &Db, row: RowUuid) {
+    seed(
+        server,
+        "memberships",
+        row,
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+}
+
+/// A team deleted after the opening supports no org, as one deleted before
+/// it does: the server stops following what only the team reached, so a
+/// membership added under it later does not reach the client. The
+/// membership the client got before the delete stays.
+///
+/// ```
+/// alice ──subscribe──► server ──org 1, team 3, membership 6──► alice
+/// server: delete team 3 ──tombstone──► alice
+/// server: insert membership 8 of team 3 ──✗── alice
+/// ```
+#[test]
+fn a_synced_join_stops_following_a_row_deleted_after_the_opening() {
+    let server = server();
+    team_three(&server);
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)]
+    );
+
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        held_with_deleted(&client, "teams"),
+        [id(2, 1), id(2, 3)],
+        "the deleted team's tombstone ships"
+    );
+    late_membership(&server, id(3, 8));
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "a membership added under the deleted team is not shipped"
+    );
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// The same when the membership is added in the tick that deletes the
+/// team: the delete is judged before the rows written with it.
+#[test]
+fn a_synced_join_stops_following_a_row_deleted_with_a_new_child() {
+    let server = server();
+    team_three(&server);
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+
+    late_membership(&server, id(3, 8));
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "a membership added with the delete is not shipped"
+    );
+    assert_eq!(held_with_deleted(&client, "teams"), [id(2, 1), id(2, 3)]);
+}
+
+/// A team deleted after the opening and then restored supports its org
+/// again: the server follows its support anew, so the membership added
+/// while it was deleted arrives, and the org stays when the team that
+/// first brought it is deleted.
+#[test]
+fn a_synced_join_follows_a_row_restored_after_a_live_delete() {
+    let server = server();
+    team_three(&server);
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    late_membership(&server, id(3, 8));
+    pump(&server, &client);
+
+    block_on(server.restore("teams", id(2, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6), id(3, 8)],
+        "the restored team's support ships"
+    );
+    late_membership(&server, id(3, 9));
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6), id(3, 8), id(3, 9)],
+        "a membership added under the restored team ships"
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::Remote), [id(1, 1)]);
+}
+
 /// A team deleted after its membership reached the client takes its org
 /// out of the result when no live path to the org remains.
 #[test]
