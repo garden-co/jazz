@@ -147,6 +147,14 @@ export type EncryptionReport =
    * Told at most once per space in a round of the runtime's passes.
    */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
+  /** Compaction retained deliveries for this reason, reported once per space and reason. */
+  | { type: "compaction-skipped"; space: ReportSpace; reason: string }
+  /**
+   * Removing the key deliveries a space no longer needs failed or was
+   * refused after this device rotated it, for `reason`. Keys are unaffected;
+   * the next delivery pass tries again unless the server refused.
+   */
+  | { type: "compaction-failed"; space: ReportSpace; reason: string }
   /**
    * Two devices edited encrypted text column `column` of row `id` at once,
    * and merging the edits went past the merge budget, so the later write
@@ -161,6 +169,13 @@ export type EncryptionReport =
    * with the mismatch check on, as in Jazz's tests. Told once per merge.
    */
   | { type: "merge-mismatch"; table: string; id: string; column: string }
+  /**
+   * The merged value a device saved for encrypted text column `column` of
+   * row `id` doesn't decrypt on this device, so it computes the merge from
+   * the earlier versions instead; the row is `merge-pending` until it holds
+   * them.
+   */
+  | { type: "merge-resolution-unreadable"; table: string; id: string; column: string }
   /**
    * The server refused the merged value this device saved for encrypted
    * text column `column` of row `id`, for `reason`, and Jazz won't try that
@@ -186,6 +201,14 @@ export type EncryptionReport =
    * with classical keys, and this client doesn't try again until it restarts.
    */
   | { type: "post-quantum-keys-refused"; reason: string }
+  /**
+   * The core's `encryption.classicalKeys` setting asks this account to move
+   * its key to a post-quantum key, but the app's system policies `version`
+   * doesn't allow that rotation: the app must move to `required` or later
+   * (`jazz-tools migrations create`). Nothing is written, and the account
+   * keeps its classical key until then.
+   */
+  | { type: "post-quantum-rotation-needs-system-policies"; version: number; required: number }
   /**
    * The post-quantum key of `mechanism` that counts for this device or one of
    * this account's recovery roots is not the one it derives. It publishes no
@@ -1134,6 +1157,26 @@ export class Keys {
   async recoverRotation(space: SpaceRef): Promise<number> {
     const done = await this.call<{ delivered: number }>("keysRecoverRotation", { ...space });
     return done.delivered;
+  }
+
+  /**
+   * Deletes the key deliveries of a space's older versions that nobody
+   * needs any more, oldest version first (any member can). The device that
+   * rotates a space already does this after delivering the new key; call it
+   * for spaces that existed before, or whose rotation's author never
+   * finished. Deliveries of the current version, and of a member that holds
+   * nothing newer, are kept. `skipped` lists recipients whose account histories
+   * could not be evaluated and the protocol reason for each. `complete` is false when the call stopped at
+   * its bound and another call can delete more. Needs
+   * `encryption.systemPolicies` 2 in `jazz.app.json`: on 1 it throws,
+   * touching nothing, and Jazz never compacts.
+   */
+  compact(space: SpaceRef): Promise<{
+    deleted: number;
+    complete: boolean;
+    skipped: { accountId: string; reason: string }[];
+  }> {
+    return this.call("keysCompact", { ...space });
   }
 }
 

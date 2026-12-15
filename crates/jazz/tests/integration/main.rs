@@ -58,6 +58,8 @@ mod created_by_wake;
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]
 mod deleted_rows;
+#[path = "../denial_messages.rs"]
+mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
 #[path = "../dynamic_schema_views.rs"]
@@ -71,18 +73,14 @@ mod e2ee_client_hooks;
 mod e2ee_declarations;
 #[path = "../e2ee_system_tables.rs"]
 mod e2ee_system_tables;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_marks.rs"]
 mod e2ee_text_merge_marks;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_resolutions.rs"]
 mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_serializable.rs"]
 mod e2ee_text_merge_serializable;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
 #[path = "../encryption_stage.rs"]
@@ -101,6 +99,8 @@ mod fanout_correlation;
 mod fanout_differential;
 #[path = "../fanout_policy_pins.rs"]
 mod fanout_policy_pins;
+#[path = "../first_release_pins.rs"]
+mod first_release_pins;
 #[path = "../flat_joins.rs"]
 mod flat_joins;
 #[path = "../follow_memo.rs"]
@@ -169,6 +169,8 @@ mod maybe_conflicting;
 mod mirrored_lens_defaults;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
+#[path = "../negated_exists_policies.rs"]
+mod negated_exists_policies;
 #[path = "../nested_exists_outer_row.rs"]
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
@@ -177,6 +179,8 @@ mod nested_relation_reuse;
 mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
 mod order_by_unselected_column;
+#[path = "../ordered_window_through_cut.rs"]
+mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
 #[path = "../pending_commit_reopen.rs"]
@@ -199,6 +203,8 @@ mod pre_sync_writes;
 mod prepared_claim_routing;
 #[path = "../provenance.rs"]
 mod provenance;
+#[path = "../purged_deletions.rs"]
+mod purged_deletions;
 #[path = "../recheck_policies.rs"]
 mod recheck_policies;
 #[path = "../recheck_queries.rs"]
@@ -251,6 +257,8 @@ mod schema_activation;
 mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
+#[path = "../serializable_gather.rs"]
+mod serializable_gather;
 #[path = "../serializable_relay.rs"]
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
@@ -271,6 +279,8 @@ mod session_write_checks;
 mod shard_role;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
+#[path = "../sibling_builds.rs"]
+mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
 #[path = "../snapshots.rs"]
@@ -331,6 +341,8 @@ mod sync_wire_corpus;
 mod sync_write_only;
 #[path = "../system_only_policy_nodes.rs"]
 mod system_only_policy_nodes;
+#[path = "../system_policies.rs"]
+mod system_policies;
 #[path = "../system_table_joins.rs"]
 mod system_table_joins;
 #[path = "../system_table_row_id_joins.rs"]

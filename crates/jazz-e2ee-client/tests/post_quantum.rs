@@ -116,9 +116,23 @@ impl Device {
 /// (`accept` here) from its start, and tells it to every link that
 /// negotiated it.
 fn current_core() -> Db {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    current_core_on(&EncryptionSettings::default())
+}
+
+/// [`current_core`] for an app on `settings`.
+fn current_core_on(settings: &EncryptionSettings) -> Db {
+    let server = secure_authority_with(settings, None);
     server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
     server
+}
+
+/// `settings` on system policies 2, the first version that allows a
+/// `rotate-keys` successor (protocol §2.13).
+fn rotating(settings: EncryptionSettings) -> EncryptionSettings {
+    EncryptionSettings {
+        system_policies: 2,
+        ..settings
+    }
 }
 
 /// Settings whose allow-list has only the classical sealing and signing
@@ -135,6 +149,7 @@ fn classical_only() -> EncryptionSettings {
                 "signature": [mechanism(signature::MECHANISM)],
             }
         })),
+        ..Default::default()
     }
 }
 
@@ -431,14 +446,14 @@ impl Device {
 /// ```
 #[test]
 fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = secure_authority_with(&rotating(EncryptionSettings::default()), None);
     let alice = account(0xb4);
     let laptop = Device::open(
         &server,
         alice,
         Rc::new(MemoryStore::new()),
         1,
-        EncryptionSettings::default(),
+        rotating(EncryptionSettings::default()),
     );
     assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
     assert_eq!(count(&server, "__e2ee_account_successors"), 0);
@@ -462,6 +477,78 @@ fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
     laptop.status(&server, &[]);
     assert_eq!(count(&server, "__e2ee_account_successors"), 1);
     assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+}
+
+/// Contract: on an app on system policies 1, the first release's, whose
+/// rules allow no `rotate-keys` successor, a stricter stage moves nothing:
+/// the client writes no successor, reports once that the app must move to
+/// system policies 2, and keeps the device's post-quantum keys published.
+/// The core refuses nothing, since nothing is sent. On version 2 the same
+/// account moves ([`the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage`]).
+///
+/// ```text
+/// laptop (policies 1) ──bootstrap──► root epoch, X25519 account key
+/// core ──stage: unpublished-only──► laptop: no successor,
+///      report post-quantum-rotation-needs-system-policies (1 → 2)
+/// ```
+#[test]
+fn on_system_policies_1_the_account_reports_that_its_key_cannot_move() {
+    use jazz_e2ee_client::Report;
+
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xb5);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    let reports = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = reports.clone();
+    laptop
+        .client
+        .on_report(move |report| seen.borrow_mut().push(report.clone()));
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
+
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+    pump(&server, &laptop.db);
+    for _ in 0..2 {
+        assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+        laptop.client.flush_reports();
+    }
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
+    assert!(
+        laptop.published(&laptop.id()),
+        "its device keys still count"
+    );
+    let reports = reports.borrow();
+    let needs: Vec<_> = reports
+        .iter()
+        .filter(|report| {
+            matches!(
+                report,
+                Report::PostQuantumRotationNeedsSystemPolicies { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        needs,
+        [&Report::PostQuantumRotationNeedsSystemPolicies {
+            version: 1,
+            required: 2,
+        }],
+        "reported once"
+    );
+    assert!(
+        !reports
+            .iter()
+            .any(|report| matches!(report, Report::PostQuantumKeysRefused { .. })),
+        "{reports:?}"
+    );
 }
 
 /// Contract: a core that predates the stage (its link did not negotiate
@@ -729,10 +816,16 @@ fn under_refuse_a_new_device_account_starts() {
 /// ```
 #[test]
 fn a_key_row_that_does_not_count_does_not_stop_a_device_publishing() {
-    let server = current_core();
+    let server = current_core_on(&rotating(EncryptionSettings::default()));
     let alice = account(0xc7);
     let store = MemoryStore::new();
-    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    let old = Device::open(
+        &server,
+        alice,
+        Rc::new(store.clone()),
+        1,
+        rotating(classical_only()),
+    );
     assert_eq!(old.status(&server, &[]), AccountStatus::Active);
     let id = old.id();
     let row = std::collections::BTreeMap::from([
@@ -765,7 +858,7 @@ fn a_key_row_that_does_not_count_does_not_stop_a_device_publishing() {
         alice,
         Rc::new(store),
         2,
-        EncryptionSettings::default(),
+        rotating(EncryptionSettings::default()),
     );
     assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
     laptop.status(&server, &[]);
@@ -1030,17 +1123,21 @@ fn a_frozen_device_reports_it() {
 /// ```
 #[test]
 fn a_frozen_device_is_rotated_out_and_enrols_again() {
-    let server = current_core();
+    let server = current_core_on(&rotating(EncryptionSettings::default()));
     let alice = account(0xca);
     let open = |store: MemoryStore, node: u8, settings: EncryptionSettings| {
         let device = Device::open(&server, alice, Rc::new(store), node, settings);
         pump(&server, &device.db);
         device
     };
-    let laptop = open(MemoryStore::new(), 1, EncryptionSettings::default());
+    let laptop = open(
+        MemoryStore::new(),
+        1,
+        rotating(EncryptionSettings::default()),
+    );
     assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
     let desk_store = MemoryStore::new();
-    let old_desk = open(desk_store.clone(), 2, classical_only());
+    let old_desk = open(desk_store.clone(), 2, rotating(classical_only()));
     old_desk.status(&server, &[&laptop]);
     approve_device(&server, &laptop, &old_desk);
     assert_eq!(old_desk.status(&server, &[&laptop]), AccountStatus::Active);
@@ -1062,7 +1159,7 @@ fn a_frozen_device_is_rotated_out_and_enrols_again() {
         "the laptop's rotation leaves the frozen desk out"
     );
     // The desk, updated, finds it is no longer active and enrols again.
-    let desk = open(desk_store, 3, EncryptionSettings::default());
+    let desk = open(desk_store, 3, rotating(EncryptionSettings::default()));
     assert_eq!(desk.status(&server, &[&laptop]), AccountStatus::Reenrolled);
     assert_ne!(desk.id(), frozen, "it enrols again as a new device");
 }
@@ -1343,7 +1440,7 @@ fn the_first_user_keeps_writing_after_the_lock(mid_bootstrap: bool) {
     use jazz_e2ee_client::Report;
     use jazz_server::portable::encryption_settings::lock_at_first_row;
 
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = secure_authority_with(&rotating(EncryptionSettings::default()), None);
     assert_eq!(server.encryption_stages(), None, "provisional");
     let alice = account(if mid_bootstrap { 0xd1 } else { 0xd2 });
     let laptop = Device::open(
@@ -1351,7 +1448,7 @@ fn the_first_user_keeps_writing_after_the_lock(mid_bootstrap: bool) {
         alice,
         Rc::new(MemoryStore::new()),
         1,
-        EncryptionSettings::default(),
+        rotating(EncryptionSettings::default()),
     );
     let frozen = Rc::new(std::cell::RefCell::new(Vec::new()));
     let events = frozen.clone();
@@ -1410,7 +1507,7 @@ fn the_first_user_keeps_writing_after_the_lock(mid_bootstrap: bool) {
         alice,
         Rc::new(MemoryStore::new()),
         2,
-        EncryptionSettings::default(),
+        rotating(EncryptionSettings::default()),
     );
     phone.status(&server, &[&laptop]);
     approve_device(&server, &laptop, &phone);
