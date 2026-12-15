@@ -125,8 +125,8 @@ const hits = [
     href: "/docs/schemas/policies",
   },
   {
-    title: "End-to-end encryption",
-    body: "One Rust implementation shared by every client: encrypted cells, key rotation, and recovery across devices.",
+    title: "Post-quantum end-to-end encryption",
+    body: "One Rust implementation in every client, with post-quantum keys by default for new apps, so traffic recorded today can't be decrypted later. Key rotation and recovery across devices included.",
     href: "/docs/e2ee/getting-started",
   },
   {
@@ -154,7 +154,7 @@ const hits = [
 const alsoNew = [
   {
     title: "Edit history",
-    body: "Every past version of a row, one query away",
+    body: "Every past version of a row, one query away, and you choose who can see it",
     href: "/docs/reading/history",
   },
   {
@@ -176,6 +176,16 @@ const alsoNew = [
     title: "The Inspector",
     body: "Browse your data and view it as any user",
     href: "/docs/tooling/inspector",
+  },
+  {
+    title: "Hard delete",
+    body: "Erase a row and every past version of it, for erasure requests",
+    href: "/docs/writing/truncate-and-erase",
+  },
+  {
+    title: "A lighter browser build",
+    body: "About 24% smaller gzipped for local-first apps without encryption",
+    href: "/docs/setup/web-client/local-first-client",
   },
 ];
 
@@ -320,8 +330,9 @@ export default function Wrapped2026Page() {
               className="wrapped-hero-lede max-w-[40em] text-xl leading-relaxed"
             >
               This year Jazz was rebuilt from an empty repository into a relational database that
-              runs in your own cloud: reactive, permissioned, encrypted end to end, and fast on
-              every platform. 3,959 merged pull requests and a beta later, here&apos;s how it went.
+              runs in your own cloud: reactive, permissioned, post-quantum encrypted end to end,
+              and fast on every platform. 3,959 merged pull requests and a beta later, here&apos;s
+              how it went.
             </Text>
           </div>
         </div>
