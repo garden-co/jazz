@@ -27,7 +27,7 @@ describe("reading as of a past time through the native backend", () => {
     const openSession = async () => {
       const session = await startTestJazz({ app, permissions, core: server });
       sessions.push(session);
-      return session.jazz.db;
+      return (await session.jazz.createClient()).db;
     };
     try {
       await deploy({
