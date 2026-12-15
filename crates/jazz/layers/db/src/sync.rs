@@ -6894,7 +6894,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let row_key = follow.watch.row(table, found.id);
             let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
-            if !nested.is_empty() {
+            // A deleted row's support is not walked (below), so it is not
+            // recorded as followed: a restore follows it then.
+            if !nested.is_empty() && !found.deleted {
                 follow.watch.supported(follow.owner, row_key);
             }
             // Not watched yet, so the replica does not hold it current; or
@@ -6915,7 +6917,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if ship {
                 follow.out.push(found.clone());
             }
-            if !nested.is_empty() {
+            // A deleted row supports nothing: its tombstone ships (the
+            // client may hold the row), but the walk stops at it.
+            if !nested.is_empty() && !found.deleted {
                 Box::pin(self.follow_support(nested, found, below, follow)).await?;
             }
         }
@@ -6979,7 +6983,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                     continue;
                 }
-                frontier.extend(self.image_values(&found, reach.parent).await?);
+                // A deleted edge leads nowhere: its tombstone ships, but
+                // its parent joins no frontier.
+                if !found.deleted {
+                    frontier.extend(self.image_values(&found, reach.parent).await?);
+                }
                 let row_key = follow.watch.row(reach.edges, found.id);
                 let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
                 if self
@@ -17566,15 +17574,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                         // A row that joins a watched correlation (a new child)
                         // is watched for whoever watches the correlation.
+                        // A row reached by id (`id = …`, an include) holds
+                        // its support under its own id watch (`keys[0]`): a
+                        // restored one is followed again through it.
                         let row_key = watch.row(table, *row.0.as_bytes());
-                        let joined = watch.share(&keys[1..], row_key);
+                        let joined = watch.share(keys, row_key);
                         // Its own support is followed for each of them, as
                         // the opening follows a found row's, once the
                         // reader may read it: the client never had it. A
                         // deleted row supports nothing.
                         let mut image = None;
                         for owner in joined {
-                            let nested = watch.nested_of(owner, &keys[1..]);
+                            let nested = watch.nested_of(owner, keys);
                             if nested.is_empty() {
                                 continue;
                             }
