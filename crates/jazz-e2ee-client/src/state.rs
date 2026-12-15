@@ -595,6 +595,13 @@ pub(crate) struct KeyState {
     /// Whether the client is online: offline, equality queries compute no
     /// tokens (protocol §4.5).
     pub(crate) online: bool,
+    /// Whether the host has told the client the link's state
+    /// ([`crate::E2eeClient::set_online`]) at least once: only then does
+    /// going offline end a wait for the authority, so only then do the
+    /// delivery pass's reads wait for it (see `Shared::authority_reads`).
+    /// A host that never says keeps them answering from the replica once
+    /// the link is gone.
+    pub(crate) link_reported: bool,
     /// Spaces whose creation by this device was refused while the client
     /// runs (protocol §3.2).
     pub(crate) creation_refused: BTreeSet<SpaceAddress>,
@@ -1295,6 +1302,12 @@ pub(crate) struct Shared {
     /// ([`crate::waiting`]): the session's background pass yields to them
     /// as it does to the reads the runtime settles.
     pub(crate) waiting_reads: std::cell::Cell<usize>,
+    /// The serializable transactions whose ledger reads only the authority
+    /// answers (a delivery pass's batches): what such a read answers is a
+    /// claim about the authority's state, which the replica cannot make
+    /// once the link is gone. Going offline ends their wait instead (see
+    /// [`crate::E2eeClient::while_online`]).
+    pub(crate) authority_reads: RefCell<BTreeSet<jazz::tools::OpenTransactionId>>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1381,6 +1394,7 @@ impl Shared {
             device: Some(device).into(),
             keys: KeyState {
                 online: true,
+                link_reported: false,
                 ..KeyState::default()
             }
             .into(),
@@ -1394,6 +1408,7 @@ impl Shared {
             missing: Default::default(),
             settling: Default::default(),
             waiting_reads: Default::default(),
+            authority_reads: Default::default(),
             settle_backoff: Default::default(),
             offline_waiters: Default::default(),
             next_offline_waiter: Default::default(),

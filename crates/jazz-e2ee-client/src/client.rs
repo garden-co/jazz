@@ -1011,6 +1011,7 @@ impl E2eeClient {
                 .invalidate_rotation_checks(&mut keys);
         }
         keys.online = online;
+        keys.link_reported = true;
         drop(keys);
         if !online {
             for (_, waiter) in self.shared.offline_waiters.take() {
