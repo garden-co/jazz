@@ -1310,6 +1310,7 @@ impl Encryption {
         // loop's work.
         let _turn = match op {
             "keysDeliver"
+            | "membersDelivered"
             | "keysCompact"
             | "retryWrite"
             | "prepareSpace"
@@ -1487,6 +1488,67 @@ impl Encryption {
                         }));
                     }
                 }
+            }
+            // The key deliveries to the accounts member rows of the app's
+            // writes added, once each settled: what a write's wait at the
+            // global tier waits for after its rows reached the authority
+            // (protocol §3.4). The rows' passes are due now, and the loop
+            // runs them; closing the client settles any still pending.
+            "membersDelivered" => {
+                let rows = args
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .ok_or("`rows` is missing")?
+                    .iter()
+                    .map(|row| {
+                        row.as_str()
+                            .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                            .map(|id| jazz::ids::RowUuid::from_bytes(*id.as_bytes()))
+                            .ok_or_else(|| "`rows` must be row IDs".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                // What is left of the app's wait, if it has a limit: past
+                // it, the wait ends unanswered and its rows are left to the
+                // spaces' passes.
+                let limit = match args.get("timeoutMs") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(Duration::from_millis(
+                        value
+                            .as_f64()
+                            .ok_or("`timeoutMs` must be a number")?
+                            .max(0.0) as u64,
+                    )),
+                };
+                client.hurry_member_deliveries(&rows);
+                (self.wake)();
+                let waiting = Box::pin(client.member_deliveries(&rows));
+                let outcomes = match limit {
+                    None => waiting.await,
+                    Some(limit) => match self.within(waiting, limit).await {
+                        Some(outcomes) => outcomes,
+                        None => return Ok(json!({ "timedOut": true })),
+                    },
+                };
+                json!({
+                    "members": outcomes
+                        .into_iter()
+                        .map(|(row, outcome)| {
+                            let id = uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
+                            match outcome {
+                                Some(crate::MemberDelivery::Pending(reason)) => {
+                                    json!({ "id": id, "status": "pending", "reason": reason })
+                                }
+                                Some(crate::MemberDelivery::Delivered) => {
+                                    json!({ "id": id, "status": "delivered" })
+                                }
+                                Some(crate::MemberDelivery::NothingToDeliverYet) => {
+                                    json!({ "id": id, "status": "nothing-to-deliver-yet" })
+                                }
+                                None => json!({ "id": id, "status": "none" }),
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                })
             }
             "retryWrite" => {
                 let space = SpaceAddress {

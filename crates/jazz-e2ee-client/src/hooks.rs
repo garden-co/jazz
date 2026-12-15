@@ -401,19 +401,26 @@ impl E2eeHooks for Hooks {
                 (write.cells.get("scopeId"), write.cells.get("identifier"))
         {
             let bound = self.shared.member_queue_bound();
-            let mut changes = self.shared.member_changes.borrow_mut();
-            push_bounded(
-                &mut changes,
-                (
+            let space = SpaceAddress {
+                scope_id: scope.to_string(),
+                identifier: id.to_string(),
+            };
+            // An added account: whoever waits for the write at the global
+            // tier waits for its key delivery too.
+            if matches!(write.kind, WriteKind::Insert | WriteKind::Upsert)
+                && let Some(Value::Uuid(account)) = write.cells.get("accountId")
+            {
+                self.shared.added_members.borrow_mut().add(
                     write.row,
-                    SpaceAddress {
-                        scope_id: scope.to_string(),
-                        identifier: id.to_string(),
+                    crate::state::AddedMember {
+                        space: space.clone(),
+                        account: account.to_string(),
                     },
-                    self.shared.now(),
-                ),
-                bound,
-            );
+                    bound,
+                );
+            }
+            let mut changes = self.shared.member_changes.borrow_mut();
+            push_bounded(&mut changes, (write.row, space, self.shared.now()), bound);
         }
         // A member row this client deletes, a removal: the space is served
         // before the next encrypted write, so the pass sets the

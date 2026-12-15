@@ -27,6 +27,7 @@ import type { ColumnDescriptor, WasmSchema, WasmRow, StorageDriver } from "../dr
 import type { RuntimeSourcesConfig, Session } from "./context.js";
 import {
   SerializableWriteHandle,
+  setAfterGlobalWait,
   EmptyTransactionWriteResult,
   SerializableWriteResult,
   WriteResult,
@@ -153,6 +154,8 @@ import {
   encryptionForDb,
   memberInsert,
   notDeclaredEncryption,
+  keyDeliveriesOf,
+  waitForKeyDeliveries,
   type AddMemberArgs,
   type Encryption,
   type MemberAddress,
@@ -1807,7 +1810,9 @@ export async function runInTransaction<TResult, TKind extends TransactionKind>(
     }
     throw error;
   });
-  return createTransactionWriteResult(transaction, resolvedValue, txId, resultClient());
+  return transaction.withMemberDeliveries(
+    createTransactionWriteResult(transaction, resolvedValue, txId, resultClient()),
+  );
 }
 
 /**
@@ -1832,6 +1837,21 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
 
   private openingPrerequisite?: TransactionAdmission;
   private encryptionSchema: WasmSchema | null = null;
+  /** The member rows `encryption.members.add` wrote in this transaction. */
+  private readonly addedMembers: MemberRow[] = [];
+  /** @internal The runtime call that answers for the added members' key deliveries, if this database has one. */
+  memberDeliveries?: () => ReturnType<typeof keyDeliveriesOf>;
+
+  /** @internal Make a wait at the global tier on `handle` also wait for the added members' key deliveries. */
+  withMemberDeliveries<T extends WriteHandle<unknown, unknown>>(handle: T): T {
+    const rows = this.addedMembers;
+    if (rows.length === 0) return handle;
+    const delivered = this.memberDeliveries?.();
+    if (!delivered) return handle;
+    return setAfterGlobalWait(handle, (timeoutMs) =>
+      waitForKeyDeliveries(delivered, rows, timeoutMs),
+    );
+  }
   private memberAddRefusal?: Error;
 
   readonly encryption = {
@@ -1861,7 +1881,11 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
         );
         const existing = await this.one(table.where(row));
         if (existing) return existing;
-        return this.insert<MemberRow, MemberAddress>(table, row);
+        const added = await this.insert<MemberRow, MemberAddress>(table, row);
+        // The transaction's wait at the global tier also covers this
+        // member's key delivery.
+        this.addedMembers.push(added);
+        return added;
       },
     },
   };
@@ -1984,9 +2008,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     txId.then(finishCommit, finishCommit);
     if (this.kind === "serializable") {
-      return new SerializableWriteHandle(txId, ownerClient) as TransactionCommitHandle<TKind>;
+      return this.withMemberDeliveries(
+        new SerializableWriteHandle(txId, ownerClient),
+      ) as TransactionCommitHandle<TKind>;
     }
-    return new WriteHandle(txId, ownerClient) as TransactionCommitHandle<TKind>;
+    return this.withMemberDeliveries(
+      new WriteHandle(txId, ownerClient),
+    ) as TransactionCommitHandle<TKind>;
   }
 
   /**
@@ -4455,7 +4483,7 @@ export class Db {
         "Cannot begin a serializable transaction before the JazzClient has been created. Run a query or mutation first.",
       );
     }
-    return Transaction.createWithAdmission(
+    const transaction = Transaction.createWithAdmission(
       kind,
       (schema) => this.getClient(schema),
       context,
@@ -4463,6 +4491,16 @@ export class Db {
       prerequisite,
       this.clientSchema,
     );
+    // Members a transaction adds: its wait at the global tier also covers
+    // their key deliveries, through this database's encryption runtime.
+    transaction.memberDeliveries = () => {
+      try {
+        return keyDeliveriesOf(this.encryption);
+      } catch {
+        return undefined;
+      }
+    };
+    return transaction;
   }
 
   /**
