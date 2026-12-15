@@ -7664,6 +7664,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.changed
             .borrow_mut()
             .push((table.to_owned(), row, key.to_vec()));
+        #[cfg(any(test, feature = "testing"))]
+        if self.fail_after_withhold.take() {
+            return Err(Error::new(
+                crate::options::ErrorCode::Storage,
+                "injected failure after a withheld marker",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The withheld markers' tables and position column as the file holds
+    /// them, after a scope that may have written them rolled back: what
+    /// this connection noted while writing them may be gone, and reads
+    /// would name a table or column the file no longer has.
+    pub(crate) async fn reload_withheld(&self) -> Result<(), Error> {
+        let (tables, positioned) = open_withheld(&self.conn).await?;
+        *self.withheld.borrow_mut() = Rc::new(tables);
+        self.withheld_positioned.set(positioned);
         Ok(())
     }
 
@@ -13233,6 +13251,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.abort_in_seq_cover.set(true);
     }
 
+    /// Fail the next withheld marker's write once it has written (its
+    /// table, column and row), so the tick applying it rolls back.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_after_next_withhold_for_test(&self) {
+        self.inner.fail_after_withhold.set(true);
+    }
+
     /// One-shot read records, answer slots, and queued one-shot requests.
     #[cfg(any(test, feature = "testing"))]
     pub fn pending_once_state_for_test(&self) -> (usize, usize, usize) {
@@ -13653,8 +13679,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Not covered here (`Store::cover_commit_seq`): a replica ticks
         // when it only reads, and must leave its file as it was.
         let conn = self.inner.without_overlay().conn.clone();
-        conn.db_scope("sync_tick", async || self.client_apply().await)
-            .await?;
+        let applied = conn
+            .db_scope("sync_tick", async || self.client_apply().await)
+            .await;
+        if applied.is_err() {
+            // The tick's markers (their table, position column and rows)
+            // rolled back with it.
+            let _ = self.inner.without_overlay().reload_withheld().await;
+        }
+        applied?;
         // What this tick's position (`ConnectionSettled`) or link now
         // covers of the sessions' held Global fates goes out with it.
         self.inner.without_overlay().release_held_fates();

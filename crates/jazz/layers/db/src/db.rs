@@ -2459,6 +2459,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
+                fail_after_withhold: Cell::default(),
                 seq_uncovered: Cell::new(seq_uncovered),
                 creator_missing: RefCell::default(),
                 creator_armed: Cell::new(false),
@@ -13111,6 +13113,10 @@ struct Store<
     /// and before its scope commits (see `Db::abort_in_seq_cover_for_test`).
     #[cfg(any(test, feature = "testing"))]
     abort_in_seq_cover: Cell<bool>,
+    /// Fail the next withheld marker's write after it wrote, so the scope
+    /// around it rolls back (see `Db::fail_after_next_withhold_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fail_after_withhold: Cell<bool>,
     /// Whether some table may lack the commit seq row's triggers: the open
     /// scanned it, and the next write scope covers it
     /// ([`Store::cover_commit_seq`]).

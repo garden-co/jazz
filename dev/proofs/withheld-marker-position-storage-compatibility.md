@@ -47,10 +47,12 @@ a position:
   (`ALTER TABLE _jazz_withheld ADD COLUMN at INTEGER`) in that write's own
   transaction, then records `at`. Existing markers keep `at IS NULL`.
 
-The store remembers whether the column exists in memory, as it remembers
-which tables have markers. If the transaction that adds the column rolls back,
-that memory stays set until the store reopens, as it does for a
-`_jazz_withheld` table created in a rolled-back write.
+The store remembers in memory whether the column exists, as it remembers
+which tables have markers. Markers are written only while a sync tick applies
+what it received, inside the tick's scope. When that scope rolls back, the
+store reads both facts from the file again (`Store::reload_withheld`), so it
+never names a table or column the rollback removed. The next `CurrentHidden`
+adds the column again.
 
 Receipts:
 
@@ -61,6 +63,10 @@ Receipts:
 - `history_permissions::a_store_from_before_marker_positions_keeps_its_markers`:
   a store whose table lost `at` reopens without gaining it and still skips the
   marked row. The next `CurrentHidden` adds the column and records a position.
+- `history_permissions::a_rolled_back_tick_takes_the_position_column_with_it`:
+  a tick that adds the column and then fails takes the column with it. History
+  reads of the marked table still work, and the next `CurrentHidden` adds the
+  column again.
 
 The pinned format-1 corpora are not re-pinned. They are frozen since alpha.60,
 and they are the old form this path upgrades from.
