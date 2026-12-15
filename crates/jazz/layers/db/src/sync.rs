@@ -3897,6 +3897,9 @@ struct Watches {
     /// followed with: a written row that joins the correlation later has
     /// its own support followed with it ([`Watches::share`]).
     nested: HashMap<u64, HashMap<u64, Vec<Rc<Vec<Support>>>>>,
+    /// Per owner, the row watches whose support it followed: a held row
+    /// the reader could not read when it joined is followed once it can.
+    supported: HashMap<u64, HashSet<u64>>,
 }
 
 impl Drop for Watches {
@@ -4091,8 +4094,8 @@ impl Watches {
         (fresh, new)
     }
 
-    /// Hold `key` for every owner that holds one of `matched`.
-    /// Returns the owners that did not hold `key` yet.
+    /// Hold `key` for every owner that holds one of `matched`, and return
+    /// those whose support of row watch `key` is not followed yet.
     fn share(&mut self, matched: &[u64], key: u64) -> Vec<u64> {
         let owners: Vec<u64> = self
             .by_owner
@@ -4100,10 +4103,23 @@ impl Watches {
             .filter(|(_, keys)| matched.iter().any(|k| keys.contains(k)))
             .map(|(owner, _)| *owner)
             .collect();
+        for &owner in &owners {
+            self.hold(owner, key);
+        }
         owners
             .into_iter()
-            .filter(|&owner| self.hold(owner, key).1)
+            .filter(|owner| {
+                !self
+                    .supported
+                    .get(owner)
+                    .is_some_and(|rows| rows.contains(&key))
+            })
             .collect()
+    }
+
+    /// Record that `owner` followed the support of row watch `key`.
+    fn supported(&mut self, owner: u64, key: u64) {
+        self.supported.entry(owner).or_default().insert(key);
     }
 
     /// Record that `owner` followed correlation `key` with `nested`.
@@ -4142,6 +4158,9 @@ impl Watches {
         if let Some(nested) = self.nested.get_mut(&owner) {
             nested.remove(&key);
         }
+        if let Some(rows) = self.supported.get_mut(&owner) {
+            rows.remove(&key);
+        }
         if self
             .by_owner
             .get_mut(&owner)
@@ -4156,6 +4175,7 @@ impl Watches {
     /// was told along with the read.
     fn release(&mut self, owner: u64) {
         self.nested.remove(&owner);
+        self.supported.remove(&owner);
         self.opened.remove(&owner);
         self.opening.remove(&owner);
         self.changes.remove(&owner);
@@ -4166,6 +4186,12 @@ impl Watches {
 
     /// An evicted row: the replica holds no copy, so nobody watches it.
     fn forget(&mut self, key: u64) {
+        for nested in self.nested.values_mut() {
+            nested.remove(&key);
+        }
+        for rows in self.supported.values_mut() {
+            rows.remove(&key);
+        }
         if self.holders.remove(&key).is_some() {
             let owners: Vec<u64> = self
                 .by_owner
@@ -6356,6 +6382,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let row_key = follow.watch.row(table, found.id);
             let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
+            if !nested.is_empty() {
+                follow.watch.supported(follow.owner, row_key);
+            }
             // Not watched yet, so the replica does not hold it current; or
             // a new correlation's row.
             let ship = self
@@ -16428,8 +16457,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         let row_key = watch.row(table, *row.0.as_bytes());
                         let joined = watch.share(&keys[1..], row_key);
                         // Its own support is followed for each of them, as
-                        // the opening follows a found row's: the client
-                        // never had it. A deleted row supports nothing.
+                        // the opening follows a found row's, once the
+                        // reader may read it: the client never had it. A
+                        // deleted row supports nothing.
                         let mut image = None;
                         for owner in joined {
                             let nested = watch.nested_of(owner, &keys[1..]);
@@ -16470,6 +16500,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     .follow_support(&support, found, None, &mut follow)
                                     .await?;
                             }
+                            watch.supported(owner, row_key);
                         }
                     }
                 }
