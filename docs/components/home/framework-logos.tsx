@@ -16,7 +16,7 @@ type Logo = { label: string; href: string } & (
 );
 
 // Monochrome marks, drawn in the text colour: most from Simple Icons (CC0); the
-// Rust, Swift, Kotlin, Go and NitroUI marks from their projects' brand assets.
+// Rust, Swift, Kotlin, Go, NitroUI and Rivet marks from their projects' brand assets.
 const frameworks: Logo[] = [
   {
     label: "React",
@@ -112,6 +112,16 @@ const frameworks: Logo[] = [
     label: "Cloudflare Workers",
     href: "/docs/setup/deployment/own-server",
     path: siCloudflareworkers.path,
+  },
+  {
+    label: "Rivet",
+    href: "/docs/setup/deployment/rivet",
+    viewBox: "14 14 100 100",
+    paths: [
+      // Rivet's mark from rivet.dev: the rounded-square outline as a filled ring, then the R.
+      "M44 14H84A30 30 0 0 1 114 44V84A30 30 0 0 1 84 114H44A30 30 0 0 1 14 84V44A30 30 0 0 1 44 14ZM44.0 22.5A21.5 21.5 0 0 0 22.5 44.0V84.0A21.5 21.5 0 0 0 44.0 105.5H84.0A21.5 21.5 0 0 0 105.5 84.0V44.0A21.5 21.5 0 0 0 84.0 22.5Z",
+      "M57.694 43.098c0-.622-.505-1.126-1.127-1.126h-8.444a5.114 5.114 0 0 0-5.112 5.111v33.824a5.114 5.114 0 0 0 5.112 5.112h8.444c.622 0 1.127-.505 1.127-1.127V43.098Zm24.424 27.869c-1.238-2.222-4.047-4.026-6.27-4.026H62.923c-.684 0-.93.555-.549 1.239l7.703 13.822c1.239 2.223 4.048 4.026 6.27 4.026h12.927c.683 0 .93-.555.548-1.239l-7.703-13.822Zm.538-18.718c0-5.672-4.605-10.277-10.277-10.277H63.31a1.21 1.21 0 0 0-1.209 1.209v18.137c0 .667.542 1.209 1.21 1.209h9.068c5.672 0 10.277-4.605 10.277-10.278Z",
+    ],
   },
 ];
 
