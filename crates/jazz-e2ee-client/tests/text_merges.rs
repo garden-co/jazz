@@ -1465,7 +1465,7 @@ impl Net {
 /// What a read through the binding answered for `row`'s body: `Err` with
 /// the code when it left the row out, `Ok(None)` when it has no such row.
 fn body_of(
-    (bytes, unreadable): (Vec<u8>, Vec<jazz::db::UnreadableRow>),
+    (bytes, unreadable, _): (Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>),
     row: RowUuid,
 ) -> Result<Option<Value>, &'static str> {
     if let Some(left) = unreadable.iter().find(|u| u.id == row) {

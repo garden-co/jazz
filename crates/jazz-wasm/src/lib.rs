@@ -814,6 +814,8 @@ pub struct WasmPendingNativeRead {
     done: RefCell<Option<Vec<u8>>>,
     /// The rows the read left out, as JSON, once it is done.
     unreadable: Rc<RefCell<Option<String>>>,
+    /// The position a read of the past was answered at, once it is done.
+    answered: Rc<std::cell::Cell<Option<u64>>>,
 }
 
 impl WasmPendingNativeRead {
@@ -822,6 +824,7 @@ impl WasmPendingNativeRead {
             future: Rc::new(RefCell::new(Some(future))),
             done: RefCell::default(),
             unreadable: Rc::default(),
+            answered: Rc::default(),
         }
     }
 
@@ -862,6 +865,13 @@ impl WasmPendingNativeRead {
     /// when it left none out.
     pub fn unreadable(&self) -> Option<String> {
         self.unreadable.borrow().clone()
+    }
+
+    /// Once a read with `as_of_ms` is done: the authority position it was
+    /// answered at (a hybrid-clock timestamp); `null` for other reads.
+    #[wasm_bindgen(js_name = answeredAt)]
+    pub fn answered_at(&self) -> Option<f64> {
+        self.answered.get().map(|at| at as f64)
     }
 }
 
@@ -2384,17 +2394,23 @@ fn wasm_read_or_pending(future: WasmReadFuture) -> Result<JsValue, JsValue> {
 /// such a read is answered as a [`WasmPendingNativeRead`] even when done at
 /// once, so the rows reach JS with it.
 fn wasm_reporting_read_or_pending(
-    future: binding_host::HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>)>,
+    future: binding_host::HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>)>,
 ) -> Result<JsValue, JsValue> {
     let unreadable = Rc::<RefCell<Option<String>>>::default();
-    let future = binding_host::reporting_read(future, Rc::clone(&unreadable));
+    let answered = Rc::<std::cell::Cell<Option<u64>>>::default();
+    let future = binding_host::reporting_read(future, Rc::clone(&unreadable), Rc::clone(&answered));
     let future = Box::pin(async move { future.await.map_err(host_error) });
     let pending = WasmPendingNativeRead {
         unreadable,
+        answered,
         ..WasmPendingNativeRead::new(future)
     };
     match pending.poll_once()? {
-        Some(bytes) if pending.unreadable.borrow().is_none() => bytes_to_js(bytes),
+        Some(bytes)
+            if pending.unreadable.borrow().is_none() && pending.answered.get().is_none() =>
+        {
+            bytes_to_js(bytes)
+        }
         Some(bytes) => {
             *pending.done.borrow_mut() = Some(bytes);
             Ok(pending.into())

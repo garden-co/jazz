@@ -151,6 +151,12 @@ network blocks WebSockets: a stream's requests all have to reach the instance th
 a Worker's requests don't. The object is awake, and billed, while a stream is open, and isn't
 otherwise.
 
+## Reads of the past
+
+A [read of the past](/docs/reading/time-travel#cost) (`db.allAsOf()`) reads every row changed
+since that time in each table it touches, and Durable Objects bill per row read: reads far back
+on a busy table cost close to a full scan.
+
 ## What a Durable Object core doesn't do yet
 
 - **Transactions run in your backend**, as with every core: the core never holds one open between

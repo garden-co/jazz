@@ -831,7 +831,7 @@ fn a_read_names_the_rows_it_left_out_only_when_it_left_some_out() {
     use crate::relay::rows_response;
     use jazz::db::UnreadableRow;
     assert_eq!(
-        rows_response(vec![9, 8], &[]),
+        rows_response(vec![9, 8], &[], None),
         ForegroundDbCommandResponse::Rows { rows: vec![9, 8] }
     );
     let left_out = UnreadableRow {
@@ -843,7 +843,7 @@ fn a_read_names_the_rows_it_left_out_only_when_it_left_some_out() {
     let ForegroundDbCommandResponse::ReportedRows {
         rows,
         unreadable_json,
-    } = rows_response(vec![9, 8], std::slice::from_ref(&left_out))
+    } = rows_response(vec![9, 8], std::slice::from_ref(&left_out), None)
     else {
         panic!("a read that left a row out reports it");
     };
@@ -856,6 +856,26 @@ fn a_read_names_the_rows_it_left_out_only_when_it_left_some_out() {
             "column": "body",
             "code": "key-unavailable",
         }])
+    );
+}
+
+/// A read as of a past time names the position it was answered at,
+/// ahead of its rows: tag 40, the position, the rows, the rows left out.
+#[test]
+fn a_read_of_the_past_names_the_position_it_was_answered_at() {
+    use crate::relay::rows_response;
+    let response = rows_response(vec![9, 8], &[], Some(300));
+    assert_eq!(
+        response,
+        ForegroundDbCommandResponse::PastRows {
+            answered_at: 300,
+            rows: vec![9, 8],
+            unreadable_json: "[]".to_owned(),
+        }
+    );
+    assert_eq!(
+        postcard::to_allocvec(&response).unwrap(),
+        vec![40, 0xac, 0x02, 2, 9, 8, 2, b'[', b']']
     );
 }
 

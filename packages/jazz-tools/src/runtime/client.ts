@@ -613,6 +613,8 @@ export type InternalQueryExecutionOptions = Omit<QueryExecutionOptions, "tier"> 
   splices?: readonly string[];
   /** A subscription's backlog limit, in changed rows (see `QueryOptions.backlogRows`). */
   backlogRows?: number;
+  /** A one-shot read of the database as it was at this time, in Unix ms (see `QueryOptions.asOf`). */
+  asOfMs?: number;
 };
 
 export interface ResolvedQueryExecutionOptions {
@@ -623,6 +625,7 @@ export interface ResolvedQueryExecutionOptions {
   branch?: BranchView;
   splices?: readonly string[];
   backlogRows?: number;
+  asOfMs?: number;
 }
 
 type ResolvedInternalQueryExecutionOptions = ResolvedQueryExecutionOptions & {
@@ -796,8 +799,12 @@ export function resolveEffectiveQueryExecutionOptions(
   options?: InternalQueryExecutionOptions,
 ): ResolvedQueryExecutionOptions {
   const clientRuntime = isBrowserRuntime() || isReactNativeRuntime();
+  // A read of the past is the server's: it reads Remote unless told otherwise.
   const tier =
-    options?.tier ?? (context.serverUrl && !clientRuntime ? ReadTier.Remote : ReadTier.LocalFirst);
+    options?.tier ??
+    (options?.asOfMs !== undefined || (context.serverUrl && !clientRuntime)
+      ? ReadTier.Remote
+      : ReadTier.LocalFirst);
   if (tier !== "local-only") rejectRemovedReadTier(tier);
   // A client read that names no tier is local first, but its first load
   // waits briefly for the server so it does not show a stale or empty cache.
@@ -818,6 +825,7 @@ export function resolveEffectiveQueryExecutionOptions(
     branch: options?.branch,
     ...(options?.splices?.length ? { splices: options.splices } : {}),
     ...(options?.backlogRows !== undefined ? { backlogRows: options.backlogRows } : {}),
+    ...(options?.asOfMs !== undefined ? { asOfMs: options.asOfMs } : {}),
   };
 }
 
@@ -851,6 +859,7 @@ function encodeQueryExecutionOptions(
     transaction_id?: string;
     splices?: readonly string[];
     backlog_rows?: number;
+    as_of_ms?: number;
     read_view?: {
       source: {
         BranchView: {
@@ -882,13 +891,15 @@ function encodeQueryExecutionOptions(
 
   if (options.splices?.length) payload.splices = options.splices;
   if (options.backlogRows !== undefined) payload.backlog_rows = options.backlogRows;
+  if (options.asOfMs !== undefined) payload.as_of_ms = options.asOfMs;
 
   if (
     !payload.transaction_id &&
     !payload.first_load_remote_wait_ms &&
     !payload.read_view &&
     !payload.splices &&
-    payload.backlog_rows === undefined
+    payload.backlog_rows === undefined &&
+    payload.as_of_ms === undefined
   ) {
     return undefined;
   }
