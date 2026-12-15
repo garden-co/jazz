@@ -388,11 +388,12 @@ export class Encryption {
     this.recovery = new Recovery(call, options, this.assertOpen);
     this.keys = new Keys(call);
     this.members = new Members((space) => call("spaceRow", { ...space }));
-    keyDeliveries.set(this, (rows, timeoutMs) =>
-      call<MembersDelivered>(
-        "membersDelivered",
-        timeoutMs === undefined ? { rows } : { rows, timeoutMs },
-      ),
+    keyDeliveries.set(this, (rows, timeoutMs, tx) =>
+      call<MembersDelivered>("membersDelivered", {
+        rows,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(tx === undefined ? {} : { tx }),
+      }),
     );
     this.stopStateChanges = options.stateChanges?.(() => this.stateChanged());
   }
@@ -1052,11 +1053,17 @@ type MembersDelivered =
         id: string;
         status: "delivered" | "nothing-to-deliver-yet" | "pending" | "none";
         reason?: string;
+        /** For a row whose write created its space's key: each member left to later. */
+        pending?: PendingKeyDelivery[];
       }>;
     }
   | { timedOut: true };
 
-type KeyDeliveries = (rows: string[], timeoutMs: number | undefined) => Promise<MembersDelivered>;
+type KeyDeliveries = (
+  rows: string[],
+  timeoutMs: number | undefined,
+  tx?: string,
+) => Promise<MembersDelivered>;
 
 /** The runtime call that answers how the key deliveries to added members settled, by handle. */
 const keyDeliveries = new WeakMap<object, KeyDeliveries>();
@@ -1070,27 +1077,64 @@ export function keyDeliveriesOf(encryption: object): KeyDeliveries | undefined {
   return keyDeliveries.get(encryption);
 }
 
-/** @internal Waits for the key deliveries to the accounts `rows` added; rejects with {@link KeyDeliveryPendingError} for those left to later. */
+/**
+ * @internal Waits for the key deliveries to the accounts `rows` added, and,
+ * for each of `written` (rows of encrypted writes, in transaction `tx`)
+ * whose write in `tx` created its space's key, to the space's members;
+ * rejects with {@link KeyDeliveryPendingError} for those left to later. A
+ * written row whose write created no key has nothing to wait for, and nor
+ * does one without `tx`.
+ */
 export async function waitForKeyDeliveries(
   delivered: KeyDeliveries,
   rows: MemberRow[],
   timeoutMs: number | undefined,
+  written: string[] = [],
+  tx?: string,
 ): Promise<void> {
-  if (rows.length === 0) return;
-  // Nothing is left of the wait: it timed out, whatever the runtime would answer.
-  if (timeoutMs !== undefined && timeoutMs <= 0)
-    throw new WriteWaitTimeoutError("global", timeoutMs);
-  const answer = await delivered(
-    rows.map((row) => row.id),
-    timeoutMs,
-  );
+  if (rows.length === 0 && written.length === 0) return;
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    // Nothing is left of a wait for added members: it timed out, whatever
+    // the runtime would answer.
+    if (rows.length > 0) throw new WriteWaitTimeoutError("global", timeoutMs);
+    // A written row only waits if its write created its space's key: the
+    // runtime answers at once for one that didn't.
+    timeoutMs = 0;
+  }
+  const ids = [...new Set([...rows.map((row) => row.id), ...written])];
+  let answer: Awaited<ReturnType<KeyDeliveries>>;
+  try {
+    answer = await (tx === undefined || written.length === 0
+      ? delivered(ids, timeoutMs)
+      : delivered(ids, timeoutMs, tx));
+  } catch (error) {
+    // A wait for written rows alone resolved at the global tier before it
+    // asked the runtime: an encryption handle closed since keeps that.
+    if (rows.length === 0 && error instanceof EncryptionError && error.code === "closed") return;
+    throw error;
+  }
   // The runtime ends the wait at the limit, and stops waiting for its rows.
   if ("timedOut" in answer) throw new WriteWaitTimeoutError("global", timeoutMs ?? 0);
   const byId = new Map(rows.map((row) => [row.id, row]));
   const pending = answer.members
     .filter((member) => member.status === "pending")
-    .map((member) => ({ row: byId.get(member.id)!, reason: member.reason ?? "unknown" }));
+    .flatMap(
+      (member) =>
+        member.pending ??
+        (byId.has(member.id)
+          ? [{ row: byId.get(member.id)!, reason: member.reason ?? "unknown" }]
+          : []),
+    );
   if (pending.length > 0) throw new KeyDeliveryPendingError(pending);
+}
+
+/** @internal Whether `table` of `schema` has encrypted columns (its writes may create its space's key). */
+export function encryptedTable(schema: WasmSchema, table: string): boolean {
+  const compiled = boundApp(schema)?.schema;
+  const entries = compiled?.encryption?.versions?.[compiled.current] as
+    | Record<string, unknown>
+    | undefined;
+  return entries !== undefined && Object.hasOwn(entries, table);
 }
 type MemberTable = TableMeta<"__e2ee_members", MemberRow, MemberAddress, Partial<MemberAddress>>;
 type MemberSpace = [space: SpaceRef] | [table: EncryptionSpaceTable, id: string];

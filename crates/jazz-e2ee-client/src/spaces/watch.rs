@@ -208,7 +208,7 @@ fn own_deliveries_query(
     }
 }
 
-async fn local_members(
+pub(crate) async fn local_members(
     db: &Db,
     space: &SpaceAddress,
 ) -> Result<Vec<jazz::db::CurrentRow>, ClientError> {
