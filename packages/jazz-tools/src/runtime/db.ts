@@ -1953,7 +1953,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
           },
           args,
         );
-        const existing = await this.one(table.where(row));
+        // Read locally whatever the default tier, as `Members.add` does.
+        const existing = await this.one(table.where(row), { tier: "local-first" });
         if (existing) return existing;
         const added = await this.insert<MemberRow, MemberAddress>(table, row);
         // The transaction's wait at the global tier also covers this

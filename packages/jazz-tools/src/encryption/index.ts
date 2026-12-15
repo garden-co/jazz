@@ -1378,7 +1378,10 @@ export class Members {
     const [table, row] = memberInsert(schema, (schema) => db.runtimeForEncryption(schema), args);
     return new MemberWrite(
       (async () => {
-        const existing = await db.one(table.where(row));
+        // The check reads this client's local data, whatever the client's
+        // default read tier: a remote read (Node's default) fails offline,
+        // and the add would be lost before it was written.
+        const existing = await db.one(table.where(row), { tier: "local-first" });
         if (existing) return { row: existing };
         const write = db.insert<MemberRow, MemberAddress>(table, row);
         // The global tier also covers the new member's key delivery.

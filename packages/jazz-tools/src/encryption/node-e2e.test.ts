@@ -31,6 +31,7 @@ import {
   EncryptionError,
   EncryptionNotDeclaredError,
   EncryptionStoreRequiredError,
+  KeyDeliveryPendingError,
   memoryPrivateStore,
   unreadableRows,
   type PrivateStore,
@@ -1922,3 +1923,105 @@ it("an explicit delivery settles with offline failures when the link drops", asy
   await expect.poll(() => link.refused, { timeout: 10_000 }).toBeGreaterThan(0);
   link.restore();
 }, 90_000);
+
+/**
+ * Alice's link has dropped, and her client has reported it offline, when she
+ * adds Bob to a space that already has a key. On Node a read that names no
+ * tier is a remote read, and a remote read fails offline. The add's check for
+ * an existing membership reads this client's local data, so the add applies
+ * locally as it does in the browser. Its global wait settles as an offline
+ * add's does: it resolves once the link is back, or rejects with
+ * `KeyDeliveryPendingError`. Bob's row and key reach the server with the
+ * link, and Bob reads the space.
+ */
+async function addsWhileTheLinkIsDown(
+  add: (
+    alice: Device,
+    id: string,
+    bob: Device,
+  ) => Promise<{ id: string; global: Promise<unknown> }>,
+) {
+  const step = stepsWithin(100_000);
+  const host = await step("serve", serve(undefined, permissions, "memory"));
+  const link = await cuttableLink(host.port);
+  const alice = await step("open alice", device({ ...host, serverUrl: link.serverUrl }));
+  const bob = await step("open bob", device(host));
+  const project = await step(
+    "create the space",
+    alice.db
+      .insert(app.projects, { name: "plans", ownerId: alice.account })
+      .wait({ tier: "global" }),
+  );
+  // This write creates the space's key.
+  await step(
+    "write a task",
+    alice.db.insert(app.tasks, { projectId: project.id, title: "first" }).wait({ tier: "global" }),
+  );
+
+  link.cut();
+  await step(
+    "alice is offline",
+    expect.poll(() => alice.db.getSyncStatus().link.state, { timeout: 30_000 }).toBe("offline"),
+  );
+  const added = await step("add bob offline", add(alice, project.id, bob));
+  const global = added.global.then(
+    () => "added",
+    (error: unknown) => error,
+  );
+  const filter = await alice.db.encryption.members.where(
+    { table: "projects", id: project.id },
+    bob.account,
+  );
+  // Recorded on Alice's device while offline.
+  const local = await alice.db.all(app.__e2ee_members.where(filter), { tier: "local-first" });
+  expect(local.map((row) => row.id)).toEqual([added.id]);
+
+  link.restore();
+  const settled = await step("the global wait", global);
+  if (settled !== "added") expect(settled).toBeInstanceOf(KeyDeliveryPendingError);
+  await step(
+    "bob's row reaches the server",
+    until(async () => {
+      const rows = await host.db.all(app.__e2ee_members.where(filter), { tier: "remote" });
+      return rows.length > 0 ? rows : undefined;
+    }, "bob's member row on the server"),
+  );
+  expect(
+    (await alice.db.encryption.members.list(app.projects, project.id))
+      .map((row) => row.accountId)
+      .sort(),
+  ).toEqual([alice.account, bob.account].sort());
+  // Bob reads the encrypted task: his key was delivered.
+  await step(
+    "bob reads the space",
+    until(async () => {
+      const rows = await bob.db.all(app.tasks.where({ projectId: project.id }), {
+        tier: "remote",
+      });
+      return rows.length > 0 && unreadableRows(rows).length === 0 ? rows : undefined;
+    }, "bob's read of the space"),
+  );
+}
+
+it("adds a member to a space while the link is down", async () => {
+  await addsWhileTheLinkIsDown(async (alice, id, bob) => {
+    const write = alice.db.encryption.members.add(app.projects, id, bob.account);
+    const global = write.wait({ tier: "global" });
+    global.catch(() => undefined);
+    const row = await write.wait({ tier: "local" });
+    return { id: row.id, global };
+  });
+}, 150_000);
+
+it("adds a member in a transaction while the link is down", async () => {
+  await addsWhileTheLinkIsDown(async (alice, id, bob) => {
+    let row!: { id: string };
+    const written = await alice.db.transaction(async (tx) => {
+      row = await tx.encryption.members.add(app.projects, id, bob.account);
+    });
+    const global = written.wait({ tier: "global" });
+    global.catch(() => undefined);
+    await written.wait({ tier: "local" });
+    return { id: row.id, global };
+  });
+}, 150_000);
