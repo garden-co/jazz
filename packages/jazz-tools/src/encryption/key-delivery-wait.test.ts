@@ -161,4 +161,20 @@ describe("a write's wait and the added members' deliveries", () => {
     expect((error as KeyDeliveryPendingError).value).toBe("space-1");
     expect((error as KeyDeliveryPendingError).members).toEqual(pending.members);
   });
+
+  it("keeps the stack of the delivery wait that rejected", async () => {
+    function rejectDelivery(): never {
+      throw new KeyDeliveryPendingError([{ row: row("r1", "bob"), reason: "offline" }]);
+    }
+    const result = setAfterGlobalWait(new WriteResult(1, 1 as never, client()), async () =>
+      rejectDelivery(),
+    );
+    const error = (await result
+      .wait({ tier: "global" })
+      .catch((error: unknown) => error)) as KeyDeliveryPendingError;
+    expect(error).toBeInstanceOf(KeyDeliveryPendingError);
+    expect(error.value).toBe(1);
+    expect(error.stack).toContain("rejectDelivery");
+    expect(error.stack).not.toContain("withValue");
+  });
 });

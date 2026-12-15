@@ -43,9 +43,14 @@ export class KeyDeliveryPendingError extends Error {
     this.value = value;
   }
 
-  /** @internal This error, carrying the wait's `value`. */
+  /**
+   * @internal This error, carrying the wait's `value`, with this error's
+   * stack (where the delivery wait rejected).
+   */
   withValue(value: unknown): KeyDeliveryPendingError {
-    return new KeyDeliveryPendingError(this.members, value);
+    const error = new KeyDeliveryPendingError(this.members, value);
+    if (this.stack !== undefined) error.stack = this.stack;
+    return error;
   }
 
   /** The first pending member's row. */

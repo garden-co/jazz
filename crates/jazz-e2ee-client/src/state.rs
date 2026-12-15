@@ -2094,6 +2094,13 @@ struct AddedRow {
     waiters: usize,
     /// The outcome its waits last settled with.
     last: Option<MemberDelivery>,
+    /// Its place in `queued_order`, while queued.
+    queued_at: Option<u64>,
+    /// Its place in `settled_order`, while settled and kept there.
+    settled_at: Option<u64>,
+    /// Pushed out of `settled_order` while waited for: dropped when the
+    /// last wait for it ends.
+    evict: bool,
 }
 
 /// The rows of a space the app waits for.
@@ -2109,8 +2116,8 @@ struct WaitedSpace {
 /// The member rows this client's writes added (protocol §3.4). A row is
 /// queued until the space's pass ran; the app's wait for it makes it
 /// waited until its targeted pass settles it. Every waiter reads the
-/// outcome, which is kept for the last [`MAX_REPORTS`] settled rows. Waited
-/// rows are never dropped.
+/// outcome, which is kept for the last [`MAX_REPORTS`] settled rows. A row
+/// waited for is dropped only once its last wait ends.
 #[derive(Debug, Default)]
 pub(crate) struct AddedMembers {
     rows: BTreeMap<RowUuid, AddedRow>,
@@ -2119,9 +2126,14 @@ pub(crate) struct AddedMembers {
     roots: BTreeMap<RowUuid, SpaceAddress>,
     roots_order: VecDeque<RowUuid>,
     queued: BTreeMap<SpaceAddress, BTreeSet<RowUuid>>,
-    queued_order: VecDeque<RowUuid>,
+    /// The queued rows, oldest first, by the sequence number they were
+    /// queued at.
+    queued_order: BTreeMap<u64, RowUuid>,
     waited: BTreeMap<SpaceAddress, WaitedSpace>,
-    settled_order: VecDeque<RowUuid>,
+    /// The settled rows kept, oldest first, by the sequence number they
+    /// settled at.
+    settled_order: BTreeMap<u64, RowUuid>,
+    next_seq: u64,
     wakers: Vec<std::task::Waker>,
 }
 
@@ -2135,6 +2147,7 @@ impl AddedMembers {
             return;
         }
         self.unindex(row);
+        self.unorder_settled(row);
         let (settles, waiters, last) = self.rows.get(&row).map_or((0, 0, None), |kept| {
             (kept.settles, kept.waiters, kept.last.clone())
         });
@@ -2142,7 +2155,8 @@ impl AddedMembers {
             .entry(member.space.clone())
             .or_default()
             .insert(row);
-        self.queued_order.push_back(row);
+        let seq = self.next_seq();
+        self.queued_order.insert(seq, row);
         self.rows.insert(
             row,
             AddedRow {
@@ -2151,19 +2165,42 @@ impl AddedMembers {
                 settles,
                 waiters,
                 last,
+                queued_at: Some(seq),
+                settled_at: None,
+                evict: false,
             },
         );
         while self.queued_order.len() > bound {
-            let Some(oldest) = self.queued_order.pop_front() else {
+            let Some((_, oldest)) = self.queued_order.first_key_value() else {
                 break;
             };
-            if self
-                .rows
-                .get(&oldest)
-                .is_some_and(|kept| matches!(kept.state, RowState::Queued))
-            {
-                self.leave_to_passes(oldest);
+            self.leave_to_passes(*oldest);
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Keeps `row`, settled now, as the newest settled row.
+    fn order_settled(&mut self, row: RowUuid) {
+        let seq = self.next_seq();
+        if let Some(kept) = self.rows.get_mut(&row) {
+            kept.settled_at = Some(seq);
+            kept.evict = false;
+            self.settled_order.insert(seq, row);
+        }
+    }
+
+    /// Takes `row` out of the settled order: it is queued or waited for
+    /// again.
+    fn unorder_settled(&mut self, row: RowUuid) {
+        if let Some(kept) = self.rows.get_mut(&row) {
+            if let Some(seq) = kept.settled_at.take() {
+                self.settled_order.remove(&seq);
             }
+            kept.evict = false;
         }
     }
 
@@ -2199,9 +2236,12 @@ impl AddedMembers {
 
     /// Takes `row` out of the queued and waited indexes.
     fn unindex(&mut self, row: RowUuid) {
-        let Some(kept) = self.rows.get(&row) else {
+        let Some(kept) = self.rows.get_mut(&row) else {
             return;
         };
+        if let Some(seq) = kept.queued_at.take() {
+            self.queued_order.remove(&seq);
+        }
         let space = &kept.member.space;
         match kept.state {
             RowState::Queued => {
@@ -2211,7 +2251,6 @@ impl AddedMembers {
                         self.queued.remove(space);
                     }
                 }
-                self.queued_order.retain(|kept| *kept != row);
             }
             RowState::Waited => {
                 if let Some(waited) = self.waited.get_mut(space) {
@@ -2231,7 +2270,7 @@ impl AddedMembers {
         self.unindex(row);
         if let Some(kept) = self.rows.get_mut(&row) {
             kept.state = RowState::Settled(None);
-            self.settled_order.push_back(row);
+            self.order_settled(row);
         }
         self.trim();
     }
@@ -2325,7 +2364,7 @@ impl AddedMembers {
             let space = kept.member.space.clone();
             if !matches!(kept.state, RowState::Waited) {
                 self.unindex(*row);
-                self.settled_order.retain(|kept| kept != row);
+                self.unorder_settled(*row);
                 self.rows.get_mut(row).expect("found above").state = RowState::Waited;
             }
             let waited = self.waited.entry(space.clone()).or_default();
@@ -2349,7 +2388,7 @@ impl AddedMembers {
         kept.state = RowState::Settled(Some(outcome.clone()));
         kept.last = Some(outcome);
         kept.settles += 1;
-        self.settled_order.push_back(row);
+        self.order_settled(row);
         self.trim();
         for waker in self.wakers.drain(..) {
             waker.wake();
@@ -2394,9 +2433,9 @@ impl AddedMembers {
                 {
                     // Settled before: waits again, to be settled now.
                     kept.state = RowState::Waited;
-                    self.settled_order.retain(|kept| kept != row);
                     let space = kept.member.space.clone();
                     self.waited.entry(space).or_default().rows.insert(*row);
+                    self.unorder_settled(*row);
                 }
                 self.settle(*row, outcome.clone());
             }
@@ -2421,18 +2460,21 @@ impl AddedMembers {
         }
     }
 
-    /// Drops the oldest settled rows past [`MAX_REPORTS`], unless waited.
+    /// Drops the oldest settled rows past [`MAX_REPORTS`]. One still waited
+    /// for is dropped when its last wait ends.
     fn trim(&mut self) {
         while self.settled_order.len() > MAX_REPORTS {
-            let Some(oldest) = self.settled_order.pop_front() else {
+            let Some((_, oldest)) = self.settled_order.pop_first() else {
                 break;
             };
-            if self
-                .rows
-                .get(&oldest)
-                .is_some_and(|kept| matches!(kept.state, RowState::Settled(_)) && kept.waiters == 0)
-            {
+            let Some(kept) = self.rows.get_mut(&oldest) else {
+                continue;
+            };
+            kept.settled_at = None;
+            if kept.waiters == 0 {
                 self.rows.remove(&oldest);
+            } else {
+                kept.evict = true;
             }
         }
     }
@@ -2455,8 +2497,15 @@ impl AddedMembers {
             return;
         };
         kept.waiters = kept.waiters.saturating_sub(1);
-        if kept.waiters == 0 && matches!(kept.state, RowState::Waited) {
+        if kept.waiters > 0 {
+            return;
+        }
+        let waited = matches!(kept.state, RowState::Waited);
+        let evicted = kept.evict && matches!(kept.state, RowState::Settled(_));
+        if waited {
             self.leave_to_passes(row);
+        } else if evicted {
+            self.rows.remove(&row);
         }
     }
 
@@ -2485,5 +2534,98 @@ impl AddedMembers {
         if !self.wakers.iter().any(|kept| kept.will_wake(waker)) {
             self.wakers.push(waker.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod added_members_tests {
+    use super::*;
+
+    fn row(i: usize) -> RowUuid {
+        RowUuid(uuid::Uuid::from_u128(i as u128 + 1))
+    }
+
+    fn space() -> SpaceAddress {
+        SpaceAddress {
+            scope_id: "projects".into(),
+            identifier: "plans".into(),
+        }
+    }
+
+    fn member() -> AddedMember {
+        AddedMember {
+            space: space(),
+            account: "bob".into(),
+        }
+    }
+
+    #[test]
+    fn rows_of_a_wait_past_the_limit_are_dropped_when_their_waits_end() {
+        let mut added = AddedMembers::default();
+        let rows: Vec<RowUuid> = (0..MAX_REPORTS + 500).map(row).collect();
+        for row in &rows {
+            added.add(*row, member(), usize::MAX);
+        }
+        added.await_rows(&rows);
+        let started: Vec<Option<u64>> = rows.iter().map(|row| added.begin_wait(*row)).collect();
+        added.settle_space(&space(), MemberDelivery::Delivered);
+
+        // Every waiter still reads its outcome.
+        for (row, started) in rows.iter().zip(&started) {
+            assert!(started.is_some());
+            assert_eq!(
+                added.answer(*row, *started),
+                Some(Some(MemberDelivery::Delivered))
+            );
+        }
+        assert_eq!(added.rows.len(), rows.len());
+
+        for row in &rows {
+            added.end_wait(*row);
+        }
+        assert_eq!(added.rows.len(), MAX_REPORTS);
+        assert_eq!(added.settled_order.len(), MAX_REPORTS);
+        assert!(!added.rows.contains_key(&rows[0]));
+        assert!(added.rows.contains_key(&rows[rows.len() - 1]));
+    }
+
+    #[test]
+    fn a_pass_over_a_full_queue_leaves_every_row_to_the_passes() {
+        let mut added = AddedMembers::default();
+        let rows: Vec<RowUuid> = (0..MAX_REPORTS).map(row).collect();
+        for row in &rows {
+            added.add(*row, member(), usize::MAX);
+        }
+        let queued = added.queued_rows(&space());
+        assert_eq!(queued.len(), MAX_REPORTS);
+        added.pass_ran(&queued);
+
+        assert!(added.queued_rows(&space()).is_empty());
+        assert!(added.queued_order.is_empty());
+        assert_eq!(added.settled_order.len(), MAX_REPORTS);
+        for row in &rows {
+            assert!(matches!(added.rows[row].state, RowState::Settled(None)));
+        }
+    }
+
+    #[test]
+    fn a_row_queued_again_is_the_newest_in_the_queue() {
+        let mut added = AddedMembers::default();
+        for i in 0..3 {
+            added.add(row(i), member(), 3);
+        }
+        added.pass_ran(&BTreeSet::from([row(0)]));
+        added.add(row(0), member(), 3);
+        added.add(row(3), member(), 3);
+
+        // Past the bound, the oldest queued row (1) leaves the queue, not the
+        // one queued again.
+        assert_eq!(
+            added.queued_rows(&space()),
+            BTreeSet::from([row(0), row(2), row(3)])
+        );
+        assert_eq!(added.queued_order.len(), 3);
+        assert!(matches!(added.rows[&row(1)].state, RowState::Settled(None)));
+        assert_eq!(added.settled_order.len(), 1);
     }
 }
