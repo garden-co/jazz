@@ -19,6 +19,8 @@ export async function buildRust() {
   const { cargoMetadata, publishPlan, withVendoredMembers } = await import(
     pathToFileURL(join(source, "dev", "scripts", "rust-crates.mjs")).href
   );
+  // Before beta.11 the vendored crates sat outside the workspace while packaging; since, they're members.
+  const asMembers = withVendoredMembers ?? ((fn) => fn());
   const target = join(WORK, "package-target");
   rmSync(target, { recursive: true, force: true });
   const crates = await timed("rust cargo package", async () => {
@@ -26,7 +28,7 @@ export async function buildRust() {
     process.chdir(source);
     try {
       fetchStep("cargo", ["fetch"], { cwd: source, env });
-      return await withVendoredMembers(async () => {
+      return await asMembers(async () => {
         const plan = publishPlan(cargoMetadata({ locked: false }));
         assert(plan.problems.length === 0, `the publish plan has problems: ${plan.problems.join("; ")}`);
         const packages = plan.order.flatMap((name) => ["-p", name]);
