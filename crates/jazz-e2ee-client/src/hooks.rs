@@ -415,7 +415,6 @@ impl E2eeHooks for Hooks {
                     crate::state::AddedMember {
                         space: space.clone(),
                         account: account.to_string(),
-                        awaited: false,
                     },
                     bound,
                 );

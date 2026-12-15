@@ -11,6 +11,7 @@
 //! updater, lazily before an encrypted write to a space that needs it, or
 //! at once by [`E2eeClient::rotate`].
 
+use jazz::ids::RowUuid;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{Db, Reason};
@@ -678,6 +679,17 @@ impl E2eeClient {
                         .borrow_mut()
                         .targeted_batches
                         .push(0);
+                    #[cfg(any(test, feature = "testing"))]
+                    std::future::poll_fn(|_| {
+                        let mut watch = self.shared.member_watch.borrow_mut();
+                        watch.targeted_held = watch.hold_targeted_passes;
+                        if watch.targeted_held {
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(())
+                        }
+                    })
+                    .await;
                     let settled = targets
                         .accounts
                         .iter()
@@ -718,61 +730,71 @@ impl E2eeClient {
     /// Settles the accounts member rows of this client's writes added to
     /// `space` that a sync serves, given the space's key state: their
     /// targeted pass when this device can deliver, else each is left to
-    /// later with why. A pass that ran before the authority accepted the
-    /// space's root leaves them waiting for the space's next pass. The
-    /// targeted pass's error, if it failed: the space's pass failed, and is
-    /// retried as any failed pass is.
+    /// later with why. Only the rows waited for when it begins are settled,
+    /// and returned; rows waited for meanwhile get a pass of their own. A
+    /// space with no root has nothing to deliver yet. A pass that ran
+    /// before the authority accepted the space's root leaves them waiting
+    /// for the space's retry. The targeted pass's error, if it failed: the
+    /// space's pass failed, and is retried as any failed pass is.
     pub(crate) async fn serve_added(
         &self,
         db: &Db,
         space: &SpaceAddress,
         state: &Result<super::SpaceKeyState, ClientError>,
         needs_pass: bool,
-    ) -> Option<ClientError> {
+    ) -> (Option<ClientError>, BTreeMap<RowUuid, String>) {
         use crate::state::MemberDelivery;
-        let leave = |reason: String| {
+        // The rows waited for when the pass begins: only they are settled
+        // by it. Rows waited for meanwhile get a pass of their own.
+        let rows = {
+            let mut added = self.shared.added_members.borrow_mut();
+            added.tried(space);
+            added.targets(space)
+        };
+        let settle = |outcome: &dyn Fn(&str) -> MemberDelivery| {
             self.shared
                 .added_members
                 .borrow_mut()
-                .settle_space(space, |_| MemberDelivery::Pending(reason.clone()));
+                .settle_rows(&rows, outcome);
         };
+        let leave = |reason: String| settle(&|_| MemberDelivery::Pending(reason.clone()));
         match state {
             Err(error) => {
                 leave(error.describe());
-                return None;
+                return (None, rows);
             }
             // No root: the space has no key yet, so there is nothing to
             // deliver until a write creates one.
             Ok(super::SpaceKeyState::NoRoot) => {
-                self.shared
-                    .added_members
-                    .borrow_mut()
-                    .settle_space(space, |_| MemberDelivery::Delivered);
-                return None;
+                settle(&|_| MemberDelivery::NothingToDeliverYet);
+                return (None, rows);
+            }
+            Ok(super::SpaceKeyState::Incomplete) => {
+                leave(
+                    "unsupported-format: the space holds rows this client cannot decode, so it serves no deliveries"
+                        .to_owned(),
+                );
+                return (None, rows);
             }
             Ok(_) if !needs_pass => {
                 leave(
                     "not-a-holder: this device holds no key of the space; another holder delivers"
                         .to_owned(),
                 );
-                return None;
+                return (None, rows);
             }
             Ok(_) => {}
         }
-        let targets = self.shared.added_members.borrow().targets(space);
-        match self.deliver_to_added(db, space, targets).await {
-            Ok(TargetedOutcome::Settled(outcomes)) => {
-                self.shared
-                    .added_members
-                    .borrow_mut()
-                    .settle_space(space, |account| {
-                        outcomes.get(account).cloned().unwrap_or_else(|| {
-                            MemberDelivery::Pending(
-                                "database: the delivery pass did not reach the member".to_owned(),
-                            )
-                        })
-                    });
-            }
+        let accounts = rows.values().cloned().collect();
+        match self.deliver_to_added(db, space, accounts).await {
+            Ok(TargetedOutcome::Settled(outcomes)) => settle(&|account| {
+                outcomes.get(account).cloned().unwrap_or_else(|| {
+                    MemberDelivery::Pending(
+                        "database: the delivery pass did not reach the member".to_owned(),
+                    )
+                })
+            }),
+            // Too early: the space's retry runs the next.
             Ok(TargetedOutcome::Premature) => {}
             Ok(TargetedOutcome::NotMember) => leave(
                 "not-member: this account is not a member of the space at the authority".to_owned(),
@@ -782,10 +804,31 @@ impl E2eeClient {
             ),
             Err(error) => {
                 leave(error.describe());
-                return Some(error);
+                return (Some(error), rows);
             }
         }
-        None
+        (None, rows)
+    }
+
+    /// A pass over `space` is owed now, for rows the app waits for: due
+    /// at once, the runtime woken for it.
+    pub(crate) fn owe_member_pass(&self, space: &SpaceAddress) {
+        let mut watch = self.shared.member_watch.borrow_mut();
+        if !watch.member_passes.contains_key(space) {
+            watch.member_pass_seq += 1;
+            let queued = watch.member_pass_seq;
+            watch.member_passes.insert(
+                space.clone(),
+                crate::state::PendingPass {
+                    queued,
+                    ..Default::default()
+                },
+            );
+        }
+        let pending = watch.member_passes.get_mut(space).expect("inserted above");
+        pending.retry_at = None;
+        pending.wake = true;
+        pending.hurried = true;
     }
 
     /// The most batches one pass writes: [`MAX_BATCHES`], or fewer in a
@@ -1467,12 +1510,13 @@ impl E2eeClient {
                 watch.background_requests.insert(space.clone());
                 // Whoever waits for the space's added members is told: the
                 // background pass goes on with them.
-                self.shared.added_members.borrow_mut().settle_space(space, |_| {
+                self.shared.added_members.borrow_mut().settle_space(
+                    space,
                     crate::state::MemberDelivery::Pending(
                         "delivery-failed: the passes after the member change gave up; the background pass retries"
                             .to_owned(),
-                    )
-                });
+                    ),
+                );
             }
         }
         drop(watch);

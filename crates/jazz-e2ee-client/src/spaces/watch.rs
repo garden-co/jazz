@@ -769,11 +769,11 @@ impl E2eeClient {
         let members_changed = std::mem::take(&mut self.shared.member_watch.borrow_mut().changed);
         let mut served = committed;
         served.extend(member_passes.iter().cloned());
-        // Spaces with added members the app waits for get their targeted
-        // pass at each sync until it settles them: a wait that began while
-        // the space's own pass ran finds that pass gone from the queue.
+        // Spaces with added members the app waits for whose targeted pass
+        // is due: rows waited for since the last one. One that settled
+        // none waits for the space's retry.
         if self.shared.keys.borrow().online {
-            served.extend(self.shared.added_members.borrow().awaited_spaces());
+            served.extend(self.shared.added_members.borrow().due_spaces());
         }
         for (table, stream) in &mut watch.own {
             let (changed, _) = stream.changes(row_space);
@@ -882,10 +882,12 @@ impl E2eeClient {
             // Its failure is the space's pass failing: the full pass waits
             // for the retry.
             let mut targeted_failed = None;
+            let mut targeted = BTreeMap::new();
             if !retry_only.contains(&space)
                 && self.shared.added_members.borrow().has_targets(&space)
             {
-                targeted_failed = self.serve_added(db, &space, &state, needs_pass).await;
+                (targeted_failed, targeted) =
+                    self.serve_added(db, &space, &state, needs_pass).await;
             }
             // The pass: members that lack a version this device holds.
             let pass = needs_pass && !retry_only.contains(&space);
@@ -895,8 +897,16 @@ impl E2eeClient {
                     state = Err(error);
                 }
             } else if pass {
+                // The rows queued before the pass reads leave the queue
+                // once it served the space.
+                let queued = self.shared.added_members.borrow().queued_rows(&space);
                 match self.deliver_pass_served(db, &space).await {
-                    Ok(outcome) => passed = Some(outcome),
+                    Ok(outcome) => {
+                        if outcome == PassOutcome::Served {
+                            self.shared.added_members.borrow_mut().pass_ran(&queued);
+                        }
+                        passed = Some(outcome);
+                    }
                     Err(error) => {
                         if state.is_ok() {
                             state = Err(error);
@@ -940,6 +950,16 @@ impl E2eeClient {
                     .borrow_mut()
                     .capped_passes
                     .insert(space.clone(), lacking);
+            }
+            // Rows waited for while this space's passes ran wait for a
+            // targeted pass of their own, now.
+            if self
+                .shared
+                .added_members
+                .borrow()
+                .has_targets_beyond(&space, &targeted)
+            {
+                self.owe_member_pass(&space);
             }
             // An acquisition that failed before a pass this sync owed the
             // space (it was not served only for its rotation's retry) is a

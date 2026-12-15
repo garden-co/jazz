@@ -9498,12 +9498,13 @@ fn a_wait_that_begins_during_the_member_change_pass_is_answered() {
 }
 
 /// Contract: a wait for a member added to a space no write has created a
-/// root for answers at once: the space has no key yet, so there is nothing
-/// to deliver, and the wait does not sit out the premature passes' retries.
+/// root for answers at once that there is nothing to deliver yet: the
+/// space has no key, and the wait does not sit out the premature passes'
+/// retries.
 ///
 /// ```text
 /// alice: project + members alice, bob (no root) ──acked──►
-///        membersDelivered: delivered, delivered
+///        membersDelivered: nothing to deliver yet (both)
 /// ```
 #[test]
 fn a_wait_for_a_member_added_to_a_space_without_a_root_answers_at_once() {
@@ -9516,7 +9517,11 @@ fn a_wait_for_a_member_added_to_a_space_without_a_root_answers_at_once() {
         pump(&server, &db);
 
         let answer = members_delivered(&server, &db, &runtime, &rows);
-        assert_eq!(statuses(&answer), ["delivered", "delivered"], "{answer}");
+        assert_eq!(
+            statuses(&answer),
+            ["nothing-to-deliver-yet", "nothing-to-deliver-yet"],
+            "{answer}"
+        );
         assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
         runtime.stop();
         drop(runtime);
@@ -9650,5 +9655,173 @@ fn a_member_left_without_a_delivery_gets_it_when_the_adder_starts_again() {
 
         assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
         bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// The host's `membersDelivered` call for `rows`, with `args` added.
+fn members_delivered_call(
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    mut args: serde_json::Value,
+) -> futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    args["rows"] = serde_json::json!(rows);
+    runtime.call("membersDelivered".to_owned(), args)
+}
+
+/// Whether `call` is answered when polled once, the waits it begins begun.
+fn poll_once(
+    call: &mut futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>>,
+) -> bool {
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    call.as_mut().poll(&mut context).is_ready()
+}
+
+/// Drives the runtime until every call is answered: their answers.
+fn answers(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    calls: Vec<futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>>>,
+) -> Vec<serde_json::Value> {
+    let mut calls: Vec<_> = calls.into_iter().map(|call| (call, None)).collect();
+    drive(server, &[db], async {
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            for (call, answer) in &mut calls {
+                if answer.is_none()
+                    && let std::task::Poll::Ready(done) = call.as_mut().poll(&mut context)
+                {
+                    *answer = Some(done.unwrap());
+                }
+            }
+            if calls.iter().all(|(_, answer)| answer.is_some()) {
+                break;
+            }
+            futures::pending!();
+        }
+    });
+    calls
+        .into_iter()
+        .map(|(_, answer)| answer.unwrap())
+        .collect()
+}
+
+/// Contract: a wait for a member of a space that begins while another
+/// wait's targeted pass over that space is running is answered by a pass
+/// of its own: that pass settles only the rows it began with.
+///
+/// ```text
+/// alice: members bob, carol ──acked──►
+///        wait bob ──► targeted pass (bob) held ──► wait carol
+///        ──► bob: delivered ──► targeted pass (carol) ──► carol: delivered
+/// ```
+#[test]
+fn a_wait_begun_during_another_waits_targeted_pass_gets_its_own() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) =
+            alice_runtime_and(&server, MemoryStore::new(), [0xb0, 0xc0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let bob = stage_members(&db, space, [others[0].id().as_str()]);
+        let carol = stage_members(&db, space, [others[1].id().as_str()]);
+        pump(&server, &db);
+
+        client.hold_targeted_passes_for_test(true);
+        let mut first = members_delivered_call(&runtime, &bob, serde_json::json!({}));
+        assert!(!poll_once(&mut first));
+        drive(&server, &[&db], async {
+            while !client.targeted_pass_held_for_test() {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        let mut second = members_delivered_call(&runtime, &carol, serde_json::json!({}));
+        assert!(!poll_once(&mut second));
+        client.hold_targeted_passes_for_test(false);
+
+        let answered = answers(&server, &db, &runtime, vec![first, second]);
+        assert_eq!(statuses(&answered[0]), ["delivered"], "{}", answered[0]);
+        assert_eq!(statuses(&answered[1]), ["delivered"], "{}", answered[1]);
+        assert_eq!(deliveries_to_account(&server, &others[1].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait again for a row whose last wait was answered pending
+/// waits for its delivery: the outcome is not used up, and a pending row
+/// gets a targeted pass again.
+///
+/// ```text
+/// alice: member bob ──acked──► offline: wait ──► pending (offline)
+///        online: wait again ──► delivered
+/// ```
+#[test]
+fn a_wait_again_after_a_pending_answer_waits_for_the_delivery() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        runtime.set_online(false);
+        let first = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&first), ["pending"], "{first}");
+        runtime.set_online(true);
+        let second = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&second), ["delivered"], "{second}");
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        // A third wait reads the same outcome.
+        let third = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&third), ["delivered"], "{third}");
+        runtime.stop();
+    });
+}
+
+/// Contract: two waits for the same rows both read their outcome.
+#[test]
+fn two_waits_for_the_same_rows_both_read_the_outcome() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let mut first = members_delivered_call(&runtime, &rows, serde_json::json!({}));
+        let mut second = members_delivered_call(&runtime, &rows, serde_json::json!({}));
+        assert!(!poll_once(&mut first));
+        assert!(!poll_once(&mut second));
+        let answered = answers(&server, &db, &runtime, vec![first, second]);
+        assert_eq!(statuses(&answered[0]), ["delivered"], "{}", answered[0]);
+        assert_eq!(statuses(&answered[1]), ["delivered"], "{}", answered[1]);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait past its time limit is answered timed out and stops
+/// waiting for its rows; a later wait for them waits for their delivery.
+#[test]
+fn a_wait_that_timed_out_leaves_its_rows_and_a_later_wait_is_answered() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let timed = members_delivered_call(&runtime, &rows, serde_json::json!({ "timeoutMs": 0 }));
+        let answered = answers(&server, &db, &runtime, vec![timed]);
+        assert_eq!(answered[0], serde_json::json!({ "timedOut": true }));
+        assert!(!client.member_deliveries_waited_for_test());
+
+        let later = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&later), ["delivered"], "{later}");
+        runtime.stop();
     });
 }

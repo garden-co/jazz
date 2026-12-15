@@ -1507,9 +1507,28 @@ impl Encryption {
                             .ok_or_else(|| "`rows` must be row IDs".to_owned())
                     })
                     .collect::<Result<Vec<_>, String>>()?;
+                // What is left of the app's wait, if it has a limit: past
+                // it, the wait ends unanswered and its rows are left to the
+                // spaces' passes.
+                let limit = match args.get("timeoutMs") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(Duration::from_millis(
+                        value
+                            .as_f64()
+                            .ok_or("`timeoutMs` must be a number")?
+                            .max(0.0) as u64,
+                    )),
+                };
                 client.hurry_member_deliveries(&rows);
                 (self.wake)();
-                let outcomes = client.member_deliveries(&rows).await;
+                let waiting = Box::pin(client.member_deliveries(&rows));
+                let outcomes = match limit {
+                    None => waiting.await,
+                    Some(limit) => match self.within(waiting, limit).await {
+                        Some(outcomes) => outcomes,
+                        None => return Ok(json!({ "timedOut": true })),
+                    },
+                };
                 json!({
                     "members": outcomes
                         .into_iter()
@@ -1521,6 +1540,9 @@ impl Encryption {
                                 }
                                 Some(crate::MemberDelivery::Delivered) => {
                                     json!({ "id": id, "status": "delivered" })
+                                }
+                                Some(crate::MemberDelivery::NothingToDeliverYet) => {
+                                    json!({ "id": id, "status": "nothing-to-deliver-yet" })
                                 }
                                 None => json!({ "id": id, "status": "none" }),
                             }
