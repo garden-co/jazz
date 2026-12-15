@@ -3,10 +3,10 @@
 A new app's stage for classical keys is now locked at `"unpublished-only"`
 by its first user, not `"refuse"`. This applies to both settings:
 
-| Setting                        | Locked by                                | Constant                                 | 2.0.0-beta.11 | Now                |
-| ------------------------------ | ---------------------------------------- | ---------------------------------------- | ------------- | ------------------ |
-| `deviceAccounts.classicalKeys` | the first device-account founding        | `device_account_keys::NEW_APP_STAGE`     | `refuse`      | `unpublished-only` |
-| `encryption.classicalKeys`     | the tick that accepts the first E2EE row | `encryption_settings::NEW_APP_STAGE`     | `refuse`      | `unpublished-only` |
+| Setting                        | Locked by                                | Constant                             | 2.0.0-beta.11 | Now                |
+| ------------------------------ | ---------------------------------------- | ------------------------------------ | ------------- | ------------------ |
+| `deviceAccounts.classicalKeys` | the first device-account founding        | `device_account_keys::NEW_APP_STAGE` | `refuse`      | `unpublished-only` |
+| `encryption.classicalKeys`     | the tick that accepts the first E2EE row | `encryption_settings::NEW_APP_STAGE` | `refuse`      | `unpublished-only` |
 
 ## Durable format
 
@@ -138,6 +138,7 @@ that the account's key can move.
   - `an_existing_app_without_device_accounts_stores_no_stage_at_open`
 
   Each runs on native SQLite and on the Durable Object emulation.
+
 - `crates/jazz-e2ee-client/tests/post_quantum.rs`:
   - `a_classical_first_user_updated_is_not_frozen_under_the_new_app_default`
   - `a_classical_first_user_under_an_earlier_builds_refuse_is_frozen`
