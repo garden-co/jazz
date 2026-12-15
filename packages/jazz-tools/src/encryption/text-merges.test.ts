@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import appFile from "../../tests/fixtures/encrypted/jazz.app.json";
 import permissionsFile from "../../tests/fixtures/encrypted/jazz.permissions.json";
-import { loadNapiModule } from "../runtime/testing/napi-runtime-test-utils.js";
 import {
   cleanUpTestApp,
   openEncryptedTestDevice,
@@ -11,27 +10,10 @@ import {
 } from "../testing/index.js";
 import { type EncryptionReport, unreadableRows } from "./index.js";
 
-// Encrypted text columns end to end on Node, through jazz-napi built with the
-// `e2ee-text-merge` gate (E2EE protocol §5.7): two devices edit one encrypted
-// `"merge": "text"` cell at once, one of them offline, and both read the
-// merge a plaintext app would show. CI runs this file in its gate-on job
-// (`test-e2ee-text-merge-napi`); a gate-off binding skips it.
-
-/**
- * Whether the jazz-napi under test takes encrypted text columns. With
- * JAZZ_E2EE_TEXT_MERGE=1 (CI's gate-on job) a gate-off binding is a failure.
- */
-async function textMergeGate(): Promise<boolean> {
-  const napi = (await loadNapiModule()) as { __testE2eeTextMerge?: () => boolean };
-  const gated = napi.__testE2eeTextMerge?.() === true;
-  if (process.env.JAZZ_E2EE_TEXT_MERGE === "1" && !gated)
-    throw new Error(
-      "JAZZ_E2EE_TEXT_MERGE=1, but the jazz-napi under test is built without the gate",
-    );
-  return gated;
-}
-
-const gated = await textMergeGate();
+// Encrypted text columns end to end on Node, through jazz-napi (E2EE
+// protocol §5.7): two devices edit one encrypted `"merge": "text"` cell at
+// once, one of them offline, and both read the merge a plaintext app would
+// show.
 
 /**
  * The encrypted fixture app with `tasks.body`, an encrypted text column, and
@@ -62,7 +44,7 @@ const MERGED = "The black cat slept.";
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(() => cleanUpTestApp(cleanups));
 
-describe.runIf(gated)("encrypted text columns, gate on", () => {
+describe("encrypted text columns", () => {
   async function start() {
     const { app, permissions } = files();
     const host = await serveEncryptedTestApp({ app, permissions }, cleanups);
@@ -136,6 +118,7 @@ describe.runIf(gated)("encrypted text columns, gate on", () => {
     const reports: EncryptionReport[] = [
       { type: "merge-fallback", table: "tasks", id: "t", column: "body" },
       { type: "merge-mismatch", table: "tasks", id: "t", column: "body" },
+      { type: "merge-resolution-unreadable", table: "tasks", id: "t", column: "body" },
       {
         type: "merge-resolution-refused",
         table: "tasks",
@@ -147,6 +130,7 @@ describe.runIf(gated)("encrypted text columns, gate on", () => {
     expect(reports.map((report) => report.type)).toEqual([
       "merge-fallback",
       "merge-mismatch",
+      "merge-resolution-unreadable",
       "merge-resolution-refused",
     ]);
   });

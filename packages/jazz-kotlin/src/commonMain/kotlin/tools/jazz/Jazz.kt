@@ -27,11 +27,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 /**
  * What [start] returns on [dispatcher], for a handle someone must give back:
@@ -54,6 +57,12 @@ public val jazzJson: Json = Json {
     encodeDefaults = false
     explicitNulls = false
 }
+
+/** Matching rows and the time the server answered at, in Unix milliseconds. */
+public data class AsOfRows<Row>(val rows: List<Row>, val asOf: Long)
+
+/** The first matching row, if any, and the time the server answered at, in Unix milliseconds. */
+public data class AsOfRow<Row>(val row: Row?, val asOf: Long)
 
 /**
  * What changed in a subscription's result. The first delta is a [reset]
@@ -351,6 +360,22 @@ public class Jazz internal constructor(
     public suspend fun <Row : Any> one(query: Query<Row>, tier: ReadTier? = null): Row? = io {
         val json = if (tier == null) native.one(query.toJson()) else native.oneAt(query.toJson(), tier.wire)
         json?.let { decode(query, jazzJson.parseToJsonElement(it) as JsonObject) }
+    }
+
+    /** Reads every matching row on the server as of [milliseconds] since the Unix epoch. */
+    public suspend fun <Row : Any> allAsOf(query: Query<Row>, milliseconds: Long): AsOfRows<Row> = io {
+        if (milliseconds < 0) throw JazzException.Refused("asOf must be a non-negative time in Unix milliseconds")
+        val result = jazzJson.parseToJsonElement(native.allAsOf(query.toJson(), milliseconds)).jsonObject
+        val rows = result.getValue("rows").jsonArray.map { decode(query, it.jsonObject) }
+        AsOfRows(rows, result.getValue("asOf").jsonPrimitive.long)
+    }
+
+    /** Reads the first matching row on the server as of [milliseconds] since the Unix epoch. */
+    public suspend fun <Row : Any> oneAsOf(query: Query<Row>, milliseconds: Long): AsOfRow<Row> = io {
+        if (milliseconds < 0) throw JazzException.Refused("asOf must be a non-negative time in Unix milliseconds")
+        val result = jazzJson.parseToJsonElement(native.oneAsOf(query.toJson(), milliseconds)).jsonObject
+        val row = result.getValue("row").takeUnless { it == JsonNull }?.let { decode(query, it.jsonObject) }
+        AsOfRow(row, result.getValue("asOf").jsonPrimitive.long)
     }
 
     /**

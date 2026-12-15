@@ -595,14 +595,7 @@ export function artifactFeatures(kind) {
     // dev/artifacts/build.mjs `wasmBuilds`: no default features, so no `e2ee-client`.
     return "console_error_panic_hook,transport-compression-ruzstd";
   if (kind !== "napi") return "default";
-  // Encrypted text merges, until they ship: the gate-on TypeScript job
-  // (dev/gates/local-ci-equivalent.mjs `e2ee-text-merge-napi`) builds
-  // jazz-napi with `e2ee-text-merge`, under its own fingerprint.
-  return [
-    "default",
-    ...(switchEnabled("JAZZ_E2EE_TEXT_MERGE") ? ["e2ee-text-merge"] : []),
-    ...(enabled ? ["rn-test-bridge"] : []),
-  ].join(",");
+  return ["default", ...(enabled ? ["rn-test-bridge"] : [])].join(",");
 }
 
 /** The cargo features `artifactFeatures(kind)` adds to the crate's defaults. */

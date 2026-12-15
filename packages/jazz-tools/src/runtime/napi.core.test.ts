@@ -11,6 +11,7 @@ import { WebSocket } from "undici";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SubscriptionEvent as NapiSubscriptionEvent } from "jazz-napi";
 import type { ColumnType, Value, WasmSchema } from "../drivers/types.js";
+import type { MutationErrorEvent } from "./client.js";
 import { startLocalJazzServer, testApp, type LocalJazzServerHandle } from "../testing/index.js";
 import {
   FEATURE_PAYLOAD_ZSTD,
@@ -755,6 +756,112 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       reason: "Write rejected by server authorization",
       transaction: { transactionId },
     });
+  }, 15_000);
+
+  /** A runtime linked to a fresh server whose policy refuses alice's todo inserts. */
+  async function refusingServerRuntime(label: string, appId: string) {
+    const { NapiDb } = await loadNapiModule();
+    const node = deterministicBytes(`${label}:node`);
+    const author = testAuthorBytes(`${label}:author`);
+    server = await startLocalJazzServer({
+      appId,
+      inMemory: true,
+      backendSecret: `${label}-backend`,
+      adminSecret: `${label}-admin`,
+      schema: OWNED_TODOS_SCHEMA,
+      permissions: { todos: OWNED_TODOS_SCHEMA.todos.policies! },
+    });
+    const bundle = await publishBundle(server, OWNED_TODOS_APP, OWNED_TODOS_SCHEMA as WasmSchema, {
+      todos: OWNED_TODOS_SCHEMA.todos.policies!,
+    });
+    const nativeDb = NapiDb.openMemory(
+      encodeSchema(OWNED_TODOS_SCHEMA),
+      openConfig(node, author, 1, true),
+    );
+    const runtime = NativeRuntimeAdapter.fromDb(
+      nativeDb as never,
+      OWNED_TODOS_SCHEMA,
+      node,
+      author,
+      1,
+      true,
+    );
+    runtimes.push(runtime);
+    runtime.connect(
+      webSocketUrl(server.url, appId),
+      JSON.stringify({ backend_secret: server.backendSecret, bundle }),
+    );
+    const insertAsAlice = (title: string) =>
+      runtime.insert(
+        "todos",
+        {
+          title: { type: "Text", value: title },
+          done: { type: "Boolean", value: false },
+          owner_id: { type: "Text", value: ALICE_ID },
+        },
+        JSON.stringify({ issuer: "https://issuer.example", user_id: ALICE_ID }),
+      );
+    return { runtime, insertAsAlice };
+  }
+
+  it("names the refused rows and the policy's detail in a server refusal", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime, insertAsAlice } = await refusingServerRuntime(
+      "core-napi-refusal-detail",
+      "00000000-0000-0000-0000-00000000d006",
+    );
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event));
+
+    const inserted = insertAsAlice("refused row with detail");
+    const transactionId = await committedTxId(inserted);
+
+    const [event] = await waitFor(
+      async () => (events.length > 0 ? events : undefined),
+      "the server's refusal did not reach onMutationError",
+      10_000,
+    );
+    expect(event).toMatchObject({
+      code: "permission_denied",
+      // Unchanged: `reason` stays the readable text for every refusal.
+      reason: "Write rejected by server authorization",
+      rows: [{ table: "todos", id: inserted.id }],
+      handled: false,
+      transaction: { transactionId },
+    });
+    // The policy's own words, within what the writer may know.
+    expect(event!.detail).toMatch(/^INSERT policy denied the new row in `todos`/);
+    expect(event!.detail).not.toContain("authorization_denied");
+  }, 15_000);
+
+  it("gives a refusal a global wait handled to an includeHandled listener only", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime, insertAsAlice } = await refusingServerRuntime(
+      "core-napi-handled-refusal",
+      "00000000-0000-0000-0000-00000000d007",
+    );
+    const traced: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => traced.push(event), { includeHandled: true });
+
+    const inserted = insertAsAlice("refused row a wait handles");
+    const transactionId = await committedTxId(inserted);
+    await expect(runtime.waitForTransaction(transactionId, "global")).rejects.toMatchObject({
+      kind: "rejected",
+      code: "permission_denied",
+    });
+
+    const [event] = await waitFor(
+      async () => (traced.length > 0 ? traced : undefined),
+      "the handled refusal did not reach the includeHandled listener",
+      10_000,
+    );
+    expect(event).toMatchObject({
+      code: "permission_denied",
+      handled: true,
+      rows: [{ table: "todos", id: inserted.id }],
+      transaction: { transactionId },
+    });
+    expect(event!.detail).toMatch(/^INSERT policy denied the new row in `todos`/);
   }, 15_000);
 
   it("admits concurrent reads and cancels a subscription before callback admission", async () => {

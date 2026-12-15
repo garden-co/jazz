@@ -356,7 +356,9 @@ fn restore_options_as<O: HostObject>(
 }
 
 /// `{ read_view? | readView?, tier?, include_deleted?, first_load_remote_wait_ms?, splices?,
-/// backlog_rows? }`.
+/// backlog_rows?, as_of_ms? }`. A read as of an exact position
+/// ([`crate::db::AsOf::Position`]) is Rust's alone: `as_of_position` is
+/// refused, not read as a present read.
 pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     let mut opts = ReadOpts::default();
     for name in ["read_view", "readView"] {
@@ -395,7 +397,28 @@ pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     if let Some(rows) = options.get("backlog_rows")? {
         opts.backlog_rows = Some(backlog_rows(O::number(&rows))?);
     }
+    if let Some(ms) = options.get("as_of_ms")? {
+        opts.as_of = Some(crate::db::AsOf::Time(whole_number(
+            O::number(&ms),
+            "as_of_ms must be a non-negative whole number of Unix milliseconds",
+        )?));
+    }
+    if options.get("as_of_position")?.is_some() {
+        return Err(HostError::Argument(
+            "as_of_position is not a read option: read as of a time with as_of_ms".into(),
+        ));
+    }
     Ok(opts)
+}
+
+/// A whole, non-negative number a host passes, or `error`.
+fn whole_number(value: Option<f64>, error: &str) -> HostResult<u64> {
+    match value {
+        Some(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 => {
+            Ok(n as u64)
+        }
+        _ => Err(HostError::Argument(error.to_owned())),
+    }
 }
 
 /// A backlog limit as a host passes it: a whole number of rows, at least 1.
@@ -981,6 +1004,29 @@ pub type HostFuture<T> = Pin<Box<dyn Future<Output = HostResult<T>>>>;
 /// reached the application (a listener was there to take it).
 pub type RejectedHook = Box<dyn Fn(&TransactionId, &Error, bool, Option<Rc<Cell<bool>>>) -> bool>;
 
+/// A refused upload, as [`Hooks::rejection`] is told of it.
+pub struct RejectionReport<'a> {
+    /// The refused transaction.
+    pub tx_id: &'a TransactionId,
+    /// Why the authority refused it.
+    pub error: &'a Error,
+    /// Whether it was a serializable transaction.
+    pub serializable: bool,
+    /// The rows it wrote (the writer's own), once each.
+    pub rows: &'a [crate::db::RejectedRow],
+    /// The write's claim, if it has one: a wait the caller makes before the
+    /// host delivers the report still claims it.
+    pub claim: Option<Rc<Cell<bool>>>,
+    /// Whether a wait already reported the refusal to its caller: the
+    /// host passes it only to listeners that asked for handled refusals.
+    pub handled: bool,
+}
+
+/// See [`Hooks::rejection`]. Returns whether the refusal reached the
+/// application (a listener was there to take it); a handled one already
+/// did, whatever it returns.
+pub type RejectionHook = Box<dyn Fn(&RejectionReport<'_>) -> bool>;
+
 /// Hooks a host gives the database it binds.
 #[derive(Default)]
 pub struct Hooks {
@@ -997,6 +1043,10 @@ pub struct Hooks {
     /// if it has one: a wait the caller makes before the host delivers the
     /// report (the task that wrote it ends) still claims it.
     pub rejected: RefCell<Option<RejectedHook>>,
+    /// Told of every upload the authority refused, with the rows it wrote,
+    /// including ones a wait already reported (`handled`). When set, it is
+    /// told instead of [`Hooks::rejected`].
+    pub rejection: RefCell<Option<RejectionHook>>,
     /// Each uploaded write's claim, by commit seq: a wait sets it, and a
     /// dropped receipt leaves no one to claim it.
     claims: RefCell<BTreeMap<u64, Weak<Cell<bool>>>>,
@@ -1053,7 +1103,19 @@ impl Hooks {
                 .then(|| self.claims.borrow_mut().remove(&seq))
                 .flatten()
                 .and_then(|claim| claim.upgrade());
-            let reached = if claim.as_ref().is_some_and(|claim| claim.get()) {
+            let handled = claim.as_ref().is_some_and(|claim| claim.get());
+            let reached = if let Some(hook) = self.rejection.borrow().as_ref() {
+                let tx_id = TransactionId::from_committed_tx(TxId::new(TxTime(seq), writer));
+                let told = hook(&RejectionReport {
+                    tx_id: &tx_id,
+                    error,
+                    serializable: rejection.serializable,
+                    rows: &rejection.rows,
+                    claim,
+                    handled,
+                });
+                handled || told
+            } else if handled {
                 true
             } else if let Some(rejected) = self.rejected.borrow().as_ref() {
                 let tx_id = TransactionId::from_committed_tx(TxId::new(TxTime(seq), writer));
@@ -1116,6 +1178,22 @@ pub fn mutation_error_parts(error: &Error, upstream: bool) -> (&'static str, Str
         (true, false) => ("permission_denied", error.message.clone()),
         (false, _) => (error.code.as_str(), error.message.clone()),
     }
+}
+
+/// What a policy refusal tells its writer beyond `reason`: the denial's
+/// own text, without its `authorization_denied: ` lead. The core keeps
+/// that text within what the writer may know (the table its write names,
+/// the operation and the check that refused it; see `db::denied`), so it
+/// may reach the writer whoever decided it. `None` for any other error.
+pub fn mutation_error_detail(error: &Error) -> Option<String> {
+    error.is_authorization_denied().then(|| {
+        let lead = format!("{}: ", crate::db::AUTHORIZATION_DENIED);
+        error
+            .message
+            .strip_prefix(&lead)
+            .unwrap_or(&error.message)
+            .to_owned()
+    })
 }
 
 // ---- writes ---------------------------------------------------------------------------
@@ -1392,6 +1470,20 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             view: true,
             ..self.clone()
         })
+    }
+
+    /// Admit another build of the app into this open store beside its
+    /// current schema, when the two differ only in indexes (see
+    /// [`Db::admit_sibling_build`]): a browser worker does this before a
+    /// tab of that build joins it.
+    pub fn admit_sibling_build(
+        &self,
+        schema: &[u8],
+        migrations: crate::db::Migrations,
+    ) -> HostResult<()> {
+        let schema = decode_schema(schema)?;
+        block_on(self.db.admit_sibling_build(schema, migrations))?;
+        Ok(())
     }
 
     fn require_trusted_backend(&self) -> HostResult<()> {
@@ -1893,7 +1985,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         open_transaction_id: Option<&str>,
         author: Option<&[u8]>,
         claims: Option<serde_json::Value>,
-    ) -> HostResult<HostFuture<(Vec<u8>, Vec<UnreadableRow>)>> {
+    ) -> HostResult<HostFuture<(Vec<u8>, Vec<UnreadableRow>, Option<u64>)>> {
         let opts = read_opts(opts)?;
         let open_tx = open_transaction_id.map(open_transaction).transpose()?;
         // A transaction bound to a session reads as it.
@@ -1937,6 +2029,8 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             .is_none()
             .then(|| self.waiting_reader(&opts))
             .flatten();
+        // The position a read of the past was answered at, by its last run.
+        let answered = Rc::new(Cell::new(None));
         Ok(Box::pin(self.parked(async move {
             let coverage: Option<&dyn Fn() -> bool> = require_coverage.then_some(&expired);
             let coverage_again: Option<&dyn Fn() -> bool> =
@@ -1952,14 +2046,19 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     let left = deadline.saturating_duration_since(web_time::Instant::now());
                     *timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                 }
-                let read = db.all_serialized_query_reporting(
+                let read = db.all_serialized_query_answered(
                     &query,
                     opts,
                     open_tx,
                     admission.clone(),
                     if again { coverage_again } else { coverage },
                 );
-                Box::pin(read) as futures::future::LocalBoxFuture<'_, _>
+                let answered = Rc::clone(&answered);
+                Box::pin(async move {
+                    let (result, unreadable, at) = read.await?;
+                    answered.set(at);
+                    Ok((result, unreadable))
+                }) as futures::future::LocalBoxFuture<'_, _>
             };
             let mut read = std::pin::pin!(async {
                 match &waiting {
@@ -1986,7 +2085,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     crate::binding_codec::encode_relation_snapshot(&snapshot)
                 }
             }?;
-            Ok((bytes, unreadable))
+            Ok((bytes, unreadable, answered.get()))
         })))
     }
 
@@ -2611,16 +2710,19 @@ pub fn unreadable_json(rows: &[UnreadableRow]) -> String {
     .to_string()
 }
 
-/// Keep omitted rows with their read until JavaScript asks for them.
+/// Keep omitted rows, and the position a read of the past was answered at,
+/// with their read until JavaScript asks for them.
 pub fn reporting_read(
-    future: HostFuture<(Vec<u8>, Vec<UnreadableRow>)>,
+    future: HostFuture<(Vec<u8>, Vec<UnreadableRow>, Option<u64>)>,
     unreadable: Rc<RefCell<Option<String>>>,
+    answered: Rc<Cell<Option<u64>>>,
 ) -> HostFuture<Vec<u8>> {
     Box::pin(async move {
-        let (bytes, rows) = future.await?;
+        let (bytes, rows, at) = future.await?;
         if !rows.is_empty() {
             *unreadable.borrow_mut() = Some(unreadable_json(&rows));
         }
+        answered.set(at);
         Ok(bytes)
     })
 }

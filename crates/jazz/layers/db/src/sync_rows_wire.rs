@@ -12,6 +12,7 @@ use std::fmt;
 const ROWS_TAG: u32 = 8;
 const LEGACY_MERGE_ROWS_TAG: u32 = 23;
 const ENCRYPTION_STAGE_TAG: u32 = 24;
+const CURRENT_HIDDEN_TAG: u32 = 25;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -50,6 +51,16 @@ impl Serialize for ForPeer<'_> {
                 ENCRYPTION_STAGE_TAG,
                 "EncryptionStage",
                 stages,
+            );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::CurrentHidden(hidden) = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                CURRENT_HIDDEN_TAG,
+                "CurrentHidden",
+                hidden,
             );
         }
         let SyncMessage::Rows {
@@ -134,6 +145,7 @@ impl<'de> Visitor<'de> for MessageVisitor {
             ROWS_TAG => body.tuple_variant(usize::MAX, RowsVisitor),
             LEGACY_MERGE_ROWS_TAG => body.tuple_variant(4, LegacyMergeRowsVisitor),
             ENCRYPTION_STAGE_TAG => body.newtype_variant().map(SyncMessage::EncryptionStage),
+            CURRENT_HIDDEN_TAG => body.newtype_variant().map(SyncMessage::CurrentHidden),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }
     }

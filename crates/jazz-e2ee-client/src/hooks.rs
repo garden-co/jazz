@@ -228,9 +228,10 @@ impl Hooks {
         address: &SpaceAddress,
         key: &WriteKey<'_>,
         rows: &mut Vec<(String, RowUuid, BTreeMap<String, Value>)>,
-    ) -> Result<(), SealError> {
+    ) -> Result<Option<String>, SealError> {
         // The key is this device's own creation, not yet accepted: the
-        // write stages its prepared root, once (protocol §3.2, §5.4).
+        // write stages its prepared root, once (protocol §3.2, §5.4). The
+        // root's ID, if it staged it.
         if matches!(key.mark(), KeyMark::Unpublished { .. }) {
             let mut creations = self.shared.creations.borrow_mut();
             if creations
@@ -245,10 +246,11 @@ impl Hooks {
                     SealError::Refused(rejected("a space root's IDs are not UUIDs"))
                 })?;
                 rows.push((SPACE_ROOTS.to_owned(), RowUuid(row), cells));
-                creations.staged.insert(root.id);
+                creations.staged.insert(root.id.clone());
+                return Ok(Some(root.id));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn plan(&self, table: &str) -> Option<&TablePlan> {
@@ -401,19 +403,26 @@ impl E2eeHooks for Hooks {
                 (write.cells.get("scopeId"), write.cells.get("identifier"))
         {
             let bound = self.shared.member_queue_bound();
-            let mut changes = self.shared.member_changes.borrow_mut();
-            push_bounded(
-                &mut changes,
-                (
+            let space = SpaceAddress {
+                scope_id: scope.to_string(),
+                identifier: id.to_string(),
+            };
+            // An added account: whoever waits for the write at the global
+            // tier waits for its key delivery too.
+            if matches!(write.kind, WriteKind::Insert | WriteKind::Upsert)
+                && let Some(Value::Uuid(account)) = write.cells.get("accountId")
+            {
+                self.shared.added_members.borrow_mut().add(
                     write.row,
-                    SpaceAddress {
-                        scope_id: scope.to_string(),
-                        identifier: id.to_string(),
+                    crate::state::AddedMember {
+                        space: space.clone(),
+                        account: account.to_string(),
                     },
-                    self.shared.now(),
-                ),
-                bound,
-            );
+                    bound,
+                );
+            }
+            let mut changes = self.shared.member_changes.borrow_mut();
+            push_bounded(&mut changes, (write.row, space, self.shared.now()), bound);
         }
         // A member row this client deletes, a removal: the space is served
         // before the next encrypted write, so the pass sets the
@@ -568,11 +577,40 @@ impl E2eeHooks for Hooks {
                 cells.insert(format!("__e2ee_eq_{name}"), Value::Bytes(token));
             }
         }
+        // A write that stages the space's root (this device's own
+        // creation): a wait for it at the global tier also waits for the key
+        // delivery to the space's members. A stream stages it when its
+        // upload publishes; until then the mark names a root not stored yet,
+        // which no wait finds.
+        let mark = |root_id: String| crate::state::RootWrite {
+            space: address.clone(),
+            root_id,
+        };
         if write.streamed_column.is_some() {
+            if matches!(key.mark(), KeyMark::Unpublished { .. })
+                && self
+                    .shared
+                    .creations
+                    .borrow()
+                    .prepared
+                    .get(&address)
+                    .is_some_and(|root| root.id == key.root_id())
+            {
+                self.shared
+                    .added_members
+                    .borrow_mut()
+                    .root_written(write.row, mark(key.root_id().to_owned()));
+            }
             write.stream_root = Some(key.root_id().to_owned());
             return Ok(());
         }
-        self.stage_write_root(&address, &key, write.companion_rows)
+        if let Some(root_id) = self.stage_write_root(&address, &key, write.companion_rows)? {
+            self.shared
+                .added_members
+                .borrow_mut()
+                .root_written(write.row, mark(root_id));
+        }
+        Ok(())
     }
 
     fn claim_stream_companions(
@@ -601,19 +639,29 @@ impl E2eeHooks for Hooks {
                 "the space root changed during the upload",
             )));
         }
-        self.stage_write_root(&address, &key, rows)
+        self.stage_write_root(&address, &key, rows).map(|_| ())
     }
 
     /// A space root a write staged and the database dropped: its creation
     /// did not happen, and the runtime abandons it before the next write.
     fn companions_dropped(&self, rows: &[(String, RowUuid)]) {
         let mut creations = self.shared.creations.borrow_mut();
+        let mut dropped = BTreeSet::new();
         for (table, row) in rows {
             let id = row.0.to_string();
-            if table == SPACE_ROOTS && creations.staged.remove(&id) {
-                creations.dropped.insert(id);
+            if table == SPACE_ROOTS {
+                dropped.insert(id.clone());
+                if creations.staged.remove(&id) {
+                    creations.dropped.insert(id);
+                }
             }
         }
+        // The writes that staged them stored no root: a wait for them has
+        // no members to wait for.
+        self.shared
+            .added_members
+            .borrow_mut()
+            .roots_dropped(&dropped);
     }
 
     fn transaction_refused(&self, ops: &[WireOp], error: &Error) {

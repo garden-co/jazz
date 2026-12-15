@@ -9,6 +9,7 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
+use jazz::ids::RowUuid;
 use jazz::tools::deployment::artifact::system_tables::{
     LATEST_RELEASED_SYSTEM_POLICIES, ROTATE_KEYS_SYSTEM_POLICIES, UnsupportedSystemPolicies,
 };
@@ -156,6 +157,14 @@ struct Documents {
     floors: BTreeMap<String, (Option<AccountFloor>, u64)>,
     /// Documents of a format this runtime does not read: never written.
     unrecognised: BTreeSet<String>,
+}
+
+/// A space whose root a write stored, and its members other than this
+/// account: their row IDs and accounts.
+#[derive(Debug, Clone)]
+pub struct RootMembers {
+    pub space: jazz_e2ee::protocol::records::space::SpaceAddress,
+    pub members: Vec<(RowUuid, String)>,
 }
 
 /// The encryption runtime of one account on this device.
@@ -766,6 +775,253 @@ impl E2eeClient {
                 .invalidate_rotation_checks(&mut keys);
         }
         keys.online = online;
+        drop(keys);
+        if !online {
+            for (_, waiter) in self.shared.offline_waiters.take() {
+                waiter.wake();
+            }
+        }
+    }
+
+    /// Runs `work`, a step that waits for the authority, unless this client
+    /// is told it is offline first ([`Self::set_online`]): then `work` is
+    /// dropped (a serializable transaction it holds is abandoned) and the
+    /// outcome is the error of a step that started offline. The core keeps
+    /// such a wait for the next upstream, however long that takes, and the
+    /// runtime's loop, which answers the app's calls, must not wait with it.
+    pub(crate) async fn while_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        let work = std::pin::pin!(work);
+        let offline = std::pin::pin!(self.until_offline());
+        match futures::future::select(work, offline).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(((), _)) => Err(crate::spaces::offline()),
+        }
+    }
+
+    /// [`Self::while_online`] for a step that runs whatever this client was
+    /// told about the link (the runtime loop's account steps): raced only
+    /// when the client counts as online as it starts, so going offline
+    /// during its wait ends it. One that starts while the client counts as
+    /// offline (a host that never says) runs as before.
+    pub(crate) async fn while_still_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        if self.shared.keys.borrow().online {
+            self.while_online(work).await
+        } else {
+            work.await
+        }
+    }
+
+    /// Settles once this client is told it is offline, at once if it is.
+    pub(crate) fn until_offline(&self) -> impl std::future::Future<Output = ()> + '_ {
+        UntilOffline {
+            client: self,
+            id: None,
+        }
+    }
+
+    /// The key delivery to the accounts the member rows `rows` of this
+    /// client's writes added, once each settled (protocol §3.4): what a
+    /// write's wait at the global tier waits for after its rows. Call
+    /// [`E2eeClient::hurry_member_deliveries`] first. A row this client has
+    /// no outcome for (it added no account) answers `None` at once; every
+    /// waiter reads the outcome, which stays readable. A wait dropped
+    /// before its answer (it timed out) leaves the rows to the spaces'
+    /// passes once nobody waits for them. Closing the client settles
+    /// every row still waited for.
+    pub async fn member_deliveries(
+        &self,
+        rows: &[RowUuid],
+    ) -> Vec<(RowUuid, Option<crate::state::MemberDelivery>)> {
+        /// Ends the waits still open when dropped.
+        struct Waits<'a> {
+            shared: &'a crate::state::Shared,
+            open: Vec<RowUuid>,
+        }
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                let mut added = self.shared.added_members.borrow_mut();
+                for row in self.open.drain(..) {
+                    added.end_wait(row);
+                }
+            }
+        }
+        let started: Vec<(RowUuid, Option<u64>)> = {
+            let mut added = self.shared.added_members.borrow_mut();
+            rows.iter()
+                .map(|row| (*row, added.begin_wait(*row)))
+                .collect()
+        };
+        let mut waits = Waits {
+            shared: &self.shared,
+            open: started
+                .iter()
+                .filter(|(_, at)| at.is_some())
+                .map(|(row, _)| *row)
+                .collect(),
+        };
+        let mut answered: BTreeMap<RowUuid, Option<crate::state::MemberDelivery>> = BTreeMap::new();
+        std::future::poll_fn(|context| {
+            let mut added = self.shared.added_members.borrow_mut();
+            for (row, at) in &started {
+                if answered.contains_key(row) {
+                    continue;
+                }
+                if let Some(outcome) = added.answer(*row, *at) {
+                    answered.insert(*row, outcome);
+                    if let Some(index) = waits.open.iter().position(|open| open == row) {
+                        waits.open.swap_remove(index);
+                        added.end_wait(*row);
+                    }
+                }
+            }
+            if answered.len() == started.len() {
+                std::task::Poll::Ready(())
+            } else {
+                added.wait(context.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        rows.iter()
+            .map(|row| (*row, answered.get(row).cloned().flatten()))
+            .collect()
+    }
+
+    /// For each of `rows` whose write, in transaction `tx`, stored its
+    /// space's root, the space and its members other than this account,
+    /// from the local store. A wait for such a write waits for the key
+    /// delivery to each of them, as for members its write added; they are
+    /// taken in as such.
+    ///
+    /// A row's mark answers only for the transaction that stored the root
+    /// (`tx` is the root's `$transactionId`): a later write of the row has
+    /// nothing to wait for, and a later write does not take the wait away
+    /// from the first. Without `tx`, no row has members to wait for.
+    pub async fn root_members(
+        &self,
+        db: &Db,
+        rows: &[RowUuid],
+        tx: Option<&str>,
+    ) -> Result<BTreeMap<RowUuid, RootMembers>, ClientError> {
+        let mut found = BTreeMap::new();
+        let Some(tx) = tx else {
+            return Ok(found);
+        };
+        for row in rows {
+            let Some(root) = self.shared.added_members.borrow().root_of(*row) else {
+                continue;
+            };
+            if !Self::stored_in(db, &root.root_id, tx).await? {
+                continue;
+            }
+            let members = crate::spaces::local_members(db, &root.space).await?;
+            let bound = self.shared.member_queue_bound();
+            let mut listed = Vec::new();
+            for member in &members {
+                let Some(account) = crate::account::rows::row_account_id(member) else {
+                    continue;
+                };
+                if account == self.shared.account_id {
+                    continue;
+                }
+                let id = member.row_uuid();
+                self.shared.added_members.borrow_mut().add_found(
+                    id,
+                    crate::state::AddedMember {
+                        space: root.space.clone(),
+                        account: account.clone(),
+                    },
+                    bound,
+                );
+                listed.push((id, account));
+            }
+            found.insert(
+                *row,
+                RootMembers {
+                    space: root.space,
+                    members: listed,
+                },
+            );
+        }
+        Ok(found)
+    }
+
+    /// Whether the space root `root_id` was stored by transaction `tx` (a
+    /// committed transaction's portable ID): the root's version in the
+    /// local history names it.
+    async fn stored_in(db: &Db, root_id: &str, tx: &str) -> Result<bool, ClientError> {
+        let query = crate::spaces::by_id(
+            &format!(
+                "{}{}",
+                jazz::schema::history::HISTORY_PREFIX,
+                crate::account::rows::SPACE_ROOTS
+            ),
+            root_id,
+        )?;
+        // From the local store alone, as the space's members are: the wait
+        // runs after the write reached the authority, so the root's version
+        // is here, and the answer needs no round trip.
+        let versions = db
+            .all(
+                &db.prepare_query(&query)?,
+                jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly),
+            )
+            .await?;
+        Ok(versions.iter().any(|version| {
+            matches!(
+                version.cell(jazz::schema::history::TRANSACTION_ID_COLUMN),
+                Some(jazz::records::Value::Tuple(parts))
+                    if matches!(
+                        parts.as_slice(),
+                        [jazz::records::Value::U64(time), jazz::records::Value::Uuid(node)]
+                            if jazz::model::transaction::TransactionId::from_committed_tx(
+                                jazz::tx::TxId::new(
+                                    jazz::time::TxTime(*time),
+                                    jazz::ids::NodeUuid::from_bytes(*node.as_bytes()),
+                                ),
+                            )
+                            .to_string()
+                                == tx
+                    )
+            )
+        }))
+    }
+
+    /// The app waits for the key deliveries to the accounts the member rows
+    /// `rows` added, whose writes reached the authority: each not
+    /// delivered yet gets a targeted pass of its own, due now, so a pass
+    /// that ran too early (before the space's root was accepted) need not
+    /// wait for its retry. Rows nobody waits for are served by the spaces'
+    /// usual passes alone.
+    pub fn hurry_member_deliveries(&self, rows: &[RowUuid]) {
+        // Offline no pass can run: the wait is answered at once, and the
+        // deliveries stay queued for the passes after the reconnect.
+        if !self.shared.keys.borrow().online {
+            let reason = crate::spaces::offline().describe();
+            self.shared
+                .added_members
+                .borrow_mut()
+                .settle_now(rows, crate::state::MemberDelivery::Pending(reason));
+            return;
+        }
+        let spaces = self.shared.added_members.borrow_mut().await_rows(rows);
+        for space in spaces {
+            self.owe_member_pass(&space);
+        }
+    }
+
+    /// Tests: how many deliveries each batch of the targeted passes over
+    /// added members wrote, taken.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_targeted_batches_for_test(&self) -> Vec<usize> {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().targeted_batches)
     }
 
     /// How many staged member rows are still waited for.
@@ -1253,6 +1509,38 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
     }
 
+    /// Whether the app waits for any added member row now.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn member_deliveries_waited_for_test(&self) -> bool {
+        !self.shared.added_members.borrow().due_spaces().is_empty()
+            || self.shared.added_members.borrow().waited_count() > 0
+    }
+
+    /// Whether a write of `row` is marked as one that staged its space's
+    /// root.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn root_write_marked_for_test(&self, row: RowUuid) -> bool {
+        self.shared.added_members.borrow().root_of(row).is_some()
+    }
+
+    /// Makes a targeted pass over added members wait once it served its
+    /// rows, before it settles them, until called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_targeted_passes_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_targeted_passes = hold;
+    }
+
+    /// Whether a targeted pass is waiting (see
+    /// [`E2eeClient::hold_targeted_passes_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn targeted_pass_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().targeted_held
+    }
+
     /// Makes the author's step of a delivery pass wait once the pass has
     /// decided to run it, before the step's first transaction, until called
     /// again with `false`.
@@ -1296,6 +1584,30 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn pass_held_for_test(&self) -> bool {
         self.shared.member_watch.borrow().pass_held
+    }
+
+    /// Makes every commit this client publishes wait for the authority's
+    /// acceptance until called again with `false`, as when the acceptance
+    /// has not arrived yet.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_confirmations_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_confirmations = hold;
+    }
+
+    /// Whether a commit is waiting there now (see
+    /// [`E2eeClient::hold_confirmations_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn confirmation_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().confirmation_held
+    }
+
+    /// How many steps wait to be told this client went offline.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn offline_waiters_for_test(&self) -> usize {
+        self.shared.offline_waiters.borrow().len()
     }
 
     /// The pass over `space` this client still owes after changing its
@@ -1984,5 +2296,54 @@ impl E2eeClient {
         *documents = Documents::default();
         self.store.delete(&self.scope).await?;
         Ok(())
+    }
+}
+
+/// Settles once `client` is told it is offline, at once if it is (see
+/// [`E2eeClient::while_online`]). It keeps its waker among the client's
+/// offline waiters while it waits, and takes it out when it ends.
+struct UntilOffline<'a> {
+    client: &'a E2eeClient,
+    id: Option<u64>,
+}
+
+impl std::future::Future for UntilOffline<'_> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let shared = &self.client.shared;
+        if !shared.keys.borrow().online {
+            return std::task::Poll::Ready(());
+        }
+        let id = match self.id {
+            Some(id) => id,
+            None => {
+                let id = shared.next_offline_waiter.get();
+                shared.next_offline_waiter.set(id.wrapping_add(1));
+                self.id = Some(id);
+                id
+            }
+        };
+        let mut waiters = shared.offline_waiters.borrow_mut();
+        match waiters.iter_mut().find(|(entry, _)| *entry == id) {
+            Some((_, waker)) => waker.clone_from(context.waker()),
+            None => waiters.push((id, context.waker().clone())),
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for UntilOffline<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.client
+                .shared
+                .offline_waiters
+                .borrow_mut()
+                .retain(|(entry, _)| *entry != id);
+        }
     }
 }
