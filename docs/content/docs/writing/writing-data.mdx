@@ -696,8 +696,9 @@ Besides `code` and `reason`, the event says what was refused:
   `code`: its wording may change.
 
 To trace every rejection, including those a `wait(...)` already handled, pass
-`{ includeHandled: true }`. Those events have `handled: true`. They go only to listeners that asked
-for them, and Jazz neither logs nor keeps them for later listeners.
+`{ includeHandled: true }`. Those events have `handled: true`, and every other event has
+`handled: false`. Handled events go only to listeners that asked for them, and Jazz neither logs
+nor keeps them for later listeners.
 
 <include cwd lang="ts">
   ../examples/docs/todo-client-localfirst-ts/src/docs-snippets.ts#writing-mutation-error-trace-ts
