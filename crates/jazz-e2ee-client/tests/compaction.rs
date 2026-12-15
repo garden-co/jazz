@@ -2723,6 +2723,61 @@ fn drive_until_held<F: std::future::Future>(
     );
 }
 
+/// Contract: the author's step a delivery pass runs after its last batch
+/// waits for the authority like the batches; when the server goes silent
+/// and the client goes offline, the pass answers at once instead of
+/// waiting for the next connection, and the step runs again online.
+///
+/// ```text
+/// alice ──rotate──► v1; pass: batches done, step reads (server silent)
+/// offline ──► pass answers 0
+/// online: pass ──step──► only v1's deliveries live
+/// ```
+#[test]
+fn a_passs_author_step_waiting_for_the_authority_ends_offline() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 2..=4 {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 3);
+        assert_eq!(alice.rotate(&server, space), 3);
+        let address = alice.address(space);
+
+        alice.client.hold_pass_author_steps_for_test(true);
+        let mut pass = std::pin::pin!(deliver_for(&alice.client, &alice.db, &address));
+        drive_until_held(&server, &alice.db, pass.as_mut(), || {
+            alice.client.pass_author_step_held_for_test()
+        });
+        alice.client.hold_pass_author_steps_for_test(false);
+        // The server stops answering: only Alice's store runs from here.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..200 {
+            assert!(
+                pass.as_mut().poll(&mut context).is_pending(),
+                "the step reads the authority"
+            );
+            block_on(alice.db.tick()).unwrap();
+        }
+        alice.client.set_online(false);
+        let std::task::Poll::Ready(answer) = pass.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline");
+        };
+        assert_eq!(answer.unwrap(), 0);
+
+        alice.client.set_online(true);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(live(&server, space), [BTreeSet::new(), members]);
+    });
+}
+
 /// Contract: a batch of a rotation's rest takes its members off that
 /// rotation's rest only, never off a newer rotation's that replaced it
 /// while the batch was in flight. Alice rotates a space with Bob, leaving

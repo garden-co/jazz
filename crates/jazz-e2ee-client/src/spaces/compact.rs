@@ -382,15 +382,20 @@ impl E2eeClient {
             {
                 return Ok((result, None));
             }
-            let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
-                let mut recipients = BTreeSet::new();
-                let mut authored = None;
-                let count = self
-                    .compact_step(db, tx, space, target, &mut recipients, &mut authored)
-                    .await?;
-                Ok((count, recipients, authored))
-            })
-            .await;
+            // Each transaction reads the authority, which the core waits for
+            // across reconnects. Going offline ends the wait: the
+            // transaction is abandoned, and the step fails as one that
+            // started offline does (see `E2eeClient::while_online`).
+            let outcome = self
+                .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    let mut recipients = BTreeSet::new();
+                    let mut authored = None;
+                    let count = self
+                        .compact_step(db, tx, space, target, &mut recipients, &mut authored)
+                        .await?;
+                    Ok((count, recipients, authored))
+                }))
+                .await;
             match outcome {
                 Ok((count, recipients, authored)) => {
                     current = authored;
