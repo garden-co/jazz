@@ -925,6 +925,10 @@ impl Core {
                     jazz_app_support::jazz::tools::JazzError::Write(message)
                         if jazz_app_support::row_not_observed(&message) =>
                     {
+                        // The message keeps its form; the reason (such as
+                        // `key-pending`, a key this device can't use yet)
+                        // goes to the log.
+                        tracing::debug!(%message, "edit of {name} row {id} refused as not observed");
                         jazz_app_support::Error::Config(format!("no {name} row {id}"))
                     }
                     other => other.into(),
