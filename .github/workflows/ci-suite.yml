@@ -922,52 +922,6 @@ jobs:
         if: always()
         run: sccache --show-stats
 
-  # Encrypted text merges with the gate on, until it goes (plan step 10): a
-  # jazz-napi built with `e2ee-text-merge` and the TypeScript suites whose
-  # cases follow the gate (dev/gates/local-ci-equivalent.mjs
-  # `e2ee-text-merge-napi`). No Turbo signing key: its builds are its own.
-  test-e2ee-text-merge-napi:
-    if: inputs.scope == 'full'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 20
-    container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
-      - uses: ./.github/actions/setup-blacksmith
-        with:
-          sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
-      - name: Run CI-equivalent gate-on jazz-napi partition
-        run: node dev/gates/local-ci-equivalent.mjs --ci-partition e2ee-text-merge-napi
-      - name: Report sccache statistics
-        if: always()
-        run: sccache --show-stats
-
   # jazz-kotlin, the StagePlan Kotlin CLI (examples/stage-plan/apps/kotlin-cli)
   # and the docs' Kotlin snippets (examples/docs/todo-client-kotlin) on the JVM,
   # against jazz-ffi and an in-memory `jazz-tools server`.

@@ -1303,7 +1303,7 @@ impl WireWrite {
     }
 
     /// The stored table the write names.
-    fn table(&self) -> &str {
+    pub(crate) fn table(&self) -> &str {
         match self {
             WireWrite::Insert { table, .. }
             | WireWrite::Update { table, .. }
@@ -4728,7 +4728,7 @@ enum NestedKind {
 
 /// A snapshot whose history this store has not observed (yet): it may be
 /// readable once the store syncs further.
-fn snapshot_unavailable(why: &str) -> Error {
+pub(crate) fn snapshot_unavailable(why: &str) -> Error {
     Error::new(
         crate::options::ErrorCode::NotObserved,
         format!("Snapshot history is unavailable in this store: {why}"),
@@ -9933,8 +9933,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// its rows. A flat-join, aggregate, relation or history read opens
     /// fresh, as does a one-shot read with its own claims (they are not part
     /// of the session's read context the client resumes from), a `since`
-    /// past what this store serves (a reset store), or one at or before the
-    /// current schema's activation (its policies may read differently).
+    /// past what this store serves (a reset store), one at or before the
+    /// current schema's activation (its policies may read differently), or
+    /// one below a delete this store purged of a table the read depends on
+    /// (the purged row left no version to find).
     ///
     /// A store with encryption hooks never resumes: the rows it shipped
     /// were the ones its hooks could open (and its residual kept), which
@@ -10009,6 +10011,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     inputs.extend(self.read_policy_tables(policies, &table, author)?);
                 }
             }
+        }
+        // A row this store purged after `since` left no version to find:
+        // the replica may hold it live, so the read opens fresh.
+        if inputs.iter().any(|table| {
+            self.purged_through(table)
+                .is_some_and(|at| at.t() > since as i64)
+        }) {
+            return Ok(None);
         }
         for table in &inputs {
             if self.owner().by_stored(table).is_none() {
@@ -13256,13 +13266,29 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.visibility_moved = true;
                             }
                         }
-                        let (serializable, settling_writer, result, relayed, resolution) = {
+                        let (
+                            serializable,
+                            settling_writer,
+                            result,
+                            relayed,
+                            resolution,
+                            refused_rows,
+                        ) = {
                             let client = &mut *inner.client_mut().expect("client");
                             // From the pending commit, not what was sent: a
                             // commit refused before sending was never sent.
-                            let (serializable, settling_writer, resolution) = {
+                            let (serializable, settling_writer, resolution, refused_rows) = {
                                 let queue = client.pending.borrow();
                                 let settling = queue.get(tx);
+                                // The rows the commit wrote, for the refusal's
+                                // report: the writer's own, so naming them
+                                // tells it nothing it did not know.
+                                let refused_rows = settling.map_or_else(Vec::new, |p| {
+                                    p.rows
+                                        .iter()
+                                        .map(|(table, row, _)| (table.clone(), *row))
+                                        .collect::<Vec<_>>()
+                                });
                                 let serializable = settling.is_some_and(|p| p.serializable);
                                 // The client runtime's resolution: its fate
                                 // is the runtime's alone (`resolution_commit`).
@@ -13280,7 +13306,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 {
                                     changed.extend(settling.rows.iter().cloned());
                                 }
-                                (serializable, settling_writer, resolution)
+                                (serializable, settling_writer, resolution, refused_rows)
                             };
                             client.stored.remove(&tx);
                             client.sent.settle(&id);
@@ -13289,7 +13315,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             // report, not this store's. One whose session is gone
                             // is reported as the commit the session made.
                             let relayed = client.pending.borrow().relayed_fates.contains_key(&tx);
-                            (serializable, settling_writer, result, relayed, resolution)
+                            (
+                                serializable,
+                                settling_writer,
+                                result,
+                                relayed,
+                                resolution,
+                                refused_rows,
+                            )
                         };
                         if let Err(error) = &result {
                             let origins = inner.relayed_origins(tx)?;
@@ -13320,11 +13353,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             if let (Some(rejections), false) =
                                 (inner.upstream_rejections.borrow_mut().as_mut(), relayed)
                             {
+                                let rows = inner.rejected_rows(
+                                    refused_rows
+                                        .iter()
+                                        .map(|(table, row)| (table.as_str(), *row)),
+                                );
                                 let rejection = |writer, seq| crate::db::UpstreamRejection {
                                     writer,
                                     seq,
                                     error: error.clone(),
                                     serializable,
+                                    rows: rows.clone(),
                                 };
                                 if origins.is_empty() && !resolution {
                                     rejections.push(rejection(me, tx));
@@ -14673,6 +14712,31 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .flat_map(|cells| cells.keys())
                 .all(|name| name.starts_with('$') || table.has_column(name))
         })
+    }
+
+    /// The name the owner's schema gives the table stored as `stored`
+    /// (itself when no table is stored under it).
+    pub(crate) fn current_table_name(&self, stored: &str) -> String {
+        self.owner()
+            .tables
+            .values()
+            .find(|table| table.stored.as_str() == stored)
+            .map_or_else(|| stored.to_owned(), |table| table.name.to_string())
+    }
+
+    /// The rows `rows` names, once each in order, by the owner's names.
+    pub(crate) fn rejected_rows<'a>(
+        &self,
+        rows: impl IntoIterator<Item = (&'a str, RowUuid)>,
+    ) -> Vec<crate::db::RejectedRow> {
+        let mut seen = HashSet::new();
+        rows.into_iter()
+            .filter(|&(table, row)| seen.insert((table, row)))
+            .map(|(table, row)| crate::db::RejectedRow {
+                table: self.current_table_name(table),
+                row,
+            })
+            .collect()
     }
 
     /// `message` (about a replicated write, which names tables and
@@ -18452,6 +18516,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let read = ReadSpec {
                     position: Position::Current,
                     cut: viewed.cut.or(pinned.map(Cut::at)),
+                    in_transaction: false,
                     include_deleted,
                     settled_only: strict,
                     view: viewed.view,

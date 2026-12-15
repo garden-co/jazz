@@ -4,10 +4,9 @@ import {
   BINDING_ORIGIN,
   bindingCredential,
   bindingTransport,
-  networkTransport,
-  refuseRedirect,
   type CoreBinding,
-} from "./core-transport.js";
+} from "../cloudflare/binding.js";
+import { networkTransport, refuseRedirect } from "./core-transport.js";
 import { remote, unreachableCore } from "./remote-provider.js";
 import { logStoreOpened } from "./store-log.js";
 import type { JazzCoreOpenContext, JazzProvider } from "./core-provider.js";
@@ -56,7 +55,7 @@ const DURABLE_OBJECT_APP_ID = /^[A-Za-z0-9_-]{1,128}$/;
  * A core running in a Cloudflare Durable Object: one SQLite-backed object per
  * app, in a Worker you deploy that exports `JazzCore` and forwards requests to
  * it with `routeJazzRequest`. Create that class with `createJazzCore` from
- * `jazz-tools/durable-object`. `url` is
+ * `jazz-tools/cloudflare`. `url` is
  * that Worker's origin (e.g. `https://my-app-jazz.example.workers.dev`) and
  * `secret` its `JAZZ_CORE_SECRET`: a random string of at least 32 characters
  * that stays the same across deployments. The object keeps its own app id,

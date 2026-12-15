@@ -19,8 +19,11 @@ const WAKING_STATUSES = new Set([502, 503, 504]);
  */
 export const BUNDLE_HEADER = "x-jazz-bundle";
 
-/** What an admission answered with. */
+/** Identifies the app whose verified request sessions a trusted client may use. */
+export const APP_ID_HEADER = "x-jazz-app-id";
+
 export interface BackendAdmission {
+  appId?: string;
   /** The bundle the main backend pins this client to; absent from an older main backend or a bare core. */
   bundle?: string;
 }
@@ -110,7 +113,8 @@ export async function admitBackendSecret(
       );
       if (response.status === 204) {
         const bundle = response.headers.get(BUNDLE_HEADER)?.trim().toLowerCase();
-        return bundle ? { bundle } : {};
+        const appId = response.headers.get(APP_ID_HEADER);
+        return { ...(bundle && { bundle }), ...(appId && { appId }) };
       }
       failure = Object.assign(new Error(`Backend admission failed (${response.status})`), {
         status: response.status,
