@@ -38,8 +38,9 @@ so `title` is a string.
 - `equality: true` lets you filter the column by exact value. The server can then tell which rows
   share a value, but not what the value is. Other encrypted columns can't be filtered.
 - `.encrypted()` covers the whole stored value, including an array or a JSON value.
-- Computed fields, transformed columns, relation columns and columns with a merge strategy can't
-  be encrypted. A space's `id` and the column its relation uses stay plain.
+- Computed fields, transformed columns, relation columns and counter or set columns can't be
+  encrypted. A space's `id` and the column its relation uses stay plain. Text columns that merge
+  concurrent edits can: see [Encrypted text](/docs/e2ee/text).
 - `isMember(table, id)` is true when the signed-in account is a member of that space. A space
   table's read rule must be `isMember` of its own `id`, as `projects` has above. You can combine
   it with other conditions in `allOf`. Deploy refuses the app otherwise.
@@ -104,7 +105,8 @@ Until a space's key reaches this device, writes to that space fail with `key-pen
 
 A read leaves out the rows this device can't decrypt and tells you which ones.
 `unreadableRows(result)` returns each with its `table`, `id`, `column` and a `code` such as
-`key-pending`, `key-unavailable` or `invalid-ciphertext`.
+`key-pending`, `key-unavailable`, `invalid-ciphertext` or, for an
+[encrypted text column](/docs/e2ee/text#what-users-see), `merge-pending`.
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-unreadable-rows-ts

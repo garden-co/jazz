@@ -219,6 +219,9 @@ public final class JazzSession: Sendable {
     public func reopenDeviceAccount() async throws { try await call { try $0.reopenDeviceAccount() } }
 
     /// Links the signed-in device account to the user `bearer` names.
+    ///
+    /// With memory storage, writes made while the link runs may be lost;
+    /// the session then reports `unsynced`.
     public func linkDeviceAccount() async throws { try await call { try $0.linkDeviceAccount() } }
 
     /// The device account's key (`jazz-auth-v1:…`): keep it as a password.

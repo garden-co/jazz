@@ -334,20 +334,20 @@ sides advertise it, and only a link that negotiated it carries them: rows of
 `__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22), and row batches
 with merge metadata. Annotations and fates travel with their images in
 Rows v1, or the legacy `MergeRows` encoding (tag 23) as
-negotiated. A
-build without encrypted text merges (the gate off, as every build before
-them) never admits a schema version with an encrypted text column: its
-loaders refuse the app, and a catalogue holding such a version fails to
-decode. So an old client cannot open such an app and never reads those
-columns as sent. Every link kind of a gated build negotiates the feature
-over the network (servers, native transports, the Durable Object host); a
-native relay serves its foregrounds, and a browser worker its tabs, in
-process with this build's own features. The bindings' other host links
-(a tab's link to its worker, a NAPI upstream) carry the feature once the
-bindings build with the gate (plan step 10). A
-client whose app declares an encrypted text column refuses to open on a link
-without it, rather than silently reading or writing that column as
-last-writer-wins. The authority enforces the same from its side: it refuses
+negotiated. Every build advertises the feature. An older build, without
+encrypted text merges, never admits a schema version with an encrypted text
+column: its loaders refuse the app, and a catalogue holding such a version
+fails to decode. So an old client cannot open such an app and never reads
+those columns as sent. Every link kind negotiates the feature over the
+network (servers, native transports, the Durable Object host); a native
+relay serves its foregrounds, and a browser worker its tabs, in process with
+this build's own features, and the bindings' other host links (a tab's link
+to its worker, a NAPI upstream) carry the features their carrier negotiated.
+A peer that does not advertise the feature (an older build) is refused for an
+app with an encrypted text column: a client whose app declares an encrypted
+text column refuses to open on a link without it, rather than silently
+reading or writing that column as last-writer-wins. The authority enforces
+the same from its side: it refuses
 a commit that writes an encrypted text column (authors it) from a link that
 did not negotiate the feature, with a typed rejection (`Rejected`, reason
 `encrypted-text-merge-unsupported`), since such a writer would build on
@@ -1189,7 +1189,10 @@ The responder opens a resumed read one of three ways:
   a flat join, an aggregate, a relation or a history read, the
   session has its own claims (policies read them, and they are not part of
   what the client resumes from), `since` is past what the store serves (a
-  reset store), or `since` is at or before the current schema's activation.
+  reset store), `since` is at or before the current schema's activation, or
+  `since` is below the newest delete the store purged of a table the read
+  depends on (ch. 4 §4.9, `INV-HIST-35`): no version after `since` records
+  that delete, so a resume would leave the replica's copy of the row live.
   The opening ships the whole result (`INV-SYNC-24`).
 - **Since**, when no membership input moved: no table the read, its supporting
   rows or their policies read has a version after `since`. The opening ships

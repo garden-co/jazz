@@ -60,6 +60,7 @@ import type {
   TxId,
   InsertResult,
   MutationErrorEvent,
+  MutationErrorListenerOptions,
   MutationResult,
   OpenTransactionId,
   ExplainedRows,
@@ -403,6 +404,8 @@ type NativeDb = {
     authRejected?: string | null;
   };
   registerSchema(schema: Uint8Array, migrations?: Uint8Array): NativeDb;
+  /** Browser WASM only: see `NativeRuntimeAdapter.admitSiblingBuild`. */
+  admitSiblingBuild?(schema: Uint8Array, migrations?: Uint8Array): void;
   beginTransaction(
     openTransactionId: string,
     kind: TransactionKind,
@@ -1157,6 +1160,8 @@ export class NativeRuntimeAdapter implements Runtime {
   private authFailureCallback: ((reason: string, message?: string) => void) | null = null;
   private authRestoredCallback: (() => void) | null = null;
   private mutationErrorCallback: ((event: MutationErrorEvent) => void) | null = null;
+  /** Whether {@link mutationErrorCallback} takes handled rejections too. */
+  private mutationErrorsIncludeHandled = false;
   private serverTransportErrorCallback:
     | ((error: Error, state: { retrying: boolean }) => void)
     | null = null;
@@ -1447,6 +1452,24 @@ export class NativeRuntimeAdapter implements Runtime {
 
   /** The migrations this runtime's app ships (see {@link ClientMigrations}). */
   readonly migrations: ClientMigrations | undefined;
+
+  /**
+   * Admit another build of the app (`schema`, shipping `migrations`) into
+   * this open store beside its current schema, when the two differ only in
+   * indexes: the store builds that build's indexes, and sessions of its
+   * version are served. Throws, admitting nothing, when the store refuses
+   * it (they differ in more, the lens to its version isn't empty, or this
+   * runtime can't).
+   */
+  admitSiblingBuild(schema: WasmSchema, migrations?: ClientMigrations): void {
+    if (!this.db.admitSiblingBuild) {
+      throw new Error("This Jazz runtime can't admit another build into an open store");
+    }
+    this.db.admitSiblingBuild(
+      encodeSchema(schema),
+      migrations ? clientMigrationsBytes(migrations) : undefined,
+    );
+  }
 
   /** A view of `schema`, whose app ships `migrations` (see {@link ClientMigrations}). */
   registerSchemaView(schema: WasmSchema, migrations?: ClientMigrations): NativeRuntimeAdapter {
@@ -4038,9 +4061,13 @@ export class NativeRuntimeAdapter implements Runtime {
     this.authRestoredCallback = callback;
   }
 
-  onMutationError(callback: (event: MutationErrorEvent) => void): void {
-    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback);
+  onMutationError(
+    callback: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback, options);
     this.mutationErrorCallback = callback;
+    this.mutationErrorsIncludeHandled = options?.includeHandled === true;
     this.db.onMutationError((event) => this.deliverMutationError(event));
   }
 
@@ -4231,6 +4258,8 @@ export class NativeRuntimeAdapter implements Runtime {
     const transactionId = event.transaction.transactionId;
     if (this.deliveredMutationErrors.has(transactionId)) return;
     this.deliveredMutationErrors.add(transactionId);
+    // A rejection a wait handled goes only to a callback that asked for it.
+    if (event.handled && !this.mutationErrorsIncludeHandled) return;
     this.mutationErrorCallback?.(event);
   }
 
