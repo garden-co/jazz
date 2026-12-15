@@ -596,7 +596,9 @@ pub(crate) struct KeyState {
     /// tokens (protocol §4.5).
     pub(crate) online: bool,
     /// Whether the host has told the client the link's state
-    /// ([`crate::E2eeClient::set_online`]) at least once: only then does
+    /// ([`crate::E2eeClient::set_online`]) at least once, or noted that it
+    /// reports it from here ([`crate::E2eeClient::note_link_reported`], a
+    /// host whose first live link is not told): only then does
     /// going offline end a wait for the authority, so only then do the
     /// delivery pass's reads wait for it (see `Shared::authority_reads`).
     /// A host that never says keeps them answering from the replica once

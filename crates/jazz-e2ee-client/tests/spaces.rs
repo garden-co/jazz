@@ -10632,11 +10632,23 @@ enum CutOrder {
     StoreFirstDuringTheCall,
 }
 
+/// How Alice's host told her runtime about the link before the cut, in
+/// [`deliver_after_a_cut`].
+#[derive(Clone, Copy, Debug)]
+enum HostStart {
+    /// Told online (`set_online(true)`), as the browser and Node hosts do.
+    ToldOnline,
+    /// Told nothing, the first live link only noted (`note_link_live`): a
+    /// Rust-client host, whose runtime takes the connection for up and is
+    /// told only when it goes down.
+    FirstLiveNoted,
+}
+
 /// Alice's owner-only space "plans", every delivery done, with her runtime
-/// online and idle; then the link is lost, heard of in `order`, and the
-/// app calls `keysDeliver`. Its answer, once the runtime and the store
-/// both know if it did not answer before.
-fn deliver_after_a_cut(order: CutOrder) -> serde_json::Value {
+/// online and idle, its host started as `start`; then the link is lost,
+/// heard of in `order`, and the app calls `keysDeliver`. Its answer, once
+/// the runtime and the store both know if it did not answer before.
+fn deliver_after_a_cut(start: HostStart, order: CutOrder) -> serde_json::Value {
     let server = secure_authority_with(&EncryptionSettings::default(), None);
     let mut alice = device(&server, account(0xa1), MemoryStore::new(), 1);
     alice.activate(&server);
@@ -10655,7 +10667,10 @@ fn deliver_after_a_cut(order: CutOrder) -> serde_json::Value {
         Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
         Rc::clone(&db),
     );
-    runtime.set_online(true);
+    match start {
+        HostStart::ToldOnline => runtime.set_online(true),
+        HostStart::FirstLiveNoted => runtime.note_link_live(),
+    }
     let mut idle = 0;
     drive(&server, &[&db], async {
         while idle <= 50 {
@@ -10747,7 +10762,40 @@ fn an_offline_delivery_answers_the_same_whichever_side_hears_of_the_cut_first() 
             CutOrder::StoreFirst,
             CutOrder::StoreFirstDuringTheCall,
         ] {
-            let answer = deliver_after_a_cut(order);
+            let answer = deliver_after_a_cut(HostStart::ToldOnline, order);
+            assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
+            assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
+            let reason = answer["failures"][0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("this client is offline"),
+                "{order:?}: {reason}"
+            );
+        }
+    });
+}
+
+/// Contract: a host that never tells its runtime the link is up (a
+/// Rust-client host: the runtime takes the connection for up, the first
+/// live link is only noted) gets the same offline answer on the session's
+/// first drop, whichever side hears of it first: once noted, the delivery
+/// pass's reads wait for the server, and the host's offline notice ends
+/// them.
+///
+/// ```text
+/// alice: never told online, first live link noted ── link lost ──► keysDeliver
+///   runtime told offline first              ──► { failed: 1, reason: "…offline" }
+///   store's link dropped first              ──► the same
+///   store's link dropped during the call    ──► the same
+/// ```
+#[test]
+fn an_offline_delivery_on_the_first_drop_after_a_noted_live_link_fails_offline() {
+    within(|| {
+        for order in [
+            CutOrder::RuntimeFirst,
+            CutOrder::StoreFirst,
+            CutOrder::StoreFirstDuringTheCall,
+        ] {
+            let answer = deliver_after_a_cut(HostStart::FirstLiveNoted, order);
             assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
             assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
             let reason = answer["failures"][0]["reason"].as_str().unwrap();
