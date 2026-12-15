@@ -15,11 +15,14 @@
 //! would store or govern rows differently is refused.
 
 use jazz_types::legacy_test_future::ResultFutureExt;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, Migrations, ReadOpts, block_on,
+    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, Migrations, ReadOpts, SyncMessage,
+    Transport, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -27,6 +30,7 @@ use jazz::query::{OrderDirection, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, PolicyExpr, SchemaBuilder, TableSchemaBuilder};
+use jazz::wire::TransportError;
 
 use crate::common::{
     allow_all_policies, compile_schema, duplex_transport, read_and_allow_all_writes,
@@ -312,5 +316,117 @@ fn a_build_that_differs_in_more_than_indexes_is_refused() {
     assert!(
         declared_task_indexes(directory.path()).is_empty(),
         "nothing admitted"
+    );
+}
+
+/// One side of a duplex link that counts the messages it sends.
+struct Counted {
+    outbound: Rc<RefCell<VecDeque<SyncMessage>>>,
+    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
+    sent: Rc<Cell<usize>>,
+}
+
+impl Transport for Counted {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.sent.set(self.sent.get() + 1);
+        self.outbound.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+}
+
+/// Link `client` to `server`: how many messages the server sends it.
+fn counted_link(client: &Db, server: &Db) -> Rc<Cell<usize>> {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let (to_server, to_client) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    block_on(client.connect_upstream(Box::new(Counted {
+        outbound: up.clone(),
+        inbound: down.clone(),
+        sent: to_server,
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Counted {
+                outbound: down,
+                inbound: up,
+                sent: to_client.clone(),
+            }),
+            AuthorSubject::SYSTEM,
+        )
+        .unwrap();
+    to_client
+}
+
+/// Admitting a build the store already serves, again or after the other
+/// build, is a no-op for the tabs on it: alice's subscribed tab hears
+/// nothing more, for a build that added a single-column index (the same
+/// version, whose entry the store widens to both builds' indexes) as for
+/// one that added a composite index (a version beside its own).
+///
+/// ```text
+/// alice's tab ◄── worker ──admit B──► (tab catches up)
+///                        ──admit B, admit A again──► (tab hears nothing)
+/// ```
+#[test]
+fn admitting_a_build_the_store_serves_resets_no_session() {
+    let single = schema(tasks().index_only(["rank"]));
+    for (label, build, lineage) in [
+        ("single-column", single, Migrations::default()),
+        ("composite", composite(), composite_lineage()),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let worker = worker(directory.path());
+        let alice = tab(3, plain(), Migrations::default());
+        let heard = counted_link(&alice, &worker);
+        let page = alice.prepare_query(&Query::from("tasks")).unwrap();
+        let _live = block_on(alice.subscribe(&page, ReadOpts::default())).unwrap();
+        pump(&[&alice, &worker, &alice]);
+
+        block_on(worker.admit_sibling_build(build.clone(), lineage.clone())).unwrap();
+        pump(&[&alice, &worker, &alice]);
+        let after_first = heard.get();
+
+        block_on(worker.admit_sibling_build(build.clone(), lineage.clone())).unwrap();
+        block_on(worker.admit_sibling_build(plain(), Migrations::default())).unwrap();
+        pump(&[&alice, &worker, &alice]);
+        assert_eq!(
+            heard.get(),
+            after_first,
+            "{label}: a repeat admission reaches no tab"
+        );
+    }
+}
+
+/// After a build that added a single-column index shares the store, a
+/// schema view of either build registers on it (the store serves a superset
+/// of each one's indexes); a view declaring an index the store hasn't built
+/// is still refused.
+#[test]
+fn a_view_of_either_build_registers_once_they_share_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let worker = worker(directory.path());
+    let indexed = schema(tasks().index_only(["rank"]));
+    block_on(worker.admit_sibling_build(indexed.clone(), Migrations::default())).unwrap();
+
+    assert!(
+        block_on(worker.register_schema_view(indexed)).is_ok(),
+        "the joining build"
+    );
+    assert!(
+        block_on(worker.register_schema_view(plain())).is_ok(),
+        "the opener's build"
+    );
+    let unbuilt = schema(tasks().index_only(["title"]));
+    let error = match block_on(worker.register_schema_view(unbuilt)) {
+        Ok(_) => panic!("a view planning on an unbuilt index registered"),
+        Err(error) => error,
+    };
+    assert!(
+        error.message.contains("index metadata conflicts"),
+        "{error:?}"
     );
 }
