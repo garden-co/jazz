@@ -4862,10 +4862,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         let version = schema.version_id();
         if let Some((_, known)) = admitted.iter().find(|(id, _)| *id == version) {
-            if same_tables(known, &schema, |l, r| l == r) {
+            // The store already keeps every index this build declares (the
+            // same build again, or one with fewer): nothing to admit, and no
+            // session is reset.
+            if indexes_cover(known, &schema) {
                 return Ok(());
             }
-            self.admit(schema, &[]).await?;
+            self.admit(schema.clone(), &[]).await?;
+            // Serve the version with the union of both builds' indexes, so
+            // admitting either again is a no-op and a view of either fits.
+            let joined = known.with_single_column_indexes_of(&schema);
+            let inner = self.inner.without_overlay();
+            if let Some((_, entry)) = Rc::make_mut(&mut *inner.admitted.borrow_mut())
+                .iter_mut()
+                .find(|(id, _)| *id == version)
+            {
+                *entry = joined;
+            }
         } else {
             let from = current.version_id();
             let lens = migrations
@@ -12345,6 +12358,21 @@ fn check_direct_lens(source: &JazzSchema, target: &JazzSchema) -> Result<(), Err
     Ok(())
 }
 
+/// Whether every index `schema` declares is among `admitted`'s, table by
+/// table: a store serving `admitted` already holds what `schema` plans on.
+fn indexes_cover(admitted: &JazzSchema, schema: &JazzSchema) -> bool {
+    schema.tables().iter().all(|table| {
+        admitted
+            .tables()
+            .iter()
+            .find(|known| known.name == table.name)
+            .is_some_and(|known| {
+                table.indexed_columns.is_subset(&known.indexed_columns)
+                    && table.composite_indexes.is_subset(&known.composite_indexes)
+            })
+    })
+}
+
 /// Whether two schemas store rows identically and govern them alike: equal
 /// in every table but their indexes (`indexed_columns`,
 /// `composite_indexes`).
@@ -12493,17 +12521,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if !same_tables(admitted, &schema, same_policies)
                     && same_tables(admitted, &schema.without_permissions(), same_policies)
                 {
-                    *admitted = schema.clone();
+                    // Keeping the indexes the store serves for the version.
+                    *admitted = schema.with_single_column_indexes_of(admitted);
                 }
                 if !same_tables(admitted, &schema, same_policies) {
                     return Err(schema_error(
                         "schema view policy metadata conflicts with its admitted structural schema",
                     ));
                 }
-                if !same_tables(admitted, &schema, |l, r| {
-                    l.indexed_columns == r.indexed_columns
-                        && l.composite_indexes == r.composite_indexes
-                }) {
+                // A view may declare fewer indexes than the store serves for
+                // its version (another build sharing it added some, see
+                // `admit_sibling_build`), never one the store lacks.
+                if !indexes_cover(admitted, &schema) {
                     return Err(schema_error(
                         "schema view index metadata conflicts with its admitted structural schema",
                     ));
