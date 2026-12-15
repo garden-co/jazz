@@ -48,6 +48,7 @@ import {
   type Transport,
 } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { encodeSchema } from "../runtime/native-runtime/schema-codec.js";
+import { getRuntimeSchemaCacheKey } from "../drivers/schema-wire.js";
 import { deliverMutationErrorToAttachedPeers } from "./mutation-error-delivery.js";
 import { toError } from "../runtime/util.js";
 import { sameLinkStatus } from "../runtime/sync-status.js";
@@ -122,6 +123,12 @@ type RuntimeContext = {
   closing: Promise<void> | null;
   /** Handing the store to a newer build of the app (see `handOffToNewerBuild`). */
   newerBuildHandoff: Promise<void> | null;
+  /**
+   * The exact schemas (`getRuntimeSchemaCacheKey`) of the builds whose tabs
+   * share this store: the one that opened it, and every build differing
+   * only in indexes that it admitted beside it (see `admitSiblingBuild`).
+   */
+  buildSchemas: Set<string>;
   idleReleaseTimer: ReturnType<typeof setTimeout> | null;
   pageStore: IndexedDbPageStore | null;
   disposePageStoreInvalidation: (() => void) | null;
@@ -1170,6 +1177,30 @@ async function connectTab(
     let admission = context
       ? compareRuntimeAdmission(context.fingerprint, message.fingerprint, message.options.schema)
       : "admit";
+    // A tab of a build differing only in indexes shares the store once the
+    // store admits its schema beside its own (building its indexes, so its
+    // queries never scan for want of one). If the store refuses it, the
+    // builds are ordered as for any other schema.
+    if (
+      context &&
+      admission === "admit" &&
+      !context.newerBuildHandoff &&
+      Object.keys(message.options.schema).length > 0 &&
+      !context.buildSchemas.has(getRuntimeSchemaCacheKey(message.options.schema))
+    ) {
+      const shared = context;
+      await shared.initialize;
+      assertAdmission();
+      if (shared.closing || contexts.get(key) !== shared) {
+        // Released meanwhile: with no context left, this tab opens the store
+        // with its own schema; another tab's new one is waited for, as for
+        // any build it can't yet share.
+        context = contexts.get(key);
+        if (context) admission = "held-by-another-build";
+      } else if (!admitSiblingBuild(shared, message.options)) {
+        admission = "held-by-another-build";
+      }
+    }
     // A store being handed to a newer build takes no more tabs of the build
     // it leaves: they're older than the one waiting for it.
     if (context?.newerBuildHandoff && admission === "admit") {
@@ -1324,6 +1355,7 @@ function createContext(
     initialize: Promise.resolve(),
     closing: null,
     newerBuildHandoff: null,
+    buildSchemas: new Set([getRuntimeSchemaCacheKey(options.schema)]),
     idleReleaseTimer: null,
   };
   const initializeContext = contextInitializationTail.then(() => initialize(context));
@@ -2555,6 +2587,27 @@ async function handOffToNewerBuild(context: RuntimeContext): Promise<void> {
     context.newerBuildHandoff = null;
   });
   await context.newerBuildHandoff;
+}
+
+/**
+ * Admit the build of `options` (a joining tab's) into `context`'s open store
+ * beside the schema it opened with, when its schema differs only in indexes
+ * (the admission check found the rest equal). Whether the tab may share the
+ * store: `false` when the store refused it, admitting nothing.
+ */
+function admitSiblingBuild(context: RuntimeContext, options: BrowserWorkerInitOptions): boolean {
+  if (Object.keys(options.schema).length === 0) return true;
+  const key = getRuntimeSchemaCacheKey(options.schema);
+  if (context.buildSchemas.has(key)) return true;
+  if (!context.runtime) return false;
+  try {
+    context.runtime.admitSiblingBuild(options.schema, options.migrations);
+  } catch (error) {
+    console.warn("Jazz: this store can't share another build of the app", error);
+    return false;
+  }
+  context.buildSchemas.add(key);
+  return true;
 }
 
 async function releaseIdleContext(context: RuntimeContext): Promise<void> {

@@ -385,6 +385,17 @@ JazzSession *jazz_session_open(const char *config_json, JazzTokenCallback token_
  *   "createDeviceAccount" {} | "reopenDeviceAccount" {}
  *   | "restoreDeviceAccount" {"deviceKey"} | "linkDeviceAccount" {}
  *   | "signOut" {} (the session stays, signed out) | "retry" {} -> null
+ *                     With "storage": "memory", "linkDeviceAccount" first
+ *                     waits up to 10 s for the device account's writes to
+ *                     reach the server; it is refused if they haven't
+ *                     (nothing linked, the device account stays signed in).
+ *                     Writes made while the link runs and still unsent 10 s
+ *                     after it are lost with the device's client: the
+ *                     snapshot's "error" then says so (kind "unsynced").
+ *                     A sign-in that links its guest ("linkGuest") waits
+ *                     the same 10 s but links anyway, reporting unsent
+ *                     writes as "unsynced": its user keeps the guest's
+ *                     account.
  *   "exportDeviceKey" {} -> "jazz-auth-v1:..."
  *   "close" {} -> null (closes without freeing: see the top). May run
  *              beside any other call, and on a closed session; closing

@@ -2323,7 +2323,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     const user = await authenticate(request);
     if (!user) return new Response("signed_out", { status: 401 });
     const account = await accountOf(user.userId);
-    const expiresAt = Math.floor(Date.now() / 1000) + (options.sessionTtlSeconds ?? 3600);
+    const expiresAt = reportedExpiry(user.expiresAt);
     return Response.json(
       { account, identity: identity(user.userId), claims: user.claims ?? {}, expiresAt },
       { headers: { "Cache-Control": "no-store" } },
@@ -2511,6 +2511,16 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     return claims.nonce;
   }
 
+  /**
+   * The expiry a sign-in or link reports, in whole seconds since the epoch:
+   * the earlier of the app's `authenticate` expiry and the session limit,
+   * the same deadline the sync connection keeps.
+   */
+  function reportedExpiry(expiresAtSeconds: number): number {
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    return Math.floor(sessionDeadline(now, expiresAtSeconds, options.sessionTtlSeconds) / 1000);
+  }
+
   /** A challenge for the guest to sign before it links to the signed-in user. */
   async function backendLinkChallenge(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response(null, { status: 405 });
@@ -2657,7 +2667,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         return new Response("guest_key_revoke_failed", { status: 500 });
       }
     }
-    const expiresAt = Math.floor(Date.now() / 1000) + (options.sessionTtlSeconds ?? 3600);
+    const expiresAt = reportedExpiry(user.expiresAt);
     return Response.json(
       { account, identity: identity(user.userId), claims: user.claims ?? {}, expiresAt },
       { headers: { "Cache-Control": "no-store" } },

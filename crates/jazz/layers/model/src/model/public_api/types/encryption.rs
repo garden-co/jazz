@@ -31,7 +31,7 @@ pub struct E2eeDeclarations {
 }
 
 /// The app-wide settings: the top-level `encryption` object of the app file.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EncryptionSettings {
     /// Whether an account may be reset (protocol §2.11). Off by default.
@@ -42,6 +42,37 @@ pub struct EncryptionSettings {
     /// built-in mechanisms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanisms: Option<serde_json::Value>,
+    /// The version of the policies Jazz derives for its system tables
+    /// (`systemPolicies`): [`FIRST_SYSTEM_POLICIES`] when omitted. A later
+    /// version may allow or refuse more from then on; a released version
+    /// never changes. Left out when serialized at the first version, so a
+    /// first-release app's deploy body and bundle id stay the same.
+    #[serde(
+        default = "first_system_policies",
+        skip_serializing_if = "is_first_system_policies"
+    )]
+    pub system_policies: u32,
+}
+
+/// The first release's system policies version.
+pub const FIRST_SYSTEM_POLICIES: u32 = 1;
+
+fn first_system_policies() -> u32 {
+    FIRST_SYSTEM_POLICIES
+}
+
+fn is_first_system_policies(version: &u32) -> bool {
+    *version == FIRST_SYSTEM_POLICIES
+}
+
+impl Default for EncryptionSettings {
+    fn default() -> Self {
+        Self {
+            allow_account_reset: false,
+            mechanisms: None,
+            system_policies: FIRST_SYSTEM_POLICIES,
+        }
+    }
 }
 
 /// The prefix of a table's equality columns, which hold an encrypted

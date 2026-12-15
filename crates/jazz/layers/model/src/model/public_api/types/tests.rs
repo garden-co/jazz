@@ -1279,10 +1279,9 @@ fn merge_fn_versions_need_a_text_strategy() {
 
 /// A text strategy on a required `bytes` column is the stored column of an
 /// encrypted text column (SPEC 4 `INV-HIST-24`'s exception): the schema
-/// takes it only with the `e2ee-text-merge` gate on, and never on an
-/// optional one or for `counter` or `g-set`.
+/// takes it, but never on an optional one or for `counter` or `g-set`.
 #[test]
-fn a_text_strategy_on_bytes_follows_the_gate() {
+fn a_text_strategy_on_bytes_is_the_encrypted_text_exception() {
     let bytes = |strategy| {
         ColumnDescriptor::new("body", ColumnType::Bytea)
             .merge_strategy(strategy)
@@ -1293,7 +1292,7 @@ fn a_text_strategy_on_bytes_follows_the_gate() {
         ColumnMergeStrategy::Markdown,
         ColumnMergeStrategy::Html,
     ] {
-        assert_eq!(bytes(strategy).is_ok(), cfg!(feature = "e2ee-text-merge"));
+        assert!(bytes(strategy).is_ok());
         assert!(
             ColumnDescriptor::new("body", ColumnType::Bytea)
                 .nullable()

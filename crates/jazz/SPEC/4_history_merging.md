@@ -27,6 +27,8 @@ Invariant digest:
 - `INV-HIST-31`: A write that authors a text-merging column, or carries chunked values as edits or trees over a version, to a row whose current version is marked `HISTORY_DROPPED`, whose writer's chain (§4.6) starts at a version the authority no longer holds, MUST be refused with reason `base_truncated`; any other write over such a base MUST apply as a blind write.
 - `INV-HIST-32`: A row erasure (`Db::erase_rows`, authority only) MUST, on every branch of each listed row and of its encrypted text-merge rows (E2EE §5.7), delete every version the authority keeps and leave one tombstone at a fresh position: deleted, without content, every stored cell NULL, marked `PURGED`. It MUST NOT drop a dedupe entry, and MUST be refused for a table with `branchBy`, and while a cross-shard commit holds the row or the row has changes not yet dispatched.
 - `INV-HIST-33`: Core MUST refuse every write of an erased row (an insert, update, delete or restore of its id, from any node, merged or not) with reason `row_erased`, taking its commit with it, and MUST answer a session that may not read the row as for a row it does not hold.
+- `INV-HIST-34`: An authority MAY purge a deleted row of a table whose deleted rows it purges (superseded space-key deliveries only), removing its tombstone and every history image together, and only once its delete position is at or below the position of the store's wall clock less the purge horizon, in a tick's purge pass that runs after that tick's fanout. A replica MUST NOT purge.
+- `INV-HIST-35`: Once an authority purged a row of a table, a read that would need it MUST NOT be answered without it: a read resuming from a `since` below the table's newest purged delete MUST open fresh, a read at a cut below it MUST be refused (a conflict in a serializable transaction, a permanent query error otherwise), and a history read of the table MUST be refused.
 - `INV-HIST-11`: Content and deletion state MUST be separate layers; content writes MUST NOT change the deletion register, and a current `DeletionEvent::Deleted` MUST hide the content-current row until a current `DeletionEvent::Restored` reveals it.
 - `INV-HIST-12`: Accepted globally settled versions that become per-layer winners MUST be reflected in `jazz_{table}_global_current` or `jazz_{table}_register_global_current`.
 - `INV-HIST-13`: Re-ingesting the same commit unit with identical version rows in a different order MUST be idempotent and MUST NOT create a conflict.
@@ -524,7 +526,8 @@ reached Core already or never will:
     later write of its node accepted before the rebuild is no longer
     refused as late; writes with a base seq keep the exact range check.
   - Markers are never collected. Row deletion leaves a restorable tombstone
-    and keeps the row's history, so a late write to a deleted row must
+    and keeps the row's history (except where an authority purges deleted
+    rows, §4.9), so a late write to a deleted row must
     still be refused, and nothing removes a branch's rows. A marker is
     written only when a write passes over a predecessor Core never saw (a
     transport fault, or a parked predecessor), so their number is bounded by
@@ -969,6 +972,57 @@ A replica reads each live result as of its read's settled position while
 it holds others' newer versions (ch. 8 §8.4), a cut a latest-only table
 cannot serve: it reads such a table as it holds it, as a branch view does
 (a known limit, `INV-HIST-29`).
+
+### Purged deletions
+
+A deleted row keeps its tombstone and its history images for good, so
+deleting a row stores more than keeping it. One table is different:
+superseded space-key deliveries (`__e2ee_space_deliveries`), which E2EE
+compaction deletes as a space rotates (E2EE protocol R1). There the
+authority removes a deleted row whole, its tombstone, every history image
+and their index entries, once the delete is older than a horizon
+(`INV-HIST-34`). Rows of a system table are never updated or restored, so
+a deleted delivery's position is its delete's, and commit positions are
+the authority's hybrid-clock time (SPEC 15 §15.3): the position of the
+store's clock less the horizon bounds what may go. The purge pass runs
+in each tick after the sync tick, which fanned out every delete accepted
+so far, so a session watching a row is sent its deleted image before the
+row goes: that order is the guarantee. A row's `$updatedAt` plays no part: a writer may
+set it.
+
+The horizon is a server setting, `JAZZ_PURGE_HORIZON_MS` (30 days by
+default; `DbConfig::purge_horizon_ms`). The authority purges in bounded
+passes each tick, walking the table's `_clock` index from where it last
+stopped, so a pass costs the rows written to that table since the last
+one. Replicas and relays never purge: a device keeps tombstones only for
+rows it once held.
+
+What was purged is stored per table in `_jazz_purged_v1` (encoding
+version 1: the stored table name, the position walked through, and the
+newest delete position purged), created by the first pass that walks a
+row. A store without it purged nothing. Reads that need a purged row are
+answered another way (`INV-HIST-35`):
+
+- a read resuming from a `since` below the newest purged delete opens
+  fresh (ch. 8 §8.11): no version after `since` records the delete, so a
+  resume would leave the replica's live copy in place;
+- a read at a cut below it fails: in a serializable transaction with a
+  conflict, so a retry reads a newer snapshot, and otherwise (a snapshot
+  reference, an explicit seq) with a query error, never the retryable
+  snapshot-unavailable one, since the purged rows never come back;
+- a history read of the table fails with a typed not-supported error.
+
+A serializable commit needs no rule of its own: the authority validates
+its reads against current state (ch. 3 §3.7), where a purged row was
+already deleted. A delete of a purged row is refused as for a row that
+never existed, and an insert reusing its id is a new row that the
+table's insert policy decides.
+
+Compatibility: an older build that opens a purged store purges no
+further, and may resume a replica's read across a purge, leaving it a
+cold live copy of a delivery the server deleted. That row was really
+delivered, and every E2EE decision reads only the current key version's
+deliveries, which compaction never deletes, so the copy is inert.
 
 ### 4.10 History truncation
 

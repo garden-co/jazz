@@ -2113,8 +2113,7 @@ fn negated_allowed(ast: &Ast) -> Option<(Operation, Span)> {
 }
 
 /// Why `not allowedTo…` is refused: the engine checks inheritance only as
-/// a grant, never negated. (Negating the other table's rule would take
-/// `not exists`, which the engine refuses too.)
+/// a grant, never negated.
 pub fn not_allowed(op: Operation) -> String {
     let op = operation_name(op);
     format!(

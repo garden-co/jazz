@@ -351,6 +351,23 @@ pub struct Cut {
     pub(crate) kind: CutKind,
 }
 
+/// Longest conditions (filters, policy) a windowed read through a cut
+/// repeats in each arm of its ordered merge (see `compile_shape`): a
+/// longer one is read through the cut's `UNION ALL` as a whole, which
+/// states them once, so the statement stays well inside the hosts' limit
+/// on its text (100 kB on Durable Objects).
+const MERGED_CUT_CONDITIONS_MAX: usize = 16 * 1024;
+
+/// A table's rows as of a cut, as two arms ([`Ctx::cut_arms`]).
+struct CutArms {
+    /// The condition (on the unaliased current table) under which a
+    /// current row is read as it is.
+    visible: String,
+    /// The `SELECT` of the history images that stand in for rows changed
+    /// since the cut, with the current table's columns.
+    history: String,
+}
+
 /// A write check's unit's fresh inserts: those its batch staged before it,
 /// shared with the batch rather than copied, and the checked write's own.
 /// Kept apart so a stage costs the same however many inserts came before it.
@@ -591,9 +608,21 @@ impl<'a> Ctx<'a> {
 
     fn rows_at(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> String {
         let name = quote(&table.stored);
-        let Some(cut) = cut else {
-            return self.unwithheld(table, name);
-        };
+        match self.cut_arms(table, columns, cut) {
+            None => self.unwithheld(table, name),
+            Some(CutArms { visible, history }) => {
+                format!("(SELECT {columns} FROM {name} WHERE {visible} UNION ALL {history})")
+            }
+        }
+    }
+
+    /// The two arms of a table's rows as of `cut` ([`Ctx::rows`]): the
+    /// condition a current row meets to be read as it is, and the `SELECT`
+    /// of the history images standing in for rows changed since. `None`
+    /// without a cut, when the table is read as it is.
+    fn cut_arms(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> Option<CutArms> {
+        let name = quote(&table.stored);
+        let cut = cut?;
         let seq = match &self.cut_seq_sql {
             Some(seq) => seq.clone(),
             None => self.bind(Sql::Integer(cut.seq.t())),
@@ -719,14 +748,30 @@ impl<'a> Ctx<'a> {
             .map(|c| format!("h.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!(
-            "(SELECT {columns} FROM {name} WHERE {visible} \
-             UNION ALL SELECT CAST(NULL AS INTEGER), {h_columns} FROM {name} AS c \
+        let history = format!(
+            "SELECT CAST(NULL AS INTEGER), {h_columns} FROM {name} AS c \
              CROSS JOIN {history} AS h ON c.id = h.id AND c._branch = h._branch WHERE {newer} \
              AND (h._clock, h._writer) = (SELECT h2._clock, h2._writer FROM {history} AS h2 \
              WHERE h2.id = h.id AND h2._branch = h._branch AND (h2._state & {STATE_AS_SENT}) = 0 AND {h_visible} \
-             ORDER BY h2._clock DESC, h2._writer DESC LIMIT 1))"
-        )
+             ORDER BY h2._clock DESC, h2._writer DESC LIMIT 1)"
+        );
+        Some(CutArms { visible, history })
+    }
+
+    /// The arms of a plain read's root rows through a cut, when its window
+    /// is better read by merging them in order (see `compile_shape`): a
+    /// limited read of a table read through the cut alone, with no branch
+    /// view over it.
+    fn merged_cut_read(&mut self, query: &Query, table: &Table) -> Option<CutArms> {
+        if query.limit.is_none() || (self.view.is_some() && !table.branch_by.is_empty()) {
+            return None;
+        }
+        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
+        for column in table.stored() {
+            columns.push_str(&format!(", {}", quote(&column.stored)));
+        }
+        let cut = self.cut.clone();
+        self.cut_arms(table, &columns, cut)
     }
 
     /// Whether [`Ctx::source`] reads `table`'s stored table itself, not
@@ -1166,16 +1211,56 @@ impl<'a> Ctx<'a> {
             .collect::<Result<String, Error>>()?;
         let limit = self.bind(Sql::Integer(query.limit.map_or(-1, |l| l as i64)));
         let offset = self.bind(Sql::Integer(query.offset as i64));
-        let source = self.source(table)?;
-        let statement = |order: &str| {
-            format!(
-                "SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer FROM {source} \
-                 AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
-                and(&wheres),
-            )
+        let merged = if wheres.iter().map(String::len).sum::<usize>() <= MERGED_CUT_CONDITIONS_MAX {
+            self.merged_cut_read(query, table)
+        } else {
+            None
+        };
+        let sql = match merged {
+            Some(CutArms { visible, history }) => {
+                // A window read through a cut: its rows are the current
+                // rows visible at the cut and the history images of rows
+                // changed since. Ordering and windowing their `UNION ALL`
+                // as a whole reads, checks and sorts every matching row
+                // before the window cuts it (SQLite carries no index order
+                // through a union). Instead each arm applies the
+                // conditions itself and orders its own rows, the current
+                // one straight off an index that matches the order, and
+                // SQLite merges the two ordered arms (`MERGE (UNION ALL)`),
+                // stopping once the window is full: only the rows up to
+                // the window's end are read and policy-checked. The order
+                // keys ride along after the writer, which the executor
+                // does not read, so the merge can name them.
+                let keys: String = terms.iter().map(|term| format!(", {}", term.sql)).collect();
+                // 1-based: id, _clock, _state, the projection, _writer.
+                let first = 5 + projection.len();
+                let merge: Vec<String> = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, term)| format!("{} {}", first + i, term.sql_direction()))
+                    .collect();
+                let name = quote(&table.stored);
+                let wheres = and(&wheres);
+                format!(
+                    "SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer{keys} \
+                     FROM {name} AS {alias} WHERE ({visible}) AND {wheres} \
+                     UNION ALL SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer{keys} \
+                     FROM ({history}) AS {alias} WHERE {wheres} \
+                     ORDER BY {} LIMIT {limit} OFFSET {offset}",
+                    merge.join(", "),
+                )
+            }
+            None => {
+                let source = self.source(table)?;
+                format!(
+                    "SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer FROM {source} \
+                     AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
+                    and(&wheres),
+                )
+            }
         };
         Ok(Compiled {
-            sql: statement(&order),
+            sql,
             params: self.params,
             projection,
             tables: self.tables,
