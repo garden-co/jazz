@@ -61,6 +61,7 @@ import type {
   TxId,
   InsertResult,
   MutationErrorEvent,
+  MutationErrorListenerOptions,
   MutationResult,
   OpenTransactionId,
   ExplainedRows,
@@ -1164,6 +1165,8 @@ export class NativeRuntimeAdapter implements Runtime {
   private authFailureCallback: ((reason: string, message?: string) => void) | null = null;
   private authRestoredCallback: (() => void) | null = null;
   private mutationErrorCallback: ((event: MutationErrorEvent) => void) | null = null;
+  /** Whether {@link mutationErrorCallback} takes handled rejections too. */
+  private mutationErrorsIncludeHandled = false;
   private serverTransportErrorCallback:
     | ((error: Error, state: { retrying: boolean }) => void)
     | null = null;
@@ -4072,9 +4075,13 @@ export class NativeRuntimeAdapter implements Runtime {
     this.authRestoredCallback = callback;
   }
 
-  onMutationError(callback: (event: MutationErrorEvent) => void): void {
-    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback);
+  onMutationError(
+    callback: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback, options);
     this.mutationErrorCallback = callback;
+    this.mutationErrorsIncludeHandled = options?.includeHandled === true;
     this.db.onMutationError((event) => this.deliverMutationError(event));
   }
 
@@ -4265,6 +4272,8 @@ export class NativeRuntimeAdapter implements Runtime {
     const transactionId = event.transaction.transactionId;
     if (this.deliveredMutationErrors.has(transactionId)) return;
     this.deliveredMutationErrors.add(transactionId);
+    // A rejection a wait handled goes only to a callback that asked for it.
+    if (event.handled && !this.mutationErrorsIncludeHandled) return;
     this.mutationErrorCallback?.(event);
   }
 

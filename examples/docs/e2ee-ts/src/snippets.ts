@@ -1,5 +1,5 @@
 import type { Db } from "jazz-tools";
-import { keyless, type Jazz } from "jazz-tools/backend";
+import { keyless, type BackendClientSession } from "jazz-tools/backend";
 import { unreadableRows } from "jazz-tools/client";
 import { app } from "../jazz.generated.js";
 
@@ -27,8 +27,8 @@ export async function readTaskPage(db: Db, projectId: string) {
 // #region e2ee-keyless-backend-ts
 const backendApp = keyless(app);
 
-export async function readTasksOnBackend(jazz: Jazz) {
-  return jazz.db.all(backendApp.tasks); // each task.title is undefined
+export async function readTasksOnBackend(client: BackendClientSession) {
+  return client.db.all(backendApp.tasks); // each task.title is undefined
 }
 // #endregion e2ee-keyless-backend-ts
 
