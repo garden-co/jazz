@@ -2135,6 +2135,10 @@ pub(crate) struct AddedMembers {
     settled_order: BTreeMap<u64, RowUuid>,
     next_seq: u64,
     wakers: Vec<std::task::Waker>,
+    /// Order entries visited to take rows out of `queued_order` and
+    /// `settled_order`, for tests bounding the cost of removal.
+    #[cfg(test)]
+    removal_visits: usize,
 }
 
 impl AddedMembers {
@@ -2178,6 +2182,15 @@ impl AddedMembers {
         }
     }
 
+    /// Counts `visited` order entries toward the removal visits tests read.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn visited(&mut self, visited: usize) {
+        #[cfg(test)]
+        {
+            self.removal_visits += visited;
+        }
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.next_seq += 1;
         self.next_seq
@@ -2196,11 +2209,13 @@ impl AddedMembers {
     /// Takes `row` out of the settled order: it is queued or waited for
     /// again.
     fn unorder_settled(&mut self, row: RowUuid) {
-        if let Some(kept) = self.rows.get_mut(&row) {
-            if let Some(seq) = kept.settled_at.take() {
-                self.settled_order.remove(&seq);
-            }
-            kept.evict = false;
+        let Some(kept) = self.rows.get_mut(&row) else {
+            return;
+        };
+        kept.evict = false;
+        if let Some(seq) = kept.settled_at.take() {
+            self.settled_order.remove(&seq);
+            self.visited(1);
         }
     }
 
@@ -2241,7 +2256,11 @@ impl AddedMembers {
         };
         if let Some(seq) = kept.queued_at.take() {
             self.queued_order.remove(&seq);
+            self.visited(1);
         }
+        let Some(kept) = self.rows.get(&row) else {
+            return;
+        };
         let space = &kept.member.space;
         match kept.state {
             RowState::Queued => {
@@ -2315,6 +2334,13 @@ impl AddedMembers {
             .filter(|(_, waited)| waited.due)
             .map(|(space, _)| space.clone())
             .collect()
+    }
+
+    /// Order entries visited to take rows out of the queued and settled
+    /// orders so far.
+    #[cfg(test)]
+    pub(crate) fn removal_visits(&self) -> usize {
+        self.removal_visits
     }
 
     /// How many rows the app waits for.
@@ -2598,7 +2624,10 @@ mod added_members_tests {
         }
         let queued = added.queued_rows(&space());
         assert_eq!(queued.len(), MAX_REPORTS);
+        let before = added.removal_visits();
         added.pass_ran(&queued);
+        // Each row leaves the queue at the cost of one entry, not a scan.
+        assert!(added.removal_visits() - before <= MAX_REPORTS);
 
         assert!(added.queued_rows(&space()).is_empty());
         assert!(added.queued_order.is_empty());
