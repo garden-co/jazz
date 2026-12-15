@@ -575,6 +575,23 @@ impl E2eeHooks for Hooks {
                 cells.insert(format!("__e2ee_eq_{name}"), Value::Bytes(token));
             }
         }
+        // The write stages the space's root (this device's own creation):
+        // a wait for it at the global tier also waits for the key delivery
+        // to the space's members.
+        if matches!(key.mark(), KeyMark::Unpublished { .. })
+            && self
+                .shared
+                .creations
+                .borrow()
+                .prepared
+                .get(&address)
+                .is_some_and(|root| root.id == key.root_id())
+        {
+            self.shared
+                .added_members
+                .borrow_mut()
+                .root_written(write.row, address.clone());
+        }
         if write.streamed_column.is_some() {
             write.stream_root = Some(key.root_id().to_owned());
             return Ok(());

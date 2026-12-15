@@ -9529,6 +9529,124 @@ fn a_wait_for_a_member_added_to_a_space_without_a_root_answers_at_once() {
     });
 }
 
+/// Contract: members added to a space before its first encrypted write get
+/// the key when the app closes right after that write's wait at the global
+/// tier: the write staged the space's root, so its wait waits for the key
+/// delivery to the space's members.
+///
+/// ```text
+/// alice: project + members alice, bob (no root) ──acked──►
+///        membersDelivered: nothing to deliver yet
+///        first note (root) ──acked──► membersDelivered(note): delivered ──► close
+/// bob:   acquire ──► Held
+/// ```
+#[test]
+fn members_added_before_the_first_write_get_the_key_when_the_writer_closes_after_it() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(
+            statuses(&answer),
+            ["nothing-to-deliver-yet", "nothing-to-deliver-yet"],
+            "{answer}"
+        );
+
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+        let answer = members_delivered(&server, &db, &runtime, &[written.row_uuid().0]);
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        // The tab closes at once.
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// Contract: a write to a space whose root exists stages none: a wait for
+/// it has no deliveries to wait for, as before.
+#[test]
+fn a_wait_for_a_write_that_stages_no_root_has_nothing_to_wait_for() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered(&server, &db, &runtime, &[written.row_uuid().0]);
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        assert!(!client.member_deliveries_waited_for_test());
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait for the write that staged a space's root, whose member
+/// has no sealing key, is answered pending with that member's row.
+#[test]
+fn a_wait_for_a_root_write_names_each_member_left_to_later() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let alice = account_id(account(0xa1));
+        let nobody = uuid::Uuid::new_v4().to_string();
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), nobody.as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered(&server, &db, &runtime, &[written.row_uuid().0]);
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
+        let left = &answer["members"][0]["pending"];
+        assert_eq!(left.as_array().unwrap().len(), 1, "{answer}");
+        assert_eq!(left[0]["row"]["id"], rows[1].to_string(), "{answer}");
+        assert_eq!(left[0]["row"]["accountId"], nobody, "{answer}");
+        assert!(
+            left[0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("no-sealing-key"),
+            "{answer}"
+        );
+        runtime.stop();
+    });
+}
+
 /// Contract: a wait for added members covers every account the write
 /// added, in batches of at most [`DELIVERY_BATCH`] deliveries, whatever
 /// else the space lacks: 1 and 100 added accounts take one batch, 101 take

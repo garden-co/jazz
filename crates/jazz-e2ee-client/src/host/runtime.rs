@@ -1519,22 +1519,74 @@ impl Encryption {
                             .max(0.0) as u64,
                     )),
                 };
-                client.hurry_member_deliveries(&rows);
+                // A row whose write staged its space's root waits for the
+                // space's members, each as a member row of its own.
+                let roots = client.root_members(db, &rows).await.map_err(describe)?;
+                let mut waited: Vec<jazz::ids::RowUuid> = Vec::new();
+                for row in &rows {
+                    match roots.get(row) {
+                        Some(members) => waited.extend(members.iter().copied()),
+                        None => waited.push(*row),
+                    }
+                }
+                waited.sort();
+                waited.dedup();
+                client.hurry_member_deliveries(&waited);
                 (self.wake)();
-                let waiting = Box::pin(client.member_deliveries(&rows));
-                let outcomes = match limit {
+                let waiting = Box::pin(client.member_deliveries(&waited));
+                let outcomes: BTreeMap<_, _> = match limit {
                     None => waiting.await,
                     Some(limit) => match self.within(waiting, limit).await {
                         Some(outcomes) => outcomes,
                         None => return Ok(json!({ "timedOut": true })),
                     },
+                }
+                .into_iter()
+                .collect();
+                let text_id =
+                    |row: &jazz::ids::RowUuid| uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
+                // A pending member, as the app's member row with why.
+                let pending = |row: &jazz::ids::RowUuid, reason: &str| {
+                    let (space, account) = client.added_member(*row)?;
+                    Some(json!({
+                        "row": {
+                            "id": text_id(row),
+                            "scopeId": space.scope_id,
+                            "identifier": space.identifier,
+                            "accountId": account,
+                        },
+                        "reason": reason,
+                    }))
                 };
                 json!({
-                    "members": outcomes
-                        .into_iter()
-                        .map(|(row, outcome)| {
-                            let id = uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
-                            match outcome {
+                    "members": rows
+                        .iter()
+                        .map(|row| {
+                            let id = text_id(row);
+                            if let Some(members) = roots.get(row) {
+                                // Settled once every member's delivery is:
+                                // pending if any is.
+                                let left: Vec<Value> = members
+                                    .iter()
+                                    .filter_map(|member| match outcomes.get(member) {
+                                        Some(Some(crate::MemberDelivery::Pending(reason))) => {
+                                            pending(member, reason)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if let Some(first) = left.first() {
+                                    let reason = first["reason"].clone();
+                                    return json!({
+                                        "id": id,
+                                        "status": "pending",
+                                        "reason": reason,
+                                        "pending": left,
+                                    });
+                                }
+                                return json!({ "id": id, "status": "delivered" });
+                            }
+                            match outcomes.get(row).cloned().flatten() {
                                 Some(crate::MemberDelivery::Pending(reason)) => {
                                     json!({ "id": id, "status": "pending", "reason": reason })
                                 }

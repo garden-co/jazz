@@ -91,6 +91,43 @@ describe("waitForKeyDeliveries", () => {
   });
 });
 
+describe("waitForKeyDeliveries for written rows", () => {
+  it("resolves when the write created no key: the runtime has nothing for it", async () => {
+    const delivered = vi.fn(async (rows: string[]) => ({
+      members: rows.map((id) => ({ id, status: "none" as const })),
+    }));
+    await waitForKeyDeliveries(delivered, [], undefined, ["w1"]);
+    expect(delivered).toHaveBeenCalledWith(["w1"], undefined);
+  });
+
+  it("rejects with each member the key's first write left to later", async () => {
+    const member = row("m1", "carol");
+    const delivered = async () => ({
+      members: [
+        {
+          id: "w1",
+          status: "pending" as const,
+          reason: "no-sealing-key: x",
+          pending: [{ row: member, reason: "no-sealing-key: x" }],
+        },
+      ],
+    });
+    const error = await waitForKeyDeliveries(delivered, [], undefined, ["w1"]).catch(
+      (error: unknown) => error,
+    );
+    expect(error).toBeInstanceOf(KeyDeliveryPendingError);
+    expect((error as KeyDeliveryPendingError).members).toEqual([
+      { row: member, reason: "no-sealing-key: x" },
+    ]);
+  });
+
+  it("asks the runtime with no time left instead of timing out a written row", async () => {
+    const delivered = vi.fn(async () => ({ members: [{ id: "w1", status: "none" as const }] }));
+    await waitForKeyDeliveries(delivered, [], 0, ["w1"]);
+    expect(delivered).toHaveBeenCalledWith(["w1"], 0);
+  });
+});
+
 describe("a write's wait and the added members' deliveries", () => {
   it("waits for them at the global tier only", async () => {
     const after = vi.fn(async () => undefined);

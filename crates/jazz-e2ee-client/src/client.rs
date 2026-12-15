@@ -885,6 +885,59 @@ impl E2eeClient {
             .collect()
     }
 
+    /// For each of `rows` whose write staged its space's root (this
+    /// device's creation of the space): the space's member rows, other
+    /// than this account's, from the local store. A wait for such a row
+    /// waits for the key delivery to each of them, as for members its
+    /// write added; they are taken in as such.
+    pub async fn root_members(
+        &self,
+        db: &Db,
+        rows: &[RowUuid],
+    ) -> Result<BTreeMap<RowUuid, Vec<RowUuid>>, ClientError> {
+        let mut found = BTreeMap::new();
+        for row in rows {
+            let Some(space) = self.shared.added_members.borrow().root_of(*row) else {
+                continue;
+            };
+            let members = crate::spaces::local_members(db, &space).await?;
+            let bound = self.shared.member_queue_bound();
+            let mut listed = Vec::new();
+            for member in &members {
+                let Some(account) = crate::account::rows::row_account_id(member) else {
+                    continue;
+                };
+                if account == self.shared.account_id {
+                    continue;
+                }
+                let id = member.row_uuid();
+                self.shared.added_members.borrow_mut().add_found(
+                    id,
+                    crate::state::AddedMember {
+                        space: space.clone(),
+                        account,
+                    },
+                    bound,
+                );
+                listed.push(id);
+            }
+            found.insert(*row, listed);
+        }
+        Ok(found)
+    }
+
+    /// The space and account of an added member row this client has.
+    pub fn added_member(
+        &self,
+        row: RowUuid,
+    ) -> Option<(jazz_e2ee::protocol::records::space::SpaceAddress, String)> {
+        self.shared
+            .added_members
+            .borrow()
+            .member(row)
+            .map(|member| (member.space.clone(), member.account.clone()))
+    }
+
     /// The app waits for the key deliveries to the accounts the member rows
     /// `rows` added, whose writes reached the authority: each not
     /// delivered yet gets a targeted pass of its own, due now, so a pass

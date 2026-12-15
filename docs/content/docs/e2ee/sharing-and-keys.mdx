@@ -123,8 +123,10 @@ batches. A `timeoutMs` covers the delivery too.
 
 If the space has no key yet (nothing encrypted has been written to it), there is nothing to
 deliver, and the wait resolves. The first encrypted write creates the key, and the members get it
-from a device that holds it, as described above; that write's wait doesn't wait for their
-deliveries.
+from a device that holds it. A wait at the global tier for that first write (an insert, update,
+upsert or transaction that creates the key) also waits for the deliveries to the space's members,
+and rejects with `KeyDeliveryPendingError` like a member's add. Waits for later writes, which create
+no key, are unchanged.
 
 When a delivery can't be made now, the wait rejects with `KeyDeliveryPendingError`. Its `members`
 lists each pending member row with the reason, and its `value` is what the wait would have resolved

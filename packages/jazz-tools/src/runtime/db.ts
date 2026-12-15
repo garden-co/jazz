@@ -155,6 +155,7 @@ import {
   notDeclaredEncryption,
   keyDeliveriesOf,
   waitForKeyDeliveries,
+  encryptedTable,
   type AddMemberArgs,
   type Encryption,
   type MemberAddress,
@@ -1844,12 +1845,24 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
   /** @internal Make a wait at the global tier on `handle` also wait for the added members' key deliveries. */
   withMemberDeliveries<T extends WriteHandle<unknown, unknown>>(handle: T): T {
     const rows = this.addedMembers;
-    if (rows.length === 0) return handle;
+    const written = this.writtenRows;
+    if (rows.length === 0 && written.length === 0) return handle;
     const delivered = this.memberDeliveries?.();
     if (!delivered) return handle;
     return setAfterGlobalWait(handle, (timeoutMs) =>
-      waitForKeyDeliveries(delivered, rows, timeoutMs),
+      waitForKeyDeliveries(delivered, rows, timeoutMs, written),
     );
+  }
+
+  /**
+   * The rows this transaction wrote to tables with encrypted columns: one
+   * whose write created its space's key makes the wait at the global tier
+   * also wait for the deliveries to the space's members.
+   */
+  private readonly writtenRows: string[] = [];
+
+  private noteWritten(table: TableProxy<any, any, any, any, any>, id: string | undefined): void {
+    if (id !== undefined && encryptedTable(table._schema, table._table)) this.writtenRows.push(id);
   }
   private memberAddRefusal?: Error;
 
@@ -2157,6 +2170,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       ),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
+      this.noteWritten(table, staged.id);
       return staged;
     });
   }
@@ -2195,6 +2209,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     // Not staged yet (waiting for preparation, or for its space's key): the
     // later staging reads `id`, so it commits the row returned here.
     if (!row && !id) id = reserveRowId();
+    this.noteWritten(table, id ?? (row as { id?: string } | undefined)?.id);
     try {
       return (
         value ??
@@ -2289,6 +2304,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     this.bindTable(table);
     const client = this.resolveClient(table._schema);
     const { openTransactionId, session, attribution } = this.requireBinding("upsert");
+    this.noteWritten(table, id);
     this.prepareMutation(table, data as Record<string, unknown>, "Upsert", (values) => {
       client.upsertInternal(
         table._table,
@@ -2341,6 +2357,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     options = withoutEditedFrom(options);
     const client = this.resolveClient(table._schema);
     const { openTransactionId, session, attribution } = this.requireBinding("update");
+    this.noteWritten(table, id);
     const normalizedOptions = normalizeViewOptions(table._schema, table._table, options);
     this.prepareMutation(table, replacements, "Update", (updates) => {
       if (descriptors.length > 0) {
@@ -3182,6 +3199,33 @@ export class Db {
         return retry(error);
       }
       return result instanceof Promise ? result.catch(retry) : result;
+    });
+  }
+
+  /**
+   * A wait at the global tier on `handle`, a write to `table`, also waits for
+   * the key deliveries to its space's members if the write created the
+   * space's key (its first encrypted write). Any other write has nothing to
+   * wait for there: the runtime answers at once.
+   */
+  private coverRootWrite<H extends WriteHandle<any, any>>(
+    table: TableProxy<any, any, any, any, any>,
+    handle: H,
+    row: (handle: H) => string | undefined,
+  ): H {
+    if (!encryptedTable(table._schema, table._table)) return handle;
+    const deliveries = () => {
+      try {
+        return keyDeliveriesOf(this.encryption);
+      } catch {
+        return undefined;
+      }
+    };
+    return setAfterGlobalWait(handle, async (timeoutMs) => {
+      const id = row(handle);
+      const delivered = id === undefined ? undefined : deliveries();
+      if (!delivered) return;
+      await waitForKeyDeliveries(delivered, [], timeoutMs, [id!]);
     });
   }
 
@@ -4044,22 +4088,26 @@ export class Db {
         ),
       ),
     );
-    return this.readied(
-      inserted instanceof Promise
-        ? this.heldBack(
-            new WriteResult(
-              // Waiting for the local-first client: a thin one can't
-              // preview, and the row's id was reserved.
-              value ??
-                (isThinDb(this)
-                  ? immediateWriteRow(table, id!, values)
-                  : output(client.previewInsertInternal(table._table, values, id))),
-              inserted.then((result) => result.txId),
-              client,
-            ),
-            inserted,
-          )
-        : inserted.mapValue(output),
+    return this.coverRootWrite(
+      table,
+      this.readied(
+        inserted instanceof Promise
+          ? this.heldBack(
+              new WriteResult(
+                // Waiting for the local-first client: a thin one can't
+                // preview, and the row's id was reserved.
+                value ??
+                  (isThinDb(this)
+                    ? immediateWriteRow(table, id!, values)
+                    : output(client.previewInsertInternal(table._table, values, id))),
+                inserted.then((result) => result.txId),
+                client,
+              ),
+              inserted,
+            )
+          : inserted.mapValue(output),
+      ),
+      (written) => (written.value as { id?: string } | undefined)?.id ?? id,
     );
   }
 
@@ -4081,7 +4129,7 @@ export class Db {
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
     const id = options?.id;
-    return this.runWrite(table._schema, async (client) => {
+    const streamed = await this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(
         "Insert",
@@ -4109,6 +4157,7 @@ export class Db {
         context?.attribution,
       );
     });
+    return this.coverRootWrite(table, streamed, (written) => written.value?.id);
   }
 
   async updateStreaming<T, Init, StreamingInit, StreamingUpdate>(
@@ -4122,7 +4171,7 @@ export class Db {
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
     const context = this.getAccessContext();
-    return this.runWrite(table._schema, async (client) => {
+    const streamed = await this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(
         "Update",
@@ -4141,6 +4190,7 @@ export class Db {
         context?.attribution,
       );
     });
+    return this.coverRootWrite(table, streamed, (written) => written.value?.id);
   }
 
   async upsertStreaming<T, Init, StreamingInit, StreamingUpdate>(
@@ -4154,7 +4204,7 @@ export class Db {
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
     const context = this.getAccessContext();
-    return this.runWrite(table._schema, async (client) => {
+    const streamed = await this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(
         "Upsert",
@@ -4173,6 +4223,7 @@ export class Db {
         context?.attribution,
       );
     });
+    return this.coverRootWrite(table, streamed, (written) => written.value?.id);
   }
 
   /**
@@ -4214,20 +4265,24 @@ export class Db {
         ),
       ),
     );
-    return this.readied(
-      restored instanceof Promise
-        ? this.heldBack(
-            new WriteResult(
-              value ??
-                (isThinDb(this)
-                  ? immediateWriteRow(table, id, values)
-                  : output(client.previewInsertInternal(table._table, values, id))),
-              restored.then((result) => result.txId),
-              client,
-            ),
-            restored,
-          )
-        : restored.mapValue(output),
+    return this.coverRootWrite(
+      table,
+      this.readied(
+        restored instanceof Promise
+          ? this.heldBack(
+              new WriteResult(
+                value ??
+                  (isThinDb(this)
+                    ? immediateWriteRow(table, id, values)
+                    : output(client.previewInsertInternal(table._table, values, id))),
+                restored.then((result) => result.txId),
+                client,
+              ),
+              restored,
+            )
+          : restored.mapValue(output),
+      ),
+      () => id,
     );
   }
 
@@ -4309,16 +4364,20 @@ export class Db {
         });
       }
     }
-    return this.readied(
-      result instanceof Promise
-        ? this.heldBack(
-            new WriteHandle(
-              result.then((handle) => handle.txId),
-              client,
-            ),
-            result,
-          )
-        : result,
+    return this.coverRootWrite(
+      table,
+      this.readied(
+        result instanceof Promise
+          ? this.heldBack(
+              new WriteHandle(
+                result.then((handle) => handle.txId),
+                client,
+              ),
+              result,
+            )
+          : result,
+      ),
+      () => id,
     );
   }
 

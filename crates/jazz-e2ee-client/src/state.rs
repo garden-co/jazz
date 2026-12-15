@@ -2114,6 +2114,10 @@ struct WaitedSpace {
 #[derive(Debug, Default)]
 pub(crate) struct AddedMembers {
     rows: BTreeMap<RowUuid, AddedRow>,
+    /// The rows of writes that staged a space's root, with the space: a
+    /// wait for such a row waits for the space's members.
+    roots: BTreeMap<RowUuid, SpaceAddress>,
+    roots_order: VecDeque<RowUuid>,
     queued: BTreeMap<SpaceAddress, BTreeSet<RowUuid>>,
     queued_order: VecDeque<RowUuid>,
     waited: BTreeMap<SpaceAddress, WaitedSpace>,
@@ -2161,6 +2165,36 @@ impl AddedMembers {
                 self.leave_to_passes(oldest);
             }
         }
+    }
+
+    /// The write of `row` staged `space`'s root.
+    pub(crate) fn root_written(&mut self, row: RowUuid, space: SpaceAddress) {
+        if self.roots.insert(row, space).is_none() {
+            self.roots_order.push_back(row);
+        }
+        while self.roots_order.len() > MAX_REPORTS {
+            if let Some(oldest) = self.roots_order.pop_front() {
+                self.roots.remove(&oldest);
+            }
+        }
+    }
+
+    /// The space whose root the write of `row` staged, if it staged one.
+    pub(crate) fn root_of(&self, row: RowUuid) -> Option<SpaceAddress> {
+        self.roots.get(&row).cloned()
+    }
+
+    /// A member row of `space` found in the store, unless this client has
+    /// it already: queued, as one its own write added.
+    pub(crate) fn add_found(&mut self, row: RowUuid, member: AddedMember, bound: usize) {
+        if !self.rows.contains_key(&row) {
+            self.add(row, member, bound);
+        }
+    }
+
+    /// The account and space of `row`, if this client has it.
+    pub(crate) fn member(&self, row: RowUuid) -> Option<&AddedMember> {
+        self.rows.get(&row).map(|kept| &kept.member)
     }
 
     /// Takes `row` out of the queued and waited indexes.
