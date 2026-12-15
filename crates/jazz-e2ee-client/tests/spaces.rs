@@ -9647,6 +9647,117 @@ fn a_wait_for_a_root_write_names_each_member_left_to_later() {
     });
 }
 
+/// Contract: a transaction that staged a space's root and rolled back
+/// stored no root: the mark of its write is dropped with the root.
+#[test]
+fn a_root_write_rolled_back_leaves_no_mark() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let space = project(&db, "plans");
+        pump(&server, &db);
+        let open = jazz::tools::OpenTransactionId::new();
+        drive(&server, &[&db], db.begin_mergeable(open)).unwrap();
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.tx_ref(open)
+                    .insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        let row = written.row_uuid();
+        assert!(client.root_write_marked_for_test(row));
+
+        db.abandon_transaction_handle(open).unwrap();
+        assert!(!client.root_write_marked_for_test(row));
+        runtime.stop();
+    });
+}
+
+/// How a later write rewrites the row whose write stored its space's root.
+#[derive(Clone, Copy)]
+enum LaterWrite {
+    Update,
+    Upsert,
+    Transaction,
+}
+
+/// Contract: only the write that stored a space's root waits for the
+/// deliveries to its members. A later write of that row, in a transaction
+/// of its own (an update, an upsert, or a transaction that updates it),
+/// creates no key: a wait for it has nothing to wait for, as for any write
+/// that creates no key, though a member's delivery is still pending.
+fn a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(later: LaterWrite) {
+    within(move || {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let alice = account_id(account(0xa1));
+        let nobody = uuid::Uuid::new_v4().to_string();
+        let space = project(&db, "plans");
+        stage_members(&db, space, [alice.as_str(), nobody.as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        let row = written.row_uuid();
+
+        drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || match later {
+                LaterWrite::Update => db
+                    .update("notes", row, note(space, "edited"), Default::default())
+                    .await
+                    .map(|_| ()),
+                LaterWrite::Upsert => db
+                    .upsert("notes", row, note(space, "edited"), Default::default())
+                    .await
+                    .map(|_| ()),
+                LaterWrite::Transaction => {
+                    let open = jazz::tools::OpenTransactionId::new();
+                    db.begin_mergeable(open).await?;
+                    db.tx_ref(open)
+                        .update("notes", row, note(space, "edited"), Default::default())
+                        .await?;
+                    db.commit_mergeable_handle(open).await.map(|_| ())
+                }
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered(&server, &db, &runtime, &[row.0]);
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        assert!(!client.member_deliveries_waited_for_test());
+        runtime.stop();
+    });
+}
+
+#[test]
+fn an_update_of_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Update);
+}
+
+#[test]
+fn an_upsert_of_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Upsert);
+}
+
+#[test]
+fn a_later_transaction_writing_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Transaction);
+}
+
 /// Contract: a wait for added members covers every account the write
 /// added, in batches of at most [`DELIVERY_BATCH`] deliveries, whatever
 /// else the space lacks: 1 and 100 added accounts take one batch, 101 take

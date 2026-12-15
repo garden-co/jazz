@@ -159,6 +159,14 @@ struct Documents {
     unrecognised: BTreeSet<String>,
 }
 
+/// A space whose root a write stored, and its members other than this
+/// account: their row IDs and accounts.
+#[derive(Debug, Clone)]
+pub struct RootMembers {
+    pub space: jazz_e2ee::protocol::records::space::SpaceAddress,
+    pub members: Vec<(RowUuid, String)>,
+}
+
 /// The encryption runtime of one account on this device.
 pub struct E2eeClient {
     pub(crate) shared: Rc<Shared>,
@@ -885,22 +893,34 @@ impl E2eeClient {
             .collect()
     }
 
-    /// For each of `rows` whose write staged its space's root (this
-    /// device's creation of the space): the space's member rows, other
-    /// than this account's, from the local store. A wait for such a row
-    /// waits for the key delivery to each of them, as for members its
-    /// write added; they are taken in as such.
+    /// For each of `rows` whose write stored its space's root, the space
+    /// and its members other than this account, from the local store. A
+    /// wait for such a write waits for the key delivery to each of them, as
+    /// for members its write added; they are taken in as such.
+    ///
+    /// A row's mark answers only for the write that stored the root: the
+    /// row's current version and the root were accepted at one position,
+    /// in one transaction. A later write of the row, in a transaction of
+    /// its own, has nothing to wait for, and the mark is forgotten then.
     pub async fn root_members(
         &self,
         db: &Db,
         rows: &[RowUuid],
-    ) -> Result<BTreeMap<RowUuid, Vec<RowUuid>>, ClientError> {
+    ) -> Result<BTreeMap<RowUuid, RootMembers>, ClientError> {
         let mut found = BTreeMap::new();
         for row in rows {
-            let Some(space) = self.shared.added_members.borrow().root_of(*row) else {
+            let Some(root) = self.shared.added_members.borrow().root_of(*row) else {
                 continue;
             };
-            let members = crate::spaces::local_members(db, &space).await?;
+            match self.stored_root(db, *row, &root).await? {
+                Some(true) => {}
+                Some(false) => {
+                    self.shared.added_members.borrow_mut().root_forgotten(*row);
+                    continue;
+                }
+                None => continue,
+            }
+            let members = crate::spaces::local_members(db, &root.space).await?;
             let bound = self.shared.member_queue_bound();
             let mut listed = Vec::new();
             for member in &members {
@@ -914,28 +934,67 @@ impl E2eeClient {
                 self.shared.added_members.borrow_mut().add_found(
                     id,
                     crate::state::AddedMember {
-                        space: space.clone(),
-                        account,
+                        space: root.space.clone(),
+                        account: account.clone(),
                     },
                     bound,
                 );
-                listed.push(id);
+                listed.push((id, account));
             }
-            found.insert(*row, listed);
+            found.insert(
+                *row,
+                RootMembers {
+                    space: root.space,
+                    members: listed,
+                },
+            );
         }
         Ok(found)
     }
 
-    /// The space and account of an added member row this client has.
-    pub fn added_member(
+    /// Whether the current version of `row` was stored with `root`: both
+    /// accepted at one position. `None` while that is not known yet (the
+    /// root is not accepted, or this store has never had an upstream).
+    async fn stored_root(
         &self,
+        db: &Db,
         row: RowUuid,
-    ) -> Option<(jazz_e2ee::protocol::records::space::SpaceAddress, String)> {
-        self.shared
-            .added_members
-            .borrow()
-            .member(row)
-            .map(|member| (member.space.clone(), member.account.clone()))
+        root: &crate::state::RootWrite,
+    ) -> Result<Option<bool>, ClientError> {
+        let position = |read: jazz::e2ee::ProvisionalRead| match read.rows.first() {
+            None => Some(None),
+            Some((_, jazz::e2ee::Provisional::Accepted(at))) => Some(Some(*at)),
+            Some((_, jazz::e2ee::Provisional::Own(_))) => None,
+        };
+        let read = |table: &str, id: &str| {
+            let query = crate::spaces::by_id(table, id);
+            async move {
+                let query = query?;
+                match db.provisional_read(&db.prepare_query(&query)?).await {
+                    Ok(read) => Ok(Some(read)),
+                    Err(error) if error.code == jazz::db::ErrorCode::NotObserved => Ok(None),
+                    Err(error) => Err(ClientError::from(error)),
+                }
+            }
+        };
+        let Some(stored) = read(crate::account::rows::SPACE_ROOTS, &root.root_id).await? else {
+            return Ok(None);
+        };
+        let root_at = match position(stored) {
+            // Not stored: dropped, or refused.
+            Some(None) => return Ok(Some(false)),
+            Some(Some(at)) => at,
+            None => return Ok(None),
+        };
+        let id = uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
+        let Some(current) = read(&root.table, &id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(match position(current) {
+            Some(Some(at)) => at == root_at,
+            // Deleted, or a later write of its own not accepted yet.
+            Some(None) | None => false,
+        }))
     }
 
     /// The app waits for the key deliveries to the accounts the member rows
@@ -1460,6 +1519,14 @@ impl E2eeClient {
     pub fn member_deliveries_waited_for_test(&self) -> bool {
         !self.shared.added_members.borrow().due_spaces().is_empty()
             || self.shared.added_members.borrow().waited_count() > 0
+    }
+
+    /// Whether a write of `row` is marked as one that staged its space's
+    /// root.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn root_write_marked_for_test(&self, row: RowUuid) -> bool {
+        self.shared.added_members.borrow().root_of(row).is_some()
     }
 
     /// Makes a targeted pass over added members wait once it served its
