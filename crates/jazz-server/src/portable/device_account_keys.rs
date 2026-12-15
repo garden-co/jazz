@@ -708,8 +708,7 @@ mod tests {
             publish_now().unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
             sign_in_unset(&storage, &founder, true)
                 .unwrap_or_else(|error| panic!("{name}: composite: {error}"));
-            jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Refuse, false))
-                .unwrap();
+            jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Refuse, false)).unwrap();
             sign_in_unset(&storage, &founder, true)
                 .unwrap_or_else(|error| panic!("{name}: composite under refuse: {error}"));
         }
