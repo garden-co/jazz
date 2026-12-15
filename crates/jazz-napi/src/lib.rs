@@ -1398,17 +1398,23 @@ impl Inner {
             }
         }));
         let reporter = Rc::clone(&host);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, _| {
-                let callbacks = reporter.upstream_mutation_errors.borrow();
-                let Some(callback) = callbacks.as_ref() else {
-                    return false;
-                };
-                let event = mutation_error_event(&tx_id.to_string(), error, serializable, true);
-                // A call the queue dropped did not reach JS: keep the
-                // refusal for the next delivery.
-                callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let callbacks = reporter.upstream_mutation_errors.borrow();
+            let Some(callback) = callbacks.as_ref() else {
+                return false;
+            };
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            // A call the queue dropped did not reach JS: keep the
+            // refusal for the next delivery.
+            callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
+        }));
         Self {
             binding,
             host,
@@ -1444,14 +1450,20 @@ impl Inner {
         claimed: Rc<Cell<bool>>,
     ) -> napi::Result<()> {
         let host = Rc::clone(&self.host);
-        let event =
-            mutation_error_event(&write.tx_id.to_string(), error, write.serializable, false);
+        let event = mutation_error_event(
+            &write.tx_id.to_string(),
+            error,
+            write.serializable,
+            false,
+            &[],
+        );
         let report = env.create_function_from_closure("reportMutationError", move |context| {
-            if claimed.get() {
-                return Ok(());
-            }
+            // A wait made since reported it: it goes only to listeners
+            // that asked for handled refusals.
+            let mut event = event.clone();
+            event["handled"] = serde_json::Value::Bool(claimed.get());
             if let Some(callback) = host.mutation_errors.borrow().as_ref() {
-                callback.borrow_back(context.env)?.call(event.clone())?;
+                callback.borrow_back(context.env)?.call(event)?;
             }
             Ok(())
         })?;
@@ -1475,11 +1487,18 @@ fn mutation_error_event(
     error: &CoreError,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -1491,7 +1510,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 // ---- pending operations ------------------------------------------------------------

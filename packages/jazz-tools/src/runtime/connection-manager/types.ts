@@ -152,7 +152,9 @@ export abstract class ConnectionManager {
       onAuthRestored: () => this.host.clearAuthError(),
       foregroundNodeLease: this.foregroundNodeLease,
     });
-    client.onMutationError((event) => this.host.onMutationError(event));
+    // Every rejection, handled ones included: the Db decides which of its
+    // listeners asked for which.
+    client.onMutationError((event) => this.host.onMutationError(event), { includeHandled: true });
     setCredentialRenewal(client, (reason) => this.host.renewsCredential?.(reason) === true);
 
     this.client = client;
