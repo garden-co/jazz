@@ -128,16 +128,13 @@ jobs:
           cache-on-failure: true
           prefix-key: rn-device-ios-macos-15
           key: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/jazz-native-relay/**', 'crates/jazz-rn/**', 'crates/jazz/**', 'crates/jazz-e2ee/**', 'crates/jazz-e2ee-client/**', 'crates/jazz-native-transport/**', 'crates/jazz-napi/**', 'crates/jazz-wasm/**', 'dev/artifacts/**') }}
-      # pod install's downloads: React Native's prebuilt tarballs (which
-      # pod-install-retrying.sh copies in and out) and CocoaPods' own caches.
-      # Its version is pinned by the lockfile; an older entry is harmless,
-      # since the tarballs are named by version.
+      # CocoaPods' own caches. React Native's prebuilt tarballs come from
+      # the rn-ios-maven-mirror action below, cached per React Native version.
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/Library/Caches/CocoaPods
             ~/.cocoapods/repos
-            ${{ runner.temp }}/rn-pod-artifacts
           key: rn-ios-pods-macos-15-v3-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: rn-ios-pods-macos-15-v3-
       - run: pnpm install --frozen-lockfile
@@ -231,8 +228,13 @@ jobs:
           target.add_file_references([file]) unless target.source_build_phase.files_references.include?(file)
           project.save
           RUBY
+      - name: Fetch React Native's iOS tarballs
+        id: rn-maven-mirror
+        uses: ./.github/actions/rn-ios-maven-mirror
+        with:
+          project-dir: dev/rn-device-acceptance
       - name: Install CocoaPods for the staged native package
-        run: ../../../dev/scripts/pod-install-retrying.sh "${RUNNER_TEMP}/rn-pod-artifacts"
+        run: ../../../dev/scripts/pod-install-retrying.sh "${{ steps.rn-maven-mirror.outputs.dir }}"
         working-directory: dev/rn-device-acceptance/ios
       - name: Select and boot an available iOS simulator
         shell: bash

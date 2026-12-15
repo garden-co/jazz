@@ -4,6 +4,7 @@ import {
   remote,
   files,
   sqlite,
+  type BackendClientSession,
   type Jazz,
 } from "jazz-tools/backend";
 import { app } from "../../../jazz.generated";
@@ -11,6 +12,7 @@ import permissions from "../../../jazz.permissions.json" with { type: "json" };
 import { serverConfig } from "./config";
 
 let pending: Promise<Jazz> | undefined;
+let client: Promise<BackendClientSession> | undefined;
 
 /**
  * StagePlan's Jazz, inside this SvelteKit server: one per process, mounted
@@ -47,4 +49,17 @@ export function jazz(): Promise<Jazz> {
     if (pending === started) pending = undefined;
   });
   return started;
+}
+
+/**
+ * This server's client of StagePlan's Jazz, one per process: its `db` holds
+ * backend authority (Better Auth persists its rows through it).
+ */
+export function jazzClient(): Promise<BackendClientSession> {
+  const opening = (client ??= jazz().then((jazz) => jazz.createClient()));
+  // A failed open must not poison every later request.
+  opening.catch(() => {
+    if (client === opening) client = undefined;
+  });
+  return opening;
 }

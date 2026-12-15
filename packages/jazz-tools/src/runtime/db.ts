@@ -35,6 +35,7 @@ import {
   beginClientTransactionAfter,
   type TransactionAdmission,
   type MutationErrorEvent,
+  type MutationErrorListenerOptions,
   WriteHandle,
   createOpenTransactionId,
   setWriteWaitReadiness,
@@ -2604,7 +2605,8 @@ export class Db {
   >();
   private readonly activeQuerySubscriptionTraceListeners =
     new Set<ActiveQuerySubscriptionTraceListener>();
-  private readonly mutationErrorListeners = new Set<(event: MutationErrorEvent) => void>();
+  /** Each listener, and whether it asked for handled rejections too. */
+  private readonly mutationErrorListeners = new Map<(event: MutationErrorEvent) => void, boolean>();
   private readonly pendingMutationErrorEvents: MutationErrorEvent[] = [];
   private nextActiveQuerySubscriptionTraceId = 1;
   #authenticatedInspectorPhysicalDbName: string | null = null;
@@ -3505,12 +3507,19 @@ export class Db {
     // A write this Db took before the upgrade, rejected while it uploads:
     // the app's listeners are on the successor now.
     if (this.successor) return this.successor.handleMutationError(event, logged);
+    // A rejection a wait reported is its caller's: only listeners that asked
+    // for handled ones see it, and nothing keeps or logs it.
+    if (event.handled) {
+      for (const [listener, includeHandled] of this.mutationErrorListeners)
+        if (includeHandled) listener(event);
+      return;
+    }
     if (this.mutationErrorListeners.size === 0) {
       if (!logged) console.error("Unhandled Jazz mutation error", event);
       this.pendingMutationErrorEvents.push(event);
       return;
     }
-    for (const listener of this.mutationErrorListeners) {
+    for (const listener of this.mutationErrorListeners.keys()) {
       listener(event);
     }
   }
@@ -3575,7 +3584,8 @@ export class Db {
   /**
    * A short-lived JWT proving possession of the current device account: what
    * a device account sends its own backend's routes as
-   * `Authorization: Bearer` (`jazz.forReqUser(request)` there). Returns
+   * `Authorization: Bearer` (`jazz.sessionFor(request, { deviceAccounts: true })`
+   * there). Returns
    * `null` if the current session is not a device account.
    *
    * A Db opened by a session (`createJazzClient`, a provider) doesn't hold the
@@ -3587,8 +3597,7 @@ export class Db {
    *
    * Once the account has published its post-quantum key, the proof is a
    * post-quantum (ML-DSA-65 + Ed25519) token, checked against that key. Only
-   * `createJazz` from this version on checks it (`forReqUser`,
-   * `accountFor`, `withAttribution`): update every backend that checks these
+   * `createJazz` from this version on checks it (`sessionFor`): update every backend that checks these
    * proofs before your clients. There is no Ed25519 fallback on purpose: under
    * `deviceAccounts.classicalKeys` `"unpublished-only"` or `"refuse"` the core
    * refuses a published account's Ed25519 proof anyway.
@@ -3687,12 +3696,20 @@ export class Db {
    * Attach a fallback listener for write rejections that are not handled by an
    * active {@link WriteHandle.wait} call.
    *
+   * With `{ includeHandled: true }` it also receives the rejections a wait
+   * handled, marked `handled: true`: for tracing every rejection. Those are
+   * never buffered for a later listener or logged as unhandled.
+   *
    * @returns an unsubscribe callback
    */
-  onMutationError(listener: (event: MutationErrorEvent) => void): () => void {
+  onMutationError(
+    listener: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): () => void {
     if (this.replaced) throw this.replaced;
+    const includeHandled = options?.includeHandled === true;
     return this.registerMovable((db) => {
-      db.mutationErrorListeners.add(listener);
+      db.mutationErrorListeners.set(listener, includeHandled);
       while (db.pendingMutationErrorEvents.length > 0) {
         listener(db.pendingMutationErrorEvents.shift()!);
       }

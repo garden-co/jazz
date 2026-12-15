@@ -951,7 +951,8 @@ fn local_first_proof_expiring(seed: u8, app: &str, seconds: u64) -> (String, Str
     (token, author)
 }
 
-/// A backend admits each device account a request names (`forReqUser`), so
+/// A backend admits each device account a request names
+/// (`sessionFor(request, { deviceAccounts: true })`), so
 /// its admissions must not pile up: an admission drops the ones whose proof
 /// has expired. Reads the admission count through a testing-only accessor,
 /// since an expired admission is otherwise indistinguishable from a dropped
@@ -1689,6 +1690,91 @@ fn a_refusal_nobody_heard_is_kept_until_a_listener_takes_it() {
     pump(&links);
     assert_eq!(*heard.borrow(), [update.tx_id]);
     assert!(client.db.rejected_transactions().unwrap().is_empty());
+}
+
+/// A refused upload's report names the rows the refused commit wrote and
+/// says what the policy check said, both when it arrives and when it is
+/// reported again from the retry store (from the stored payload).
+///
+/// ```text
+/// client ──update notes/row──► server ──✗ no UPDATE policy
+///    └── rejection hook: rows [notes/row], detail "UPDATE policy … in `notes`"
+/// ```
+#[test]
+fn a_refusal_report_names_its_rows_and_its_policy_detail() {
+    // Notes may be inserted and read, never changed.
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        jazz::tools::TablePolicies::new()
+                            .with_select(jazz::tools::PolicyExpr::True)
+                            .with_insert(jazz::tools::PolicyExpr::True),
+                    ),
+            )
+            .build(),
+    );
+    let server = {
+        let identity = DbIdentity {
+            node: NodeUuid::from_bytes([0xee; 16]),
+            author: AuthorSubject::SYSTEM,
+        };
+        let db = block_on(Db::open_history_complete(DbConfig::new(
+            schema.clone(),
+            identity,
+        )))
+        .unwrap();
+        jazz::db::block_on(Binding::new(db, identity, true))
+    };
+    let identity = identity(0xe3);
+    let client = jazz::db::block_on(Binding::new(
+        block_on(Db::open(DbConfig::new(schema, identity))).unwrap(),
+        identity,
+        false,
+    ));
+    type Heard = (Vec<(String, jazz::ids::RowUuid)>, Option<String>, bool);
+    let listening = std::rc::Rc::new(std::cell::Cell::new(false));
+    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Heard>::new()));
+    let (on, seen) = (std::rc::Rc::clone(&listening), std::rc::Rc::clone(&heard));
+    *client.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+        seen.borrow_mut().push((
+            report
+                .rows
+                .iter()
+                .map(|row| (row.table.clone(), row.row))
+                .collect(),
+            jazz::binding_host::mutation_error_detail(report.error),
+            report.handled,
+        ));
+        on.get()
+    }));
+    client.set_remote_link_hint("live").unwrap();
+    let up = client.connect_upstream();
+    let down = server
+        .accept_subscriber(client.author(), Default::default())
+        .unwrap();
+    let links = [(&up, &down)];
+    let write = client.insert("notes", &title("kept"), &none()).unwrap();
+    drive(&links, client.wait_for(write.seq, "global").unwrap()).unwrap();
+    let row = *write.row_id.0.as_bytes();
+
+    client
+        .update("notes", &row, &title("changed"), &none())
+        .unwrap();
+    pump(&links);
+    listening.set(true);
+    client.redeliver_rejections();
+    pump(&links);
+
+    let expected: Heard = (
+        vec![("notes".to_owned(), write.row_id)],
+        Some("UPDATE policy (USING) denied the target row in `notes`".to_owned()),
+        false,
+    );
+    // Once as it arrived (nobody listened), once again from the retry store.
+    assert_eq!(*heard.borrow(), [expected.clone(), expected]);
 }
 
 #[test]

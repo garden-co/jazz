@@ -1,5 +1,5 @@
 import type { Db } from "jazz-tools";
-import { keyless, type Jazz } from "jazz-tools/backend";
+import { keyless, type BackendClientSession } from "jazz-tools/backend";
 import { KeyDeliveryPendingError, unreadableRows } from "jazz-tools/client";
 import { app } from "../jazz.generated.js";
 
@@ -27,8 +27,8 @@ export async function readTaskPage(db: Db, projectId: string) {
 // #region e2ee-keyless-backend-ts
 const backendApp = keyless(app);
 
-export async function readTasksOnBackend(jazz: Jazz) {
-  return jazz.db.all(backendApp.tasks); // each task.title is undefined
+export async function readTasksOnBackend(client: BackendClientSession) {
+  return client.db.all(backendApp.tasks); // each task.title is undefined
 }
 // #endregion e2ee-keyless-backend-ts
 
@@ -115,6 +115,25 @@ export function watchEncryptionFailures(db: Db) {
   });
 }
 // #endregion e2ee-on-report-ts
+
+// #region e2ee-text-edit-ts
+export async function savePage(db: Db, pageId: string, editedFrom: string, body: string) {
+  // `editedFrom` is the text the editor started from: edits made since on
+  // other devices are kept, as in a plain text column.
+  await db.update(app.pages, pageId, { body }, { editedFrom: { body: editedFrom } });
+}
+// #endregion e2ee-text-edit-ts
+
+// #region e2ee-text-merge-pending-ts
+export async function readPages(db: Db, projectId: string) {
+  const pages = await db.all(app.pages.where({ projectId }));
+  // Pages still fetching the earlier versions they need to merge: they come
+  // back in a later read, or by themselves in a subscription.
+  const merging = unreadableRows(pages).filter((row) => row.code === "merge-pending");
+  const saved = await db.encryption.mergeResolutionMetrics();
+  return { pages, merging, waitingMs: saved.oldestUnresolvedMs };
+}
+// #endregion e2ee-text-merge-pending-ts
 
 // #region e2ee-compact-ts
 export async function compactOldDeliveries(db: Db, projectId: string) {
