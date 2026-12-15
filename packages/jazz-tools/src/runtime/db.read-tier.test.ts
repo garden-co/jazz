@@ -755,6 +755,19 @@ describe("Db reads as of a past time", () => {
     expect(client.query).not.toHaveBeenCalled();
   });
 
+  it("refuses at once on a Db with no server, rather than wait for one", async () => {
+    const client = makeClient();
+    const db = await createDbWithRuntimeSource(
+      { appId: "as-of", adminSecret: "test-admin-secret" },
+      new TestRuntimeSource(client),
+    );
+    dbs.push(db);
+
+    await expect(db.allAsOf(query(), answeredMs)).rejects.toThrow(/needs a server/);
+    await expect(db.oneAsOf(query(), answeredMs)).rejects.toThrow(/needs a server/);
+    expect(client.query).not.toHaveBeenCalled();
+  });
+
   it("refuses asOf as an option of a read of the present or a subscription", async () => {
     const client = makeClient();
     const db = await dbWith(client);
