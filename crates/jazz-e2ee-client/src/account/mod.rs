@@ -879,41 +879,13 @@ impl E2eeClient {
     /// accepted after it: a record at `cut + 1` on. A lowered stage held
     /// through the newest position accepted when it was lowered.
     pub(crate) fn observe_stage(&self, db: &Db) {
-        use jazz::db::EncryptionStage;
         // Taken first: a stage that arrives while this reads makes the
         // version differ at the write.
         self.shared
             .classical_keys_version
             .set(Some(db.encryption_stage_version()));
-        use jazz_e2ee::protocol::post_quantum::EarlierStage;
-        let after = |cut: u64| Position(cut.saturating_add(1));
-        let keys = |stage: EncryptionStage| match stage {
-            EncryptionStage::Accept => ClassicalKeys::Accept,
-            EncryptionStage::UnpublishedOnly { from } => {
-                ClassicalKeys::UnpublishedOnly { from: after(from) }
-            }
-            EncryptionStage::Refuse {
-                unpublished_from,
-                from,
-            } => ClassicalKeys::Refuse {
-                unpublished_from: after(unpublished_from),
-                from: after(from),
-            },
-        };
-        let stages = db.encryption_stages();
-        let earlier = stages.as_ref().map_or_else(Vec::new, |stages| {
-            stages
-                .earlier
-                .iter()
-                .map(|earlier| EarlierStage {
-                    stage: keys(earlier.stage),
-                    until: after(earlier.through),
-                })
-                .collect()
-        });
-        self.shared
-            .classical_keys
-            .set(stages.map(|stages| keys(stages.current)));
+        let (current, earlier) = core_stage(db);
+        self.shared.classical_keys.set(current);
         *self.shared.earlier_classical_keys.borrow_mut() = earlier;
     }
 
@@ -959,6 +931,22 @@ impl E2eeClient {
         db.encryption_stages().is_none()
             && !db.is_authority()
             && db.upstream_sends_encryption_stage() != Some(false)
+    }
+
+    /// Whether `read`, the stages a chain was checked under, are the ones
+    /// `db`'s core holds now, and the core sent them (or predates the
+    /// stage, or is the authority). Takes nothing: a write's stage check
+    /// still compares against the stage it last took.
+    pub(crate) fn stage_settled(
+        &self,
+        db: &Db,
+        read: &jazz_e2ee::protocol::post_quantum::StageHistory,
+    ) -> bool {
+        if self.stage_awaited(db) {
+            return false;
+        }
+        let (current, earlier) = core_stage(db);
+        current.unwrap_or_default() == read.current && earlier == read.earlier
     }
 
     /// Whether this device ever verified its account on this store (it
@@ -1347,6 +1335,47 @@ impl AccountWatch {
         }
         changed
     }
+}
+
+/// The stage `db`'s core last sent (§2.13), `None` before it has, with the
+/// stricter stages it was lowered from, oldest first. The core's cut is the
+/// newest position it had accepted when the stage began, and the rule
+/// holds for rows accepted after it: a record at `cut + 1` on. A lowered
+/// stage held through the newest position accepted when it was lowered.
+fn core_stage(
+    db: &Db,
+) -> (
+    Option<ClassicalKeys>,
+    Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>,
+) {
+    use jazz::db::EncryptionStage;
+    use jazz_e2ee::protocol::post_quantum::EarlierStage;
+    let after = |cut: u64| Position(cut.saturating_add(1));
+    let keys = |stage: EncryptionStage| match stage {
+        EncryptionStage::Accept => ClassicalKeys::Accept,
+        EncryptionStage::UnpublishedOnly { from } => {
+            ClassicalKeys::UnpublishedOnly { from: after(from) }
+        }
+        EncryptionStage::Refuse {
+            unpublished_from,
+            from,
+        } => ClassicalKeys::Refuse {
+            unpublished_from: after(unpublished_from),
+            from: after(from),
+        },
+    };
+    let stages = db.encryption_stages();
+    let earlier = stages.as_ref().map_or_else(Vec::new, |stages| {
+        stages
+            .earlier
+            .iter()
+            .map(|earlier| EarlierStage {
+                stage: keys(earlier.stage),
+                until: after(earlier.through),
+            })
+            .collect()
+    });
+    (stages.map(|stages| keys(stages.current)), earlier)
 }
 
 #[cfg(test)]
