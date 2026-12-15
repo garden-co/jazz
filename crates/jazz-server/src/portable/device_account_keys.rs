@@ -585,6 +585,207 @@ mod tests {
         );
     }
 
+    /// A socket sign-in on a new app's store, with no stage set by a
+    /// backend: what a client's first and later sign-ins get.
+    fn sign_in_unset(
+        storage: &Storage<impl SqlConnection + Send>,
+        seed: &[u8; 32],
+        composite: bool,
+    ) -> Result<(), GuestRefusal> {
+        let audience = app().to_string();
+        let token = if composite {
+            mint_jazz_composite_token_at(seed, &audience, 3600, NOW).unwrap()
+        } else {
+            mint_jazz_self_signed_token_at(seed, DEVICE_ACCOUNT_ISSUER, &audience, 3600, NOW)
+                .unwrap()
+        };
+        jazz::db::block_on(admit_guest(
+            storage,
+            &token,
+            peer(seed),
+            None,
+            None,
+            app(),
+            NOW,
+            &|| false,
+        ))
+        .map(|_| ())
+    }
+
+    /// A new app (no stage stored or set) whose first user signs in from a
+    /// client that predates post-quantum keys (beta.10: an Ed25519-only
+    /// proof, no publish): that client signs in again. Today its founding
+    /// stores [`NEW_APP_STAGE`] (`refuse`), and its next sign-in is refused
+    /// `post_quantum_required`, so no older client stays in. Reported in
+    /// #adopter-evals (beta.11 upgrade paths); fails until a direction is
+    /// chosen.
+    #[test]
+    fn a_new_apps_classical_first_user_signs_in_again() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let first = [21u8; 32];
+            sign_in_unset(&storage, &first, false)
+                .unwrap_or_else(|error| panic!("{name}: first sign-in: {error}"));
+            sign_in_unset(&storage, &first, false).unwrap_or_else(|error| {
+                panic!(
+                    "{name}: the first user's next sign-in: {error} (stage stored: {:?})",
+                    jazz::db::block_on(classical_keys(&storage)).unwrap()
+                )
+            });
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// #release blocker: a new app's first device account is founded by a
+    /// beta.10 client (Ed25519 only); the same identity, updated to beta.11,
+    /// publishes its composite key before signing in, as the client always
+    /// does, then signs in with it. Today the founding stored
+    /// [`NEW_APP_STAGE`] (`refuse`), so the publish is refused (426
+    /// `post_quantum_required`, the client's
+    /// `DeviceAccountUpdateRequiredError`) and the account has no way out.
+    #[test]
+    fn a_classical_founder_updated_publishes_and_signs_in() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let founder = [24u8; 32];
+            sign_in_unset(&storage, &founder, false)
+                .unwrap_or_else(|error| panic!("{name}: beta.10 founding: {error}"));
+            let published = jazz::db::block_on(accounts::publish_device_account_key_route(
+                &storage,
+                publish_body(&founder),
+                *app().uuid(),
+                NOW,
+            ))
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "{name}: beta.11 publish: {} {} (stage stored: {:?})",
+                    failure.status,
+                    failure.body_text(),
+                    jazz::db::block_on(classical_keys(&storage)).unwrap()
+                )
+            });
+            assert!(published.account.is_some(), "{name}: names the account");
+            sign_in_unset(&storage, &founder, true)
+                .unwrap_or_else(|error| panic!("{name}: beta.11 sign-in: {error}"));
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// Recovery for an account already locked out that way, today: the
+    /// backend lowers the stage on purpose to `unpublished-only`
+    /// (`setClassicalKeys`, `allowLowering`); the updated client's publish
+    /// then succeeds and it signs in with its composite key, which raising
+    /// back to `refuse` keeps working. Passes today.
+    #[test]
+    fn a_locked_out_founder_recovers_once_the_stage_is_lowered() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let founder = [25u8; 32];
+            sign_in_unset(&storage, &founder, false).unwrap();
+            let publish_now = || {
+                jazz::db::block_on(accounts::publish_device_account_key_route(
+                    &storage,
+                    publish_body(&founder),
+                    *app().uuid(),
+                    NOW,
+                ))
+            };
+            assert_eq!(publish_now().unwrap_err().status, 426, "{name}: locked out");
+            jazz::db::block_on(set_classical_keys(
+                &storage,
+                ClassicalKeys::UnpublishedOnly,
+                true,
+            ))
+            .unwrap();
+            publish_now().unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
+            sign_in_unset(&storage, &founder, true)
+                .unwrap_or_else(|error| panic!("{name}: composite: {error}"));
+            jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Refuse, false))
+                .unwrap();
+            sign_in_unset(&storage, &founder, true)
+                .unwrap_or_else(|error| panic!("{name}: composite under refuse: {error}"));
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// An app upgraded from beta.10 whose registry holds only external
+    /// logins (no device account) stores no stage when its core opens, so
+    /// its first device-account founding, by a beta.10 guest too, stores
+    /// [`NEW_APP_STAGE`]: an existing app can be hit. Documents today's
+    /// behaviour (passes today).
+    #[test]
+    fn an_existing_app_without_device_accounts_stores_no_stage_at_open() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let decided = jazz::db::block_on(
+                storage.scope("test_decide", async |conn| decide(conn, None).await),
+            )
+            .unwrap();
+            assert_eq!(decided, None, "{name}");
+            sign_in_unset(&storage, &[26u8; 32], false).unwrap();
+            assert_eq!(
+                jazz::db::block_on(classical_keys(&storage)).unwrap(),
+                NEW_APP_STAGE,
+                "{name}"
+            );
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// The guarantee any fix keeps: a new app whose first user founds with
+    /// a post-quantum (composite) sign-in locks [`NEW_APP_STAGE`], and a
+    /// later Ed25519-only sign-in of a new identity is refused. Passes
+    /// today.
+    #[test]
+    fn a_new_apps_post_quantum_first_user_locks_refuse() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let (first, older) = ([22u8; 32], [23u8; 32]);
+            jazz::db::block_on(accounts::publish_device_account_key_route(
+                &storage,
+                publish_body(&first),
+                *app().uuid(),
+                NOW,
+            ))
+            .unwrap_or_else(|failure| panic!("{name}: publish: {failure:?}"));
+            sign_in_unset(&storage, &first, true)
+                .unwrap_or_else(|error| panic!("{name}: first sign-in: {error}"));
+            assert_eq!(
+                jazz::db::block_on(classical_keys(&storage)).unwrap(),
+                NEW_APP_STAGE,
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    sign_in_unset(&storage, &older, false),
+                    Err(GuestRefusal::PostQuantumRequired)
+                ),
+                "{name}: an older client after a post-quantum first user"
+            );
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
     fn set(storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
         jazz::db::block_on(set_classical_keys(storage, stage, true)).unwrap();
     }
