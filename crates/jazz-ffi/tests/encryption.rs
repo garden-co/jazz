@@ -1282,3 +1282,90 @@ async fn the_uniffi_handle_adds_lists_and_removes_space_members() {
     .await
     .unwrap();
 }
+
+/// Contract: through the JSON handle, a disconnected device creates an
+/// encrypted space and writes to it (E2EE protocol §3.2, §5.4). Its first
+/// write prepares the space's root and stages it with that write; once the
+/// device reconnects, the root and the row reach the server together, and
+/// the other member reads the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_host_app_creates_a_space_and_writes_to_it() {
+    let app = start().await;
+    let (alice_config, bob_config) = (app.config(), app.config());
+
+    let result = tokio::task::spawn_blocking(move || {
+        let alice = JazzHandle::open_with_store(alice_config, Arc::new(HostStore::default()), None)
+            .unwrap();
+        let bob =
+            JazzHandle::open_with_store(bob_config, Arc::new(HostStore::default()), None).unwrap();
+        assert_eq!(wait_until_ready(&alice, 30_000).unwrap(), "active");
+        assert_eq!(wait_until_ready(&bob, 30_000).unwrap(), "active");
+        let (alice_account, bob_account) = (
+            alice.account().unwrap().unwrap(),
+            bob.account().unwrap().unwrap(),
+        );
+
+        bob.disconnect().unwrap();
+        let project = jazz_app_support::ObjectId::new().to_string();
+        let address = parse(
+            &bob.encryption_call(
+                "spaceRow".into(),
+                json!({ "table": "projects", "id": project }).to_string(),
+            )
+            .unwrap(),
+        );
+        let tx = bob.clone().begin().unwrap();
+        tx.insert(
+            "projects".into(),
+            json!({ "id": project, "name": "made offline", "ownerId": bob_account }).to_string(),
+        )
+        .unwrap();
+        for account in [&bob_account, &alice_account] {
+            tx.insert(
+                "__e2ee_members".into(),
+                json!({ "scopeId": address["scopeId"], "identifier": address["identifier"], "accountId": account })
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        tx.commit(Some("local".into())).unwrap();
+        // The space's first encrypted write: the root is made and staged with it.
+        bob.insert_at(
+            "tasks".into(),
+            json!({ "projectId": project, "title": "bob's, offline" }).to_string(),
+            "local".into(),
+        )
+        .expect("an offline device creates the space and writes to it");
+
+        bob.reconnect().unwrap();
+        bob.wait_for_sync("global".into())
+            .expect("the server accepts the root with the write");
+        bob.encryption_call("keysDeliver".into(), "{}".into())
+            .unwrap();
+        let tasks = json!({ "table": "tasks" }).to_string();
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let read = alice.all_at(tasks.clone(), "remote".into());
+            let rows = parse(read.as_deref().unwrap_or("[]"));
+            let titles: Vec<&str> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["title"].as_str())
+                .collect();
+            if titles == ["bob's, offline"] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "alice never read bob's row: {rows}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        alice.shutdown().unwrap();
+        bob.shutdown().unwrap();
+    })
+    .await;
+    app.stop().await;
+    result.unwrap();
+}

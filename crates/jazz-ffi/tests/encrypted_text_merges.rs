@@ -284,16 +284,6 @@ async fn host_apps_read_concurrent_encrypted_text_edits_as_the_plaintext_merge()
             .encryption_call("keysDeliver".into(), "{}".into())
             .unwrap();
         body_becomes(&bob, &task, BASE);
-        // Bob writes the space once while online, as a device that has been
-        // editing has: a device checks a space's key before its first write
-        // to it, which it can't do offline.
-        bob.insert_at(
-            "tasks".into(),
-            json!({ "projectId": project, "title": "bob's note", "body": "" }).to_string(),
-            "global".into(),
-        )
-        .unwrap();
-
         bob.disconnect().unwrap();
         edit_text(&alice, &task, BASE, ALICE);
         body_becomes(&alice, &task, ALICE);
