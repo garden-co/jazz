@@ -45,7 +45,7 @@ Invariant digest:
 - `INV-RLS-10`: Query-driven sync MUST compose the root table read policy into the subscribed query and bind policy claims from server-authenticated identity so a client cannot widen...
 - `INV-RLS-11`: Relay peer links MUST have an explicit relay transport capability and no permission subject; client-to-Core peer links MUST use the admitted client AuthorSubject for policy-composed reads.
 - `INV-RLS-12`: Serializable transaction view shipping MUST be policy-atomic per recipient and maintained subscription view: a non-system recipient MUST NOT receive a result member or pr...
-- `INV-RLS-13`: Historical/as-of reads served for a link MUST evaluate read policy at the requested historical cut.
+- `INV-RLS-13`: Snapshot and `as_of` reads MUST pass the read policy at the requested cut. Versions still current MUST also pass the read policy now.
 - `INV-RLS-14`: Policy evaluation MUST deny when it cannot determine that a policy predicate is satisfied.
 - `INV-RLS-15`: Every omitted operation is denied at the serving authority, including when the table has no policy clauses; anonymous permission subjects remain structurally read-only.
 - `INV-RLS-17`: A write whose Transaction.madeby differs from the authenticated permission subject MUST be accepted only via a trusted serving node (a Core Node accepting a Trust...
@@ -80,7 +80,7 @@ Invariant digest:
   (including recursively object-containing arrays) remain visible through the
   structured session surface but are omitted, without rejecting authentication,
   from the non-recursive Groove policy identity.
-- `INV-RLS-27`: Reading a superseded version of a row (a `history.<table>` row, a chunk pull of its large values) MUST pass the table's history rule (`readHistory`): none, all, or a condition whose every way to pass includes a check of current state. `past` conditions hold at an end of the version's own span and never refer to other history; a writer may still name, as the base of its own edit, a version it could read while it was current.
+- `INV-RLS-27`: Every `history.<table>` entry MUST pass the history rule, and the current entry MUST also pass the current read policy. Reading a superseded version of a row or its large values MUST pass the table's history rule (`readHistory`): none, all, or a condition whose every way to pass includes a check of current state. `past` conditions hold at an end of the version's own span and never refer to other history; a writer may still name, as the base of its own edit, a version it could read while it was current.
 - `INV-RLS-24`: Client mutation staging MUST NOT issue a definitive read- or write-policy verdict from partial local state. Update/upsert read visibility and write policy are enforced by the fate authority against its complete admitted policy inputs.
 
 ## Details
@@ -633,26 +633,27 @@ outside that view need not be shipped or readable for the view to advance. This
 is distinct from serializability (ch. 3) and from write authorization:
 it governs only read/view shipping.
 
-Historical/as-of reads served for a link evaluate read policy **at the requested
-cut**. An ownership change across cuts therefore changes visibility at those
-cuts (`INV-RLS-13`, ch. 5, ch. 11). A table with a history rule (§7.6,
-`INV-RLS-27`) also gates its superseded versions by that rule (§7.6).
+Snapshot and `as_of` reads evaluate read policy **at the requested cut**.
+If a version is still current, the reader must also have read access now.
+If a later write replaced it, the table's history rule applies instead of
+the current read policy (§7.6, `INV-RLS-13`, `INV-RLS-27`). These checks
+apply to both one-shot reads and subscriptions to a snapshot.
 
 ### 7.6 History access (`readHistory`)
 
 Each table has a history rule, `readHistory`, beside its read policy. It
-decides who may read the table's superseded versions: `history.<table>` rows
-and the chunks of their large values (ch. 19). The current version of a row is
-read under `read` alone; `readHistory` adds nothing to it in a plain read
-(`INV-RLS-27`).
+governs superseded versions and the chunks of their large values (ch. 19).
+It also gates the entire `history.<table>` listing. A current entry in that
+listing requires both `readHistory` and `read` now. A plain read of the
+current row requires only `read` (`INV-RLS-27`).
 
 A history rule is one of:
 
 - **omitted**: the default (below);
 - **none** (`false`): no superseded version is readable, and `history.<table>`
   lists no version, current or superseded;
-- **all** (`true`): every version of every row is listed, whatever `read`
-  says of the row now;
+- **all** (`true`): every superseded version is allowed. A current entry
+  still requires current read access.
 - **a condition**, built from current-state checks and `past` checks:
   - `now: cond` holds when `cond` holds for the row as it stands;
   - `past: cond` holds when `cond` held for the version at an end of the

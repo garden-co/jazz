@@ -7194,6 +7194,74 @@ mod tests {
         );
     }
 
+    /// A thin client's query as of a past time is answered by the server
+    /// as of then, and names the position it was read at; a time later
+    /// than the server has settled reads its latest state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thin_client_reads_the_past() {
+        use jazz::thin::{ThinBody, ThinOp};
+        let (state, schema) = private_docs_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+        let mut ws = open_thin_ws(addr, &state, alice).await;
+        bind_thin_schema(&mut ws, &schema).await;
+        let insert = |title: &str| ThinOp::Insert {
+            table: "docs".to_owned(),
+            cells: doc_cells(title, alice),
+            options: Vec::new(),
+            transaction: None,
+        };
+        send_thin(&mut ws, 1, insert("first")).await;
+        assert!(matches!(
+            thin_answer(&mut ws, 1).await,
+            ThinBody::Written { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let then = jazz::db::shard::wall_clock_ms();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        send_thin(&mut ws, 2, insert("second")).await;
+        assert!(matches!(
+            thin_answer(&mut ws, 2).await,
+            ThinBody::Written { .. }
+        ));
+        let as_of = |ms: u64| format!(r#"{{"tier":"remote","as_of_ms":{ms}}}"#).into_bytes();
+        for (id, ms, expected) in [
+            (3, then, vec!["first".to_owned()]),
+            (
+                4,
+                then + 3_600_000,
+                vec!["first".to_owned(), "second".to_owned()],
+            ),
+        ] {
+            send_thin(
+                &mut ws,
+                id,
+                ThinOp::Query {
+                    query: docs_query(),
+                    options: as_of(ms),
+                    transaction: None,
+                },
+            )
+            .await;
+            let ThinBody::PastRows {
+                rows, answered_at, ..
+            } = thin_answer(&mut ws, id).await
+            else {
+                panic!("a read of the past answers past rows");
+            };
+            assert_eq!(
+                titles_of(jazz::binding_codec::decode_rows(&rows).unwrap()),
+                expected
+            );
+            let answered = jazz::db::shard::hlc_ms(answered_at);
+            if id == 3 {
+                assert_eq!(answered, then);
+            } else {
+                assert!(answered < then + 3_600_000 && answered > then, "{answered}");
+            }
+        }
+    }
+
     /// A connection's prelude, `Hello` and `frames` sent back to back,
     /// without waiting for the server's `Hello`, as a pipelining thin client
     /// sends them (SPEC §8.1.2).

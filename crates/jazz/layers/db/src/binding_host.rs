@@ -356,7 +356,9 @@ fn restore_options_as<O: HostObject>(
 }
 
 /// `{ read_view? | readView?, tier?, include_deleted?, first_load_remote_wait_ms?, splices?,
-/// backlog_rows? }`.
+/// backlog_rows?, as_of_ms? }`. A read as of an exact position
+/// ([`crate::db::AsOf::Position`]) is Rust's alone: `as_of_position` is
+/// refused, not read as a present read.
 pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     let mut opts = ReadOpts::default();
     for name in ["read_view", "readView"] {
@@ -395,7 +397,28 @@ pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     if let Some(rows) = options.get("backlog_rows")? {
         opts.backlog_rows = Some(backlog_rows(O::number(&rows))?);
     }
+    if let Some(ms) = options.get("as_of_ms")? {
+        opts.as_of = Some(crate::db::AsOf::Time(whole_number(
+            O::number(&ms),
+            "as_of_ms must be a non-negative whole number of Unix milliseconds",
+        )?));
+    }
+    if options.get("as_of_position")?.is_some() {
+        return Err(HostError::Argument(
+            "as_of_position is not a read option: read as of a time with as_of_ms".into(),
+        ));
+    }
     Ok(opts)
+}
+
+/// A whole, non-negative number a host passes, or `error`.
+fn whole_number(value: Option<f64>, error: &str) -> HostResult<u64> {
+    match value {
+        Some(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 => {
+            Ok(n as u64)
+        }
+        _ => Err(HostError::Argument(error.to_owned())),
+    }
 }
 
 /// A backlog limit as a host passes it: a whole number of rows, at least 1.
