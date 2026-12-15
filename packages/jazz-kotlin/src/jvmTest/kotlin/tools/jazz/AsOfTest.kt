@@ -22,10 +22,12 @@ class AsOfTest {
      * Alice moved from Main Hall to Annex on a live server, and a time before
      * the edit. Without the fixture it returns early, so the gate also sets
      * JAZZ_AS_OF_TEST_PROOF and checks this test wrote it: the file is
-     * written only after both reads returned the rows they should.
+     * written only after both reads returned the rows they should. The
+     * explicit Unit keeps it a test: JUnit skips a method that returns
+     * anything else, such as the Unit? of a last `?.let`.
      */
     @Test
-    fun reads_the_show_before_its_edit() = runBlocking {
+    fun reads_the_show_before_its_edit(): Unit = runBlocking {
         val proof = System.getenv("JAZZ_AS_OF_TEST_PROOF")
         val raw = System.getenv("JAZZ_AS_OF_TEST_FIXTURE")
         if (raw == null) {
@@ -51,7 +53,7 @@ class AsOfTest {
                 val latest = db.allAsOf(query, before + 60_000)
                 assertEquals(listOf(show.copy(venue = "Annex")), latest.rows)
                 assertTrue(latest.asOf in (before + 1) until (before + 60_000), "asOf ${latest.asOf}")
-                proof?.let { File(it).writeText("${show.id} ${before} ${show.venue} -> ${latest.rows.single().venue}\n") }
+                if (proof != null) File(proof).writeText("${show.id} ${before} ${show.venue} -> ${latest.rows.single().venue}\n")
             }
         }
     }
