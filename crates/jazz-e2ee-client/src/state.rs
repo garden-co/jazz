@@ -2245,6 +2245,7 @@ impl AddedMembers {
     }
 
     /// How many rows the app waits for.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn waited_count(&self) -> usize {
         self.waited.values().map(|waited| waited.rows.len()).sum()
     }
