@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { perBranch, vercel } from "./index.js";
+import { perBranch, vercel } from "../vercel/index.js";
 import { logStoreOpened } from "./store-log.js";
 import {
   coreName,

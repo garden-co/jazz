@@ -123,6 +123,43 @@ See [History access](/docs/schemas/policies#history-access-readhistory).
 Rolling a server back past this release widens history again for every table without a
 `readHistory` rule, as well as for tables that set one.
 
+`createJazz` no longer opens a database of its own: it serves Jazz's routes and decides who each
+request is. `jazz.db`, `jazz.forReqUser(request)` and `jazz.withAttribution(request)` are gone. Your
+backend reads and writes through a client of its Jazz instead, opened in the same process with no
+URL or credential (see
+[Read and write from your backend](/docs/setup/deployment/own-server#read-and-write-from-your-backend)):
+
+```ts
+const client = await jazz.createClient();
+```
+
+Check for a missing session before passing it to either method. Signed-out requests and users without a Jazz account both return `null`.
+
+```ts
+const session = await jazz.sessionFor(request);
+if (!session) return new Response("Sign in first", { status: 401 });
+```
+
+| Before                                     | After                                                |
+| :----------------------------------------- | :--------------------------------------------------- |
+| `jazz.db`                                  | `client.db`                                          |
+| `await jazz.forUser(userId, { claims })`   | `await client.forUser({ userId, claims })`           |
+| `await client.forUser(userId, { claims })` | `await client.forUser({ userId, claims })`           |
+| `await client.forUser(userId)`             | `await client.forUser({ userId })`                   |
+| `await jazz.accountFor(request)`           | `session?.user ?? null`                              |
+| `await jazz.forReqUser(request)`           | `await client.forUser(session)`                      |
+| `await jazz.withAttribution(request)`      | `await client.withAttribution(session)`              |
+| a device account's request to `forReqUser` | `jazz.sessionFor(request, { deviceAccounts: true })` |
+| `forReqUser` throwing `"signed_out"`       | `sessionFor` returning `null`                        |
+| `JazzBackend.layerJazz(jazz)` (Effect)     | `JazzBackend.layerJazz(jazz, client)`                |
+
+Open one client per process on a long-lived server. `jazz.close()` closes it for you. Its
+`app` and `permissions` must be the ones the Jazz publishes: after a reload with new permissions,
+open a new client. On Cloudflare (experimental), `jazzWorker` serves Jazz's routes in the Worker
+itself and only HTTP stream sessions in the `JazzBackend` object; open a client inside each route
+that needs one and close it before the route returns. See
+[Cloudflare](/docs/setup/deployment/cloudflare-durable-objects).
+
 ## Upgrading from beta.2 to beta.3
 
 No code changes. A backend never follows a redirect from a remote core: if the URL you give
@@ -218,7 +255,7 @@ here, and where feasible the old API keeps working for a deprecation period firs
 These stay **experimental** and may change in any release: the Rust, Swift, Kotlin and Go clients
 ([Language Support](/docs/reference/language-support)),
 [transformed columns](/docs/schemas/column-types#transformed-columns), and running your backend in a
-Cloudflare Worker with `jazzBackend`.
+Cloudflare Worker with `jazzWorker`.
 
 [Jazz Cloud](/docs/setup/deployment/jazz-cloud) stays deprecated for new apps; existing apps keep
 running.
