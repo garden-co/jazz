@@ -100,13 +100,13 @@ fn current_hidden_bytes() {
     assert_eq!((decoded.table.as_str(), decoded.at), ("notes", 300));
 }
 
-/// Pin `FEATURE_HIDDEN_CURRENT` as bit 21 of the features a `Hello`
+/// Pin `FEATURE_HIDDEN_CURRENT` as bit 22 of the features a `Hello`
 /// offers: a peer sends `CurrentHidden` (tag 25) only to one offering it,
 /// and bit 20 is the early-accept feature's, so a peer offering that one
 /// must not be taken for one that decodes tag 25.
 #[test]
 fn hidden_current_feature_bit() {
-    assert_eq!(jazz::wire::FEATURE_HIDDEN_CURRENT, 0x20_0000);
+    assert_eq!(jazz::wire::FEATURE_HIDDEN_CURRENT, 0x40_0000);
     assert_ne!(
         current_wire_features() & jazz::wire::FEATURE_HIDDEN_CURRENT,
         0
@@ -116,8 +116,8 @@ fn hidden_current_feature_bit() {
         jazz::wire::FEATURE_HIDDEN_CURRENT,
     )))
     .unwrap();
-    // Tag 0, versions 6..=6, features 1 << 21 (varint 80 80 80 01), a client.
-    assert_eq!(hex(&hello), "000606808080010000");
+    // Tag 0, versions 6..=6, features 1 << 22 (varint 80 80 80 02), a client.
+    assert_eq!(hex(&hello), "000606808080020000");
 }
 
 /// The negotiated span is the last field of a Read. Keep the original

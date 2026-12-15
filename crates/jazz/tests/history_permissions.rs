@@ -2048,7 +2048,9 @@ fn a_withheld_row_of_one_table_leaves_reads_of_another_alone() {
 }
 
 /// A store whose withheld markers carry no position (written before they
-/// had one) opens, gains the column, and keeps skipping the marked row.
+/// had one) opens and reads without gaining the column, so its file is
+/// left as it was, and keeps skipping the marked row. The next marker with
+/// a position adds the column and records it.
 #[test]
 fn a_store_from_before_marker_positions_keeps_its_markers() {
     let schema = reviewer_history_schema();
@@ -2070,14 +2072,31 @@ fn a_store_from_before_marker_positions_keeps_its_markers() {
         conn.execute_batch("ALTER TABLE _jazz_withheld DROP COLUMN at")
             .unwrap();
     }
+    let positioned = || {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('_jazz_withheld') WHERE name = 'at'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
     let client = open_bobs_store(&schema, &path);
     assert!(local(&client, &the_note()).is_empty());
     assert_eq!(local(&client, &history_of(note())), ["reviewed"]);
+    assert!(!positioned(), "opening and reading add no column");
+    link_with_features(&client, &server, jazz::wire::current_wire_features());
+    pump(&server, &client);
+    assert_eq!(
+        remote_read(&server, &client, &history_of(note())),
+        ["reviewed"]
+    );
+    assert!(local(&client, &the_note()).is_empty());
     let conn = rusqlite::Connection::open(&path).unwrap();
     let at: Option<i64> = conn
         .query_row("SELECT at FROM _jazz_withheld", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(at, None);
+    assert!(at.is_some(), "the next positioned marker adds the column");
 }
 
 /// Bob's tab gives the note back to Alice, a version the server will not
