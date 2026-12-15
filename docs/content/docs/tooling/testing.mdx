@@ -257,8 +257,7 @@ To share one core between suites, start it yourself with `startLocalJazzServer` 
 `startTestJazz({ core, app, permissions })`, or tune the core it starts with `coreOptions`.
 
 Test cores accept Ed25519 sign-in (`deviceAccounts.classicalKeys: "accept"`) unless you pass
-`jazz: { deviceAccounts: { classicalKeys } }`, for example `"unpublished-only"` to test a new app's
-default.
+`jazz: { deviceAccounts: { classicalKeys } }`, for example `"refuse"` to test a new app's default.
 
 ### Testing sign-in
 

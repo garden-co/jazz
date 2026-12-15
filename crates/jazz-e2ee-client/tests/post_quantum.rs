@@ -2087,24 +2087,24 @@ fn a_client_writes_nothing_until_its_upstream_sends_the_stage() {
 }
 
 /// A new encrypting app's first user on a release from before post-quantum
-/// keys (classical mechanisms only, a link without the stage), on a core
-/// whose earlier build locked `refuse` at that first row, with the cut
-/// after its own rows: its device enrolled classically before the cut and
-/// never published. Updated, the same device stays in
+/// keys (classical mechanisms only, a link without the stage):
+/// its account's first row locks `refuse` (E2EE §2.13 "Default stage"),
+/// with the cut after its own rows, so its device enrolled classically
+/// before the cut and never published. Updated, the same device stays in
 /// its account but is frozen: it reports `device-frozen`, writes no key
 /// rows and no upgrade rotation (there is no other device to write one),
 /// its account key stays classical, and it cannot approve a new device.
+/// Recovery: [`a_frozen_classical_first_user_after_lowering_to_unpublished_only`].
 ///
 /// ```text
-/// core (provisional) ◄── old desk ──bootstrap──► first row: earlier build locks refuse
+/// core (provisional) ◄── old desk (older release) ──bootstrap──► first row: lock refuse
 /// desk (updated, same store) ──read, read──► frozen: no key rows, no rotation
 /// phone ──request──► desk cannot approve it
 /// ```
 #[test]
-fn a_classical_first_user_under_an_earlier_builds_refuse_is_frozen() {
+fn a_classical_first_user_updated_is_frozen_in_its_own_account() {
     use jazz_e2ee_client::Report;
     let (server, alice, store, id, cut) = classical_first_user(0xe1);
-    lock_refuse_as_an_earlier_build(&server, cut);
 
     let desk = Device::open(
         &server,
@@ -2148,8 +2148,7 @@ fn a_classical_first_user_under_an_earlier_builds_refuse_is_frozen() {
     );
 }
 
-/// Recovery from the lockout above, for apps an earlier build locked at
-/// `refuse`: the backend lowers
+/// Recovery from the lockout above: the backend lowers
 /// `encryption.classicalKeys` to `unpublished-only` on purpose
 /// (`allowLowering`, which closes the `refuse` span as an earlier stage).
 /// The same device, updated, is no longer frozen for records after the
@@ -2166,7 +2165,6 @@ fn a_classical_first_user_under_an_earlier_builds_refuse_is_frozen() {
 fn a_frozen_classical_first_user_after_lowering_to_unpublished_only() {
     use jazz_server::portable::encryption_settings::{ClassicalKeys, EncryptionSettings as Stored};
     let (server, alice, store, id, cut) = classical_first_user(0xe2);
-    lock_refuse_as_an_earlier_build(&server, cut);
     let locked = Stored {
         classical_keys: ClassicalKeys::Refuse,
         unpublished_from: Some(cut),
@@ -2238,9 +2236,9 @@ fn a_frozen_classical_first_user_after_lowering_to_unpublished_only() {
 }
 
 /// A new encrypting app (provisional, system policies 2) whose first user
-/// bootstraps from a client from before post-quantum keys; the server
-/// locks the new app's stage (`unpublished-only`) at that first row as a
-/// core's runtime does. The client's store, device ID and the cut.
+/// bootstraps from a client from before post-quantum keys; the server locks `refuse` at that
+/// first row as a core's runtime does. The client's store, device ID and
+/// the refusal cut.
 fn classical_first_user(seed: u8) -> (Db, AuthorSubject, MemoryStore, String, u64) {
     let server = secure_authority_with(&rotating(EncryptionSettings::default()), None);
     assert_eq!(server.encryption_stages(), None, "provisional");
@@ -2263,81 +2261,17 @@ fn classical_first_user(seed: u8) -> (Db, AuthorSubject, MemoryStore, String, u6
     let id = old.id();
     drop(old);
     let Some(jazz::protocol::EncryptionStages {
-        current: jazz::db::EncryptionStage::UnpublishedOnly { from: cut },
+        current: jazz::db::EncryptionStage::Refuse { from: cut, .. },
         ..
     }) = server.encryption_stages()
     else {
         panic!(
-            "the first row locked unpublished-only: {:?}",
+            "the first row locked refuse: {:?}",
             server.encryption_stages()
         );
     };
     assert_eq!(key_rows(&server, "device"), 0, "it published nothing");
     (server, alice, store, id, cut)
-}
-
-/// The stage an earlier build's runtime locked at the first row instead:
-/// `refuse`, both cuts at `cut`.
-fn lock_refuse_as_an_earlier_build(server: &Db, cut: u64) {
-    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
-        unpublished_from: cut,
-        from: cut,
-    });
-}
-
-/// A new encrypting app whose first user bootstraps from a client from
-/// before post-quantum keys locks `unpublished-only` (E2EE §2.13 "Default
-/// stage"), so that device, updated, is not frozen: it publishes, its keys
-/// count, it writes the upgrade rotation once every active device has
-/// published (system policies 2), so the account key is X-Wing, and it
-/// approves a new device. (Its old link is refused sync from the lock on,
-/// by the core's runtime, as under `refuse`.)
-///
-/// ```text
-/// core (provisional) ◄── old desk ──bootstrap──► first row: lock unpublished-only
-/// desk (updated, same store) ──read──► publishes, rotate-keys: X-Wing ──► approves phone
-/// ```
-#[test]
-fn a_classical_first_user_updated_is_not_frozen_under_the_new_app_default() {
-    let (server, alice, store, id, _) = classical_first_user(0xe3);
-    let desk = Device::open(
-        &server,
-        alice,
-        Rc::new(store),
-        2,
-        rotating(EncryptionSettings::default()),
-    );
-    pump(&server, &desk.db);
-    let reports = observe_reports(&desk.client);
-    for _ in 0..3 {
-        assert_eq!(desk.status(&server, &[]), AccountStatus::Active);
-        desk.client.flush_reports();
-        pump(&server, &desk.db);
-    }
-    assert_eq!(desk.id(), id, "the same device, not re-enrolled");
-    assert!(desk.published(&id), "it publishes and its keys count");
-    assert_eq!(count(&server, "__e2ee_account_successors"), 1);
-    assert_eq!(desk.account_key_mechanism(), xwing::MECHANISM.id);
-    assert!(
-        !reports
-            .borrow()
-            .iter()
-            .any(|report| matches!(report, jazz_e2ee_client::Report::DeviceFrozen { .. })),
-        "{:?}",
-        reports.borrow()
-    );
-    let phone = Device::open(
-        &server,
-        alice,
-        Rc::new(MemoryStore::new()),
-        3,
-        rotating(EncryptionSettings::default()),
-    );
-    phone.status(&server, &[&desk]);
-    assert!(
-        try_approve(&server, &desk, &phone),
-        "it approves a new device"
-    );
 }
 
 /// Whether `approver` gets `device` approved (challenge, answer, approval

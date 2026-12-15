@@ -68,7 +68,7 @@ that way at start, and `jazz.deviceAccounts.setClassicalKeys()` sends `allowLowe
 A store with no value reads as `accept`. When an app's core opens on a registry that already holds a
 device-account identity and no value (an existing app, upgraded), it stores `accept`. A new app's
 value is decided at its first device-account founding instead: the transaction that founds the
-account also stores `unpublished-only` (2.0.0-beta.11 stored `refuse`), only if no value is stored by then (`INSERT … ON CONFLICT DO NOTHING`),
+account also stores `refuse`, only if no value is stored by then (`INSERT … ON CONFLICT DO NOTHING`),
 so a backend's value sent before any sign-in wins and two first foundings store it once. An open by a
 preview, a CLI deploy or a restart decides nothing. An in-process core (`sqlite()`, `memory()`) opened
 with the option stores it before it opens.
@@ -77,8 +77,7 @@ A session a backend states for a device account on a socket (`backend_session`, 
 secret) can't say what proved it, so the core applies the setting to it as to an Ed25519 proof.
 `createJazz` never states device-account sessions; a custom backend that does is refused under
 `refuse`. Device accounts that connect straight to a core with an Ed25519 key, with no backend that
-publishes their key, are no longer supported: an app on `refuse` refuses them, and under a new app's
-`unpublished-only` they work only until their account publishes from another client.
+publishes their key, are no longer supported: a new app refuses them from its first sign-in on.
 
 A published key can't be changed or removed. So whoever holds an account's Ed25519 key can publish
 their own post-quantum key for it while the account has none, and can found an identity Jazz has

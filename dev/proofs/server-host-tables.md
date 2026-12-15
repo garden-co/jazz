@@ -99,12 +99,9 @@ another key for the same subject and mechanism is refused. The key's bytes
 and the mechanism's name and version are those of
 `crates/jazz/layers/types/tests/fixtures/local-first-composite-v1.json`. A
 core opened for an app writes the settings row when it opens without one:
-the stage its backend configured for a core it opened in its own process,
-else `"accept"` once `_jazz_host_account_identities` holds a device-account
-identity, through the same upsert as a backend's write; else the first
-device-account founding writes `"unpublished-only"` in its own transaction
-(2.0.0-beta.11 wrote `"refuse"` there; a stored value is never rewritten).
-Until then no settings row means `"accept"`; a value the core does not know makes every
+`"refuse"` while `_jazz_host_account_identities` holds no device-account
+identity, `"accept"` once it holds one, through the same upsert as a
+backend's write. Until then no settings row means `"accept"`; a value the core does not know makes every
 staged sign-in fail unavailable rather than fall back to a weaker setting.
 A `device-account-settings` write only raises the stored value (`accept` <
 `unpublished-only` < `refuse`, an unknown value counting as strictest), in
@@ -160,15 +157,14 @@ system tables already hold a row, `"accept"` with no cuts. Otherwise an
 app with those tables is provisional (no row written, `Accept` told, no
 older client refused) until the tick that accepts its first E2EE row, as
 the device-account stage locks at the first founding: the core then
-writes `"unpublished-only"` with its cut at its accepted position after
-that tick (2.0.0-beta.11 wrote `"refuse"` with both cuts there), so every row accepted while provisional keeps the `accept` rules.
+writes `"refuse"` with both cuts at its accepted position after that
+tick, so every row accepted while provisional keeps the `accept` rules.
 A backend's setting before then wins and nothing is locked. While
 provisional, the core first writes `encryption.provisional` (value
-the new app's stage, `"unpublished-only"`, or `"refuse"` from 2.0.0-beta.11;
-never read) before any tick that could accept an E2EE row, so a lock lost
+`"refuse"`) before any tick that could accept an E2EE row, so a lock lost
 to a stop or a failed write is made when the core reopens: a store holding
-E2EE rows, no stage and that row locks `"unpublished-only"` at its
-accepted position then, where one without it (an app from before this default)
+E2EE rows, no stage and that row locks `"refuse"` at its accepted
+position then, where one without it (an app from before this default)
 stores `"accept"`. The row is never removed; a stored stage wins over it,
 and `read` ignores it. Those are the rows and
 values a set stage writes, so the encoding and its corpora are unchanged;
