@@ -159,6 +159,14 @@ struct Documents {
     unrecognised: BTreeSet<String>,
 }
 
+/// A space whose root a write stored, and its members other than this
+/// account: their row IDs and accounts.
+#[derive(Debug, Clone)]
+pub struct RootMembers {
+    pub space: jazz_e2ee::protocol::records::space::SpaceAddress,
+    pub members: Vec<(RowUuid, String)>,
+}
+
 /// The encryption runtime of one account on this device.
 pub struct E2eeClient {
     pub(crate) shared: Rc<Shared>,
@@ -885,6 +893,106 @@ impl E2eeClient {
             .collect()
     }
 
+    /// For each of `rows` whose write, in transaction `tx`, stored its
+    /// space's root, the space and its members other than this account,
+    /// from the local store. A wait for such a write waits for the key
+    /// delivery to each of them, as for members its write added; they are
+    /// taken in as such.
+    ///
+    /// A row's mark answers only for the transaction that stored the root
+    /// (`tx` is the root's `$transactionId`): a later write of the row has
+    /// nothing to wait for, and a later write does not take the wait away
+    /// from the first. Without `tx`, no row has members to wait for.
+    pub async fn root_members(
+        &self,
+        db: &Db,
+        rows: &[RowUuid],
+        tx: Option<&str>,
+    ) -> Result<BTreeMap<RowUuid, RootMembers>, ClientError> {
+        let mut found = BTreeMap::new();
+        let Some(tx) = tx else {
+            return Ok(found);
+        };
+        for row in rows {
+            let Some(root) = self.shared.added_members.borrow().root_of(*row) else {
+                continue;
+            };
+            if !Self::stored_in(db, &root.root_id, tx).await? {
+                continue;
+            }
+            let members = crate::spaces::local_members(db, &root.space).await?;
+            let bound = self.shared.member_queue_bound();
+            let mut listed = Vec::new();
+            for member in &members {
+                let Some(account) = crate::account::rows::row_account_id(member) else {
+                    continue;
+                };
+                if account == self.shared.account_id {
+                    continue;
+                }
+                let id = member.row_uuid();
+                self.shared.added_members.borrow_mut().add_found(
+                    id,
+                    crate::state::AddedMember {
+                        space: root.space.clone(),
+                        account: account.clone(),
+                    },
+                    bound,
+                );
+                listed.push((id, account));
+            }
+            found.insert(
+                *row,
+                RootMembers {
+                    space: root.space,
+                    members: listed,
+                },
+            );
+        }
+        Ok(found)
+    }
+
+    /// Whether the space root `root_id` was stored by transaction `tx` (a
+    /// committed transaction's portable ID): the root's version in the
+    /// local history names it.
+    async fn stored_in(db: &Db, root_id: &str, tx: &str) -> Result<bool, ClientError> {
+        let query = crate::spaces::by_id(
+            &format!(
+                "{}{}",
+                jazz::schema::history::HISTORY_PREFIX,
+                crate::account::rows::SPACE_ROOTS
+            ),
+            root_id,
+        )?;
+        // From the local store alone, as the space's members are: the wait
+        // runs after the write reached the authority, so the root's version
+        // is here, and the answer needs no round trip.
+        let versions = db
+            .all(
+                &db.prepare_query(&query)?,
+                jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly),
+            )
+            .await?;
+        Ok(versions.iter().any(|version| {
+            matches!(
+                version.cell(jazz::schema::history::TRANSACTION_ID_COLUMN),
+                Some(jazz::records::Value::Tuple(parts))
+                    if matches!(
+                        parts.as_slice(),
+                        [jazz::records::Value::U64(time), jazz::records::Value::Uuid(node)]
+                            if jazz::model::transaction::TransactionId::from_committed_tx(
+                                jazz::tx::TxId::new(
+                                    jazz::time::TxTime(*time),
+                                    jazz::ids::NodeUuid::from_bytes(*node.as_bytes()),
+                                ),
+                            )
+                            .to_string()
+                                == tx
+                    )
+            )
+        }))
+    }
+
     /// The app waits for the key deliveries to the accounts the member rows
     /// `rows` added, whose writes reached the authority: each not
     /// delivered yet gets a targeted pass of its own, due now, so a pass
@@ -1407,6 +1515,14 @@ impl E2eeClient {
     pub fn member_deliveries_waited_for_test(&self) -> bool {
         !self.shared.added_members.borrow().due_spaces().is_empty()
             || self.shared.added_members.borrow().waited_count() > 0
+    }
+
+    /// Whether a write of `row` is marked as one that staged its space's
+    /// root.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn root_write_marked_for_test(&self, row: RowUuid) -> bool {
+        self.shared.added_members.borrow().root_of(row).is_some()
     }
 
     /// Makes a targeted pass over added members wait once it served its

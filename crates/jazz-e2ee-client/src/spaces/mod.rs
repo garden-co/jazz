@@ -39,6 +39,7 @@ pub use compact::{Compaction, SkippedRecipient};
 pub use delivery::MEMBER_LIMIT;
 use delivery::Rotation;
 pub(crate) use delivery::{BackgroundSpace, PassOutcome, retry_delay};
+pub(crate) use watch::local_members;
 pub use watch::{SpaceWatch, account_watch_queries, watch_queries};
 
 /// Reads that keep meeting concurrent writes give up after this many

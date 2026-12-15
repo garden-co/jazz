@@ -1901,9 +1901,11 @@ it("an explicit delivery settles with offline failures when the link drops", asy
     await tx.encryption.members.add(app.projects, id, bob.account);
   });
   await step("create the space", written.wait({ tier: "global" }));
+  // This write creates the space's key. A global wait would also deliver it to Bob before the
+  // cut; the local tier leaves the delivery to the explicit one after the cut.
   await step(
     "write a task",
-    alice.db.insert(app.tasks, { projectId: id, title: "first" }).wait({ tier: "global" }),
+    alice.db.insert(app.tasks, { projectId: id, title: "first" }).wait({ tier: "local" }),
   );
   await new Promise((resolve) => setTimeout(resolve, 1_000));
 

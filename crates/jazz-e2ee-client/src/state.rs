@@ -2068,6 +2068,14 @@ pub(crate) struct AddedMember {
     pub account: String,
 }
 
+/// A write that staged a space's root: the space, and the root's row ID
+/// in the space roots table.
+#[derive(Debug, Clone)]
+pub(crate) struct RootWrite {
+    pub space: SpaceAddress,
+    pub root_id: String,
+}
+
 /// Where an [`AddedMember`] row is.
 #[derive(Debug, Clone)]
 enum RowState {
@@ -2121,6 +2129,12 @@ struct WaitedSpace {
 #[derive(Debug, Default)]
 pub(crate) struct AddedMembers {
     rows: BTreeMap<RowUuid, AddedRow>,
+    /// The rows of writes that staged a space's root, each with the root
+    /// and the sequence number it was marked at: a wait for the write
+    /// that stored the root waits for the space's members.
+    roots: BTreeMap<RowUuid, (RootWrite, u64)>,
+    /// The marked rows, oldest first, by sequence number.
+    roots_order: BTreeMap<u64, RowUuid>,
     queued: BTreeMap<SpaceAddress, BTreeSet<RowUuid>>,
     /// The queued rows, oldest first, by the sequence number they were
     /// queued at.
@@ -2212,6 +2226,54 @@ impl AddedMembers {
         if let Some(seq) = kept.settled_at.take() {
             self.settled_order.remove(&seq);
             self.visited(1);
+        }
+    }
+
+    /// A write of `row` staged the root `root`. The last
+    /// [`MAX_REPORTS`] marks are kept.
+    pub(crate) fn root_written(&mut self, row: RowUuid, root: RootWrite) {
+        self.root_forgotten(row);
+        let seq = self.next_seq();
+        self.roots.insert(row, (root, seq));
+        self.roots_order.insert(seq, row);
+        while self.roots_order.len() > MAX_REPORTS {
+            if let Some((_, oldest)) = self.roots_order.pop_first() {
+                self.roots.remove(&oldest);
+            }
+        }
+    }
+
+    /// The root a write of `row` staged, if one did.
+    pub(crate) fn root_of(&self, row: RowUuid) -> Option<RootWrite> {
+        self.roots.get(&row).map(|(root, _)| root.clone())
+    }
+
+    /// Forgets the mark of `row`.
+    pub(crate) fn root_forgotten(&mut self, row: RowUuid) {
+        if let Some((_, seq)) = self.roots.remove(&row) {
+            self.roots_order.remove(&seq);
+        }
+    }
+
+    /// Forgets the marks of the roots `root_ids`, which the database
+    /// dropped: their writes stored no root.
+    pub(crate) fn roots_dropped(&mut self, root_ids: &BTreeSet<String>) {
+        let rows: Vec<RowUuid> = self
+            .roots
+            .iter()
+            .filter(|(_, (root, _))| root_ids.contains(&root.root_id))
+            .map(|(row, _)| *row)
+            .collect();
+        for row in rows {
+            self.root_forgotten(row);
+        }
+    }
+
+    /// A member row of `space` found in the store, unless this client has
+    /// it already: queued, as one its own write added.
+    pub(crate) fn add_found(&mut self, row: RowUuid, member: AddedMember, bound: usize) {
+        if !self.rows.contains_key(&row) {
+            self.add(row, member, bound);
         }
     }
 

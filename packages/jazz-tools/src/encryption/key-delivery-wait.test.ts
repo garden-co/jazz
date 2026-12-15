@@ -6,7 +6,12 @@ import {
   WriteWaitTimeoutError,
   type JazzClient,
 } from "../runtime/client.js";
-import { KeyDeliveryPendingError, waitForKeyDeliveries, type MemberRow } from "./index.js";
+import {
+  EncryptionError,
+  KeyDeliveryPendingError,
+  waitForKeyDeliveries,
+  type MemberRow,
+} from "./index.js";
 
 const row = (id: string, accountId: string): MemberRow => ({
   id,
@@ -79,6 +84,29 @@ describe("waitForKeyDeliveries", () => {
     expect((error as WriteWaitTimeoutError).tier).toBe("global");
   });
 
+  it("resolves a wait for written rows alone if the encryption handle closed", async () => {
+    const closed = new EncryptionError("closed", "The encryption handle is closed");
+    const delivered = vi.fn(async () => {
+      throw closed;
+    });
+    await expect(waitForKeyDeliveries(delivered, [], undefined, ["w1"])).resolves.toBeUndefined();
+    expect(delivered).toHaveBeenCalledWith(["w1"], undefined);
+    await expect(
+      waitForKeyDeliveries(delivered, [row("r1", "bob")], undefined, ["w1"]),
+    ).rejects.toBe(closed);
+    const other = new EncryptionError("error", "something else");
+    await expect(
+      waitForKeyDeliveries(
+        async () => {
+          throw other;
+        },
+        [],
+        undefined,
+        ["w1"],
+      ),
+    ).rejects.toBe(other);
+  });
+
   it("treats nothing left of the wait as timed out without asking the runtime", async () => {
     const delivered = vi.fn(async () => ({ members: [] }));
     for (const left of [0, -5]) {
@@ -88,6 +116,51 @@ describe("waitForKeyDeliveries", () => {
       expect(error).toBeInstanceOf(WriteWaitTimeoutError);
     }
     expect(delivered).not.toHaveBeenCalled();
+  });
+});
+
+describe("waitForKeyDeliveries for written rows", () => {
+  it("resolves when the write created no key: the runtime has nothing for it", async () => {
+    const delivered = vi.fn(async (rows: string[]) => ({
+      members: rows.map((id) => ({ id, status: "none" as const })),
+    }));
+    await waitForKeyDeliveries(delivered, [], undefined, ["w1"]);
+    expect(delivered).toHaveBeenCalledWith(["w1"], undefined);
+  });
+
+  it("rejects with each member the key's first write left to later", async () => {
+    const member = row("m1", "carol");
+    const delivered = async () => ({
+      members: [
+        {
+          id: "w1",
+          status: "pending" as const,
+          reason: "no-sealing-key: x",
+          pending: [{ row: member, reason: "no-sealing-key: x" }],
+        },
+      ],
+    });
+    const error = await waitForKeyDeliveries(delivered, [], undefined, ["w1"]).catch(
+      (error: unknown) => error,
+    );
+    expect(error).toBeInstanceOf(KeyDeliveryPendingError);
+    expect((error as KeyDeliveryPendingError).members).toEqual([
+      { row: member, reason: "no-sealing-key: x" },
+    ]);
+  });
+
+  it("names the written rows' transaction to the runtime", async () => {
+    const delivered = vi.fn(async (rows: string[]) => ({
+      members: rows.map((id) => ({ id, status: "none" as const })),
+    }));
+    await waitForKeyDeliveries(delivered, [row("r1", "bob")], undefined, ["w1"], "tx-1");
+    expect(delivered).toHaveBeenCalledWith(["r1", "w1"], undefined, "tx-1");
+  });
+
+  it("asks the runtime with no time left instead of timing out a written row", async () => {
+    const delivered = vi.fn(async () => ({ members: [{ id: "w1", status: "none" as const }] }));
+    await waitForKeyDeliveries(delivered, [], 0, ["w1"]);
+    expect(delivered).toHaveBeenCalledWith(["w1"], 0);
   });
 });
 

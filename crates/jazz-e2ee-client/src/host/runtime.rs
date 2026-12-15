@@ -1519,22 +1519,48 @@ impl Encryption {
                             .max(0.0) as u64,
                     )),
                 };
-                client.hurry_member_deliveries(&rows);
+                // A row whose write stored its space's root waits for the
+                // space's members, each as a member row of its own.
+                // The transaction of the write waited for, whose rows are
+                // among `rows`: a row whose write in it stored its space's
+                // root waits for the space's members.
+                let tx = match args.get("tx") {
+                    None | Some(Value::Null) => None,
+                    Some(tx) => Some(tx.as_str().ok_or("`tx` must be a transaction ID")?),
+                };
+                let roots = client.root_members(db, &rows, tx).await.map_err(describe)?;
+                let mut waited: Vec<jazz::ids::RowUuid> = Vec::new();
+                for row in &rows {
+                    match roots.get(row) {
+                        Some(root) => waited.extend(root.members.iter().map(|(id, _)| *id)),
+                        None => waited.push(*row),
+                    }
+                }
+                waited.sort();
+                waited.dedup();
+                client.hurry_member_deliveries(&waited);
                 (self.wake)();
-                let waiting = Box::pin(client.member_deliveries(&rows));
-                let outcomes = match limit {
+                let waiting = Box::pin(client.member_deliveries(&waited));
+                let outcomes: BTreeMap<_, _> = match limit {
                     None => waiting.await,
                     Some(limit) => match self.within(waiting, limit).await {
                         Some(outcomes) => outcomes,
                         None => return Ok(json!({ "timedOut": true })),
                     },
-                };
+                }
+                .into_iter()
+                .collect();
+                let text_id =
+                    |row: &jazz::ids::RowUuid| uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
                 json!({
-                    "members": outcomes
-                        .into_iter()
-                        .map(|(row, outcome)| {
-                            let id = uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
-                            match outcome {
+                    "members": rows
+                        .iter()
+                        .map(|row| {
+                            let id = text_id(row);
+                            if let Some(root) = roots.get(row) {
+                                return root_answer(&id, root, &outcomes, &text_id);
+                            }
+                            match outcomes.get(row).cloned().flatten() {
                                 Some(crate::MemberDelivery::Pending(reason)) => {
                                     json!({ "id": id, "status": "pending", "reason": reason })
                                 }
@@ -2982,6 +3008,51 @@ fn status_name(status: AccountStatus) -> &'static str {
 }
 
 /// Removal outcomes as JS sees them: each device, and its error or null.
+/// The answer for row `id`, whose write stored `root`'s space root: each
+/// member's delivery as `outcomes` settled it. Pending if any member's is,
+/// or if any member's outcome is not known (this client no longer holds
+/// it): that is not a delivery. Nothing to deliver yet if a member's is and
+/// the rest are delivered; delivered only if every member's is.
+fn root_answer(
+    id: &str,
+    root: &crate::client::RootMembers,
+    outcomes: &BTreeMap<jazz::ids::RowUuid, Option<crate::MemberDelivery>>,
+    text_id: &impl Fn(&jazz::ids::RowUuid) -> String,
+) -> Value {
+    let mut pending = Vec::new();
+    let mut nothing_yet = false;
+    for (member, account) in &root.members {
+        let reason = match outcomes.get(member).cloned().flatten() {
+            Some(crate::MemberDelivery::Delivered) => continue,
+            Some(crate::MemberDelivery::NothingToDeliverYet) => {
+                nothing_yet = true;
+                continue;
+            }
+            Some(crate::MemberDelivery::Pending(reason)) => reason,
+            None => "unknown: this client no longer holds the outcome of the member's key \
+                     delivery; the space's passes still serve it"
+                .to_owned(),
+        };
+        pending.push(json!({
+            "row": {
+                "id": text_id(member),
+                "scopeId": root.space.scope_id,
+                "identifier": root.space.identifier,
+                "accountId": account,
+            },
+            "reason": reason,
+        }));
+    }
+    if let Some(first) = pending.first() {
+        let reason = first["reason"].clone();
+        return json!({ "id": id, "status": "pending", "reason": reason, "pending": pending });
+    }
+    if nothing_yet {
+        return json!({ "id": id, "status": "nothing-to-deliver-yet" });
+    }
+    json!({ "id": id, "status": "delivered" })
+}
+
 fn removal_outcomes(outcomes: Vec<(String, Result<(), ClientError>)>) -> Value {
     json!(
         outcomes
@@ -4252,5 +4323,76 @@ mod tests {
         assert_eq!(json["type"], "unreadable");
         assert_eq!(json["code"], "key-pending");
         assert_eq!(json["column"], "body");
+    }
+
+    fn root_members(count: u128) -> crate::client::RootMembers {
+        crate::client::RootMembers {
+            space: jazz_e2ee::protocol::records::space::SpaceAddress {
+                scope_id: "projects".into(),
+                identifier: "plans".into(),
+            },
+            members: (1..=count)
+                .map(|i| {
+                    (
+                        jazz::ids::RowUuid::from_bytes(i.to_be_bytes()),
+                        format!("account-{i}"),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn answer(outcomes: &[Option<crate::MemberDelivery>]) -> Value {
+        let root = root_members(outcomes.len() as u128);
+        let outcomes = root
+            .members
+            .iter()
+            .map(|(row, _)| *row)
+            .zip(outcomes.iter().cloned())
+            .collect();
+        let text_id =
+            |row: &jazz::ids::RowUuid| uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
+        root_answer("written", &root, &outcomes, &text_id)
+    }
+
+    /// A key-creating write's wait is delivered only once every member's
+    /// delivery is: a member's outcome this client no longer holds is not
+    /// one, and reads as pending with the member's row.
+    #[test]
+    fn a_root_writes_answer_counts_only_what_was_delivered() {
+        use crate::MemberDelivery::{Delivered, NothingToDeliverYet, Pending};
+        assert_eq!(
+            answer(&[Some(Delivered), Some(Delivered)])["status"],
+            "delivered"
+        );
+        assert_eq!(
+            answer(&[Some(Delivered), Some(NothingToDeliverYet)])["status"],
+            "nothing-to-deliver-yet"
+        );
+
+        let unknown = answer(&[Some(Delivered), None]);
+        assert_eq!(unknown["status"], "pending", "{unknown}");
+        assert_eq!(unknown["pending"].as_array().unwrap().len(), 1, "{unknown}");
+        assert_eq!(
+            unknown["pending"][0]["row"]["accountId"], "account-2",
+            "{unknown}"
+        );
+        assert!(
+            unknown["reason"].as_str().unwrap().starts_with("unknown:"),
+            "{unknown}"
+        );
+
+        let pending = answer(&[
+            Some(Pending("no-sealing-key: none yet".into())),
+            Some(NothingToDeliverYet),
+            None,
+        ]);
+        assert_eq!(pending["status"], "pending", "{pending}");
+        assert_eq!(pending["reason"], "no-sealing-key: none yet", "{pending}");
+        assert_eq!(pending["pending"].as_array().unwrap().len(), 2, "{pending}");
+        assert_eq!(
+            pending["pending"][0]["row"]["scopeId"], "projects",
+            "{pending}"
+        );
     }
 }
