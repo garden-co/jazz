@@ -18,6 +18,8 @@ At end of input the process exits without closing anything.
 | `account` | `h` | account id |
 | `write` | `h title owner tier=local\|global` | row id |
 | `read` | `h tier=local\|remote` | titles, sorted |
+| `update` | `h row title tier=global?` | null: sets note `row`'s title (Swift, Kotlin, Go; unsupported where the binding has no as-of API) |
+| `readasof` | `h at` (Unix ms) | `{titles (sorted), asOf}`: the notes as of `at`, and the time the server answered for |
 | `sync` | `h` | null, once waitForSync returns |
 | `close` | `h`, `ms?` (close with that timeout, where the language has one) | null |
 | `delete` `signout` `disconnect` `reconnect` | `h` | null |

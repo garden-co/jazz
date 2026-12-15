@@ -1,6 +1,6 @@
 // Swift on Linux: the jazz-swift package as the mirror tags it, with release-languages' libjazz_ffi
 // through pkg-config.
-import { cpSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WORK, assert, filesUnder, run, sha256, timed } from "../lib/common.mjs";
 import { candidate, cleanEnv, consumerProject, writeDriver } from "./consumer.mjs";
@@ -44,7 +44,10 @@ export async function buildSwift() {
   assert(got.join() === files.join(), "SwiftPM's checkout doesn't hold the mirror's files");
   for (const name of files)
     assert((await sha256(join(checkout, name))) === (await sha256(join(tree, name))), `SwiftPM resolved another ${name}`);
-  await timed("swift build", () => run("swift", ["build", ...swift], { cwd: dir, env }));
+  // The as-of ops build only on a Jazz for Swift that has historical reads; elsewhere they answer unsupported.
+  const asOf = readFileSync(join(checkout, "Sources", "Jazz", "Client.swift"), "utf8").includes("func allAsOf");
+  console.log(`ASOF_API swift ${asOf ? "present" : "absent"}`);
+  await timed("swift build", () => run("swift", ["build", ...swift, ...(asOf ? ["-Xswiftc", "-DJAZZ_ASOF"] : [])], { cwd: dir, env }));
 
   writeDriver("swift", {
     cmd: [join(dir, ".build", "debug", "driver")],

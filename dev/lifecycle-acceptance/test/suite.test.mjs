@@ -87,9 +87,12 @@ test("errors match by kind alone, and only the expected one", () => {
 for (const [fake, ids] of [
   ["yes", ["persist.clean-exit", "persist.sigkill", "store.second-open", "store.second-open.race", "close.ends-waits", "close.drain", "close.session", "signout.derived", "signout.client-ends", "cancel.sync.refuse"]],
   ["throws", ["store.second-open", "store.second-open.race"]],
+  // A binding without the as-of API fails the as-of rules: it isn't a gap.
+  ["yes", ["read.as-of", "read.as-of.needs-server"]],
+  ["no-asof", ["read.as-of", "read.as-of.needs-server"]],
 ])
   for (const id of ids)
-    test(`a driver where ${fake === "yes" ? "everything works" : "an open throws something"} fails ${id}`, async () => {
+    test(`a driver where ${{ yes: "everything works", throws: "an open throws something", "no-asof": "there's no as-of API" }[fake]} fails ${id}`, async () => {
       const driver = { cmd: [process.execPath, join(here, "fake-driver.mjs")], env: { FAKE: fake } };
       const round = new Round({ lang: "go", driver, stack: { appId: "app", backendPort: 9, token: async () => "t" } }, 0);
       try {

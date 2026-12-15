@@ -19,6 +19,9 @@ kotlin {
     compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
 
+// build/kotlin.mjs sets -Pasof=true when the installed jazz-kotlin has historical reads.
+sourceSets.main { kotlin.srcDir(if (project.findProperty("asof") == "true") "src/asof/kotlin" else "src/noasof/kotlin") }
+
 application { mainClass.set("lifecycle.DriverKt") }
 
 // Resolves everything the build needs, so the build runs --offline and only the fetch retries.

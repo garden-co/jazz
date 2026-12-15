@@ -4,6 +4,7 @@
 //   contract   decided by #native-language-apis (relayed 2026-11-22 22:37 UTC): scored
 //   pending    not decided, or awaiting Anselm: it runs and is reported NOT_COVERED with what was observed, never PASS
 import artifacts from "./artifacts.mjs";
+import asOf from "./asof.mjs";
 import decided from "./decided.mjs";
 import observed from "./observed.mjs";
 import perAccount from "./per-account.mjs";
@@ -12,7 +13,7 @@ import signout from "./signout.mjs";
 import store from "./store.mjs";
 import waits from "./waits.mjs";
 
-const COMMITTED = [...artifacts, ...persist, ...decided, ...store, ...signout, ...perAccount, ...waits, ...observed];
+const COMMITTED = [...artifacts, ...persist, ...decided, ...store, ...signout, ...perAccount, ...waits, ...observed, ...asOf];
 
 /**
  * LA_LOCAL_RULES: a module of rules run beside these, or in place of the committed rule of the same

@@ -76,7 +76,11 @@ export async function buildGo() {
   const dir = consumerProject("go");
   await timed("go resolve and build", () => {
     run("go", ["mod", "tidy"], { cwd: dir, env });
-    run("go", ["build", "-o", "driver", "."], { cwd: dir, env });
+    // The as-of ops build only on a jazz-go that has historical reads; elsewhere they answer unsupported.
+    const resolvedDir = run("go", ["list", "-m", "-f", "{{.Dir}}", MODULE], { cwd: dir, env, capture: true }).trim();
+    const asOf = readFileSync(join(resolvedDir, "query.go"), "utf8").includes(") AllAsOf(");
+    console.log(`ASOF_API go ${asOf ? "present" : "absent"}`);
+    run("go", ["build", ...(asOf ? ["-tags", "asof"] : []), "-o", "driver", "."], { cwd: dir, env });
   });
 
   const cached = join(env.GOMODCACHE, "cache", "download", MODULE, "@v", `${tag}.zip`);

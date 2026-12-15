@@ -35,6 +35,8 @@ type request struct {
 	Ms     *int64 `json:"ms"`
 	Store  string `json:"storage"`
 	Local  bool   `json:"local"`
+	Row    string `json:"row"`
+	At     uint64 `json:"at"`
 }
 
 type session struct {
@@ -91,7 +93,7 @@ func perform(ctx context.Context, r request) (any, error) {
 	mu.Unlock()
 
 	switch r.Op {
-	case "account", "write", "read", "sync", "close", "delete", "disconnect", "reconnect", "signout", "hrefresh":
+	case "account", "write", "update", "read", "readasof", "sync", "close", "delete", "disconnect", "reconnect", "signout", "hrefresh":
 		if !hasDB {
 			return nil, badRequest("no handle")
 		}
@@ -137,6 +139,10 @@ func perform(ctx context.Context, r request) (any, error) {
 			return nil, err
 		}
 		return row.ID, nil
+	case "update":
+		return nil, updateTitle(ctx, db, r.Row, r.Title, r.Tier == "global")
+	case "readasof":
+		return readAsOf(ctx, db, r.At)
 	case "read":
 		tier := jazz.ReadLocal
 		if r.Tier == "remote" {

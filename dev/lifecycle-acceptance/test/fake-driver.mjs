@@ -1,5 +1,5 @@
 // A driver that lies, to test the suite. FAKE=yes: everything works. FAKE=throws: the second open
-// throws something that isn't StoreHeld.
+// throws something that isn't StoreHeld. FAKE=no-asof: a binding without the as-of API.
 import { createInterface } from "node:readline";
 
 const mode = process.env.FAKE;
@@ -13,5 +13,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       reply = { id, ok: false, kind: "io", msg: "Storage: database is locked" };
     opened.add(dir);
   }
+  if (mode === "no-asof" && (op === "update" || op === "readasof"))
+    reply = { id, ok: false, kind: "driver.unsupported", msg: op };
   console.log(JSON.stringify(reply));
 });

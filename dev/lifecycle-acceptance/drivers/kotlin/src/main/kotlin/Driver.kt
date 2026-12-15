@@ -28,7 +28,7 @@ import tools.jazz.Storage
 import tools.jazz.WriteTier
 import tools.jazz.jazzJson
 
-private class Unsupported(op: String) : Exception(op)
+internal class Unsupported(op: String) : Exception(op)
 private class Bad(message: String) : Exception(message)
 
 private val clients = ConcurrentHashMap<String, Jazz>()
@@ -65,6 +65,8 @@ private suspend fun perform(r: JsonObject): JsonElement {
             val tier = if (r.text("tier") == "global") WriteTier.Global else null
             return JsonPrimitive(client().insert(jazzapp.Notes, jazzapp.NewNote(r.text("title"), r.text("owner")), tier).id)
         }
+        "update" -> updateTitle(client(), r.text("row"), r.text("title"), r.text("tier") == "global")
+        "readasof" -> return readAsOf(client(), (r["at"] as JsonPrimitive).long)
         "read" -> {
             val tier = if (r.text("tier") == "remote") ReadTier.Remote else ReadTier.Local
             return JsonArray(client().all(jazzapp.Notes.query(), tier).map { it.title }.sorted().map(::JsonPrimitive))

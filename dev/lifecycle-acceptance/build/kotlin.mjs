@@ -18,7 +18,15 @@ export async function buildKotlin() {
   await timed("kotlin dependency fetch", () =>
     fetchStep("gradle", [...gradle, "fetchDependencies"], { cwd: dir, env }),
   );
-  await timed("kotlin build", () => run("gradle", [...gradle, "--offline", "installDist"], { cwd: dir, env }));
+  // The as-of ops build only on a jazz-kotlin that has historical reads; elsewhere they answer unsupported.
+  const jars = [];
+  const walk = (d) => readdirSync(d, { withFileTypes: true }).forEach((e) => (e.isDirectory() ? walk(join(d, e.name)) : e.name.endsWith(".jar") && !/-(sources|javadoc)\.jar$/.test(e.name) && jars.push(join(d, e.name))));
+  walk(join(repo, "tools", "jazz"));
+  const asOf = jars.some((jar) => run("unzip", ["-Z1", jar], { capture: true }).split("\n").includes("tools/jazz/AsOfRows.class"));
+  console.log(`ASOF_API kotlin ${asOf ? "present" : "absent"}`);
+  await timed("kotlin build", () =>
+    run("gradle", [...gradle, "--offline", ...(asOf ? ["-Pasof=true"] : []), "installDist"], { cwd: dir, env }),
+  );
 
   const lib = join(dir, "build", "install", "lifecycle-driver", "lib");
   // tools.jazz:jazz-kotlin may be one jar (beta.1) or a Multiplatform root whose Gradle module

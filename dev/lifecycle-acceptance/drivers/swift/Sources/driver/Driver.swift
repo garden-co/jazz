@@ -71,6 +71,8 @@ struct Request: Decodable, Sendable {
     var title: String?
     var owner: String?
     var tier: String?
+    var row: String?
+    var at: UInt64?
     var target: Int?
     var ms: Int?
     var storage: String?
@@ -104,6 +106,21 @@ func perform(_ shared: Shared, _ r: Request) async throws -> Any {
         let tier: Jazz.WriteTier? = r.tier == "global" ? .global : nil
         let new = JazzApp.NewNote(title: r.title ?? "", owner: r.owner ?? "")
         return try await shared.client(h).insert(new, tier: tier).id
+    // The as-of ops: build/swift.mjs defines JAZZ_ASOF when the installed Jazz has historical reads.
+    case "update":
+        #if JAZZ_ASOF
+        let tier: Jazz.WriteTier? = r.tier == "global" ? .global : nil
+        try await shared.client(h).update(Jazz.ID(r.row ?? ""), JazzApp.NotePatch(title: .set(r.title ?? "")), tier: tier)
+        #else
+        throw Failure(kind: "driver.unsupported", message: "update")
+        #endif
+    case "readasof":
+        #if JAZZ_ASOF
+        let read = try await shared.client(h).allAsOf(JazzApp.notes.query(), at: r.at ?? 0)
+        return ["titles": read.rows.map(\.title).sorted(), "asOf": read.asOf] as [String: Any]
+        #else
+        throw Failure(kind: "driver.unsupported", message: "readasof")
+        #endif
     case "read":
         let tier: Jazz.ReadTier = r.tier == "remote" ? .remote : .local
         return try await shared.client(h).all(JazzApp.notes.query(), tier: tier).map(\.title).sorted()
