@@ -313,6 +313,10 @@ mod plan {
             ))
         }
 
+        fn link_changed(&self, online: bool) {
+            self.0.set_online(online);
+        }
+
         fn stop(&self) {
             self.0.stop();
             DEVICE.with(|device| device.borrow_mut().take());

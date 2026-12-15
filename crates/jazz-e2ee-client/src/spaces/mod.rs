@@ -41,6 +41,7 @@ pub use compact::{Compaction, SkippedRecipient};
 pub use delivery::MEMBER_LIMIT;
 use delivery::Rotation;
 pub(crate) use delivery::{BackgroundSpace, PassOutcome, retry_delay};
+pub(crate) use watch::local_members;
 pub use watch::{SpaceWatch, account_watch_queries, watch_queries};
 
 /// Reads that keep meeting concurrent writes give up after this many
@@ -881,7 +882,10 @@ impl E2eeClient {
         if self.shared.keys.borrow().rotation_refused.contains(space) {
             return Ok(false);
         }
-        crate::account::serializable(db, ATTEMPTS, async |tx| {
+        // Going offline ends the check's wait for the authority; the write's
+        // preparation then fails closed (the space is marked), as on any
+        // failed check.
+        self.while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
             let by_space = |table: &str| space_query(table, space).expect("validated address");
             let cached = self
                 .shared
@@ -1005,7 +1009,7 @@ impl E2eeClient {
                 .borrow_mut()
                 .mark_rotation(space, marked, Some(removals));
             Ok(true)
-        })
+        }))
         .await
     }
 
@@ -1209,12 +1213,15 @@ impl E2eeClient {
         if !self.shared.keys.borrow().online {
             return Err(offline());
         }
-        let read = crate::account::serializable(db, ATTEMPTS, async |tx| {
-            self.read_space_of(db, tx, space, SpaceReadPurpose::Acquire)
-                .await
-                .map_err(|error| self.forget_account_on(error))
-        })
-        .await?;
+        // Going offline ends the read's wait for the authority, as in a
+        // delivery pass.
+        let read = self
+            .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                self.read_space_of(db, tx, space, SpaceReadPurpose::Acquire)
+                    .await
+                    .map_err(|error| self.forget_account_on(error))
+            }))
+            .await?;
         self.take_space(db, space, read).await
     }
 
@@ -1830,6 +1837,10 @@ impl E2eeClient {
             Ok::<_, ClientError>(())
         }
         .await;
+        // A failed check leaves the space unevaluated, and coming back
+        // online invalidates every evaluation: the next online write
+        // checks it again, and a read that shows no rotation is needed
+        // clears this mark instead of rotating.
         if let Err(error) = checked {
             self.shared.flush(vec![Report::RotationCheckFailed {
                 space: db_address(space),

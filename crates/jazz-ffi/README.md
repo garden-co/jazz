@@ -40,6 +40,12 @@ which compiles the generated Kotlin (with JNA) and Swift sources together
 with small smoke programs ([`tests/kotlin`](tests/kotlin),
 [`tests/swift`](tests/swift)) and runs them against the library.
 
+To run a binding's historical-read tests against a real server, set
+`JAZZ_AS_OF_TEST_RUNNER` to an executable that runs the package's tests, then
+run `cargo test -p jazz-ffi --test as_of`. The Rust test launches the
+executable with `JAZZ_AS_OF_TEST_FIXTURE` set while its server is running.
+Point the package's test command at the FFI library from the same build.
+
 ## Config
 
 ```json
@@ -115,6 +121,14 @@ rejected, lastError, synced}`). Anonymous users are not supported (as in TS).
 
 Without `auth`, it opens as a local client. `appId` is required for
 `"persistent"` storage.
+
+`appId` is your backend's app id: the `appId` given to `remote()`, or
+`jazz.appId` for a store that keeps its own (`sqlite()`, `vercel()`); a
+`memory()` store's id changes on every start, so native clients can't use
+it. A native client doesn't learn it from the endpoint as a browser does
+([#6692](https://github.com/garden-co/jazz/issues/6692)), so an id derived
+from the endpoint URL doesn't match a TypeScript backend: device accounts'
+key publish and links are refused.
 
 ## Sessions (TS's `JazzSession`)
 
@@ -269,6 +283,15 @@ columns (`merge: "text"`) take plain string writes.
   null"), `isNotNull`; `eq`/`ne` with `null` test for null. They mean what
   TS's `where` means (`jazz::query::where_condition`). Columns also include
   `id`, `$createdAt` and `$updatedAt`.
+- **Authors:** `$createdBy.account` and `$updatedBy.account` (and
+  `$deletedBy.account` with `includeDeleted`) are the author's account id,
+  a UUID string. They take `eq`, `ne`, `in`, `notIn` and null tests, and sort.
+  `$createdBy.identity` (and the others) is the exact login, an
+  `{"issuer", "subject"}` object. It takes `eq`, `ne` and null tests, and
+  doesn't sort. A row written before a device linked to the app's sign-in
+  has the same account as one written after, but a different identity.
+  Conditions on a whole author (`$createdBy`) aren't supported yet, and a
+  whole author doesn't sort.
 - **Include:** `"include": [{ "relation": "<name>", "required"?: bool,
   "query"?: { "where", "orderBy", "limit", "select", "include" } }]`, at the
   root or nested in an include's `query`, which has no `table` and no

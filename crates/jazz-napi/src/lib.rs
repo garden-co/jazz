@@ -615,14 +615,6 @@ fn negotiated_features(features: u32) -> js::Result<jazz::wire::WireFeatures> {
     Ok(u64::from(features))
 }
 
-/// Test-only: whether this build takes encrypted text columns (the
-/// `e2ee-text-merge` gate), so the TypeScript tests know which of `main`'s
-/// refusal or the accepted column to expect.
-#[napi(js_name = "__testE2eeTextMerge", skip_typescript)]
-pub fn test_e2ee_text_merge() -> bool {
-    cfg!(feature = "e2ee-text-merge")
-}
-
 /// One row of the Inspector's `explain`: whether each read-policy clause holds.
 #[napi(object)]
 pub struct ExplainedReadRow {
@@ -1406,17 +1398,23 @@ impl Inner {
             }
         }));
         let reporter = Rc::clone(&host);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, _| {
-                let callbacks = reporter.upstream_mutation_errors.borrow();
-                let Some(callback) = callbacks.as_ref() else {
-                    return false;
-                };
-                let event = mutation_error_event(&tx_id.to_string(), error, serializable, true);
-                // A call the queue dropped did not reach JS: keep the
-                // refusal for the next delivery.
-                callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let callbacks = reporter.upstream_mutation_errors.borrow();
+            let Some(callback) = callbacks.as_ref() else {
+                return false;
+            };
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            // A call the queue dropped did not reach JS: keep the
+            // refusal for the next delivery.
+            callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
+        }));
         Self {
             binding,
             host,
@@ -1452,14 +1450,20 @@ impl Inner {
         claimed: Rc<Cell<bool>>,
     ) -> napi::Result<()> {
         let host = Rc::clone(&self.host);
-        let event =
-            mutation_error_event(&write.tx_id.to_string(), error, write.serializable, false);
+        let event = mutation_error_event(
+            &write.tx_id.to_string(),
+            error,
+            write.serializable,
+            false,
+            &[],
+        );
         let report = env.create_function_from_closure("reportMutationError", move |context| {
-            if claimed.get() {
-                return Ok(());
-            }
+            // A wait made since reported it: it goes only to listeners
+            // that asked for handled refusals.
+            let mut event = event.clone();
+            event["handled"] = serde_json::Value::Bool(claimed.get());
             if let Some(callback) = host.mutation_errors.borrow().as_ref() {
-                callback.borrow_back(context.env)?.call(event.clone())?;
+                callback.borrow_back(context.env)?.call(event)?;
             }
             Ok(())
         })?;
@@ -1483,11 +1487,18 @@ fn mutation_error_event(
     error: &CoreError,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -1499,7 +1510,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 // ---- pending operations ------------------------------------------------------------
@@ -1550,6 +1565,8 @@ pub struct PendingNativeRead {
     done: RefCell<Option<Vec<u8>>>,
     /// The rows the read left out, as JSON, once it is done.
     unreadable: Rc<RefCell<Option<String>>>,
+    /// The position a read of the past was answered at, once it is done.
+    answered: Rc<Cell<Option<u64>>>,
 }
 
 impl PendingNativeRead {
@@ -1558,6 +1575,7 @@ impl PendingNativeRead {
             future: RefCell::new(Some(future)),
             done: RefCell::default(),
             unreadable: Rc::default(),
+            answered: Rc::default(),
         }
     }
 
@@ -1601,6 +1619,13 @@ impl PendingNativeRead {
     pub fn unreadable(&self) -> Option<String> {
         self.unreadable.borrow().clone()
     }
+
+    /// Once a read with `as_of_ms` is done: the authority position it was
+    /// answered at (a hybrid-clock timestamp); `null` for other reads.
+    #[napi(js_name = "answeredAt")]
+    pub fn answered_at(&self) -> Option<f64> {
+        self.answered.get().map(|at| at as f64)
+    }
 }
 
 fn read_or_pending(future: ReadFuture) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
@@ -1616,19 +1641,25 @@ fn read_or_pending(future: ReadFuture) -> js::Result<Either<Uint8Array, PendingN
 /// rows reach JS with it.
 fn reporting_read_or_pending(
     env: &Env,
-    future: HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>)>,
+    future: HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>)>,
 ) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
     let unreadable = Rc::<RefCell<Option<String>>>::default();
-    let future = binding_host::reporting_read(future, Rc::clone(&unreadable));
+    let answered = Rc::<Cell<Option<u64>>>::default();
+    let future = binding_host::reporting_read(future, Rc::clone(&unreadable), Rc::clone(&answered));
     let pending = PendingNativeRead {
         unreadable,
+        answered,
         ..PendingNativeRead::new(future)
     };
     match pending
         .poll_once()
         .map_err(|err| sync_host_error(env, err))?
     {
-        Some(bytes) if pending.unreadable.borrow().is_none() => Ok(Either::A(bytes)),
+        Some(bytes)
+            if pending.unreadable.borrow().is_none() && pending.answered.get().is_none() =>
+        {
+            Ok(Either::A(bytes))
+        }
         Some(bytes) => {
             *pending.done.borrow_mut() = Some(bytes.to_vec());
             Ok(Either::B(pending))

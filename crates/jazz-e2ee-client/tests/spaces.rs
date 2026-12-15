@@ -966,6 +966,821 @@ fn an_explicit_delivery_answers_each_failed_space_with_its_reason() {
     });
 }
 
+/// Contract: an explicit delivery pass that started online and waits for
+/// the authority's read ends as soon as the runtime is told the link went
+/// away: the app's call answers the space's offline failure at once, as a
+/// pass that started offline does, instead of waiting for the next
+/// connection, which the core keeps the read for. Meanwhile the runtime's
+/// stage names the pass, not an earlier step of its loop.
+///
+/// ```text
+/// alice holds "plans" ──keysDeliver──► pass reads the authority ┐ server silent
+///   stage: "running the delivery pass the app asked for"         │
+/// runtime: offline ──────────────────► { failed: 1, reason: "…offline" } ┘
+/// ```
+#[test]
+fn an_explicit_delivery_waiting_for_the_authority_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(
+            runtime.state()["stage"],
+            "running the delivery pass the app asked for"
+        );
+
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Contract: after a reconnect the runtime checks the account again; when
+/// the server goes silent before it answers and the client goes offline,
+/// an explicit delivery called meanwhile still settles at once with offline
+/// failures, instead of waiting behind the check for the next connection.
+///
+/// ```text
+/// online, idle ── offline ── online: account check (server silent)
+/// app: keysDeliver ── offline ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn an_explicit_delivery_after_a_reconnect_whose_account_check_waits_ends_offline() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(runtime.state()["stage"], "verifying the account");
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Contract: an account check that went offline is retried after its
+/// back-off only once the connection is back: still offline when it comes
+/// due, it is not started (its read would wait for the connection inside
+/// the loop), and a delivery the app asks for meanwhile settles at once
+/// with offline failures.
+///
+/// ```text
+/// flap: account check (server silent) ── offline ──► retry due in 250 ms
+/// 600 ms later, still offline: app: keysDeliver ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn an_account_check_due_while_offline_waits_for_the_connection() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(runtime.state()["stage"], "verifying the account");
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+
+        // The retry waits on the runtime clock, held from here.
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let _first = answer.unwrap();
+        // Still offline: the check's retry (RETRY_FIRST, 250 ms) comes due.
+        client.advance_settle_clock(std::time::Duration::from_millis(600));
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let mut answered = None;
+        for _ in 0..200 {
+            runtime.drive();
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                answered = Some(answer);
+                break;
+            }
+            block_on(db.tick()).unwrap();
+        }
+        let Some(answer) = answered else {
+            panic!("a deliver() made offline waits: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Contract: a link that comes back and drops again before the runtime
+/// loop runs leaves its account check for the next connection: the app's
+/// delivery, called meanwhile, settles at once with offline failures.
+///
+/// ```text
+/// online, idle ── offline ── online ── offline (before the loop runs)
+/// app: keysDeliver ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn a_quick_flap_leaves_the_account_check_for_the_connection() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        runtime.set_online(false);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        // The call starts when first polled.
+        let mut answered = None;
+        for _ in 0..50 {
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                answered = Some(answer);
+                break;
+            }
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let Some(answer) = answered else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Polls `step` while only `device`'s store runs (the server answers
+/// nothing), checks it waits for the authority, then tells the client it
+/// is offline and returns what the step settles with on its next poll.
+fn offline_while_waiting<T>(device: &Device, step: impl std::future::Future<Output = T>) -> T {
+    let mut step = std::pin::pin!(step);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..200 {
+        assert!(
+            step.as_mut().poll(&mut context).is_pending(),
+            "the step needs the authority"
+        );
+        block_on(device.db.tick()).unwrap();
+    }
+    device.client.set_online(false);
+    let std::task::Poll::Ready(outcome) = step.as_mut().poll(&mut context) else {
+        panic!("the step still waits offline");
+    };
+    outcome
+}
+
+/// The error of a step that went offline, with its reason.
+fn assert_offline<T: std::fmt::Debug>(outcome: Result<T, ClientError>) -> String {
+    match outcome {
+        Err(ClientError::Database(error)) if error.code == jazz::db::ErrorCode::NotObserved => {
+            error.to_string()
+        }
+        other => panic!("expected an offline failure, got {other:?}"),
+    }
+}
+
+/// Contract: acquiring a space's key waits for the authority's read of
+/// its deliveries; going offline ends that wait with an offline failure,
+/// and the step leaves no waker behind.
+///
+/// ```text
+/// bob ──acquire──► (server silent) ── offline ──► NotObserved
+/// ```
+#[test]
+fn acquiring_a_key_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+
+        let outcome = offline_while_waiting(&bob, bob.client.acquire(&bob.db, &address));
+        let reason = assert_offline(outcome);
+        assert!(reason.contains("this client is offline"), "{reason}");
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+
+        // Back online, the same acquisition succeeds.
+        bob.client.set_online(true);
+        assert_eq!(bob.acquire(&server, &address).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a step that finishes online takes its waker out of the
+/// client's offline waiters, so they do not grow with every step.
+#[test]
+fn finished_steps_leave_no_offline_waiters() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        for _ in 0..3 {
+            deliver(&server, &alice, &[&bob], space);
+        }
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a delivery committed but not seen accepted when the client
+/// goes offline fails with its own reason (same code as an offline
+/// failure), reaches the authority with the next connection, and the next
+/// pass delivers to no member twice.
+///
+/// ```text
+/// alice ──deliver: commit──► (acceptance held) ── offline ──► "committed, but …"
+/// online: the delivery lands ──► next pass delivers 0; bob holds the key
+/// ```
+#[test]
+fn a_delivery_committed_offline_is_told_apart_and_never_made_twice() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let before = count(&server, "__e2ee_space_deliveries");
+
+        alice.client.hold_confirmations_for_test(true);
+        let pass = deliver_for(&alice.client, &alice.db, &address);
+        let mut pass = std::pin::pin!(pass);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            if alice.client.confirmation_held_for_test() {
+                break;
+            }
+            assert!(pass.as_mut().poll(&mut context).is_pending());
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            alice.client.confirmation_held_for_test(),
+            "the pass committed"
+        );
+        alice.client.set_online(false);
+        let std::task::Poll::Ready(outcome) = pass.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline");
+        };
+        let reason = assert_offline(outcome);
+        assert!(
+            reason.contains("committed, but the authority's acceptance needs the link"),
+            "{reason}"
+        );
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        // The link comes back: the commit lands, once.
+        alice.client.hold_confirmations_for_test(false);
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), before + 1);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 0);
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), before + 1);
+        pump(&server, &bob.db);
+        assert_eq!(
+            bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+            SpaceKeyState::Held
+        );
+    });
+}
+
+/// Contract: a rotation waits for the authority's reads and acceptance;
+/// going offline ends the wait with an offline failure.
+#[test]
+fn a_rotation_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+
+        let outcome = offline_while_waiting(&alice, alice.client.rotate(&alice.db, &address));
+        assert_offline(outcome);
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a rotation's rest, the members past its first batch, waits
+/// for the authority batch by batch; going offline ends that wait with an
+/// offline failure, both in a recovery rotation (which delivers its rest
+/// before returning) and in the background rest of an ordinary one.
+///
+/// ```text
+/// alice ──recovery: successor + first batch──► authority; she holds it
+/// (server silent) rest batch ── offline ──► NotObserved, rest not written
+/// online: ordinary rotation, rest kept ──► (server silent) rest ── offline ──► NotObserved
+/// ```
+#[test]
+fn a_rotations_rest_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        for seed in [0xc0, 0xd0] {
+            let member = device(&server, account(seed), MemoryStore::new(), seed);
+            member.activate(&server);
+            server_member(&server, &alice, space, &member.id());
+        }
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        // One member in each rotation's first batch: the other two are its
+        // rest.
+        alice.client.limit_rotation_first_batch_for_test(1);
+        let deliveries = || count(&server, "__e2ee_space_deliveries");
+        let before = deliveries();
+
+        // The server answers until alice holds the recovery's version: only
+        // the rest is left.
+        let versions = marks(&alice, space).len();
+        let recovery = alice.client.recover_rotation(&alice.db, &address);
+        let mut recovery = std::pin::pin!(recovery);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            assert!(recovery.as_mut().poll(&mut context).is_pending());
+            if marks(&alice, space).len() > versions {
+                break;
+            }
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            marks(&alice, space).len() > versions,
+            "alice holds the new version"
+        );
+        assert_eq!(deliveries(), before + 1);
+        assert_offline(offline_while_waiting(&alice, recovery));
+        pump(&server, &alice.db);
+        assert_eq!(deliveries(), before + 1, "the rest is not written");
+
+        // An ordinary rotation leaves its rest to the background.
+        alice.client.set_online(true);
+        assert_eq!(alice.rotate(&server, &address).unwrap(), 1);
+        let before = deliveries();
+        assert_offline(offline_while_waiting(
+            &alice,
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+        ));
+        pump(&server, &alice.db);
+        assert_eq!(deliveries(), before, "the rest is not written");
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: settling a creation whose root this device's store no longer
+/// has asks the authority; going offline ends that wait, the creation
+/// stays undecided (its key `unpublished`, never refused offline), and a
+/// later reconcile online settles it.
+///
+/// ```text
+/// alice ──note + root──► accepted   (her database is lost; restart)
+/// alice ──reconcile: root not in her store (server silent) ── offline ──► still unpublished
+/// online ──reconcile──► published
+/// ```
+#[test]
+fn settling_a_creation_at_the_authority_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drop(alice);
+
+        let alice = device(&server, account(0xa1), store, 2);
+        alice.activate(&server);
+        assert!(matches!(
+            marks(&alice, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        offline_while_waiting(&alice, alice.client.reconcile(&alice.db)).unwrap();
+        assert!(matches!(
+            marks(&alice, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        alice.client.set_online(true);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(marks(&alice, space), [KeyMark::Published]);
+    });
+}
+
+/// Contract: a write-version check that failed offline leaves the space
+/// marked (fail closed) and unevaluated, so the next online write checks
+/// it again: a read that shows no rotation is needed clears the mark, and
+/// no rotation is made.
+///
+/// ```text
+/// bob ──check before a write (server silent) ── offline ──► marked, undecided
+/// online: write ──read: no removal──► mark cleared, no successor
+/// ```
+#[test]
+fn a_check_that_failed_offline_is_read_again_instead_of_rotating() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+        drive(&server, &[&bob.db], bob.client.acquire(&bob.db, &address)).unwrap();
+        offline_while_waiting(&bob, bob.client.prepare_host_write(&bob.db, &address, None))
+            .unwrap();
+        assert!(bob.client.needs_rotation(&address).unwrap(), "fail closed");
+
+        bob.client.set_online(true);
+        assert!(
+            drive(
+                &server,
+                &[&bob.db],
+                bob.client.prepare_host_write(&bob.db, &address, None)
+            )
+            .unwrap()
+        );
+        pump(&server, &bob.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(!bob.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: a rotation that committed, but whose new version this device
+/// did not hold before going offline, keeps the space marked (fail closed);
+/// the next online write reads the space again and, finding the rotation
+/// made, clears the mark instead of rotating a second time.
+///
+/// ```text
+/// alice removes bob ──write: rotate, commit (acceptance held) ── offline ──► marked
+/// online: the successor lands ──write──► read: rotated already ──► no second successor
+/// ```
+#[test]
+fn a_rotation_committed_offline_is_not_made_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        assert_eq!(deliver(&server, &alice, &[&bob, &carol], space), 2);
+        // A watched space: a pass's evaluation of its mark is kept.
+        let address = space_address(&alice, space);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        watch.use_space(&address);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let member = all(&server, Query::from(MEMBERS))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.cell("accountId")
+                    == Some(Value::Uuid(uuid::Uuid::parse_str(&bob.id()).unwrap()))
+            })
+            .unwrap()
+            .row_uuid();
+        block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert!(alice.client.needs_rotation(&address).unwrap());
+
+        // The write rotates; the rotation commits and its acceptance is
+        // held, then the client goes offline.
+        alice.client.hold_confirmations_for_test(true);
+        let write = alice.client.prepare_host_write(&alice.db, &address, None);
+        let mut write = std::pin::pin!(write);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            if alice.client.confirmation_held_for_test() {
+                break;
+            }
+            assert!(write.as_mut().poll(&mut context).is_pending());
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            alice.client.confirmation_held_for_test(),
+            "the rotation committed"
+        );
+        alice.client.set_online(false);
+        let std::task::Poll::Ready(outcome) = write.as_mut().poll(&mut context) else {
+            panic!("the write still waits offline");
+        };
+        outcome.unwrap();
+        assert!(
+            alice.client.needs_rotation(&address).unwrap(),
+            "fail closed"
+        );
+
+        // The link comes back: the successor lands, once.
+        alice.client.hold_confirmations_for_test(false);
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.prepare_host_write(&alice.db, &address, None)
+            )
+            .unwrap()
+        );
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(!alice.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: a repair batch waits for the authority; going offline ends
+/// the repair (the next natural moment repairs), and a later repair online
+/// rewrites the row.
+#[test]
+fn a_repair_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        offline_creators(&server, &alice, &bob, space);
+        drive(&server, &[&bob.db], bob.client.reconcile(&bob.db)).unwrap();
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &bob, &[&alice], space), 1);
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.acquire(&alice.db, &address),
+        )
+        .unwrap();
+        // The space's write version is evaluated first, so the wait below is
+        // the repair batch's.
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.prepare_host_write(&alice.db, &address, None),
+        )
+        .unwrap();
+
+        let outcome = offline_while_waiting(&alice, alice.client.repair_space(&alice.db, &address));
+        assert_eq!(outcome.unwrap(), 0);
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        let repaired = drive(
+            &server,
+            &[&alice.db],
+            alice.client.repair_space(&alice.db, &address),
+        )
+        .unwrap();
+        // The abandoned batch wrote nothing; this one rewrites the row.
+        assert_eq!(repaired, 1);
+    });
+}
+
+/// Contract: checking a space's write version before a write waits for
+/// the authority; going offline ends the check, which is reported failed
+/// offline, and the write goes ahead under the current version.
+#[test]
+fn checking_a_write_version_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+        drive(&server, &[&bob.db], bob.client.acquire(&bob.db, &address)).unwrap();
+
+        let reports = observe_reports(&bob.client);
+        let outcome =
+            offline_while_waiting(&bob, bob.client.prepare_host_write(&bob.db, &address, None));
+        // The write goes ahead under the current version (protocol §3.5),
+        // and the check is reported failed, offline.
+        assert!(outcome.unwrap());
+        let failed: Vec<String> = reports
+            .borrow()
+            .iter()
+            .filter_map(|report| match report {
+                Report::RotationCheckFailed { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("this client is offline"), "{failed:?}");
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+    });
+}
+
 /// Alice rotates for eight other members. Selection reads everyone's
 /// public history in one batch, and acquiring the new key reads hers.
 #[test]
@@ -8774,5 +9589,1030 @@ fn a_skipped_versions_record_survives_saves_and_a_restart() {
             [1, 4]
         );
         assert_eq!(third[0].1, skipped, "K1's record was sealed again");
+    });
+}
+
+/// [`within`] for a test whose setup takes longer than a minute.
+fn within_for(limit: std::time::Duration, test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(limit) {
+        Ok(()) => thread.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => thread.join().unwrap(),
+        Err(_) => panic!("the test did not finish in {limit:?}"),
+    }
+}
+
+/// Alice's runtime, started and driven until its startup work is done
+/// (account active, stage idle). The caller drives or stops it.
+fn started_runtime(
+    server: &Db,
+    client: &Rc<E2eeClient>,
+    db: &Rc<Db>,
+) -> Rc<jazz_e2ee_client::host::runtime::Encryption> {
+    let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+        jazz_e2ee_client::host::runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(client),
+            reports: Rc::default(),
+        },
+        Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+        Rc::clone(db),
+    );
+    // The host tells the runtime it is connected, as a linked host does.
+    runtime.set_online(true);
+    let mut idle = 0;
+    drive(server, &[db], async {
+        while idle <= 50 {
+            runtime.drive();
+            let state = runtime.state();
+            assert!(state["error"].is_null(), "{state}");
+            if state["status"] == "active" && state["stage"] == "idle" {
+                idle += 1;
+            }
+            futures::pending!();
+        }
+    });
+    runtime
+}
+
+/// Alice, active, with her runtime idle; `others` active accounts made
+/// from the seeds, not members of anything.
+fn alice_runtime_and(
+    server: &Db,
+    store: MemoryStore,
+    seeds: impl IntoIterator<Item = u8>,
+) -> (
+    Rc<E2eeClient>,
+    Rc<Db>,
+    Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    Vec<Device>,
+) {
+    let alice = device(server, account(0xa1), store, 0xa1);
+    alice.activate(server);
+    let others = seeds
+        .into_iter()
+        .map(|seed| {
+            let other = device(server, account(seed), MemoryStore::new(), seed);
+            other.activate(server);
+            other
+        })
+        .collect();
+    let Device {
+        client, db, _link, ..
+    } = alice;
+    std::mem::forget(_link);
+    let (client, db) = (Rc::new(client), Rc::new(db));
+    let runtime = started_runtime(server, &client, &db);
+    (client, db, runtime, others)
+}
+
+/// A space alice created and wrote a note to, accepted.
+fn alices_space(server: &Db, client: &E2eeClient, db: &Db, alice: &str) -> uuid::Uuid {
+    let space = project(db, "plans");
+    stage_members(db, space, [alice]);
+    pump(server, db);
+    drive(
+        server,
+        &[db],
+        host_write(client, db, async || {
+            db.insert("notes", note(space, SECRET), Default::default())
+                .await
+        }),
+    )
+    .unwrap();
+    pump(server, db);
+    space
+}
+
+/// Inserts a member row of `space` for each account, in one transaction,
+/// committed locally only. Their row IDs.
+fn stage_members<'a>(
+    db: &Db,
+    space: uuid::Uuid,
+    accounts: impl IntoIterator<Item = &'a str>,
+) -> Vec<uuid::Uuid> {
+    let scope = block_on(db.table_identity("projects")).unwrap().unwrap().0;
+    let id = jazz::tools::OpenTransactionId::new();
+    block_on(db.begin_serializable(id)).unwrap();
+    let mut rows = Vec::new();
+    for account in accounts {
+        let cells = BTreeMap::from([
+            ("scopeId".to_owned(), Value::Uuid(scope)),
+            ("identifier".to_owned(), Value::Uuid(space)),
+            (
+                "accountId".to_owned(),
+                Value::Uuid(uuid::Uuid::parse_str(account).unwrap()),
+            ),
+        ]);
+        let row = block_on(db.tx_ref(id).insert(MEMBERS, cells, Default::default())).unwrap();
+        rows.push(row.row_uuid().0);
+    }
+    block_on(db.commit_serializable_handle(id)).unwrap();
+    rows
+}
+
+/// What the host's `membersDelivered` answers for `rows`, the runtime
+/// driven until it does: the wait at the global tier after the rows
+/// reached the server.
+fn members_delivered(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+) -> serde_json::Value {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows }),
+    );
+    drive(server, &[db], async {
+        let mut call = call;
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                break answer;
+            }
+            futures::pending!();
+        }
+    })
+    .unwrap()
+}
+
+/// The deliveries to `account` on the server.
+fn deliveries_to_account(server: &Db, account: &str) -> usize {
+    all(server, Query::from("__e2ee_space_deliveries"))
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            matches!(row.cell("recipientAccountId"), Some(Value::Uuid(id)) if id.to_string() == account)
+        })
+        .count()
+}
+
+fn statuses(answer: &serde_json::Value) -> Vec<&str> {
+    answer["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["status"].as_str().unwrap())
+        .collect()
+}
+
+/// The portable ID of alice's commit `tx`, as a write handle's `txId`
+/// names it (her device's node is `0xa1` repeated).
+fn alices_tx(tx: u64) -> String {
+    jazz::model::transaction::TransactionId::from_committed_tx(jazz::tx::TxId::new(
+        jazz::time::TxTime(tx),
+        jazz::ids::NodeUuid::from_bytes([0xa1; 16]),
+    ))
+    .to_string()
+}
+
+/// `membersDelivered` for `rows`, written in alice's commit `tx`.
+fn members_delivered_in(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    tx: u64,
+) -> serde_json::Value {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows, "tx": alices_tx(tx) }),
+    );
+    drive(server, &[db], async {
+        let mut call = call;
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                break answer;
+            }
+            futures::pending!();
+        }
+    })
+    .unwrap()
+}
+
+/// Bob reads `space`'s key.
+fn bob_holds_the_key(server: &Db, bob: &Device, space: uuid::Uuid) {
+    bob.follow_notes(server);
+    let address = space_address(bob, space);
+    assert_eq!(bob.acquire(server, &address).unwrap(), SpaceKeyState::Held);
+}
+
+/// Contract: the wait for a member alice adds to an existing space,
+/// outside its creation, at the global tier (`members.add(..).wait({ tier:
+/// "global" })`) covers the key delivery to the account: once the server
+/// acknowledged the row, the host's `membersDelivered` answers `delivered`
+/// only after the authority accepted bob's delivery, so alice's client can
+/// close right after and bob still reads.
+///
+/// ```text
+/// alice: add bob ──acked──► membersDelivered: delivered ──► close
+/// bob:   acquire ──► Held
+/// ```
+#[test]
+fn a_member_added_after_creation_gets_the_key_when_the_adder_closes_after_the_global_wait() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        // The tab closes at once.
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// Contract: the wait for the member rows of a space's creation covers
+/// their key delivery: the pass that ran before the authority accepted the
+/// root does not make the app wait for its retry once the rows reached the
+/// server.
+///
+/// ```text
+/// alice: project + members alice, bob + first note (root) ──acked──►
+///        membersDelivered: delivered, delivered ──► close
+/// bob:   acquire ──► Held
+/// ```
+#[test]
+fn a_member_added_with_the_space_gets_the_key_when_the_creator_closes_after_the_global_wait() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        // A runtime turn before the root exists: the pass is premature.
+        drive(&server, &[&db], async {
+            for _ in 0..20 {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&answer), ["delivered", "delivered"], "{answer}");
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// Contract: a wait that begins while the pass after the member change
+/// is already running is answered: that pass served the space and took
+/// its change off the queue, but the rows now waited for get their
+/// targeted pass at the next sync.
+///
+/// ```text
+/// alice: member bob ──acked──► pass reads (held)
+///        membersDelivered ──► pass ends served ──► next sync: delivered
+/// ```
+#[test]
+fn a_wait_that_begins_during_the_member_change_pass_is_answered() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        // The runtime's pass after the change reads the members and is held.
+        client.hold_passes_after_read_for_test(true);
+        drive(&server, &[&db], async {
+            while !client.pass_held_for_test() {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        // The app's wait begins now; then the pass ends.
+        let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+        let mut call = runtime.call(
+            "membersDelivered".to_owned(),
+            serde_json::json!({ "rows": rows }),
+        );
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        client.hold_passes_after_read_for_test(false);
+
+        let answer = drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                    break answer;
+                }
+                futures::pending!();
+            }
+        })
+        .unwrap();
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait for a member added to a space no write has created a
+/// root for answers at once that there is nothing to deliver yet: the
+/// space has no key, and the wait does not sit out the premature passes'
+/// retries.
+///
+/// ```text
+/// alice: project + members alice, bob (no root) ──acked──►
+///        membersDelivered: nothing to deliver yet (both)
+/// ```
+#[test]
+fn a_wait_for_a_member_added_to_a_space_without_a_root_answers_at_once() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(
+            statuses(&answer),
+            ["nothing-to-deliver-yet", "nothing-to-deliver-yet"],
+            "{answer}"
+        );
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+    });
+}
+
+/// Contract: members added to a space before its first encrypted write get
+/// the key when the app closes right after that write's wait at the global
+/// tier: the write staged the space's root, so its wait waits for the key
+/// delivery to the space's members.
+///
+/// ```text
+/// alice: project + members alice, bob (no root) ──acked──►
+///        membersDelivered: nothing to deliver yet
+///        first note (root) ──acked──► membersDelivered(note): delivered ──► close
+/// bob:   acquire ──► Held
+/// ```
+fn members_added_before_the_first_write_get_the_key(rewritten: bool) {
+    within(move || {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(
+            statuses(&answer),
+            ["nothing-to-deliver-yet", "nothing-to-deliver-yet"],
+            "{answer}"
+        );
+
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        if rewritten {
+            // The row is written again before the first write's wait runs.
+            drive(
+                &server,
+                &[&db],
+                db.update(
+                    "notes",
+                    written.row_uuid(),
+                    note(space, "edited"),
+                    Default::default(),
+                ),
+            )
+            .unwrap();
+            pump(&server, &db);
+        }
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        // The tab closes at once.
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+#[test]
+fn members_added_before_the_first_write_get_the_key_when_the_writer_closes_after_it() {
+    members_added_before_the_first_write_get_the_key(false);
+}
+
+/// Contract: the first write's wait still waits for the deliveries when
+/// the row is written again (create, then patch) before that wait runs.
+#[test]
+fn members_added_before_the_first_write_get_the_key_though_the_row_was_written_again() {
+    members_added_before_the_first_write_get_the_key(true);
+}
+
+/// `membersDelivered` for `rows`, written in alice's commit `tx`, with the
+/// server silent: only the call is polled, neither store ticks nor the
+/// runtime's loop runs. `None` if it is not answered within 2,000 polls.
+fn members_delivered_with_the_server_silent(
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    tx: u64,
+) -> Option<serde_json::Value> {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let mut call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows, "tx": alices_tx(tx) }),
+    );
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..2_000 {
+        if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+            return Some(answer.unwrap());
+        }
+    }
+    None
+}
+
+/// Contract: the wait for a key-creating write reads whether its
+/// transaction stored the root from the local store: with the server
+/// silent, it still answers, delivered for that write (its member's
+/// delivery was made) and nothing to wait for with another transaction.
+#[test]
+fn a_root_writes_wait_answers_from_the_local_store_with_the_server_silent() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        let row = written.row_uuid().0;
+        let tx = written.mergeable_tx_id();
+
+        // The server is silent: the first wait, naming another transaction,
+        // reads the root's history for the first time from the local store.
+        let answer = members_delivered_with_the_server_silent(&runtime, &[row], tx + 1_000)
+            .expect("answered without the server");
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+
+        // The server answers: the member's delivery is made.
+        let answer = members_delivered_in(&server, &db, &runtime, &[row], tx);
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+
+        // Silent again: the write's wait answers from what this client holds.
+        let answer = members_delivered_with_the_server_silent(&runtime, &[row], tx)
+            .expect("answered without the server");
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        runtime.stop();
+    });
+}
+
+/// Contract: a write to a space whose root exists stages none: a wait for
+/// it has no deliveries to wait for, as before.
+#[test]
+fn a_wait_for_a_write_that_stages_no_root_has_nothing_to_wait_for() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        assert!(!client.member_deliveries_waited_for_test());
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait for the write that staged a space's root, whose member
+/// has no sealing key, is answered pending with that member's row.
+#[test]
+fn a_wait_for_a_root_write_names_each_member_left_to_later() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let alice = account_id(account(0xa1));
+        let nobody = uuid::Uuid::new_v4().to_string();
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), nobody.as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
+        let left = &answer["members"][0]["pending"];
+        assert_eq!(left.as_array().unwrap().len(), 1, "{answer}");
+        assert_eq!(left[0]["row"]["id"], rows[1].to_string(), "{answer}");
+        assert_eq!(left[0]["row"]["accountId"], nobody, "{answer}");
+        assert!(
+            left[0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("no-sealing-key"),
+            "{answer}"
+        );
+        runtime.stop();
+    });
+}
+
+/// Contract: a transaction that staged a space's root and rolled back
+/// stored no root: the mark of its write is dropped with the root.
+#[test]
+fn a_root_write_rolled_back_leaves_no_mark() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let space = project(&db, "plans");
+        pump(&server, &db);
+        let open = jazz::tools::OpenTransactionId::new();
+        drive(&server, &[&db], db.begin_mergeable(open)).unwrap();
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.tx_ref(open)
+                    .insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        let row = written.row_uuid();
+        assert!(client.root_write_marked_for_test(row));
+
+        db.abandon_transaction_handle(open).unwrap();
+        assert!(!client.root_write_marked_for_test(row));
+        runtime.stop();
+    });
+}
+
+/// How a later write rewrites the row whose write stored its space's root.
+#[derive(Clone, Copy)]
+enum LaterWrite {
+    Update,
+    Upsert,
+    Transaction,
+}
+
+/// Contract: only the write that stored a space's root waits for the
+/// deliveries to its members. A later write of that row, in a transaction
+/// of its own (an update, an upsert, or a transaction that updates it),
+/// creates no key: a wait for it has nothing to wait for, as for any write
+/// that creates no key, though a member's delivery is still pending.
+fn a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(later: LaterWrite) {
+    within(move || {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let alice = account_id(account(0xa1));
+        let nobody = uuid::Uuid::new_v4().to_string();
+        let space = project(&db, "plans");
+        stage_members(&db, space, [alice.as_str(), nobody.as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        let row = written.row_uuid();
+
+        let later_tx = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || match later {
+                LaterWrite::Update => db
+                    .update("notes", row, note(space, "edited"), Default::default())
+                    .await
+                    .map(|written| written.mergeable_tx_id()),
+                LaterWrite::Upsert => db
+                    .upsert("notes", row, note(space, "edited"), Default::default())
+                    .await
+                    .map(|written| written.mergeable_tx_id()),
+                LaterWrite::Transaction => {
+                    let open = jazz::tools::OpenTransactionId::new();
+                    db.begin_mergeable(open).await?;
+                    db.tx_ref(open)
+                        .update("notes", row, note(space, "edited"), Default::default())
+                        .await?;
+                    db.commit_mergeable_handle(open)
+                        .await
+                        .map(|receipt| receipt.0)
+                }
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered_in(&server, &db, &runtime, &[row.0], later_tx);
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        assert!(!client.member_deliveries_waited_for_test());
+        // The first write's wait still waits for the member left to later.
+        let answer =
+            members_delivered_in(&server, &db, &runtime, &[row.0], written.mergeable_tx_id());
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
+        runtime.stop();
+    });
+}
+
+#[test]
+fn an_update_of_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Update);
+}
+
+#[test]
+fn an_upsert_of_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Upsert);
+}
+
+#[test]
+fn a_later_transaction_writing_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Transaction);
+}
+
+/// Contract: a wait for added members covers every account the write
+/// added, in batches of at most [`DELIVERY_BATCH`] deliveries, whatever
+/// else the space lacks: 1 and 100 added accounts take one batch, 101 take
+/// two, and each account has its delivery when the wait answers.
+fn added_members_are_delivered_in_batches(added: u8, batches: &[usize]) {
+    // Up to 101 accounts are founded first, each its own account history.
+    within_for(std::time::Duration::from_secs(600), {
+        let batches = batches.to_vec();
+        move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (client, db, runtime, others) =
+                alice_runtime_and(&server, MemoryStore::new(), 1..=added);
+            let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+            client.take_targeted_batches_for_test();
+            let ids: Vec<String> = others.iter().map(Device::id).collect();
+            let rows = stage_members(&db, space, ids.iter().map(String::as_str));
+            pump(&server, &db);
+
+            let answer = members_delivered(&server, &db, &runtime, &rows);
+            assert!(
+                statuses(&answer)
+                    .iter()
+                    .all(|status| *status == "delivered"),
+                "{answer}"
+            );
+            assert_eq!(statuses(&answer).len(), usize::from(added));
+            let written: Vec<usize> = client
+                .take_targeted_batches_for_test()
+                .into_iter()
+                .filter(|written| *written > 0)
+                .collect();
+            assert_eq!(written, batches);
+            runtime.stop();
+            for other in &ids {
+                assert_eq!(deliveries_to_account(&server, other), 1, "{other}");
+            }
+        }
+    });
+}
+
+#[test]
+fn one_added_member_is_delivered_in_one_batch() {
+    added_members_are_delivered_in_batches(1, &[1]);
+}
+
+#[test]
+fn a_hundred_added_members_are_delivered_in_one_batch() {
+    added_members_are_delivered_in_batches(100, &[DELIVERY_BATCH]);
+}
+
+#[test]
+fn a_hundred_and_one_added_members_are_delivered_in_two_batches() {
+    added_members_are_delivered_in_batches(101, &[DELIVERY_BATCH, 1]);
+}
+
+/// Contract: the wait settles, never hangs, when the delivery cannot be
+/// made now: offline, the added member is answered `pending` with the
+/// offline reason, and the delivery stays queued for the next pass.
+///
+/// ```text
+/// alice: add bob ──acked──► offline ──► membersDelivered: pending (offline)
+/// ```
+#[test]
+fn a_wait_for_an_added_member_settles_offline_with_the_reason() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        runtime.set_online(false);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
+        let reason = answer["members"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("offline"), "{reason}");
+        runtime.stop();
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+    });
+}
+
+/// Contract: a wait for a row this client never wrote (or whose outcome
+/// was taken already) answers `none` at once: there is nothing to wait for.
+#[test]
+fn a_wait_for_rows_this_client_did_not_add_answers_none() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (_client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let answer = members_delivered(&server, &db, &runtime, &[uuid::Uuid::new_v4()]);
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        runtime.stop();
+    });
+}
+
+/// Without a wait: a member left without a delivery (the
+/// adder closed before waiting) gets it once the adder's device starts a
+/// new session, from its startup pass over every held space.
+///
+/// ```text
+/// alice: add bob ──acked──► close (no wait) ··· reopen ──startup pass──► delivery to bob
+/// ```
+#[test]
+fn a_member_left_without_a_delivery_gets_it_when_the_adder_starts_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let (client, db, runtime, others) = alice_runtime_and(&server, store.clone(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+        assert_eq!(
+            deliveries_to_account(&server, &others[0].id()),
+            0,
+            "not yet"
+        );
+
+        let alice = device(&server, account(0xa1), store, 0xa2);
+        let reopened = Rc::new(alice.db);
+        start_runtime(&server, alice.client, &reopened);
+        pump(&server, &reopened);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// The host's `membersDelivered` call for `rows`, with `args` added.
+fn members_delivered_call(
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    mut args: serde_json::Value,
+) -> futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    args["rows"] = serde_json::json!(rows);
+    runtime.call("membersDelivered".to_owned(), args)
+}
+
+/// Whether `call` is answered when polled once, the waits it begins begun.
+fn poll_once(
+    call: &mut futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>>,
+) -> bool {
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    call.as_mut().poll(&mut context).is_ready()
+}
+
+/// Drives the runtime until every call is answered: their answers.
+fn answers(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    calls: Vec<futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>>>,
+) -> Vec<serde_json::Value> {
+    let mut calls: Vec<_> = calls.into_iter().map(|call| (call, None)).collect();
+    drive(server, &[db], async {
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            for (call, answer) in &mut calls {
+                if answer.is_none()
+                    && let std::task::Poll::Ready(done) = call.as_mut().poll(&mut context)
+                {
+                    *answer = Some(done.unwrap());
+                }
+            }
+            if calls.iter().all(|(_, answer)| answer.is_some()) {
+                break;
+            }
+            futures::pending!();
+        }
+    });
+    calls
+        .into_iter()
+        .map(|(_, answer)| answer.unwrap())
+        .collect()
+}
+
+/// Contract: a wait for a member of a space that begins while another
+/// wait's targeted pass over that space is running is answered by a pass
+/// of its own: that pass settles only the rows it began with.
+///
+/// ```text
+/// alice: members bob, carol ──acked──►
+///        wait bob ──► targeted pass (bob) held ──► wait carol
+///        ──► bob: delivered ──► targeted pass (carol) ──► carol: delivered
+/// ```
+#[test]
+fn a_wait_begun_during_another_waits_targeted_pass_gets_its_own() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) =
+            alice_runtime_and(&server, MemoryStore::new(), [0xb0, 0xc0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let bob = stage_members(&db, space, [others[0].id().as_str()]);
+        let carol = stage_members(&db, space, [others[1].id().as_str()]);
+        pump(&server, &db);
+
+        client.hold_targeted_passes_for_test(true);
+        let mut first = members_delivered_call(&runtime, &bob, serde_json::json!({}));
+        assert!(!poll_once(&mut first));
+        drive(&server, &[&db], async {
+            while !client.targeted_pass_held_for_test() {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        let mut second = members_delivered_call(&runtime, &carol, serde_json::json!({}));
+        assert!(!poll_once(&mut second));
+        client.hold_targeted_passes_for_test(false);
+
+        let answered = answers(&server, &db, &runtime, vec![first, second]);
+        assert_eq!(statuses(&answered[0]), ["delivered"], "{}", answered[0]);
+        assert_eq!(statuses(&answered[1]), ["delivered"], "{}", answered[1]);
+        assert_eq!(deliveries_to_account(&server, &others[1].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait again for a row whose last wait was answered pending
+/// waits for its delivery: the outcome is not used up, and a pending row
+/// gets a targeted pass again.
+///
+/// ```text
+/// alice: member bob ──acked──► offline: wait ──► pending (offline)
+///        online: wait again ──► delivered
+/// ```
+#[test]
+fn a_wait_again_after_a_pending_answer_waits_for_the_delivery() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        runtime.set_online(false);
+        let first = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&first), ["pending"], "{first}");
+        runtime.set_online(true);
+        let second = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&second), ["delivered"], "{second}");
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        // A third wait reads the same outcome.
+        let third = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&third), ["delivered"], "{third}");
+        runtime.stop();
+    });
+}
+
+/// Contract: two waits for the same rows both read their outcome.
+#[test]
+fn two_waits_for_the_same_rows_both_read_the_outcome() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let mut first = members_delivered_call(&runtime, &rows, serde_json::json!({}));
+        let mut second = members_delivered_call(&runtime, &rows, serde_json::json!({}));
+        assert!(!poll_once(&mut first));
+        assert!(!poll_once(&mut second));
+        let answered = answers(&server, &db, &runtime, vec![first, second]);
+        assert_eq!(statuses(&answered[0]), ["delivered"], "{}", answered[0]);
+        assert_eq!(statuses(&answered[1]), ["delivered"], "{}", answered[1]);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait past its time limit is answered timed out and stops
+/// waiting for its rows; a later wait for them waits for their delivery.
+#[test]
+fn a_wait_that_timed_out_leaves_its_rows_and_a_later_wait_is_answered() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let timed = members_delivered_call(&runtime, &rows, serde_json::json!({ "timeoutMs": 0 }));
+        let answered = answers(&server, &db, &runtime, vec![timed]);
+        assert_eq!(answered[0], serde_json::json!({ "timedOut": true }));
+        assert!(!client.member_deliveries_waited_for_test());
+
+        let later = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&later), ["delivered"], "{later}");
+        runtime.stop();
     });
 }

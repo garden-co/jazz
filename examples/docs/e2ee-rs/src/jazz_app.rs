@@ -9,7 +9,7 @@
 pub use ::jazz_app_support::*;
 
 /// The `jazz.app.json` these bindings were generated from.
-pub const SOURCE: &str = "sha256:21be5898e0f19625d25299c8729983d282b0c4ac667bcd4caf4958aa22f3650a";
+pub const SOURCE: &str = "sha256:81ad172dd81537593300282da074df9364496fc6b6f31af8c0519d9074be24b1";
 
 /// A row of `__e2ee_members`.
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +118,133 @@ pub mod e2ee_members {
     /// Column `accountId`.
     pub fn account_id() -> ::jazz_app_support::Column<E2eeMember, ::jazz_app_support::ObjectId> {
         ::jazz_app_support::Column::new("accountId")
+    }
+}
+
+/// A row of `pages`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub id: ::jazz_app_support::ObjectId,
+    /// `projectId`.
+    pub project_id: ::jazz_app_support::ObjectId,
+    pub body: ::std::string::String,
+}
+
+/// A new row of `pages`: [`NewPage::new`] takes the columns it requires.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPage {
+    /// `projectId`.
+    pub project_id: ::jazz_app_support::ObjectId,
+    pub body: ::std::string::String,
+}
+
+impl NewPage {
+    /// A new row with the columns it requires, in this order: `projectId`, `body`. The others
+    /// are left out; set them with `NewPage { column: …, ..NewPage::new(…) }`.
+    pub fn new(project_id: impl ::std::convert::Into<::jazz_app_support::ObjectId>, body: impl ::std::convert::Into<::std::string::String>) -> Self {
+        Self {
+            project_id: project_id.into(),
+            body: body.into(),
+        }
+    }
+}
+
+/// Changes to a row of `pages`: a `None` field leaves its column as it is.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PageUpdate {
+    /// `projectId`.
+    pub project_id: ::std::option::Option<::jazz_app_support::ObjectId>,
+    pub body: ::std::option::Option<::std::string::String>,
+}
+
+impl ::jazz_app_support::Table for Page {
+    const NAME: &'static str = "pages";
+    const COLUMNS: &'static [&'static str] = &["projectId", "body"];
+    type New = NewPage;
+    type Update = PageUpdate;
+
+    fn decode(row: &mut ::jazz_app_support::Fields<'_>) -> ::jazz_app_support::Result<Self> {
+        let project_id = row.take::<::jazz_app_support::ObjectId>("projectId")?;
+        let body = row.take::<::std::string::String>("body")?;
+        ::std::result::Result::Ok(Self {
+            id: row.id(),
+            project_id,
+            body,
+        })
+    }
+
+    fn id(&self) -> ::jazz_app_support::ObjectId {
+        self.id
+    }
+}
+
+impl ::jazz_app_support::Insert for NewPage {
+    type Row = Page;
+
+    fn into_cells(
+        self,
+        _implementations: &::jazz_app_support::Implementations,
+    ) -> ::jazz_app_support::Result<::std::collections::HashMap<::std::string::String, ::jazz_app_support::jazz::tools::Value>> {
+        let mut cells = ::std::collections::HashMap::new();
+        let value = self.project_id;
+        cells.insert("projectId".to_owned(), ::jazz_app_support::ColumnValue::into_value(value));
+        let value = self.body;
+        cells.insert("body".to_owned(), ::jazz_app_support::ColumnValue::into_value(value));
+        ::std::result::Result::Ok(cells)
+    }
+}
+
+impl ::jazz_app_support::Update for PageUpdate {
+    type Row = Page;
+
+    fn into_cells(
+        self,
+        _implementations: &::jazz_app_support::Implementations,
+    ) -> ::jazz_app_support::Result<::std::vec::Vec<(::std::string::String, ::jazz_app_support::jazz::tools::Value)>> {
+        let mut cells = ::std::vec::Vec::new();
+        if let ::std::option::Option::Some(value) = self.project_id {
+            cells.push(("projectId".to_owned(), ::jazz_app_support::ColumnValue::into_value(value)));
+        }
+        if let ::std::option::Option::Some(value) = self.body {
+            cells.push(("body".to_owned(), ::jazz_app_support::ColumnValue::into_value(value)));
+        }
+        ::std::result::Result::Ok(cells)
+    }
+}
+
+/// Queries, columns and relations of `pages`.
+pub mod pages {
+    #[allow(unused_imports)]
+    use super::*;
+
+    /// Every row of `pages`; narrow it with `filter`.
+    pub fn query() -> ::jazz_app_support::Query<Page> {
+        ::jazz_app_support::Query::all()
+    }
+
+    /// Every accepted version of `pages`'s rows; bound it to rows with `id` or `id().is_in`.
+    pub fn history() -> ::jazz_app_support::Query<::jazz_app_support::Version<Page>> {
+        ::jazz_app_support::Query::history()
+    }
+
+    /// The row's id. (`::jazz_app_support::created_at()` and `updated_at()` are columns of every table too.)
+    pub fn id() -> ::jazz_app_support::Column<Page, ::jazz_app_support::ObjectId> {
+        ::jazz_app_support::id()
+    }
+
+    /// Column `projectId`.
+    pub fn project_id() -> ::jazz_app_support::Column<Page, ::jazz_app_support::ObjectId> {
+        ::jazz_app_support::Column::new("projectId")
+    }
+
+    /// Column `body`.
+    pub fn body() -> ::jazz_app_support::Column<Page, ::std::string::String> {
+        ::jazz_app_support::Column::new("body")
+    }
+
+    /// Relation `project`: the `projects` row `projectId` references.
+    pub fn project() -> ::jazz_app_support::One<Page, Project> {
+        ::jazz_app_support::One::new("projectId")
     }
 }
 
@@ -373,9 +500,14 @@ pub const APP: &str = r#"{
   "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
   "$generated": {
     "by": "jazz-tools generate from schema.ts — edit the TypeScript, not this file",
-    "sha256": "de20b25ad7f8839542917ee790c3a9d3b8bbed56620717156452fd3b27f42334"
+    "sha256": "654dca2195fe930267cd84c8ee0179c866de47ba0ec770712151e950868db5fe"
   },
   "tables": {
+    "pages": {
+      "columns": { "projectId": "uuid", "body": { "type": "bytes", "merge": "markdown" } },
+      "relations": { "project": { "rel": "projects", "column": "projectId" } },
+      "encryption": { "space": "projectId", "scope": "projects", "columns": { "body": "string" } }
+    },
     "projects": { "columns": { "name": "string" } },
     "tasks": {
       "columns": {
@@ -392,7 +524,30 @@ pub const APP: &str = r#"{
         "equality": ["title"]
       }
     }
-  }
+  },
+  "systemTablesVersion": 1,
+  "history": {
+    "ce102527f29f": {
+      "tables": {
+        "projects": { "columns": { "name": "string" } },
+        "tasks": {
+          "columns": {
+            "projectId": { "type": "uuid", "references": "projects" },
+            "title": "bytes",
+            "__e2ee_eq_title": "bytes",
+            "notes": "bytes"
+          },
+          "encryption": {
+            "space": "projectId",
+            "scope": "projects",
+            "columns": { "notes": "string?", "title": "string" },
+            "equality": ["title"]
+          }
+        }
+      }
+    }
+  },
+  "migrations": [{ "from": "ce102527f29f", "createTables": ["pages"] }]
 }
 "#;
 

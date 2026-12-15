@@ -73,6 +73,53 @@ fn wait_for(events: &Events, count: usize) -> Vec<(String, Value)> {
     }
 }
 
+/// Alice's historical read refuses local-only and transaction scopes.
+#[test]
+fn a_historical_read_refuses_local_and_transaction_scopes() {
+    let h = open(&client_config()).unwrap();
+    let query = json!({ "table": "shows" });
+    let error = call(
+        h,
+        "allAsOf",
+        json!({ "query": query, "asOf": 0, "tier": "local" }),
+    )
+    .unwrap_err();
+    assert_eq!(error["kind"], "refused");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("historical_read_requires_server")
+    );
+
+    let tx = call(h, "txBegin", json!({})).unwrap();
+    let error = call(
+        h,
+        "oneAsOf",
+        json!({ "query": query, "asOf": 0, "tx": tx["tx"] }),
+    )
+    .unwrap_err();
+    assert_eq!(error["kind"], "refused");
+    assert!(error["message"].as_str().unwrap().contains("transaction"));
+
+    let events = Events::default();
+    let mut err = ptr::null_mut();
+    let sub = unsafe {
+        jazz_subscribe(
+            h,
+            c(&json!({ "query": query, "asOf": 0 }).to_string()).as_ptr(),
+            Some(record),
+            &events as *const Events as *mut c_void,
+            &mut err,
+        )
+    };
+    assert!(sub.is_null());
+    let error = parse(&owned(err));
+    assert_eq!(error["kind"], "refused");
+    assert!(error["message"].as_str().unwrap().contains("subscription"));
+    unsafe { jazz_close(h) };
+}
+
 /// Go's path: a local client through `jazz_call`, with a subscription whose
 /// C callback sees the reset delta, then each write, and nothing after
 /// `jazz_unsubscribe`.
