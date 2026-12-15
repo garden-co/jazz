@@ -1803,11 +1803,7 @@ mod tests {
         assert_eq!(stored_settings(&core).await, lowered);
         assert_eq!(told_stages(&core).await, Some(lowered.stages()));
         assert_eq!(
-            lowered
-                .stages()
-                .earlier
-                .last()
-                .map(|earlier| earlier.stage.clone()),
+            lowered.stages().earlier.last().map(|earlier| earlier.stage),
             Some(jazz::protocol::EncryptionStage::Refuse {
                 unpublished_from: cut,
                 from: cut,
