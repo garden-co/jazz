@@ -2127,14 +2127,22 @@ written under.
   Otherwise, a core that opens on a store whose E2EE tables already hold a
   row stores `accept` with no cuts, so an existing app upgrades without
   refusing anyone, unless the store holds the provisional marker (below),
-  in which case it stores `refuse` with both cuts at its accepted position. Otherwise the stage is **provisional**: nothing is
+  in which case it stores `unpublished-only` with its cut at its accepted
+  position. Otherwise the stage is **provisional**: nothing is
   stored, the core tells `accept` with no cuts, and clients that cannot
   read the stage are still served. A backend's setting sent while
   provisional is stored and wins, `accept` included. On the tick that
   accepts the app's first E2EE row (its first user's account), the core
-  stores `refuse` with both cuts at its accepted position after that tick.
-  Rows accepted while provisional, the first account among them, keep the
-  `accept` rules they were written under. A preview, a CLI deploy, a
+  stores `unpublished-only` with its cut at its accepted position after
+  that tick. Rows accepted while provisional, the first account among
+  them, keep the `accept` rules they were written under. Not `refuse`: the
+  first user may be on an older release, and its device, enrolled
+  classically before a `refuse` cut, would be frozen once updated with no
+  other device to rotate it out; under `unpublished-only` it publishes
+  once updated, and older clients are refused as under `refuse`. A backend
+  that wants `refuse` sets it. (2.0.0-beta.11 stored `refuse` here, with
+  both cuts; a stored stage is never rewritten, and lowering it to
+  `unpublished-only` lets such a device publish, as "Lowering" says.) A preview, a CLI deploy, a
   restart, or a deployment that brings the E2EE tables locks nothing in.
   While provisional, the core stores a **provisional marker**
   (`encryption.provisional`) before any tick that could accept an E2EE
@@ -2243,7 +2251,8 @@ one; the core refuses a link without the stage under `unpublished-only`
 and `refuse`, serves it under `accept`, and ends one already open when the
 stage tightens; with no stage stored, a new encrypting app stays
 provisional (serving older clients) until its first E2EE row, locks
-`refuse` on that row's tick (also when a later deployment brings the
+`unpublished-only` on that row's tick, a classical first user updated is
+not frozen and publishes (also when a later deployment brings the
 tables), an app whose tables hold rows at open stores `accept`, the
 decision survives a restart, an app without the tables gets none, and a
 stage the backend set first wins, `accept` before the first row included; under `refuse` nothing is sealed

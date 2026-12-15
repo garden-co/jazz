@@ -242,8 +242,11 @@ export const jazz = createJazz({
   either starts a new device account, or, if they had signed up, signs in with your auth and gets
   their data through the account their sign-in is linked to.
 
-Left unset, a new app is post-quantum from the start: its first device-account sign-in stores
-`"refuse"`, in the same step that creates that account. An app that already has device accounts
+Left unset, a new app starts at `"unpublished-only"`: its first device-account sign-in stores it,
+in the same step that creates that account. Updated clients publish before their first sign-in, so
+their accounts sign in only with their post-quantum key from the start, while an account created by
+an older client (even the app's first) keeps signing in and publishes once its client updates. Set
+`"refuse"` to lock out Ed25519-only sign-in entirely. An app that already has device accounts
 upgrades without notice: its core stores `"accept"` when it first opens on the new version, so its
 users' older clients keep signing in, and you tighten it later. Either way the value is stored once
 and kept. Opening the core (a preview, a CLI deploy, a restart) decides nothing; a backend's
@@ -252,8 +255,8 @@ older clients from the start, such as one whose native builds already shipped, s
 
 Watch for a store that is new to an existing app: a new Durable Object, a reset development or
 staging store, independent shards, or data imported after the core first opened. Its first
-device-account sign-in stores `"refuse"` like a new app's, and from then on a backend's `"accept"`
-is ignored (the option only raises the value), with a warning in your backend's logs that says so.
+device-account sign-in stores `"unpublished-only"` like a new app's, and from then on a backend's
+`"accept"` is ignored (the option only raises the value), with a warning in your backend's logs that says so.
 Lower it once, on purpose, with `jazz.deviceAccounts.setClassicalKeys("accept")`, or POST
 `{"classicalKeys":"accept","allowLowering":true}` to the core's
 `/apps/<appId>/admin/accounts/device-account-settings` with its admin secret.
@@ -276,8 +279,14 @@ ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"re
 that starts with a less strict value, such as an old deployment or a preview, leaves the stricter one
 in force and logs a warning. If several backends share a core, give them the same value. Leaving the
 option unset sends nothing and keeps what the core has (`jazz.deviceAccounts.keyCounts()` shows it).
-So setting `"accept"` after a new app's core has stored `"refuse"` changes nothing: call
+So setting `"accept"` after a new app's core has stored `"unpublished-only"` changes nothing: call
 `jazz.deviceAccounts.setClassicalKeys("accept")` instead.
+
+An app whose core was on 2.0.0-beta.11 may have stored `"refuse"` at its first sign-in. If that first
+account came from an older client, it can't sign in again or publish once updated
+(`DeviceAccountUpdateRequiredError`). Lower the setting once with
+`jazz.deviceAccounts.setClassicalKeys("unpublished-only")`: the updated client then publishes and
+signs in with its post-quantum key, and you can raise the setting back to `"refuse"` afterwards.
 
 To lower it on purpose, call `setClassicalKeys` once, from an admin route or a script, not on every
 start:
@@ -301,8 +310,8 @@ publishes again, and the proofs it hands out after that are good again.
   Ed25519 is known.
 - **Clients that skip your backend.** Only clients that publish through `createJazz` or a Rust
   `Endpoint` get a post-quantum key. Device accounts that connect straight to a core with Ed25519 are
-  no longer supported: a new app refuses them from its first device-account sign-in, and under
-  `"refuse"` every existing account is locked out for them. The local server from `jazz-tools/dev`
+  no longer supported: an account that publishes from another client then refuses them, and
+  under `"refuse"` every existing account is locked out for them. The local server from `jazz-tools/dev`
   (`startLocalJazzServer`, for tests and development) still accepts them unless you pass
   `classicalKeys`.
 - **Sessions your backend states.** A custom backend that states a device account's session on a

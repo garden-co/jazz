@@ -331,7 +331,13 @@ pub(crate) async fn store(
 
 /// The stage an encrypting app's core locks in at its first E2EE row
 /// ([`lock_at_first_row`]) when none is stored by then.
-pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::Refuse;
+/// `unpublished-only`, not `refuse`: the first row may come from a client
+/// from before post-quantum keys, whose device, enrolled classically before
+/// a `refuse` cut, would stay frozen once updated, with no other device to
+/// rotate it out. Under `unpublished-only` it publishes once updated and
+/// the account moves to a post-quantum key; older clients are refused sync
+/// as under `refuse`. A backend that wants `refuse` sets it.
+pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::UnpublishedOnly;
 
 /// When an app's core opens, with no stage stored, set or decided (E2EE
 /// §2.13 "Default stage"), as `device_account_keys::decide` does for the
@@ -445,8 +451,9 @@ fn marked_provisional<C: SqlConnection + Send>(db: &Db<C>) -> Result<bool, jazz:
 /// founding locks in the device-account stage. Stores [`NEW_APP_STAGE`]
 /// as a backend's setting would at the core's accepted position then, so
 /// its cuts follow every row accepted while provisional (the first account
-/// among them), which keep the `accept` rules they were written under; a
-/// new app is post-quantum from there. A runtime calls it after a tick
+/// among them), which keep the `accept` rules they were written under; from
+/// there older clients are refused and a device that published must sign
+/// post-quantum. A runtime calls it after a tick
 /// that accepted rows, while no stage is stored.
 ///
 /// The settings now stored (these, or a stage stored meanwhile), or

@@ -94,10 +94,12 @@ one that only post-quantum keys receive, and new space keys reach the account th
 - A recovery key that hasn't published still receives the account's key under X25519, except under
   `"refuse"`.
 
-New apps are post-quantum from their first user. Until a new encrypting app's first user signs
-in, nothing is decided: the core behaves as under `"accept"` and still serves clients on older
-releases. When it accepts the app's first encrypted account, it settles on `"refuse"` and keeps it;
-from then on, clients on older releases are refused. Deploys, previews and restarts don't decide
+New apps start at `"unpublished-only"` from their first user. Until a new encrypting app's first
+user signs in, nothing is decided: the core behaves as under `"accept"` and still serves clients on
+older releases. When it accepts the app's first encrypted account, it settles on
+`"unpublished-only"` and keeps it; from then on, clients on older releases are refused, and an
+account moves to a post-quantum key once all its devices have published. A first user on an older
+release isn't left behind: once updated, its device publishes and carries on. Deploys, previews and restarts don't decide
 anything. An app whose encryption system tables already hold rows when its core updates settles on
 `"accept"` when the core opens, so it upgrades silently: its users see no change, and you can
 tighten it later. The core decides once, and only when no setting was sent. With `sqlite()` or
@@ -119,11 +121,11 @@ export const jazz = createJazz({
 - `"accept"`, where an existing app starts: keys go to a device's X-Wing key when it has published
   and to its X25519 key otherwise, and devices keep signing with Ed25519, so clients on older
   releases keep working. The account's key stays as strong as X25519 (see above).
-- `"unpublished-only"`: keys are sealed as under `"accept"`, so a device that hasn't published is
+- `"unpublished-only"`, where a new app starts: keys are sealed as under `"accept"`, so a device that hasn't published is
   still served classically. A device that published must sign with its post-quantum key, and once
   every active device has published, the account moves to a post-quantum key. Clients on releases
   older than post-quantum support are refused and asked to update.
-- `"refuse"`, where a new app starts: from the moment the core takes the setting, new keys are
+- `"refuse"`: from the moment the core takes the setting, new keys are
   sealed only to X-Wing keys and new signatures must be post-quantum, and older clients are refused
   as under `"unpublished-only"`. Keys and signatures made before then stay as they are: existing
   account and space keys stay classical until they next change. An account moves to a post-quantum
@@ -151,7 +153,7 @@ ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"re
 that starts with a less strict value, such as an old deployment or a preview, leaves the stricter one
 in force and logs a warning. If several backends share a core, give them the same value. Left unset,
 it sends nothing and the core keeps what it has. So setting `"accept"` after a new app's core has
-stored `"refuse"` changes nothing. Once the core has stored a stricter setting, lowering it doesn't
+stored `"unpublished-only"` changes nothing. Once the core has stored a stricter setting, lowering it doesn't
 let older releases back in either. To keep older clients working, set `"accept"` before the app's
 first user signs in.
 
@@ -163,7 +165,11 @@ await jazz.encryption.setClassicalKeys("unpublished-only"); // resolves with the
 ```
 
 Lowering it never re-judges history: what was accepted under a stricter setting keeps that
-setting's rules. `encryption.classicalKeys` is separate from `deviceAccounts.classicalKeys`, which
+setting's rules. A device frozen under `"refuse"` is no longer frozen for what comes after the
+lowering: it publishes and carries on. That is how an app whose core was on 2.0.0-beta.11, which
+settled new apps on `"refuse"`, recovers a first user that signed in from an older release: lower
+it to `"unpublished-only"` once, let that user open the updated app, and raise it again if you want
+`"refuse"` (move the app to `encryption.systemPolicies` 2 first, so the account's key can move). `encryption.classicalKeys` is separate from `deviceAccounts.classicalKeys`, which
 decides which device accounts may still sign in with their Ed25519 key alone
 ([Post-quantum sign-in](/docs/setup/auth/device-accounts#post-quantum-sign-in)); they share names and values but
 don't affect each other.

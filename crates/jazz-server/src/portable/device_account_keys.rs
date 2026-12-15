@@ -214,7 +214,15 @@ async fn stored_classical_keys(
 
 /// The stage a new app starts at: stored by its first device-account
 /// founding (`store_new_app_stage`) when no stage is stored by then.
-pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::Refuse;
+/// `unpublished-only`, not `refuse`: the first founder may be a client from
+/// before post-quantum keys, which under `refuse` could neither sign in
+/// again nor, once updated, publish its key (an Ed25519-attested first key
+/// of a known identity). Under `unpublished-only` an identity that
+/// published signs in only with its composite key, and every current
+/// client publishes before its first sign-in; an identity that never
+/// published still signs in with Ed25519 and can publish later. A backend
+/// that wants `refuse` sets it.
+pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::UnpublishedOnly;
 
 /// Inside the caller's transaction, when an app's core opens, with no stage
 /// stored: store `configured` (the stage the app's backend opened its
@@ -614,11 +622,9 @@ mod tests {
 
     /// A new app (no stage stored or set) whose first user signs in from a
     /// client that predates post-quantum keys (beta.10: an Ed25519-only
-    /// proof, no publish): that client signs in again. Today its founding
-    /// stores [`NEW_APP_STAGE`] (`refuse`), and its next sign-in is refused
-    /// `post_quantum_required`, so no older client stays in. Reported in
-    /// #adopter-evals (beta.11 upgrade paths); fails until a direction is
-    /// chosen.
+    /// proof, no publish): that client signs in again. Its founding stores
+    /// [`NEW_APP_STAGE`], `unpublished-only`, which admits an identity that
+    /// never published (under `refuse` its next sign-in was refused).
     #[test]
     fn a_new_apps_classical_first_user_signs_in_again() {
         fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
@@ -626,6 +632,11 @@ mod tests {
             let first = [21u8; 32];
             sign_in_unset(&storage, &first, false)
                 .unwrap_or_else(|error| panic!("{name}: first sign-in: {error}"));
+            assert_eq!(
+                jazz::db::block_on(classical_keys(&storage)).unwrap(),
+                ClassicalKeys::UnpublishedOnly,
+                "{name}: the founding decided the new app's stage"
+            );
             sign_in_unset(&storage, &first, false).unwrap_or_else(|error| {
                 panic!(
                     "{name}: the first user's next sign-in: {error} (stage stored: {:?})",
@@ -640,13 +651,13 @@ mod tests {
         );
     }
 
-    /// #release blocker: a new app's first device account is founded by a
-    /// beta.10 client (Ed25519 only); the same identity, updated to beta.11,
-    /// publishes its composite key before signing in, as the client always
-    /// does, then signs in with it. Today the founding stored
-    /// [`NEW_APP_STAGE`] (`refuse`), so the publish is refused (426
+    /// A new app's first device account is founded by a client from before
+    /// post-quantum keys (Ed25519 only); the same identity, updated,
+    /// publishes its composite key before signing in, as a current client
+    /// always does, then signs in with it, and no longer with Ed25519.
+    /// Under a founding that stored `refuse` the publish was refused (426
     /// `post_quantum_required`, the client's
-    /// `DeviceAccountUpdateRequiredError`) and the account has no way out.
+    /// `DeviceAccountUpdateRequiredError`), leaving the account no way out.
     #[test]
     fn a_classical_founder_updated_publishes_and_signs_in() {
         fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
@@ -671,6 +682,13 @@ mod tests {
             assert!(published.account.is_some(), "{name}: names the account");
             sign_in_unset(&storage, &founder, true)
                 .unwrap_or_else(|error| panic!("{name}: beta.11 sign-in: {error}"));
+            assert!(
+                matches!(
+                    sign_in_unset(&storage, &founder, false),
+                    Err(GuestRefusal::PostQuantumRequired)
+                ),
+                "{name}: once published, Ed25519 alone no longer signs in"
+            );
         }
         check("native", Storage::open_in_memory().unwrap());
         check(
@@ -679,17 +697,19 @@ mod tests {
         );
     }
 
-    /// Recovery for an account already locked out that way, today: the
-    /// backend lowers the stage on purpose to `unpublished-only`
-    /// (`setClassicalKeys`, `allowLowering`); the updated client's publish
-    /// then succeeds and it signs in with its composite key, which raising
-    /// back to `refuse` keeps working. Passes today.
+    /// Recovery for an account locked out by an earlier build, whose first
+    /// founding stored `refuse` (stored here as that build did): the backend
+    /// lowers the stage on purpose to `unpublished-only` (`setClassicalKeys`,
+    /// `allowLowering`); the updated client's publish then succeeds and it
+    /// signs in with its composite key, which raising back to `refuse` keeps
+    /// working.
     #[test]
     fn a_locked_out_founder_recovers_once_the_stage_is_lowered() {
         fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
             jazz::db::block_on(accounts::open(&storage)).unwrap();
             let founder = [25u8; 32];
             sign_in_unset(&storage, &founder, false).unwrap();
+            jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Refuse, false)).unwrap();
             let publish_now = || {
                 jazz::db::block_on(accounts::publish_device_account_key_route(
                     &storage,
@@ -721,9 +741,8 @@ mod tests {
 
     /// An app upgraded from beta.10 whose registry holds only external
     /// logins (no device account) stores no stage when its core opens, so
-    /// its first device-account founding, by a beta.10 guest too, stores
-    /// [`NEW_APP_STAGE`]: an existing app can be hit. Documents today's
-    /// behaviour (passes today).
+    /// its first device-account founding, by an older client too, stores
+    /// [`NEW_APP_STAGE`], as a new app's does; that client signs in again.
     #[test]
     fn an_existing_app_without_device_accounts_stores_no_stage_at_open() {
         fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
@@ -739,6 +758,8 @@ mod tests {
                 NEW_APP_STAGE,
                 "{name}"
             );
+            sign_in_unset(&storage, &[26u8; 32], false)
+                .unwrap_or_else(|error| panic!("{name}: signs in again: {error}"));
         }
         check("native", Storage::open_in_memory().unwrap());
         check(
@@ -747,12 +768,13 @@ mod tests {
         );
     }
 
-    /// The guarantee any fix keeps: a new app whose first user founds with
-    /// a post-quantum (composite) sign-in locks [`NEW_APP_STAGE`], and a
-    /// later Ed25519-only sign-in of a new identity is refused. Passes
-    /// today.
+    /// A new app whose first user founds with a post-quantum (composite)
+    /// sign-in stores [`NEW_APP_STAGE`]: that identity, having published,
+    /// is refused an Ed25519-only sign-in, while an identity that never
+    /// published (an older client) still signs in. A backend's `refuse`,
+    /// raised later, refuses that one too.
     #[test]
-    fn a_new_apps_post_quantum_first_user_locks_refuse() {
+    fn a_new_apps_post_quantum_first_user_stores_unpublished_only() {
         fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
             jazz::db::block_on(accounts::open(&storage)).unwrap();
             let (first, older) = ([22u8; 32], [23u8; 32]);
@@ -772,10 +794,20 @@ mod tests {
             );
             assert!(
                 matches!(
+                    sign_in_unset(&storage, &first, false),
+                    Err(GuestRefusal::PostQuantumRequired)
+                ),
+                "{name}: a published identity signs in post-quantum only"
+            );
+            sign_in_unset(&storage, &older, false)
+                .unwrap_or_else(|error| panic!("{name}: an older client: {error}"));
+            jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Refuse, false)).unwrap();
+            assert!(
+                matches!(
                     sign_in_unset(&storage, &older, false),
                     Err(GuestRefusal::PostQuantumRequired)
                 ),
-                "{name}: an older client after a post-quantum first user"
+                "{name}: an older client once the backend raised refuse"
             );
         }
         check("native", Storage::open_in_memory().unwrap());
