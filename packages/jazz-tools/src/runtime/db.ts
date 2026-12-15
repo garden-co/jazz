@@ -4690,7 +4690,8 @@ export class Db {
    * with an error naming https://github.com/garden-co/jazz/issues/6702, a
    * read that includes or nests related rows, filters through another table,
    * aggregates or flat-joins, or is made for another user
-   * (`client.forUser()`), and one its server is too old to answer.
+   * (`client.forUser()`), and one its server is too old to answer. A Db
+   * with no server (`serverUrl`) refuses every read of the past.
    *
    * @param asOf A `Date`, or Unix milliseconds.
    */
@@ -4700,6 +4701,11 @@ export class Db {
     options?: AsOfQueryOptions,
   ): Promise<AsOfRows<T>> {
     const requestedMs = asOfMs(asOf);
+    // Only a server answers a read of the past: without one the read
+    // would wait for it forever, as a remote read does while offline.
+    if (!this.config.serverUrl) {
+      throw new Error("A read as of a past time needs a server: this Db has no serverUrl.");
+    }
     const lowered: InternalDbQueryOptions = {
       ...lowerPublicDbQueryOptions(options),
       tier: "remote",
