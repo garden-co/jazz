@@ -1452,7 +1452,10 @@ impl E2eeClient {
         // The app waits for this space's added members, whose rows have
         // reached the authority since this pass began: the next pass runs at
         // once, and this one is not counted.
-        if std::mem::take(&mut pending.hurried) && online {
+        if std::mem::take(&mut pending.hurried)
+            && online
+            && self.shared.added_members.borrow().has_targets(space)
+        {
             pending.retry_at = None;
             pending.wake = true;
             return;

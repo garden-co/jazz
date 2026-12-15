@@ -9444,6 +9444,59 @@ fn a_member_added_with_the_space_gets_the_key_when_the_creator_closes_after_the_
     });
 }
 
+/// Contract: a wait that begins while the pass after the member change
+/// is already running is answered: that pass served the space and took
+/// its change off the queue, but the rows now waited for get their
+/// targeted pass at the next sync.
+///
+/// ```text
+/// alice: member bob ──acked──► pass reads (held)
+///        membersDelivered ──► pass ends served ──► next sync: delivered
+/// ```
+#[test]
+fn a_wait_that_begins_during_the_member_change_pass_is_answered() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        // The runtime's pass after the change reads the members and is held.
+        client.hold_passes_after_read_for_test(true);
+        drive(&server, &[&db], async {
+            while !client.pass_held_for_test() {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        // The app's wait begins now; then the pass ends.
+        let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+        let mut call = runtime.call(
+            "membersDelivered".to_owned(),
+            serde_json::json!({ "rows": rows }),
+        );
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        client.hold_passes_after_read_for_test(false);
+
+        let answer = drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                    break answer;
+                }
+                futures::pending!();
+            }
+        })
+        .unwrap();
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        runtime.stop();
+    });
+}
+
 /// Contract: a wait for a member added to a space no write has created a
 /// root for answers at once: the space has no key yet, so there is nothing
 /// to deliver, and the wait does not sit out the premature passes' retries.

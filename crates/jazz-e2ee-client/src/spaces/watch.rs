@@ -769,6 +769,12 @@ impl E2eeClient {
         let members_changed = std::mem::take(&mut self.shared.member_watch.borrow_mut().changed);
         let mut served = committed;
         served.extend(member_passes.iter().cloned());
+        // Spaces with added members the app waits for get their targeted
+        // pass at each sync until it settles them: a wait that began while
+        // the space's own pass ran finds that pass gone from the queue.
+        if self.shared.keys.borrow().online {
+            served.extend(self.shared.added_members.borrow().awaited_spaces());
+        }
         for (table, stream) in &mut watch.own {
             let (changed, _) = stream.changes(row_space);
             if *table == rows::SPACE_DELIVERIES {

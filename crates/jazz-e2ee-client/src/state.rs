@@ -2101,6 +2101,15 @@ impl AddedMembers {
             .collect()
     }
 
+    /// The spaces of the rows the app waits for.
+    pub(crate) fn awaited_spaces(&self) -> BTreeSet<SpaceAddress> {
+        self.pending
+            .values()
+            .filter(|member| member.awaited)
+            .map(|member| member.space.clone())
+            .collect()
+    }
+
     pub(crate) fn has_targets(&self, space: &SpaceAddress) -> bool {
         self.pending
             .values()
