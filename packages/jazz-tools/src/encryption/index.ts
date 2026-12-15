@@ -1157,6 +1157,16 @@ export function encryptedTable(schema: WasmSchema, table: string): boolean {
     | undefined;
   return entries !== undefined && Object.hasOwn(entries, table);
 }
+/**
+ * @internal How `members.add` checks for an existing membership, and how
+ * `members.list` reads, whatever the client's default read tier. Online, a
+ * read waits up to 5 s for the server's answer, so a device with a fresh
+ * store sees memberships other devices made. Offline it reads this client's
+ * local data at once: a remote read (Node's default) fails offline, and an
+ * add would be lost before it was written.
+ */
+export const MEMBERS_READ = { tier: "local-first", firstLoadRemoteWaitMs: 5_000 } as const;
+
 type MemberTable = TableMeta<"__e2ee_members", MemberRow, MemberAddress, Partial<MemberAddress>>;
 type MemberSpace = [space: SpaceRef] | [table: EncryptionSpaceTable, id: string];
 export type AddMemberArgs = [...MemberSpace, accountId: string];
@@ -1378,10 +1388,7 @@ export class Members {
     const [table, row] = memberInsert(schema, (schema) => db.runtimeForEncryption(schema), args);
     return new MemberWrite(
       (async () => {
-        // The check reads this client's local data, whatever the client's
-        // default read tier: a remote read (Node's default) fails offline,
-        // and the add would be lost before it was written.
-        const existing = await db.one(table.where(row), { tier: "local-first" });
+        const existing = await db.one(table.where(row), MEMBERS_READ);
         if (existing) return { row: existing };
         const write = db.insert<MemberRow, MemberAddress>(table, row);
         // The global tier also covers the new member's key delivery.
@@ -1401,7 +1408,7 @@ export class Members {
     const { db, schema } = this.context;
     const filter = await this.where(memberSpace(args[0], args[1]));
     const table = new TypedTableQueryBuilder<MemberTable>("__e2ee_members", schema);
-    return db.all(table.where(filter));
+    return db.all(table.where(filter), MEMBERS_READ);
   }
 
   /**

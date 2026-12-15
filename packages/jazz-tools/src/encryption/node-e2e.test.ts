@@ -1975,6 +1975,12 @@ async function addsWhileTheLinkIsDown(
   // Recorded on Alice's device while offline.
   const local = await alice.db.all(app.__e2ee_members.where(filter), { tier: "local-first" });
   expect(local.map((row) => row.id)).toEqual([added.id]);
+  // Alice's own member list reads her local data offline too.
+  const listed = await step(
+    "list members offline",
+    alice.db.encryption.members.list(app.projects, project.id),
+  );
+  expect(listed.map((row) => row.accountId).sort()).toEqual([alice.account, bob.account].sort());
 
   link.restore();
   const settled = await step("the global wait", global);
@@ -2025,3 +2031,39 @@ it("adds a member in a transaction while the link is down", async () => {
     return { id: row.id, global };
   });
 }, 150_000);
+
+// Alice adds Bob, then opens new devices of her account with fresh stores, and
+// each adds Bob again while online. The check for an existing membership waits
+// for the server on its first load, so each finds Bob's row and writes none.
+it("a device with a fresh store doesn't add an existing member again", async () => {
+  const host = await serve(undefined, permissions, "memory");
+  const alice = await device(host);
+  const bob = await device(host);
+  const project = await alice.db
+    .insert(app.projects, { name: "plans", ownerId: alice.account })
+    .wait({ tier: "global" });
+  const first = await alice.db.encryption.members
+    .add(app.projects, project.id, bob.account)
+    .wait({ tier: "global" });
+  const filter = await alice.db.encryption.members.where(
+    { table: "projects", id: project.id },
+    bob.account,
+  );
+
+  const second = await device(host, { key: alice.session.exportDeviceKey() });
+  const again = await second.db.encryption.members
+    .add(app.projects, project.id, bob.account)
+    .wait({ tier: "global" });
+  expect(again.id).toBe(first.id);
+
+  const third = await device(host, { key: alice.session.exportDeviceKey() });
+  let staged!: { id: string };
+  const written = await third.db.transaction(async (tx) => {
+    staged = await tx.encryption.members.add(app.projects, project.id, bob.account);
+  });
+  await written.wait({ tier: "global" });
+  expect(staged.id).toBe(first.id);
+
+  const onServer = await host.db.all(app.__e2ee_members.where(filter), { tier: "remote" });
+  expect(onServer.map((row) => row.id)).toEqual([first.id]);
+}, 90_000);
