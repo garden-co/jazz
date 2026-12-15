@@ -32,7 +32,7 @@ export interface BackendNative {
 }
 
 /** The optional peer packages a Node backend may load. */
-export type NodePeer = "ws" | "@vercel/functions" | "@vercel/functions/oidc" | "@vercel/sandbox";
+export type NodePeer = "ws" | "@vercel/functions";
 
 let provided: BackendNative | undefined;
 

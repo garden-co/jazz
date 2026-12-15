@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { testApp } from "../testing/index.js";
 import { startLocalJazzServer } from "../dev/dev-server.js";
 import { networkTransport, type CoreTransport, type CoreWebSocket } from "./core-transport.js";
-import { createJazz, remote } from "./index.js";
+import { createJazz, remote, type Jazz } from "./index.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -66,6 +66,12 @@ function transportFreezingFirst(frozen: number) {
   };
 }
 
+async function openDb(jazz: Jazz) {
+  const client = await jazz.createClient();
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client.db;
+}
+
 const settle = <T>(promise: Promise<T>) =>
   promise.then(
     (value) => ({ ok: true as const, value }),
@@ -95,10 +101,13 @@ describe("remote(): a first connection that drops", () => {
 
     // Calls made while the first connection is still connecting (requests
     // whose function froze before the socket opened) all wait on it.
+    const opening = openDb(jazz);
     const calls = [
-      settle(jazz.db.all(app.todos)),
-      settle(jazz.db.all(app.todos)),
-      settle(jazz.db.insert(app.todos, { title: "kept" }).wait({ tier: "global" })),
+      settle(opening.then((db) => db.all(app.todos))),
+      settle(opening.then((db) => db.all(app.todos))),
+      settle(
+        opening.then((db) => db.insert(app.todos, { title: "kept" }).wait({ tier: "global" })),
+      ),
     ];
     await until(() => net.sockets.length === 1);
 
@@ -109,7 +118,7 @@ describe("remote(): a first connection that drops", () => {
     expect(results.map((result) => (result.ok ? "ok" : result.error))).toEqual(["ok", "ok", "ok"]);
     // The link retried on a fresh socket, which answered them.
     expect(net.opened).toBeGreaterThanOrEqual(2);
-    expect((await jazz.db.all(app.todos)).map((todo) => todo.title)).toEqual(["kept"]);
+    expect((await (await opening).all(app.todos)).map((todo) => todo.title)).toEqual(["kept"]);
   }, 60_000);
 
   it("still fails the calls waiting on it once the core stays unreachable past the outage report", async () => {
@@ -130,7 +139,7 @@ describe("remote(): a first connection that drops", () => {
     cleanups.push(() => jazz.close());
 
     const started = Date.now();
-    const result = await settle(jazz.db.all(app.todos));
+    const result = await settle(openDb(jazz).then((db) => db.all(app.todos)));
     expect(result).toEqual({
       ok: false,
       error: "websocket closed (code=1006, reason=connection to the core failed)",
@@ -152,7 +161,7 @@ describe("remote(): a first connection that drops", () => {
     });
     cleanups.push(() => jazz.close());
     const started = Date.now();
-    const result = await settle(jazz.db.all(app.todos));
+    const result = await settle(openDb(jazz).then((db) => db.all(app.todos)));
     expect(result.ok).toBe(false);
     expect(Date.now() - started).toBeLessThan(5_000);
   }, 60_000);

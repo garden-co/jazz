@@ -6,7 +6,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createJazz, durableObjects, remote } from "../../src/backend/index.js";
+import { createJazz, remote } from "../../src/backend/index.js";
+import { durableObjects } from "../../src/backend/durable-objects-provider.js";
 import { testApp } from "../../src/testing/index.js";
 import { startDurableObjectCore, type DurableObjectCore } from "./harness.js";
 

@@ -1,12 +1,12 @@
 import { ensurePersonalCanvas } from "@/src/lib/bootstrap";
-import { jazz } from "@/src/lib/jazz.server";
+import { jazz, jazzClient } from "@/src/lib/jazz.server";
 import { verifiedRequest } from "@/src/lib/request-account";
 import { BootstrapConflictError } from "@/src/lib/retry";
 
 export const runtime = "nodejs";
 
 export async function POST(request: Request) {
-  const caller = await verifiedRequest(await jazz(), request);
+  const caller = await verifiedRequest(await jazz(), await jazzClient(), request);
   if (!caller) return Response.json({ error: "account required" }, { status: 401 });
   // `authenticate` (src/lib/jazz.server.ts) passes the Better Auth display
   // name along as a claim.
