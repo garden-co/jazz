@@ -13685,7 +13685,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if applied.is_err() {
             // The tick's markers (their table, position column and rows)
             // rolled back with it.
-            let _ = self.inner.without_overlay().reload_withheld().await;
+            if let Err(error) = self.inner.without_overlay().reload_withheld().await {
+                tracing::warn!(
+                    target: "jazz::sync",
+                    %error,
+                    "could not reread withheld markers after a failed tick; reads of marked tables may fail until the store reopens"
+                );
+            }
         }
         applied?;
         // What this tick's position (`ConnectionSettled`) or link now
