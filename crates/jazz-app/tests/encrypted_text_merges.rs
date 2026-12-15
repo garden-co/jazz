@@ -237,11 +237,6 @@ async fn concurrent_edits_of_an_encrypted_text_column_merge_as_plaintext() {
         .unwrap();
     let task = add_task(&alice, project, BASE).await;
     body_becomes(&bob, task, BASE).await;
-    // Bob writes the space once while online, as a device that has been
-    // editing has: a device checks a space's key before its first write to
-    // it, which it can't do offline.
-    add_task(&bob, project, "").await;
-
     bob.disconnect().await.unwrap();
     edit_body(&alice, task, BASE, ALICE, true).await;
     edit_body(&bob, task, BASE, BOB, false).await;
