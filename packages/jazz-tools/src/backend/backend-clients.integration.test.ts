@@ -637,7 +637,7 @@ describe("trusted backend clients", () => {
     });
     cleanups.push(() => session.close());
     const { client } = session.getSnapshot();
-    const asAlice = await client!.forUser("alice");
+    const asAlice = await client!.forUser({ userId: "alice" });
     await asAlice.insert(app.todos, { title: "then", owner: alice }).wait({ tier: "global" });
     await expect(asAlice.allAsOf(app.todos, Date.now())).rejects.toThrow(
       /Reading `todos` as of a time for another identity on a client is not supported yet \(https:\/\/github\.com\/garden-co\/jazz\/issues\/6702\)/,
