@@ -13,6 +13,13 @@ export const metadata: Metadata = {
   title: "Jazz Wrapped 2026",
   description:
     "Jazz's 2026 in one page: a rebuilt relational database, 4,020 merged pull requests and the first 2.0 beta.",
+  openGraph: {
+    title: "Jazz Wrapped 2026",
+    url: "/wrapped/2026",
+    type: "article",
+    images: [{ url: "/og/wrapped/2026", width: 1200, height: 630, alt: "Jazz Wrapped 2026" }],
+  },
+  twitter: { card: "summary_large_image", images: ["/og/wrapped/2026"] },
 };
 
 /*
