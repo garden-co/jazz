@@ -1061,6 +1061,40 @@ fn a_synced_join_follows_a_row_by_id_restored_after_the_opening() {
     );
 }
 
+/// The same when the lead is deleted after the opening: the delete lets go
+/// of its support, and the restore follows it again through its id watch.
+#[test]
+fn a_synced_join_follows_a_row_by_id_restored_after_a_live_delete() {
+    let (server, client) = leads_pair();
+    let prepared = client.prepare_query(&orgs_with_skilled_leads()).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3)]
+    );
+
+    block_on(server.delete("people", id(4, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.restore("people", id(4, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "skills",
+        id(5, 8),
+        &[
+            ("person_id", Value::Uuid(id(4, 3).0)),
+            ("member", member(1)),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3), id(5, 8)],
+        "a skill of the restored lead ships"
+    );
+}
+
 /// A team deleted after its membership reached the client takes its org
 /// out of the result when no live path to the org remains.
 #[test]
