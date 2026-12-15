@@ -186,7 +186,8 @@ impl Ctx<'_> {
         }
         // A replica told a row's current version is not its reader's
         // (`CurrentHidden`) lists none from that version on, held or not.
-        if self.withholds(table) {
+        // Markers in a table without positions name no version.
+        if self.withholds(table) && self.withheld_positioned {
             let tbl = self.bind(Sql::Text(table.stored.clone().into_bytes()));
             keep.push(format!(
                 "NOT EXISTS (SELECT 1 FROM _jazz_withheld AS w WHERE w.tbl = {tbl} \

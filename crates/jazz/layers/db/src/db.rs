@@ -1174,6 +1174,7 @@ pub(crate) struct PlanStamp {
     schema: Rc<Schema>,
     sessions: (Option<Session>, Session),
     withheld: Rc<BTreeSet<String>>,
+    withheld_positioned: bool,
     settled_only: bool,
     include_deleted: bool,
     history_origin: Option<[u8; 16]>,
@@ -1188,6 +1189,7 @@ struct PlanInputs<'a> {
     schema: Rc<Schema>,
     sessions: &'a (Option<Session>, Session),
     withheld: Rc<BTreeSet<String>>,
+    withheld_positioned: bool,
     settled_only: bool,
     include_deleted: bool,
     history_origin: Option<[u8; 16]>,
@@ -1200,6 +1202,7 @@ impl PlanStamp {
             && self.namespace == now.namespace
             && same_sessions(&self.sessions, now.sessions)
             && (Rc::ptr_eq(&self.withheld, &now.withheld) || self.withheld == now.withheld)
+            && self.withheld_positioned == now.withheld_positioned
             && self.settled_only == now.settled_only
             && self.include_deleted == now.include_deleted
             && self.history_origin == now.history_origin
@@ -1218,6 +1221,7 @@ impl PlanStamp {
             schema: now.schema.clone(),
             sessions: now.sessions.clone(),
             withheld: now.withheld.clone(),
+            withheld_positioned: now.withheld_positioned,
             settled_only: now.settled_only,
             include_deleted: now.include_deleted,
             history_origin: now.history_origin,
@@ -2415,7 +2419,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
             .await
             .map_err(storage)?;
-        let withheld = sync::open_withheld(&conn).await?;
+        let (withheld, withheld_positioned) = sync::open_withheld(&conn).await?;
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
@@ -2633,6 +2637,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 unsupported_versions: Default::default(),
                 upstream_rejections: Default::default(),
                 withheld: RefCell::new(Rc::new(withheld)),
+                withheld_positioned: Cell::new(withheld_positioned),
             }),
         };
         db.inner.publish_schema();
@@ -6693,7 +6698,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ctx::new(schema, policy, claims, &prepared.binding)
             .with_namespace(namespace)
             .with_view(read.view.clone())
-            .with_withheld(self.withheld.borrow().clone())
+            .with_withheld(
+                self.withheld.borrow().clone(),
+                self.withheld_positioned.get(),
+            )
             .with_cut(read.cut.clone(), read.settled_only)
             .with_history_origin(self.history_origin())
     }
@@ -7119,6 +7127,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             schema: prepared.schema.clone().unwrap_or_else(|| self.owner()),
             sessions,
             withheld: self.withheld.borrow().clone(),
+            withheld_positioned: self.withheld_positioned.get(),
             settled_only: read.settled_only,
             include_deleted: read.include_deleted,
             history_origin: self.history_origin(),
@@ -13029,6 +13038,10 @@ struct Store<
     /// `sync::WITHHELD_DDL`), or that had one since the store opened: only
     /// their reads skip markers.
     withheld: RefCell<Rc<BTreeSet<String>>>,
+    /// Whether `_jazz_withheld` has its markers' position column `at`, or
+    /// will have it when created (see `sync::WITHHELD_DDL`). A table from
+    /// before it gains it with its first positioned marker, never on open.
+    withheld_positioned: Cell<bool>,
     /// Query statements that ran slow, until the host takes them
     /// ([`Db::take_slow_queries`]).
     slow: RefCell<crate::slow::SlowLog>,

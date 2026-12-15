@@ -252,6 +252,9 @@ pub(crate) struct Ctx<'a> {
     /// masks base rows it names too. Other tables read as if it did not
     /// exist.
     withheld: Rc<BTreeSet<String>>,
+    /// Whether `_jazz_withheld` has its markers' position column `at`
+    /// (see `sync::WITHHELD_DDL`); without it no marker has a position.
+    withheld_positioned: bool,
     /// The branch view every branched table is read through.
     view: Option<View>,
     /// An as-of cut every table is read through.
@@ -541,6 +544,7 @@ impl<'a> Ctx<'a> {
             params: Vec::new(),
             tables: BTreeSet::new(),
             withheld: Rc::default(),
+            withheld_positioned: true,
             view: None,
             cut: None,
             settled_only: false,
@@ -579,8 +583,13 @@ impl<'a> Ctx<'a> {
         self
     }
 
-    pub(crate) fn with_withheld(mut self, withheld: Rc<BTreeSet<String>>) -> Self {
+    pub(crate) fn with_withheld(
+        mut self,
+        withheld: Rc<BTreeSet<String>>,
+        positioned: bool,
+    ) -> Self {
         self.withheld = withheld;
+        self.withheld_positioned = positioned;
         self
     }
 

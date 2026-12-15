@@ -7632,15 +7632,35 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let id = row.0.as_bytes().to_vec();
         let at = at.map(|at| at as i64);
-        self.exec(
-            "INSERT INTO _jazz_withheld (tbl, id, _branch, at) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT (tbl, id, _branch) DO UPDATE SET at = CASE \
-             WHEN excluded.at IS NULL THEN NULL \
-             ELSE max(coalesce(at, excluded.at), excluded.at) END",
-            crate::storage::params![table, id, key, at],
-        )
-        .await
-        .map_err(storage)?;
+        // A table from before the marker's position gains its column with
+        // the first marker that has one, not on open, so that a store only
+        // read keeps its file. Until then every marker has no position.
+        let mut positioned = self.withheld_positioned.get();
+        if !positioned && at.is_some() {
+            self.exec("ALTER TABLE _jazz_withheld ADD COLUMN at INTEGER", [])
+                .await
+                .map_err(storage)?;
+            self.withheld_positioned.set(true);
+            positioned = true;
+        }
+        if positioned {
+            self.exec(
+                "INSERT INTO _jazz_withheld (tbl, id, _branch, at) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (tbl, id, _branch) DO UPDATE SET at = CASE \
+                 WHEN excluded.at IS NULL THEN NULL \
+                 ELSE max(coalesce(at, excluded.at), excluded.at) END",
+                crate::storage::params![table, id, key, at],
+            )
+            .await
+            .map_err(storage)?;
+        } else {
+            self.exec(
+                "INSERT OR IGNORE INTO _jazz_withheld (tbl, id, _branch) VALUES (?1, ?2, ?3)",
+                crate::storage::params![table, id, key],
+            )
+            .await
+            .map_err(storage)?;
+        }
         self.changed
             .borrow_mut()
             .push((table.to_owned(), row, key.to_vec()));
@@ -7674,7 +7694,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The authority seq of the current version of a row this replica was
     /// told it may not read ([`HiddenCurrent`]), if its marker has one.
     async fn hidden_at(&self, table: &str, row: RowUuid, key: &[u8]) -> Result<Option<u64>, Error> {
-        if !self.withheld.borrow().contains(table) {
+        if !self.withheld.borrow().contains(table) || !self.withheld_positioned.get() {
             return Ok(None);
         }
         let id = row.0.as_bytes().to_vec();
@@ -8825,23 +8845,25 @@ const REJECTED_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_rejected \
 /// ([`HiddenCurrent`]): a version received from before it is history and
 /// keeps the marker; any other version lifts it. Created by the first
 /// marker, so that opening an existing store without one leaves the file
-/// byte-identical. A store from before `at` gains it when opened
-/// ([`open_withheld`]); its markers have no position.
+/// byte-identical. A table from before `at` gains the column with its
+/// first positioned marker (`mark_withheld`), never on open; until then
+/// its markers have no position.
 const WITHHELD_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_withheld \
     (tbl TEXT NOT NULL, id BLOB NOT NULL, _branch BLOB NOT NULL, at INTEGER, \
     PRIMARY KEY (tbl, id, _branch)) WITHOUT ROWID";
 
 /// The stored tables with a withheld marker (see [`WITHHELD_DDL`]), when
 /// the store has the table: only their reads skip markers. One index
-/// probe per table, whatever the number of markers. A table from before
-/// the marker's position gains its column here.
+/// probe per table, whatever the number of markers. Also whether the
+/// table has its markers' position column `at` (one created later will).
+/// Writes nothing.
 pub(crate) async fn open_withheld<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
-) -> Result<BTreeSet<String>, Error> {
+) -> Result<(BTreeSet<String>, bool), Error> {
     if !crate::schema_objects::has_table(conn, "_jazz_withheld").await? {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), true));
     }
-    let has_at: bool = conn
+    let positioned: bool = conn
         .query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('_jazz_withheld') WHERE name = 'at'",
             [],
@@ -8849,11 +8871,6 @@ pub(crate) async fn open_withheld<Driver: SqlConnection + Send>(
         )
         .await
         .map_err(storage)?;
-    if !has_at {
-        conn.execute_batch("ALTER TABLE _jazz_withheld ADD COLUMN at INTEGER")
-            .await
-            .map_err(storage)?;
-    }
     let mut tables = BTreeSet::new();
     let mut after: Option<String> = None;
     loop {
@@ -8872,7 +8889,7 @@ pub(crate) async fn open_withheld<Driver: SqlConnection + Send>(
                 .map_err(storage)?,
         };
         let Some(next) = next else {
-            return Ok(tables);
+            return Ok((tables, positioned));
         };
         tables.insert(next.clone());
         after = Some(next);

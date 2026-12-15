@@ -112,7 +112,7 @@ pub const FEATURE_ROWS_V1: WireFeatures = 1 << 19;
 /// may not read, and the replica keeps them as history: its reads of current rows skip the row. A
 /// replica without it is sent no current version for such a row, and takes
 /// the newest version it lists for the current one.
-pub const FEATURE_HIDDEN_CURRENT: WireFeatures = 1 << 21;
+pub const FEATURE_HIDDEN_CURRENT: WireFeatures = 1 << 22;
 
 /// The client reads [`WireFrame::Accepted`] and [`WireFrame::Progress`]
 /// before the server's `Hello`: a client advertises this in its `Hello`, and

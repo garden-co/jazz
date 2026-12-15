@@ -928,6 +928,54 @@ fn reading_and_ticking_the_pinned_client_store_writes_no_commit_seq_row() {
     assert_eq!(row, None);
 }
 
+/// The pinned client's `_jazz_withheld` predates markers' positions (its
+/// table has no `at`). Opening and reading it, its draft view included,
+/// leaves the table as it was: the column comes with the first marker
+/// that has a position, never with an open (time-travel reads). Its
+/// marker, without a position, still hides the row it names.
+#[test]
+fn reading_the_pinned_client_store_leaves_its_withheld_markers_unpositioned() {
+    let dir = scratch("withheld-unpositioned");
+    let client_path = install(CLIENT_FILE, CLIENT_SHA256, &dir);
+    let table_sql = || -> (String, i64, bool) {
+        let conn = rusqlite::Connection::open(&client_path).unwrap();
+        let sql = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = '_jazz_withheld'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let markers = conn
+            .query_row("SELECT count(*) FROM _jazz_withheld", [], |r| r.get(0))
+            .unwrap();
+        let positioned = conn
+            .query_row(
+                "SELECT count(*) > 0 FROM pragma_table_info('_jazz_withheld') WHERE name = 'at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (sql, markers, positioned)
+    };
+    let before = table_sql();
+    assert!(!before.2, "the pinned table has no position column");
+    assert_eq!(before.1, 1);
+    {
+        let client = open_client(&client_path);
+        let mut view = draft_view();
+        view.tier = ReadTier::LocalOnly;
+        assert_eq!(
+            rows(&client, Query::from("drafts").select(["title"]), view).unwrap(),
+            vec![expect(draft(1), &[("title", string("On a branch"))])]
+        );
+        for _ in 0..3 {
+            block_on(client.tick()).unwrap();
+        }
+    }
+    assert_eq!(table_sql(), before);
+}
+
 #[test]
 fn pinned_sqlite_corpus_reopens_and_accepts_current_writes() {
     let dir = scratch("reopen");
