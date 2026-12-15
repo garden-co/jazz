@@ -71,6 +71,8 @@ pub use spaces::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use spaces::{epoch_deliveries_query, successor_probe};
+#[cfg(any(test, feature = "testing"))]
+pub use state::{ChainReadCounts, ServerView};
 pub use state::{MAX_REPORTS, MemberDelivery, Report};
 pub use store::{MemoryStore, PrivateStore, StoreError, Stored};
 pub use waiting::REMOTE_WAIT_LIMIT;

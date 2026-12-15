@@ -75,6 +75,12 @@ export class EncryptionError extends Error {
     | "secret-format-mismatch"
     /** A rotation before a write ran past the write's deadline before it was published. */
     | "rotation-timed-out"
+    /**
+     * The server showed a key history of the space that does not start with
+     * the one this device verified (reported as `chain-fork`): that space
+     * only is refused.
+     */
+    | "chain-fork"
     | (string & Record<never, never>);
   declare readonly stage?: "account-reset";
   declare readonly outcome?: "refused" | "unknown";
@@ -158,6 +164,21 @@ export type EncryptionReport =
    * the next delivery pass tries again unless the server refused.
    */
   | { type: "compaction-failed"; space: ReportSpace; reason: string }
+  /**
+   * The server showed this device a key chain for `space` that does not
+   * start with the one it verified before: at `depth` it verified
+   * `heldEpochId` and was shown `shownEpochId`. The device keeps the chain
+   * it verified and refuses the space's key reads until the server shows
+   * that chain again; only wiping the device's encryption state adopts
+   * another. Told once per space, depth and shown version.
+   */
+  | {
+      type: "chain-fork";
+      space: ReportSpace;
+      depth: number;
+      heldEpochId: string;
+      shownEpochId: string;
+    }
   /**
    * Two devices edited encrypted text column `column` of row `id` at once,
    * and merging the edits went past the merge budget, so the later write
