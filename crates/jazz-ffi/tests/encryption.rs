@@ -1154,13 +1154,16 @@ async fn key_refusal_on_transaction_write_and_edit() {
             )
         };
         // Before a root has been attempted, the original NotObserved edit
-        // error is reported as a missing row.
-        assert_eq!(
-            edit().unwrap_err(),
-            JazzError::Refused {
-                reason: format!("configuration: no tasks row {task}"),
-            }
-        );
+        // error is reported as a missing row, with its reason.
+        match edit().unwrap_err() {
+            JazzError::Refused { reason } => assert!(
+                reason.starts_with(&format!(
+                    "configuration: no tasks row {task} (NotObserved: key-pending: space "
+                )) && reason.ends_with(&format!("/{project} has no held key)")),
+                "{reason}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
 
         let space = alice
             .encryption_call(
