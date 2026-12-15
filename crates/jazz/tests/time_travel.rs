@@ -4183,13 +4183,14 @@ fn a_transactions_gather_reads_its_snapshot_and_its_own_writes() {
     for through_worker in [false, true] {
         for edges in [false, true] {
             let nothing = |_: &jazz::db::TxRef<'_>| {};
-            let cases: Vec<(
-                &str,
-                &str,
+            type Case = (
+                &'static str,
+                &'static str,
                 Box<dyn Fn(&World)>,
                 Result<Vec<String>, ErrorCode>,
                 bool,
-            )> = vec![
+            );
+            let cases: Vec<Case> = vec![
                 ("nothing since", "leaf", Box::new(|_| {}), both(), true),
                 (
                     "an unrelated team since",
