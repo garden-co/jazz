@@ -951,7 +951,8 @@ fn local_first_proof_expiring(seed: u8, app: &str, seconds: u64) -> (String, Str
     (token, author)
 }
 
-/// A backend admits each device account a request names (`forReqUser`), so
+/// A backend admits each device account a request names
+/// (`sessionFor(request, { deviceAccounts: true })`), so
 /// its admissions must not pile up: an admission drops the ones whose proof
 /// has expired. Reads the admission count through a testing-only accessor,
 /// since an expired admission is otherwise indistinguishable from a dropped

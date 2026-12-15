@@ -7,6 +7,7 @@ import { acceptDeviceAccounts, createJazz, sqlite } from "jazz-tools/backend";
 import { testApp } from "jazz-tools/testing";
 
 let jazz;
+let db;
 let server;
 let app;
 const sockets = new Set();
@@ -20,6 +21,9 @@ const commands = {
       store: sqlite({ path: store }),
       authenticate: acceptDeviceAccounts,
     }).ready();
+    // The candidate reads through a backend client (it has no `jazz.db`);
+    // a released backend before createClient still has `jazz.db`.
+    db = typeof jazz.createClient === "function" ? (await jazz.createClient()).db : jazz.db;
     server = createServer((req, res) =>
       jazz.nodeHandler(req, res, () => {
         res.statusCode = 404;
@@ -42,7 +46,7 @@ const commands = {
   },
   /** The room's live key deliveries, as a count per key version. */
   async deliveries({ room }) {
-    const rows = await jazz.db.all(app.__e2ee_space_deliveries.where({ identifier: room }));
+    const rows = await db.all(app.__e2ee_space_deliveries.where({ identifier: room }));
     const counts = {};
     for (const row of rows) counts[row.keyEpochId] = (counts[row.keyEpochId] ?? 0) + 1;
     return counts;

@@ -1,12 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  files,
-  connectedBlobStore,
-  resolveVercelBlob,
-  resolveVercelS3,
-  s3,
-  vercelBlob,
-} from "./blobs.js";
+import { files, s3, vercelBlob } from "./blobs.js";
+import { connectedBlobStore, resolveVercelBlob, resolveVercelS3 } from "../vercel/blobs.js";
 import { environmentOf, prepareSandboxBlobs } from "./vercel-store.js";
 import { vercel } from "./vercel-provider.js";
 

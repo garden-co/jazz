@@ -5,7 +5,9 @@ export {
   type BackendClientCloseOptions,
   type BackendClientSession,
   type JazzClientConfig,
+  type HostedClientConfig,
   type JazzClient,
+  type UserContext,
 } from "./create-jazz-session.js";
 export {
   type BackendQuerySchemaSource,
@@ -34,7 +36,6 @@ export {
   type JazzUser,
   type DeviceAccountsAnswer,
   type DeviceAccountsOption,
-  type ForUserOptions,
   type HistoryTruncation,
   type RowErasure,
   acceptDeviceAccounts,
@@ -47,25 +48,9 @@ export {
   type DeviceAccountKeyCounts,
   type EncryptionKeyCounts,
 } from "./create-jazz.js";
-export { rivet } from "./rivet-provider.js";
-export { durableObjects } from "./durable-objects-provider.js";
 export { memory, sqlite } from "./native-provider.js";
 export { remote, type BackendCredential } from "./remote-provider.js";
-export { vercel } from "./vercel-provider.js";
-export {
-  perBranch,
-  type VercelNamespace,
-  type VercelNamespaceContext,
-  type VercelStoreOptions,
-} from "./vercel-store.js";
-export {
-  files,
-  s3,
-  vercelBlob,
-  type BlobStore,
-  type S3BlobStore,
-  type VercelBlobStore,
-} from "./blobs.js";
+export { files, s3, type BlobStore, type S3BlobStore } from "./blobs.js";
 export type {
   JazzProvider,
   JazzWebSocketUpgrade,
