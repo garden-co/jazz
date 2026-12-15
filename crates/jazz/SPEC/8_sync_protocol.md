@@ -810,6 +810,9 @@ current connection's `Settled`. A node with no upstream settles locally
   `_jazz_withheld` marker that its reads of current rows skip; an older
   image keeps the marker, and an image at or after `at`, or an `AccessLost`,
   lifts it. A relay that holds such a marker passes it on to its sessions.
+  A store whose marker table predates `at` gains the column with its first
+  positioned marker, never on open; its earlier markers have no position
+  (`dev/proofs/withheld-marker-position-storage-compatibility.md`).
   A replica without the feature gets no current image either, and takes the
   newest listed version for the row's current state.
 - History is never changed, so no image is ever replaced at the same seq,
