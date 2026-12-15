@@ -414,13 +414,12 @@ returns `null` when signed out or missing a Jazz account).
 - `await client.forUser({ userId, claims })` returns a user-scoped database for a user your
   own code has already verified (an OAuth or MCP token, a signed webhook). It doesn't call
   `authenticate`; see [Act for a user you verified yourself](/docs/setup/deployment/own-server#act-for-a-user-you-verified-yourself).
-- `await client.forUser({ accountId })` acts for an existing account, including a device account,
-  using the [impersonation identity](/docs/setup/deployment/own-server#act-for-an-account-by-id).
-  Your backend must verify the caller's grant first.
+- For a device account, pass the session from `jazz.sessionFor(request, { deviceAccounts: true })`
+  after checking for `null`. This preserves the device identity and auth mode.
 
 An external user gets a Jazz account from a client sign-in, a guest link or
 `jazz.createAccountFor(userId)`. If the account is missing, `sessionFor` returns `null`.
-Explicit user or account ID lookups throw `NoJazzAccountError` (`code: "no_account"`).
+Explicit user ID lookups throw `NoJazzAccountError` (`code: "no_account"`).
 See [Users without an account](/docs/setup/deployment/own-server#users-without-an-account).
 
 See [Backend Client](/docs/setup/backend-client) for background jobs and other machines.

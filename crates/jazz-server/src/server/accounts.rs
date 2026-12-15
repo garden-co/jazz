@@ -21,10 +21,6 @@ enum Request {
         AccountCommand,
         oneshot::Sender<Result<AccountCommandResult, RegistryError>>,
     ),
-    ResolveForBackend(
-        Principal,
-        oneshot::Sender<Result<Assignment, RegistryError>>,
-    ),
     Login(
         Principal,
         oneshot::Sender<Result<Assignment, RegistryError>>,
@@ -153,10 +149,6 @@ impl AccountRegistryOwner {
                                 notify.send_modify(|revision| *revision = revision.wrapping_add(1));
                             }
                             let _ = response.send(result.map(|result| result.assignment));
-                        }
-                        Request::ResolveForBackend(principal, response) => {
-                            // A lookup never mutates: nothing to announce.
-                            let _ = response.send(registry.resolve_for_backend(&principal));
                         }
                         Request::Login(principal, response) => {
                             // A lookup never mutates: nothing to announce.
@@ -401,17 +393,6 @@ impl AccountRegistryOwner {
     ) -> Result<EncryptionKeyCounts, RegistryError> {
         self.ask(|reply| Request::EncryptionKeyCounts(app_id, environment, reply))
             .await
-    }
-
-    pub(crate) async fn resolve_for_backend(
-        &self,
-        principal: Principal,
-    ) -> Result<Assignment, RegistryError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(Request::ResolveForBackend(principal, reply))
-            .map_err(|_| unavailable())?;
-        response.await.map_err(|_| unavailable())?
     }
 
     pub(crate) async fn login(&self, principal: Principal) -> Result<Assignment, RegistryError> {

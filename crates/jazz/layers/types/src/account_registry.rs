@@ -18,16 +18,10 @@ pub struct Principal {
     pub subject: String,
 }
 
-/// Backend-only row attribution. Never a login or a linkable identity.
-pub const IMPERSONATION_ISSUER: &str = "jazz:impersonation";
-
 impl Principal {
     /// Check the principal names a valid identity; `allow_device_accounts`
     /// admits device-account principals (a UUID subject).
     pub fn validate(&self, allow_device_accounts: bool) -> Result<(), AccountError> {
-        if self.issuer == IMPERSONATION_ISSUER {
-            return Err(AccountError::InvalidPrincipal);
-        }
         if allow_device_accounts && self.issuer == crate::identity::DEVICE_ACCOUNT_ISSUER {
             if uuid::Uuid::parse_str(&self.subject).is_ok() {
                 return Ok(());

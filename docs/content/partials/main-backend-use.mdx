@@ -84,9 +84,8 @@ stamped as that user, and `session.user` names their account, so the rows it wri
 it. Your permissions are not checked there, so check yourself that the user may do what the route
 does.
 
-If you verified an external user ID or an account grant yourself, use
-`await client.withAttribution({ userId })` or `await client.withAttribution({ accountId })`.
-Both keep backend authority. See [authorship options](/docs/setup/backend-client#recording-authorship-with-backend-authority).
+If you verified an external user ID yourself, use `await client.withAttribution({ userId })`
+to record that user as the author. See [authorship options](/docs/setup/backend-client#recording-authorship-with-backend-authority).
 
 ### Act for a user you verified yourself
 
@@ -119,17 +118,6 @@ export async function POST(request: Request) {
 - An explicit lookup throws `NoJazzAccountError` if the user has no account yet.
 - For a device login, use `jazz.sessionFor(request, { deviceAccounts: true })` with the device's proof.
 - A [trusted remote client](/docs/setup/backend-client#act-for-a-user) accepts the same inputs.
-
-### Act for an account by ID
-
-If the verified grant above holds a Jazz account ID, use `await client.forUser({ accountId: grant.accountId })`.
-This also works for a device account after the device disconnects. Verify the grant on each
-request and take the ID from the grant. Knowing an account ID alone proves nothing.
-
-Permissions see the account as `session.user` and empty claims. The identity on the session
-and on writes is `{ issuer: "jazz:impersonation", subject: grant.accountId }`.
-An unknown account throws `NoJazzAccountError`. A trusted remote backend can use
-[`client.forUser({ accountId })`](/docs/setup/backend-client#acting-for-a-jazz-account) the same way.
 
 ### Users without an account
 

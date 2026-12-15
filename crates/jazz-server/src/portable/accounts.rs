@@ -995,8 +995,8 @@ pub const LINK_TTL_SECONDS: u64 = 300;
 /// `login-or-register` and `link` (`to`) name an external identity: the
 /// backend's own auth verified it, so it must be one a session can be.
 pub fn require_external_identity(identity: &Principal) -> Result<(), RouteFailure> {
-    identity
-        .validate(false)
+    jazz::ids::AuthorSubject::authenticated(&identity.issuer, &identity.subject)
+        .map(|_| ())
         .map_err(|_| refuse(400, "invalid_external_identity"))
 }
 
@@ -1069,39 +1069,13 @@ pub fn assignment_of(result: AccountCommandResult) -> Assignment {
     assignment
 }
 
-/// Only the authenticated backend's resolve route may request impersonation.
-/// Check the indexed account assignment without granting login or management
-/// rights to this synthetic identity. Revocations apply to individual logins.
-pub(crate) async fn resolve_for_backend(
-    storage: &Storage<impl SqlConnection + Send>,
-    principal: &Principal,
-) -> Result<Assignment, RegistryError> {
-    if principal.issuer != account_registry::IMPERSONATION_ISSUER {
-        return login(storage, principal).await;
-    }
-    let id = Uuid::parse_str(&principal.subject).map_err(|_| AccountError::NotAssigned)?;
-    let account = AccountId(id);
-    if id.is_nil()
-        || id.to_string() != principal.subject
-        || !Sql(storage).account_assigned(account).await?
-    {
-        return Err(AccountError::NotAssigned.into());
-    }
-    Ok(Assignment {
-        account,
-        active: true,
-        manage_identities: false,
-        generation: 0,
-    })
-}
-
 /// `resolve`: read-only administrative lookup; service authority can resolve
 /// an assignment but cannot create or link one.
 pub async fn resolve(
     storage: &Storage<impl SqlConnection + Send>,
     request: IdentityRequest,
 ) -> Result<AccountResponse, RouteFailure> {
-    let assignment = resolve_for_backend(storage, &request.identity)
+    let assignment = login(storage, &request.identity)
         .await
         .map_err(registry_failure)?;
     Ok(AccountResponse::new(request.identity, assignment))
@@ -1757,46 +1731,6 @@ mod tests {
             "durable object emulation",
             open_registry(Storage::managed_emulation_in_memory().unwrap()),
         );
-    }
-
-    /// Alice's backend can resolve her account for impersonation. Exercise
-    /// the registry routes directly because a client cannot attempt to register
-    /// the reserved issuer or inspect whether the lookup created a login.
-    #[test]
-    fn impersonation_resolves_an_account_without_creating_a_login() {
-        fn check(storage: Storage<impl SqlConnection + Send>) {
-            let mut fresh = ids();
-            let acting = Principal {
-                issuer: account_registry::IMPERSONATION_ISSUER.into(),
-                subject: Uuid::from_u128(1).to_string(),
-            };
-            let mut ask = |route: &str, who: &Principal| {
-                post(
-                    &storage,
-                    route,
-                    serde_json::json!({"identity": who}),
-                    &mut fresh,
-                    0,
-                )
-            };
-            assert_eq!(
-                ask("resolve", &acting).0,
-                text(404, "identity_not_assigned")
-            );
-            let alice = ask("login-or-register", &principal("alice")).0;
-            let (resolved, effects) = ask("resolve", &acting);
-            assert_eq!(account_of(&resolved), account_of(&alice));
-            assert!(!effects.assignments_changed);
-            assert_eq!(ask("login-or-register", &acting).0.status, 400);
-            assert!(matches!(
-                jazz::db::block_on(login(&storage, &acting)),
-                Err(RegistryError::Decision(AccountError::NotAssigned))
-            ));
-        }
-        check(open_registry(Storage::open_in_memory().unwrap()));
-        check(open_registry(
-            Storage::managed_emulation_in_memory().unwrap(),
-        ));
     }
 
     /// The backend links bob to alice's account with a nonce: bob resolves

@@ -263,7 +263,7 @@ pub(super) async fn resolve_for_admin(
     )
     .await?;
     let assignment = owner(&state)?
-        .resolve_for_backend(request.identity.clone())
+        .login(request.identity.clone())
         .await
         .map_err(failure)?;
     Ok(response(request.identity, assignment))

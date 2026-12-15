@@ -18,7 +18,7 @@ const db = client.db; // replaces jazz.db
 
 **Migrate user and request operations**
 
-Trusted clients accept `{ userId, claims? }`, `{ accountId }` or a verified `PublicSession` as a single `UserContext`. Both methods return `Promise<Db>` and record the user as the author. `forUser` applies the user's permissions. `withAttribution` keeps backend permissions.
+Trusted clients accept `{ userId, claims? }` or a verified `PublicSession` as a single `UserContext`. Both methods return `Promise<Db>` and record the user as the author. `forUser` applies the user's permissions. `withAttribution` keeps backend permissions.
 
 | Before                                                                     | After                                            |
 | -------------------------------------------------------------------------- | ------------------------------------------------ |
@@ -33,10 +33,6 @@ For request-based calls, resolve the session first with `await jazz.sessionFor(r
 - Handle `null` for signed-out callers and users without a Jazz account.
 - Pass the original session within the same app and process to preserve the login and claims.
 - To accept device account bearer tokens as `forReqUser` did, use `jazz.sessionFor(request, { deviceAccounts: true })`.
-
-**New account ID support**
-
-After verifying a grant for an existing account, including a device account, pass `{ accountId }` to either method. Jazz uses empty claims and records `{ issuer: "jazz:impersonation", subject: accountId }` as the author's identity. Upgrade the core and main backend before using this remotely.
 
 **Update provider imports**
 

@@ -90,7 +90,7 @@ import {
   backendClientVerifier,
   type BackendClientTrust,
 } from "./backend-clients.js";
-import { BACKEND_USER_ISSUER, IMPERSONATION_ISSUER } from "./backend-issuer.js";
+import { BACKEND_USER_ISSUER } from "./backend-issuer.js";
 import {
   createInspector,
   inspectorSettings,
@@ -1543,7 +1543,6 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     backendSecret: core.backendSecret,
     bundle: () => pin,
     userSession,
-    accountSession: impersonate,
     opening: reachingCore,
     link(client) {
       linked.set(client, onBackendServerDemand(client, tellDemand));
@@ -2152,16 +2151,9 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   async function existingAccountOf(userId: string): Promise<string | null> {
     const cached = accounts.get(userId);
     if (cached && cached.until > Date.now()) return cached.account;
-    const account = await resolveIdentity(identity(userId));
-    return account === null ? null : remember(userId, account);
-  }
-
-  async function resolveIdentity(principal: {
-    issuer: string;
-    subject: string;
-  }): Promise<string | null> {
     try {
-      return (await adminAccounts("resolve", { identity: principal })).account;
+      const { account } = await adminAccounts("resolve", { identity: identity(userId) });
+      return remember(userId, account);
     } catch (error) {
       // Only the core's own "no account for this identity" answer: any other
       // 404 (an unknown app, a missing route) is a server error, not a user
@@ -2170,21 +2162,6 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (status === 404 && code === "identity_not_assigned") return null;
       throw error;
     }
-  }
-
-  async function impersonate(accountId: string, caller: string): Promise<Session> {
-    if (typeof accountId !== "string" || !accountId)
-      throw new Error(`${caller}: pass a Jazz account id`);
-    const account = await resolveIdentity({ issuer: IMPERSONATION_ISSUER, subject: accountId });
-    if (account === null) throw new NoJazzAccountError(accountId, caller, "account");
-    if (account !== accountId) throw new Error(`${caller}: the core returned a different account`);
-    return {
-      account_id: account,
-      issuer: IMPERSONATION_ISSUER,
-      user_id: account,
-      claims: {},
-      authMode: "external",
-    };
   }
 
   /** The user's account, created if they have none (a sign-in, or `createAccountFor`). */
@@ -3713,37 +3690,29 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return new Response("not a trusted backend client", { status: 401 });
     }
     if (request.method !== "POST") return new Response(null, { status: 405 });
-    let userId: unknown, accountId: unknown;
+    let userId: unknown;
     try {
-      ({ userId, accountId } = (await request.json()) as { userId?: unknown; accountId?: unknown });
+      ({ userId } = (await request.json()) as { userId?: unknown });
     } catch {
       return new Response("expected a JSON body", { status: 400 });
     }
-    const noStore = { "Cache-Control": "no-store" };
+    if (typeof userId !== "string" || userId === "") {
+      return new Response("userId must be a non-empty string", { status: 400 });
+    }
+    let account: string | null;
     try {
-      let session: Session;
-      if (accountId !== undefined) {
-        if (userId !== undefined || typeof accountId !== "string" || !accountId)
-          return new Response("expected only a non-empty accountId", { status: 400 });
-        session = await impersonate(accountId, "forUser");
-      } else {
-        if (typeof userId !== "string" || !userId)
-          return new Response("userId must be a non-empty string", { status: 400 });
-        session = await userSession({ userId }, "forUser");
-      }
-      return Response.json(
-        { account: session.account_id, issuer: session.issuer },
-        { headers: noStore },
-      );
+      account = await existingAccountOf(userId);
     } catch (error) {
-      if (error instanceof NoJazzAccountError)
-        return Response.json({ code: "no_account" }, { status: 404, headers: noStore });
       // The core refuses this identity (it was revoked): say so, as
       // `backendUser` does, rather than fail as a server error.
       if ((error as { status?: number }).status === 403)
         return Response.json({ code: "identity_not_authorized" }, { status: 403 });
       throw error;
     }
+    const noStore = { "Cache-Control": "no-store" };
+    if (account === null)
+      return Response.json({ code: "no_account" }, { status: 404, headers: noStore });
+    return Response.json({ account, issuer }, { headers: noStore });
   }
 
   /**

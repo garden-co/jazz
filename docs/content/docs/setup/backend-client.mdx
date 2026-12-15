@@ -285,25 +285,6 @@ to `await client.forUser(session)` to preserve the login and claims.
   acts as its user. In your main backend itself, pass `forUser` the session `jazz.sessionFor(request)` names.
   For a user your code already verified, use `client.forUser({ userId, claims })`.
 
-### Acting for a Jazz account
-
-If your app issues its own access tokens, it can store the Jazz account ID with each grant.
-After verifying the token and checking that the grant is still valid, use the stored ID to
-act for the account. This also works for device accounts while the device is offline.
-
-```ts
-const db = await client.forUser({ accountId: grant.accountId });
-```
-
-The same call works on a client of the main backend in process. Remote clients need
-`as: "backend"` and the same permissions bundle as for `forUser`. Never take the account ID
-directly from an untrusted request.
-
-Permissions see the account ID as `session.user` and empty claims. Both `session.identity`
-and row authorship use `{ issuer: "jazz:impersonation", subject: accountId }`. This leaves
-the account's linked logins unchanged. Revoking a login does not revoke your app's grant.
-An unknown account throws `NoJazzAccountError`.
-
 ### Recording authorship with backend authority
 
 A trusted TypeScript client can write on someone's behalf even when that person's permissions
@@ -312,17 +293,18 @@ record based on what you verified. Both methods take a single `UserContext` and 
 `Promise<Db>`. For an external user, you can include `claims` alongside `userId`. Claims
 default to `{}` and affect permission checks only with `forUser`.
 
-| Verified input   | Database with user permissions        | Database with backend authority               |
-| ---------------- | ------------------------------------- | --------------------------------------------- |
-| External user ID | `await client.forUser({ userId })`    | `await client.withAttribution({ userId })`    |
-| Jazz account ID  | `await client.forUser({ accountId })` | `await client.withAttribution({ accountId })` |
-| Request session  | `await client.forUser(session)`       | `await client.withAttribution(session)`       |
+| Verified input   | Database with user permissions     | Database with backend authority            |
+| ---------------- | ---------------------------------- | ------------------------------------------ |
+| External user ID | `await client.forUser({ userId })` | `await client.withAttribution({ userId })` |
+| Request session  | `await client.forUser(session)`    | `await client.withAttribution(session)`    |
 
-An account ID records the impersonation identity. A request session preserves the exact login,
-including a device identity. Obtain it with `await jazz.sessionFor(request, { deviceAccounts: true })`
-and handle `null` before passing it to a client. The returned `PublicSession` exposes the account ID as `user`, the login as `identity`, and the request’s `claims` and `authMode`. Either client can use the original session in
-the same process and app. A copy sent over JSON cannot prove who made the request. A separate
-service should verify its own grant and use the corresponding user or account ID.
+For a device account, use `await jazz.sessionFor(request, { deviceAccounts: true })` and handle
+`null` before passing the session to either method. The original `PublicSession` preserves the
+account (`user`), exact login (`identity`), `claims` and `authMode`.
+
+Local and remote clients can use that session within the same app and process. A separate service
+must verify its own grant and supply the external `userId` your `authenticate` would return.
+Neither a JSON copy of the session nor a Jazz account ID is enough.
 
 ## Machines without an OIDC token
 

@@ -456,9 +456,6 @@ describe("trusted backend clients", () => {
       await expect(client.withAttribution({ userId: "unknown" })).rejects.toMatchObject({
         code: "no_account",
       });
-      await expect(client.withAttribution({ accountId: randomUUID() })).rejects.toMatchObject({
-        code: "no_account",
-      });
       for (const writer of [
         await client.withAttribution(alice!),
         await client.withAttribution({ userId: "alice" }),
@@ -516,9 +513,6 @@ describe("trusted backend clients", () => {
     await expect(lax.withAttribution({ userId: "alice" })).rejects.toMatchObject({
       code: "bundle_mismatch",
     });
-    await expect(lax.forUser({ accountId: randomUUID() })).rejects.toMatchObject({
-      code: "bundle_mismatch",
-    });
     // The client itself still syncs with backend authority.
     await expect(lax.db.all(app.todos)).resolves.toBeDefined();
   });
@@ -569,14 +563,12 @@ describe("trusted backend clients", () => {
     });
     cleanups.push(() => remote.close());
     for (const actor of [local, remote]) {
-      await expect(actor.forUser({ accountId: randomUUID() })).rejects.toMatchObject({
-        code: "no_account",
-      });
-      await expect(actor.forUser({ accountId: other })).resolves.toBeDefined();
-      for (const attributed of [
-        await actor.forUser(deviceSession!),
-        await actor.withAttribution(deviceSession!),
-      ]) {
+      // @ts-expect-error An account ID alone is not a verified device session.
+      await expect(actor.forUser({ accountId: account })).rejects.toThrow(/expected/);
+      // @ts-expect-error Attribution also requires the verified device session.
+      await expect(actor.withAttribution({ accountId: account })).rejects.toThrow(/expected/);
+      const db = await actor.forUser(deviceSession!);
+      for (const attributed of [db, await actor.withAttribution(deviceSession!)]) {
         const deviceRow = await attributed
           .insert(app.todos, { title: "verified", owner: account })
           .wait({ tier: "global" });
@@ -585,27 +577,9 @@ describe("trusted backend clients", () => {
         );
         expect(written?.$createdBy).toEqual({ account, identity: deviceIdentity });
       }
-      const writer = await actor.withAttribution({ accountId: account });
-      const onBehalf = await writer
-        .insert(app.todos, { title: "delegated", owner: other })
-        .wait({ tier: "global" });
-      const [stamp] = await local.db.all(app.todos.where({ id: onBehalf.id }).select("$createdBy"));
-      expect(stamp?.$createdBy).toEqual({
-        account,
-        identity: { issuer: "jazz:impersonation", subject: account },
-      });
-      const db = await actor.forUser({ accountId: account });
       const visible = await db.all(app.todos);
       expect(visible.map((row) => row.title)).toContain("device");
       expect(visible.map((row) => row.title)).not.toContain("private");
-      const row = await db
-        .insert(app.todos, { title: "delegated", owner: account })
-        .wait({ tier: "global" });
-      const [written] = await local.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
-      expect(written?.$createdBy).toEqual({
-        account,
-        identity: { issuer: "jazz:impersonation", subject: account },
-      });
       await expect(
         db.insert(app.todos, { title: "denied", owner: other }).wait({ tier: "global" }),
       ).rejects.toThrow();
@@ -671,7 +645,12 @@ describe("trusted backend clients", () => {
     const ops = { authorization: `Bearer ${await sign({ sub: "ops" })}` };
     const url = `${origin}/jazz/apps/${appId}/backend/user-session`;
     expect((await fetch(url, { headers: ops })).status).toBe(405);
-    for (const body of ["not json", JSON.stringify({}), JSON.stringify({ userId: "" })]) {
+    for (const body of [
+      "not json",
+      JSON.stringify({}),
+      JSON.stringify({ userId: "" }),
+      JSON.stringify({ accountId: await jazz.createAccountFor("alice") }),
+    ]) {
       expect((await fetch(url, { method: "POST", headers: ops, body })).status).toBe(400);
     }
     // A scoped machine, a browser with the app's own session, and no one.
@@ -691,22 +670,7 @@ describe("trusted backend clients", () => {
       credential: () => sign({ sub: "worker" }),
     });
     cleanups.push(() => worker.close());
-    await expect(worker.getSnapshot().client!.forUser({ accountId: randomUUID() })).rejects.toThrow(
-      /only on a trusted backend client/,
-    );
-    expect(
-      (
-        await fetch(url, {
-          method: "POST",
-          headers: { authorization: `Bearer ${await sign({ sub: "worker" })}` },
-          body: JSON.stringify({ accountId: await jazz.createAccountFor("alice") }),
-        })
-      ).status,
-    ).toBe(401);
     await expect(worker.withAttribution({ userId: "alice" })).rejects.toThrow(
-      /only on a trusted backend client/,
-    );
-    await expect(worker.withAttribution({ accountId: randomUUID() })).rejects.toThrow(
       /only on a trusted backend client/,
     );
     await expect(worker.getSnapshot().client!.forUser({ userId: "alice" })).rejects.toThrow(

@@ -17,8 +17,6 @@ export interface JazzClientHost {
   bundle(): string | undefined;
   /** `userId`'s session, on the account they already have (throws `NoJazzAccountError`). */
   userSession(user: JazzUser, caller: string): Promise<Session>;
-  /** Resolve a verified grant to an existing account, with impersonation attribution. */
-  accountSession(accountId: string, caller: string): Promise<Session>;
   /** Run `work`, which must reach the core at once (a client opening). */
   opening<T>(work: () => Promise<T>): Promise<T>;
   /** Count `client`'s app work in what the Jazz needs of its core; returns the unlink. */
@@ -46,7 +44,7 @@ export function sessionOfRequest(
       : undefined;
   if (!found) {
     throw new Error(
-      `${caller}: pass a session jazz.sessionFor(request) returned, { userId, claims? }, or { accountId }`,
+      `${caller}: pass a session jazz.sessionFor(request) returned or { userId, claims? }`,
     );
   }
   if (found.appId !== appId)

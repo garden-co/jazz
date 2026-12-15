@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { testApp } from "../testing/index.js";
 import { createJazz, memory } from "./index.js";
 
-// `client.forUser({ userId, claims })` on the main backend (#5500): the db
+// `client.forUser({ userId, claims })` on the main backend: the db
 // `client.forUser(session)` gives for a request of the user's, for a backend that verified
 // the user itself (an OAuth or MCP token it can revoke) and has no request.
 // `authenticate` is never asked: the caller vouches for the user and the

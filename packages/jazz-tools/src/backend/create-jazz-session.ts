@@ -42,7 +42,6 @@ import { JazzClient as RuntimeClient } from "../runtime/client.js";
 import { resolveClientInternalSessionSync } from "../runtime/client-session.js";
 import type { AppContext, PublicSession, Session } from "../runtime/context.js";
 import type { Db } from "../runtime/db.js";
-import { IMPERSONATION_ISSUER } from "./backend-issuer.js";
 import { NoJazzAccountError } from "./no-account-error.js";
 import type { JazzUser } from "./create-jazz.js";
 import { sessionOfRequest, type JazzClientHost } from "./jazz-client-host.js";
@@ -135,11 +134,9 @@ type OpenJazzSessionConfig = Omit<JazzClientConfig, "initial" | "permissions"> &
 /**
  * Pass the original session from jazz.sessionFor(request) to preserve the
  * verified login and claims, including a device login. A trusted backend
- * can also supply an external user ID with its own claims (default {}) or
- * an existing Jazz account ID. Account IDs use the jazz:impersonation
- * identity with the account ID as subject and empty claims.
+ * can also supply an external user ID with its own claims (default {}).
  */
-export type UserContext = PublicSession | JazzUser | { accountId: string };
+export type UserContext = PublicSession | JazzUser;
 
 export interface JazzClient extends SharedJazzClient {
   flush(): void;
@@ -926,27 +923,19 @@ export async function openJazzSession(
         checkScope(method);
         if (!target || typeof target !== "object" || "identity" in target)
           return sessionOfRequest(target, method, config.host?.appId ?? servedAppId);
-        const byAccount = "accountId" in target;
-        const keys = Object.keys(target);
         if (
-          byAccount
-            ? !Object.hasOwn(target, "accountId") || keys.length !== 1
-            : !Object.hasOwn(target, "userId") ||
-              keys.some((key) => key !== "userId" && key !== "claims")
+          !Object.hasOwn(target, "userId") ||
+          Object.keys(target).some((key) => key !== "userId" && key !== "claims")
         )
-          throw new TypeError(`${method}: expected { userId, claims? } or { accountId }`);
-        const id = byAccount ? target.accountId : target.userId;
+          throw new TypeError(`${method}: expected { userId, claims? }`);
+        const id = target.userId;
         if (typeof id !== "string" || !id)
           throw new Error(
-            byAccount
-              ? `${method}: pass a Jazz account id`
-              : `${method}: pass the user's id, as the main backend's authenticate names it`,
+            `${method}: pass the user's id, as the main backend's authenticate names it`,
           );
-        const copied = byAccount ? {} : copyUserClaims(target.claims, method);
+        const copied = copyUserClaims(target.claims, method);
         if (config.host) {
-          const session = await (byAccount
-            ? config.host.accountSession(id, method)
-            : config.host.userSession({ userId: id, claims: copied }, method));
+          const session = await config.host.userSession({ userId: id, claims: copied }, method);
           checkScope(method);
           return session;
         }
@@ -954,14 +943,13 @@ export async function openJazzSession(
         const response = await transport.fetch(userSessionUrl, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(byAccount ? { accountId: id } : { userId: id }),
+          body: JSON.stringify({ userId: id }),
         });
         if (response.status === 404) {
           const body = (await response.json().catch(() => null)) as {
             code?: unknown;
           } | null;
-          if (body?.code === "no_account")
-            throw new NoJazzAccountError(id, method, byAccount ? "account" : "user");
+          if (body?.code === "no_account") throw new NoJazzAccountError(id, method);
         }
         if (!response.ok) {
           const reason =
@@ -977,8 +965,6 @@ export async function openJazzSession(
         };
         if (typeof account !== "string" || typeof issuer !== "string")
           throw new Error(`${method}: the main backend's answer names no account`);
-        if (byAccount && (issuer !== IMPERSONATION_ISSUER || account !== id))
-          throw new Error(`${method}: unexpected account or issuer from the main backend`);
         checkScope(method);
         return { account_id: account, issuer, user_id: id, claims: copied, authMode: "external" };
       };

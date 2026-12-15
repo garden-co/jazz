@@ -303,7 +303,7 @@ requests. `await client.withAttribution(session)` retains backend permissions wi
 that user's authorship. A trusted remote client can use the same original
 request session in the process that verified it. The app ID returned on
 backend admission must match the session's app. A separate process can
-resolve an external user ID or an account ID for attribution through the
+resolve an external user ID for attribution through the
 same trusted lookup as `forUser`. Raw session objects and
 arbitrary issuer/subject arguments are not public impersonation capabilities.
 
