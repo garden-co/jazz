@@ -13,12 +13,15 @@ use std::collections::BTreeMap;
 use duplex_transport::duplex;
 use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{JoinCorrelation, Query, col, eq, lit};
+use jazz::query::{JoinCorrelation, Query, col, eq, lit, ne};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
-use common::{allow_all_policies, compile_schema, read_and_allow_all_writes, session_eq};
+use common::{
+    allow_all_policies, compile_schema, exists, outer_eq, read_and_allow_all_writes, session_eq,
+};
+use jazz::tools::PolicyExpr;
 
 const ME: [&str; 2] = ["identity", "subject"];
 
@@ -265,6 +268,321 @@ fn a_synced_join_counts_only_readable_joined_rows() {
     );
     pump(&server, &client);
     assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 2)]);
+}
+
+/// Team 3 of org 1, with user 1's membership, on `server`.
+fn team_three(server: &Db) {
+    seed(
+        server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    seed(
+        server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+}
+
+/// A team added under an org the client already holds brings its own
+/// support: a membership added under it later reaches the client, so the
+/// org stays when the team that first brought it is deleted.
+#[test]
+fn a_synced_join_follows_the_support_of_a_new_row() {
+    let server = server();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+
+    seed(
+        &server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    pump(&server, &client);
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&server, &query, ReadTier::LocalOnly),
+        [id(1, 1), id(1, 2)]
+    );
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::Remote), [id(1, 1)]);
+}
+
+/// The same when the new team arrives with its membership in one tick:
+/// the membership already exists when the team's support is followed.
+#[test]
+fn a_synced_join_ships_the_support_a_new_row_arrives_with() {
+    let server = server();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    team_three(&server);
+    // User 2's membership of team 3 is hidden from user 1.
+    seed(
+        &server,
+        "memberships",
+        id(3, 7),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(2)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "the new team's support ships as the reader may read it"
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// A team deleted before the opening and restored later supports its org
+/// again: the org stays when the team that brought it is deleted.
+#[test]
+fn a_synced_join_follows_the_support_of_a_restored_row() {
+    let server = server();
+    team_three(&server);
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+
+    block_on(server.restore("teams", id(2, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&server, &query, ReadTier::LocalOnly),
+        [id(1, 1), id(1, 2)]
+    );
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::Remote), [id(1, 1)]);
+}
+
+/// The schema above with read rules for orgs and teams, and a team owner.
+fn policy_schema(orgs: PolicyExpr, teams: PolicyExpr) -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("orgs")
+                    .column("name", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(orgs)),
+            )
+            .table(
+                TableSchemaBuilder::new("teams")
+                    .fk_column("org_id", "orgs")
+                    .column("kind", ColumnType::Text)
+                    .nullable_column("owner", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(teams)),
+            )
+            .table(
+                TableSchemaBuilder::new("memberships")
+                    .fk_column("team_id", "teams")
+                    .column("member", ColumnType::Text)
+                    .column("kind", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .build(),
+    )
+}
+
+/// A server and user 1's client over `schema`: org 1 with team 1, user 1's
+/// membership of it, and `owner` owning the team.
+fn policy_pair(schema: JazzSchema, owner: u8) -> (Db, Db) {
+    let open = |node: u8, author: AuthorSubject| {
+        let config = DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        );
+        if node == 0 {
+            block_on(Db::open_history_complete(config))
+        } else {
+            block_on(Db::open(config))
+        }
+        .unwrap()
+    };
+    let server = open(0, AuthorSubject::SYSTEM);
+    seed(&server, "orgs", id(1, 1), &[("name", text("org 1"))]);
+    seed(
+        &server,
+        "teams",
+        id(2, 1),
+        &[
+            ("org_id", Value::Uuid(id(1, 1).0)),
+            ("kind", text("eng")),
+            ("owner", member(owner)),
+        ],
+    );
+    seed(
+        &server,
+        "memberships",
+        id(3, 1),
+        &[
+            ("team_id", Value::Uuid(id(2, 1).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    let client = open(1, user(1));
+    let (client_side, server_side) = duplex();
+    let _ = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    (server, client)
+}
+
+/// A team that joins a held org while the reader may not read it, and
+/// becomes readable later, brings its support then: the org stays when the
+/// team that first brought it is deleted.
+#[test]
+fn a_synced_join_follows_the_support_of_a_row_once_it_is_readable() {
+    let (server, client) =
+        policy_pair(policy_schema(PolicyExpr::True, session_eq("owner", &ME)), 1);
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+
+    // Team 3 joins org 1 owned by user 2, with user 1's membership.
+    seed(
+        &server,
+        "teams",
+        id(2, 3),
+        &[
+            ("org_id", Value::Uuid(id(1, 1).0)),
+            ("kind", text("eng")),
+            ("owner", member(2)),
+        ],
+    );
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+    // User 1 takes team 3 over: it becomes readable to her.
+    block_on(server.update(
+        "teams",
+        id(2, 3),
+        BTreeMap::from([("owner".to_owned(), member(1))]),
+        Default::default(),
+    ))
+    .unwrap();
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&server, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// Two reads of orgs in one session, through the orgs' read rule (a team
+/// she is a member of): a team that joins org 1 has its support followed
+/// for each, so either may end and the other keeps the org.
+#[test]
+fn a_synced_policy_read_follows_a_new_row_for_each_subscription() {
+    for ended in 0..2 {
+        let (server, client) = policy_pair(
+            policy_schema(
+                exists("teams", vec![outer_eq("org_id", "id")]),
+                exists(
+                    "memberships",
+                    vec![outer_eq("team_id", "id"), session_eq("member", &ME)],
+                ),
+            ),
+            1,
+        );
+        let reads = [
+            Query::from("orgs"),
+            Query::from("orgs").filter(ne(col("name"), lit("none"))),
+        ];
+        let mut streams: Vec<_> = reads
+            .iter()
+            .map(|query| {
+                let prepared = client.prepare_query(query).unwrap();
+                Some(block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap())
+            })
+            .collect();
+        pump(&server, &client);
+        let kept = &reads[1 - ended];
+        assert_eq!(ids(&client, kept, ReadTier::LocalOnly), [id(1, 1)]);
+
+        // Her membership of team 3 first, then team 3 joins org 1.
+        seed(
+            &server,
+            "memberships",
+            id(3, 6),
+            &[
+                ("team_id", Value::Uuid(id(2, 3).0)),
+                ("member", member(1)),
+                ("kind", text("eng")),
+            ],
+        );
+        pump(&server, &client);
+        seed(
+            &server,
+            "teams",
+            id(2, 3),
+            &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+        );
+        pump(&server, &client);
+        streams[ended] = None;
+        pump(&server, &client);
+        block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+        pump(&server, &client);
+        assert_eq!(ids(&server, kept, ReadTier::LocalOnly), [id(1, 1)]);
+        assert_eq!(
+            ids(&client, kept, ReadTier::LocalOnly),
+            [id(1, 1)],
+            "read {} ended",
+            ended + 1
+        );
+        assert_eq!(
+            ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+            [id(3, 1), id(3, 6)],
+            "read {} ended: the membership that keeps org 1 readable",
+            ended + 1
+        );
+        drop(streams);
+    }
 }
 
 #[test]

@@ -4099,6 +4099,13 @@ struct Watches {
     /// The server-wide count of composite column sets by table, which
     /// these sets are counted in; `None` for a placeholder.
     composite_tables: Option<CompositeTables>,
+    /// Per owner, the nested support each correlation key it holds was
+    /// followed with: a written row that joins the correlation later has
+    /// its own support followed with it ([`Watches::share`]).
+    nested: HashMap<u64, HashMap<u64, Vec<Rc<Vec<Support>>>>>,
+    /// Per owner, the row watches whose support it followed: a held row
+    /// the reader could not read when it joined is followed once it can.
+    supported: HashMap<u64, HashSet<u64>>,
 }
 
 impl Drop for Watches {
@@ -4293,21 +4300,73 @@ impl Watches {
         (fresh, new)
     }
 
-    /// Hold `key` for every owner that holds one of `matched`.
-    fn share(&mut self, matched: &[u64], key: u64) {
+    /// Hold `key` for every owner that holds one of `matched`, and return
+    /// those whose support of row watch `key` is not followed yet.
+    fn share(&mut self, matched: &[u64], key: u64) -> Vec<u64> {
         let owners: Vec<u64> = self
             .by_owner
             .iter()
             .filter(|(_, keys)| matched.iter().any(|k| keys.contains(k)))
             .map(|(owner, _)| *owner)
             .collect();
-        for owner in owners {
+        for &owner in &owners {
             self.hold(owner, key);
         }
+        owners
+            .into_iter()
+            .filter(|owner| {
+                !self
+                    .supported
+                    .get(owner)
+                    .is_some_and(|rows| rows.contains(&key))
+            })
+            .collect()
+    }
+
+    /// Record that `owner` followed the support of row watch `key`.
+    fn supported(&mut self, owner: u64, key: u64) {
+        self.supported.entry(owner).or_default().insert(key);
+    }
+
+    /// Record that `owner` followed correlation `key` with `nested`.
+    fn follow_with(&mut self, owner: u64, key: u64, nested: &Rc<Vec<Support>>) {
+        let all = self
+            .nested
+            .entry(owner)
+            .or_default()
+            .entry(key)
+            .or_default();
+        if !all.iter().any(|known| Rc::ptr_eq(known, nested)) {
+            all.push(Rc::clone(nested));
+        }
+    }
+
+    /// The nested support `owner` followed the correlations in `keys`
+    /// with, of those it still holds.
+    fn nested_of(&self, owner: u64, keys: &[u64]) -> Vec<Rc<Vec<Support>>> {
+        let (Some(nested), Some(held)) = (self.nested.get(&owner), self.by_owner.get(&owner))
+        else {
+            return Vec::new();
+        };
+        let mut out: Vec<Rc<Vec<Support>>> = Vec::new();
+        for key in keys.iter().filter(|key| held.contains(key)) {
+            for support in nested.get(key).into_iter().flatten() {
+                if !out.iter().any(|known| Rc::ptr_eq(known, support)) {
+                    out.push(Rc::clone(support));
+                }
+            }
+        }
+        out
     }
 
     /// `owner` no longer relies on `key`.
     fn release_key(&mut self, owner: u64, key: u64) {
+        if let Some(nested) = self.nested.get_mut(&owner) {
+            nested.remove(&key);
+        }
+        if let Some(rows) = self.supported.get_mut(&owner) {
+            rows.remove(&key);
+        }
         if self
             .by_owner
             .get_mut(&owner)
@@ -4321,6 +4380,8 @@ impl Watches {
     /// Everything `owner` held: it ended, so the replica drops what it
     /// was told along with the read.
     fn release(&mut self, owner: u64) {
+        self.nested.remove(&owner);
+        self.supported.remove(&owner);
         self.opened.remove(&owner);
         self.opening.remove(&owner);
         self.changes.remove(&owner);
@@ -4331,6 +4392,12 @@ impl Watches {
 
     /// An evicted row: the replica holds no copy, so nobody watches it.
     fn forget(&mut self, key: u64) {
+        for nested in self.nested.values_mut() {
+            nested.remove(&key);
+        }
+        for rows in self.supported.values_mut() {
+            rows.remove(&key);
+        }
         if self.holders.remove(&key).is_some() {
             let owners: Vec<u64> = self
                 .by_owner
@@ -6441,7 +6508,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         .into_iter()
                         .filter(|value| matches!(value, Sql::Blob(_)))
                         .collect();
-                    (target, "id", ids, &[][..], None, false)
+                    (target, "id", ids, None, None, false)
                 }
                 Support::Array {
                     table,
@@ -6506,7 +6573,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             parts[0].1.clone(),
                             false,
                             composite,
-                            nested,
+                            Some(nested),
                             *policy_depth,
                             floor,
                             follow,
@@ -6538,7 +6605,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         table,
                         inner.as_str(),
                         values,
-                        &nested[..],
+                        Some(nested),
                         *policy_depth,
                         *inner_array,
                     )
@@ -6727,7 +6794,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         value: Sql,
         contains: bool,
         composite: &[(String, Sql)],
-        nested: &[Support],
+        nested: Option<&Rc<Vec<Support>>>,
         policy_depth: Option<usize>,
         floor: Option<Floor>,
         follow: &mut Follow<'_>,
@@ -6755,6 +6822,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 key,
                 follow.watch.hold_composite(follow.owner, key, table, set),
             )
+        };
+        // A row that joins the correlation later is followed with the
+        // same support (see [`Watches::share`]).
+        let nested = match nested.filter(|nested| !nested.is_empty()) {
+            Some(nested) => {
+                follow.watch.follow_with(follow.owner, key, nested);
+                &nested[..]
+            }
+            None => &[][..],
         };
         if !new && nested.is_empty() {
             return Ok(());
@@ -6818,6 +6894,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let row_key = follow.watch.row(table, found.id);
             let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
+            if !nested.is_empty() {
+                follow.watch.supported(follow.owner, row_key);
+            }
             // Not watched yet, so the replica does not hold it current; or
             // a new correlation's row.
             let ship = self
@@ -17426,6 +17505,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                     }
                 }
+                // Support of rows that joined a watched correlation, found
+                // below: it ships with this tick's rows.
+                let mut joined_support = Vec::new();
+                // Per subscription, as each opening keeps its own: one
+                // subscription's walk must not stand in for another's.
+                let mut joined_followed: HashMap<u64, HashMap<_, _>> = HashMap::new();
                 for ((table, row, key), keys) in &written_keys {
                     // Merge rows travel only over a link that takes part in
                     // encrypted text merges.
@@ -17482,7 +17567,53 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // A row that joins a watched correlation (a new child)
                         // is watched for whoever watches the correlation.
                         let row_key = watch.row(table, *row.0.as_bytes());
-                        watch.share(&keys[1..], row_key);
+                        let joined = watch.share(&keys[1..], row_key);
+                        // Its own support is followed for each of them, as
+                        // the opening follows a found row's, once the
+                        // reader may read it: the client never had it. A
+                        // deleted row supports nothing.
+                        let mut image = None;
+                        for owner in joined {
+                            let nested = watch.nested_of(owner, &keys[1..]);
+                            if nested.is_empty() {
+                                continue;
+                            }
+                            if image.is_none() {
+                                image = Some(match inner.current_image(table, *row, key).await? {
+                                    Some(found)
+                                        if !found.deleted
+                                            && readable(
+                                                inner, &policies, table, *row, key, policy,
+                                            )
+                                            .await? =>
+                                    {
+                                        Some(found)
+                                    }
+                                    _ => None,
+                                });
+                            }
+                            let Some(Some(found)) = &image else {
+                                break;
+                            };
+                            let mut gone = Vec::new();
+                            let mut follow = Follow {
+                                owner,
+                                identity: policy,
+                                policies: Rc::clone(&policies),
+                                then: None,
+                                out: &mut joined_support,
+                                watch: &mut watch,
+                                held: &mut held_rows,
+                                gone: &mut gone,
+                                followed: joined_followed.entry(owner).or_default(),
+                            };
+                            for support in nested {
+                                inner
+                                    .follow_support(&support, found, None, &mut follow)
+                                    .await?;
+                            }
+                            watch.supported(owner, row_key);
+                        }
                     }
                 }
                 let mut evictions = Vec::new();
@@ -17495,7 +17626,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             (*id, q.clone(), g.clone(), *windowed || !*opened)
                         })
                         .collect();
-                let mut images = Vec::new();
+                let mut images = joined_support;
                 // Seqs of shipped history versions: their tx ids go first.
                 let mut history_seqs = BTreeSet::new();
                 // Branch views opening (or reset) this tick: the head rows that
