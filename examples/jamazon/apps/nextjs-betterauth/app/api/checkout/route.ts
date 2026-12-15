@@ -1,4 +1,4 @@
-import { backend } from "@/src/server/backend";
+import { backendClient } from "@/src/server/backend";
 import { CheckoutError, placeOrder, startPayment } from "@/src/server/orders";
 import { configuredPaymentProvider } from "@/src/server/payments";
 import { jsonRoute, requireShopper } from "@/src/server/shopper";
@@ -18,7 +18,7 @@ export async function POST(request: Request) {
     if (typeof body.idempotencyKey !== "string")
       throw new CheckoutError("Missing idempotency key", 400);
     await ensureStore();
-    const { db } = await backend();
+    const { db } = await backendClient();
     const { orderId } = await placeOrder(db, { account, idempotencyKey: body.idempotencyKey });
     await startPayment(db, configuredPaymentProvider(), orderId);
     return { orderId };

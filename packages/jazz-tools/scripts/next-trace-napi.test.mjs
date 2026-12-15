@@ -243,7 +243,7 @@ declare global {
   var __traceJazz: ReturnType<typeof createJazz> | undefined;
 }
 export const jazz = (globalThis.__traceJazz ??= createJazz({ app, permissions, store: memory() }));
-export { app };
+export { app, permissions };
 `,
   );
   mkdirSync(join(root, "app", "jazz", "[...path]"), { recursive: true });
@@ -264,8 +264,13 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     await jazz.ready();
-    const { value } = jazz.db.insert(app.notes, { body: "traced" });
-    return Response.json({ ok: true, body: value.body });
+    const client = await jazz.createClient();
+    try {
+      const { value } = client.db.insert(app.notes, { body: "traced" });
+      return Response.json({ ok: true, body: value.body });
+    } finally {
+      await client.close();
+    }
   } catch (error) {
     return Response.json({ ok: false, error: String(error) }, { status: 503 });
   }

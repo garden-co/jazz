@@ -1298,7 +1298,8 @@ impl Endpoint {
         self.account_of(user_id).await
     }
 
-    /// The backend's handle acting as the request's user (TS `forReqUser`):
+    /// The backend's handle acting as the request's user (TS
+    /// `client.forUser(await jazz.sessionFor(request))`):
     /// its reads and writes run as them, under their permissions.
     /// [`Error::SignedOut`] when `authenticate` names no one, and
     /// [`Error::NoAccount`] when the user has no account yet.

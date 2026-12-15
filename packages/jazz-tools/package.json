@@ -56,9 +56,13 @@
         "default": "./dist/backend/index.js"
       }
     },
-    "./durable-object": {
-      "types": "./dist/durable-object/index.d.ts",
-      "workerd": "./dist/durable-object/index.js"
+    "./vercel": {
+      "types": "./dist/vercel/index.d.ts",
+      "default": "./dist/vercel/index.js"
+    },
+    "./rivet": {
+      "types": "./dist/rivet/index.d.ts",
+      "default": "./dist/rivet/index.js"
     },
     "./cloudflare": {
       "types": "./dist/cloudflare/index.d.ts",

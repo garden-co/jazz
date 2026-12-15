@@ -629,23 +629,24 @@ impl WasmDbInner {
             }
         }));
         let reporter = Rc::clone(&host);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, claimed| {
-                // The event is handed over on the next task; a listener
-                // registered now takes it.
-                let listening = reporter.mutation_errors.borrow().is_some();
-                if listening {
-                    report_later(
-                        &reporter,
-                        &tx_id.to_string(),
-                        error,
-                        serializable,
-                        true,
-                        claimed,
-                    );
-                }
-                listening
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            // The event is handed over on the next task; a listener
+            // registered now takes it.
+            let listening = reporter.mutation_errors.borrow().is_some();
+            if listening {
+                report_later(
+                    &reporter,
+                    &report.tx_id.to_string(),
+                    report.error,
+                    report.serializable,
+                    true,
+                    report.rows,
+                    report.handled,
+                    report.claim.clone(),
+                );
+            }
+            listening
+        }));
         Self { binding, host }
     }
 
@@ -673,30 +674,38 @@ impl WasmDbInner {
             error,
             write.serializable,
             false,
+            &[],
+            false,
             Some(claimed),
         );
     }
 }
 
 /// Tell the mutation-error callback of transaction `tx`'s rejection (by
-/// the authority, if `upstream`) on a later task, unless a wait set
-/// `claimed` by then.
+/// the authority, if `upstream`) on a later task: as `handled` if a wait
+/// reported it already or set `claimed` by then.
+#[allow(clippy::too_many_arguments)]
 fn report_later(
     host: &Rc<Host>,
     tx: &str,
     error: &Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
+    handled: bool,
     claimed: Option<Rc<std::cell::Cell<bool>>>,
 ) {
     let host = Rc::clone(host);
-    let event = mutation_error_event(tx, error, serializable, upstream);
+    let event = mutation_error_event(tx, error, serializable, upstream, rows);
     let report = Closure::once_into_js(move || {
-        if claimed.is_some_and(|claimed| claimed.get()) {
-            return;
-        }
+        let handled = handled || claimed.is_some_and(|claimed| claimed.get());
         let callback = host.mutation_errors.borrow().clone();
         if let (Some(callback), Ok(event)) = (callback, event) {
+            let _ = js_sys::Reflect::set(
+                &event,
+                &JsValue::from_str("handled"),
+                &JsValue::from_bool(handled),
+            );
             let _ = callback.call1(&JsValue::NULL, &event);
         }
     });
@@ -715,8 +724,18 @@ fn mutation_error_event(
     error: &Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> Result<JsValue, JsValue> {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
+    let written = js_sys::Array::new();
+    for row in rows {
+        let entry = js_sys::Object::new();
+        set_prop(&entry, "table", JsValue::from_str(&row.table))?;
+        set_prop(&entry, "id", JsValue::from_str(&row.row.0.to_string()))?;
+        written.push(&entry);
+    }
+    let detail = binding_host::mutation_error_detail(error)
+        .map_or(JsValue::UNDEFINED, |detail| JsValue::from_str(&detail));
     let rejected = js_sys::Object::new();
     set_prop(&rejected, "kind", JsValue::from_str("rejected"))?;
     set_prop(&rejected, "transactionId", JsValue::from_str(tx))?;
@@ -734,6 +753,11 @@ fn mutation_error_event(
     let event = js_sys::Object::new();
     set_prop(&event, "code", JsValue::from_str(code))?;
     set_prop(&event, "reason", JsValue::from_str(&reason))?;
+    if !detail.is_undefined() {
+        set_prop(&event, "detail", detail)?;
+    }
+    set_prop(&event, "rows", written.into())?;
+    set_prop(&event, "handled", JsValue::FALSE)?;
     set_prop(&event, "transaction", transaction.into())?;
     Ok(event.into())
 }
@@ -1614,6 +1638,27 @@ impl WasmDb {
             inner: Rc::new(RefCell::new(Some(WasmDbInner { binding, ..inner }))),
             owns_runtime: false,
         })
+    }
+
+    /// Admit another build of the app (`schema`, shipping `migrations`, its
+    /// bundle as JSON) into this open store beside its current schema, when
+    /// the two differ only in indexes: the store builds that build's indexes,
+    /// and its tabs' sessions are served. Refused otherwise, admitting
+    /// nothing.
+    #[wasm_bindgen(js_name = admitSiblingBuild)]
+    pub fn admit_sibling_build(
+        &self,
+        schema: Vec<u8>,
+        migrations: Option<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        let inner = self.open_inner()?;
+        let migrations =
+            jazz::tools::deployment::published::lowered_client_migrations(migrations.as_deref())
+                .map_err(|error| host_error(binding_host::HostError::Argument(error)))?;
+        inner
+            .binding
+            .admit_sibling_build(&schema, migrations)
+            .map_err(host_error)
     }
 
     /// Begin one owner-wide transaction.

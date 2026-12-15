@@ -974,7 +974,8 @@ struct TrackedWrite {
     claimed: Rc<Cell<bool>>,
 }
 
-/// A rejected write no wait has claimed (yet).
+/// A rejected write; a wait may have claimed it (it is then reported as
+/// handled).
 struct MutationErrorReport {
     claimed: Option<Rc<Cell<bool>>>,
     event: serde_json::Value,
@@ -1030,6 +1031,7 @@ impl Foreground {
                     error,
                     write.serializable,
                     false,
+                    &[],
                 ),
             });
             self.notify = true;
@@ -1510,14 +1512,21 @@ impl RelayWorker {
         });
         let mutation_errors = Rc::new(RefCell::new(Vec::new()));
         let reports = Rc::clone(&mutation_errors);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, claimed| {
-                reports.borrow_mut().push(MutationErrorReport {
-                    claimed,
-                    event: mutation_error_event(&tx_id.to_string(), error, serializable, true),
-                });
-                true
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            reports.borrow_mut().push(MutationErrorReport {
+                claimed: report.claim.clone(),
+                event,
+            });
+            true
+        }));
         block_on(
             self.persistent
                 .db
@@ -2045,11 +2054,18 @@ fn mutation_error_event(
     error: &jazz::db::Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -2061,7 +2077,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 fn json(options: &str) -> Result<serde_json::Value, HostError> {
@@ -2472,8 +2492,13 @@ fn foreground_command(
             let reports = std::mem::take(&mut *client.mutation_errors.borrow_mut());
             let events = reports
                 .into_iter()
-                .filter(|report| report.claimed.as_ref().is_none_or(|claimed| !claimed.get()))
-                .map(|report| report.event)
+                .map(|report| {
+                    let mut event = report.event;
+                    if report.claimed.as_ref().is_some_and(|claimed| claimed.get()) {
+                        event["handled"] = serde_json::Value::Bool(true);
+                    }
+                    event
+                })
                 .collect::<Vec<_>>();
             Response::MutationErrors {
                 events_json: serde_json::Value::Array(events).to_string(),

@@ -264,7 +264,15 @@ it("refuses a thin transaction's write of an encrypted column in the backend, wh
     /holds no encryption keys.*tasks\.title/,
   );
   // The refusal is the server's: it holds no row of the write.
-  expect(await server.jazz.db.all(encryptedApp.tasks)).toEqual([]);
+  const backend = await server.jazz.createClient({
+    app: encryptedApp,
+    permissions: encryptedPermissions,
+  });
+  try {
+    expect(await backend.db.all(encryptedApp.tasks)).toEqual([]);
+  } finally {
+    await backend.close();
+  }
 }, 60_000);
 
 it("runs the transaction of a client built against an app that ships migrations", async () => {

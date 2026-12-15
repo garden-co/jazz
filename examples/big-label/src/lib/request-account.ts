@@ -10,7 +10,7 @@ export async function requestAccount(request: Request) {
   const { auth } = await import("./auth");
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session) return null;
-  const accountId = await (await jazz()).accountFor(request);
+  const accountId = (await (await jazz()).sessionFor(request))?.user;
   if (!accountId) return null;
   const { name, email } = session.user;
   return { accountId, displayName: name || email || session.user.id, email: email || null };

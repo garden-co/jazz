@@ -6,7 +6,7 @@
  */
 import type { AppJson, PermissionsJson } from "./app-json.js";
 import { printPermissions, type Unsupported } from "./permissions.js";
-import { printTables } from "./schema.js";
+import { isMergeFnVersion, printTables } from "./schema.js";
 
 export type { AppJson, PermissionsJson } from "./app-json.js";
 export type { Unsupported } from "./permissions.js";
@@ -65,6 +65,16 @@ export function printSchemaTs(
               : "Printing this app-wide encryption setting is not supported yet",
       });
     }
+  }
+  // Like a column's `mergeFn`, the default version 1 is never written back.
+  if (app.defaultMergeFn !== undefined && app.defaultMergeFn !== 1) {
+    unsupported.push({
+      path: "defaultMergeFn",
+      text: JSON.stringify(app.defaultMergeFn),
+      reason: isMergeFnVersion(app.defaultMergeFn)
+        ? "the TS DSL can't declare a default merge-function version other than 1 yet, so it would be lost"
+        : "a merge-function version must be an integer from 1",
+    });
   }
   // Transforms are spelt on the columns that use them: one no column uses would be lost.
   const used = new Set(

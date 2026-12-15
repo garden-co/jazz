@@ -31,7 +31,8 @@ Outside Next.js, install `@vercel/sandbox@4.0.0`.
 Use the `vercel()` store:
 
 ```ts title="jazz.server.ts"
-import { createJazz, perBranch, vercel } from "jazz-tools/backend";
+import { createJazz } from "jazz-tools/backend";
+import { perBranch, vercel } from "jazz-tools/vercel";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
 
@@ -159,7 +160,8 @@ core's database. Set the required `blobs` option to the destination your core us
 To keep a previously connected Blob store on upgrade, pass `vercelBlob()`.
 
 ```ts title="jazz.server.ts"
-import { files, s3, vercel, vercelBlob } from "jazz-tools/backend";
+import { files, s3 } from "jazz-tools/backend";
+import { vercel, vercelBlob } from "jazz-tools/vercel";
 
 // `namespace` and `region` as in "Set it up" above
 vercel({ namespace, region, blobs: files() }); // chunk files on the Drive
@@ -223,7 +225,7 @@ when you deploy a new `jazz-tools` version.
 Pick one of these setups:
 
 ```ts title="jazz.server.ts"
-import { perBranch, vercel } from "jazz-tools/backend";
+import { perBranch, vercel } from "jazz-tools/vercel";
 
 // Production, and one core per preview branch: each branch starts with its own data.
 vercel({
@@ -402,7 +404,7 @@ first Sandbox's `jazz-live` tag names holds the current data.
 - The Sandbox stops after 5 minutes with no requests and no connected clients; a connected
   client keeps it awake, even when idle. The next request wakes it, which took 0.6 to 1 s in our
   benchmarks and 4.2 s on a real project; requests after the wake took about 0.45 s.
-- Only a request, or work on `jazz.db` that needs the core (a remote read, a live subscription, an
+- Only a request, or work on your backend's client of Jazz (`client.db`) that needs the core (a remote read, a live subscription, an
   open transaction, or a write the core doesn't have yet), wakes a stopped core. A function
   instance with nothing to do leaves it stopped, and never recreates a core you deleted. That
   includes the instances of a deployment you removed, which keep running while a request they
