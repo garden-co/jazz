@@ -6384,7 +6384,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
             // A deleted row's support is not walked (below), so it is not
             // recorded as followed: a restore follows it then.
-            if !nested.is_empty() {
+            if !nested.is_empty() && !found.deleted {
                 follow.watch.supported(follow.owner, row_key);
             }
             // Not watched yet, so the replica does not hold it current; or
