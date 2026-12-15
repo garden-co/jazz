@@ -357,6 +357,11 @@ export type AsOfQueryOptions = Pick<QueryOptions, "branch" | "base">;
 
 /** What a read of the past returns: its rows, and the time they were read as of. */
 export interface AsOfRows<T> {
+  /**
+   * The rows as they were. On an end-to-end encrypted app, a version this
+   * device can't decrypt is left out, never returned undecrypted:
+   * `unreadableRows(rows)` names the rows left out and why, as for any read.
+   */
   rows: T[];
   /**
    * The time the rows were read as of: the requested time, or the time of the
