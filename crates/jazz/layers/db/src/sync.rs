@@ -16464,15 +16464,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                         // A row that joins a watched correlation (a new child)
                         // is watched for whoever watches the correlation.
+                        // A row reached by id (`id = …`, an include) holds
+                        // its support under its own id watch (`keys[0]`): a
+                        // restored one is followed again through it.
                         let row_key = watch.row(table, *row.0.as_bytes());
-                        let joined = watch.share(&keys[1..], row_key);
+                        let joined = watch.share(keys, row_key);
                         // Its own support is followed for each of them, as
                         // the opening follows a found row's, once the
                         // reader may read it: the client never had it. A
                         // deleted row supports nothing.
                         let mut image = None;
                         for owner in joined {
-                            let nested = watch.nested_of(owner, &keys[1..]);
+                            let nested = watch.nested_of(owner, keys);
                             if nested.is_empty() {
                                 continue;
                             }
