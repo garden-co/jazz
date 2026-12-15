@@ -6283,9 +6283,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?
             .iter()
         {
-            if Self::unheld_tombstone(table, found, floor, follow, (key, fresh)) {
-                continue;
-            }
             let row = RowUuid::from_bytes(found.id);
             // Just read, nothing written since: an existing row.
             let can = readable_existing(
@@ -6327,37 +6324,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if ship {
                 follow.out.push(found.clone());
             }
-            // A deleted row supports nothing: the walk stops at it.
+            // A deleted row supports nothing: its tombstone ships (the
+            // client may hold the row), but the walk stops at it.
             if !nested.is_empty() && !found.deleted {
                 Box::pin(self.follow_support(nested, found, below, follow)).await?;
             }
         }
         Ok(())
-    }
-
-    /// Whether `found` is a tombstone the client cannot hold: a deleted
-    /// row supports nothing, so its tombstone ships only to delete a copy
-    /// the client may have (the session watched the row before this walk,
-    /// or a resumed client held it as of the floor), and nothing is
-    /// reached through it. `key` was just held for the walk, `fresh` if the
-    /// session did not watch it before: a follow by `id` holds the row's
-    /// own watch, so that tells whether it was watched.
-    fn unheld_tombstone(
-        table: &str,
-        found: &Image,
-        floor: Option<Floor>,
-        follow: &Follow<'_>,
-        (key, fresh): (u64, bool),
-    ) -> bool {
-        if !found.deleted || floor.is_some() {
-            return false;
-        }
-        let row = id_watch(table, found.id);
-        if row == key {
-            fresh
-        } else {
-            !follow.watch.contains(&row)
-        }
     }
 
     /// Ship the readable edges of a gather from `value` and, transitively,
@@ -6381,8 +6354,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 reach.member.to_owned(),
                 watch_key(&value),
             );
-            let key = wk(key);
-            let (fresh, new) = follow.watch.hold(follow.owner, key);
+            let (_, new) = follow.watch.hold(follow.owner, wk(key));
             if !new {
                 continue;
             }
@@ -6395,9 +6367,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .images_where(reach.edges, false, &filter, &[&value])
                 .await?
             {
-                if Self::unheld_tombstone(reach.edges, &found, floor, follow, (key, fresh)) {
-                    continue;
-                }
                 let row = RowUuid::from_bytes(found.id);
                 let can = readable(
                     self,
@@ -6421,7 +6390,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                     continue;
                 }
-                // A deleted edge leads nowhere.
+                // A deleted edge leads nowhere: its tombstone ships, but
+                // its parent joins no frontier.
                 if !found.deleted {
                     frontier.extend(self.image_values(&found, reach.parent).await?);
                 }

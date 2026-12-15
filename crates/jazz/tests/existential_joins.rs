@@ -142,6 +142,28 @@ fn ids(db: &Db, query: &Query, tier: ReadTier) -> Vec<RowUuid> {
     ids
 }
 
+/// The rows of `table` the client's replica holds, deleted ones included.
+fn held_with_deleted(db: &Db, table: &str) -> Vec<RowUuid> {
+    let prepared = db.prepare_query(&Query::from(table)).unwrap();
+    let mut ids: Vec<RowUuid> = block_on(db.all(
+        &prepared,
+        ReadOpts {
+            tier: ReadTier::LocalOnly,
+            read_view: ReadViewSpec {
+                include_deleted: true,
+                ..Default::default()
+            },
+            ..ReadOpts::default()
+        },
+    ))
+    .unwrap()
+    .iter()
+    .map(|row| row.row_uuid())
+    .collect();
+    ids.sort();
+    ids
+}
+
 fn orgs_with_members() -> Query {
     let membership = Query::from("teams")
         .join_via("memberships", "team_id", [])
@@ -268,9 +290,9 @@ fn a_synced_join_counts_only_readable_joined_rows() {
     assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 2)]);
 }
 
-/// A deleted team supports no org, so the server's walk stops at it: the
-/// client never held it, so neither its tombstone nor the memberships
-/// reached only through it ship.
+/// A deleted team supports no org, so the server's walk stops at it: its
+/// tombstone ships (one row, in case the client holds the team), but the
+/// memberships reached only through it do not.
 #[test]
 fn a_synced_join_does_not_walk_past_a_deleted_row() {
     let server = server();
@@ -307,6 +329,11 @@ fn a_synced_join_does_not_walk_past_a_deleted_row() {
         ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
         [id(2, 1)]
     );
+    assert_eq!(
+        held_with_deleted(&client, "teams"),
+        [id(2, 1), id(2, 3)],
+        "the deleted team arrives as a tombstone"
+    );
 }
 
 /// A team deleted after its membership reached the client takes its org
@@ -336,11 +363,11 @@ fn a_synced_join_drops_a_root_whose_only_path_is_deleted_later() {
     );
 }
 
-/// An include of a row deleted before the client read it sends the client
-/// nothing: it never held the row, so it has no copy for a tombstone to
-/// delete.
+/// An include of a deleted row sends its tombstone, whether or not the
+/// client held the row: a tombstone is one row, and the client may hold a
+/// copy it no longer watches.
 #[test]
-fn a_synced_include_of_a_deleted_row_the_client_never_held_sends_nothing() {
+fn a_synced_include_of_a_deleted_row_sends_its_tombstone() {
     let server = server();
     block_on(server.delete("orgs", id(1, 1), Default::default())).unwrap();
     let client = connect(&server, user(1));
@@ -352,37 +379,63 @@ fn a_synced_include_of_a_deleted_row_the_client_never_held_sends_nothing() {
         ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
         [id(2, 1), id(2, 2)]
     );
-    let orgs = client.prepare_query(&Query::from("orgs")).unwrap();
-    let held = || {
-        let mut held: Vec<RowUuid> = block_on(client.all(
-            &orgs,
-            ReadOpts {
-                tier: ReadTier::LocalOnly,
-                read_view: ReadViewSpec {
-                    include_deleted: true,
-                    ..Default::default()
-                },
-                ..ReadOpts::default()
-            },
-        ))
-        .unwrap()
-        .iter()
-        .map(|row| row.row_uuid())
-        .collect();
-        held.sort();
-        held
-    };
+    assert_eq!(held_with_deleted(&client, "orgs"), [id(1, 1), id(1, 2)]);
     assert_eq!(
-        held(),
-        [id(1, 2)],
-        "no tombstone of org 1 reaches the client"
+        ids(&client, &Query::from("orgs"), ReadTier::LocalOnly),
+        [id(1, 2)]
     );
 
-    // Org 2, which the client holds, is deleted: its tombstone still ships.
+    // Org 2, which the client holds, is deleted: its tombstone ships too.
     block_on(server.delete("orgs", id(1, 2), Default::default())).unwrap();
     pump(&server, &client);
-    assert_eq!(held(), [id(1, 2)]);
+    assert_eq!(held_with_deleted(&client, "orgs"), [id(1, 1), id(1, 2)]);
     assert_eq!(ids(&client, &Query::from("orgs"), ReadTier::LocalOnly), []);
+}
+
+/// A row the client keeps from a subscription it ended is no longer
+/// watched, but the client still holds it: when the row is deleted, the
+/// next walk that reaches it ships its tombstone.
+#[test]
+fn a_synced_join_deletes_a_row_kept_from_an_ended_subscription() {
+    let server = server();
+    // Org 1 stays in the result through team 3 after team 1 is deleted.
+    seed(
+        &server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    let client = connect(&server, user(1));
+    let teams = client.prepare_query(&Query::from("teams")).unwrap();
+    let stream = block_on(client.subscribe(&teams, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    drop(stream);
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
+        [id(2, 1), id(2, 2), id(2, 3)]
+    );
+
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert!(
+        !ids(&client, &Query::from("teams"), ReadTier::LocalOnly).contains(&id(2, 1)),
+        "the client's kept copy of team 1 is deleted"
+    );
 }
 
 #[test]
