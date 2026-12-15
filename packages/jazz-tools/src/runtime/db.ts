@@ -1849,8 +1849,14 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (rows.length === 0 && written.length === 0) return handle;
     const delivered = this.memberDeliveries?.();
     if (!delivered) return handle;
-    return setAfterGlobalWait(handle, (timeoutMs) =>
-      waitForKeyDeliveries(delivered, rows, timeoutMs, written),
+    return setAfterGlobalWait(handle, async (timeoutMs) =>
+      waitForKeyDeliveries(
+        delivered,
+        rows,
+        timeoutMs,
+        written,
+        written.length === 0 ? undefined : await handle.txId,
+      ),
     );
   }
 
@@ -3225,7 +3231,7 @@ export class Db {
       const id = row(handle);
       const delivered = id === undefined ? undefined : deliveries();
       if (!delivered) return;
-      await waitForKeyDeliveries(delivered, [], timeoutMs, [id!]);
+      await waitForKeyDeliveries(delivered, [], timeoutMs, [id!], await handle.txId);
     });
   }
 

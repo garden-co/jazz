@@ -381,11 +381,12 @@ export class Encryption {
     this.recovery = new Recovery(call, options, this.assertOpen);
     this.keys = new Keys(call);
     this.members = new Members((space) => call("spaceRow", { ...space }));
-    keyDeliveries.set(this, (rows, timeoutMs) =>
-      call<MembersDelivered>(
-        "membersDelivered",
-        timeoutMs === undefined ? { rows } : { rows, timeoutMs },
-      ),
+    keyDeliveries.set(this, (rows, timeoutMs, tx) =>
+      call<MembersDelivered>("membersDelivered", {
+        rows,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(tx === undefined ? {} : { tx }),
+      }),
     );
     this.stopStateChanges = options.stateChanges?.(() => this.stateChanged());
   }
@@ -1051,7 +1052,11 @@ type MembersDelivered =
     }
   | { timedOut: true };
 
-type KeyDeliveries = (rows: string[], timeoutMs: number | undefined) => Promise<MembersDelivered>;
+type KeyDeliveries = (
+  rows: string[],
+  timeoutMs: number | undefined,
+  tx?: string,
+) => Promise<MembersDelivered>;
 
 /** The runtime call that answers how the key deliveries to added members settled, by handle. */
 const keyDeliveries = new WeakMap<object, KeyDeliveries>();
@@ -1067,16 +1072,18 @@ export function keyDeliveriesOf(encryption: object): KeyDeliveries | undefined {
 
 /**
  * @internal Waits for the key deliveries to the accounts `rows` added, and,
- * for each of `written` (rows of encrypted writes) whose write created its
- * space's key, to the space's members; rejects with
- * {@link KeyDeliveryPendingError} for those left to later. A written row
- * whose write created no key has nothing to wait for.
+ * for each of `written` (rows of encrypted writes, in transaction `tx`)
+ * whose write in `tx` created its space's key, to the space's members;
+ * rejects with {@link KeyDeliveryPendingError} for those left to later. A
+ * written row whose write created no key has nothing to wait for, and nor
+ * does one without `tx`.
  */
 export async function waitForKeyDeliveries(
   delivered: KeyDeliveries,
   rows: MemberRow[],
   timeoutMs: number | undefined,
   written: string[] = [],
+  tx?: string,
 ): Promise<void> {
   if (rows.length === 0 && written.length === 0) return;
   if (timeoutMs !== undefined && timeoutMs <= 0) {
@@ -1090,7 +1097,9 @@ export async function waitForKeyDeliveries(
   const ids = [...new Set([...rows.map((row) => row.id), ...written])];
   let answer: Awaited<ReturnType<KeyDeliveries>>;
   try {
-    answer = await delivered(ids, timeoutMs);
+    answer = await (tx === undefined || written.length === 0
+      ? delivered(ids, timeoutMs)
+      : delivered(ids, timeoutMs, tx));
   } catch (error) {
     // A wait for written rows alone resolved at the global tier before it
     // asked the runtime: an encryption handle closed since keeps that.

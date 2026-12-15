@@ -95,6 +95,28 @@ it("a member added before the first encrypted write reads it after the writer cl
   await readsEverything(bob, project.id, "first");
 }, 90_000);
 
+it("the first encrypted write's global wait covers the members' deliveries though the row was written again before it", async () => {
+  const host = await serve();
+  const alice = await device(host);
+  const bob = await device(host);
+  const project = await alice.db
+    .insert(app.projects, { name: "plans", ownerId: alice.account })
+    .wait({ tier: "global" });
+  await alice.db.encryption.members
+    .add(app.projects, project.id, bob.account)
+    .wait({ tier: "global" });
+
+  // Create, then patch at once: the first write's wait runs after both.
+  // The fixture's rules allow no task update, so the server refuses the
+  // patch; the row was written again on Alice's device all the same.
+  const first = alice.db.insert(app.tasks, { projectId: project.id, title: "draft" });
+  await alice.db.update(app.tasks, first.value.id, { title: "patched" }).wait({ tier: "local" });
+  await first.wait({ tier: "global" });
+  await alice.session.close();
+
+  await readsEverything(bob, project.id, "draft");
+}, 90_000);
+
 it("a write that creates no key waits at the global tier as before", async () => {
   const host = await serve();
   const alice = await device(host);

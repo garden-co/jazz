@@ -149,6 +149,14 @@ describe("waitForKeyDeliveries for written rows", () => {
     ]);
   });
 
+  it("names the written rows' transaction to the runtime", async () => {
+    const delivered = vi.fn(async (rows: string[]) => ({
+      members: rows.map((id) => ({ id, status: "none" as const })),
+    }));
+    await waitForKeyDeliveries(delivered, [row("r1", "bob")], undefined, ["w1"], "tx-1");
+    expect(delivered).toHaveBeenCalledWith(["r1", "w1"], undefined, "tx-1");
+  });
+
   it("asks the runtime with no time left instead of timing out a written row", async () => {
     const delivered = vi.fn(async () => ({ members: [{ id: "w1", status: "none" as const }] }));
     await waitForKeyDeliveries(delivered, [], 0, ["w1"]);

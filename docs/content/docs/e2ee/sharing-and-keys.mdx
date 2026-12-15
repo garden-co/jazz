@@ -126,8 +126,8 @@ deliver, and the wait resolves. The first encrypted write creates the key, and t
 from a device that holds it. A wait at the global tier for that first write (an insert, update,
 upsert or transaction that creates the key) also waits for the deliveries to the space's members,
 and rejects with `KeyDeliveryPendingError` like a member's add. Waits for later writes, which create
-no key, are unchanged, even when they write the same row. If the row is written again in another
-transaction before the first write's wait runs, that wait doesn't wait for the deliveries.
+no key, are unchanged, even when they write the same row. The first write's wait waits for the
+deliveries even if the row was written again since.
 
 When a delivery can't be made now, the wait rejects with `KeyDeliveryPendingError`. Its `members`
 lists each pending member row with the reason, and its `value` is what the wait would have resolved
