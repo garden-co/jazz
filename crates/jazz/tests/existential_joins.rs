@@ -926,6 +926,141 @@ fn a_synced_join_follows_a_row_restored_after_a_live_delete() {
     assert_eq!(ids(&client, &query, ReadTier::Remote), [id(1, 1)]);
 }
 
+/// Orgs whose teams have a lead (a person, reached by id) with a skill
+/// user 1 may read: each person's skills hold their `member`.
+fn leads_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("orgs")
+                    .column("name", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("people")
+                    .column("name", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("teams")
+                    .fk_column("org_id", "orgs")
+                    .fk_column("lead_id", "people")
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("skills")
+                    .fk_column("person_id", "people")
+                    .column("member", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .build(),
+    )
+}
+
+/// Orgs through team -> lead (by id) -> skill.
+fn orgs_with_skilled_leads() -> Query {
+    let skills = Query::from("people")
+        .join_via("skills", "person_id", [])
+        .joins
+        .remove(0);
+    let mut lead = Query::from("teams")
+        .join_via_row_id("people", "lead_id", [])
+        .joins
+        .remove(0);
+    lead.nested_joins.push(skills);
+    Query::from("orgs").join_via_with_nested_joins("teams", "org_id", [], [lead])
+}
+
+/// A server with org 1, teams 1 and 3 led by persons 1 and 3, each with a
+/// skill of user 1, and user 1's client of it.
+fn leads_pair() -> (Db, Db) {
+    let schema = leads_schema();
+    let open_on = |node: u8, author: AuthorSubject| {
+        let config = DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        );
+        if node == 0 {
+            block_on(Db::open_history_complete(config))
+        } else {
+            block_on(Db::open(config))
+        }
+        .unwrap()
+    };
+    let server = open_on(0, AuthorSubject::SYSTEM);
+    seed(&server, "orgs", id(1, 1), &[("name", text("org 1"))]);
+    for n in [1, 3] {
+        seed(&server, "people", id(4, n), &[("name", text("lead"))]);
+        seed(
+            &server,
+            "teams",
+            id(2, n),
+            &[
+                ("org_id", Value::Uuid(id(1, 1).0)),
+                ("lead_id", Value::Uuid(id(4, n).0)),
+            ],
+        );
+        seed(
+            &server,
+            "skills",
+            id(5, n),
+            &[
+                ("person_id", Value::Uuid(id(4, n).0)),
+                ("member", member(1)),
+            ],
+        );
+    }
+    let client = open_on(1, user(1));
+    let (client_side, server_side) = duplex();
+    let _ = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    (server, client)
+}
+
+/// A lead reached by id, deleted before the opening and restored later,
+/// has its support followed then, as a row joining a correlation does: its
+/// skill and one added after the restore reach the client.
+///
+/// ```
+/// server: delete person 3
+/// alice ──subscribe──► server ──org 1, person 3's tombstone──► alice
+/// server: restore person 3 ──person 3, skill 3──► alice
+/// server: insert skill 8 of person 3 ──► alice
+/// ```
+#[test]
+fn a_synced_join_follows_a_row_by_id_restored_after_the_opening() {
+    let (server, client) = leads_pair();
+    block_on(server.delete("people", id(4, 3), Default::default())).unwrap();
+    let prepared = client.prepare_query(&orgs_with_skilled_leads()).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1)]
+    );
+
+    block_on(server.restore("people", id(4, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "skills",
+        id(5, 8),
+        &[
+            ("person_id", Value::Uuid(id(4, 3).0)),
+            ("member", member(1)),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3), id(5, 8)],
+        "the restored lead's skills ship"
+    );
+}
+
 /// A team deleted after its membership reached the client takes its org
 /// out of the result when no live path to the org remains.
 #[test]
