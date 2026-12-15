@@ -11,12 +11,15 @@ import type { WasmSchema } from "../drivers/types.js";
 import {
   PersistedWriteRejectedError,
   resolveWriteWaitTier,
+  setAfterGlobalWait,
   validateWriteWaitTimeout,
+  WriteWaitTimeoutError,
   type Runtime,
   type WriteResult,
   type WriteWaitOptions,
 } from "../runtime/client.js";
 import { bytesToHex } from "../runtime/hex.js";
+import { KeyDeliveryPendingError, type PendingKeyDelivery } from "./key-delivery-pending.js";
 import type { Db } from "../runtime/db.js";
 import { boundApp, TypedTableQueryBuilder, type TableMeta } from "../typed-app.js";
 import { runtimeRandomBytes } from "../runtime/runtime-entropy.js";
@@ -385,6 +388,12 @@ export class Encryption {
     this.recovery = new Recovery(call, options, this.assertOpen);
     this.keys = new Keys(call);
     this.members = new Members((space) => call("spaceRow", { ...space }));
+    keyDeliveries.set(this, (rows, timeoutMs) =>
+      call<MembersDelivered>(
+        "membersDelivered",
+        timeoutMs === undefined ? { rows } : { rows, timeoutMs },
+      ),
+    );
     this.stopStateChanges = options.stateChanges?.(() => this.stateChanged());
   }
 
@@ -1029,6 +1038,60 @@ interface EncryptionSpaceTable {
 
 export type MemberAddress = { scopeId: string; identifier: string; accountId: string };
 export type MemberRow = MemberAddress & { id: string };
+export { KeyDeliveryPendingError, type PendingKeyDelivery };
+
+/** How the key deliveries to the members of `rows` settled, as the runtime answers. */
+type MembersDelivered =
+  | {
+      /**
+       * Per row: `delivered`; `nothing-to-deliver-yet` when its space has no
+       * key yet; `pending` with why, left to later; `none` when this client
+       * has nothing to wait for on it.
+       */
+      members: Array<{
+        id: string;
+        status: "delivered" | "nothing-to-deliver-yet" | "pending" | "none";
+        reason?: string;
+      }>;
+    }
+  | { timedOut: true };
+
+type KeyDeliveries = (rows: string[], timeoutMs: number | undefined) => Promise<MembersDelivered>;
+
+/** The runtime call that answers how the key deliveries to added members settled, by handle. */
+const keyDeliveries = new WeakMap<object, KeyDeliveries>();
+
+/**
+ * @internal How `encryption`'s runtime answers for the key deliveries to the
+ * accounts member rows added: none for a handle with no runtime of its own
+ * that delivers (a keyless backend, a thin client, an app without encryption).
+ */
+export function keyDeliveriesOf(encryption: object): KeyDeliveries | undefined {
+  return keyDeliveries.get(encryption);
+}
+
+/** @internal Waits for the key deliveries to the accounts `rows` added; rejects with {@link KeyDeliveryPendingError} for those left to later. */
+export async function waitForKeyDeliveries(
+  delivered: KeyDeliveries,
+  rows: MemberRow[],
+  timeoutMs: number | undefined,
+): Promise<void> {
+  if (rows.length === 0) return;
+  // Nothing is left of the wait: it timed out, whatever the runtime would answer.
+  if (timeoutMs !== undefined && timeoutMs <= 0)
+    throw new WriteWaitTimeoutError("global", timeoutMs);
+  const answer = await delivered(
+    rows.map((row) => row.id),
+    timeoutMs,
+  );
+  // The runtime ends the wait at the limit, and stops waiting for its rows.
+  if ("timedOut" in answer) throw new WriteWaitTimeoutError("global", timeoutMs ?? 0);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const pending = answer.members
+    .filter((member) => member.status === "pending")
+    .map((member) => ({ row: byId.get(member.id)!, reason: member.reason ?? "unknown" }));
+  if (pending.length > 0) throw new KeyDeliveryPendingError(pending);
+}
 type MemberTable = TableMeta<"__e2ee_members", MemberRow, MemberAddress, Partial<MemberAddress>>;
 type MemberSpace = [space: SpaceRef] | [table: EncryptionSpaceTable, id: string];
 export type AddMemberArgs = [...MemberSpace, accountId: string];
@@ -1095,7 +1158,13 @@ export class MemberWrite implements PromiseLike<MemberRow> {
     added.catch(() => {});
   }
 
-  /** Wait for the member row to be persisted at a given durability tier. */
+  /**
+   * Wait for the member row to be persisted at a given durability tier. At
+   * the global tier this also waits for the key delivery to the added
+   * account, so the client can close right after: it rejects with
+   * {@link KeyDeliveryPendingError} when that delivery is left to later
+   * (the member is added all the same; don't retry the add).
+   */
   async wait(options: WriteWaitOptions): Promise<MemberRow> {
     resolveWriteWaitTier(options.tier);
     validateWriteWaitTimeout(options.timeoutMs);
@@ -1184,19 +1253,26 @@ type SpaceAddress = { scopeId: string; identifier: string };
 
 /** Bind member queries and writes to the database whose handle the caller took. */
 export function encryptionForDb(real: Encryption, db: Db, schema: WasmSchema): Encryption {
-  const members = new Members((space) => real.members.where(space), { db, schema });
-  return new Proxy(real, {
+  const delivered = keyDeliveries.get(real);
+  const members = new Members((space) => real.members.where(space), { db, schema, delivered });
+  const bound = new Proxy(real, {
     get(target, name) {
       return name === "members" ? members : Reflect.get(target, name);
     },
   });
+  if (delivered) keyDeliveries.set(bound, delivered);
+  return bound;
 }
 
 export class Members {
   private readonly spaceTables?: Set<string>;
   constructor(
     private readonly address: (space: SpaceRef) => Promise<SpaceAddress>,
-    private readonly context?: { db: Db; schema: WasmSchema },
+    private readonly context?: {
+      db: Db;
+      schema: WasmSchema;
+      delivered?: KeyDeliveries;
+    },
   ) {
     if (context) {
       this.spaceTables = spaceTables(context.schema);
@@ -1233,13 +1309,19 @@ export class Members {
    */
   add(...args: AddMemberArgs): MemberWrite {
     if (!this.context) throw new Error("Adding members requires a database.");
-    const { db, schema } = this.context;
+    const { db, schema, delivered } = this.context;
     const [table, row] = memberInsert(schema, (schema) => db.runtimeForEncryption(schema), args);
     return new MemberWrite(
       (async () => {
         const existing = await db.one(table.where(row));
         if (existing) return { row: existing };
         const write = db.insert<MemberRow, MemberAddress>(table, row);
+        // The global tier also covers the new member's key delivery.
+        if (delivered) {
+          setAfterGlobalWait(write, (timeoutMs) =>
+            waitForKeyDeliveries(delivered, [write.value], timeoutMs),
+          );
+        }
         return { row: write.value, write };
       })(),
     );

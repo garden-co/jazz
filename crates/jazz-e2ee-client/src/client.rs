@@ -9,6 +9,7 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
+use jazz::ids::RowUuid;
 use jazz::tools::deployment::artifact::system_tables::{
     LATEST_RELEASED_SYSTEM_POLICIES, ROTATE_KEYS_SYSTEM_POLICIES, UnsupportedSystemPolicies,
 };
@@ -816,6 +817,105 @@ impl E2eeClient {
         }
     }
 
+    /// The key delivery to the accounts the member rows `rows` of this
+    /// client's writes added, once each settled (protocol §3.4): what a
+    /// write's wait at the global tier waits for after its rows. Call
+    /// [`E2eeClient::hurry_member_deliveries`] first. A row this client has
+    /// no outcome for (it added no account) answers `None` at once; every
+    /// waiter reads the outcome, which stays readable. A wait dropped
+    /// before its answer (it timed out) leaves the rows to the spaces'
+    /// passes once nobody waits for them. Closing the client settles
+    /// every row still waited for.
+    pub async fn member_deliveries(
+        &self,
+        rows: &[RowUuid],
+    ) -> Vec<(RowUuid, Option<crate::state::MemberDelivery>)> {
+        /// Ends the waits still open when dropped.
+        struct Waits<'a> {
+            shared: &'a crate::state::Shared,
+            open: Vec<RowUuid>,
+        }
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                let mut added = self.shared.added_members.borrow_mut();
+                for row in self.open.drain(..) {
+                    added.end_wait(row);
+                }
+            }
+        }
+        let started: Vec<(RowUuid, Option<u64>)> = {
+            let mut added = self.shared.added_members.borrow_mut();
+            rows.iter()
+                .map(|row| (*row, added.begin_wait(*row)))
+                .collect()
+        };
+        let mut waits = Waits {
+            shared: &self.shared,
+            open: started
+                .iter()
+                .filter(|(_, at)| at.is_some())
+                .map(|(row, _)| *row)
+                .collect(),
+        };
+        let mut answered: BTreeMap<RowUuid, Option<crate::state::MemberDelivery>> = BTreeMap::new();
+        std::future::poll_fn(|context| {
+            let mut added = self.shared.added_members.borrow_mut();
+            for (row, at) in &started {
+                if answered.contains_key(row) {
+                    continue;
+                }
+                if let Some(outcome) = added.answer(*row, *at) {
+                    answered.insert(*row, outcome);
+                    if let Some(index) = waits.open.iter().position(|open| open == row) {
+                        waits.open.swap_remove(index);
+                        added.end_wait(*row);
+                    }
+                }
+            }
+            if answered.len() == started.len() {
+                std::task::Poll::Ready(())
+            } else {
+                added.wait(context.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        rows.iter()
+            .map(|row| (*row, answered.get(row).cloned().flatten()))
+            .collect()
+    }
+
+    /// The app waits for the key deliveries to the accounts the member rows
+    /// `rows` added, whose writes reached the authority: each not
+    /// delivered yet gets a targeted pass of its own, due now, so a pass
+    /// that ran too early (before the space's root was accepted) need not
+    /// wait for its retry. Rows nobody waits for are served by the spaces'
+    /// usual passes alone.
+    pub fn hurry_member_deliveries(&self, rows: &[RowUuid]) {
+        // Offline no pass can run: the wait is answered at once, and the
+        // deliveries stay queued for the passes after the reconnect.
+        if !self.shared.keys.borrow().online {
+            let reason = crate::spaces::offline().describe();
+            self.shared
+                .added_members
+                .borrow_mut()
+                .settle_now(rows, crate::state::MemberDelivery::Pending(reason));
+            return;
+        }
+        let spaces = self.shared.added_members.borrow_mut().await_rows(rows);
+        for space in spaces {
+            self.owe_member_pass(&space);
+        }
+    }
+
+    /// Tests: how many deliveries each batch of the targeted passes over
+    /// added members wrote, taken.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_targeted_batches_for_test(&self) -> Vec<usize> {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().targeted_batches)
+    }
+
     /// How many staged member rows are still waited for.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
@@ -1299,6 +1399,30 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn hold_passes_after_read_for_test(&self, hold: bool) {
         self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
+    }
+
+    /// Whether the app waits for any added member row now.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn member_deliveries_waited_for_test(&self) -> bool {
+        !self.shared.added_members.borrow().due_spaces().is_empty()
+            || self.shared.added_members.borrow().waited_count() > 0
+    }
+
+    /// Makes a targeted pass over added members wait once it served its
+    /// rows, before it settles them, until called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_targeted_passes_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_targeted_passes = hold;
+    }
+
+    /// Whether a targeted pass is waiting (see
+    /// [`E2eeClient::hold_targeted_passes_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn targeted_pass_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().targeted_held
     }
 
     /// Makes the author's step of a delivery pass wait once the pass has

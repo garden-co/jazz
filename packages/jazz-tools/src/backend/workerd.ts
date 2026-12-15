@@ -54,6 +54,7 @@ export {
   PrivateStoreConflictError,
   PrivateStoreWipedError,
   EncryptionError,
+  KeyDeliveryPendingError,
   EncryptionNotDeclaredError,
   EncryptionStoreRequiredError,
   unreadableRows,

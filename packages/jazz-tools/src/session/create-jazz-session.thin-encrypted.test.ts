@@ -16,6 +16,7 @@ import { DbReplacedError } from "../runtime/db-replaced-error.js";
 import { DbClosedError } from "../runtime/graceful-shutdown-error.js";
 import { RuntimeClosedError } from "../runtime/runtime-closed-error.js";
 import { EncryptionNeedsLocalFirstError } from "../runtime/encryption-needs-local-first.js";
+import { KeyDeliveryPendingError } from "../encryption/key-delivery-pending.js";
 import {
   isThinDb,
   setLocalFirstUpgrader,
@@ -686,7 +687,15 @@ describe("a thin session of an app with encrypted columns", () => {
 
     const { value, error } = await result;
     expect(error).toBeUndefined();
-    const added = await value!.wait({ tier: "global" });
+    // The account has no sealing key, so its key delivery is left to later:
+    // the global wait rejects, and the member was added all the same.
+    const waited = await value!.wait({ tier: "global" }).catch((error: unknown) => error);
+    expect(waited).toBeInstanceOf(KeyDeliveryPendingError);
+    const pending = waited as KeyDeliveryPendingError;
+    const added = pending.value as NonNullable<typeof value>["value"];
+    expect(added).toEqual(value!.value);
+    expect(pending.members[0]!.row).toEqual(added);
+    expect(pending.members[0]!.reason).toMatch(/^no-sealing-key/);
     expect(runs).toBe(2);
     expect(isThinDb(thin)).toBe(false);
     expect(await thin.encryption.members.list(app.projects, project)).toContainEqual(added);
