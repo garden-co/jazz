@@ -736,6 +736,15 @@ mod tests {
     fn an_existing_app_without_device_accounts_stores_no_stage_at_open() {
         fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
             jazz::db::block_on(accounts::open(&storage)).unwrap();
+            jazz::db::block_on(accounts::login_or_register(
+                &storage,
+                &Principal {
+                    issuer: "https://issuer.example".into(),
+                    subject: "alice".into(),
+                },
+                || AccountId(uuid::Uuid::new_v4()),
+            ))
+            .unwrap();
             let decided = jazz::db::block_on(
                 storage.scope("test_decide", async |conn| decide(conn, None).await),
             )
