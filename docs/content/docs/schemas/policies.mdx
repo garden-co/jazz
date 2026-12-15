@@ -983,6 +983,14 @@ can't be used inside another `exists`, and TypeScript rejects it there.
 | `false`                                            | Nobody                                                                                     |
 | `true`                                             | Everyone, even without read access to the row (deploy warns)                               |
 
+<Callout type="warn" title="readHistory: true makes past versions public">
+  Every replaced version is readable by everyone, even people who can't read the row. You may choose
+  to keep the current version restricted to some users using read permissions. Be aware that in this
+  case, the moment someone edits the row, the version they replaced becomes readable to everyone, so
+  anyone can see when a row was edited and what it said before. Jazz warns you at deploy when a
+  table's `readHistory` is `true` but its `read` is not.
+</Callout>
+
 `hasCurrentAccess()` is the table's own `read` rule, checked now. `hasHistoricalAccess()` is the
 same rule at the version's time, and `past: Y` checks `Y` there: it passes if it holds at either
 end of the time the version was current (when it was written, or just before it was replaced, or
