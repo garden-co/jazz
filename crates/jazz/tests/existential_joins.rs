@@ -11,9 +11,12 @@ use crate::common::duplex_transport;
 use std::collections::BTreeMap;
 
 use duplex_transport::duplex;
-use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, block_on};
+use jazz::db::{
+    Db, DbConfig, DbIdentity, DeleteOptions, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier,
+    WriteTarget, block_on,
+};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::protocol::ReadViewSpec;
+use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSpec};
 use jazz::query::{JoinCorrelation, Query, col, eq, lit, ne};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
@@ -730,6 +733,159 @@ fn a_synced_join_stops_following_a_row_deleted_with_a_new_child() {
         "a membership added with the delete is not shipped"
     );
     assert_eq!(held_with_deleted(&client, "teams"), [id(2, 1), id(2, 3)]);
+}
+
+/// The org, team and membership schema with each table branched by
+/// `branch_id`.
+fn branched_schema() -> JazzSchema {
+    let branched = |name: &str| {
+        TableSchemaBuilder::new(name)
+            .column("branch_id", ColumnType::Uuid)
+            .branch_by("branch_id")
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                branched("orgs")
+                    .column("name", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                branched("teams")
+                    .fk_column("org_id", "orgs")
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                branched("memberships")
+                    .fk_column("team_id", "teams")
+                    .column("member", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .build(),
+    )
+}
+
+fn branch(byte: u8) -> BranchSelector {
+    BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
+}
+
+/// Insert `row` into `table` on branch `on`.
+fn seed_on(db: &Db, table: &str, row: RowUuid, pairs: &[(&str, Value)], on: &BranchSelector) {
+    let cells = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect::<BTreeMap<_, _>>();
+    block_on(db.insert(
+        table,
+        cells,
+        InsertOptions {
+            row_id: Some(row),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            target: ExactWriteTarget::Branch(on.clone()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+}
+
+/// A team deleted on a draft branch is still alive on main: alice, reading
+/// main, keeps getting the memberships added under it there. A delete lets
+/// go of a row's support only once no copy of it is alive.
+///
+/// ```
+/// alice ──subscribe on main──► server ──org 1, teams 1 and 3──► alice
+/// server: delete team 3 on draft (base main)
+/// server: insert membership 8 of team 3 on main ──► alice
+/// ```
+#[test]
+fn a_synced_join_keeps_following_a_row_deleted_on_another_branch() {
+    let (main, draft) = (branch(0xe1), branch(0xe2));
+    let schema = branched_schema();
+    let open_on = |node: u8, author: AuthorSubject| {
+        let config = DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        );
+        if node == 0 {
+            block_on(Db::open_history_complete(config))
+        } else {
+            block_on(Db::open(config))
+        }
+        .unwrap()
+    };
+    let server = open_on(0, AuthorSubject::SYSTEM);
+    seed_on(&server, "orgs", id(1, 1), &[("name", text("org 1"))], &main);
+    for n in [1, 3] {
+        seed_on(
+            &server,
+            "teams",
+            id(2, n),
+            &[("org_id", Value::Uuid(id(1, 1).0))],
+            &main,
+        );
+        seed_on(
+            &server,
+            "memberships",
+            id(3, n),
+            &[("team_id", Value::Uuid(id(2, n).0)), ("member", member(1))],
+            &main,
+        );
+    }
+    let client = open_on(1, user(1));
+    let (client_side, server_side) = duplex();
+    let _ = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    let view = ReadOpts::default().branch_view(main.clone(), None);
+    let memberships = client.prepare_query(&Query::from("memberships")).unwrap();
+    let held = |client: &Db| -> Vec<RowUuid> {
+        let mut ids: Vec<RowUuid> = block_on(client.all(
+            &memberships,
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                ..view.clone()
+            },
+        ))
+        .unwrap()
+        .iter()
+        .map(|row| row.row_uuid())
+        .collect();
+        ids.sort();
+        ids
+    };
+    let prepared = client.prepare_query(&orgs_with_members()).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, view.clone())).unwrap();
+    pump(&server, &client);
+    assert_eq!(held(&client), [id(3, 1), id(3, 3)]);
+
+    block_on(server.delete(
+        "teams",
+        id(2, 3),
+        DeleteOptions {
+            target: WriteTarget::BranchView {
+                head: draft,
+                base: Some(BranchViewBase::Current(main.clone())),
+            },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    pump(&server, &client);
+    seed_on(
+        &server,
+        "memberships",
+        id(3, 8),
+        &[("team_id", Value::Uuid(id(2, 3).0)), ("member", member(1))],
+        &main,
+    );
+    pump(&server, &client);
+    assert_eq!(
+        held(&client),
+        [id(3, 1), id(3, 3), id(3, 8)],
+        "team 3 is alive on main: its new membership ships"
+    );
 }
 
 /// A team deleted after the opening and then restored supports its org

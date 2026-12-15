@@ -3904,6 +3904,10 @@ struct Watches {
     /// [`Reached`]): a deleted row's support is let go of where nothing
     /// else reaches it ([`Watches::deleted`]).
     reached: HashMap<u64, Reached>,
+    /// Per key, the owners whose [`Reached`] has edges out of it: a
+    /// written row finds who followed its support without visiting every
+    /// owner.
+    reaching: HashMap<u64, HashSet<u64>>,
 }
 
 /// One owner's support as walked: which row reached each correlation key,
@@ -4166,7 +4170,11 @@ impl Watches {
             return;
         }
         let reached = self.reached.entry(owner).or_default();
-        reached.to.entry(from).or_default().insert(to);
+        let out = reached.to.entry(from).or_default();
+        if out.is_empty() {
+            self.reaching.entry(from).or_default().insert(owner);
+        }
+        out.insert(to);
         reached.from.entry(to).or_default().insert(from);
         if correlation {
             reached.correlations.insert(to);
@@ -4188,10 +4196,11 @@ impl Watches {
     /// lets go of.
     fn deleted(&mut self, key: u64) {
         let owners: Vec<u64> = self
-            .reached
-            .iter()
-            .filter(|(_, reached)| reached.to.contains_key(&key))
-            .map(|(owner, _)| *owner)
+            .reaching
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .copied()
             .collect();
         for owner in owners {
             if let Some(rows) = self.supported.get_mut(&owner) {
@@ -4204,7 +4213,16 @@ impl Watches {
             };
             let mut cut = vec![key];
             while let Some(node) = cut.pop() {
-                for child in reached.to.remove(&node).unwrap_or_default() {
+                let Some(children) = reached.to.remove(&node) else {
+                    continue;
+                };
+                if let Some(owners) = self.reaching.get_mut(&node) {
+                    owners.remove(&owner);
+                    if owners.is_empty() {
+                        self.reaching.remove(&node);
+                    }
+                }
+                for child in children {
                     let Some(from) = reached.from.get_mut(&child) else {
                         continue;
                     };
@@ -4234,9 +4252,7 @@ impl Watches {
 
     /// Whether some owner followed row watch `key`'s support.
     fn reaches_from(&self, key: u64) -> bool {
-        self.reached
-            .values()
-            .any(|reached| reached.to.contains_key(&key))
+        self.reaching.contains_key(&key)
     }
 
     /// Record that `owner` followed correlation `key` with `nested`.
@@ -4293,7 +4309,16 @@ impl Watches {
     fn release(&mut self, owner: u64) {
         self.nested.remove(&owner);
         self.supported.remove(&owner);
-        self.reached.remove(&owner);
+        if let Some(reached) = self.reached.remove(&owner) {
+            for from in reached.to.keys() {
+                if let Some(owners) = self.reaching.get_mut(from) {
+                    owners.remove(&owner);
+                    if owners.is_empty() {
+                        self.reaching.remove(from);
+                    }
+                }
+            }
+        }
         self.opened.remove(&owner);
         self.opening.remove(&owner);
         self.changes.remove(&owner);
@@ -16554,14 +16579,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // reached is let go of first, as the opening walk would not
                 // reach it, so a row written under it in the same tick does
                 // not ship either. A restore joins again below.
-                for ((table, row, key), _) in &written_keys {
-                    let row_key = id_watch(table, *row.0.as_bytes());
-                    if watch.reaches_from(row_key)
-                        && inner
-                            .current_image(table, *row, key)
-                            .await?
-                            .is_none_or(|found| found.deleted)
-                    {
+                // A row watch covers every branch copy of the row, as the
+                // walk follows it: the row supports nothing only once no
+                // copy is alive.
+                for ((table, row, _), keys) in &written_keys {
+                    let row_key = keys[0];
+                    if !watch.reaches_from(row_key) {
+                        continue;
+                    }
+                    let copies = inner
+                        .raw_images_where(table, false, "id = ?1", &[&Sql::Blob(
+                            row.0.as_bytes().to_vec(),
+                        )])
+                        .await?;
+                    if copies.iter().all(|copy| copy.deleted) {
                         watch.deleted(row_key);
                     }
                 }
