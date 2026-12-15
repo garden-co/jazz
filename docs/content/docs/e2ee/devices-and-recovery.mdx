@@ -183,7 +183,11 @@ To recover devices frozen this way, on `encryption.systemPolicies` 2:
 2. Let those users open the updated app. A device is no longer frozen for what comes after the
    lowering: it publishes its keys, moves its account to a post-quantum key and can approve devices
    again.
-3. Optionally raise it back to `"refuse"`. The recovered accounts keep working.
+3. Optionally raise it back to `"refuse"`, once `await jazz.encryption.keyCounts()` shows
+   `unpublished: 0` (and `jazz.deviceAccounts.keyCounts()` too, if you lowered it). The recovered
+   accounts keep working. Raising freezes again every active device that hasn't published by then,
+   including devices that clients on older releases enrolled while the setting was lowered; one
+   that is its account's only device stays frozen until you lower it again.
 
 On system policies 1, a device publishes but its account keeps its classical key, so move the app to
 2 before you raise the setting again.

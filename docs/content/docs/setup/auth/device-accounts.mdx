@@ -275,7 +275,11 @@ either: the app answers `post_quantum_required` and the client reports
    (and `jazz.encryption.setClassicalKeys("unpublished-only")` if the app encrypts; see
    [Devices and recovery](/docs/e2ee/devices-and-recovery)).
 2. Let those users open the updated app. Their client publishes its key and signs in with it.
-3. Optionally raise it back to `"refuse"`. Accounts that have published keep signing in.
+3. Optionally raise it back to `"refuse"`, once `await jazz.deviceAccounts.keyCounts()` shows
+   `unpublished: 0`. Accounts that have published keep signing in. Raising locks out again every
+   account that hasn't published by then, including accounts that clients on older releases
+   created while the setting was lowered: they can't sign in, and once updated they can't publish,
+   until you lower it again.
 
 `await jazz.deviceAccounts.keyCounts()` tells you how far the switch has gone before you tighten it:
 
