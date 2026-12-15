@@ -2099,6 +2099,76 @@ fn a_store_from_before_marker_positions_keeps_its_markers() {
     assert!(at.is_some(), "the next positioned marker adds the column");
 }
 
+/// A tick that adds the position column to a store from before marker
+/// positions, and then fails, rolls the column back with the marker. The
+/// store reads its markers from the file again rather than keep assuming
+/// the column: history reads of the marked table still work, and the next
+/// `CurrentHidden` adds the column again.
+#[test]
+fn a_rolled_back_tick_takes_the_position_column_with_it() {
+    use std::future::Future;
+    let schema = reviewer_history_schema();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.sqlite");
+    let server = open_server(&schema);
+    {
+        let client = open_bobs_store(&schema, &path);
+        link_with_features(&client, &server, jazz::wire::current_wire_features());
+        reviewed_then_private(&server);
+        pump(&server, &client);
+        assert_eq!(
+            remote_read(&server, &client, &history_of(note())),
+            ["reviewed"]
+        );
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE _jazz_withheld DROP COLUMN at")
+            .unwrap();
+    }
+    let positioned = || {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('_jazz_withheld') WHERE name = 'at'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    let client = open_bobs_store(&schema, &path);
+    link_with_features(&client, &server, jazz::wire::current_wire_features());
+    pump(&server, &client);
+    client.fail_after_next_withhold_for_test();
+    let bytes = postcard::to_allocvec(&history_of(note())).unwrap();
+    let opts = ReadOpts {
+        tier: jazz::db::ReadTier::Remote,
+        ..Default::default()
+    };
+    {
+        let read = client.all_serialized_query(&bytes, opts, None, None, None);
+        let mut read = std::pin::pin!(read);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut failed = false;
+        for _ in 0..50 {
+            if failed || read.as_mut().poll(&mut context).is_ready() {
+                break;
+            }
+            block_on(server.tick()).unwrap();
+            failed = block_on(client.tick()).is_err();
+        }
+        assert!(failed, "the tick that wrote the marker failed");
+    }
+    assert!(!positioned(), "the column rolled back with the tick");
+    assert_eq!(local(&client, &history_of(note())), ["reviewed"]);
+    assert!(local(&client, &the_note()).is_empty());
+    assert_eq!(
+        remote_read(&server, &client, &history_of(note())),
+        ["reviewed"]
+    );
+    assert!(positioned(), "the next CurrentHidden adds it again");
+    assert_eq!(local(&client, &history_of(note())), ["reviewed"]);
+}
+
 /// Bob's tab gives the note back to Alice, a version the server will not
 /// let him read; his worker holds the write, not yet settled. A history
 /// read from the tab, answered by the worker, lists the reviewed version
