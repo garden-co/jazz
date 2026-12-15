@@ -114,6 +114,12 @@ pub trait EncryptionRuntime {
     /// its first attempt is still connecting): a runtime never told takes
     /// the connection for up.
     fn link_changed(&self, _online: bool) {}
+    /// Called once, when the link is first live and the runtime was told
+    /// nothing before: the runtime took the connection for up already, so
+    /// nothing changes for it (no [`Self::link_changed`]), but from here
+    /// this client tells it when the link goes down, so a step that waits
+    /// for the server may rely on that notice to end its wait.
+    fn link_first_live(&self) {}
     /// Called when the client shuts down: ends the loop.
     fn stop(&self);
     /// What a read that waits for the server (a `Remote` read, a first load
@@ -468,8 +474,12 @@ impl Shared {
             .map(|status| status.phase.clone());
         let online = !paused && phase == Some(LinkPhase::Live);
         match self.encryption_online.get() {
-            // First live: the runtime took the connection for up already.
-            None if online => self.encryption_online.set(Some(true)),
+            // First live: the runtime took the connection for up already;
+            // it is only noted that the link's state is reported from here.
+            None if online => {
+                self.encryption_online.set(Some(true));
+                encryption.link_first_live();
+            }
             // The first attempt is still on its way: as at any start.
             None if !paused && matches!(phase, None | Some(LinkPhase::Connecting)) => {}
             Some(told) if told == online => {}
@@ -4338,6 +4348,99 @@ mod tests {
                     })
                     .await;
                     assert_eq!(*heard.borrow(), [false]);
+                })
+                .await;
+        }
+
+        /// What a runtime hears of the link: `Note` for the first live
+        /// link noted ([`EncryptionRuntime::link_first_live`]), else what
+        /// it is told.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Notice {
+            Note,
+            Told(bool),
+        }
+
+        struct Noting(Rc<RefCell<Vec<Notice>>>);
+
+        impl EncryptionRuntime for Noting {
+            fn after_tick(&self) {}
+            fn begin_streaming_upload<'a>(
+                &self,
+                begin: &'a mut dyn FnMut() -> futures::future::LocalBoxFuture<
+                    'a,
+                    Result<crate::db::StreamingValueUpload>,
+                >,
+                _ended: futures::future::LocalBoxFuture<'a, ()>,
+            ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>
+            {
+                begin()
+            }
+            fn link_changed(&self, online: bool) {
+                self.0.borrow_mut().push(Notice::Told(online));
+            }
+            fn link_first_live(&self) {
+                self.0.borrow_mut().push(Notice::Note);
+            }
+            fn stop(&self) {}
+        }
+
+        /// A client whose runtime records every notice, noted ones too,
+        /// over `connector`.
+        async fn noting(
+            connector: Arc<ScriptedConnector>,
+        ) -> (JazzClient, Rc<RefCell<Vec<Notice>>>) {
+            let notices = Rc::new(RefCell::new(Vec::new()));
+            let context = notes_context();
+            let declarations = E2eeDeclarations {
+                app_id: context.app_id,
+                environment: "test".to_owned(),
+                settings: EncryptionSettings::default(),
+                tables: BTreeMap::new(),
+            };
+            let runtime = Rc::clone(&notices);
+            let encryption = ClientEncryption {
+                hooks: Rc::new(PlainHooks(declarations)),
+                start: Some(Box::new(move |_, _| {
+                    Rc::new(Noting(runtime)) as Rc<dyn EncryptionRuntime>
+                })),
+                add_creator_as_member: false,
+            };
+            let client = JazzClient::connect_with(context, Some(connector), None, Some(encryption))
+                .await
+                .expect("open succeeds");
+            (client, notices)
+        }
+
+        /// The first live link is noted to the runtime, once, and not told:
+        /// the runtime took the connection for up, so nothing changes for
+        /// it, but it learns that this client tells it when the link goes
+        /// down, so the first drop is told like every later one (a delivery
+        /// pass's wait for the server relies on that notice to end).
+        #[tokio::test]
+        async fn a_first_live_link_is_noted_not_told() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (_hold, first) = oneshot::channel::<Outcome>();
+                    let (connector, _) = scripted(vec![first]);
+                    let (client, notices) = noting(connector).await;
+                    // Startup, the first attempt connecting: nothing heard.
+                    assert_eq!(*notices.borrow(), []);
+                    publish_live(&client.shared);
+                    assert_eq!(*notices.borrow(), [Notice::Note]);
+                    // Published again, still live: nothing more.
+                    publish_live(&client.shared);
+                    assert_eq!(*notices.borrow(), [Notice::Note]);
+
+                    // The first drop is told.
+                    client.disconnect();
+                    assert_eq!(*notices.borrow(), [Notice::Note, Notice::Told(false)]);
+                    client.shared.upstream_paused.send_replace(false);
+                    publish_live(&client.shared);
+                    assert_eq!(
+                        *notices.borrow(),
+                        [Notice::Note, Notice::Told(false), Notice::Told(true)]
+                    );
                 })
                 .await;
         }
