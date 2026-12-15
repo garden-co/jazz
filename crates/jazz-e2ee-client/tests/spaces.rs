@@ -9356,6 +9356,44 @@ fn statuses(answer: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
+/// The portable ID of alice's commit `tx`, as a write handle's `txId`
+/// names it (her device's node is `0xa1` repeated).
+fn alices_tx(tx: u64) -> String {
+    jazz::model::transaction::TransactionId::from_committed_tx(jazz::tx::TxId::new(
+        jazz::time::TxTime(tx),
+        jazz::ids::NodeUuid::from_bytes([0xa1; 16]),
+    ))
+    .to_string()
+}
+
+/// `membersDelivered` for `rows`, written in alice's commit `tx`.
+fn members_delivered_in(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    tx: u64,
+) -> serde_json::Value {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows, "tx": alices_tx(tx) }),
+    );
+    drive(server, &[db], async {
+        let mut call = call;
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                break answer;
+            }
+            futures::pending!();
+        }
+    })
+    .unwrap()
+}
+
 /// Bob reads `space`'s key.
 fn bob_holds_the_key(server: &Db, bob: &Device, space: uuid::Uuid) {
     bob.follow_notes(server);
@@ -9540,9 +9578,8 @@ fn a_wait_for_a_member_added_to_a_space_without_a_root_answers_at_once() {
 ///        first note (root) ──acked──► membersDelivered(note): delivered ──► close
 /// bob:   acquire ──► Held
 /// ```
-#[test]
-fn members_added_before_the_first_write_get_the_key_when_the_writer_closes_after_it() {
-    within(|| {
+fn members_added_before_the_first_write_get_the_key(rewritten: bool) {
+    within(move || {
         let server = secure_authority_with(&EncryptionSettings::default(), None);
         let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
         let alice = account_id(account(0xa1));
@@ -9566,8 +9603,29 @@ fn members_added_before_the_first_write_get_the_key_when_the_writer_closes_after
         )
         .unwrap();
         pump(&server, &db);
+        if rewritten {
+            // The row is written again before the first write's wait runs.
+            drive(
+                &server,
+                &[&db],
+                db.update(
+                    "notes",
+                    written.row_uuid(),
+                    note(space, "edited"),
+                    Default::default(),
+                ),
+            )
+            .unwrap();
+            pump(&server, &db);
+        }
         assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
-        let answer = members_delivered(&server, &db, &runtime, &[written.row_uuid().0]);
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
         assert_eq!(statuses(&answer), ["delivered"], "{answer}");
         // The tab closes at once.
         runtime.stop();
@@ -9577,6 +9635,18 @@ fn members_added_before_the_first_write_get_the_key_when_the_writer_closes_after
         assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
         bob_holds_the_key(&server, &others[0], space);
     });
+}
+
+#[test]
+fn members_added_before_the_first_write_get_the_key_when_the_writer_closes_after_it() {
+    members_added_before_the_first_write_get_the_key(false);
+}
+
+/// Contract: the first write's wait still waits for the deliveries when
+/// the row is written again (create, then patch) before that wait runs.
+#[test]
+fn members_added_before_the_first_write_get_the_key_though_the_row_was_written_again() {
+    members_added_before_the_first_write_get_the_key(true);
 }
 
 /// Contract: a write to a space whose root exists stages none: a wait for
@@ -9600,7 +9670,13 @@ fn a_wait_for_a_write_that_stages_no_root_has_nothing_to_wait_for() {
         .unwrap();
         pump(&server, &db);
 
-        let answer = members_delivered(&server, &db, &runtime, &[written.row_uuid().0]);
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
         assert_eq!(statuses(&answer), ["none"], "{answer}");
         assert!(!client.member_deliveries_waited_for_test());
         runtime.stop();
@@ -9630,7 +9706,13 @@ fn a_wait_for_a_root_write_names_each_member_left_to_later() {
         .unwrap();
         pump(&server, &db);
 
-        let answer = members_delivered(&server, &db, &runtime, &[written.row_uuid().0]);
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
         assert_eq!(statuses(&answer), ["pending"], "{answer}");
         let left = &answer["members"][0]["pending"];
         assert_eq!(left.as_array().unwrap().len(), 1, "{answer}");
@@ -9711,34 +9793,40 @@ fn a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(later: LaterWrite)
         pump(&server, &db);
         let row = written.row_uuid();
 
-        drive(
+        let later_tx = drive(
             &server,
             &[&db],
             host_write(&client, &db, async || match later {
                 LaterWrite::Update => db
                     .update("notes", row, note(space, "edited"), Default::default())
                     .await
-                    .map(|_| ()),
+                    .map(|written| written.mergeable_tx_id()),
                 LaterWrite::Upsert => db
                     .upsert("notes", row, note(space, "edited"), Default::default())
                     .await
-                    .map(|_| ()),
+                    .map(|written| written.mergeable_tx_id()),
                 LaterWrite::Transaction => {
                     let open = jazz::tools::OpenTransactionId::new();
                     db.begin_mergeable(open).await?;
                     db.tx_ref(open)
                         .update("notes", row, note(space, "edited"), Default::default())
                         .await?;
-                    db.commit_mergeable_handle(open).await.map(|_| ())
+                    db.commit_mergeable_handle(open)
+                        .await
+                        .map(|receipt| receipt.0)
                 }
             }),
         )
         .unwrap();
         pump(&server, &db);
 
-        let answer = members_delivered(&server, &db, &runtime, &[row.0]);
+        let answer = members_delivered_in(&server, &db, &runtime, &[row.0], later_tx);
         assert_eq!(statuses(&answer), ["none"], "{answer}");
         assert!(!client.member_deliveries_waited_for_test());
+        // The first write's wait still waits for the member left to later.
+        let answer =
+            members_delivered_in(&server, &db, &runtime, &[row.0], written.mergeable_tx_id());
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
         runtime.stop();
     });
 }

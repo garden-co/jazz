@@ -584,7 +584,6 @@ impl E2eeHooks for Hooks {
         // which no wait finds.
         let mark = |root_id: String| crate::state::RootWrite {
             space: address.clone(),
-            table: write.table.to_owned(),
             root_id,
         };
         if write.streamed_column.is_some() {

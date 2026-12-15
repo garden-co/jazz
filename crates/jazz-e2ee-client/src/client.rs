@@ -893,32 +893,32 @@ impl E2eeClient {
             .collect()
     }
 
-    /// For each of `rows` whose write stored its space's root, the space
-    /// and its members other than this account, from the local store. A
-    /// wait for such a write waits for the key delivery to each of them, as
-    /// for members its write added; they are taken in as such.
+    /// For each of `rows` whose write, in transaction `tx`, stored its
+    /// space's root, the space and its members other than this account,
+    /// from the local store. A wait for such a write waits for the key
+    /// delivery to each of them, as for members its write added; they are
+    /// taken in as such.
     ///
-    /// A row's mark answers only for the write that stored the root: the
-    /// row's current version and the root were accepted at one position,
-    /// in one transaction. A later write of the row, in a transaction of
-    /// its own, has nothing to wait for, and the mark is forgotten then.
+    /// A row's mark answers only for the transaction that stored the root
+    /// (`tx` is the root's `$transactionId`): a later write of the row has
+    /// nothing to wait for, and a later write does not take the wait away
+    /// from the first. Without `tx`, no row has members to wait for.
     pub async fn root_members(
         &self,
         db: &Db,
         rows: &[RowUuid],
+        tx: Option<&str>,
     ) -> Result<BTreeMap<RowUuid, RootMembers>, ClientError> {
         let mut found = BTreeMap::new();
+        let Some(tx) = tx else {
+            return Ok(found);
+        };
         for row in rows {
             let Some(root) = self.shared.added_members.borrow().root_of(*row) else {
                 continue;
             };
-            match self.stored_root(db, *row, &root).await? {
-                Some(true) => {}
-                Some(false) => {
-                    self.shared.added_members.borrow_mut().root_forgotten(*row);
-                    continue;
-                }
-                None => continue,
+            if !Self::stored_in(db, &root.root_id, tx).await? {
+                continue;
             }
             let members = crate::spaces::local_members(db, &root.space).await?;
             let bound = self.shared.member_queue_bound();
@@ -952,48 +952,38 @@ impl E2eeClient {
         Ok(found)
     }
 
-    /// Whether the current version of `row` was stored with `root`: both
-    /// accepted at one position. `None` while that is not known yet (the
-    /// root is not accepted, or this store has never had an upstream).
-    async fn stored_root(
-        &self,
-        db: &Db,
-        row: RowUuid,
-        root: &crate::state::RootWrite,
-    ) -> Result<Option<bool>, ClientError> {
-        let position = |read: jazz::e2ee::ProvisionalRead| match read.rows.first() {
-            None => Some(None),
-            Some((_, jazz::e2ee::Provisional::Accepted(at))) => Some(Some(*at)),
-            Some((_, jazz::e2ee::Provisional::Own(_))) => None,
-        };
-        let read = |table: &str, id: &str| {
-            let query = crate::spaces::by_id(table, id);
-            async move {
-                let query = query?;
-                match db.provisional_read(&db.prepare_query(&query)?).await {
-                    Ok(read) => Ok(Some(read)),
-                    Err(error) if error.code == jazz::db::ErrorCode::NotObserved => Ok(None),
-                    Err(error) => Err(ClientError::from(error)),
-                }
-            }
-        };
-        let Some(stored) = read(crate::account::rows::SPACE_ROOTS, &root.root_id).await? else {
-            return Ok(None);
-        };
-        let root_at = match position(stored) {
-            // Not stored: dropped, or refused.
-            Some(None) => return Ok(Some(false)),
-            Some(Some(at)) => at,
-            None => return Ok(None),
-        };
-        let id = uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
-        let Some(current) = read(&root.table, &id).await? else {
-            return Ok(None);
-        };
-        Ok(Some(match position(current) {
-            Some(Some(at)) => at == root_at,
-            // Deleted, or a later write of its own not accepted yet.
-            Some(None) | None => false,
+    /// Whether the space root `root_id` was stored by transaction `tx` (a
+    /// committed transaction's portable ID): the root's version in the
+    /// local history names it.
+    async fn stored_in(db: &Db, root_id: &str, tx: &str) -> Result<bool, ClientError> {
+        let query = crate::spaces::by_id(
+            &format!(
+                "{}{}",
+                jazz::schema::history::HISTORY_PREFIX,
+                crate::account::rows::SPACE_ROOTS
+            ),
+            root_id,
+        )?;
+        let versions = db
+            .all(&db.prepare_query(&query)?, Default::default())
+            .await?;
+        Ok(versions.iter().any(|version| {
+            matches!(
+                version.cell(jazz::schema::history::TRANSACTION_ID_COLUMN),
+                Some(jazz::records::Value::Tuple(parts))
+                    if matches!(
+                        parts.as_slice(),
+                        [jazz::records::Value::U64(time), jazz::records::Value::Uuid(node)]
+                            if jazz::model::transaction::TransactionId::from_committed_tx(
+                                jazz::tx::TxId::new(
+                                    jazz::time::TxTime(*time),
+                                    jazz::ids::NodeUuid::from_bytes(*node.as_bytes()),
+                                ),
+                            )
+                            .to_string()
+                                == tx
+                    )
+            )
         }))
     }
 

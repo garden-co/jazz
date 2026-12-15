@@ -1521,7 +1521,14 @@ impl Encryption {
                 };
                 // A row whose write stored its space's root waits for the
                 // space's members, each as a member row of its own.
-                let roots = client.root_members(db, &rows).await.map_err(describe)?;
+                // The transaction of the write waited for, whose rows are
+                // among `rows`: a row whose write in it stored its space's
+                // root waits for the space's members.
+                let tx = match args.get("tx") {
+                    None | Some(Value::Null) => None,
+                    Some(tx) => Some(tx.as_str().ok_or("`tx` must be a transaction ID")?),
+                };
+                let roots = client.root_members(db, &rows, tx).await.map_err(describe)?;
                 let mut waited: Vec<jazz::ids::RowUuid> = Vec::new();
                 for row in &rows {
                     match roots.get(row) {

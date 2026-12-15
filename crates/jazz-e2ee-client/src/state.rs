@@ -2068,12 +2068,11 @@ pub(crate) struct AddedMember {
     pub account: String,
 }
 
-/// A write that staged a space's root: the row it wrote, in `table`, and
-/// the root's row ID in the space roots table.
+/// A write that staged a space's root: the space, and the root's row ID
+/// in the space roots table.
 #[derive(Debug, Clone)]
 pub(crate) struct RootWrite {
     pub space: SpaceAddress,
-    pub table: String,
     pub root_id: String,
 }
 
@@ -2249,7 +2248,7 @@ impl AddedMembers {
         self.roots.get(&row).map(|(root, _)| root.clone())
     }
 
-    /// Forgets the mark of `row`: its write's root is settled for waits.
+    /// Forgets the mark of `row`.
     pub(crate) fn root_forgotten(&mut self, row: RowUuid) {
         if let Some((_, seq)) = self.roots.remove(&row) {
             self.roots_order.remove(&seq);
