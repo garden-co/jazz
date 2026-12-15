@@ -369,12 +369,50 @@ impl E2eeClient {
         skipped: &Cell<usize>,
         account_ids: &[String],
     ) -> Result<Vec<PublicAccountLedger>, ClientError> {
-        let mut accounts = self.read_public_rows(db, tx, skipped, account_ids).await?;
-        self.read_public_device_keys(db, tx, skipped, &mut accounts)
-            .await?;
+        // In a batch of the background pass, an account another space of
+        // the batch read in this transaction is not read again: the read is
+        // already in the transaction's read set, at the same cut.
+        let batch = self
+            .shared
+            .batch_accounts
+            .borrow()
+            .as_ref()
+            .is_some_and(|(batch, _)| *batch == tx);
+        let missing: Vec<String> = if batch {
+            let cached = self.shared.batch_accounts.borrow();
+            let (_, cached) = cached.as_ref().expect("a batch");
+            account_ids
+                .iter()
+                .filter(|id| !cached.contains_key(*id))
+                .cloned()
+                .collect()
+        } else {
+            account_ids.to_vec()
+        };
+        let mut read = BTreeMap::new();
+        if !missing.is_empty() {
+            let mut accounts = self.read_public_rows(db, tx, skipped, &missing).await?;
+            self.read_public_device_keys(db, tx, skipped, &mut accounts)
+                .await?;
+            for id in &missing {
+                read.insert(
+                    id.clone(),
+                    accounts.remove(id).expect("every account has a ledger").0,
+                );
+            }
+        }
+        if !batch {
+            return Ok(account_ids
+                .iter()
+                .map(|id| read.remove(id).expect("every account was read"))
+                .collect());
+        }
+        let mut cached = self.shared.batch_accounts.borrow_mut();
+        let (_, cached) = cached.as_mut().expect("a batch");
+        cached.extend(read);
         Ok(account_ids
             .iter()
-            .map(|id| accounts.remove(id).expect("every account has a ledger").0)
+            .map(|id| cached.get(id).expect("every account was read").clone())
             .collect())
     }
 

@@ -43,6 +43,42 @@ const UNSEALABLE: &str = "its sealing key cannot be sealed to";
 /// misbehaving server from keeping a pass busy forever.
 const MAX_BATCHES: usize = 100;
 
+/// The most spaces one transaction of the session's background pass reads
+/// (see [`E2eeClient::background_steps`]). Its spaces share the reads of
+/// the accounts they name, so a returning device downloads those once per
+/// batch, not once per space; the batch stays short enough that a read the
+/// app makes meanwhile, which stops the step, loses little.
+pub(crate) const BACKGROUND_BATCH: usize = 16;
+
+/// What a batch of the background pass did for one of its spaces.
+enum BatchServed {
+    /// Its pass ran to the end in the batch: `premature` when it read this
+    /// account's member row but no accepted root (see
+    /// [`E2eeClient::background_step`]).
+    Done { premature: bool },
+    /// It wrote, or left a rotation's rest: its own step goes on with it.
+    Own,
+    /// The batch ended before it.
+    NotReached,
+}
+
+/// The batch accounts of a transaction, cleared when the transaction's
+/// attempt ends (see [`crate::state::Shared::batch_accounts`]).
+struct BatchAccounts<'a>(&'a E2eeClient);
+
+impl<'a> BatchAccounts<'a> {
+    fn begin(client: &'a E2eeClient, tx: OpenTransactionId) -> Self {
+        *client.shared.batch_accounts.borrow_mut() = Some((tx, BTreeMap::new()));
+        Self(client)
+    }
+}
+
+impl Drop for BatchAccounts<'_> {
+    fn drop(&mut self) {
+        self.0.shared.batch_accounts.borrow_mut().take();
+    }
+}
+
 /// Failed attempts in a row after which the rest of a rotation is left to
 /// this device's background pass and the pass of any holder (protocol
 /// §3.4).
@@ -70,6 +106,7 @@ fn attempt_failed(failures: &mut u32, online: bool) -> Option<std::time::Duratio
 
 /// A space of the session's background pass (see
 /// [`E2eeClient::background_spaces`]).
+#[derive(Clone)]
 pub(crate) struct BackgroundSpace {
     pub space: SpaceAddress,
     /// This device held keys of it when the pass began.
@@ -181,6 +218,10 @@ impl E2eeClient {
         resume: bool,
         mut targets: Option<&mut Targets>,
     ) -> Result<(usize, PassOutcome, usize), ClientError> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.shared.member_watch.borrow().fail_passes_of.as_ref() == Some(space) {
+            return Err(crate::StoreError::Failed("pass failed for the test".into()).into());
+        }
         if let Some(targets) = targets.as_deref_mut() {
             targets.members.clear();
             targets.pending.clear();
@@ -1024,13 +1065,26 @@ impl E2eeClient {
         db: &Db,
         step: &BackgroundSpace,
     ) -> Result<bool, ClientError> {
+        self.background_step_with(db, step, true).await
+    }
+
+    /// [`Self::background_step`]; `announce`: the step's start is recorded
+    /// for tests, unless a batch already recorded it.
+    async fn background_step_with(
+        &self,
+        db: &Db,
+        step: &BackgroundSpace,
+        #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))] announce: bool,
+    ) -> Result<bool, ClientError> {
         let space = &step.space;
         #[cfg(any(test, feature = "testing"))]
-        self.shared
-            .member_watch
-            .borrow_mut()
-            .work
-            .push(("background", space.clone()));
+        if announce {
+            self.shared
+                .member_watch
+                .borrow_mut()
+                .work
+                .push(("background", space.clone()));
+        }
         #[cfg(any(test, feature = "testing"))]
         if self.shared.member_watch.borrow().hold_background
             || self
@@ -1059,6 +1113,181 @@ impl E2eeClient {
             Ok(true)
         };
         acquired.and(passed)
+    }
+
+    /// Steps of the session's background pass over `steps`, with the
+    /// outcome of each as [`E2eeClient::background_step`] gives it, or
+    /// `None` for a step this call did not run, which is due again. One
+    /// step runs on its own. Several, each [`Self::batchable`], run in one
+    /// serializable transaction that reads every account their spaces name
+    /// once (protocol §3.4: each delivery's read set still holds its
+    /// recipient's account rows, at the transaction's cut). The batch ends
+    /// at the first space that writes a delivery, so a transaction writes at
+    /// most one space's batch of deliveries, as a single pass does; that
+    /// space's own step goes on with it, and the spaces after it are not
+    /// run. A batch that fails (offline, a refused read, a space whose
+    /// history fails) wrote nothing: each of its spaces then runs its own
+    /// step, so a failing space holds back no other one's deliveries, and
+    /// offline each fails with the offline reason.
+    pub(crate) async fn background_steps(
+        &self,
+        db: &Db,
+        steps: &[BackgroundSpace],
+    ) -> Vec<Option<Result<bool, ClientError>>> {
+        if let [step] = steps {
+            return vec![Some(self.background_step(db, step).await)];
+        }
+        let spaces: Vec<&SpaceAddress> = steps.iter().map(|step| &step.space).collect();
+        let Ok(served) = self.pass_batch(db, &spaces).await else {
+            let mut outcomes = Vec::with_capacity(steps.len());
+            for step in steps {
+                outcomes.push(Some(self.background_step(db, step).await));
+            }
+            return outcomes;
+        };
+        let mut outcomes = Vec::with_capacity(steps.len());
+        for (step, served) in steps.iter().zip(served) {
+            outcomes.push(match served {
+                BatchServed::Done { premature } => {
+                    // As the step's own pass does: a key of a refused
+                    // creation this device holds is repaired after it.
+                    let repaired = if self.holds_refused_key(&step.space) {
+                        self.repair_auto(db, &step.space).await.map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    Some(repaired.map(|()| !premature))
+                }
+                BatchServed::Own => Some(self.background_step_with(db, step, false).await),
+                BatchServed::NotReached => None,
+            });
+        }
+        outcomes
+    }
+
+    /// Whether `step` may run in a batch of the background pass: only its
+    /// pass is due, with nothing of a rotation of this device's to finish,
+    /// and no test holds or fails passes.
+    pub(crate) fn batchable(&self, step: &BackgroundSpace) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let watch = self.shared.member_watch.borrow();
+            if watch.hold_background
+                || watch.hold_background_space.is_some()
+                || watch.fail_passes > 0
+                || watch.hold_passes_after_read
+                || watch.hold_pass_author_steps
+                || watch.pass_limits.is_some()
+                || watch.hide_pass_writes
+            {
+                return false;
+            }
+        }
+        step.held
+            && !step.newer
+            && !self
+                .shared
+                .member_watch
+                .borrow()
+                .pending_deliveries
+                .contains_key(&step.space)
+    }
+
+    /// One batch of the background pass over `spaces`, in one serializable
+    /// transaction (see [`E2eeClient::background_steps`]): what it did for
+    /// each space, in order. A failure fails the whole batch, which wrote
+    /// nothing: every space then runs its own step.
+    async fn pass_batch(
+        &self,
+        db: &Db,
+        spaces: &[&SpaceAddress],
+    ) -> Result<Vec<BatchServed>, ClientError> {
+        self.ensure_open()?;
+        if !self.shared.keys.borrow().online {
+            return Err(offline());
+        }
+        // Only a change queued before this pass's reads is served by it.
+        let queued: Vec<_> = {
+            let watch = self.shared.member_watch.borrow();
+            spaces
+                .iter()
+                .map(|space| {
+                    watch
+                        .member_passes
+                        .get(*space)
+                        .map(|pending| pending.queued)
+                })
+                .collect()
+        };
+        let mut previous: Vec<Option<DeliveryChain<'_>>> = spaces.iter().map(|_| None).collect();
+        #[cfg(any(test, feature = "testing"))]
+        let announced = std::cell::RefCell::new(BTreeSet::new());
+        let read = self
+            .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                let _batch = BatchAccounts::begin(self, tx);
+                let mut read = Vec::with_capacity(spaces.len());
+                for (space, previous) in spaces.iter().zip(previous.iter_mut()) {
+                    *previous = None;
+                    // Its step and its pass begin, once per batch.
+                    #[cfg(any(test, feature = "testing"))]
+                    if announced.borrow_mut().insert((*space).clone()) {
+                        let mut watch = self.shared.member_watch.borrow_mut();
+                        watch.work.push(("background", (*space).clone()));
+                        watch.work.push(("pass", (*space).clone()));
+                    }
+                    let (written, served, _) = self
+                        .deliver_step(db, tx, space, previous, true, None)
+                        .await?;
+                    read.push((written, served));
+                    // Its deliveries are committed with this transaction:
+                    // the batch ends with them.
+                    if written > 0 {
+                        break;
+                    }
+                }
+                Ok(read)
+            }))
+            .await
+            .map_err(|error| self.forget_account_on(error))?;
+        let mut served = Vec::with_capacity(spaces.len());
+        for (at, space) in spaces.iter().enumerate() {
+            let Some(&(written, outcome)) = read.get(at) else {
+                served.push(BatchServed::NotReached);
+                continue;
+            };
+            // A space that wrote goes on with its own pass, which reads it
+            // again until it finds nothing more to write. So does one whose
+            // pass left a rotation rest to finish.
+            if written > 0
+                || self
+                    .shared
+                    .member_watch
+                    .borrow()
+                    .pending_deliveries
+                    .contains_key(*space)
+            {
+                served.push(BatchServed::Own);
+                continue;
+            }
+            self.compact_after_pass(db, space, previous[at].as_ref())
+                .await;
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.capped_passes.remove(*space);
+            if outcome == PassOutcome::Served
+                && let Some(queued) = queued[at]
+                && watch
+                    .member_passes
+                    .get(*space)
+                    .map(|pending| pending.queued)
+                    == Some(queued)
+            {
+                watch.member_passes.remove(*space);
+            }
+            served.push(BatchServed::Done {
+                premature: outcome == PassOutcome::Premature,
+            });
+        }
+        Ok(served)
     }
 
     /// After a device removal this device made: the pass over every space

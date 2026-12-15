@@ -1708,6 +1708,43 @@ impl E2eeClient {
         .await
     }
 
+    /// The runtime's background steps over `spaces`, which this device
+    /// holds keys of, as one turn of its background pass runs them: in
+    /// batches that share their account reads. Whether each step is done
+    /// with its space, `None` for a step the batch did not run.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn background_steps_for_test(
+        &self,
+        db: &jazz::db::Db,
+        spaces: &[jazz::e2ee::SpaceAddress],
+    ) -> Result<Vec<Option<Result<bool, ClientError>>>, ClientError> {
+        let steps = spaces
+            .iter()
+            .map(|space| {
+                Ok(crate::spaces::BackgroundSpace {
+                    space: crate::spaces::protocol_address(space)?,
+                    held: true,
+                    newer: false,
+                })
+            })
+            .collect::<Result<Vec<_>, ClientError>>()?;
+        Ok(self.background_steps(db, &steps).await)
+    }
+
+    /// Every pass over `space` fails from now on, in a batch of the
+    /// background pass or on its own (`None`: none does).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_passes_of_for_test(
+        &self,
+        space: Option<&jazz::e2ee::SpaceAddress>,
+    ) -> Result<(), ClientError> {
+        self.shared.member_watch.borrow_mut().fail_passes_of =
+            space.map(crate::spaces::protocol_address).transpose()?;
+        Ok(())
+    }
+
     /// When the runtime is next woken to retry the rest of a rotation:
     /// how long from now (`None`: no retry is scheduled).
     #[doc(hidden)]

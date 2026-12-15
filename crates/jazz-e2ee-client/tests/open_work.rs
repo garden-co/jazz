@@ -4265,3 +4265,156 @@ fn a_device_holding_every_version_acquires_nothing_at_reopen() {
         session.close();
     });
 }
+
+/// Alice's `spaces` one-row spaces, each with her as its only member, and
+/// her device that opened once since.
+fn alice_alone_holding(server: &Db, dir: &Path, spaces: usize) -> (Returning, Vec<uuid::Uuid>) {
+    let alice = Returning::new(dir, account(0xa1), 1);
+    let session = alice.open(server);
+    let created = (0..spaces)
+        .map(|_| session.space_of(server, &[alice.id()]))
+        .collect();
+    session.settle(server);
+    session.close();
+    (alice, created)
+}
+
+/// The account rows a reopen of Alice's device is shipped: her one row in
+/// each of these tables, once per read of her public account.
+const ACCOUNT_TABLES: [&str; 3] = [
+    "__e2ee_account_keys",
+    "__e2ee_device_keys",
+    "__e2ee_account_roots",
+];
+
+/// Contract: a returning device's background pass reads the accounts its
+/// spaces name once per batch of spaces, not once per space (protocol
+/// §3.4): its spaces share one transaction, whose read set still holds
+/// each account the batch reads. Alice holds 32 spaces, so 2 batches; the
+/// session's own account reads add 3. A reopen is shipped each of her
+/// account rows 5 times, where a transaction per space ships it 35 times,
+/// and the rows it is shipped stay under 3.5 KB per space (about 3 KB:
+/// each space's root and member rows, and the accounts once per batch;
+/// about 7.6 KB with a transaction per space).
+///
+/// ```text
+/// alice ──32 spaces, alone──► server
+/// alice ──reopen: 2 batches of 16──► each account row shipped 3 + 2 times
+/// ```
+#[test]
+fn a_reopen_reads_each_account_once_per_batch_of_spaces() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, spaces) = alice_alone_holding(&server, dir.path(), 32);
+        for reopen in 0..2 {
+            count_shipped_rows();
+            let session = alice.open(&server);
+            let shipped = shipped_rows();
+            let (_, background) = split(session.work());
+            assert_eq!(background.len(), 32, "reopen {reopen}");
+            for table in ACCOUNT_TABLES {
+                assert_eq!(
+                    shipped.get(table).map(|(rows, _)| *rows),
+                    Some(5),
+                    "reopen {reopen}: {table}: {shipped:?}"
+                );
+            }
+            // Her device's two published post-quantum keys.
+            assert_eq!(
+                shipped.get("__e2ee_commitments").map(|(rows, _)| *rows),
+                Some(10),
+                "reopen {reopen}: {shipped:?}"
+            );
+            let (_, bytes) = shipped["Rows"];
+            assert!(
+                bytes / spaces.len() < 3_500,
+                "reopen {reopen}: {} B of rows per space: {shipped:?}",
+                bytes / spaces.len()
+            );
+            session.close();
+        }
+    });
+}
+
+/// Contract: a space whose pass fails in a batch holds back no other
+/// space's deliveries: the batch writes nothing, every space of it runs its
+/// own step, and only the failing one fails.
+///
+/// ```text
+/// alice ──adds carol to S1, S2, S3, then dies
+/// bob   ──background steps [S1 ✕, S2, S3]──► carol served in S2 and S3; S1 failed
+/// ```
+#[test]
+fn a_space_failing_in_a_batch_holds_back_no_other_spaces_deliveries() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let adder = alice.open_quiet(&server);
+        for space in &spaces {
+            adder.add_member(&server, *space, &carol.id());
+        }
+        adder.close();
+
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        session
+            .client
+            .fail_passes_of_for_test(Some(&addresses[0]))
+            .unwrap();
+        let outcomes = drive(
+            &server,
+            &[&session.db],
+            session
+                .client
+                .background_steps_for_test(&session.db, &addresses),
+        )
+        .unwrap();
+        assert!(matches!(outcomes[0], Some(Err(_))), "{outcomes:?}");
+        assert!(matches!(outcomes[1], Some(Ok(true))), "{outcomes:?}");
+        assert!(matches!(outcomes[2], Some(Ok(true))), "{outcomes:?}");
+        pump(&server, &session.db);
+        assert_eq!(deliveries_to(&server, spaces[0], &carol.id()), 0);
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 1);
+        assert_eq!(deliveries_to(&server, spaces[2], &carol.id()), 1);
+        session.close();
+    });
+}
+
+/// Contract: offline, every space of a batch fails with the offline
+/// reason, as a single space's step does (jazz#6648).
+#[test]
+fn offline_every_space_of_a_batch_fails_with_the_offline_reason() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        session.client.set_online(false);
+        let outcomes = drive(
+            &server,
+            &[&session.db],
+            session
+                .client
+                .background_steps_for_test(&session.db, &addresses),
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes {
+            let error = outcome
+                .as_ref()
+                .expect("run")
+                .as_ref()
+                .expect_err("offline");
+            assert!(
+                error.to_string().contains("this client is offline"),
+                "{outcomes:?}"
+            );
+        }
+        session.close();
+    });
+}
