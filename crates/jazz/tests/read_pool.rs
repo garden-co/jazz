@@ -425,7 +425,8 @@ fn caches_loaded_during_a_writers_transaction_are_not_kept_after_it() {
 }
 
 /// A panic opening a worker's store (outside any read) fails the read it
-/// was opening for, and the worker serves the next one.
+/// was opening for and faults the pool, as an open that errs does; the
+/// worker serves the next read, and the fault clears.
 #[test]
 fn a_panic_while_opening_fails_that_read_alone() {
     let path = scratch("open-panic");
@@ -467,7 +468,12 @@ fn a_panic_while_opening_fails_that_read_alone() {
         }
         other => panic!("expected a failure, got {other:?}"),
     }
+    assert!(
+        fixture.pool.fault().is_some(),
+        "a failed open faults the pool"
+    );
     assert_eq!(fixture.done(&fixture.pool.submit(labels)).0, ["a"]);
+    assert_eq!(fixture.pool.fault(), None, "and opening again clears it");
 }
 
 /// Writes a client makes as its own node (thin clients' origin writes,

@@ -38,8 +38,10 @@
 //!   one of Jazz's own tables other than the ones only rows and their
 //!   bookkeeping live in ([`feeds_caches`]), or changes the schema: before
 //!   that statement runs, and so before its commit is visible;
-//! - `done`, which catches up with `started` once the writer is outside
-//!   any transaction again (that commit is visible, or rolled back).
+//! - `done`, which catches up with `started` when the writer ends a
+//!   transaction and is outside any (that commit is visible, or rolled
+//!   back). A cache write outside any transaction is counted done at the
+//!   end of the writer's next one; until then workers only reopen more.
 //!
 //! A worker notes `done` before it begins the snapshot it loads its caches
 //! in: every write counted there is visible in that snapshot. A later read
@@ -150,7 +152,7 @@ struct Shared {
     queue: Mutex<Queue>,
     ready: Condvar,
     /// The read each worker is running, cancelled when the pool drops.
-    running: Arc<Mutex<Vec<Option<Arc<TicketState>>>>>,
+    running: Mutex<Vec<Option<Arc<TicketState>>>>,
     wake: Wake,
     stats: Stats,
     fault: Mutex<Option<String>>,
@@ -221,12 +223,20 @@ struct TicketState {
     cancelled: AtomicBool,
     outcome: Mutex<Option<ReadOutcome<Box<dyn Any + Send>>>>,
     interrupt: Mutex<Option<rusqlite::InterruptHandle>>,
+    /// The flag of the worker running it, which its connection's progress
+    /// handler checks ([`Worker::cancel`]).
+    watch: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl TicketState {
     fn cancel(&self) {
         if self.cancelled.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Ok(watch) = self.watch.lock()
+            && let Some(watch) = watch.as_ref()
+        {
+            watch.store(true, Ordering::Release);
         }
         if let Ok(interrupt) = self.interrupt.lock()
             && let Some(interrupt) = interrupt.as_ref()
@@ -293,7 +303,7 @@ impl ReadPool {
             generation,
             queue: Mutex::default(),
             ready: Condvar::new(),
-            running: Arc::new(Mutex::new(vec![None; config.workers])),
+            running: Mutex::new(vec![None; config.workers]),
             wake,
             stats: Stats::default(),
             fault: Mutex::default(),
@@ -465,6 +475,10 @@ struct Reader {
 #[derive(Default)]
 struct Worker {
     reader: Option<Reader>,
+    /// Set while the read it runs is cancelled: its connection's progress
+    /// handler stops the statement running then (one per worker, so the
+    /// check every few steps takes no lock).
+    cancel: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -489,9 +503,14 @@ impl Worker {
                 shared.stats.cancelled.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            self.watch(&ticket);
             let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.serve(shared, index, job, &ticket)
+                self.serve(shared, job, &ticket)
             }));
+            if let Ok(mut watch) = ticket.watch.lock() {
+                watch.take();
+            }
+            self.cancel.store(false, Ordering::Release);
             let outcome = served.unwrap_or_else(|panic| {
                 // Outside the read itself (opening, pinning): start afresh.
                 self.reader = None;
@@ -512,6 +531,17 @@ impl Worker {
         }
         // Closes the worker's connection before the pool's drop returns.
         self.reader.take();
+    }
+
+    /// Point `ticket`'s cancellation at this worker's flag.
+    fn watch(&self, ticket: &TicketState) {
+        if let Ok(mut watch) = ticket.watch.lock() {
+            *watch = Some(Arc::clone(&self.cancel));
+        }
+        // Cancelled before the flag was in place.
+        if ticket.cancelled.load(Ordering::Acquire) {
+            self.cancel.store(true, Ordering::Release);
+        }
     }
 
     /// The next read, noted as worker `index`'s while it runs (under the
@@ -536,11 +566,10 @@ impl Worker {
     fn serve(
         &mut self,
         shared: &Shared,
-        index: usize,
         job: Job,
         ticket: &TicketState,
     ) -> ReadOutcome<Box<dyn Any + Send>> {
-        let at = match self.pin(shared, index) {
+        let at = match self.pin(shared) {
             Ok(at) => at,
             Err(error) => return ReadOutcome::Failed(error),
         };
@@ -592,7 +621,7 @@ impl Worker {
     /// Begin a read transaction on a reader whose caches describe its
     /// snapshot, opening a new one inside it when they may not; the
     /// snapshot's commit seq.
-    fn pin(&mut self, shared: &Shared, index: usize) -> Result<u64, Error> {
+    fn pin(&mut self, shared: &Shared) -> Result<u64, Error> {
         if let Some(reader) = &self.reader {
             let pinned = reader.db.begin_read_snapshot()?;
             if shared.generation.started() == reader.done
@@ -603,7 +632,7 @@ impl Worker {
             let _ = reader.db.end_read_snapshot();
             self.reader = None;
         }
-        match Self::open(shared, index) {
+        match Self::open(shared, &self.cancel) {
             Ok((reader, seq)) => {
                 if let Ok(mut fault) = shared.fault.lock() {
                     fault.take();
@@ -611,6 +640,9 @@ impl Worker {
                 self.reader = Some(reader);
                 Ok(seq)
             }
+            // An open the read's cancellation interrupted says nothing
+            // about the pool.
+            Err(error) if self.cancel.load(Ordering::Acquire) => Err(error),
             Err(error) => {
                 if let Ok(mut fault) = shared.fault.lock() {
                     *fault = Some(error.to_string());
@@ -622,7 +654,7 @@ impl Worker {
 
     /// Open a [`Db`] inside a new read transaction, which the read it is
     /// opened for runs in; the snapshot's commit seq.
-    fn open(shared: &Shared, index: usize) -> Result<(Reader, u64), Error> {
+    fn open(shared: &Shared, cancel: &Arc<AtomicBool>) -> Result<(Reader, u64), Error> {
         // Before the snapshot: every write counted here is in it.
         let done = shared.generation.done();
         let file = crate::db::block_on(StoreFile::open_read_only(
@@ -635,17 +667,13 @@ impl Worker {
         let opened = (|| {
             let schema_version = schema_version(conn)?;
             // A read is cancelled at its next steps even where no
-            // statement was running when it was interrupted.
-            let watched = Arc::clone(&shared.running);
+            // statement was running when it was interrupted. That
+            // includes this open, when it is for a cancelled read: it
+            // fails, without faulting the pool (`pin`).
+            let cancel = Arc::clone(cancel);
             conn.progress_handler(
                 CANCEL_CHECK_STEPS,
-                Some(move || {
-                    watched.lock().is_ok_and(|running| {
-                        running[index]
-                            .as_ref()
-                            .is_some_and(|ticket| ticket.cancelled.load(Ordering::Acquire))
-                    })
-                }),
+                Some(move || cancel.load(Ordering::Acquire)),
             )
             .map_err(storage)?;
             Ok::<_, Error>(schema_version)
@@ -657,7 +685,18 @@ impl Worker {
                 return Err(error);
             }
         };
-        let db = (shared.open)(file)?;
+        // A host's open that panics fails like one that errs (and faults
+        // the pool, `pin`).
+        let db = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.open)(file)))
+            .unwrap_or_else(|panic| {
+                Err(Error::new(
+                    ErrorCode::Storage,
+                    format!(
+                        "opening a read worker's store panicked: {}",
+                        panic_message(&panic)
+                    ),
+                ))
+            })?;
         let seq = db.read_snapshot_position()?;
         shared.stats.opened.fetch_add(1, Ordering::Relaxed);
         Ok((
@@ -713,8 +752,11 @@ pub(crate) fn feeds_caches(table: &str, trigger: Option<&str>) -> bool {
         // Author codes never change once committed, and a miss reads the
         // table (`Store::author_parts`).
         "_jazz_authors" => false,
-        // Node codes likewise (`node_code`); a node's claiming author
-        // (`claim_node`) is read from the table, never cached.
+        // A node's code is cached once its row is committed, and a node's
+        // claiming author (`claim_node`) is read from the table, never
+        // cached: inserts and updates change no cache. Pruning deletes
+        // rows, whose codes may be reused (the writer drops them from its
+        // facts), so a delete counts (see the authorizer).
         "_jazz_nodes" => false,
         // Large-value nodes are content-addressed: a cached node never
         // changes. Their bookkeeping is read where it is needed.
@@ -745,8 +787,10 @@ impl Tracker {
         self.generation.started.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// The writer is outside any transaction: every write begun is
-    /// visible or rolled back.
+    /// The writer ended a transaction: if it is outside any, every write
+    /// begun is visible or rolled back. (Only at a transaction's end: a
+    /// statement prepared, and counted, but not yet run is never left
+    /// across one.)
     fn settle(&self, conn: &rusqlite::Connection) {
         if conn.is_autocommit() {
             let started = self.generation.started.load(Ordering::Acquire);
@@ -788,9 +832,6 @@ pub(crate) fn note_prepare<T>(
     let Some(tracker) = tracker_for(conn) else {
         return prepare();
     };
-    // Before this statement counts: what came before it is finished if no
-    // transaction is open (an autocommit write committed as it ran).
-    tracker.settle(conn);
     let known = cached
         && tracker
             .writes
@@ -838,6 +879,9 @@ impl Db {
         let authorized = Arc::clone(&tracker);
         conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
             let writes_cache = match context.action {
+                AuthAction::Delete {
+                    table_name: "_jazz_nodes",
+                } => true,
                 AuthAction::Insert { table_name }
                 | AuthAction::Delete { table_name }
                 | AuthAction::Update { table_name, .. } => {
