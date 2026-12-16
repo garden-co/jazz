@@ -1391,3 +1391,57 @@ fn one_undecodable_row_stops_a_bootstrap() {
     pump(&server, &db);
     assert_eq!(identity_and_root_counts(&server), (1, 0, 1));
 }
+
+/// Contract: once a reset cleared the device's stored verification, its
+/// held-key documents are saved without their authenticator for the rest
+/// of the session, a held key kept after the reset included: the next load
+/// checks every record again. That load authenticates them again.
+///
+/// Revert check: without the session's saves left unattested after the
+/// reset, the kept key's document is stored authenticated (`Some(0)`).
+#[test]
+fn held_keys_kept_after_a_reset_are_stored_unattested_until_the_next_load() {
+    let settings = EncryptionSettings {
+        allow_account_reset: true,
+        ..Default::default()
+    };
+    let alice = account(0xa4);
+    let server = secure_authority_with(&settings, None);
+    let first_store = MemoryStore::new();
+    let first = open_account(Rc::new(first_store.clone()), alice, settings.clone(), None);
+    let (first_db, _first_link) = session(&first, &server, alice, &settings, 1, None);
+    assert_eq!(
+        drive(&server, &[&first_db], first.ensure_account(&first_db)).unwrap(),
+        AccountStatus::Active
+    );
+    let space = project(&first_db, "plans");
+    let later = project(&first_db, "later");
+
+    let store = MemoryStore::new();
+    let second = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    let (second_db, _second_link) = session(&second, &server, alice, &settings, 2, None);
+    assert_eq!(
+        drive(&server, &[&second_db], second.ensure_account(&second_db)).unwrap(),
+        AccountStatus::AwaitingApproval
+    );
+    let held = new_space_key(&second.device().unwrap(), &address(&first_db, space));
+    let root = held.root_id().to_owned();
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+    assert_eq!(
+        drive(&server, &[&second_db], second.reset_account(&second_db)).unwrap(),
+        AccountStatus::Active
+    );
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let kept = new_space_key(&second.device().unwrap(), &address(&first_db, later));
+    let kept_root = kept.root_id().to_owned();
+    block_on(second.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &kept_root), None);
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let reopened = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    assert!(reopened.with_held(|keys| keys.space(&kept_root).is_some()));
+    assert_eq!(stored_verified_depth(&store, &kept_root), Some(0));
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+}
