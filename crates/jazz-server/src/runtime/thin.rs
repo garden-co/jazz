@@ -147,7 +147,7 @@ pub(super) struct ThinSession<
 
 impl<C: jazz::storage::SqlConnection + Send> ThinSession<C> {
     /// Requests waiting in the session's queue, read on workers or not.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native"))]
     pub(super) fn queued(&self) -> usize {
         self.parked.len()
     }
