@@ -4265,3 +4265,171 @@ fn a_device_holding_every_version_acquires_nothing_at_reopen() {
         session.close();
     });
 }
+
+/// A device's private store that records the names of the documents saved
+/// to it.
+struct SavesRecorded {
+    inner: MemoryStore,
+    saved: Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl jazz_e2ee_client::PrivateStore for SavesRecorded {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.load(scope, doc)
+    }
+
+    fn load_all<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+    ) -> Option<
+        futures::future::LocalBoxFuture<
+            'a,
+            Result<jazz_e2ee_client::store::ScopeDocuments, jazz_e2ee_client::StoreError>,
+        >,
+    > {
+        self.inner.load_all(scope, incarnation)
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.saved.borrow_mut().push(doc.to_owned());
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+impl Returning {
+    /// Opens the app and runs it until it is idle, recording the names of
+    /// the documents it saves to the private store.
+    fn open_recording_saves(&self, server: &Db) -> (Opened, Rc<std::cell::RefCell<Vec<String>>>) {
+        let saved = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let settings = EncryptionSettings::default();
+        let client = Rc::new(open_account(
+            Rc::new(SavesRecorded {
+                inner: self.store.clone(),
+                saved: saved.clone(),
+            }),
+            self.who,
+            settings.clone(),
+            None,
+        ));
+        let (db, link) = session(
+            &client,
+            server,
+            self.who,
+            &settings,
+            self.node,
+            Some(&self.path),
+        );
+        let status = drive(server, &[&db], client.ensure_account(&db));
+        assert_eq!(status.unwrap(), AccountStatus::Active);
+        let db = Rc::new(db);
+        let bridge = Rc::new(JsStore::default());
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            bridge.clone(),
+            db.clone(),
+        );
+        let session = Opened {
+            client,
+            db,
+            _link: link,
+            runtime,
+            bridge,
+        };
+        session.settle(server);
+        (session, saved)
+    }
+}
+
+/// Contract: a device stores its held-key documents authenticated in the
+/// session that creates or acquires their keys, so the first reopen after
+/// checks no record again and rewrites no held-key document: neither the
+/// creator's nor a member's who acquired the keys.
+///
+/// Revert check: without the held space marked checked before it is
+/// sealed, the first reopen rewrites every held-key document once (four
+/// for each device here), to add the authenticator.
+#[test]
+fn a_first_reopen_rewrites_no_held_key_document() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        // Alice creates four spaces; Bob acquires their keys on his open.
+        let (alice, bob, _spaces) = bob_holding(&server, dir.path(), 4);
+        bob.open(&server).close();
+        for device in [&alice, &bob] {
+            for reopen in 0..2 {
+                let (session, saved) = device.open_recording_saves(&server);
+                let held: Vec<_> = saved
+                    .borrow()
+                    .iter()
+                    .filter(|name| name.starts_with("held-"))
+                    .cloned()
+                    .collect();
+                assert!(
+                    held.is_empty(),
+                    "reopen {reopen} of {} rewrote {held:?}",
+                    device.id()
+                );
+                session.close();
+            }
+        }
+    });
+}

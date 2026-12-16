@@ -1451,6 +1451,15 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().hold_background = hold;
     }
 
+    /// Saves held-key documents from now on as clients before attestation
+    /// at save time stored them: without their verification authenticator,
+    /// which the next load adds.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn save_unattested_for_test(&self, unattested: bool) {
+        self.shared.member_watch.borrow_mut().saves_unattested = unattested;
+    }
+
     /// Leaves the rest of a rotation of `space` pending, its retry due
     /// `after` from now: what a failed batch leaves.
     #[doc(hidden)]
@@ -2295,6 +2304,14 @@ impl E2eeClient {
             // more is written or held.
             self.ensure_open()?;
             let state = documents.held.entry(root_id.clone()).or_default();
+            // Its keys all passed their checks here, so the document is
+            // stored authenticated: the next load checks no record again
+            // and writes nothing back.
+            staged.mark_checked();
+            #[cfg(any(test, feature = "testing"))]
+            if self.shared.member_watch.borrow().saves_unattested {
+                staged.clear_checked_for_test();
+            }
             let (bytes, sealed) = {
                 let device = self.shared.device()?;
                 Self::owner_of(&self.shared, &device).seal_stored_document_reusing(

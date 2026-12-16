@@ -748,20 +748,7 @@ impl StoreOwner<'_> {
         if let (Some(space), Some(key)) = (&mut loaded.space, key)
             && loaded.rejected.is_empty()
         {
-            // The consecutive published run from the shallowest held key: a
-            // member who joined after rotations holds nothing below it, and
-            // a key found there later lowers the depth (`keep_entry`).
-            let first = space.held().next().map(|(depth, _)| depth);
-            space.verified_through = first.and_then(|first| {
-                space
-                    .held()
-                    .enumerate()
-                    .take_while(|(offset, (depth, mark))| {
-                        first + *offset == *depth && **mark == KeyMark::Published
-                    })
-                    .last()
-                    .map(|(_, (depth, _))| depth)
-            });
+            space.verified_through = space.published_run();
             if let Some(depth) = space
                 .verified_through
                 .filter(|&depth| Some(depth) > verified)

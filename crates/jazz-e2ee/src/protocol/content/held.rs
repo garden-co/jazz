@@ -276,6 +276,39 @@ impl HeldSpace {
         self.keys.get(&depth).map(|entry| &*entry.key)
     }
 
+    /// The consecutive published run from the shallowest held key: a
+    /// member who joined after rotations holds nothing below it, and a key
+    /// found there later lowers the depth (`keep_entry`).
+    pub(super) fn published_run(&self) -> Option<usize> {
+        let first = self.held().next().map(|(depth, _)| depth)?;
+        self.held()
+            .enumerate()
+            .take_while(|(offset, (depth, mark))| {
+                first + *offset == *depth && **mark == KeyMark::Published
+            })
+            .last()
+            .map(|(_, (depth, _))| depth)
+    }
+
+    /// Marks the space checked through its published run, the depth its
+    /// stored document is then authenticated through
+    /// ([`super::store`]'s `seal_stored_document`), as a load that checked
+    /// every record does. Only for a space whose every key passed its
+    /// checks on this device: its own creation, or records checked on
+    /// load or acquisition, as every key a held space holds does.
+    pub fn mark_checked(&mut self) {
+        self.verified_through = self.published_run();
+    }
+
+    /// Forgets that the space was checked: its stored document is sealed
+    /// without its authenticator, as clients stored it before
+    /// [`Self::mark_checked`].
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn clear_checked_for_test(&mut self) {
+        self.verified_through = None;
+    }
+
     pub(super) fn keep_entry(&mut self, depth: usize, entry: HeldEntry) {
         if self.mark(depth) != Some(&KeyMark::Refused) {
             if let Some(verified) = self.verified_through {

@@ -997,6 +997,11 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
+    /// Tests: held-key documents are saved as clients before attestation
+    /// at save time stored them, without their verification
+    /// authenticator.
+    #[cfg(any(test, feature = "testing"))]
+    pub saves_unattested: bool,
     /// Tests: a delivery pass waits after its last read, before it settles
     /// the queue, while this is set.
     #[cfg(any(test, feature = "testing"))]
