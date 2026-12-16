@@ -4472,6 +4472,27 @@ impl Kept {
         self.rows.get(table)
     }
 
+    /// `row` is deleted: an entry the client never could read goes for every
+    /// owner (one it could read stays, so its tombstone reaches whoever
+    /// holds it).
+    fn forget_unreadable(&mut self, table: &str, row: RowUuid, key: &[u8]) {
+        let Some(rows) = self.rows.get_mut(table) else {
+            return;
+        };
+        let entry = (row, key.to_vec());
+        if rows.get(&entry).is_none_or(|(can, _)| *can) {
+            return;
+        }
+        rows.remove(&entry);
+        if rows.is_empty() {
+            self.rows.remove(table);
+        }
+        let named = (table.to_owned(), row, key.to_vec());
+        for kept in self.by_owner.values_mut() {
+            kept.remove(&named);
+        }
+    }
+
     /// Record a re-check: whether the client's access to `row` changed.
     fn recheck(&mut self, table: &str, row: RowUuid, key: &[u8], can: bool) -> bool {
         match self
@@ -4555,6 +4576,40 @@ struct Follow<'w> {
     /// The deepest support each key was followed with in this traversal, by
     /// whether the visit diffed against a resume floor (see
     /// [`Store::follow_value`]).
+    followed: &'w mut HashMap<(NestedKind, u64, bool), usize>,
+}
+
+/// A touched row the reader may not read, judged on its current image:
+/// kept for each owner whose correlation it joined this tick
+/// (`keep_unless_readable`), as the opening keeps a row it finds
+/// unreadable, so a change of a read rule's input rechecks it. A deleted
+/// row supports nothing.
+fn keep_joined(
+    held: &mut Kept,
+    joined: &mut HashMap<RowKey, Vec<u64>>,
+    (table, row, key): (&str, RowUuid, &[u8]),
+    deleted: bool,
+) {
+    let Some(owners) = joined.remove(&(table.to_owned(), row, key.to_vec())) else {
+        return;
+    };
+    if deleted {
+        return;
+    }
+    for owner in owners {
+        held.keep(owner, table, row, key, false);
+    }
+}
+
+/// One owner's follow of a row that joined its correlation, or became
+/// readable in it, during a fan-out ([`Store::follow_joined`]).
+struct JoinedFollow<'w> {
+    owner: u64,
+    identity: Option<AuthorSubject>,
+    policies: &'w Rc<Schema>,
+    out: &'w mut Vec<Image>,
+    watch: &'w mut Watches,
+    held: &'w mut Kept,
     followed: &'w mut HashMap<(NestedKind, u64, bool), usize>,
 }
 
@@ -7282,6 +7337,76 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             );
         }
         Ok(())
+    }
+
+    /// Follow the support of `found`, a row the reader may read that joins
+    /// correlations `follow`'s owner holds, under each of `nested`, and
+    /// record it as followed for row watch `row_key`: as the opening follows
+    /// a found row's, since the client never had it.
+    async fn follow_joined(
+        &self,
+        found: &Image,
+        row_key: u64,
+        nested: Vec<Rc<Vec<Support>>>,
+        follow: &mut JoinedFollow<'_>,
+    ) -> Result<(), Error> {
+        let mut gone = Vec::new();
+        let mut walk = Follow {
+            owner: follow.owner,
+            identity: follow.identity,
+            policies: Rc::clone(follow.policies),
+            then: None,
+            out: follow.out,
+            watch: follow.watch,
+            held: follow.held,
+            gone: &mut gone,
+            followed: follow.followed,
+        };
+        for support in nested {
+            self.follow_support(&support, found, None, &mut walk)
+                .await?;
+        }
+        follow.watch.supported(follow.owner, row_key);
+        Ok(())
+    }
+
+    /// The watch keys `image` (row `row` of stored `table`) matches besides
+    /// its own id watch: each column's value, each element of an array
+    /// cell, each composite key over `sets`, and a merge row's target.
+    async fn image_watch_keys(
+        &self,
+        table: &str,
+        row: RowUuid,
+        image: &Image,
+        sets: &BTreeSet<Vec<String>>,
+    ) -> Result<Vec<u64>, Error> {
+        let mut keys = Vec::new();
+        let mut cells: Vec<(String, Vec<Sql>)> = Vec::with_capacity(image.cells.len() + 1);
+        if !sets.is_empty() {
+            cells.push(("id".to_owned(), vec![Sql::Blob(row.0.as_bytes().to_vec())]));
+        }
+        for (column, cell) in &image.cells {
+            let forms = self.stored_forms(cell).await?;
+            for form in &forms {
+                for element in array_elements(form).unwrap_or_default() {
+                    keys.push(wk((table.to_owned(), column.clone(), watch_key(&element))));
+                }
+                keys.push(wk((table.to_owned(), column.clone(), watch_key(form))));
+            }
+            if !sets.is_empty() {
+                cells.push((column.clone(), forms));
+            }
+        }
+        cells.retain(|(_, forms)| !forms.is_empty());
+        if !sets.is_empty() {
+            for cells in combinations(&cells) {
+                keys.extend(composite_keys(table, sets.iter(), &cells));
+            }
+        }
+        if let Some(target) = self.merge_row_target(image).await? {
+            keys.push(target);
+        }
+        Ok(keys)
     }
 
     /// The values `cell`, a cell of an image of this store's, is held as
@@ -17253,41 +17378,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ))];
                 if let Some(image) = inner.current_image(table, *row, key).await? {
                     let sets = &composite_sets[table.as_str()];
-                    let mut cells: Vec<(String, Vec<Sql>)> =
-                        Vec::with_capacity(image.cells.len() + 1);
-                    if !sets.is_empty() {
-                        cells.push(("id".to_owned(), vec![Sql::Blob(row.0.as_bytes().to_vec())]));
-                    }
-                    for (column, cell) in &image.cells {
-                        // A chunked cell keys as each cell this store
-                        // holds its value as, as a watch on it was made
-                        // ([`Store::stored_forms`]).
-                        let forms = inner.stored_forms(cell).await?;
-                        for form in &forms {
-                            // An array cell matches a reverse array
-                            // relation's watch on each element it holds.
-                            for element in array_elements(form).unwrap_or_default() {
-                                keys.push(wk((table.clone(), column.clone(), watch_key(&element))));
-                            }
-                            keys.push(wk((table.clone(), column.clone(), watch_key(form))));
-                        }
-                        if !sets.is_empty() {
-                            cells.push((column.clone(), forms));
-                        }
-                    }
-                    // A column with no form here is missing from the
-                    // row's composite keys, as a NULL one is.
-                    cells.retain(|(_, forms)| !forms.is_empty());
-                    if !sets.is_empty() {
-                        for cells in combinations(&cells) {
-                            keys.extend(composite_keys(table, sets.iter(), &cells));
-                        }
-                    }
-                    // A mark, copy or resolution row ships to whoever holds its
-                    // target row (SPEC 8 §8.4): it matches the target's id watch.
-                    if let Some(target) = inner.merge_row_target(&image).await? {
-                        keys.push(target);
-                    }
+                    keys.extend(inner.image_watch_keys(table, *row, &image, sets).await?);
                 }
                 written_keys.push(((table.clone(), *row, key.clone()), keys));
             }
@@ -17479,10 +17570,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let mut watch = std::mem::take(&mut inner.sessions.borrow_mut()[index].watch);
                 let mut held_rows = std::mem::take(&mut inner.sessions.borrow_mut()[index].held);
                 let mut unreadable = std::mem::take(&mut inner.sessions.borrow_mut()[index].unreadable);
+                // Held supporting rows the reader may read now and could
+                // not before (a read rule's input changed): their own
+                // support is followed below, as a joined row's is.
+                let mut gained: Vec<(String, RowUuid, Image)> = Vec::new();
                 for (table, row, key) in recheck {
-                    let can = inner.current_image(&table, row, &key).await?.is_some()
+                    let current = inner.current_image(&table, row, &key).await?;
+                    let can = current.is_some()
                         && readable(inner, &policies, &table, row, &key, policy).await?;
                     if held_rows.recheck(&table, row, &key, can) {
+                        // A deleted row supports nothing.
+                        if let Some(found) = current.filter(|found| can && !found.deleted) {
+                            gained.push((table.clone(), row, found));
+                        }
                         touched.insert((table, row, key));
                     }
                 }
@@ -17516,6 +17616,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Support of rows that joined a watched correlation, found
                 // below: it ships with this tick's rows.
                 let mut joined_support = Vec::new();
+                // Rows that joined a correlation, by the owners to keep each
+                // for if the touched rows below find the reader may not read
+                // it (see `keep_joined`).
+                let mut keep_unless_readable: HashMap<RowKey, Vec<u64>> = HashMap::new();
                 // Per subscription, as each opening keeps its own: one
                 // subscription's walk must not stand in for another's.
                 let mut joined_followed: HashMap<u64, HashMap<_, _>> = HashMap::new();
@@ -17562,15 +17666,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .of(table)
                             .and_then(|rows| rows.get(&(*row, key.clone())))
                             .is_some_and(|(can, _)| !can);
+                        // Whether the row exists undeleted, and its image if
+                        // the reader may read it, once judged here.
+                        let mut image = None;
                         if hidden || unreadable.contains(&known) {
-                            let can = inner.current_image(table, *row, key).await?.is_some()
+                            let current = inner.current_image(table, *row, key).await?;
+                            let can = current.is_some()
                                 && readable(inner, &policies, table, *row, key, policy).await?;
+                            let deleted = current.as_ref().is_some_and(|found| found.deleted);
+                            // A deleted row the client never could read
+                            // supports nothing: nothing rechecks it any more
+                            // (a restore keeps it again, as it joins).
+                            if hidden && deleted {
+                                held_rows.forget_unreadable(table, *row, key);
+                            }
+                            let live = current.is_some() && !deleted;
+                            image = Some((live, current.filter(|_| can && live)));
                             if can {
                                 unreadable.remove(&known);
-                                touched.insert(known);
+                                touched.insert(known.clone());
                             }
                         } else {
-                            touched.insert(known);
+                            touched.insert(known.clone());
                         }
                         // A row that joins a watched correlation (a new child)
                         // is watched for whoever watches the correlation.
@@ -17582,49 +17699,92 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // Its own support is followed for each of them, as
                         // the opening follows a found row's, once the
                         // reader may read it: the client never had it. A
-                        // deleted row supports nothing.
-                        let mut image = None;
+                        // deleted row supports nothing. One the reader may
+                        // not read yet, with support or without, is kept
+                        // for each of them, so access gained through a read
+                        // rule's input ships it (and its support) then.
                         for owner in joined {
                             let nested = watch.nested_of(owner, keys);
-                            if nested.is_empty() {
-                                continue;
-                            }
                             if image.is_none() {
-                                image = Some(match inner.current_image(table, *row, key).await? {
-                                    Some(found)
-                                        if !found.deleted
-                                            && readable(
-                                                inner, &policies, table, *row, key, policy,
-                                            )
-                                            .await? =>
-                                    {
-                                        Some(found)
-                                    }
-                                    _ => None,
-                                });
+                                // Nothing to follow: the touched rows below
+                                // judge the row anyway, and keep it there if
+                                // the reader may not read it.
+                                if nested.is_empty() {
+                                    keep_unless_readable
+                                        .entry(known.clone())
+                                        .or_default()
+                                        .push(owner);
+                                    continue;
+                                }
+                                let current = inner.current_image(table, *row, key).await?;
+                                let live = current.as_ref().is_some_and(|found| !found.deleted);
+                                let can = live
+                                    && readable(inner, &policies, table, *row, key, policy).await?;
+                                image = Some((live, current.filter(|_| can)));
                             }
-                            let Some(Some(found)) = &image else {
-                                break;
-                            };
-                            let mut gone = Vec::new();
-                            let mut follow = Follow {
-                                owner,
-                                identity: policy,
-                                policies: Rc::clone(&policies),
-                                then: None,
-                                out: &mut joined_support,
-                                watch: &mut watch,
-                                held: &mut held_rows,
-                                gone: &mut gone,
-                                followed: joined_followed.entry(owner).or_default(),
-                            };
-                            for support in nested {
-                                inner
-                                    .follow_support(&support, found, None, &mut follow)
-                                    .await?;
+                            match &image {
+                                Some((_, Some(_))) if nested.is_empty() => {}
+                                Some((_, Some(found))) => {
+                                    inner
+                                        .follow_joined(
+                                            found,
+                                            row_key,
+                                            nested,
+                                            &mut JoinedFollow {
+                                                owner,
+                                                identity: policy,
+                                                policies: &policies,
+                                                out: &mut joined_support,
+                                                watch: &mut watch,
+                                                held: &mut held_rows,
+                                                followed: joined_followed.entry(owner).or_default(),
+                                            },
+                                        )
+                                        .await?;
+                                }
+                                // Unreadable for now: kept, as the opening
+                                // keeps a row it finds unreadable, so a change
+                                // of a read rule's input rechecks it and
+                                // follows its support then (`gained`).
+                                Some((true, None)) => {
+                                    held_rows.keep(owner, table, *row, key, false);
+                                }
+                                _ => break,
                             }
-                            watch.supported(owner, row_key);
                         }
+                    }
+                }
+                // Supporting rows a read rule's input made readable: their
+                // own support is followed for each owner whose correlation
+                // they join, as a written row's is above. Work per row
+                // gained, plus what its support ships.
+                for (table, row, found) in gained {
+                    let sets: BTreeSet<Vec<String>> =
+                        watch.composite_sets(&table).cloned().collect();
+                    let mut keys = vec![id_watch(&table, *row.0.as_bytes())];
+                    keys.extend(inner.image_watch_keys(&table, row, &found, &sets).await?);
+                    let row_key = watch.row(&table, *row.0.as_bytes());
+                    for owner in watch.share(&keys, row_key) {
+                        let nested = watch.nested_of(owner, &keys);
+                        if nested.is_empty() {
+                            continue;
+                        }
+                        inner
+                            .follow_joined(
+                                &found,
+                                row_key,
+                                nested,
+                                &mut JoinedFollow {
+                                    owner,
+                                    identity: policy,
+                                    policies: &policies,
+                                    out: &mut joined_support,
+                                    watch: &mut watch,
+                                    held: &mut held_rows,
+                                    followed: joined_followed.entry(owner).or_default(),
+                                },
+                            )
+                            .await?;
                     }
                 }
                 let mut evictions = Vec::new();
@@ -18383,6 +18543,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             && self.session_features(index) & crate::wire::FEATURE_HIDDEN_CURRENT != 0
                             && history_held(&table, row, &key) =>
                         {
+                            keep_joined(
+                                &mut held_rows,
+                                &mut keep_unless_readable,
+                                (&table, row, &key),
+                                image.deleted,
+                            );
                             unreadable.insert((table.clone(), row, key.clone()));
                             reader.hidden.borrow_mut().push(HiddenCurrent {
                                 table,
@@ -18395,10 +18561,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // Hidden only where it masks: the head of one of the
                         // session's branch views over a base. Elsewhere the
                         // replica just drops the row and keeps no marker.
-                        Some(_) => masks
-                            .iter()
-                            .chain(&opening_masks)
-                            .any(|(_, mask)| mask.table == table && mask.head == key),
+                        Some(image) => {
+                            keep_joined(
+                                &mut held_rows,
+                                &mut keep_unless_readable,
+                                (&table, row, &key),
+                                image.deleted,
+                            );
+                            masks
+                                .iter()
+                                .chain(&opening_masks)
+                                .any(|(_, mask)| mask.table == table && mask.head == key)
+                        }
                         None => inner.is_withheld(&table, row, &key).await?,
                     };
                     // A version that exists but is unreadable leaves the id

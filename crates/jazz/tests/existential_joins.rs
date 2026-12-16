@@ -1023,3 +1023,254 @@ fn a_synced_join_through_an_array_ships_the_rows_holding_the_result() {
         [id(4, 1), id(4, 2)]
     );
 }
+
+/// Which table a `team_access` grant of the reader guards (see
+/// [`grant_schema`]).
+#[derive(Clone, Copy)]
+enum Guarded {
+    /// A team is readable through a grant of it.
+    Teams,
+    /// A membership is readable through a grant of its team (and teams
+    /// are readable to all).
+    Memberships,
+}
+
+/// Orgs, teams and memberships as above, where `guarded` is readable only
+/// through a `team_access` row granting the reader the team.
+fn grant_schema(guarded: Guarded) -> JazzSchema {
+    let granted = |column: &str| {
+        exists(
+            "team_access",
+            vec![outer_eq("team_id", column), session_eq("member", &ME)],
+        )
+    };
+    let (teams, memberships) = match guarded {
+        Guarded::Teams => (granted("id"), session_eq("member", &ME)),
+        Guarded::Memberships => (PolicyExpr::True, granted("team_id")),
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("orgs")
+                    .column("name", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("teams")
+                    .fk_column("org_id", "orgs")
+                    .column("kind", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(teams)),
+            )
+            .table(
+                TableSchemaBuilder::new("team_access")
+                    .fk_column("team_id", "teams")
+                    .column("member", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .table(
+                TableSchemaBuilder::new("memberships")
+                    .fk_column("team_id", "teams")
+                    .column("member", ColumnType::Text)
+                    .column("kind", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(memberships)),
+            )
+            .build(),
+    )
+}
+
+/// User 1's grant `grant` of team `team`, on `server`.
+fn grant(server: &Db, grant: RowUuid, team: RowUuid) {
+    seed(
+        server,
+        "team_access",
+        grant,
+        &[("team_id", Value::Uuid(team.0)), ("member", member(1))],
+    );
+}
+
+/// A server over [`grant_schema`] with org 1, team 1 granted to user 1
+/// and her membership of it, and user 1's client of it.
+fn grant_pair(guarded: Guarded) -> (Db, Db) {
+    let open = |node: u8, author: AuthorSubject| {
+        let config = DbConfig::new(
+            grant_schema(guarded),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        );
+        if node == 0 {
+            block_on(Db::open_history_complete(config))
+        } else {
+            block_on(Db::open(config))
+        }
+        .unwrap()
+    };
+    let server = open(0, AuthorSubject::SYSTEM);
+    seed(&server, "orgs", id(1, 1), &[("name", text("org 1"))]);
+    seed(
+        &server,
+        "teams",
+        id(2, 1),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    grant(&server, id(5, 1), id(2, 1));
+    seed(
+        &server,
+        "memberships",
+        id(3, 1),
+        &[
+            ("team_id", Value::Uuid(id(2, 1).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    let client = open(1, user(1));
+    let (client_side, server_side) = duplex();
+    let _ = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    (server, client)
+}
+
+/// Team 3 of org 1 with user 1's membership, joined unreadable (no grant
+/// of team 3), before or after her opening; then granted, with no write
+/// to team 3 or the membership: both reach her, so org 1 stays in her
+/// result when team 1 is deleted.
+fn granted_after_joining(before_opening: bool) {
+    let (server, client) = grant_pair(Guarded::Teams);
+    if before_opening {
+        team_three(&server);
+    }
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    if !before_opening {
+        team_three(&server);
+        pump(&server, &client);
+    }
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1)],
+        "nothing of team 3 she may not read yet"
+    );
+
+    grant(&server, id(5, 3), id(2, 3));
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
+        [id(2, 1), id(2, 3)]
+    );
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "the granted rows' support ships with them"
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// A team held unreadable from the opening, granted later, brings its
+/// support with it.
+///
+/// ```
+/// server: team 3 + alice's membership of it (no grant)
+/// alice ──subscribe──► server ──org 1, team 1, membership 1──► alice
+/// admin ──grant team 3──► server ──team 3, membership 6──► alice
+/// ```
+#[test]
+fn a_synced_join_follows_the_support_of_a_row_granted_after_the_opening() {
+    granted_after_joining(true);
+}
+
+/// A team that joins a held org while unreadable reaches the reader, with
+/// its support, once she is granted it.
+///
+/// ```
+/// alice ──subscribe──► server
+/// server: team 3 joins org 1 + alice's membership (no grant): nothing ships
+/// admin ──grant team 3──► server ──team 3, membership 6──► alice
+/// ```
+#[test]
+fn a_synced_join_ships_a_row_that_joined_unreadable_once_granted() {
+    granted_after_joining(false);
+}
+
+/// The same one level down: a membership (no support of its own) added
+/// under a held team while unreadable reaches the reader once her grant
+/// makes it readable.
+///
+/// ```
+/// server: team 3 of org 1 (readable to all)
+/// alice ──subscribe──► server ──org 1, teams 1 and 3──► alice
+/// server: membership 6 of team 3 (no grant): nothing ships
+/// admin ──grant team 3──► server ──membership 6──► alice
+/// ```
+#[test]
+fn a_synced_join_ships_a_supporting_row_that_joined_unreadable_once_granted() {
+    let (server, client) = grant_pair(Guarded::Memberships);
+    seed(
+        &server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1)],
+        "nothing she may not read yet"
+    );
+
+    grant(&server, id(5, 3), id(2, 3));
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)]
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// A team that joined unreadable and was deleted is no longer rechecked:
+/// a grant of it later ships nothing, not even its tombstone (the client
+/// never held the team).
+///
+/// ```
+/// alice ──subscribe──► server
+/// server: team 3 joins org 1 (no grant), then is deleted: nothing ships
+/// admin ──grant team 3──► server: nothing ships
+/// ```
+#[test]
+fn a_synced_join_forgets_an_unreadable_row_once_it_is_deleted() {
+    let (server, client) = grant_pair(Guarded::Teams);
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    team_three(&server);
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    grant(&server, id(5, 3), id(2, 3));
+    pump(&server, &client);
+    assert_eq!(held_with_deleted(&client, "teams"), [id(2, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
