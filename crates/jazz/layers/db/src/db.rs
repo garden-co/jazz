@@ -58,6 +58,9 @@ pub use large_ops::{
     LargeValueUpdatePage, LargeValueUpdateSplice, NOT_CHAR_BOUNDARY, StreamingMutationKind,
     StreamingValueUpload,
 };
+#[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+#[path = "read_pool.rs"]
+pub mod read_pool;
 #[path = "sync.rs"]
 pub(crate) mod sync;
 #[path = "text_marks.rs"]
@@ -2416,9 +2419,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
         // beta.8 recorded truncated rows in `_jazz_row_history`; nothing
         // reads it since truncations write a version of their own.
-        conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
-            .await
-            .map_err(storage)?;
+        // A read worker opens after the writer, which dropped it already.
+        if !conn.is_read_only() {
+            conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
+                .await
+                .map_err(storage)?;
+        }
         let (withheld, withheld_positioned) = sync::open_withheld(&conn).await?;
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
