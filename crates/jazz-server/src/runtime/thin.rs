@@ -37,13 +37,53 @@ struct ThinTransaction {
 /// A request that waits for offloaded large-value nodes the chunk store's
 /// fetch lane is reading, with the ingress room it was admitted in: the
 /// session sends nothing more until it ran.
+/// Or a request a read worker is serving: it is answered when the
+/// worker is done (`Owner::collect_pooled_thin`).
 struct Parked {
     request: ThinRequest,
     _ingress: ThinIngress,
     /// [`Db::chunk_fetches_answered`] when it last ran: it runs again
     /// only once a fetch was answered since.
     ran_at: u64,
+    /// The read worker serving it; dropped (with the session) to cancel.
+    #[cfg(feature = "native")]
+    reading: Option<jazz::db::read_pool::ReadTicket<PooledAnswer>>,
+    /// In shadow mode, the store's [`Db::seq_high_water`] and cache
+    /// generation when it was handed to a worker: if nothing committed or
+    /// changed a cache since, the store thread answers it too and the
+    /// answers must match.
+    #[cfg(feature = "native")]
+    shadow: Option<(u64, u64)>,
 }
+
+impl Parked {
+    fn waiting(request: ThinRequest, ingress: ThinIngress, ran_at: u64) -> Self {
+        Self {
+            request,
+            _ingress: ingress,
+            ran_at,
+            #[cfg(feature = "native")]
+            reading: None,
+            #[cfg(feature = "native")]
+            shadow: None,
+        }
+    }
+
+    #[cfg(feature = "native")]
+    fn reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn reading(&self) -> bool {
+        false
+    }
+}
+
+/// A read worker's answer to a thin query, and whether it waited for
+/// offloaded nodes (the store thread then runs it, as it fetches them).
+#[cfg(feature = "native")]
+type PooledAnswer = (ThinBody, bool);
 
 /// A large value a thin session is uploading in chunks.
 struct ThinStream<
@@ -483,14 +523,11 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         };
         if !thin.parked.is_empty() {
             // Answered in order: it waits behind the parked one.
-            thin.parked.push_back(Parked {
-                request,
-                _ingress: ingress,
-                ran_at: u64::MAX,
-            });
+            thin.parked
+                .push_back(Parked::waiting(request, ingress, u64::MAX));
             return;
         }
-        self.run_thin_request(session, request, ingress);
+        self.run_thin_request(session, request, ingress, false);
     }
 
     /// Serve `request` and answer it, or park it at the front of the
@@ -499,13 +536,32 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// thread, which serves every session ([`Db::deferring_chunk_fetches`]).
     /// The fetch lane reads them; the next ticks try again. A fetch that
     /// fails answers with why, as reads of the node are refused until the
-    /// fetch lane's backoff ends. Whether it was parked.
+    /// fetch lane's backoff ends. A one-shot query goes to a read worker
+    /// if there are any (parked until it answers), unless `on_writer`.
+    /// Whether it was parked.
     fn run_thin_request(
         &mut self,
         session: ServerSession,
         request: ThinRequest,
         ingress: ThinIngress,
+        on_writer: bool,
     ) -> bool {
+        #[cfg(feature = "native")]
+        if !on_writer && let Some(ticket) = self.offload_thin(session, &request) {
+            if let Some(thin) = self.thin.get_mut(&session) {
+                let mut parked = Parked::waiting(request, ingress, u64::MAX);
+                parked.reading = Some(ticket);
+                parked.shadow = self
+                    .reads
+                    .as_ref()
+                    .filter(|reads| reads.shadow)
+                    .map(|reads| (self.db.seq_high_water(), reads.generation.started()));
+                thin.parked.push_front(parked);
+            }
+            return true;
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = on_writer;
         let ran_at = self.db.chunk_fetches_answered();
         let (body, missing) = self.serve_thin(session, request.id, &request.op);
         if missing
@@ -513,21 +569,23 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             && self.db.awaiting_chunks()
             && let Some(thin) = self.thin.get_mut(&session)
         {
-            thin.parked.push_front(Parked {
-                request,
-                _ingress: ingress,
-                ran_at,
-            });
+            thin.parked
+                .push_front(Parked::waiting(request, ingress, ran_at));
             return true;
         }
         drop(ingress);
-        let id = request.id;
-        let Some(body) = body else {
-            return false;
-        };
+        if let Some(body) = body {
+            self.answer_thin(session, request.id, body);
+        }
+        false
+    }
+
+    /// Send `session` the answer to its request `id`, or hold it while the
+    /// session is over its egress budget or holds earlier answers.
+    fn answer_thin(&mut self, session: ServerSession, id: u64, body: ThinBody) {
         let response = ThinResponse { id, body };
         let Some(thin) = self.thin.get_mut(&session) else {
-            return false;
+            return;
         };
         if thin.has_room() && thin.held.is_empty() {
             if !thin.send(vec![response]) {
@@ -536,7 +594,6 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         } else {
             thin.held.push(response);
         }
-        false
     }
 
     /// Run each session's parked requests again, in order, until one still
@@ -551,22 +608,32 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             .filter(|(_, thin)| {
                 thin.parked
                     .front()
-                    .is_some_and(|parked| parked.ran_at != answered)
+                    .is_some_and(|parked| !parked.reading() && parked.ran_at != answered)
             })
             .map(|(session, _)| *session)
             .collect();
         for session in waiting {
-            while let Some(thin) = self.thin.get_mut(&session) {
-                let Some(Parked {
-                    request, _ingress, ..
-                }) = thin.parked.pop_front()
-                else {
-                    break;
-                };
-                // Parked again: the ones behind it wait on.
-                if self.run_thin_request(session, request, _ingress) {
-                    break;
-                }
+            self.run_parked(session);
+        }
+    }
+
+    /// Run `session`'s parked requests, in order, until one parks again.
+    fn run_parked(&mut self, session: ServerSession) {
+        while let Some(thin) = self.thin.get_mut(&session) {
+            let Some(Parked {
+                request,
+                _ingress,
+                ran_at,
+                ..
+            }) = thin.parked.pop_front()
+            else {
+                break;
+            };
+            // One that waited for nodes runs where they are fetched.
+            let on_writer = ran_at != u64::MAX;
+            // Parked again: the ones behind it wait on.
+            if self.run_thin_request(session, request, _ingress, on_writer) {
+                break;
             }
         }
     }
@@ -641,10 +708,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             Err(error) => return Some(error_body(&error)),
         };
         let Some(db) = db else {
-            return Some(ThinBody::Error {
-                code: "SchemaNotDeployed".to_owned(),
-                message: "the client's schema version is no longer deployed".to_owned(),
-            });
+            return Some(no_longer_deployed());
         };
         let db = if waits_for_chunks(op) {
             db.deferring_chunk_fetches()
@@ -922,6 +986,205 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     }
 }
 
+/// The answer to a request whose declared schema version was retired.
+fn no_longer_deployed() -> ThinBody {
+    ThinBody::Error {
+        code: "SchemaNotDeployed".to_owned(),
+        message: "the client's schema version is no longer deployed".to_owned(),
+    }
+}
+
+#[cfg(feature = "native")]
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
+    /// Hand `request` to a read worker, if there are any and it is a
+    /// one-shot query outside a transaction on a session that declared its
+    /// schema version. The worker reads the session's governed view as the
+    /// store thread would, at a snapshot that holds every write committed
+    /// so far, with the store's encryption stages as they are now.
+    fn offload_thin(
+        &self,
+        session: ServerSession,
+        request: &ThinRequest,
+    ) -> Option<jazz::db::read_pool::ReadTicket<PooledAnswer>> {
+        let reads = self.reads.as_ref()?;
+        let ThinOp::Query {
+            query,
+            options,
+            transaction: None,
+        } = &request.op
+        else {
+            return None;
+        };
+        let thin = self.thin.get(&session)?;
+        // Without one the store thread answers why.
+        let version = thin.version?;
+        let bundle = thin.bundle;
+        let scope = thin.claims.clone().map(|claims| (thin.identity, claims));
+        let stages = self.db.encryption_stages();
+        let defer = waits_for_chunks(&request.op);
+        let (query, options) = (query.clone(), options.clone());
+        Some(reads.pool.submit(move |db: &Db| {
+            if let Some(stages) = stages {
+                db.set_encryption_stages(stages);
+            }
+            let view = match block_on(db.pinned_view(version, bundle.as_ref())) {
+                Ok(Some(view)) => view,
+                Ok(None) => return (no_longer_deployed(), false),
+                Err(error) => return (error_body(&error), false),
+            };
+            let view = if defer {
+                view.deferring_chunk_fetches()
+            } else {
+                view
+            };
+            let mut missing = false;
+            let body = thin_query(&view, scope, &query, &options, None, &mut missing)
+                .unwrap_or_else(|body| body);
+            (body, missing)
+        }))
+    }
+
+    /// Shadow mode: answer `request`, which a worker answered `pooled`, on
+    /// the store thread too, if nothing committed or changed a cache since
+    /// it was handed over (`handed`: the store's seq and cache generation
+    /// then), and fail if the answers differ.
+    fn shadow_thin(
+        &mut self,
+        session: ServerSession,
+        request: &ThinRequest,
+        handed: (u64, u64),
+        pooled: &ThinBody,
+    ) {
+        let now = self.reads.as_ref().map(|reads| reads.generation.started());
+        if (self.db.seq_high_water(), now) != (handed.0, Some(handed.1)) {
+            return;
+        }
+        let (Some(own), false) = self.serve_thin(session, request.id, &request.op) else {
+            return;
+        };
+        if let Some(reads) = &self.reads {
+            reads.shadowed(&own == pooled);
+        }
+        assert!(
+            own == *pooled,
+            "a read worker answered a thin query differently from the store thread: {pooled:?}, not {own:?}"
+        );
+    }
+
+    /// Answer each session's read a worker finished, in the session's
+    /// order, and run what waited behind it. A read the worker handed back
+    /// (it would write, or it waits for offloaded nodes) runs on the store
+    /// thread; so does one the pool could not serve because it cannot open
+    /// the store (logged, counted, in `/health`), except in tests, which
+    /// see the failure.
+    pub(super) fn collect_pooled_thin(&mut self) {
+        if self.reads.is_none() {
+            return;
+        }
+        let mut finished = Vec::new();
+        for (session, thin) in &mut self.thin {
+            let Some(outcome) = thin
+                .parked
+                .front()
+                .and_then(|parked| parked.reading.as_ref())
+                .and_then(|ticket| ticket.take())
+            else {
+                continue;
+            };
+            if let Some(parked) = thin.parked.pop_front() {
+                finished.push((*session, parked, outcome));
+            }
+        }
+        for (session, parked, outcome) in finished {
+            let Parked {
+                request,
+                _ingress,
+                shadow,
+                ..
+            } = parked;
+            // A read that waited for offloaded nodes has no answer to check.
+            if let (
+                Some(handed),
+                jazz::db::read_pool::ReadOutcome::Done {
+                    value: (pooled, false),
+                    ..
+                },
+            ) = (shadow, &outcome)
+            {
+                self.shadow_thin(session, &request, handed, pooled);
+            }
+            let Some(reads) = self.reads.as_ref() else {
+                return;
+            };
+            let answer = match outcome {
+                jazz::db::read_pool::ReadOutcome::Done {
+                    value: (body, false),
+                    ..
+                } => {
+                    reads.answered();
+                    Some(body)
+                }
+                jazz::db::read_pool::ReadOutcome::Done { .. }
+                | jazz::db::read_pool::ReadOutcome::NeedsWriter => None,
+                jazz::db::read_pool::ReadOutcome::Failed(error) if reads.falls_back(&error) => None,
+                jazz::db::read_pool::ReadOutcome::Failed(error) => Some(error_body(&error)),
+            };
+            match answer {
+                Some(body) => {
+                    drop(_ingress);
+                    self.answer_thin(session, request.id, body);
+                }
+                // Parked again, waiting for offloaded nodes: the ones
+                // behind it wait on.
+                None if self.run_thin_request(session, request, _ingress, true) => continue,
+                None => {}
+            }
+            self.run_parked(session);
+        }
+    }
+}
+
+/// Run a thin one-shot query (inside `open` if given) on `db` for `scope`'s
+/// session, noting in `missing` that it waited for offloaded nodes. On the
+/// store thread or on a read worker.
+fn thin_query<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
+    scope: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+    query: &[u8],
+    options: &[u8],
+    open: Option<OpenTransactionId>,
+    missing: &mut bool,
+) -> Result<ThinBody, ThinBody> {
+    let opts = read_opts(&options_json(options)?).map_err(host_error)?;
+    // The authority holds everything a read can ask for: it never
+    // waits.
+    let read = block_on(db.all_serialized_query_answered(query, opts, open, scope, None));
+    if let Err(error) = &read {
+        *missing |= waits_on_nodes(error);
+    }
+    let (encoded, answered) = match read {
+        Ok((SerializedReadResult::Rows(rows), _, answered)) => (
+            binding_codec::encode_rows(&rows).map(|rows| (rows, false)),
+            answered,
+        ),
+        Ok((SerializedReadResult::Relation(snapshot), _, answered)) => (
+            binding_codec::encode_relation_snapshot(&snapshot).map(|rows| (rows, true)),
+            answered,
+        ),
+        Err(error) => return Err(error_body(&error)),
+    };
+    Ok(match (encoded, answered) {
+        // A read as of a past time names the position it was read at.
+        (Ok((rows, relation)), Some(answered_at)) => ThinBody::PastRows {
+            rows,
+            relation,
+            answered_at,
+        },
+        (Ok((rows, relation)), None) => ThinBody::Rows { rows, relation },
+        (Err(error), _) => argument(format!("encode result: {error}")),
+    })
+}
+
 /// One request against the session's governed view; `Ok(None)` when a live
 /// query answers later.
 fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
@@ -949,38 +1212,11 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
             options,
             transaction,
         } => {
-            let opts = read_opts(&options_json(options)?).map_err(host_error)?;
             let open = match transaction {
                 Some(transaction) => Some(session_transaction(thin, transaction)?.0),
                 None => None,
             };
-            // The authority holds everything a read can ask for: it never
-            // waits.
-            let read = block_on(db.all_serialized_query_answered(query, opts, open, scope, None));
-            if let Err(error) = &read {
-                *missing |= waits_on_nodes(error);
-            }
-            let (encoded, answered) = match read {
-                Ok((SerializedReadResult::Rows(rows), _, answered)) => (
-                    binding_codec::encode_rows(&rows).map(|rows| (rows, false)),
-                    answered,
-                ),
-                Ok((SerializedReadResult::Relation(snapshot), _, answered)) => (
-                    binding_codec::encode_relation_snapshot(&snapshot).map(|rows| (rows, true)),
-                    answered,
-                ),
-                Err(error) => return Err(error_body(&error)),
-            };
-            match (encoded, answered) {
-                // A read as of a past time names the position it was read at.
-                (Ok((rows, relation)), Some(answered_at)) => ThinBody::PastRows {
-                    rows,
-                    relation,
-                    answered_at,
-                },
-                (Ok((rows, relation)), None) => ThinBody::Rows { rows, relation },
-                (Err(error), _) => argument(format!("encode result: {error}")),
-            }
+            thin_query(db, scope, query, options, open, missing)?
         }
         ThinOp::Insert {
             table,
