@@ -159,7 +159,9 @@ impl Fixture {
         match self.wait(ticket) {
             ReadOutcome::Done { value, at } => (value, at),
             ReadOutcome::NeedsWriter => panic!("the read needed the writer"),
-            ReadOutcome::Failed(error) => panic!("the read failed: {error}"),
+            ReadOutcome::Failed(error) | ReadOutcome::Unavailable(error) => {
+                panic!("the read failed: {error}")
+            }
         }
     }
 }
@@ -426,11 +428,11 @@ fn caches_loaded_during_a_writers_transaction_are_not_kept_after_it() {
     );
 }
 
-/// A panic opening a worker's store (outside any read) fails the read it
-/// was opening for and faults the pool, as an open that errs does; the
-/// worker serves the next read, and the fault clears.
+/// A panic opening a worker's store (outside any read) hands the read it
+/// was opening for back unrun and faults the pool, as an open that errs
+/// does; the worker serves the next read, and the fault clears.
 #[test]
-fn a_panic_while_opening_fails_that_read_alone() {
+fn a_panic_while_opening_hands_that_read_back() {
     let path = scratch("open-panic");
     let writer = block_on(Db::open_at(config(v1()), &path, FileOptions::default())).unwrap();
     insert(&writer, "items", "label", "a");
@@ -465,10 +467,10 @@ fn a_panic_while_opening_fails_that_read_alone() {
         path,
     };
     match fixture.wait(&fixture.pool.submit(labels)) {
-        ReadOutcome::Failed(error) => {
+        ReadOutcome::Unavailable(error) => {
             assert!(error.message.contains("could not open"), "{error}")
         }
-        other => panic!("expected a failure, got {other:?}"),
+        other => panic!("expected the read back unrun, got {other:?}"),
     }
     assert!(
         fixture.pool.fault().is_some(),

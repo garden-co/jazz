@@ -564,6 +564,13 @@ struct Owner<
     #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
     #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
 > {
+    /// What read workers open the store as, for a store that can run them.
+    #[cfg(feature = "native")]
+    reader_setup: Option<read_workers::ReaderSetup>,
+    /// The read workers serving thin one-shot queries, if any. Before
+    /// `db`: they close their connections before the writer's.
+    #[cfg(feature = "native")]
+    reads: Option<read_workers::Reads>,
     db: Db<C>,
     sessions: HashMap<ServerSession, OwnerSession>,
     /// The bounds on output held for clients (see [`EgressLimits`]).
@@ -583,12 +590,6 @@ struct Owner<
     /// Runs a network chunk store's I/O beside this thread.
     #[cfg(feature = "native")]
     chunk_io: Option<ChunkIoRunner>,
-    /// What read workers open the store as, for a store that can run them.
-    #[cfg(feature = "native")]
-    reader_setup: Option<read_workers::ReaderSetup>,
-    /// The read workers serving thin one-shot queries, if any.
-    #[cfg(feature = "native")]
-    reads: Option<read_workers::Reads>,
     /// Paces the reconnects of the sessions a schema change ended.
     reconnects: ReconnectPacer,
     /// Whether the app's encryption settings refuse sync from clients that
@@ -2155,9 +2156,11 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             tracing::error!(%error, "server runtime tick failed");
         }
         self.lock_encryption_stage();
+        self.retry_parked_thin();
+        // After the retries: a read a worker finished behind a request that
+        // just ran is answered now.
         #[cfg(feature = "native")]
         self.collect_pooled_thin();
-        self.retry_parked_thin();
         #[cfg(feature = "native")]
         if let Some(runner) = &self.chunk_io {
             runner.pump(self);

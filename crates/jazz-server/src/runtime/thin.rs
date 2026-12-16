@@ -522,7 +522,21 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             return;
         };
         if !thin.parked.is_empty() {
-            // Answered in order: it waits behind the parked one.
+            // Behind queries workers are reading, another query goes to a
+            // worker too (a pipelined burst is read in parallel), up to
+            // `SESSION_READS_IN_FLIGHT`.
+            #[cfg(feature = "native")]
+            if thin.parked.len() < super::read_workers::SESSION_READS_IN_FLIGHT
+                && thin.parked.iter().all(Parked::reading)
+                && let Some(ticket) = self.offload_thin(session, &request)
+            {
+                self.park_reading(session, request, ingress, ticket, false);
+                return;
+            }
+            let Some(thin) = self.thin.get_mut(&session) else {
+                return;
+            };
+            // Answered in order: it waits behind the parked ones.
             thin.parked
                 .push_back(Parked::waiting(request, ingress, u64::MAX));
             return;
@@ -548,16 +562,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     ) -> bool {
         #[cfg(feature = "native")]
         if !on_writer && let Some(ticket) = self.offload_thin(session, &request) {
-            if let Some(thin) = self.thin.get_mut(&session) {
-                let mut parked = Parked::waiting(request, ingress, u64::MAX);
-                parked.reading = Some(ticket);
-                parked.shadow = self
-                    .reads
-                    .as_ref()
-                    .filter(|reads| reads.shadow)
-                    .map(|reads| (self.db.seq_high_water(), reads.generation.started()));
-                thin.parked.push_front(parked);
-            }
+            self.park_reading(session, request, ingress, ticket, true);
             return true;
         }
         #[cfg(not(feature = "native"))]
@@ -618,8 +623,13 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     }
 
     /// Run `session`'s parked requests, in order, until one parks again.
+    /// One a worker is reading stops it: it is answered when the worker
+    /// is done ([`Owner::collect_pooled_thin`]).
     fn run_parked(&mut self, session: ServerSession) {
         while let Some(thin) = self.thin.get_mut(&session) {
+            if thin.parked.front().is_some_and(Parked::reading) {
+                break;
+            }
             let Some(Parked {
                 request,
                 _ingress,
@@ -1018,6 +1028,9 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         let thin = self.thin.get(&session)?;
         // Without one the store thread answers why.
         let version = thin.version?;
+        if !reads.serving() {
+            return None;
+        }
         let bundle = thin.bundle;
         let scope = thin.claims.clone().map(|claims| (thin.identity, claims));
         let stages = self.db.encryption_stages();
@@ -1071,76 +1084,133 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         );
     }
 
-    /// Answer each session's read a worker finished, in the session's
-    /// order, and run what waited behind it. A read the worker handed back
-    /// (it would write, or it waits for offloaded nodes) runs on the store
-    /// thread; so does one the pool could not serve because it cannot open
-    /// the store (logged, counted, in `/health`), except in tests, which
-    /// see the failure.
-    pub(super) fn collect_pooled_thin(&mut self) {
-        if self.reads.is_none() {
+    /// Park `request`, which a worker is reading as `ticket`, at the front
+    /// of the session's queue (it was next) or at its back (behind other
+    /// queries workers are reading).
+    fn park_reading(
+        &mut self,
+        session: ServerSession,
+        request: ThinRequest,
+        ingress: ThinIngress,
+        ticket: jazz::db::read_pool::ReadTicket<PooledAnswer>,
+        front: bool,
+    ) {
+        let shadow = self
+            .reads
+            .as_ref()
+            .filter(|reads| reads.shadow)
+            .map(|reads| (self.db.seq_high_water(), reads.generation.started()));
+        let Some(thin) = self.thin.get_mut(&session) else {
             return;
+        };
+        let mut parked = Parked::waiting(request, ingress, u64::MAX);
+        parked.reading = Some(ticket);
+        parked.shadow = shadow;
+        if front {
+            thin.parked.push_front(parked);
+        } else {
+            thin.parked.push_back(parked);
         }
-        let mut finished = Vec::new();
-        for (session, thin) in &mut self.thin {
-            let Some(outcome) = thin
-                .parked
+    }
+
+    /// Answer the reads workers finished, in each session's order (a read
+    /// behind an unfinished one waits for it), and run what waited behind
+    /// them. A read the worker handed back (it would write, or it waits for
+    /// offloaded nodes) runs on the store thread; so does one a worker
+    /// could not take (it could not open its store: logged, counted, in
+    /// `/health`), except in tests, which see the failure. Whether it ran
+    /// anything on the store thread beyond answering.
+    pub(super) fn collect_pooled_thin(&mut self) -> bool {
+        let finished_front = |thin: &ThinSession<C>| {
+            thin.parked
                 .front()
                 .and_then(|parked| parked.reading.as_ref())
-                .and_then(|ticket| ticket.take())
-            else {
-                continue;
-            };
-            if let Some(parked) = thin.parked.pop_front() {
-                finished.push((*session, parked, outcome));
-            }
-        }
-        for (session, parked, outcome) in finished {
-            let Parked {
-                request,
-                _ingress,
-                shadow,
-                ..
-            } = parked;
-            // A read that waited for offloaded nodes has no answer to check.
-            if let (
-                Some(handed),
-                jazz::db::read_pool::ReadOutcome::Done {
-                    value: (pooled, false),
-                    ..
-                },
-            ) = (shadow, &outcome)
-            {
-                self.shadow_thin(session, &request, handed, pooled);
-            }
-            let Some(reads) = self.reads.as_ref() else {
-                return;
-            };
-            let answer = match outcome {
-                jazz::db::read_pool::ReadOutcome::Done {
-                    value: (body, false),
-                    ..
-                } => {
-                    reads.answered();
-                    Some(body)
+                .is_some_and(|ticket| ticket.is_finished())
+        };
+        let ready: Vec<ServerSession> = self
+            .thin
+            .iter()
+            .filter(|(_, thin)| finished_front(thin))
+            .map(|(session, _)| *session)
+            .collect();
+        let mut ran = false;
+        for session in ready {
+            while let Some(thin) = self.thin.get_mut(&session) {
+                if !finished_front(thin) {
+                    break;
                 }
-                jazz::db::read_pool::ReadOutcome::Done { .. }
-                | jazz::db::read_pool::ReadOutcome::NeedsWriter => None,
-                jazz::db::read_pool::ReadOutcome::Failed(error) if reads.falls_back(&error) => None,
-                jazz::db::read_pool::ReadOutcome::Failed(error) => Some(error_body(&error)),
-            };
-            match answer {
-                Some(body) => {
-                    drop(_ingress);
-                    self.answer_thin(session, request.id, body);
+                let Some(Parked {
+                    request,
+                    _ingress,
+                    shadow,
+                    reading: Some(ticket),
+                    ..
+                }) = thin.parked.pop_front()
+                else {
+                    break;
+                };
+                let Some(outcome) = ticket.take() else {
+                    break;
+                };
+                // A read that waited for offloaded nodes has no answer to
+                // check.
+                if let (
+                    Some(handed),
+                    jazz::db::read_pool::ReadOutcome::Done {
+                        value: (pooled, false),
+                        ..
+                    },
+                ) = (shadow, &outcome)
+                {
+                    self.shadow_thin(session, &request, handed, pooled);
                 }
-                // Parked again, waiting for offloaded nodes: the ones
-                // behind it wait on.
-                None if self.run_thin_request(session, request, _ingress, true) => continue,
-                None => {}
+                let answer = match outcome {
+                    jazz::db::read_pool::ReadOutcome::Done {
+                        value: (body, false),
+                        ..
+                    } => {
+                        if let Some(reads) = &self.reads {
+                            reads.answered();
+                        }
+                        Some(body)
+                    }
+                    jazz::db::read_pool::ReadOutcome::Done { .. }
+                    | jazz::db::read_pool::ReadOutcome::NeedsWriter => None,
+                    jazz::db::read_pool::ReadOutcome::Unavailable(error)
+                        if self
+                            .reads
+                            .as_ref()
+                            .is_none_or(|reads| reads.unavailable(&error)) =>
+                    {
+                        None
+                    }
+                    jazz::db::read_pool::ReadOutcome::Unavailable(error)
+                    | jazz::db::read_pool::ReadOutcome::Failed(error) => Some(error_body(&error)),
+                };
+                match answer {
+                    Some(body) => {
+                        drop(_ingress);
+                        self.answer_thin(session, request.id, body);
+                    }
+                    None => {
+                        ran = true;
+                        // Parked again, waiting for offloaded nodes: the
+                        // ones behind it wait on.
+                        if self.run_thin_request(session, request, _ingress, true) {
+                            break;
+                        }
+                    }
+                }
             }
+            // What waited behind them (a write, a query not handed over):
+            // run now rather than at the next tick, which this may not be.
+            ran |= self
+                .thin
+                .get(&session)
+                .is_some_and(|thin| thin.parked.front().is_some_and(|parked| !parked.reading()));
             self.run_parked(session);
         }
+        ran
     }
 }
 

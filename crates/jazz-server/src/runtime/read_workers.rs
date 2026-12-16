@@ -39,6 +39,14 @@ pub enum ReadWorkers {
     Count(usize),
 }
 
+/// How often a read goes to a faulted pool, to see whether its workers
+/// open again.
+const PROBE_EVERY: Duration = Duration::from_secs(5);
+
+/// A session's queries handed to workers at once, at most: a pipelined
+/// burst is served in parallel, and one session can't take every worker.
+pub(super) const SESSION_READS_IN_FLIGHT: usize = 4;
+
 /// The most workers a store runs.
 const MAX_READ_WORKERS: usize = 64;
 
@@ -144,6 +152,10 @@ pub(super) struct Reads {
     shadow_checks: std::cell::Cell<u64>,
     /// The fault last logged, so each is logged once.
     logged: std::cell::RefCell<Option<String>>,
+    /// When a read last went to a faulted pool ([`Reads::serving`]).
+    probed: std::cell::Cell<Option<Instant>>,
+    /// How often a read goes to a faulted pool ([`PROBE_EVERY`]).
+    pub(super) probe_every: Duration,
     status: ReadWorkersStatus,
 }
 
@@ -214,20 +226,22 @@ impl Reads {
             fail_hard: cfg!(any(test, feature = "test")),
             shadow_checks: Default::default(),
             logged: Default::default(),
+            probed: Default::default(),
+            probe_every: PROBE_EVERY,
             status,
         })
     }
 
-    /// A read failed on a worker with `error`: whether to run it on the
-    /// store thread instead, which it does while the pool cannot open its
-    /// store (logged once per fault, shown in `/health`, counted), unless
-    /// [`Reads::fail_hard`]. A read that failed alone (it panicked) fails.
-    pub(super) fn falls_back(&self, error: &jazz::db::Error) -> bool {
-        let Some(fault) = self.pool.fault() else {
-            return false;
-        };
+    /// A worker could not take a read (it could not open its store or
+    /// begin a snapshot, [`ReadOutcome::Unavailable`]): whether to run it
+    /// on the store thread instead, which it does (logged once per fault,
+    /// shown in `/health`, counted) unless [`Reads::fail_hard`].
+    ///
+    /// [`ReadOutcome::Unavailable`]: jazz::db::read_pool::ReadOutcome::Unavailable
+    pub(super) fn unavailable(&self, error: &jazz::db::Error) -> bool {
+        let fault = error.to_string();
         if self.logged.borrow().as_deref() != Some(fault.as_str()) {
-            tracing::error!(%fault, %error, "read workers cannot open the store; reads run on the store thread");
+            tracing::error!(%fault, "read workers cannot open the store; reads run on the store thread");
             *self.logged.borrow_mut() = Some(fault.clone());
         }
         let falls_back = !self.fail_hard;
@@ -238,6 +252,32 @@ impl Reads {
             }
         });
         falls_back
+    }
+
+    /// Whether to hand a read to the workers: yes unless the pool is
+    /// faulted, and then once every [`PROBE_EVERY`] to see whether a worker
+    /// opens again (each other read runs on the store thread, counted,
+    /// without a failed open first). Under [`Reads::fail_hard`] always.
+    /// [`PROBE_EVERY`] is [`Reads::probe_every`].
+    pub(super) fn serving(&self) -> bool {
+        if self.fail_hard || self.pool.fault().is_none() {
+            return true;
+        }
+        let now = Instant::now();
+        if self
+            .probed
+            .get()
+            .is_none_or(|probed| now.duration_since(probed) >= self.probe_every)
+        {
+            self.probed.set(Some(now));
+            return true;
+        }
+        self.status.update(|state| {
+            if let Some(state) = state {
+                state.fallbacks += 1;
+            }
+        });
+        false
     }
 
     /// Shadow mode: a pooled answer was checked against the store

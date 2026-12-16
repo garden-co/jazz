@@ -68,10 +68,11 @@
 //! next check every few SQLite steps (where no statement was running to
 //! interrupt); either way no outcome is kept. A read that panics fails
 //! alone ([`ReadOutcome::Failed`]) and its worker opens a new [`Db`]; so
-//! does one whose worker panicked opening or pinning for it. A worker that
-//! cannot open one fails the reads it takes, and marks the pool faulted
-//! ([`ReadPool::fault`]): the host decides whether to serve those reads on
-//! the writer.
+//! does one whose worker panicked outside it. A worker that cannot open a
+//! [`Db`] or begin a snapshot hands its reads back unrun
+//! ([`ReadOutcome::Unavailable`]) and marks the pool faulted
+//! ([`ReadPool::fault`]) until a worker opens again: the host decides
+//! whether to serve those reads on the writer.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -207,9 +208,14 @@ pub enum ReadOutcome<R> {
     Done { value: R, at: u64 },
     /// The read would have written: run it on the writer.
     NeedsWriter,
-    /// The read failed on the worker: it panicked, or the worker could not
-    /// open its store.
+    /// The read itself failed on the worker (it panicked). Running it on
+    /// the writer would fail the same way.
     Failed(Error),
+    /// The worker could not take the read, which did not run: it could not
+    /// open its store or begin a snapshot. The pool is faulted
+    /// ([`ReadPool::fault`]) until a worker opens again; the host decides
+    /// whether to run the read on the writer.
+    Unavailable(Error),
 }
 
 /// A read handed to a [`ReadPool`]. Dropping it cancels the read.
@@ -259,7 +265,16 @@ impl<R: Send + 'static> ReadTicket<R> {
             },
             ReadOutcome::NeedsWriter => ReadOutcome::NeedsWriter,
             ReadOutcome::Failed(error) => ReadOutcome::Failed(error),
+            ReadOutcome::Unavailable(error) => ReadOutcome::Unavailable(error),
         })
+    }
+
+    /// Whether a worker finished the read ([`Self::take`] has its outcome).
+    pub fn is_finished(&self) -> bool {
+        self.state
+            .outcome
+            .lock()
+            .is_ok_and(|outcome| outcome.is_some())
     }
 
     /// Cancel the read (as dropping the ticket does).
@@ -419,7 +434,7 @@ impl ReadPool {
         let counter = match &outcome {
             ReadOutcome::Done { .. } => &shared.stats.answered,
             ReadOutcome::NeedsWriter => &shared.stats.needs_writer,
-            ReadOutcome::Failed(_) => &shared.stats.failed,
+            ReadOutcome::Failed(_) | ReadOutcome::Unavailable(_) => &shared.stats.failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut slot) = state.outcome.lock() {
@@ -571,7 +586,7 @@ impl Worker {
     ) -> ReadOutcome<Box<dyn Any + Send>> {
         let at = match self.pin(shared) {
             Ok(at) => at,
-            Err(error) => return ReadOutcome::Failed(error),
+            Err(error) => return ReadOutcome::Unavailable(error),
         };
         let reader = self.reader.as_ref().expect("pinned on an open reader");
         if let Ok(mut interrupt) = ticket.interrupt.lock() {
@@ -621,9 +636,35 @@ impl Worker {
     /// Begin a read transaction on a reader whose caches describe its
     /// snapshot, opening a new one inside it when they may not; the
     /// snapshot's commit seq.
+    /// A worker that cannot faults the pool, unless its read's cancellation
+    /// interrupted it; one that can clears the fault.
     fn pin(&mut self, shared: &Shared) -> Result<u64, Error> {
+        let pinned = self.pin_or_open(shared);
+        match &pinned {
+            Ok(_) => {
+                if let Ok(mut fault) = shared.fault.lock() {
+                    fault.take();
+                }
+            }
+            Err(_) if self.cancel.load(Ordering::Acquire) => {}
+            Err(error) => {
+                if let Ok(mut fault) = shared.fault.lock() {
+                    *fault = Some(error.to_string());
+                }
+            }
+        }
+        pinned
+    }
+
+    fn pin_or_open(&mut self, shared: &Shared) -> Result<u64, Error> {
         if let Some(reader) = &self.reader {
-            let pinned = reader.db.begin_read_snapshot()?;
+            let pinned = match reader.db.begin_read_snapshot() {
+                Ok(pinned) => pinned,
+                Err(error) => {
+                    self.reader = None;
+                    return Err(error);
+                }
+            };
             if shared.generation.started() == reader.done
                 && pinned.schema_version == reader.schema_version
             {
@@ -632,24 +673,9 @@ impl Worker {
             let _ = reader.db.end_read_snapshot();
             self.reader = None;
         }
-        match Self::open(shared, &self.cancel) {
-            Ok((reader, seq)) => {
-                if let Ok(mut fault) = shared.fault.lock() {
-                    fault.take();
-                }
-                self.reader = Some(reader);
-                Ok(seq)
-            }
-            // An open the read's cancellation interrupted says nothing
-            // about the pool.
-            Err(error) if self.cancel.load(Ordering::Acquire) => Err(error),
-            Err(error) => {
-                if let Ok(mut fault) = shared.fault.lock() {
-                    *fault = Some(error.to_string());
-                }
-                Err(error)
-            }
-        }
+        let (reader, seq) = Self::open(shared, &self.cancel)?;
+        self.reader = Some(reader);
+        Ok(seq)
     }
 
     /// Open a [`Db`] inside a new read transaction, which the read it is

@@ -211,7 +211,9 @@ fn a_session_reads_its_own_writes_in_order() {
 
 /// A pool that cannot open the store fails its reads in tests (and shows
 /// why in `/health`). Outside tests the store thread answers them instead,
-/// counted; once the workers open again, they answer and the fault clears.
+/// counted, and while the pool is faulted only one read per probe interval
+/// goes to it; once the workers open again, they answer and the fault
+/// clears.
 #[test]
 fn a_broken_pool_fails_reads_in_tests_and_otherwise_falls_back() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -240,17 +242,32 @@ fn a_broken_pool_fails_reads_in_tests_and_otherwise_falls_back() {
         assert!(state.fault.is_some(), "{state:?}");
         assert_eq!(state.fallbacks, 0);
 
-        on_reads(&runtime, |reads| reads.fail_hard = false).await;
+        on_reads(&runtime, |reads| {
+            reads.fail_hard = false;
+            reads.probe_every = Duration::from_secs(3600);
+        })
+        .await;
+
+        let before = submitted(&runtime).await;
+        // The probe: handed to the pool, back unrun, run on the store.
         send_thin(&runtime, session, 3, thin_query(None)).await;
         assert_eq!(bodies(answer(&mut stream, 3).await), ["a"]);
         assert_eq!(store.read_workers().unwrap().fallbacks, 1);
-
-        broken.store(false, Ordering::Release);
+        assert_eq!(submitted(&runtime).await, before + 1);
+        // Within the probe interval: straight to the store thread.
         send_thin(&runtime, session, 4, thin_query(None)).await;
         assert_eq!(bodies(answer(&mut stream, 4).await), ["a"]);
+        assert_eq!(store.read_workers().unwrap().fallbacks, 2);
+        assert_eq!(submitted(&runtime).await, before + 1);
+
+        broken.store(false, Ordering::Release);
+        on_reads(&runtime, |reads| reads.probe_every = Duration::ZERO).await;
+        send_thin(&runtime, session, 5, thin_query(None)).await;
+        assert_eq!(bodies(answer(&mut stream, 5).await), ["a"]);
         let state = store.read_workers().unwrap();
         assert_eq!(state.fault, None, "the workers serve again");
-        assert_eq!(state.fallbacks, 1);
+        assert_eq!(state.fallbacks, 2);
+        assert_eq!(submitted(&runtime).await, before + 2);
     });
     store.close().unwrap();
 }
@@ -281,4 +298,263 @@ fn transaction_reads_stay_on_the_store_thread() {
         assert_eq!(submitted, 0);
     });
     store.close().unwrap();
+}
+
+// ---- permissions on a worker ----
+
+/// Notes their owner reads, and everyone on their team (by a claim).
+fn notes_source() -> jazz::tools::public_schema::Schema {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    SchemaBuilder::new()
+        .table(
+            TableSchema::builder("notes")
+                .column("owner", ColumnType::Text)
+                .column("team", ColumnType::Text)
+                .column("title", ColumnType::Text)
+                .policies(
+                    TablePolicies::new()
+                        .with_select(PolicyExpr::Or(vec![
+                            PolicyExpr::eq_session(
+                                "owner",
+                                vec!["identity".into(), "subject".into()],
+                            ),
+                            PolicyExpr::eq_session("team", vec!["claims".into(), "team".into()]),
+                        ]))
+                        .with_insert(PolicyExpr::True),
+                ),
+        )
+        .build()
+}
+
+/// Deploy the notes schema with its policies as a bundle.
+async fn deploy_notes(runtime: &ServerRuntimeHandle) -> jazz::catalogue::BundleId {
+    use jazz::tools::TablePolicies;
+    let source = notes_source();
+    let mut structural = source.clone();
+    for table in structural.values_mut() {
+        table.policies = TablePolicies::default();
+    }
+    let hash = jazz::tools::public_schema::SchemaHash::compute(&structural).to_string();
+    let request = crate::portable::deployment::DeployRequest {
+        target_schema_hash: hash.clone(),
+        schemas: vec![crate::portable::deployment::DeploySchema {
+            hash,
+            schema: structural,
+        }],
+        migrations: Vec::new(),
+        permissions: source
+            .iter()
+            .map(|(name, table)| (*name, table.policies.clone()))
+            .collect(),
+        allow_dropping_history: false,
+    };
+    let rows = runtime.catalogue().await.unwrap();
+    let index = crate::portable::catalogue::CatalogueIndex::from_rows(&rows, None);
+    let deployment = crate::portable::deployment::prepare(&index, request, 1_000)
+        .unwrap_or_else(|error| panic!("deploy refused: {}", error.body));
+    if deployment.staged.response.changed {
+        let change = deployment.catalogue_change(&rows).unwrap();
+        runtime
+            .apply_catalogue(change, deployment.staged.new_bundle())
+            .await
+            .unwrap();
+    }
+    jazz::catalogue::BundleId::from_hex(&deployment.staged.response.bundle).unwrap()
+}
+
+/// A thin session on the notes schema: `who`, with `claims`, pinned to
+/// `bundle` (a user's session) or trusted (the backend's, with none).
+async fn notes_session(
+    runtime: &ServerRuntimeHandle,
+    who: AuthorSubject,
+    claims: BTreeMap<String, jazz::records::Value>,
+    bundle: Option<jazz::catalogue::BundleId>,
+) -> (ServerSession, ServerRuntimeFrameStream) {
+    let trust = if bundle.is_some() {
+        CommitUnitTrust::Session
+    } else {
+        CommitUnitTrust::TrustedBackend
+    };
+    let session = runtime
+        .open_thin_session(who, claims, bundle, trust)
+        .await
+        .unwrap();
+    let mut stream = runtime.open_wire_stream(session).unwrap();
+    send_thin(
+        runtime,
+        session,
+        0,
+        ThinOp::Schema {
+            schema: serde_json::to_vec(&notes_source()).unwrap(),
+        },
+    )
+    .await;
+    assert_eq!(answer(&mut stream, 0).await, ThinBody::Ok);
+    (session, stream)
+}
+
+fn insert_note(owner: &str, team: &str, title: &str) -> ThinOp {
+    use jazz::records::{OwnedRecord, RecordDescriptor, Value, ValueType};
+    let descriptor = RecordDescriptor::new([
+        ("owner", ValueType::String),
+        ("team", ValueType::String),
+        ("title", ValueType::String),
+    ]);
+    let record = OwnedRecord::new(
+        descriptor
+            .create(&[
+                Value::String(owner.into()),
+                Value::String(team.into()),
+                Value::String(title.into()),
+            ])
+            .unwrap(),
+        descriptor,
+    );
+    ThinOp::Insert {
+        table: "notes".to_owned(),
+        cells: jazz::binding_codec::encode_named_cells(&record).unwrap(),
+        options: Vec::new(),
+        transaction: None,
+    }
+}
+
+fn titles(body: ThinBody) -> Vec<String> {
+    let ThinBody::Rows { rows, .. } = body else {
+        panic!("expected rows, got {body:?}");
+    };
+    let mut titles: Vec<String> = jazz::binding_codec::decode_rows(&rows)
+        .unwrap()
+        .into_iter()
+        .flat_map(|batch| batch.rows)
+        .map(|row| match row.cells.get("title") {
+            Some(jazz::records::Value::String(title)) => title.clone(),
+            other => panic!("expected a title, got {other:?}"),
+        })
+        .collect();
+    titles.sort();
+    titles
+}
+
+/// What alice (team red) and carol (team blue), each pinned to the
+/// deployed bundle, read of the notes, with `workers` read workers (0:
+/// none); with workers, how many reads they answered and how many shadow
+/// checks matched.
+fn notes_read_by_users(workers: usize) -> (Vec<Vec<String>>, Option<(u64, u64)>) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = AppStore::open(&StorageConfig::data_dir(dir.path()).with_read_workers(
+        if workers == 0 {
+            ReadWorkers::Off
+        } else {
+            ReadWorkers::Count(workers)
+        },
+    ))
+    .unwrap();
+    let runtime = store
+        .start_runtime(
+            JazzSchema::new(&notes_source()).unwrap(),
+            NodeRole::Core,
+            false,
+        )
+        .unwrap();
+    let user = |name: &str| AuthorSubject::authenticated("https://idp.example", name).unwrap();
+    let team = |team: &str| {
+        BTreeMap::from([(
+            jazz::query::provider_claim_key("team"),
+            jazz::records::Value::String(team.into()),
+        )])
+    };
+    let read = rt.block_on(async {
+        if workers > 0 {
+            on_reads(&runtime, |reads| reads.shadow = true).await;
+        }
+        let bundle = deploy_notes(&runtime).await;
+        let (backend, mut backend_stream) =
+            notes_session(&runtime, AuthorSubject::SYSTEM, BTreeMap::new(), None).await;
+        let alice = user("alice").principal_parts().1;
+        for (id, (owner, team, title)) in [
+            (alice.as_str(), "none", "alice-own"),
+            ("bob", "red", "bob-red"),
+            ("bob", "blue", "bob-blue"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = id as u64 + 1;
+            send_thin(&runtime, backend, id, insert_note(owner, team, title)).await;
+            answer(&mut backend_stream, id).await;
+        }
+        let mut read = Vec::new();
+        for (who, claims) in [(user("alice"), team("red")), (user("carol"), team("blue"))] {
+            let (session, mut stream) = notes_session(&runtime, who, claims, Some(bundle)).await;
+            send_thin(&runtime, session, 1, thin_query_on("notes")).await;
+            read.push(titles(answer(&mut stream, 1).await));
+        }
+        read
+    });
+    let pooled = (workers > 0).then(|| {
+        rt.block_on(on_reads(&runtime, |reads| {
+            (reads.pool.stats().answered, reads.shadow_checks())
+        }))
+    });
+    store.close().unwrap();
+    (read, pooled)
+}
+
+fn thin_query_on(table: &str) -> ThinOp {
+    ThinOp::Query {
+        query: postcard::to_allocvec(&jazz::query::Query::from(table)).unwrap(),
+        options: Vec::new(),
+        transaction: None,
+    }
+}
+
+/// A user's session reads on a worker under its own identity, claims and
+/// pinned bundle, as on the store thread: alice (team red) reads her own
+/// note and the red one, carol (team blue) only the blue one, and the
+/// store thread answers each the same (shadow mode).
+#[test]
+fn a_users_policies_claims_and_bundle_govern_a_read_on_a_worker() {
+    let (on_writer, _) = notes_read_by_users(0);
+    assert_eq!(
+        on_writer,
+        [vec!["alice-own", "bob-red"], vec!["bob-blue"]],
+        "the store thread"
+    );
+    let (on_worker, pooled) = notes_read_by_users(2);
+    assert_eq!(on_worker, on_writer);
+    let (answered, checked) = pooled.unwrap();
+    assert!(answered >= 2, "the workers answered both reads: {answered}");
+    assert!(checked >= 2, "the store thread checked both: {checked}");
+}
+
+/// A pipelined burst of a session's queries is read in parallel: each goes
+/// to a worker as it arrives, though the first is held, and the answers
+/// keep the session's order.
+#[test]
+fn a_sessions_pipelined_queries_are_read_in_parallel() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, store, runtime) = pooled(2);
+    rt.block_on(async {
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, session, 1, insert_doc("a")).await;
+        answer(&mut stream, 1).await;
+        let hold = hold_first(&runtime).await;
+        for id in 2..5 {
+            send_thin(&runtime, session, id, thin_query(None)).await;
+        }
+        hold.pinned.recv().unwrap();
+        let submitted = on_reads(&runtime, |reads| reads.pool.stats().submitted).await;
+        assert_eq!(submitted, 3, "all three went to the workers");
+        hold.release.send(()).unwrap();
+        for id in 2..5 {
+            assert_eq!(bodies(answer(&mut stream, id).await), ["a"]);
+        }
+    });
+    store.close().unwrap();
+}
+
+/// Reads handed to the runtime's workers so far.
+async fn submitted(runtime: &ServerRuntimeHandle) -> u64 {
+    on_reads(runtime, |reads| reads.pool.stats().submitted).await
 }
