@@ -27,6 +27,12 @@ pub trait SqlConnection: Sized + 'static {
     fn commit_hook(&self, hook: Option<Box<dyn FnMut() -> bool + Send>>) -> SqlResult<()>;
     fn rollback_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) -> SqlResult<()>;
     fn shared_reader(&self) -> Option<Self>;
+    /// Whether the connection was opened read-only: a read worker's
+    /// ([`crate::host::StoreFile::open_read_only`]), which a store's open
+    /// path must not write on.
+    fn is_read_only(&self) -> bool {
+        false
+    }
     fn configure_for_db(&self) -> SqlResult<()> {
         Ok(())
     }
