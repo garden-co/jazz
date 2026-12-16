@@ -527,13 +527,18 @@ impl E2eeClient {
             }
             return Ok(());
         }
-        // The verification marker before the held-key documents: one read
-        // during a reset in another runtime pairs them with the marker from
-        // before it, which that reset changes again once they are cleared.
-        if let Some(stored) = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await? {
+        let names = self.store.list(&self.scope).await?;
+        // The verification marker, if listed, before the held-key
+        // documents: one read during a reset in another runtime pairs them
+        // with the marker from before it, which that reset changes again
+        // once they are cleared. One not listed is written by any reset
+        // after the listing, and found changed before a save.
+        if names.iter().any(|name| name == VERIFICATION_DOCUMENT)
+            && let Some(stored) = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?
+        {
             documents.verification = Some(stored.bytes);
         }
-        for name in self.store.list(&self.scope).await? {
+        for name in names {
             if (name.starts_with(HELD_PREFIX)
                 || name.starts_with(FLOOR_PREFIX)
                 || name.starts_with(CHAIN_PREFIX)
