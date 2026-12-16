@@ -38,6 +38,9 @@ managed-storage-emulation = ["testing"]
 # Expose the end-to-end encryption hooks (`crate::e2ee`) and allow a client
 # to install them through `DbConfig::with_e2ee`. A server never enables it.
 e2ee-client = []
+# Read workers: reads served beside the store's writer on read-only
+# connections of their own (`db::read_pool`). Native file stores only.
+read-pool = ["sqlite"]
 
 [dependencies]
 thiserror = "2"
