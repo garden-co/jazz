@@ -286,11 +286,12 @@ fn commit_clock<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64
 }
 
 /// Where a replica's result of a read last settled: authority seq
-/// `through`, read in `context`, the digest of the permissions bundle and
-/// claims its session was read under then (see [`SyncMessage::Welcome`]);
-/// `None` for a session with neither. The server resumes a read only in
-/// the same context: another bundle's policies, or the same policies
-/// reading other claims, may have shown other rows.
+/// `through`, read in `context`, the digest of the identity, permissions
+/// bundle and claims its session was read as then (see
+/// [`SyncMessage::Welcome`]); `None` when the server named none. The
+/// server resumes a read only in the same context: another identity,
+/// another bundle's policies, or the same policies reading other claims,
+/// may have shown other rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Since {
     #[serde(deserialize_with = "accepted_seq")]
@@ -298,21 +299,16 @@ pub struct Since {
     pub context: Option<[u8; 32]>,
 }
 
-/// The digest of the bundle and claims a session's reads are evaluated
-/// under (see [`Store::read_context`]); `None` for neither.
+/// The digest of who a session's reads are evaluated for and under: its
+/// identity, its bundle and its claims (see [`Store::read_context`]).
 fn read_context_of(
+    identity: AuthorSubject,
     bundle: Option<crate::catalogue::BundleId>,
     claims: &Option<BTreeMap<String, Value>>,
-) -> Option<[u8; 32]> {
-    if bundle.is_none() && claims.is_none() {
-        return None;
-    }
-    let bytes = postcard::to_allocvec(&(bundle.map(|bundle| bundle.0), claims))
-        .expect("a session's bundle and claims encode");
-    Some(jazz_types::sha256::derive_key(
-        "jazz session read context v1",
-        &bytes,
-    ))
+) -> [u8; 32] {
+    let bytes = postcard::to_allocvec(&(identity, bundle.map(|bundle| bundle.0), claims))
+        .expect("a session's identity, bundle and claims encode");
+    jazz_types::sha256::derive_key("jazz session read context v2", &bytes)
 }
 
 /// `_clock` of the first version of kind `n`: `_clock < band_start(PENDING)` is
@@ -1892,10 +1888,11 @@ pub enum SyncMessage {
     Welcome {
         admitted: bool,
         catalogue: CatalogueUpdate,
-        /// The digest of what this session's reads are evaluated under
-        /// besides its identity: its pinned permissions bundle and its
-        /// claims (`None`: neither). The client stamps the results it
-        /// settles on this connection with it, as their [`Since::context`].
+        /// The digest of who this session's reads are evaluated for and
+        /// under: its identity, its pinned permissions bundle and its
+        /// claims (`None` from a server that names none). The client
+        /// stamps the results it settles on this connection with it, as
+        /// their [`Since::context`].
         context: Option<[u8; 32]>,
     },
     /// Server → client: the position the whole connection is settled
@@ -11388,12 +11385,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// other read: a write to its own table makes the result as of `since`
     /// decide which unchanged rows entered or left it, and its opening lists
     /// its rows. A flat-join, aggregate, relation or history read opens
-    /// fresh, as does a one-shot read with its own claims (they are not part
-    /// of the session's read context the client resumes from), a `since`
-    /// past what this store serves (a reset store), one at or before the
-    /// current schema's activation (its policies may read differently), or
-    /// one below a delete this store purged of a table the read depends on
-    /// (the purged row left no version to find).
+    /// fresh, as does a `since` past what this store serves (a reset
+    /// store), one at or before the current schema's activation (its
+    /// policies may read differently), or one below a delete this store
+    /// purged of a table the read depends on (the purged row left no
+    /// version to find). A session's claims are part of its read context:
+    /// the callers resume only from a `since` settled under the same
+    /// context, so a live or one-shot read of a session with claims
+    /// resumes as one without.
     ///
     /// A store with encryption hooks never resumes: the rows it shipped
     /// were the ones its hooks could open (and its residual kept), which
@@ -11407,7 +11406,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         read: &ReadSpec,
         support: &[Support],
         settled: Settled<'_>,
-        request_claims: bool,
     ) -> Result<Option<Resume>, Error> {
         let Settled { since, then } = settled;
         if self.e2ee_hooks().is_some() {
@@ -11415,7 +11413,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let query = &prepared.query;
         if self.client().is_some()
-            || request_claims
             || read.cut.is_some()
             // A frozen base's superseded versions are gated by the history
             // rule as things stand now, which the prior result can't replay.
@@ -16101,15 +16098,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         (identity != AuthorSubject::SYSTEM && !own).then_some(identity)
     }
 
-    /// What session `index`'s reads are evaluated under besides its
-    /// identity: the permissions bundle it is pinned to and the claims its
-    /// policies read, as one digest (`None` for a session with neither).
+    /// Who session `index`'s reads are evaluated for and under: its
+    /// identity, the permissions bundle it is pinned to and the claims its
+    /// policies read, as one digest.
     /// The server names it in the session's `Welcome`, the client stamps
     /// each result it settles with it, and a read resumes only from a
     /// result settled under the same one ([`Since::context`]).
     fn read_context(&self, index: usize) -> Option<[u8; 32]> {
         let session = &self.sessions.borrow()[index];
-        read_context_of(session.bundle, &session.claims)
+        Some(read_context_of(
+            session.identity,
+            session.bundle,
+            &session.claims,
+        ))
     }
 
     /// The schema and policies a result session `index` settled under
@@ -16123,9 +16124,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         index: usize,
         context: [u8; 32],
     ) -> Result<Option<(Rc<Schema>, Rc<Schema>)>, Error> {
-        let (bundle, claims, version) = {
+        let (identity, bundle, claims, version) = {
             let session = &self.sessions.borrow()[index];
-            (session.bundle, session.claims.clone(), session.version)
+            (
+                session.identity,
+                session.bundle,
+                session.claims.clone(),
+                session.version,
+            )
         };
         // Only a pinned session moves between bundles.
         let Some(bundle) = bundle else {
@@ -16138,13 +16144,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .borrow()
             .get(&context)
             .copied()
-            .filter(|old| read_context_of(Some(*old), &claims) == Some(context));
+            .filter(|old| read_context_of(identity, Some(*old), &claims) == context);
         let found = match known {
             Some(old) => Some(old),
             None => crate::catalogue::bundle_ids(&self.conn)
                 .await?
                 .into_iter()
-                .find(|old| read_context_of(Some(*old), &claims) == Some(context)),
+                .find(|old| read_context_of(identity, Some(*old), &claims) == context),
         };
         let Some(old) = found.filter(|old| *old != bundle) else {
             return Ok(None);
@@ -19998,7 +20004,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 since: since.through,
                                 then: then.as_ref(),
                             },
-                            false,
                         )
                         .await?;
                     if let Some(resume) = resume {
@@ -20423,7 +20428,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         since: since.through,
                                         then: then.as_ref(),
                                     },
-                                    prepared.request_claims.is_some(),
                                 )
                                 .await?
                         }
