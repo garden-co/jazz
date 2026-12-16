@@ -89,6 +89,7 @@ pub struct ServerBuilder {
     max_websocket_connections: usize,
     max_websocket_connections_per_user: usize,
     store_stack: Option<usize>,
+    read_workers: Option<crate::runtime::ReadWorkers>,
     classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
     encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
@@ -110,6 +111,7 @@ impl ServerBuilder {
             max_websocket_connections_per_user:
                 crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS_PER_IDENTITY,
             store_stack: None,
+            read_workers: None,
             classical_keys: None,
             encryption_classical_keys: None,
         }
@@ -178,6 +180,16 @@ impl ServerBuilder {
     /// `Db`'s (see [`StorageConfig::with_store_stack`]).
     pub fn with_store_stack(mut self, bytes: usize) -> Self {
         self.store_stack = Some(bytes);
+        self
+    }
+
+    /// Serve thin clients' one-shot queries on `workers` read workers beside
+    /// the store thread, so a slow query holds up neither writes nor other
+    /// sessions' reads (see [`crate::runtime::StorageConfig::with_read_workers`]).
+    /// Only a persistent store runs them. Defaults to `JAZZ_READ_WORKERS`,
+    /// or none.
+    pub fn with_read_workers(mut self, workers: crate::runtime::ReadWorkers) -> Self {
+        self.read_workers = Some(workers);
         self
     }
 
@@ -468,6 +480,10 @@ impl ServerBuilder {
         };
         let base = match self.store_stack {
             Some(bytes) => base.with_store_stack(bytes),
+            None => base,
+        };
+        let base = match self.read_workers {
+            Some(workers) => base.with_read_workers(workers),
             None => base,
         };
         blobs.open_on(base, &owner, plan)
