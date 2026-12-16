@@ -997,6 +997,21 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
+    /// Every pass over this space fails, in a batch or on its own.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_passes_of: Option<SpaceAddress>,
+    /// Tests: every pass over this space waits forever once it begins, in
+    /// a batch or on its own.
+    #[cfg(any(test, feature = "testing"))]
+    pub stall_passes_of: Option<SpaceAddress>,
+    /// Tests: every batch of the background pass waits forever before its
+    /// transaction begins.
+    #[cfg(any(test, feature = "testing"))]
+    pub stall_batches: bool,
+    /// Tests: the spaces of every batch of the background pass begun, in
+    /// order.
+    #[cfg(any(test, feature = "testing"))]
+    pub batched: Vec<SpaceAddress>,
     /// Tests: a delivery pass waits after its last read, before it settles
     /// the queue, while this is set.
     #[cfg(any(test, feature = "testing"))]
@@ -1359,6 +1374,17 @@ pub(crate) struct Shared {
     pub(crate) next_write: std::cell::Cell<u64>,
     /// The watch of the watched spaces' member accounts.
     pub(crate) member_watch: RefCell<MemberWatch>,
+    /// The public account ledgers a batch of the background pass read in
+    /// its transaction, by account: the spaces of one batch share one
+    /// transaction, so each account is read once, at its cut, and its
+    /// reads stay in the transaction's read set (protocol §3.4). Only for
+    /// that transaction; `None` outside a batch.
+    pub(crate) batch_accounts: RefCell<
+        Option<(
+            jazz::tools::OpenTransactionId,
+            BTreeMap<String, jazz_e2ee::protocol::account::PublicAccountLedger>,
+        )>,
+    >,
     /// Writes keep member watches warm for 60 seconds. Open subscriptions
     /// retain their own interest independently. On the first write after
     /// expiry the runtime checks the authority before reusing a held key.
@@ -1428,6 +1454,7 @@ impl Shared {
             collectors: Default::default(),
             next_write: Default::default(),
             member_watch: Default::default(),
+            batch_accounts: Default::default(),
             written: Default::default(),
         }
     }
