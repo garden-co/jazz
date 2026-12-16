@@ -181,7 +181,99 @@ impl ServerResourceLimits {
     }
 }
 
+/// Steps the governor waits, after shedding read workers, for their memory
+/// to go before it sheds more or lowers the storage cache.
+const SHED_WAIT_STEPS: u32 = 5;
+/// Steps memory must stay under the RSS target, by
+/// [`RESTORE_MARGIN_DIVISOR`], with the cache back at its ceiling, before a
+/// shed level of read workers comes back.
+const RESTORE_CALM_STEPS: u32 = 60;
+/// The margin under the RSS target, as a fraction of it, that brings read
+/// workers back.
+const RESTORE_MARGIN_DIVISOR: u64 = 10;
+
+/// Read workers the memory governor sheds before it lowers the storage
+/// cache: each holds its own SQLite schema and caches (up to tens of MiB
+/// for a wide schema), which a lower cache budget cannot release.
+///
+/// - Over the RSS target, while read worker pools run, it allows one worker
+///   per store, then none, waiting [`SHED_WAIT_STEPS`] after each for the
+///   memory to go; only then does the cache budget step down.
+/// - A level comes back (none, then one, then all) only after memory has
+///   stayed a tenth under the target for [`RESTORE_CALM_STEPS`] with the
+///   cache budget back at its ceiling, so workers don't flap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadWorkerShedder {
+    allowance: usize,
+    wait: u32,
+    calm: u32,
+}
+
+impl Default for ReadWorkerShedder {
+    fn default() -> Self {
+        Self {
+            allowance: usize::MAX,
+            wait: 0,
+            calm: 0,
+        }
+    }
+}
+
+impl ReadWorkerShedder {
+    /// How many read workers each store may keep a connection for.
+    pub fn allowance(&self) -> usize {
+        self.allowance
+    }
+
+    /// One step, given the process's resident set, the governor's target,
+    /// whether read worker pools run, and whether the cache budget is at
+    /// its ceiling. Whether the cache budget should hold this step (read
+    /// workers were just shed, and their memory is still going).
+    pub fn step(
+        &mut self,
+        rss_bytes: u64,
+        target_rss_bytes: u64,
+        pools_running: bool,
+        cache_at_ceiling: bool,
+    ) -> bool {
+        if rss_bytes > target_rss_bytes {
+            self.calm = 0;
+            if !pools_running {
+                return false;
+            }
+            if self.wait > 0 {
+                self.wait -= 1;
+                return true;
+            }
+            if self.allowance > 0 {
+                self.allowance = if self.allowance > 1 { 1 } else { 0 };
+                self.wait = SHED_WAIT_STEPS;
+                return true;
+            }
+            return false;
+        }
+        self.wait = 0;
+        let calm = cache_at_ceiling
+            && rss_bytes <= target_rss_bytes - target_rss_bytes / RESTORE_MARGIN_DIVISOR;
+        if self.allowance == usize::MAX || !calm {
+            self.calm = 0;
+            return false;
+        }
+        self.calm += 1;
+        if self.calm >= RESTORE_CALM_STEPS {
+            self.allowance = if self.allowance == 0 { 1 } else { usize::MAX };
+            self.calm = 0;
+        }
+        false
+    }
+}
+
 impl CacheBudgetGovernor {
+    /// The resident set the governor steers toward.
+    pub fn target_rss_bytes(&self) -> u64 {
+        self.target_rss_bytes
+    }
+
     /// The budget while memory is plentiful.
     pub fn ceiling_bytes(&self) -> usize {
         self.ceiling_bytes
@@ -304,6 +396,64 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    /// Over the target, read workers go (all, one, none) before the cache
+    /// budget moves, each after their memory had time to go; they come back
+    /// one level at a time, only after a calm spell with margin, and a
+    /// blip over the target restarts the spell.
+    #[test]
+    fn read_workers_are_shed_before_the_cache_and_come_back_slowly() {
+        let target = 1000 * MIB;
+        let mut shedder = ReadWorkerShedder::default();
+        assert_eq!(shedder.allowance(), usize::MAX);
+        // Without pools, nothing to shed: the cache steps.
+        assert!(!shedder.step(target + MIB, target, false, true));
+        assert_eq!(shedder.allowance(), usize::MAX);
+
+        assert!(
+            shedder.step(target + MIB, target, true, true),
+            "holds the cache"
+        );
+        assert_eq!(shedder.allowance(), 1);
+        for _ in 0..SHED_WAIT_STEPS {
+            assert!(shedder.step(target + MIB, target, true, true));
+            assert_eq!(shedder.allowance(), 1, "waits for the memory to go");
+        }
+        assert!(shedder.step(target + MIB, target, true, true));
+        assert_eq!(shedder.allowance(), 0);
+        for _ in 0..SHED_WAIT_STEPS {
+            assert!(shedder.step(target + MIB, target, true, true));
+        }
+        assert!(
+            !shedder.step(target + MIB, target, true, true),
+            "nothing left to shed: the cache steps"
+        );
+        assert_eq!(shedder.allowance(), 0);
+
+        // Under the target but within the margin, or with the cache still
+        // lowered: no calm.
+        for _ in 0..RESTORE_CALM_STEPS * 2 {
+            shedder.step(target - MIB, target, true, true);
+            shedder.step(target / 2, target, true, false);
+        }
+        assert_eq!(shedder.allowance(), 0);
+        // Calm, then a blip over: the spell restarts.
+        for _ in 0..RESTORE_CALM_STEPS - 1 {
+            shedder.step(target / 2, target, true, true);
+        }
+        shedder.step(target + MIB, target, true, true);
+        assert_eq!(shedder.allowance(), 0);
+        for _ in 0..RESTORE_CALM_STEPS - 1 {
+            shedder.step(target / 2, target, true, true);
+        }
+        assert_eq!(shedder.allowance(), 0);
+        shedder.step(target / 2, target, true, true);
+        assert_eq!(shedder.allowance(), 1, "one comes back first");
+        for _ in 0..RESTORE_CALM_STEPS {
+            shedder.step(target / 2, target, true, true);
+        }
+        assert_eq!(shedder.allowance(), usize::MAX, "then all");
+    }
 
     #[test]
     fn reads_cgroup_v2_limit() {

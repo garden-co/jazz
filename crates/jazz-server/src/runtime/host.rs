@@ -4,7 +4,7 @@
 //! Moved unchanged from `runtime/mod.rs`; the runtime's engine side
 //! ([`Owner`]) stays there.
 
-use super::read_workers::{ReadWorkersStatus, Reads};
+use super::read_workers::{ReadWorkerTuning, ReadWorkersStatus, Reads};
 use super::*;
 use crate::portable::accounts::{self as registry, RegistryError};
 use crate::portable::backend_signing_key as signing;
@@ -426,6 +426,7 @@ pub(super) trait SqliteProvider<C: jazz::storage::SqlConnection + Send>:
         &self,
         _owner: &mut Owner<C>,
         _workers: usize,
+        _tuning: ReadWorkerTuning,
         _wake: jazz::db::read_pool::Wake,
         _status: ReadWorkersStatus,
     ) -> Result<(), String> {
@@ -461,6 +462,7 @@ impl SqliteProvider<jazz::storage::DefaultConnection> for FileStore {
         &self,
         owner: &mut Owner,
         workers: usize,
+        tuning: ReadWorkerTuning,
         wake: jazz::db::read_pool::Wake,
         status: ReadWorkersStatus,
     ) -> Result<(), String> {
@@ -468,7 +470,7 @@ impl SqliteProvider<jazz::storage::DefaultConnection> for FileStore {
             return Ok(());
         };
         owner.reads = Some(
-            Reads::start(&owner.db, &self.0, workers, setup, wake, status)
+            Reads::start(&owner.db, &self.0, workers, setup, tuning, wake, status)
                 .map_err(|error| format!("start read workers: {error}"))?,
         );
         Ok(())
@@ -850,6 +852,7 @@ impl AppStore {
         let read_status = ReadWorkersStatus::default();
         let thread_read_status = read_status.clone();
         let read_workers = storage.read_workers.count();
+        let read_tuning = storage.read_tuning.clone();
         let (thread_provider, thread_ticks, thread_fault, thread_app, thread_held) = (
             Arc::clone(&provider),
             Arc::clone(&tick_queued),
@@ -894,6 +897,7 @@ impl AppStore {
                     encryption_configured: thread_encryption_configured,
                     held: thread_held,
                     read_workers,
+                    read_tuning,
                     read_status: thread_read_status,
                     reads_queued: Arc::default(),
                     tick_wanted: false,
@@ -1030,12 +1034,11 @@ impl AppStore {
         self.inner.read_status.get()
     }
 
-    /// The SQLite memory each of the running runtime's read workers holds
-    /// (page cache, schema, prepared statements) as of its last read, if
-    /// it runs any. The process's SQLite budget, which the memory governor
-    /// lowers under pressure, covers it.
-    pub fn read_worker_cache_bytes(&self) -> Option<Vec<u64>> {
-        self.inner.read_status.cache_bytes()
+    /// What the running runtime's read workers hold now, if it runs any:
+    /// how many keep a connection open, how many may, and each one's
+    /// SQLite memory (page cache, schema, prepared statements).
+    pub fn read_worker_usage(&self) -> Option<ReadWorkersUsage> {
+        self.inner.read_status.usage()
     }
 
     pub(super) fn sender(&self) -> Result<std_mpsc::Sender<Work>, String> {
@@ -1509,6 +1512,8 @@ pub(super) struct StoreLoop<C: jazz::storage::SqlConnection + Send> {
     /// How many read workers a runtime runs beside this thread, if its
     /// store can ([`SqliteProvider::start_reads`]).
     pub(super) read_workers: usize,
+    /// How they trade memory for reads.
+    pub(super) read_tuning: ReadWorkerTuning,
     pub(super) read_status: ReadWorkersStatus,
     /// A [`Work::ReadsDone`] is on its way.
     pub(super) reads_queued: Arc<AtomicBool>,
@@ -1782,6 +1787,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             match self.provider.start_reads(
                 &mut owner,
                 self.read_workers,
+                self.read_tuning.clone(),
                 self.read_wake(),
                 self.read_status.clone(),
             ) {

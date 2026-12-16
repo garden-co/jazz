@@ -25,7 +25,7 @@ pub use core::ServerCore;
 #[cfg(feature = "native")]
 pub use host::*;
 #[cfg(feature = "native")]
-pub use read_workers::{ReadWorkers, ReadWorkersState};
+pub use read_workers::{ReadWorkers, ReadWorkersState, ReadWorkersUsage};
 pub use thin::{ThinRegistration, ThinRegistrationObserver};
 
 use std::cell::RefCell;
@@ -127,6 +127,9 @@ pub struct StorageConfig {
     /// The read workers a persistent store runs beside its store thread.
     #[cfg(feature = "native")]
     read_workers: ReadWorkers,
+    /// How they trade memory for reads.
+    #[cfg(feature = "native")]
+    read_tuning: read_workers::ReadWorkerTuning,
 }
 
 /// Where the server and runtime open their row store.
@@ -196,6 +199,8 @@ impl StorageConfig {
             // a persistent store runs them.
             #[cfg(feature = "native")]
             read_workers: ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto),
+            #[cfg(feature = "native")]
+            read_tuning: read_workers::ReadWorkerTuning::default(),
         }
     }
 
@@ -245,6 +250,28 @@ impl StorageConfig {
     #[cfg(feature = "native")]
     pub fn with_read_workers(mut self, workers: ReadWorkers) -> Self {
         self.read_workers = workers;
+        self
+    }
+
+    /// Tests and benchmarks: read workers close their connection after
+    /// `idle` with nothing to read (60 s by default).
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn with_read_worker_idle_close(mut self, idle: std::time::Duration) -> Self {
+        self.read_tuning.idle_close = idle;
+        self
+    }
+
+    /// Tests and benchmarks: how many read workers may keep a connection
+    /// open, set through `allowance` instead of the process's memory
+    /// governor ([`crate::storage_cache::read_worker_allowance`]).
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn with_read_worker_allowance(
+        mut self,
+        allowance: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.read_tuning.allowance = allowance;
         self
     }
 }

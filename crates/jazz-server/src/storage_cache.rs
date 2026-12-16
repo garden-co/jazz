@@ -4,6 +4,22 @@
 //! lowering the limit trades storage reads for memory continuously, and a
 //! store never fails a request for lack of cache.
 
+/// How many read workers each store may keep a connection open for, as
+/// the memory governor allows (`usize::MAX`: all of them). Lowered under
+/// memory pressure before the SQLite budget is.
+pub fn read_worker_allowance() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    static ALLOWANCE: std::sync::LazyLock<std::sync::Arc<std::sync::atomic::AtomicUsize>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX))
+        });
+    std::sync::Arc::clone(&ALLOWANCE)
+}
+
+/// Read worker pools running in this process (each counts once while it
+/// runs): the memory governor sheds workers only when there are some.
+pub(crate) static READ_POOLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Set the budget; `None` is unbounded.
 pub fn set_budget(bytes: Option<usize>) {
     let limit = bytes.map_or(0, |bytes| i64::try_from(bytes).unwrap_or(i64::MAX));

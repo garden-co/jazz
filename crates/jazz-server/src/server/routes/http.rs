@@ -294,12 +294,14 @@ pub(super) async fn health_handler(State(state): State<Arc<ServerState>>) -> imp
         // reads run on the store thread), but say so.
         if let Some(workers) = state.store.as_ref().and_then(|store| store.read_workers()) {
             health["readWorkers"] = serde_json::to_value(workers).unwrap_or_default();
-            if let Some(bytes) = state
+            if let Some(serde_json::Value::Object(usage)) = state
                 .store
                 .as_ref()
-                .and_then(|store| store.read_worker_cache_bytes())
+                .and_then(|store| store.read_worker_usage())
+                .and_then(|usage| serde_json::to_value(usage).ok())
+                && let Some(shown) = health["readWorkers"].as_object_mut()
             {
-                health["readWorkers"]["cacheBytes"] = serde_json::json!(bytes);
+                shown.extend(usage);
             }
         }
         return Json(health).into_response();
@@ -504,8 +506,11 @@ mod tests {
                         "readWorkers": {
                             "workers": workers,
                             "fallbacks": 0,
-                            // No worker has read yet.
+                            // No worker has read yet, so none is open.
+                            "open": 0,
+                            "allowed": workers,
                             "cacheBytes": vec![0; workers],
+                            "shedReads": 0,
                         },
                     }),
                     "{setting:?}"

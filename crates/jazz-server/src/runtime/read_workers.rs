@@ -25,7 +25,34 @@
 
 use super::*;
 
-use jazz::db::read_pool::{ReadPool, ReadPoolConfig};
+use jazz::db::read_pool::{ReadPool, ReadPoolConfig, ReadPoolTuning, ReadPoolUsage};
+
+/// How a store's read workers trade memory for reads (see
+/// [`ReadPoolTuning`]): by default, a worker closes its connection after a
+/// minute with nothing to read, and the process's memory governor sets how
+/// many may hold one ([`crate::storage_cache::read_worker_allowance`]).
+#[derive(Clone, Debug)]
+pub(crate) struct ReadWorkerTuning {
+    pub(crate) idle_close: Duration,
+    pub(crate) allowance: Arc<AtomicUsize>,
+}
+
+impl Default for ReadWorkerTuning {
+    fn default() -> Self {
+        Self {
+            idle_close: jazz::db::read_pool::IDLE_CLOSE,
+            allowance: crate::storage_cache::read_worker_allowance(),
+        }
+    }
+}
+
+impl PartialEq for ReadWorkerTuning {
+    fn eq(&self, other: &Self) -> bool {
+        self.idle_close == other.idle_close && Arc::ptr_eq(&self.allowance, &other.allowance)
+    }
+}
+
+impl Eq for ReadWorkerTuning {}
 
 /// How many read workers a native file store's runtime runs beside its
 /// store thread. In-memory, managed and Durable Object stores run none.
@@ -193,9 +220,28 @@ const NOT_STARTED: &str = "read workers did not start; reads run on the store th
 #[derive(Clone, Default)]
 pub(crate) struct ReadWorkersStatus {
     state: Arc<Mutex<Option<ReadWorkersState>>>,
-    /// The SQLite memory each worker's connection holds, as of its last
-    /// read ([`jazz::db::read_pool::ReadPool::worker_memory`]).
-    cache_bytes: Arc<Mutex<Vec<u64>>>,
+    /// The running pool's workers, read live ([`ReadWorkersStatus::usage`]).
+    pool: Arc<Mutex<Option<ReadPoolUsage>>>,
+    /// Reads run on the store thread while the allowance was 0.
+    shed_reads: Arc<AtomicU64>,
+}
+
+/// What a store's read workers hold, as `/health` shows it beside
+/// [`ReadWorkersState`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadWorkersUsage {
+    /// Workers holding a connection now (each closes its own after a
+    /// minute with nothing to read).
+    pub open: usize,
+    /// How many may hold one: fewer than the workers while the memory
+    /// governor sheds them.
+    pub allowed: usize,
+    /// The SQLite memory each worker's connection holds (page cache,
+    /// schema, prepared statements) as of its last read; 0 while closed.
+    pub cache_bytes: Vec<u64>,
+    /// Reads run on the store thread because no worker was allowed.
+    pub shed_reads: u64,
 }
 
 /// A store's read workers, as `/health` shows them.
@@ -216,25 +262,27 @@ impl ReadWorkersStatus {
         self.state.lock().ok().and_then(|state| state.clone())
     }
 
-    /// The SQLite memory each worker's connection holds (page cache,
-    /// schema, prepared statements), while workers run. It counts toward
-    /// the process's SQLite budget, which the memory governor lowers under
-    /// pressure.
-    pub(crate) fn cache_bytes(&self) -> Option<Vec<u64>> {
-        self.get()?;
-        self.cache_bytes.lock().ok().map(|bytes| bytes.clone())
+    /// What the running workers hold now, while a pool runs.
+    pub(crate) fn usage(&self) -> Option<ReadWorkersUsage> {
+        let pool = self.pool.lock().ok()?.clone()?;
+        Some(ReadWorkersUsage {
+            open: pool.open(),
+            allowed: pool.allowed(),
+            cache_bytes: pool.worker_memory(),
+            shed_reads: self.shed_reads.load(Ordering::Relaxed),
+        })
     }
 
-    fn set_cache_bytes(&self, bytes: Vec<u64>) {
-        if let Ok(mut cache_bytes) = self.cache_bytes.lock() {
-            *cache_bytes = bytes;
+    fn set_pool(&self, pool: Option<ReadPoolUsage>) {
+        if let Ok(mut slot) = self.pool.lock() {
+            *slot = pool;
         }
     }
 
     /// `workers` workers were wanted but did not start (logged): reads run
     /// on the store thread, and `/health` says so.
     pub(crate) fn not_started(&self, workers: usize) {
-        self.set_cache_bytes(Vec::new());
+        self.set_pool(None);
         self.update(|state| {
             *state = Some(ReadWorkersState {
                 workers,
@@ -259,11 +307,12 @@ impl Reads {
         path: &std::path::Path,
         workers: usize,
         setup: ReaderSetup,
+        tuning: ReadWorkerTuning,
         wake: jazz::db::read_pool::Wake,
         status: ReadWorkersStatus,
     ) -> Result<Self, jazz::db::Error> {
         let generation = writer.track_cache_generation()?;
-        let pool = ReadPool::start(
+        let pool = ReadPool::start_with(
             path,
             None,
             generation.clone(),
@@ -272,6 +321,10 @@ impl Reads {
                 // A quarter of the writer's page cache each.
                 cache_kib: FileOptions::default().cache_kib / 4,
                 name: "jazz-read".to_owned(),
+            },
+            ReadPoolTuning {
+                idle_close: tuning.idle_close,
+                allowance: tuning.allowance,
             },
             Arc::new(move |file| setup.open(file)),
             wake,
@@ -287,7 +340,8 @@ impl Reads {
                 fallbacks: 0,
             })
         });
-        status.set_cache_bytes(vec![0; workers]);
+        status.set_pool(Some(pool.usage()));
+        crate::storage_cache::READ_POOLS.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             pool,
             generation,
@@ -329,6 +383,12 @@ impl Reads {
     /// without a failed open first). Under [`Reads::fail_hard`] always.
     /// [`PROBE_EVERY`] is [`Reads::probe_every`].
     pub(super) fn serving(&self) -> bool {
+        if self.pool.usage().allowed() == 0 {
+            // The memory governor shed every worker: the store thread
+            // reads, as with workers off.
+            self.status.shed_reads.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if self.fail_hard || self.pool.fault().is_none() {
             return true;
         }
@@ -377,13 +437,13 @@ impl Reads {
                 }
             });
         }
-        self.status.set_cache_bytes(self.pool.worker_memory());
     }
 }
 
 impl Drop for Reads {
     fn drop(&mut self) {
         self.status.update(|state| *state = None);
-        self.status.set_cache_bytes(Vec::new());
+        self.status.set_pool(None);
+        crate::storage_cache::READ_POOLS.fetch_sub(1, Ordering::Relaxed);
     }
 }

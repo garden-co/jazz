@@ -210,7 +210,10 @@ fn big_label_queries(staffer: &str) -> Vec<Query> {
             .order_by("released_at", OrderDirection::Desc)
             .limit(50),
         Query::from("releases")
-            .filter(contains(col("search_key"), lit(Value::String("1234".into()))))
+            .filter(contains(
+                col("search_key"),
+                lit(Value::String("1234".into())),
+            ))
             .order_by("released_at", OrderDirection::Desc)
             .limit(50),
     ]
@@ -230,14 +233,12 @@ fn wide_schema() -> Schema {
         for column in 0..WIDE_COLUMNS {
             schema = schema.column(&format!("field_{column:02}"), ColumnType::Text);
         }
-        builder = builder.table(
-            schema
-                .composite_index(["owner_id", "updated_at"])
-                .policies(permissions(|p| {
-                    p.allow_read()
-                        .where_(pe::eq("owner_id", pe::session(vec!["claims", "sub"])));
-                })),
-        );
+        builder = builder.table(schema.composite_index(["owner_id", "updated_at"]).policies(
+            permissions(|p| {
+                p.allow_read()
+                    .where_(pe::eq("owner_id", pe::session(vec!["claims", "sub"])));
+            }),
+        ));
     }
     builder.build()
 }
@@ -428,13 +429,20 @@ fn measure(case: &Case, dir: &Path, workers: ReadWorkers, rounds: usize) -> Meas
         .unwrap();
     let store = AppStore::open(&StorageConfig::data_dir(dir).with_read_workers(workers)).unwrap();
     let runtime = store
-        .start_runtime(JazzSchema::new(&case.schema).unwrap(), NodeRole::Core, false)
+        .start_runtime(
+            JazzSchema::new(&case.schema).unwrap(),
+            NodeRole::Core,
+            false,
+        )
         .unwrap();
     let measured = rt.block_on(async {
         let bundle = deploy(&runtime, &case.schema).await;
         let mut clients = Vec::new();
         for user in &case.users {
-            clients.push((*user, Client::open(&runtime, &case.schema, user, bundle).await));
+            clients.push((
+                *user,
+                Client::open(&runtime, &case.schema, user, bundle).await,
+            ));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         let (rust, sqlite) = (rust_heap(), sqlite_heap());
@@ -451,7 +459,10 @@ fn measure(case: &Case, dir: &Path, workers: ReadWorkers, rounds: usize) -> Meas
             rust: rust_heap() - rust,
             sqlite: sqlite_heap() - sqlite,
             rows,
-            cache_bytes: store.read_worker_cache_bytes().unwrap_or_default(),
+            cache_bytes: store
+                .read_worker_usage()
+                .map(|usage| usage.cache_bytes)
+                .unwrap_or_default(),
         }
     });
     drop(runtime);

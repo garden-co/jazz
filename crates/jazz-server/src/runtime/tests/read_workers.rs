@@ -704,29 +704,155 @@ fn health_shows_why_workers_do_not_serve_without_the_error() {
             "fallbacks": 0,
         })
     );
-    assert_eq!(status.cache_bytes(), Some(Vec::new()));
+    assert_eq!(status.usage(), None, "no pool runs");
 }
 
-/// A worker that answered shows the SQLite memory its connection holds.
+/// A store with `workers` read workers, set up by `config`.
+fn pooled_with(
+    workers: usize,
+    config: impl FnOnce(StorageConfig) -> StorageConfig,
+) -> (tempfile::TempDir, AppStore, ServerRuntimeHandle) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AppStore::open(&config(
+        StorageConfig::data_dir(dir.path()).with_read_workers(ReadWorkers::Count(workers)),
+    ))
+    .unwrap();
+    let runtime = store.start_runtime(docs(), NodeRole::Core, false).unwrap();
+    (dir, store, runtime)
+}
+
+/// Wait (up to 5 s) until the store's read workers look as `wanted` says.
+fn workers_reach(store: &AppStore, wanted: impl Fn(&ReadWorkersUsage) -> bool) -> ReadWorkersUsage {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let usage = store.read_worker_usage().expect("workers run");
+        if wanted(&usage) {
+            return usage;
+        }
+        assert!(std::time::Instant::now() < deadline, "{usage:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A worker that answered holds its connection and shows the SQLite
+/// memory it holds; idle for the idle-close time, it closes it, and its
+/// next read reopens it and answers as before.
 #[test]
-fn a_workers_cache_memory_shows_once_it_has_read() {
+fn an_idle_worker_closes_its_connection_and_reopens_for_the_next_read() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (_dir, store, runtime) = pooled(1);
-    assert_eq!(store.read_worker_cache_bytes(), Some(vec![0]));
+    let (_dir, store, runtime) = pooled_with(1, |config| {
+        config.with_read_worker_idle_close(Duration::from_millis(200))
+    });
+    let usage = store.read_worker_usage().unwrap();
+    assert_eq!(
+        (usage.open, usage.allowed, usage.cache_bytes),
+        (0, 1, vec![0])
+    );
     rt.block_on(async {
         let (session, mut stream) = thin_docs_session(&runtime).await;
         send_thin(&runtime, session, 1, insert_doc("a")).await;
         answer(&mut stream, 1).await;
         send_thin(&runtime, session, 2, thin_query(None)).await;
         assert_eq!(bodies(answer(&mut stream, 2).await), ["a"]);
+        let open = store.read_worker_usage().unwrap();
+        assert_eq!(open.open, 1);
+        assert!(open.cache_bytes[0] > 0, "{open:?}");
+        let closed = workers_reach(&store, |usage| usage.open == 0);
+        assert_eq!(closed.cache_bytes, [0], "its memory went with it");
+        send_thin(&runtime, session, 3, insert_doc("b")).await;
+        answer(&mut stream, 3).await;
+        send_thin(&runtime, session, 4, thin_query(None)).await;
+        assert_eq!(bodies(answer(&mut stream, 4).await), ["a", "b"]);
     });
-    assert_eq!(submitted_now(&rt, &runtime), 1);
-    let cache = store.read_worker_cache_bytes().unwrap();
-    assert_eq!(cache.len(), 1);
-    assert!(cache[0] > 0, "{cache:?}");
+    assert_eq!(store.read_worker_usage().unwrap().open, 1, "reopened");
+    let (answered, opened) = rt.block_on(on_reads(&runtime, |reads| {
+        let stats = reads.pool.stats();
+        (stats.answered, stats.opened)
+    }));
+    assert_eq!((answered, opened), (2, 2));
     store.close().unwrap();
 }
 
-fn submitted_now(rt: &tokio::runtime::Runtime, runtime: &ServerRuntimeHandle) -> u64 {
-    rt.block_on(submitted(runtime))
+/// A steady trickle of reads, each well within the idle-close time of the
+/// last but not of every worker's, goes to the worker that read last: it
+/// stays open, and no read pays for an open after the first.
+#[test]
+fn a_trickle_of_reads_keeps_one_worker_warm() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, store, runtime) = pooled_with(4, |config| {
+        config.with_read_worker_idle_close(Duration::from_millis(300))
+    });
+    rt.block_on(async {
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, session, 1, insert_doc("a")).await;
+        answer(&mut stream, 1).await;
+        for id in 2..14 {
+            send_thin(&runtime, session, id, thin_query(None)).await;
+            assert_eq!(bodies(answer(&mut stream, id).await), ["a"]);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let opened = rt.block_on(on_reads(&runtime, |reads| reads.pool.stats().opened));
+    assert_eq!(opened, 1, "one worker served the trickle");
+    assert_eq!(store.read_worker_usage().unwrap().open, 1);
+    store.close().unwrap();
+}
+
+/// The memory governor's allowance: at 0 every worker closes its
+/// connection and reads run on the store thread (counted), answering as
+/// before; at 1 only one worker opens again.
+#[test]
+fn shed_workers_close_and_their_reads_run_on_the_store_thread() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let allowance = Arc::new(AtomicUsize::new(usize::MAX));
+    let (_dir, store, runtime) = pooled_with(2, |config| {
+        config.with_read_worker_allowance(Arc::clone(&allowance))
+    });
+    rt.block_on(async {
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, session, 1, insert_doc("a")).await;
+        answer(&mut stream, 1).await;
+        // Both workers open: two reads at once.
+        let hold = hold_first(&runtime).await;
+        send_thin(&runtime, session, 2, thin_query(None)).await;
+        hold.pinned.recv().unwrap();
+        let (other, mut other_stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, other, 1, thin_query(None)).await;
+        assert_eq!(bodies(answer(&mut other_stream, 1).await), ["a"]);
+        hold.release.send(()).unwrap();
+        assert_eq!(bodies(answer(&mut stream, 2).await), ["a"]);
+        assert_eq!(store.read_worker_usage().unwrap().open, 2);
+
+        allowance.store(0, Ordering::Relaxed);
+        let shed = workers_reach(&store, |usage| usage.open == 0);
+        assert_eq!((shed.allowed, shed.cache_bytes.clone()), (0, vec![0, 0]));
+        let before = submitted(&runtime).await;
+        send_thin(&runtime, session, 3, insert_doc("b")).await;
+        answer(&mut stream, 3).await;
+        for id in 4..7 {
+            send_thin(&runtime, session, id, thin_query(None)).await;
+            assert_eq!(bodies(answer(&mut stream, id).await), ["a", "b"]);
+        }
+        assert_eq!(submitted(&runtime).await, before, "the store thread read");
+        let usage = store.read_worker_usage().unwrap();
+        assert_eq!((usage.open, usage.shed_reads), (0, 3));
+
+        allowance.store(1, Ordering::Relaxed);
+        for id in 7..10 {
+            send_thin(&runtime, session, id, thin_query(None)).await;
+            assert_eq!(bodies(answer(&mut stream, id).await), ["a", "b"]);
+        }
+        assert_eq!(
+            submitted(&runtime).await,
+            before + 3,
+            "a worker reads again"
+        );
+        let usage = store.read_worker_usage().unwrap();
+        assert_eq!((usage.open, usage.allowed), (1, 1));
+        assert!(
+            usage.cache_bytes[0] > 0 && usage.cache_bytes[1] == 0,
+            "{usage:?}"
+        );
+    });
+    store.close().unwrap();
 }

@@ -621,11 +621,37 @@ async fn govern_cache_budget(mut governor: resources::CacheBudgetGovernor) {
     let mib = |bytes: usize| bytes / (1024 * 1024);
     let mut interval = tokio::time::interval(CACHE_BUDGET_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let allowance = storage_cache::read_worker_allowance();
+    let mut shedder = resources::ReadWorkerShedder::default();
     loop {
         interval.tick().await;
         let Some(rss) = resources::process_rss_bytes() else {
             return;
         };
+        // Read workers go first: their schema and caches are memory the
+        // cache budget cannot release.
+        let allowed = shedder.allowance();
+        let hold = shedder.step(
+            rss,
+            governor.target_rss_bytes(),
+            storage_cache::READ_POOLS.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            governor.budget_bytes() == ceiling,
+        );
+        if shedder.allowance() != allowed {
+            allowance.store(shedder.allowance(), std::sync::atomic::Ordering::Relaxed);
+            let rss_mib = rss / (1024 * 1024);
+            match shedder.allowance() {
+                0 => tracing::warn!(
+                    rss_mib,
+                    "memory pressure: read workers closed, reads run on the store thread"
+                ),
+                1 => tracing::info!(rss_mib, "read workers: one per store while memory is tight"),
+                _ => tracing::info!(rss_mib, "read workers: all back"),
+            }
+        }
+        if hold {
+            continue;
+        }
         let current = governor.budget_bytes();
         let next = governor.step(rss, storage_cache::resident_bytes());
         if next == current {
