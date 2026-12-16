@@ -1248,3 +1248,29 @@ fn a_synced_join_ships_a_supporting_row_that_joined_unreadable_once_granted() {
     pump(&server, &client);
     assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
 }
+
+/// A team that joined unreadable and was deleted is no longer rechecked:
+/// a grant of it later ships nothing, not even its tombstone (the client
+/// never held the team).
+///
+/// ```
+/// alice ──subscribe──► server
+/// server: team 3 joins org 1 (no grant), then is deleted: nothing ships
+/// admin ──grant team 3──► server: nothing ships
+/// ```
+#[test]
+fn a_synced_join_forgets_an_unreadable_row_once_it_is_deleted() {
+    let (server, client) = grant_pair(Guarded::Teams);
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    team_three(&server);
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    grant(&server, id(5, 3), id(2, 3));
+    pump(&server, &client);
+    assert_eq!(held_with_deleted(&client, "teams"), [id(2, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}

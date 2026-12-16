@@ -4472,6 +4472,27 @@ impl Kept {
         self.rows.get(table)
     }
 
+    /// `row` is deleted: an entry the client never could read goes for every
+    /// owner (one it could read stays, so its tombstone reaches whoever
+    /// holds it).
+    fn forget_unreadable(&mut self, table: &str, row: RowUuid, key: &[u8]) {
+        let Some(rows) = self.rows.get_mut(table) else {
+            return;
+        };
+        let entry = (row, key.to_vec());
+        if rows.get(&entry).is_none_or(|(can, _)| *can) {
+            return;
+        }
+        rows.remove(&entry);
+        if rows.is_empty() {
+            self.rows.remove(table);
+        }
+        let named = (table.to_owned(), row, key.to_vec());
+        for kept in self.by_owner.values_mut() {
+            kept.remove(&named);
+        }
+    }
+
     /// Record a re-check: whether the client's access to `row` changed.
     fn recheck(&mut self, table: &str, row: RowUuid, key: &[u8], can: bool) -> bool {
         match self
@@ -4556,6 +4577,28 @@ struct Follow<'w> {
     /// whether the visit diffed against a resume floor (see
     /// [`Store::follow_value`]).
     followed: &'w mut HashMap<(NestedKind, u64, bool), usize>,
+}
+
+/// A touched row the reader may not read, judged on its current image:
+/// kept for each owner whose correlation it joined this tick
+/// (`keep_unless_readable`), as the opening keeps a row it finds
+/// unreadable, so a change of a read rule's input rechecks it. A deleted
+/// row supports nothing.
+fn keep_joined(
+    held: &mut Kept,
+    joined: &mut HashMap<RowKey, Vec<u64>>,
+    (table, row, key): (&str, RowUuid, &[u8]),
+    deleted: bool,
+) {
+    let Some(owners) = joined.remove(&(table.to_owned(), row, key.to_vec())) else {
+        return;
+    };
+    if deleted {
+        return;
+    }
+    for owner in owners {
+        held.keep(owner, table, row, key, false);
+    }
 }
 
 /// One owner's follow of a row that joined its correlation, or became
@@ -17573,6 +17616,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Support of rows that joined a watched correlation, found
                 // below: it ships with this tick's rows.
                 let mut joined_support = Vec::new();
+                // Rows that joined a correlation, by the owners to keep each
+                // for if the touched rows below find the reader may not read
+                // it (see `keep_joined`).
+                let mut keep_unless_readable: HashMap<RowKey, Vec<u64>> = HashMap::new();
                 // Per subscription, as each opening keeps its own: one
                 // subscription's walk must not stand in for another's.
                 let mut joined_followed: HashMap<u64, HashMap<_, _>> = HashMap::new();
@@ -17619,15 +17666,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .of(table)
                             .and_then(|rows| rows.get(&(*row, key.clone())))
                             .is_some_and(|(can, _)| !can);
+                        // Whether the row exists undeleted, and its image if
+                        // the reader may read it, once judged here.
+                        let mut image = None;
                         if hidden || unreadable.contains(&known) {
-                            let can = inner.current_image(table, *row, key).await?.is_some()
+                            let current = inner.current_image(table, *row, key).await?;
+                            let can = current.is_some()
                                 && readable(inner, &policies, table, *row, key, policy).await?;
+                            let deleted = current.as_ref().is_some_and(|found| found.deleted);
+                            // A deleted row the client never could read
+                            // supports nothing: nothing rechecks it any more
+                            // (a restore keeps it again, as it joins).
+                            if hidden && deleted {
+                                held_rows.forget_unreadable(table, *row, key);
+                            }
+                            let live = current.is_some() && !deleted;
+                            image = Some((live, current.filter(|_| can && live)));
                             if can {
                                 unreadable.remove(&known);
-                                touched.insert(known);
+                                touched.insert(known.clone());
                             }
                         } else {
-                            touched.insert(known);
+                            touched.insert(known.clone());
                         }
                         // A row that joins a watched correlation (a new child)
                         // is watched for whoever watches the correlation.
@@ -17643,12 +17703,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // not read yet, with support or without, is kept
                         // for each of them, so access gained through a read
                         // rule's input ships it (and its support) then.
-                        let mut image = None;
                         for owner in joined {
                             let nested = watch.nested_of(owner, keys);
-                            // Whether the row exists undeleted, and its image
-                            // if the reader may read it.
                             if image.is_none() {
+                                // Nothing to follow: the touched rows below
+                                // judge the row anyway, and keep it there if
+                                // the reader may not read it.
+                                if nested.is_empty() {
+                                    keep_unless_readable
+                                        .entry(known.clone())
+                                        .or_default()
+                                        .push(owner);
+                                    continue;
+                                }
                                 let current = inner.current_image(table, *row, key).await?;
                                 let live = current.as_ref().is_some_and(|found| !found.deleted);
                                 let can = live
@@ -18476,6 +18543,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             && self.session_features(index) & crate::wire::FEATURE_HIDDEN_CURRENT != 0
                             && history_held(&table, row, &key) =>
                         {
+                            keep_joined(
+                                &mut held_rows,
+                                &mut keep_unless_readable,
+                                (&table, row, &key),
+                                image.deleted,
+                            );
                             unreadable.insert((table.clone(), row, key.clone()));
                             reader.hidden.borrow_mut().push(HiddenCurrent {
                                 table,
@@ -18488,10 +18561,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // Hidden only where it masks: the head of one of the
                         // session's branch views over a base. Elsewhere the
                         // replica just drops the row and keeps no marker.
-                        Some(_) => masks
-                            .iter()
-                            .chain(&opening_masks)
-                            .any(|(_, mask)| mask.table == table && mask.head == key),
+                        Some(image) => {
+                            keep_joined(
+                                &mut held_rows,
+                                &mut keep_unless_readable,
+                                (&table, row, &key),
+                                image.deleted,
+                            );
+                            masks
+                                .iter()
+                                .chain(&opening_masks)
+                                .any(|(_, mask)| mask.table == table && mask.head == key)
+                        }
                         None => inner.is_withheld(&table, row, &key).await?,
                     };
                     // A version that exists but is unreadable leaves the id
