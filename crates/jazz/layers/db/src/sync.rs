@@ -4360,7 +4360,24 @@ impl Watches {
                     .get(owner)
                     .is_some_and(|rows| rows.contains(&key))
             })
+            // Matched only through its own id watch (a row reached by id),
+            // its support is followed again only while something the owner
+            // follows still reaches it: a row whose parent was deleted
+            // ([`Watches::deleted`]) stays watched, but supports nothing.
+            .filter(|owner| {
+                let keys = &self.by_owner[owner];
+                matched.iter().any(|k| *k != key && keys.contains(k)) || self.reaches(*owner, key)
+            })
             .collect()
+    }
+
+    /// Whether `owner` still reaches row watch `key`: a root, or an edge
+    /// in left to it (see [`Reached`]).
+    fn reaches(&self, owner: u64, key: u64) -> bool {
+        self.reached.get(&owner).is_some_and(|reached| {
+            reached.roots.contains(&key)
+                || reached.from.get(&key).is_some_and(|from| !from.is_empty())
+        })
     }
 
     /// Record that `owner` followed the support of row watch `key`.

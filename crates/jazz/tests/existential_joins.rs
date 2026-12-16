@@ -1095,6 +1095,65 @@ fn a_synced_join_follows_a_row_by_id_restored_after_a_live_delete() {
     );
 }
 
+/// A lead whose team is deleted after the opening stays alive but is reached
+/// through nothing the read follows: a write to it does not bring its
+/// support back, so a skill added afterwards does not ship. Restoring
+/// the team reaches the lead again, and its support follows.
+///
+/// ```
+/// alice ──subscribe──► server ──org 1, teams 1 and 3, persons, skills──► alice
+/// server: delete team 3 ──tombstone──► alice
+/// server: rename person 3 ──► alice (she holds it)
+/// server: insert skill 8 of person 3 ──✗── alice
+/// server: restore team 3 ──skill 8──► alice
+/// ```
+#[test]
+fn a_synced_join_does_not_follow_a_row_by_id_whose_parent_was_deleted() {
+    let (server, client) = leads_pair();
+    let prepared = client.prepare_query(&orgs_with_skilled_leads()).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3)]
+    );
+
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.update(
+        "people",
+        id(4, 3),
+        BTreeMap::from([("name".to_owned(), text("renamed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "skills",
+        id(5, 8),
+        &[
+            ("person_id", Value::Uuid(id(4, 3).0)),
+            ("member", member(1)),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3)],
+        "a skill of the orphaned lead is not shipped"
+    );
+
+    // Team 3 restored reaches its lead again: the lead's support follows.
+    block_on(server.restore("teams", id(2, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3), id(5, 8)],
+        "the lead's skills ship once its team is restored"
+    );
+}
+
 /// A team deleted after its membership reached the client takes its org
 /// out of the result when no live path to the org remains.
 #[test]
