@@ -1456,6 +1456,11 @@ fn grant(server: &Db, grant: RowUuid, team: RowUuid) {
 /// A server over [`grant_schema`] with org 1, team 1 granted to user 1
 /// and her membership of it, and user 1's client of it.
 fn grant_pair(guarded: Guarded) -> (Db, Db) {
+    grant_pair_as(guarded, user(1))
+}
+
+/// [`grant_pair`] with a client the server serves as `author`.
+fn grant_pair_as(guarded: Guarded, author: AuthorSubject) -> (Db, Db) {
     let open = |node: u8, author: AuthorSubject| {
         let config = DbConfig::new(
             grant_schema(guarded),
@@ -1490,10 +1495,10 @@ fn grant_pair(guarded: Guarded) -> (Db, Db) {
             ("kind", text("eng")),
         ],
     );
-    let client = open(1, user(1));
+    let client = open(1, author);
     let (client_side, server_side) = duplex();
     let _ = block_on(client.connect_upstream(client_side));
-    server.accept_subscriber(server_side, user(1)).unwrap();
+    server.accept_subscriber(server_side, author).unwrap();
     (server, client)
 }
 
@@ -1773,4 +1778,31 @@ fn a_synced_join_follows_the_support_of_its_own_write_once_granted() {
     block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
     pump(&server, &client);
     assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// A trusted link (a server-to-server session, which reads every row) has
+/// no access to lose: the server keeps no supporting row for it, from the
+/// opening or from rows that join later, while a reader's session keeps
+/// those it may lose. (`supporting_rows_kept_for_test` is a white-box
+/// count: what a trusted session keeps is not visible to its client, and
+/// keeping it would grow with every joined row until the read ends.)
+#[test]
+fn a_synced_join_keeps_no_supporting_row_for_a_trusted_link() {
+    for (trusted, author) in [(true, AuthorSubject::SYSTEM), (false, user(1))] {
+        let (server, client) = grant_pair_as(Guarded::Teams, author);
+        let query = orgs_with_members();
+        let prepared = client.prepare_query(&query).unwrap();
+        let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+        pump(&server, &client);
+        grant(&server, id(5, 3), id(2, 3));
+        team_three(&server);
+        pump(&server, &client);
+        assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+        let kept = server.supporting_rows_kept_for_test();
+        if trusted {
+            assert_eq!(kept, 0, "a trusted link keeps nothing");
+        } else {
+            assert!(kept > 0, "a reader's session keeps what she may lose");
+        }
+    }
 }

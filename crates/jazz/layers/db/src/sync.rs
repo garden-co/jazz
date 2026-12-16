@@ -13709,6 +13709,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         (keys, sets)
     }
 
+    /// How many supporting rows this server's sessions keep for the policy
+    /// recheck, readable or not, joined rows to recheck included.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn supporting_rows_kept_for_test(&self) -> usize {
+        self.inner
+            .sessions
+            .borrow()
+            .iter()
+            .map(|session| {
+                let kept = &session.held;
+                kept.rows.values().map(BTreeMap::len).sum::<usize>()
+                    + kept.joined.values().map(BTreeMap::len).sum::<usize>()
+            })
+            .sum()
+    }
+
     /// How many times a tick gathered the sessions' composite support
     /// column sets for a written table: never for a table no session
     /// follows on several columns.
@@ -18011,8 +18028,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             }
                             // Kept as readable, as the opening keeps a found
                             // row, so losing access evicts it. A merge row
-                            // reads as its target and leaves with it.
+                            // reads as its target and leaves with it. A
+                            // trusted link (no reader identity) reads every
+                            // row and loses none: nothing is kept for it, as
+                            // the opening keeps nothing.
                             if let Some((_, Some(_))) = &image
+                                && policy.is_some()
                                 && merges_table.as_ref() != Some(table)
                             {
                                 held_rows.keep(owner, table, *row, key, true);
@@ -18844,7 +18865,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         .await?)) =>
                         {
                             unreadable.remove(&(table.clone(), row, key.clone()));
-                            if own && !image.deleted && merges_table.as_ref() != Some(&table) {
+                            if own
+                                && policy.is_some()
+                                && !image.deleted
+                                && merges_table.as_ref() != Some(&table)
+                            {
                                 keep_joined_readable(
                                     &mut held_rows,
                                     &mut joined_owners,
