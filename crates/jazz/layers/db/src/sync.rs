@@ -4803,9 +4803,27 @@ struct Follow<'w> {
     followed: &'w mut HashMap<(NestedKind, u64, bool), usize>,
 }
 
+/// A touched row the reader may read by its own read rule, judged on its
+/// current image: kept as readable for each owner whose correlation it
+/// joined this tick (`joined_owners`), as the opening keeps a row it finds
+/// readable, so a change of a read rule's input that ends her access evicts
+/// it. Not a merge row: it reads as its target and leaves with it.
+fn keep_joined_readable(
+    held: &mut Kept,
+    joined: &mut HashMap<RowKey, Vec<u64>>,
+    (table, row, key): (&str, RowUuid, &[u8]),
+) {
+    let Some(owners) = joined.remove(&(table.to_owned(), row, key.to_vec())) else {
+        return;
+    };
+    for owner in owners {
+        held.keep(owner, table, row, key, true);
+    }
+}
+
 /// A touched row the reader may not read, judged on its current image:
 /// kept for each owner whose correlation it joined this tick
-/// (`keep_unless_readable`), as the opening keeps a row it finds
+/// (`joined_owners`), as the opening keeps a row it finds
 /// unreadable, so a change of a read rule's input rechecks it. A deleted
 /// row supports nothing.
 fn keep_joined(
@@ -13688,6 +13706,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         (keys, sets)
     }
 
+    /// How many supporting rows this server's sessions keep for the policy
+    /// recheck, readable or not, joined rows to recheck included.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn supporting_rows_kept_for_test(&self) -> usize {
+        self.inner
+            .sessions
+            .borrow()
+            .iter()
+            .map(|session| {
+                let kept = &session.held;
+                kept.rows.values().map(BTreeMap::len).sum::<usize>()
+                    + kept.joined.values().map(BTreeMap::len).sum::<usize>()
+            })
+            .sum()
+    }
+
     /// How many times a tick gathered the sessions' composite support
     /// column sets for a written table: never for a table no session
     /// follows on several columns.
@@ -17871,9 +17906,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // below: it ships with this tick's rows.
                 let mut joined_support = Vec::new();
                 // Rows that joined a correlation, by the owners to keep each
-                // for if the touched rows below find the reader may not read
-                // it (see `keep_joined`).
-                let mut keep_unless_readable: HashMap<RowKey, Vec<u64>> = HashMap::new();
+                // for as the touched rows below judge it (see `keep_joined`
+                // and `keep_joined_readable`).
+                let mut joined_owners: HashMap<RowKey, Vec<u64>> = HashMap::new();
                 // Per subscription, as each opening keeps its own: one
                 // subscription's walk must not stand in for another's.
                 let mut joined_followed: HashMap<u64, HashMap<_, _>> = HashMap::new();
@@ -17982,10 +18017,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             let nested = watch.nested_of(owner, keys);
                             if image.is_none() {
                                 // Nothing to follow: the touched rows below
-                                // judge the row anyway, and keep it there if
-                                // the reader may not read it.
+                                // judge the row anyway, and keep it there,
+                                // readable or not.
                                 if nested.is_empty() {
-                                    keep_unless_readable
+                                    joined_owners
                                         .entry(known.clone())
                                         .or_default()
                                         .push(owner);
@@ -17996,6 +18031,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 let can = live
                                     && readable(inner, &policies, table, *row, key, policy).await?;
                                 image = Some((live, current.filter(|_| can)));
+                            }
+                            // Kept as readable, as the opening keeps a found
+                            // row, so losing access evicts it. A merge row
+                            // reads as its target and leaves with it. A
+                            // trusted link (no reader identity) reads every
+                            // row and loses none: nothing is kept for it, as
+                            // the opening keeps nothing.
+                            if let Some((_, Some(_))) = &image
+                                && policy.is_some()
+                                && merges_table.as_ref() != Some(table)
+                            {
+                                held_rows.keep(owner, table, *row, key, true);
                             }
                             match &image {
                                 Some((_, Some(_))) if nested.is_empty() => {}
@@ -18796,11 +18843,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                         _ => None,
                     };
-                    let hidden = match inner.current_image(&table, row, &key).await? {
+                    let current = inner.current_image(&table, row, &key).await?;
+                    let head = through_head.contains(&(table.clone(), row, key.clone()));
+                    // Readable by the row's own read rule (not only through a
+                    // head or a view): judged as before, once.
+                    let own = match &current {
+                        Some(_) if relayed.is_none() && !head => {
+                            readable(inner, &policies, &table, row, &key, policy).await?
+                        }
+                        _ => false,
+                    };
+                    let hidden = match current {
                         Some(image)
                             if relayed.is_none()
-                                && (through_head.contains(&(table.clone(), row, key.clone()))
-                                || readable(inner, &policies, &table, row, &key, policy).await?
+                                && (head
+                                || own
                                 || (asked
                                     && inner
                                         .seen_through_view((&table, row, &key), &live_views)
@@ -18814,6 +18871,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         .await?)) =>
                         {
                             unreadable.remove(&(table.clone(), row, key.clone()));
+                            if own
+                                && policy.is_some()
+                                && !image.deleted
+                                && merges_table.as_ref() != Some(&table)
+                            {
+                                keep_joined_readable(
+                                    &mut held_rows,
+                                    &mut joined_owners,
+                                    (&table, row, &key),
+                                );
+                            }
                             images.push(image);
                             continue;
                         }
@@ -18826,7 +18894,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         {
                             keep_joined(
                                 &mut held_rows,
-                                &mut keep_unless_readable,
+                                &mut joined_owners,
                                 (&table, row, &key),
                                 image.deleted,
                             );
@@ -18845,7 +18913,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         Some(image) => {
                             keep_joined(
                                 &mut held_rows,
-                                &mut keep_unless_readable,
+                                &mut joined_owners,
                                 (&table, row, &key),
                                 image.deleted,
                             );

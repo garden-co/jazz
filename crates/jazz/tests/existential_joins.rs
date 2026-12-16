@@ -1456,6 +1456,11 @@ fn grant(server: &Db, grant: RowUuid, team: RowUuid) {
 /// A server over [`grant_schema`] with org 1, team 1 granted to user 1
 /// and her membership of it, and user 1's client of it.
 fn grant_pair(guarded: Guarded) -> (Db, Db) {
+    grant_pair_as(guarded, user(1))
+}
+
+/// [`grant_pair`] with a client the server serves as `author`.
+fn grant_pair_as(guarded: Guarded, author: AuthorSubject) -> (Db, Db) {
     let open = |node: u8, author: AuthorSubject| {
         let config = DbConfig::new(
             grant_schema(guarded),
@@ -1490,10 +1495,10 @@ fn grant_pair(guarded: Guarded) -> (Db, Db) {
             ("kind", text("eng")),
         ],
     );
-    let client = open(1, user(1));
+    let client = open(1, author);
     let (client_side, server_side) = duplex();
     let _ = block_on(client.connect_upstream(client_side));
-    server.accept_subscriber(server_side, user(1)).unwrap();
+    server.accept_subscriber(server_side, author).unwrap();
     (server, client)
 }
 
@@ -1638,4 +1643,166 @@ fn a_synced_join_forgets_an_unreadable_row_once_it_is_deleted() {
     pump(&server, &client);
     assert_eq!(held_with_deleted(&client, "teams"), [id(2, 1)]);
     assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// A team granted to user 1 that joins a held org after her opening, then
+/// has its grant deleted, with no write to the team: it leaves her
+/// replica, as one held from the opening does, and org 1 leaves her result
+/// once team 1 is deleted.
+///
+/// ```
+/// alice ──subscribe──► server
+/// server: team 3 (granted) joins org 1 ──team 3, membership 6──► alice
+/// admin ──revoke team 3──► server ──team 3 evicted──► alice
+/// ```
+#[test]
+fn a_synced_join_evicts_a_row_that_joined_readable_once_revoked() {
+    let (server, client) = grant_pair(Guarded::Teams);
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    grant(&server, id(5, 3), id(2, 3));
+    team_three(&server);
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
+        [id(2, 1), id(2, 3)]
+    );
+
+    block_on(server.delete("team_access", id(5, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("teams"), ReadTier::LocalOnly),
+        [id(2, 1)],
+        "team 3 leaves her replica"
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &query, ReadTier::LocalOnly),
+        Vec::<RowUuid>::new()
+    );
+}
+
+/// The same one level down: a membership readable through a grant of its
+/// team, added under a held team after her opening, leaves her replica
+/// once the grant is deleted.
+#[test]
+fn a_synced_join_evicts_a_supporting_row_that_joined_readable_once_revoked() {
+    let (server, client) = grant_pair(Guarded::Memberships);
+    seed(
+        &server,
+        "teams",
+        id(2, 3),
+        &[("org_id", Value::Uuid(id(1, 1).0)), ("kind", text("eng"))],
+    );
+    grant(&server, id(5, 3), id(2, 3));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)]
+    );
+
+    block_on(server.delete("team_access", id(5, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1)],
+        "membership 6 leaves her replica"
+    );
+}
+
+/// A team user 1 adds herself to a held org without a grant, so she may
+/// write it but not read it, then is granted: its support reaches her as
+/// a server-written team's does, so org 1 stays when team 1 is deleted.
+///
+/// ```
+/// alice ──insert team 3 (no grant)──► server
+/// server: membership 6 of team 3
+/// admin ──grant team 3──► server ──team 3, membership 6──► alice
+/// ```
+#[test]
+fn a_synced_join_follows_the_support_of_its_own_write_once_granted() {
+    let (server, client) = grant_pair(Guarded::Teams);
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    block_on(client.insert(
+        "teams",
+        BTreeMap::from([
+            ("org_id".to_owned(), Value::Uuid(id(1, 1).0)),
+            ("kind".to_owned(), text("eng")),
+        ]),
+        jazz::db::InsertOptions {
+            row_id: Some(id(2, 3)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "memberships",
+        id(3, 6),
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+    pump(&server, &client);
+
+    grant(&server, id(5, 3), id(2, 3));
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "her team's support reaches her once granted"
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// A trusted link (a server-to-server session, which reads every row) has
+/// no access to lose: the server keeps no supporting row for it, from the
+/// opening or from rows that join later, while a reader's session keeps
+/// those it may lose. (`supporting_rows_kept_for_test` is a white-box
+/// count: what a trusted session keeps is not visible to its client, and
+/// keeping it would grow with every joined row until the read ends.)
+#[test]
+fn a_synced_join_keeps_no_supporting_row_for_a_trusted_link() {
+    for (trusted, author) in [(true, AuthorSubject::SYSTEM), (false, user(1))] {
+        let (server, client) = grant_pair_as(Guarded::Teams, author);
+        let query = orgs_with_members();
+        let prepared = client.prepare_query(&query).unwrap();
+        let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+        pump(&server, &client);
+        grant(&server, id(5, 3), id(2, 3));
+        team_three(&server);
+        pump(&server, &client);
+        assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+        let kept = server.supporting_rows_kept_for_test();
+        if trusted {
+            assert_eq!(kept, 0, "a trusted link keeps nothing");
+        } else {
+            assert!(kept > 0, "a reader's session keeps what she may lose");
+        }
+    }
 }
