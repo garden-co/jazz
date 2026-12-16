@@ -45,6 +45,11 @@ const HELD_PREFIX: &str = "held-";
 const FLOOR_PREFIX: &str = "floor-";
 /// Held-chain records, one per space root (§6.2).
 const CHAIN_PREFIX: &str = "chain-";
+/// A random marker written anew each time a runtime clears the stored
+/// verification ([`E2eeClient::clear_verified_history`]): a runtime that
+/// finds it changed since it opened knows verification was cleared, by
+/// another runtime of this device too.
+const VERIFICATION_DOCUMENT: &str = "verification";
 /// Attempts of a save that keeps meeting another writer's save.
 const SAVE_ATTEMPTS: usize = 3;
 
@@ -175,6 +180,14 @@ struct Documents {
     chains: BTreeMap<String, ChainDocumentState>,
     /// Documents of a format this runtime does not read: never written.
     unrecognised: BTreeSet<String>,
+    /// Verification was cleared this session, by this runtime or another
+    /// one of this device ([`E2eeClient::clear_verified_history`]):
+    /// held-key documents are saved without their authenticator, so the
+    /// next load checks every record again.
+    unattested: bool,
+    /// The verification marker as this runtime last read or wrote it
+    /// ([`VERIFICATION_DOCUMENT`]).
+    verification: Option<Vec<u8>>,
 }
 
 /// A space whose root a write stored, and its members other than this
@@ -514,7 +527,18 @@ impl E2eeClient {
             }
             return Ok(());
         }
-        for name in self.store.list(&self.scope).await? {
+        let names = self.store.list(&self.scope).await?;
+        // The verification marker, if listed, before the held-key
+        // documents: one read during a reset in another runtime pairs them
+        // with the marker from before it, which that reset changes again
+        // once they are cleared. One not listed is written by any reset
+        // after the listing, and found changed before a save.
+        if names.iter().any(|name| name == VERIFICATION_DOCUMENT)
+            && let Some(stored) = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?
+        {
+            documents.verification = Some(stored.bytes);
+        }
+        for name in names {
             if (name.starts_with(HELD_PREFIX)
                 || name.starts_with(FLOOR_PREFIX)
                 || name.starts_with(CHAIN_PREFIX)
@@ -546,6 +570,8 @@ impl E2eeClient {
             self.load_floor(documents, name, account_id, stored, floor_verifier)?;
         } else if let Some(root_id) = name.strip_prefix(CHAIN_PREFIX) {
             self.read_chain_record(documents, name, root_id, stored);
+        } else if name == VERIFICATION_DOCUMENT {
+            documents.verification = Some(stored.bytes);
         } else if name == crate::merges::ANNOTATIONS_DOCUMENT {
             // Read with the rest at open; given to the database by
             // `restore_merge_annotations`, with no store call of its own.
@@ -1452,6 +1478,15 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().hold_background = hold;
     }
 
+    /// Saves held-key documents from now on as clients before attestation
+    /// at save time stored them: without their verification authenticator,
+    /// which the next load adds.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn save_unattested_for_test(&self, unattested: bool) {
+        self.shared.member_watch.borrow_mut().saves_unattested = unattested;
+    }
+
     /// Leaves the rest of a rotation of `space` pending, its retry due
     /// `after` from now: what a failed batch leaves.
     #[doc(hidden)]
@@ -2275,6 +2310,7 @@ impl E2eeClient {
                 None => space,
             }
         };
+        self.attest(&documents, &mut staged);
         let unchanged = |staged: &HeldSpace| {
             self.shared
                 .keys
@@ -2291,10 +2327,16 @@ impl E2eeClient {
         {
             return Ok(());
         }
-        for _ in 0..SAVE_ATTEMPTS {
+        // One more attempt for a save found authenticated after another
+        // runtime cleared verification: that is noticed once a session.
+        let mut attempts = SAVE_ATTEMPTS;
+        let mut attempt = 0;
+        while attempt < attempts {
+            attempt += 1;
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
             self.ensure_open()?;
+            self.attest(&documents, &mut staged);
             let state = documents.held.entry(root_id.clone()).or_default();
             let (bytes, sealed) = {
                 let device = self.shared.device()?;
@@ -2321,8 +2363,27 @@ impl E2eeClient {
                     state.revision = Some(revision);
                     state.lineage = None;
                     state.sealed = sealed;
+                    // An authenticated save is checked once it is stored:
+                    // if another runtime cleared verification since this
+                    // one opened (its marker changed), before this save or
+                    // while it was stored, perhaps before this document
+                    // existed to be cleared, the document is saved again
+                    // unattested.
+                    if staged.is_checked()
+                        && self.notice_cleared_verification(&mut documents).await?
+                    {
+                        attempts += 1;
+                        continue;
+                    }
+                    let state = documents.held.get_mut(&root_id).expect("saved");
                     self.ensure_open()?;
-                    self.shared.keys.borrow_mut().held.hold(staged.clone())?;
+                    {
+                        let mut keys = self.shared.keys.borrow_mut();
+                        keys.held.hold(staged.clone())?;
+                        // What it holds is what was stored, checked depth
+                        // included.
+                        keys.held.set_checked_as(&staged);
+                    }
                     state.confirmed = unchanged(&staged);
                     return Ok(());
                 }
@@ -2355,6 +2416,57 @@ impl E2eeClient {
         Err(StoreError::Conflict.into())
     }
 
+    /// Marks `staged` checked through its published run before it is sealed
+    /// (every key a held space holds passed its checks on this device), so
+    /// its document is stored authenticated and the next load checks no
+    /// record again and writes nothing back; unless verification was
+    /// cleared this session.
+    fn attest(&self, documents: &Documents, staged: &mut HeldSpace) {
+        let unattested = documents.unattested;
+        #[cfg(any(test, feature = "testing"))]
+        let unattested = unattested || self.shared.member_watch.borrow().saves_unattested;
+        if unattested {
+            staged.clear_checked();
+        } else {
+            staged.mark_checked();
+        }
+    }
+
+    /// After a save that authenticated a held-key document: whether another
+    /// runtime of this device cleared the stored verification since this
+    /// one opened (its marker changed). Then this runtime stops
+    /// authenticating too, for the rest of the session, and forgets the
+    /// depths it checked, so it writes no authenticator back to a document
+    /// that runtime cleared. One read of the small marker document per
+    /// authenticated save; a read that fails counts as a clear. Returns
+    /// whether it noticed the clear now. A save of the document again
+    /// that fails then leaves its root unconfirmed and its keys not held,
+    /// so the next keep of it in the session saves it unattested.
+    async fn notice_cleared_verification(
+        &self,
+        documents: &mut Documents,
+    ) -> Result<bool, ClientError> {
+        if documents.unattested {
+            return Ok(false);
+        }
+        // A marker that cannot be read counts as changed: the document just
+        // saved is saved again unattested rather than left trusted.
+        let changed = match self.store.load(&self.scope, VERIFICATION_DOCUMENT).await {
+            Ok(stored) => stored.map(|stored| stored.bytes) != documents.verification,
+            Err(_) => true,
+        };
+        self.ensure_open()?;
+        if changed {
+            documents.unattested = true;
+            self.shared.keys.borrow_mut().held.clear_verified_history();
+            for state in documents.held.values_mut() {
+                state.confirmed = false;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Fails closed, as a save into a wiped store does, when the store no
     /// longer holds this runtime's device: another runtime wiped it, and
     /// perhaps opened a new device since. One read of the small device
@@ -2376,6 +2488,8 @@ impl E2eeClient {
     pub(crate) async fn clear_verified_history(&self) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
+        documents.unattested = true;
+        self.write_verification_marker(&mut documents).await?;
         self.shared.keys.borrow_mut().held.clear_verified_history();
         for state in documents.held.values_mut() {
             state.confirmed = false;
@@ -2422,6 +2536,50 @@ impl E2eeClient {
             }
             if !cleared {
                 return Err(StoreError::Conflict.into());
+            }
+        }
+        // Again once they are cleared: a runtime that read the marker at
+        // open while they were being cleared finds it changed.
+        self.write_verification_marker(&mut documents).await?;
+        Ok(())
+    }
+
+    /// Writes a new random verification marker ([`VERIFICATION_DOCUMENT`]),
+    /// before the stored verification is cleared, so that another runtime
+    /// of this device that saves after it was cleared finds it changed,
+    /// and again after.
+    async fn write_verification_marker(
+        &self,
+        documents: &mut Documents,
+    ) -> Result<(), ClientError> {
+        let mut marker = vec![0u8; 16];
+        self.shared
+            .random
+            .borrow_mut()
+            .fill(&mut marker)
+            .map_err(|_| StoreError::Failed("no random marker".into()))?;
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            let current = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?;
+            let saved = self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    VERIFICATION_DOCUMENT,
+                    &marker,
+                    current.map(|stored| stored.revision),
+                )
+                .await;
+            match retry_save(saved) {
+                Ok(Some(_)) => {
+                    documents.verification = Some(marker);
+                    break;
+                }
+                // Another runtime changed it meanwhile: it changed either way.
+                Ok(None) => {}
+                Err(StoreError::Wiped) => return Err(self.close()),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
