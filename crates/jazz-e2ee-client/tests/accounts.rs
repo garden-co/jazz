@@ -2039,3 +2039,202 @@ fn a_clear_noticed_on_the_last_save_attempt_gets_one_more() {
     assert_eq!(stored_verified_depth(&store, &root), None);
     assert!(second.with_held(|keys| keys.space(&root).is_some()));
 }
+
+/// A store whose next read of the verification marker fails, once armed.
+struct FailingMarkerRead {
+    inner: Rc<dyn PrivateStore>,
+    fail: Rc<std::cell::Cell<bool>>,
+}
+
+impl PrivateStore for FailingMarkerRead {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        if doc == "verification" && self.fail.replace(false) {
+            return Box::pin(async {
+                Err(jazz_e2ee_client::StoreError::Failed(
+                    "the marker read failed".into(),
+                ))
+            });
+        }
+        self.inner.load(scope, doc)
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+/// Alice's second device, on a store where another runtime's reset writes
+/// its marker during the first save of `held-<root>` once armed, and the
+/// marker read after that save fails; `fail_resave`: the save after it
+/// fails too.
+fn a_failing_marker_read_after_a_reset(
+    account: &ResettableAccount,
+    store: &MemoryStore,
+    fail_resave: bool,
+) -> (
+    jazz_e2ee_client::E2eeClient,
+    jazz::db::Db,
+    jazz::db::Upstream,
+    Rc<RefCell<Option<String>>>,
+) {
+    let fail = Rc::new(std::cell::Cell::new(false));
+    let target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let saves = Rc::new(std::cell::Cell::new(0u32));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, fail, target, saves) =
+            (store.clone(), fail.clone(), target.clone(), saves.clone());
+        move |scope, doc, _bytes, _expected| {
+            let hit = target.borrow().as_deref() == Some(doc);
+            let seen = if hit { saves.get() } else { 99 };
+            if hit {
+                saves.set(seen + 1);
+            }
+            let (store, fail) = (store.clone(), fail.clone());
+            Box::pin(async move {
+                if seen == 0 {
+                    // Another runtime's reset writes its marker now, and
+                    // the read after this save fails.
+                    fail.set(true);
+                    let incarnation = store.open_scope(scope).await.unwrap();
+                    let current = store
+                        .load(scope, "verification")
+                        .await
+                        .unwrap()
+                        .map(|stored| stored.revision);
+                    store
+                        .save(
+                            scope,
+                            incarnation,
+                            "verification",
+                            b"another-reset-xx",
+                            current,
+                        )
+                        .await
+                        .unwrap();
+                } else if seen == 1 && fail_resave {
+                    return Err(jazz_e2ee_client::StoreError::Failed(
+                        "the save failed".into(),
+                    ));
+                }
+                Ok(())
+            })
+        }
+    });
+    let wrapped = FailingMarkerRead {
+        inner: Rc::new(hooked),
+        fail,
+    };
+    let second = account.open(Rc::new(wrapped));
+    let (second_db, link) = session(
+        &second,
+        &account.server,
+        account.alice,
+        &account.settings,
+        2,
+        None,
+    );
+    drive(
+        &account.server,
+        &[&second_db],
+        second.ensure_account(&second_db),
+    )
+    .unwrap();
+    (second, second_db, link, target)
+}
+
+/// Contract: when the marker read after an authenticated held-key save
+/// fails, the save counts as one that met a clear: the document is saved
+/// again unattested and its keys are held, so no document a reset meant to
+/// clear stays trusted.
+///
+/// Revert check: with the failed read returned as the keep's error, the
+/// keys are not held and the document stays authenticated (`Some(0)`).
+#[test]
+fn a_failed_marker_read_after_a_save_saves_it_again_unattested() {
+    let account = ResettableAccount::new(0xe1);
+    let store = MemoryStore::new();
+    let (second, _second_db, _link, target) =
+        a_failing_marker_read_after_a_reset(&account, &store, false);
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    *target.borrow_mut() = Some(format!("held-{root}"));
+    block_on(second.keep(held.clone())).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), None);
+    assert!(second.with_held(|keys| keys.space(&root).is_some()));
+}
+
+/// Contract: when that save again fails too, the keep fails with the keys
+/// not held, and the next keep of the same keys in the session saves the
+/// document unattested.
+///
+/// Revert check: with the failed read returned as the keep's error, the
+/// next keep finds nothing to save over the authenticated document, which
+/// stays `Some(0)`.
+#[test]
+fn a_failed_save_again_after_a_failed_marker_read_is_saved_unattested_next() {
+    let account = ResettableAccount::new(0xe2);
+    let store = MemoryStore::new();
+    let (second, _second_db, _link, target) =
+        a_failing_marker_read_after_a_reset(&account, &store, true);
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    *target.borrow_mut() = Some(format!("held-{root}"));
+    assert!(block_on(second.keep(held.clone())).is_err());
+    assert!(second.with_held(|keys| keys.space(&root).is_none()));
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), None);
+    assert!(second.with_held(|keys| keys.space(&root).is_some()));
+}

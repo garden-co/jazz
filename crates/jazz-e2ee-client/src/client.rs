@@ -2437,7 +2437,10 @@ impl E2eeClient {
     /// authenticating too, for the rest of the session, and forgets the
     /// depths it checked, so it writes no authenticator back to a document
     /// that runtime cleared. One read of the small marker document per
-    /// authenticated save. Returns whether it noticed the clear now.
+    /// authenticated save; a read that fails counts as a clear. Returns
+    /// whether it noticed the clear now. A save of the document again
+    /// that fails then leaves its root unconfirmed and its keys not held,
+    /// so the next keep of it in the session saves it unattested.
     async fn notice_cleared_verification(
         &self,
         documents: &mut Documents,
@@ -2445,9 +2448,14 @@ impl E2eeClient {
         if documents.unattested {
             return Ok(false);
         }
-        let stored = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?;
+        // A marker that cannot be read counts as changed: the document just
+        // saved is saved again unattested rather than left trusted.
+        let changed = match self.store.load(&self.scope, VERIFICATION_DOCUMENT).await {
+            Ok(stored) => stored.map(|stored| stored.bytes) != documents.verification,
+            Err(_) => true,
+        };
         self.ensure_open()?;
-        if stored.map(|stored| stored.bytes) != documents.verification {
+        if changed {
             documents.unattested = true;
             self.shared.keys.borrow_mut().held.clear_verified_history();
             for state in documents.held.values_mut() {
