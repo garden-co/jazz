@@ -1886,3 +1886,78 @@ fn a_runtime_opened_after_a_reset_keeps_held_keys_attested() {
     block_on(reopened.keep(kept)).unwrap();
     assert_eq!(stored_verified_depth(&store, &kept_root), Some(0));
 }
+
+/// Contract: a runtime that opens, document by document, during a reset in
+/// another runtime of the device, reading the marker that reset wrote
+/// first and then a held-key document the reset has not cleared yet,
+/// stores the held keys it keeps afterwards unattested: the reset writes
+/// the marker again once it cleared the documents.
+///
+/// Revert check: without the marker written again after the documents are
+/// cleared, the runtime stores the new root's document authenticated
+/// (`Some(0)`).
+#[test]
+fn a_runtime_reading_the_first_marker_of_a_reset_keeps_held_keys_unattested() {
+    let account = ResettableAccount::new(0xd1);
+    let store = MemoryStore::new();
+    let mid = MemoryStore::new();
+    let armed = Rc::new(std::cell::Cell::new(false));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, mid, armed) = (store.clone(), mid.clone(), armed.clone());
+        move |_scope, doc, _bytes, _expected| {
+            if doc.starts_with("held-") && armed.replace(false) {
+                // The reset's first marker is stored; no held-key document
+                // is cleared yet.
+                copy_documents(&store, &mid);
+            }
+            Box::pin(async { Ok(()) })
+        }
+    });
+    let second = account.open(Rc::new(hooked));
+    let (second_db, _link) = session(
+        &second,
+        &account.server,
+        account.alice,
+        &account.settings,
+        2,
+        None,
+    );
+    assert_eq!(
+        drive(
+            &account.server,
+            &[&second_db],
+            second.ensure_account(&second_db)
+        )
+        .unwrap(),
+        AccountStatus::AwaitingApproval
+    );
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+    armed.set(true);
+    assert_eq!(
+        drive(
+            &account.server,
+            &[&second_db],
+            second.reset_account(&second_db)
+        )
+        .unwrap(),
+        AccountStatus::Active
+    );
+    assert!(!armed.get(), "the store was copied during the reset");
+    assert_eq!(stored_verified_depth(&mid, &root), Some(0));
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let opening = ResetDuringOpen {
+        inner: mid.clone(),
+        after: store,
+        armed: std::cell::Cell::new(true),
+    };
+    let opener = account.open(Rc::new(opening));
+    assert!(opener.with_held(|keys| keys.space(&root).is_some()));
+    let kept = account.new_key(&opener, "later");
+    let kept_root = kept.root_id().to_owned();
+    block_on(opener.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&mid, &kept_root), None);
+}
