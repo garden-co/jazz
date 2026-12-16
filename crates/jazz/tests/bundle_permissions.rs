@@ -1422,3 +1422,83 @@ fn a_one_shot_read_as_another_identity_opens_fresh() {
     held.sort();
     assert_eq!(held, by(bob), "the old identity's rows leave the replica");
 }
+
+/// A claim that changes under the same bundle, a policy reading it,
+/// opens fresh: a one-shot read returns exactly the new claim's rows, and
+/// the rows it denies leave the replica.
+///
+/// ```text
+/// users red ×3, blue ×2; policy "name = claims.team"
+/// alice {team: red} reads once: 3 red ──► {team: blue}, same bundle: exactly the 2 blue
+/// ```
+#[test]
+fn a_one_shot_read_whose_claim_changed_under_the_same_bundle_opens_fresh() {
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let teams = ["red", "red", "red", "blue", "blue"];
+    let server = server_with_named_users(&teams, &[AuthorSubject::SYSTEM; 5]);
+    let own_team =
+        block_on(server.publish_bundle(&users(common::session_eq("name", &["claims", "team"]))))
+            .unwrap();
+    let team = |team: &str| {
+        Some(BTreeMap::from([(
+            jazz::query::provider_claim_key("team"),
+            Value::String(team.to_owned()),
+        )]))
+    };
+    let of = |name: &str| rows_where(teams.len(), |n| teams[n] == name);
+    let (db, upstream, opened) = read_once_pinned(&server, alice, team("red"), own_team);
+    assert_eq!(opened, 3);
+
+    let (shipped, rows, _upstream) =
+        reconnect_and_read_once(&server, &db, alice, team("blue"), own_team, &upstream);
+    assert_eq!(rows, of("blue"), "exactly the new claim's rows");
+    assert_eq!(shipped, 2);
+    let mut held = local(&db);
+    held.sort();
+    assert_eq!(
+        held,
+        of("blue"),
+        "the rows the new claim denies leave the replica"
+    );
+}
+
+/// A claim whose value keeps its text but changes its type (`1` to
+/// `"1"`) is another claim: the read opens fresh and returns what a new
+/// client with that claim reads, and the replica holds no other row.
+///
+/// ```text
+/// users "1" ×2, "2" ×1; policy "name = claims.team"
+/// alice {team: 1} reads once: none ──► {team: "1"}, same bundle: the 2 users named "1"
+/// ```
+#[test]
+fn a_one_shot_read_whose_claim_changed_type_opens_fresh() {
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let names = ["1", "1", "2"];
+    let server = server_with_named_users(&names, &[AuthorSubject::SYSTEM; 3]);
+    let own_team =
+        block_on(server.publish_bundle(&users(common::session_eq("name", &["claims", "team"]))))
+            .unwrap();
+    let team = |value: Value| {
+        Some(BTreeMap::from([(
+            jazz::query::provider_claim_key("team"),
+            value,
+        )]))
+    };
+    let number = team(Value::I64(1));
+    let text = team(Value::String("1".to_owned()));
+    let (db, upstream, opened) = read_once_pinned(&server, alice, number, own_team);
+    assert_eq!(opened, 0, "the number claim reads no user named \"1\"");
+
+    let expected = fresh_read(&server, alice, text.clone(), own_team);
+    assert_eq!(expected, rows_where(names.len(), |n| names[n] == "1"));
+    let (shipped, rows, _upstream) =
+        reconnect_and_read_once(&server, &db, alice, text, own_team, &upstream);
+    assert_eq!(
+        rows, expected,
+        "what a fresh read with the text claim reads"
+    );
+    assert_eq!(shipped, 2, "the text claim opens fresh");
+    let mut held = local(&db);
+    held.sort();
+    assert_eq!(held, expected, "the replica holds no other row");
+}
