@@ -118,10 +118,6 @@ jobs:
         with:
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent workspace Rust partition
-        env:
-          # Every thin query a read worker answers is checked against the
-          # store thread's answer (jazz-server's `test` feature only).
-          JAZZ_READ_WORKERS_SHADOW: "1"
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-workspace
       - name: Upload Rust test receipt
         if: always()

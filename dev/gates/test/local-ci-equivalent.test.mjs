@@ -680,3 +680,13 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
     /unresolved question lacks a GitHub issue link/,
   );
 });
+
+test("the workspace Rust tests check read workers against the store thread", () => {
+  const rust = planFor({ partition: "rust-workspace" }).find(
+    ({ label }) => label === "workspace Rust tests",
+  );
+  assert.ok(rust);
+  // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
+  assert.deepEqual(rust.env, { JAZZ_READ_WORKERS_SHADOW: "1" });
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+});

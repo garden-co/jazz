@@ -273,6 +273,18 @@ pub async fn run(
     .await
 }
 
+/// The server's connection caps and read workers, from its resource
+/// limits.
+fn with_limits(builder: ServerBuilder, limits: &resources::ServerResourceLimits) -> ServerBuilder {
+    let builder = builder
+        .with_max_websocket_connections(limits.max_websocket_connections)
+        .with_max_websocket_connections_per_user(limits.max_websocket_connections_per_user);
+    match limits.read_workers {
+        Some(workers) => builder.with_read_workers(workers),
+        None => builder,
+    }
+}
+
 /// [`run`], stopping on `signal`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_until(
@@ -375,14 +387,10 @@ pub async fn run_until(
     };
     let mut builder = ServerBuilder::new(app_id)
         .with_auth_config(auth_config)
-        .with_shutdown_timeout(shutdown_timeout)
-        .with_max_websocket_connections(limits.max_websocket_connections)
-        .with_max_websocket_connections_per_user(limits.max_websocket_connections_per_user);
+        .with_shutdown_timeout(shutdown_timeout);
+    builder = with_limits(builder, &limits);
     if let Some(dump) = diagnostics.heap_profiler {
         builder = builder.with_heap_profiler(dump);
-    }
-    if let Some(workers) = limits.read_workers {
-        builder = builder.with_read_workers(workers);
     }
     let built = if in_memory {
         builder.with_storage(StorageBackend::InMemory).build().await
@@ -677,6 +685,30 @@ mod tests {
     use std::cell::RefCell;
 
     use super::{BlobOptions, build_inspector_link, install_signal_before_readiness};
+
+    /// `--read-workers` (the limits' `read_workers`) reaches the server.
+    #[test]
+    fn read_workers_from_the_limits_reach_the_server() {
+        use crate::runtime::ReadWorkers;
+        let builder = |read_workers| {
+            super::with_limits(
+                crate::server::ServerBuilder::new(jazz::tools::AppId::from_name("limits")),
+                &crate::resources::ServerResourceLimits {
+                    read_workers,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(builder(None).read_workers_setting(), None);
+        assert_eq!(
+            builder(Some(ReadWorkers::Off)).read_workers_setting(),
+            Some(ReadWorkers::Off)
+        );
+        assert_eq!(
+            builder(Some(ReadWorkers::Count(3))).read_workers_setting(),
+            Some(ReadWorkers::Count(3))
+        );
+    }
 
     #[test]
     fn refuses_a_blob_store_it_does_not_know() {

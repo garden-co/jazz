@@ -385,6 +385,49 @@ mod tests {
         );
     }
 
+    /// `readWorkers` takes a count, `"auto"` or `"off"`, and 0 is off;
+    /// anything else is refused rather than taken as on.
+    #[test]
+    fn read_workers_take_a_count_auto_or_off() {
+        use jazz_server::runtime::ReadWorkers;
+        let workers = |value: serde_json::Value| {
+            serde_json::from_value::<super::ReadWorkersOption>(value)
+                .map(super::ReadWorkersOption::into_workers)
+        };
+        assert_eq!(
+            workers(serde_json::json!(3)).unwrap(),
+            ReadWorkers::Count(3)
+        );
+        assert_eq!(workers(serde_json::json!(0)).unwrap(), ReadWorkers::Off);
+        assert_eq!(workers(serde_json::json!("off")).unwrap(), ReadWorkers::Off);
+        assert_eq!(
+            workers(serde_json::json!("auto")).unwrap(),
+            ReadWorkers::Auto
+        );
+        for refused in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("none"),
+            serde_json::json!(true),
+        ] {
+            assert!(workers(refused.clone()).is_err(), "{refused}");
+        }
+        let options: super::ServeCoreOptions = serde_json::from_value(serde_json::json!({
+            "appId": "00000000-0000-0000-0000-000000000001",
+            "port": 0,
+            "dataDir": "/nonexistent",
+            "blobs": { "kind": "sqlite" },
+            "readWorkers": "off",
+        }))
+        .unwrap();
+        assert_eq!(
+            options
+                .read_workers
+                .map(super::ReadWorkersOption::into_workers),
+            Some(ReadWorkers::Off)
+        );
+    }
+
     #[test]
     fn serves_one_core_per_process_at_a_time() {
         let first = ServingCore::claim().unwrap();

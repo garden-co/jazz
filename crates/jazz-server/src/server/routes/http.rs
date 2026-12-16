@@ -294,6 +294,13 @@ pub(super) async fn health_handler(State(state): State<Arc<ServerState>>) -> imp
         // reads run on the store thread), but say so.
         if let Some(workers) = state.store.as_ref().and_then(|store| store.read_workers()) {
             health["readWorkers"] = serde_json::to_value(workers).unwrap_or_default();
+            if let Some(bytes) = state
+                .store
+                .as_ref()
+                .and_then(|store| store.read_worker_cache_bytes())
+            {
+                health["readWorkers"]["cacheBytes"] = serde_json::json!(bytes);
+            }
         }
         return Json(health).into_response();
     }
@@ -451,6 +458,64 @@ mod tests {
             .await
             .expect("health body");
         (status, serde_json::from_slice(&body).expect("health json"))
+    }
+
+    /// A file store started with its defaults runs read workers, and
+    /// `/health` says how many; one with them off says nothing about them.
+    #[tokio::test]
+    async fn health_shows_a_file_stores_read_workers() {
+        use crate::runtime::ReadWorkers;
+        let schema = jazz::tools::SchemaBuilder::new()
+            .table(
+                jazz::tools::TableSchema::builder("items")
+                    .column("title", jazz::tools::ColumnType::Text),
+            )
+            .build();
+        // The default: `JAZZ_READ_WORKERS` if the run sets it, else Auto.
+        let default = ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto);
+        for (setting, workers) in [
+            (None, default.count()),
+            (Some(ReadWorkers::Off), 0),
+            (Some(ReadWorkers::Count(3)), 3),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut builder = ServerBuilder::new(AppId::from_name("health-workers"))
+                .with_schema(schema.clone())
+                .with_storage(StorageBackend::Persistent {
+                    path: dir.path().to_path_buf(),
+                });
+            if let Some(setting) = setting {
+                builder = builder.with_read_workers(setting);
+            }
+            let built = builder.build().await.expect("build a file store");
+            let (status, json) = health(built.state.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            if workers == 0 {
+                assert_eq!(
+                    json,
+                    serde_json::json!({ "status": "healthy" }),
+                    "{setting:?}"
+                );
+            } else {
+                assert_eq!(
+                    json,
+                    serde_json::json!({
+                        "status": "healthy",
+                        "readWorkers": {
+                            "workers": workers,
+                            "fallbacks": 0,
+                            // No worker has read yet.
+                            "cacheBytes": vec![0; workers],
+                        },
+                    }),
+                    "{setting:?}"
+                );
+            }
+            drop(built);
+        }
+        if std::env::var_os("JAZZ_READ_WORKERS").is_none() {
+            assert!((1..=4).contains(&default.count()), "on by default");
+        }
     }
 
     #[tokio::test]

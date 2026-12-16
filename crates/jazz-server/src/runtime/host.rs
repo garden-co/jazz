@@ -1030,6 +1030,14 @@ impl AppStore {
         self.inner.read_status.get()
     }
 
+    /// The SQLite memory each of the running runtime's read workers holds
+    /// (page cache, schema, prepared statements) as of its last read, if
+    /// it runs any. The process's SQLite budget, which the memory governor
+    /// lowers under pressure, covers it.
+    pub fn read_worker_cache_bytes(&self) -> Option<Vec<u64>> {
+        self.inner.read_status.cache_bytes()
+    }
+
     pub(super) fn sender(&self) -> Result<std_mpsc::Sender<Work>, String> {
         self.inner
             .work
@@ -1783,6 +1791,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                 Err(error) if cfg!(any(test, feature = "test")) => Err(error.into()),
                 Err(error) => {
                     tracing::error!(%error, "read workers did not start; reads run on the store thread");
+                    self.read_status.not_started(self.read_workers);
                     Ok(owner)
                 }
             }

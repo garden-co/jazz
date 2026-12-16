@@ -157,6 +157,9 @@ struct Shared {
     wake: Wake,
     stats: Stats,
     fault: Mutex<Option<String>>,
+    /// The SQLite memory each worker's connection held after its last
+    /// read ([`ReadPool::worker_memory`]).
+    memory: Vec<AtomicU64>,
     #[cfg(any(test, feature = "testing"))]
     pinned: Mutex<Option<Wake>>,
 }
@@ -322,6 +325,7 @@ impl ReadPool {
             wake,
             stats: Stats::default(),
             fault: Mutex::default(),
+            memory: (0..config.workers).map(|_| AtomicU64::new(0)).collect(),
             #[cfg(any(test, feature = "testing"))]
             pinned: Mutex::default(),
         });
@@ -411,6 +415,19 @@ impl ReadPool {
                 .lock()
                 .map_or(0, |queue| queue.jobs.len() as u64),
         }
+    }
+
+    /// The SQLite memory each worker's connection held after its last read
+    /// (its page cache, schema and prepared statements; 0 before it
+    /// opened). The process's SQLite budget
+    /// ([`sqlite3_soft_heap_limit64`](https://sqlite.org/c3ref/hard_heap_limit64.html))
+    /// already bounds it, with the writer's.
+    pub fn worker_memory(&self) -> Vec<u64> {
+        self.shared
+            .memory
+            .iter()
+            .map(|bytes| bytes.load(Ordering::Relaxed))
+            .collect()
     }
 
     /// Workers.
@@ -537,6 +554,12 @@ impl Worker {
             if let Ok(mut running) = shared.running.lock() {
                 running[index] = None;
             }
+            shared.memory[index].store(
+                self.reader.as_ref().map_or(0, |reader| {
+                    sqlite_memory(reader.db.inner.conn.native_connection())
+                }),
+                Ordering::Relaxed,
+            );
             let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ReadPool::finish(shared, &ticket, outcome)
             }));
@@ -734,6 +757,31 @@ impl Worker {
             seq,
         ))
     }
+}
+
+/// What `conn` holds in SQLite's memory: its page cache, schema and
+/// prepared statements.
+fn sqlite_memory(conn: &rusqlite::Connection) -> u64 {
+    use rusqlite::ffi;
+    [
+        ffi::SQLITE_DBSTATUS_CACHE_USED,
+        ffi::SQLITE_DBSTATUS_SCHEMA_USED,
+        ffi::SQLITE_DBSTATUS_STMT_USED,
+    ]
+    .into_iter()
+    .map(|op| {
+        let (mut current, mut highwater) = (0, 0);
+        // SAFETY: `conn` is open for the call; the status is read under
+        // the connection's own mutex, into the two locals.
+        let status =
+            unsafe { ffi::sqlite3_db_status(conn.handle(), op, &mut current, &mut highwater, 0) };
+        if status == ffi::SQLITE_OK {
+            u64::try_from(current).unwrap_or(0)
+        } else {
+            0
+        }
+    })
+    .sum()
 }
 
 /// SQLite steps between a worker's checks for a cancelled read.

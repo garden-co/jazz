@@ -403,3 +403,26 @@ pub fn set_store_app_id(data_dir: String, app_id: String) -> napi::Result<()> {
     let _lock = lock_data_dir(path)?;
     jazz_server::set_store_app_id(path, &app_id).map_err(napi::Error::from_reason)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::JazzCoreOpenOptions;
+
+    /// `JazzCore.open` takes `readWorkers` beside the store.
+    #[test]
+    fn open_options_take_read_workers() {
+        let options: JazzCoreOpenOptions = serde_json::from_value(serde_json::json!({
+            "backendSecret": "b",
+            "adminSecret": "a",
+            "storage": { "kind": "memory", "appId": "x" },
+            "readWorkers": 2,
+        }))
+        .unwrap();
+        assert_eq!(
+            options
+                .read_workers
+                .map(crate::serve_core::ReadWorkersOption::into_workers),
+            Some(jazz_server::runtime::ReadWorkers::Count(2))
+        );
+    }
+}

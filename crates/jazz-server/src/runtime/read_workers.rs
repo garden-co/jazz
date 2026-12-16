@@ -33,7 +33,7 @@ use jazz::db::read_pool::{ReadPool, ReadPoolConfig};
 pub enum ReadWorkers {
     /// None: every read runs on the store thread.
     Off,
-    /// One per available CPU, at least 2 and at most 4 (the default).
+    /// One per available CPU, at most 4 (the default).
     #[default]
     Auto,
     /// This many (0 is [`ReadWorkers::Off`]).
@@ -60,22 +60,31 @@ pub(super) const SESSION_READS_IN_FLIGHT: usize = 4;
 pub(super) const MAX_READ_WORKERS: usize = 64;
 
 impl ReadWorkers {
-    /// `JAZZ_READ_WORKERS` (`auto`, `off`, or a count), if set and valid
-    /// (an invalid one is logged and ignored).
+    /// `JAZZ_READ_WORKERS`, if set (see [`ReadWorkers::from_setting`]).
     pub fn from_env() -> Option<Self> {
-        let value = std::env::var("JAZZ_READ_WORKERS").ok()?;
-        let parsed = Self::parse(&value);
-        if parsed.is_none() {
-            tracing::warn!(%value, "JAZZ_READ_WORKERS is not auto, off or a count; ignored");
-        }
-        parsed
+        std::env::var("JAZZ_READ_WORKERS")
+            .ok()
+            .map(|value| Self::from_setting(&value))
     }
 
-    /// `auto`, `off`, or a count.
+    /// A setting as an operator writes it: one [`ReadWorkers::parse`]
+    /// refuses is logged and turns the workers off, so a misspelled off
+    /// switch never leaves them running.
+    pub fn from_setting(value: &str) -> Self {
+        Self::parse(value).unwrap_or_else(|| {
+            tracing::warn!(
+                %value,
+                "JAZZ_READ_WORKERS is not auto, off or a count; read workers are off"
+            );
+            Self::Off
+        })
+    }
+
+    /// `auto`, `off` (or `false`, `no`, `none`), or a count, in any case.
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
+        match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
-            "off" => Some(Self::Off),
+            "off" | "false" | "no" | "none" => Some(Self::Off),
             count => count.parse().ok().map(Self::Count),
         }
     }
@@ -85,8 +94,8 @@ impl ReadWorkers {
         match self {
             Self::Off => 0,
             Self::Auto => std::thread::available_parallelism()
-                .map_or(2, |n| n.get())
-                .clamp(2, 4),
+                .map_or(1, |n| n.get())
+                .clamp(1, 4),
             Self::Count(n) => n.min(MAX_READ_WORKERS),
         }
     }
@@ -175,15 +184,27 @@ pub(super) struct Reads {
 }
 
 /// What `/health` shows of a store's read workers.
+/// What `/health` says while workers cannot serve: the endpoint is
+/// unauthenticated, so the error itself only goes to the log.
+const UNAVAILABLE: &str = "read workers cannot open the store; reads run on the store thread";
+/// What `/health` says when the workers did not start.
+const NOT_STARTED: &str = "read workers did not start; reads run on the store thread";
+
 #[derive(Clone, Default)]
-pub(crate) struct ReadWorkersStatus(Arc<Mutex<Option<ReadWorkersState>>>);
+pub(crate) struct ReadWorkersStatus {
+    state: Arc<Mutex<Option<ReadWorkersState>>>,
+    /// The SQLite memory each worker's connection holds, as of its last
+    /// read ([`jazz::db::read_pool::ReadPool::worker_memory`]).
+    cache_bytes: Arc<Mutex<Vec<u64>>>,
+}
 
 /// A store's read workers, as `/health` shows them.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadWorkersState {
     pub workers: usize,
-    /// Why reads run on the store thread instead, while they do.
+    /// Why reads run on the store thread instead, while they do (a fixed
+    /// message: the error itself is logged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
     /// Reads served on the store thread because the pool faulted.
@@ -192,11 +213,39 @@ pub struct ReadWorkersState {
 
 impl ReadWorkersStatus {
     pub(crate) fn get(&self) -> Option<ReadWorkersState> {
-        self.0.lock().ok().and_then(|state| state.clone())
+        self.state.lock().ok().and_then(|state| state.clone())
+    }
+
+    /// The SQLite memory each worker's connection holds (page cache,
+    /// schema, prepared statements), while workers run. It counts toward
+    /// the process's SQLite budget, which the memory governor lowers under
+    /// pressure.
+    pub(crate) fn cache_bytes(&self) -> Option<Vec<u64>> {
+        self.get()?;
+        self.cache_bytes.lock().ok().map(|bytes| bytes.clone())
+    }
+
+    fn set_cache_bytes(&self, bytes: Vec<u64>) {
+        if let Ok(mut cache_bytes) = self.cache_bytes.lock() {
+            *cache_bytes = bytes;
+        }
+    }
+
+    /// `workers` workers were wanted but did not start (logged): reads run
+    /// on the store thread, and `/health` says so.
+    pub(crate) fn not_started(&self, workers: usize) {
+        self.set_cache_bytes(Vec::new());
+        self.update(|state| {
+            *state = Some(ReadWorkersState {
+                workers,
+                fault: Some(NOT_STARTED.to_owned()),
+                fallbacks: 0,
+            })
+        });
     }
 
     fn update(&self, f: impl FnOnce(&mut Option<ReadWorkersState>)) {
-        if let Ok(mut state) = self.0.lock() {
+        if let Ok(mut state) = self.state.lock() {
             f(&mut state);
         }
     }
@@ -238,6 +287,7 @@ impl Reads {
                 fallbacks: 0,
             })
         });
+        status.set_cache_bytes(vec![0; workers]);
         Ok(Self {
             pool,
             generation,
@@ -266,7 +316,7 @@ impl Reads {
         let falls_back = !self.fail_hard;
         self.status.update(|state| {
             if let Some(state) = state {
-                state.fault = Some(fault.clone());
+                state.fault = Some(UNAVAILABLE.to_owned());
                 state.fallbacks += u64::from(falls_back);
             }
         });
@@ -313,21 +363,27 @@ impl Reads {
         self.shadow_checks.get()
     }
 
-    /// A worker answered: a fault logged before is over.
+    /// A worker answered: a fault logged before is over, and the workers'
+    /// memory is as of now.
     pub(super) fn answered(&self) {
-        if self.logged.borrow_mut().take().is_some() {
+        let recovered = self.logged.borrow_mut().take().is_some();
+        if recovered {
             tracing::info!("read workers serve reads again");
+        }
+        if recovered {
             self.status.update(|state| {
                 if let Some(state) = state {
                     state.fault = None;
                 }
             });
         }
+        self.status.set_cache_bytes(self.pool.worker_memory());
     }
 }
 
 impl Drop for Reads {
     fn drop(&mut self) {
         self.status.update(|state| *state = None);
+        self.status.set_cache_bytes(Vec::new());
     }
 }

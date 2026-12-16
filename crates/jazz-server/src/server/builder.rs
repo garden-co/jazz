@@ -187,10 +187,16 @@ impl ServerBuilder {
     /// the store thread, so a slow query holds up neither writes nor other
     /// sessions' reads (see [`crate::runtime::StorageConfig::with_read_workers`]).
     /// Only a persistent store runs them. Defaults to `JAZZ_READ_WORKERS`,
-    /// or none.
+    /// else [`crate::runtime::ReadWorkers::Auto`].
     pub fn with_read_workers(mut self, workers: crate::runtime::ReadWorkers) -> Self {
         self.read_workers = Some(workers);
         self
+    }
+
+    /// The read workers set with [`ServerBuilder::with_read_workers`].
+    #[cfg(test)]
+    pub(crate) fn read_workers_setting(&self) -> Option<crate::runtime::ReadWorkers> {
+        self.read_workers
     }
 
     /// Where a persistent store keeps settled large-value bytes. Defaults to

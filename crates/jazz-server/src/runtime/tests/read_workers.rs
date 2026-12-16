@@ -600,25 +600,133 @@ fn a_session_has_at_most_four_reads_on_workers_at_once() {
     store.close().unwrap();
 }
 
+/// A finished read wakes the store thread at once (not at its idle
+/// tick), and a write queued behind it that commits then reaches other
+/// sessions' live queries at once too: the wake that collects the read
+/// runs a tick when it ran writer work.
+#[test]
+fn a_write_behind_a_pooled_read_reaches_live_queries_at_once() {
+    // Well under the store thread's idle tick, which would also deliver.
+    const PROMPT: Duration = Duration::from_millis(600);
+    assert!(PROMPT < IDLE_TICK);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, store, runtime) = pooled(2);
+    rt.block_on(async {
+        let (watcher, mut watching) = thin_docs_session(&runtime).await;
+        send_thin(
+            &runtime,
+            watcher,
+            1,
+            ThinOp::Subscribe {
+                query: postcard::to_allocvec(&jazz::query::Query::from("docs")).unwrap(),
+                options: Vec::new(),
+            },
+        )
+        .await;
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, session, 1, insert_doc("a")).await;
+        answer(&mut stream, 1).await;
+        // Everything the watcher was sent so far.
+        while next_thin(&mut watching, Duration::from_millis(300))
+            .await
+            .is_some()
+        {}
+        let hold = hold_first(&runtime).await;
+        send_thin(&runtime, session, 2, thin_query(None)).await;
+        hold.pinned.recv().unwrap();
+        send_thin(&runtime, session, 3, insert_doc("b")).await;
+        // Let the store thread go idle, the write parked behind the read.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hold.release.send(()).unwrap();
+        let read = tokio::time::timeout(PROMPT, answer(&mut stream, 2))
+            .await
+            .expect("the finished read is answered at once");
+        assert_eq!(bodies(read), ["a"]);
+        tokio::time::timeout(PROMPT, answer(&mut stream, 3))
+            .await
+            .expect("the write behind it runs at once");
+        let (id, _) = next_thin(&mut watching, PROMPT)
+            .await
+            .expect("the watcher sees the write at once");
+        assert_eq!(id, 1);
+    });
+    store.close().unwrap();
+}
+
 /// Reads handed to the runtime's workers so far.
 async fn submitted(runtime: &ServerRuntimeHandle) -> u64 {
     on_reads(runtime, |reads| reads.pool.stats().submitted).await
 }
 
 /// `JAZZ_READ_WORKERS` and `--read-workers` take `auto`, `off` or a count;
-/// `auto` runs 2 to 4, and a count is capped.
+/// `auto` runs 1 to 4, and a count is capped.
 #[test]
 fn read_worker_settings_parse_and_size() {
     assert_eq!(ReadWorkers::parse("auto"), Some(ReadWorkers::Auto));
     assert_eq!(ReadWorkers::parse(" off "), Some(ReadWorkers::Off));
     assert_eq!(ReadWorkers::parse("3"), Some(ReadWorkers::Count(3)));
     assert_eq!(ReadWorkers::parse("many"), None);
+    // An off switch in any spelling turns them off; so does a setting that
+    // is not one (logged), never on.
+    for off in ["OFF", "Off", "false", "none", "no", "0"] {
+        assert_eq!(ReadWorkers::from_setting(off).count(), 0, "{off}");
+    }
+    for refused in ["-1", "many", "", "1.5"] {
+        assert_eq!(
+            ReadWorkers::from_setting(refused),
+            ReadWorkers::Off,
+            "{refused}"
+        );
+    }
+    assert_eq!(ReadWorkers::from_setting("AUTO"), ReadWorkers::Auto);
     assert_eq!(ReadWorkers::default(), ReadWorkers::Auto);
     assert_eq!(ReadWorkers::Off.count(), 0);
     assert_eq!(ReadWorkers::Count(0).count(), 0);
-    assert!((2..=4).contains(&ReadWorkers::Auto.count()));
+    assert!((1..=4).contains(&ReadWorkers::Auto.count()));
     assert_eq!(
         ReadWorkers::Count(10_000).count(),
         super::read_workers::MAX_READ_WORKERS
     );
+}
+
+/// `/health` shows a fixed message for workers that did not start or cannot
+/// serve, never the error (the endpoint is unauthenticated).
+#[test]
+fn health_shows_why_workers_do_not_serve_without_the_error() {
+    let status = read_workers::ReadWorkersStatus::default();
+    assert_eq!(status.get(), None);
+    status.not_started(3);
+    assert_eq!(
+        serde_json::to_value(status.get().unwrap()).unwrap(),
+        serde_json::json!({
+            "workers": 3,
+            "fault": "read workers did not start; reads run on the store thread",
+            "fallbacks": 0,
+        })
+    );
+    assert_eq!(status.cache_bytes(), Some(Vec::new()));
+}
+
+/// A worker that answered shows the SQLite memory its connection holds.
+#[test]
+fn a_workers_cache_memory_shows_once_it_has_read() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, store, runtime) = pooled(1);
+    assert_eq!(store.read_worker_cache_bytes(), Some(vec![0]));
+    rt.block_on(async {
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, session, 1, insert_doc("a")).await;
+        answer(&mut stream, 1).await;
+        send_thin(&runtime, session, 2, thin_query(None)).await;
+        assert_eq!(bodies(answer(&mut stream, 2).await), ["a"]);
+    });
+    assert_eq!(submitted_now(&rt, &runtime), 1);
+    let cache = store.read_worker_cache_bytes().unwrap();
+    assert_eq!(cache.len(), 1);
+    assert!(cache[0] > 0, "{cache:?}");
+    store.close().unwrap();
+}
+
+fn submitted_now(rt: &tokio::runtime::Runtime, runtime: &ServerRuntimeHandle) -> u64 {
+    rt.block_on(submitted(runtime))
 }

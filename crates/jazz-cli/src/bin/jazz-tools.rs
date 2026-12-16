@@ -311,7 +311,7 @@ enum Commands {
         egress_stall_grace_secs: Option<u64>,
 
         /// Read workers that serve thin clients' one-shot queries beside the
-        /// store thread: `auto` (one per CPU, 2 to 4; the default), `off`, or
+        /// store thread: `auto` (one per CPU, at most 4; the default), `off`, or
         /// a count.
         #[arg(long, env = "JAZZ_READ_WORKERS", value_parser = parse_read_workers)]
         read_workers: Option<jazz_server::runtime::ReadWorkers>,
@@ -913,6 +913,40 @@ mod tests {
             .is_err(),
             "the flag is gone"
         );
+    }
+
+    #[test]
+    fn server_command_takes_read_workers_from_flag_or_env() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let read_workers = |extra: &[&str]| {
+            let mut args = vec![
+                "jazz-tools",
+                "server",
+                "7c5fd0da-4bd1-4ba9-9203-41e1f0da142c",
+            ];
+            args.extend_from_slice(extra);
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Commands::Server { read_workers, .. }) => Ok(read_workers),
+                Ok(_) => panic!("expected server command"),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        use jazz_server::runtime::ReadWorkers;
+        {
+            let _env = EnvVarGuard::remove("JAZZ_READ_WORKERS");
+            assert_eq!(read_workers(&[]), Ok(None), "the store's default");
+            assert_eq!(
+                read_workers(&["--read-workers", "off"]),
+                Ok(Some(ReadWorkers::Off))
+            );
+            assert_eq!(
+                read_workers(&["--read-workers", "3"]),
+                Ok(Some(ReadWorkers::Count(3)))
+            );
+            assert!(read_workers(&["--read-workers", "-1"]).is_err());
+        }
+        let _env = EnvVarGuard::set("JAZZ_READ_WORKERS", "OFF");
+        assert_eq!(read_workers(&[]), Ok(Some(ReadWorkers::Off)));
     }
 
     #[test]
