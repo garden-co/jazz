@@ -50,11 +50,18 @@ impl SqlConnection for rusqlite::Connection {
     type Row<'a> = &'a rusqlite::Row<'a>;
 
     fn prepare(&self, sql: &str, cache: bool) -> SqlResult<Statement<'_, Self>> {
-        Ok(Statement::new(if cache {
-            NativeStatement::Cached(self.prepare_cached(sql)?)
-        } else {
-            NativeStatement::Uncached(self.prepare(sql)?)
-        }))
+        let prepare = || -> SqlResult<NativeStatement<'_>> {
+            Ok(if cache {
+                NativeStatement::Cached(self.prepare_cached(sql)?)
+            } else {
+                NativeStatement::Uncached(self.prepare(sql)?)
+            })
+        };
+        #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+        let prepared = crate::db::read_pool::note_prepare(self, sql, cache, prepare)?;
+        #[cfg(not(all(feature = "read-pool", not(target_arch = "wasm32"))))]
+        let prepared = prepare()?;
+        Ok(Statement::new(prepared))
     }
 
     fn bind(stmt: &mut Self::Stmt<'_>, values: impl IntoIterator<Item: ToSql>) -> SqlResult<()> {
@@ -92,6 +99,9 @@ impl SqlConnection for rusqlite::Connection {
     }
     fn shared_reader(&self) -> Option<Self> {
         None
+    }
+    fn is_read_only(&self) -> bool {
+        rusqlite::Connection::is_readonly(self, rusqlite::MAIN_DB).unwrap_or(false)
     }
     fn configure_for_db(&self) -> SqlResult<()> {
         // Statements are keyed per table and verb. The default 16 entries

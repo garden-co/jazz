@@ -767,6 +767,26 @@ pub(crate) async fn record_equivalent<Driver: SqlConnection + Send>(
         return Ok(());
     }
     let (hash, def) = structural_def(schema.public_schema())?;
+    // A read worker opens after its writer, which recorded it already;
+    // one that finds it missing is behind and must not serve.
+    if conn.is_read_only() {
+        let kept = conn
+            .query_row(
+                "SELECT 1 FROM _jazz_schemas WHERE hash = ?1",
+                params![hash.as_bytes().to_vec()],
+                |_| Ok(()),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        return match kept {
+            Some(()) => Ok(()),
+            None => Err(Error::new(
+                ErrorCode::Storage,
+                "a read worker opened under a schema its writer has not recorded",
+            )),
+        };
+    }
     (async {
         let mut statement = conn.prepare(
             "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, NULL, NULL, ?2) \

@@ -107,6 +107,11 @@ impl Storage {
     pub fn native(conn: rusqlite::Connection) -> Self {
         Self::from_connection(conn)
     }
+
+    /// The SQLite connection itself.
+    pub(crate) fn native_connection(&self) -> &rusqlite::Connection {
+        &self.provider
+    }
 }
 
 impl<C: SqlConnection> Storage<C> {
@@ -115,6 +120,12 @@ impl<C: SqlConnection> Storage<C> {
     /// cache shares (no hooks of its own; it sees the owner's open scope,
     /// whose writes the cache already holds pinned). `None` on native
     /// storage, where a file store opens its own read-only connection.
+    /// Whether this handle was opened read-only (see
+    /// [`SqlConnection::is_read_only`]).
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.provider.is_read_only()
+    }
+
     pub(crate) fn shared_reader(&self) -> Option<Self> {
         self.provider.shared_reader().map(Storage::from_connection)
     }
