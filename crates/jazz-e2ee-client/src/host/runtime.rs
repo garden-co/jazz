@@ -740,6 +740,7 @@ impl Encryption {
     /// records that the host reports the link from here, so the delivery
     /// pass's reads wait for the server and its offline notice ends them
     /// (see [`E2eeClient::note_link_reported`]).
+    #[doc(hidden)]
     pub fn note_link_live(&self) {
         self.client.note_link_reported();
     }
