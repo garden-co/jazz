@@ -1141,3 +1141,205 @@ fn a_row_deleted_while_away_leaves_after_a_resume_under_a_new_bundle() {
     assert_eq!(held.len(), 4);
     assert!(!held.contains(&deleted), "the deleted row leaves");
 }
+
+/// One `Remote` read of every user, as a one-shot `Read` the authority
+/// answers: the rows it returns.
+fn read_once(server: &Db, db: &Db) -> Vec<RowUuid> {
+    let query = postcard::to_allocvec(&Query::from("users")).unwrap();
+    let read = db.all_serialized_query(
+        &query,
+        ReadOpts::for_read_tier(ReadTier::Remote),
+        None,
+        None,
+        None,
+    );
+    let jazz::db::SerializedReadResult::Rows(rows) = drive(server, &[db], read).unwrap() else {
+        panic!("a read of one table answers rows");
+    };
+    let mut rows: Vec<_> = rows.iter().map(|row| row.row_uuid()).collect();
+    rows.sort();
+    rows
+}
+
+/// A session's claims, one `a` claim.
+fn claim_a(value: i64) -> Option<BTreeMap<String, Value>> {
+    Some(BTreeMap::from([(
+        jazz::query::provider_claim_key("a"),
+        Value::I64(value),
+    )]))
+}
+
+/// A client of `server` as `author` with `claims`, pinned to `bundle`,
+/// that read every user once: the client, its upstream, and the rows that
+/// read shipped.
+fn read_once_pinned(
+    server: &Db,
+    author: AuthorSubject,
+    claims: Option<BTreeMap<String, Value>>,
+    bundle: BundleId,
+) -> (Db, jazz::db::Upstream, usize) {
+    let db = client(1, author);
+    let (client_side, server_side, shipped) = counting_pipe();
+    let upstream = block_on(db.connect_upstream(client_side));
+    server
+        .accept_pinned_subscriber(server_side, author, claims, Some(bundle))
+        .unwrap();
+    pump(server, &[&db]);
+    let rows = read_once(server, &db);
+    assert_eq!(rows.len(), shipped.get());
+    (db, upstream, shipped.get())
+}
+
+/// Reconnects `db` as in [`reconnect_with`], then reads every user once:
+/// the rows that read shipped and the rows it returned.
+fn reconnect_and_read_once(
+    server: &Db,
+    db: &Db,
+    author: AuthorSubject,
+    claims: Option<BTreeMap<String, Value>>,
+    bundle: BundleId,
+    upstream: &jazz::db::Upstream,
+) -> (usize, Vec<RowUuid>, jazz::db::Upstream) {
+    assert!(db.detach_connection(upstream));
+    let (client_side, server_side, shipped) = counting_pipe();
+    let upstream = block_on(db.connect_upstream(client_side));
+    server
+        .accept_pinned_subscriber(server_side, author, claims, Some(bundle))
+        .unwrap();
+    pump(server, &[db]);
+    let before = shipped.get();
+    let rows = read_once(server, db);
+    (shipped.get() - before, rows, upstream)
+}
+
+/// A one-shot read of a session with claims resumes as a live one does:
+/// reconnected with the same claims, nothing it read ships again.
+///
+/// ```text
+/// alice {a: 1} reads 20 users once ──► reconnects {a: 1}, reads again: 0 ship, 20 read
+/// ```
+#[test]
+fn a_one_shot_read_with_the_same_claims_resumes() {
+    let (server, open, _) = server_with_users(20);
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let (db, upstream, opened) = read_once_pinned(&server, alice, claim_a(1), open);
+    assert_eq!(opened, 20, "the first read ships every row");
+
+    let (shipped, rows, _upstream) =
+        reconnect_and_read_once(&server, &db, alice, claim_a(1), open, &upstream);
+    assert_eq!(shipped, 0, "the same claims resume: nothing ships again");
+    assert_eq!(rows.len(), 20);
+}
+
+/// A one-shot read of a session whose claims changed since it last read
+/// opens fresh, under the same bundle or another: the result it resumes
+/// from was read under other claims, and no published bundle names it
+/// under the session's new ones, so no prior result is replayed.
+///
+/// ```text
+/// alice {a: 1} pinned to B1 reads 20 users once
+/// ──► reconnects {a: 2} pinned to B1: 20 ship (fresh)
+/// ──► reconnects {a: 3} pinned to B2 (same permissions, new schema): 20 ship (fresh)
+/// ──► reconnects {a: 3} pinned to B1: resumes across bundles, 0 ship
+/// ```
+#[test]
+fn a_one_shot_read_whose_claims_changed_opens_fresh() {
+    let (server, open, _) = server_with_users(20);
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let (db, upstream, opened) = read_once_pinned(&server, alice, claim_a(1), open);
+    assert_eq!(opened, 20);
+
+    let (shipped, rows, upstream) =
+        reconnect_and_read_once(&server, &db, alice, claim_a(2), open, &upstream);
+    assert_eq!(shipped, 20, "other claims under the same bundle open fresh");
+    assert_eq!(rows.len(), 20);
+
+    block_on(
+        server.admit_schema_with_lenses(compile_schema(&users_and_notes(PolicyExpr::True)), &[]),
+    )
+    .unwrap();
+    let next = block_on(server.publish_bundle(&users_and_notes(PolicyExpr::True))).unwrap();
+    let (shipped, rows, upstream) =
+        reconnect_and_read_once(&server, &db, alice, claim_a(3), next, &upstream);
+    assert_eq!(shipped, 20, "other claims under another bundle open fresh");
+    assert_eq!(rows.len(), 20);
+
+    // The same claims under the bundle it did not last read by: the result
+    // settled under the other bundle is replayed, and nothing ships.
+    let (shipped, rows, _upstream) =
+        reconnect_and_read_once(&server, &db, alice, claim_a(3), open, &upstream);
+    assert_eq!(shipped, 0, "the same claims resume across bundles");
+    assert_eq!(rows.len(), 20);
+}
+
+/// Under a bundle whose policy reads a claim, a one-shot read whose claim
+/// changed since it last read, re-pinned to another bundle with the same
+/// policy, returns exactly the rows the new claim reads, and the rows the
+/// new claim denies leave the replica.
+///
+/// ```text
+/// users red ×3, blue ×2; policy "name = claims.team"
+/// alice {team: red} pinned to B1 reads once: 3 red
+/// ──► reconnects {team: blue} pinned to B2 (same policy, new schema): reads exactly the 2 blue,
+///     and the 3 red rows leave the replica
+/// ──► reconnects {team: blue} pinned to B2 again: 0 ship, the same 2 blue
+/// ```
+#[test]
+fn a_one_shot_read_whose_claim_changed_reads_exactly_the_new_claims_rows() {
+    let server = block_on(Db::open(config(0, AuthorSubject::SYSTEM, PolicyExpr::True))).unwrap();
+    jazz::db::block_on(server.set_authority()).unwrap();
+    let teams = ["red", "red", "red", "blue", "blue"];
+    for (n, team) in teams.iter().enumerate() {
+        jazz::db::block_on(server.insert(
+            "users",
+            BTreeMap::from([("name".to_owned(), Value::String((*team).to_owned()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(RowUuid::from_bytes([n as u8 + 1; 16])),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    let by_team = |team: &str| -> Vec<RowUuid> {
+        teams
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t == team)
+            .map(|(n, _)| RowUuid::from_bytes([n as u8 + 1; 16]))
+            .collect()
+    };
+    let own_team = common::session_eq("name", &["claims", "team"]);
+    let before = block_on(server.publish_bundle(&users(own_team.clone()))).unwrap();
+    let claims = |team: &str| {
+        Some(BTreeMap::from([(
+            jazz::query::provider_claim_key("team"),
+            Value::String(team.to_owned()),
+        )]))
+    };
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let (db, upstream, opened) = read_once_pinned(&server, alice, claims("red"), before);
+    assert_eq!(opened, 3);
+
+    block_on(
+        server.admit_schema_with_lenses(compile_schema(&users_and_notes(PolicyExpr::True)), &[]),
+    )
+    .unwrap();
+    let after = block_on(server.publish_bundle(&users_and_notes(own_team))).unwrap();
+    let (shipped, rows, upstream) =
+        reconnect_and_read_once(&server, &db, alice, claims("blue"), after, &upstream);
+    assert_eq!(rows, by_team("blue"), "exactly the new claim's rows");
+    assert_eq!(shipped, 2);
+    let mut held = local(&db);
+    held.sort();
+    assert_eq!(
+        held,
+        by_team("blue"),
+        "the red rows the new claim denies leave the replica"
+    );
+
+    let (shipped, rows, _upstream) =
+        reconnect_and_read_once(&server, &db, alice, claims("blue"), after, &upstream);
+    assert_eq!(rows, by_team("blue"));
+    assert_eq!(shipped, 0, "and with that claim kept, it resumes");
+}
