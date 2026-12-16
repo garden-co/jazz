@@ -15,12 +15,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use jazz::db::read_pool::{ReadOutcome, ReadPool, ReadPoolConfig, ReadTicket};
-use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, ReadOpts, block_on};
-use jazz::ids::{AuthorSubject, NodeUuid};
-use jazz::query::Query;
+use jazz::db::{AsOf, CurrentRow, Db, DbConfig, DbIdentity, FileOptions, ReadOpts, block_on};
+use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::query::{OrderDirection, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::tools::{
+    ColumnType, HistoryPolicy, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder,
+};
 
 use crate::common::{allow_all_policies, compile_schema};
 
@@ -157,7 +159,9 @@ impl Fixture {
         match self.wait(ticket) {
             ReadOutcome::Done { value, at } => (value, at),
             ReadOutcome::NeedsWriter => panic!("the read needed the writer"),
-            ReadOutcome::Failed(error) => panic!("the read failed: {error}"),
+            ReadOutcome::Failed(error) | ReadOutcome::Unavailable(error) => {
+                panic!("the read failed: {error}")
+            }
         }
     }
 }
@@ -424,11 +428,11 @@ fn caches_loaded_during_a_writers_transaction_are_not_kept_after_it() {
     );
 }
 
-/// A panic opening a worker's store (outside any read) fails the read it
-/// was opening for and faults the pool, as an open that errs does; the
-/// worker serves the next read, and the fault clears.
+/// A panic opening a worker's store (outside any read) hands the read it
+/// was opening for back unrun and faults the pool, as an open that errs
+/// does; the worker serves the next read, and the fault clears.
 #[test]
-fn a_panic_while_opening_fails_that_read_alone() {
+fn a_panic_while_opening_hands_that_read_back() {
     let path = scratch("open-panic");
     let writer = block_on(Db::open_at(config(v1()), &path, FileOptions::default())).unwrap();
     insert(&writer, "items", "label", "a");
@@ -463,10 +467,10 @@ fn a_panic_while_opening_fails_that_read_alone() {
         path,
     };
     match fixture.wait(&fixture.pool.submit(labels)) {
-        ReadOutcome::Failed(error) => {
+        ReadOutcome::Unavailable(error) => {
             assert!(error.message.contains("could not open"), "{error}")
         }
-        other => panic!("expected a failure, got {other:?}"),
+        other => panic!("expected the read back unrun, got {other:?}"),
     }
     assert!(
         fixture.pool.fault().is_some(),
@@ -517,4 +521,165 @@ fn origin_writes_do_not_reopen_a_worker() {
         assert_eq!(saw.len(), n as usize);
     }
     assert_eq!(fixture.pool.stats().opened, opened);
+}
+
+// ---- history rules and past reads on a worker ----
+
+fn alice() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xa1; 16])
+}
+
+fn bob() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xb0; 16])
+}
+
+/// `column = session.identity.subject`.
+fn is_me(column: &str) -> PolicyExpr {
+    PolicyExpr::eq_session(column, vec!["identity".into(), "subject".into()])
+}
+
+/// Notes the owner and the reviewer read, under the history rule
+/// `history`.
+fn notes(history: HistoryPolicy) -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("owner", ColumnType::Text)
+                    .column("reviewer", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::Or(vec![is_me("owner"), is_me("reviewer")]))
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_history(history),
+                    ),
+            )
+            .build(),
+    )
+}
+
+fn note() -> RowUuid {
+    RowUuid::from_bytes([1; 16])
+}
+
+fn note_cells(
+    owner: AuthorSubject,
+    reviewer: Option<AuthorSubject>,
+    title: &str,
+) -> BTreeMap<String, Value> {
+    let subject = |author: AuthorSubject| author.principal_parts().1;
+    BTreeMap::from([
+        ("owner".to_owned(), Value::String(subject(owner))),
+        (
+            "reviewer".to_owned(),
+            Value::String(reviewer.map_or(String::new(), subject)),
+        ),
+        ("title".to_owned(), Value::String(title.to_owned())),
+    ])
+}
+
+fn titles(rows: Vec<CurrentRow>) -> Vec<String> {
+    rows.iter()
+        .map(|row| match row.cell("title") {
+            Some(Value::String(title)) => title,
+            other => panic!("title: {other:?}"),
+        })
+        .collect()
+}
+
+/// A schema, made afresh for each [`Db`] that opens under it.
+type Schema = fn() -> JazzSchema;
+
+/// What alice and bob each read of the note: its history, the note now,
+/// and the note as of `past` (Unix ms), or why a read was refused.
+type Reads = Vec<Result<Vec<String>, String>>;
+
+fn history_reads(db: &Db, past: u64) -> Reads {
+    let history = Query::from("history.notes")
+        .filter(eq(col("id"), lit(Value::Uuid(note().0))))
+        .order_by("$acceptedAt", OrderDirection::Asc);
+    let now = Query::from("notes");
+    let mut reads = Vec::new();
+    for who in [alice(), bob()] {
+        for (query, opts) in [
+            (&history, ReadOpts::default()),
+            (&now, ReadOpts::default()),
+            (
+                &now,
+                ReadOpts {
+                    as_of: Some(AsOf::Time(past)),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let prepared = db.prepare_query(query).unwrap();
+            reads.push(
+                block_on(db.all_for_identity(&prepared, opts, who))
+                    .map(titles)
+                    .map_err(|error| error.message),
+            );
+        }
+    }
+    reads
+}
+
+/// Each history rule lists the same versions to the same people on a
+/// worker as on the writer, and a read as of a past position sees the
+/// same state: alice wrote a draft, gave it bob to review, then gave him
+/// the note (he stays its reviewer).
+#[test]
+fn history_rules_and_past_reads_answer_the_same_on_a_worker() {
+    let schemas: [(&str, Schema); 3] = [
+        ("history-none", || notes(HistoryPolicy::None)),
+        ("history-all", || notes(HistoryPolicy::All)),
+        ("history-reviewer", || {
+            notes(HistoryPolicy::Rule(is_me("reviewer")))
+        }),
+    ];
+    for (name, schema) in schemas {
+        let fixture = Fixture::with_schema(name, 1, schema);
+        let writer = &fixture.writer;
+        block_on(writer.insert(
+            "notes",
+            note_cells(alice(), None, "draft"),
+            jazz::db::InsertOptions {
+                row_id: Some(note()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        // A millisecond of its own between the draft and the edits.
+        let ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        let drafted = ms();
+        while ms() <= drafted + 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let past = drafted + 1;
+        while ms() <= past + 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for cells in [
+            note_cells(alice(), Some(bob()), "for review"),
+            note_cells(bob(), Some(bob()), "his"),
+        ] {
+            block_on(writer.update("notes", note(), cells, Default::default())).unwrap();
+        }
+        let on_writer = history_reads(writer, past);
+        // Under `readHistory: none` no one reads the past.
+        let reads_draft = on_writer.iter().any(|read| {
+            read.as_ref()
+                .is_ok_and(|titles| titles.contains(&"draft".to_owned()))
+        });
+        assert_eq!(reads_draft, name != "history-none", "{name}: {on_writer:?}");
+        let (on_worker, _) =
+            fixture.done(&fixture.pool.submit(move |db: &Db| history_reads(db, past)));
+        assert_eq!(on_worker, on_writer, "{name}");
+    }
 }
