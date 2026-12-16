@@ -146,6 +146,12 @@ pub(super) struct ThinSession<
 }
 
 impl<C: jazz::storage::SqlConnection + Send> ThinSession<C> {
+    /// Requests waiting in the session's queue, read on workers or not.
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> usize {
+        self.parked.len()
+    }
+
     pub(super) fn new(
         identity: AuthorSubject,
         claims: Option<BTreeMap<String, Value>>,
@@ -1149,9 +1155,9 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 else {
                     break;
                 };
-                let Some(outcome) = ticket.take() else {
-                    break;
-                };
+                let outcome = ticket
+                    .take()
+                    .expect("a finished ticket has an outcome to take");
                 // A read that waited for offloaded nodes has no answer to
                 // check.
                 if let (

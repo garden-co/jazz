@@ -40,11 +40,19 @@ pub enum ReadWorkers {
 }
 
 /// How often a read goes to a faulted pool, to see whether its workers
-/// open again.
+/// open again. A single transient failure (a `begin_read_snapshot` error)
+/// faults the pool too, so it keeps reads on the store thread for up to
+/// this long: slower, never wrong.
 const PROBE_EVERY: Duration = Duration::from_secs(5);
 
 /// A session's queries handed to workers at once, at most: a pipelined
 /// burst is served in parallel, and one session can't take every worker.
+/// Answers go out in the session's order, but within a burst that is not
+/// snapshot order: workers pin their snapshots in any order, and a read
+/// handed back runs on the store thread later, so a later answer may
+/// reflect an older state. Requests in flight together are concurrent, so
+/// either order is allowed; a query sent after an answer arrived sees at
+/// least what that answer saw.
 pub(super) const SESSION_READS_IN_FLIGHT: usize = 4;
 
 /// The most workers a store runs.

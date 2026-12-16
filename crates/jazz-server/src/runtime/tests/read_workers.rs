@@ -554,6 +554,52 @@ fn a_sessions_pipelined_queries_are_read_in_parallel() {
     store.close().unwrap();
 }
 
+/// A session's pipelined burst takes at most
+/// [`read_workers::SESSION_READS_IN_FLIGHT`] workers at once: the rest wait
+/// in its queue, and every answer still comes in order.
+#[test]
+fn a_session_has_at_most_four_reads_on_workers_at_once() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, store, runtime) = pooled(2);
+    rt.block_on(async {
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, session, 1, insert_doc("a")).await;
+        answer(&mut stream, 1).await;
+        let hold = hold_first(&runtime).await;
+        let burst = read_workers::SESSION_READS_IN_FLIGHT as u64 + 2;
+        for id in 2..2 + burst {
+            send_thin(&runtime, session, id, thin_query(None)).await;
+        }
+        hold.pinned.recv().unwrap();
+        // Every query of the burst has reached the session's queue.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let queued = runtime
+                .run(move |owner| Ok(owner.thin.get(&session).map_or(0, |thin| thin.queued())))
+                .await
+                .unwrap();
+            if queued as u64 == burst {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{queued} of {burst} queued"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            submitted(&runtime).await,
+            read_workers::SESSION_READS_IN_FLIGHT as u64,
+            "the rest wait for a worker"
+        );
+        hold.release.send(()).unwrap();
+        for id in 2..2 + burst {
+            assert_eq!(bodies(answer(&mut stream, id).await), ["a"]);
+        }
+    });
+    store.close().unwrap();
+}
+
 /// Reads handed to the runtime's workers so far.
 async fn submitted(runtime: &ServerRuntimeHandle) -> u64 {
     on_reads(runtime, |reads| reads.pool.stats().submitted).await
