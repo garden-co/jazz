@@ -286,6 +286,7 @@ impl Transport for Recorded {
         for frame in encode_frames(message.clone())? {
             self.wire.borrow_mut().extend(frame);
         }
+        count_shipped(&message);
         if let SyncMessage::Read { id, query, .. } = &message
             && let Some(refusals) = &self.refusals
             && let Some(message) = refusals.borrow().get(&query.table)
@@ -1123,4 +1124,61 @@ pub fn observe_reports(client: &E2eeClient) -> Rc<RefCell<Vec<Report>>> {
     let sink = reports.clone();
     client.on_report(move |report| sink.borrow_mut().push(report.clone()));
     reports
+}
+
+thread_local! {
+    /// Rows the server shipped since [`count_shipped_rows`], by image
+    /// table: (images, bytes on the wire). `None`: not counting.
+    static SHIPPED: RefCell<Option<BTreeMap<String, (usize, usize)>>> = const { RefCell::new(None) };
+}
+
+fn frame_bytes(message: &SyncMessage) -> usize {
+    encode_frames(message.clone())
+        .map(|frames| frames.iter().map(Vec::len).sum())
+        .unwrap_or(0)
+}
+
+/// Counts a `Rows` message, which only a server sends: its images by table,
+/// each with the bytes it adds to the message, and the whole message under
+/// `"Rows"`.
+fn count_shipped(message: &SyncMessage) {
+    let SyncMessage::Rows { images, .. } = message else {
+        return;
+    };
+    if SHIPPED.with(|shipped| shipped.borrow().is_none()) {
+        return;
+    }
+    let mut empty = message.clone();
+    if let SyncMessage::Rows { images, .. } = &mut empty {
+        images.clear();
+    }
+    let base = frame_bytes(&empty);
+    let mut counted = vec![("Rows".to_owned(), frame_bytes(message))];
+    for image in images {
+        let mut one = empty.clone();
+        if let SyncMessage::Rows { images, .. } = &mut one {
+            images.push(image.clone());
+        }
+        counted.push((image.table.clone(), frame_bytes(&one) - base));
+    }
+    SHIPPED.with(|shipped| {
+        if let Some(shipped) = shipped.borrow_mut().as_mut() {
+            for (table, bytes) in counted {
+                let entry = shipped.entry(table).or_default();
+                entry.0 += 1;
+                entry.1 += bytes;
+            }
+        }
+    });
+}
+
+/// Starts counting the rows servers ship on this thread's links.
+pub fn count_shipped_rows() {
+    SHIPPED.with(|shipped| *shipped.borrow_mut() = Some(BTreeMap::new()));
+}
+
+/// The rows shipped since [`count_shipped_rows`], by table: (images,
+/// bytes); `"Rows"` counts the messages and their bytes. Stops counting.
+pub fn shipped_rows() -> BTreeMap<String, (usize, usize)> {
+    SHIPPED.with(|shipped| shipped.borrow_mut().take().unwrap_or_default())
 }

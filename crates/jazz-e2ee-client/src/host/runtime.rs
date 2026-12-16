@@ -2448,8 +2448,21 @@ async fn main_loop(this: Rc<Encryption>) {
                 let blocked = (read_load && !starved) || !this.commands.borrow().is_empty();
                 if !blocked
                     && let Some(queue) = background.as_mut()
-                    && let Some(mut step) = queue.next_due(now)
+                    && let Some(first) = queue.next_due(now)
                 {
+                    // The due spaces that run together: their passes share
+                    // one transaction's account reads (protocol §3.4).
+                    // A space that once stalled runs alone.
+                    let batchable = !first.alone && client.batchable(&first.space);
+                    let mut batch = vec![first];
+                    while batchable
+                        && batch.len() < crate::spaces::BACKGROUND_BATCH
+                        && let Some(next) = queue.next_due_where(now, |step| {
+                            !step.alone && client.batchable(&step.space)
+                        })
+                    {
+                        batch.push(next);
+                    }
                     this.set_stage("background pass");
                     // A step never holds the loop: when a read is due, the
                     // app queued work, a call waits for its turn, or the
@@ -2461,19 +2474,39 @@ async fn main_loop(this: Rc<Encryption>) {
                     // A step that outlasts its bound has failed. The bound
                     // counts the time the step runs, over all its runs:
                     // being stopped and put back does not renew it, and
-                    // waiting put back does not use it up.
+                    // waiting put back does not use it up. In a batch,
+                    // each space's bound counts its own time only: the
+                    // space that stalls is the one that fails, and the
+                    // others go on.
                     let notices = this.notices.get();
                     let started = now;
                     let share_ends = starved.then(|| started + BACKGROUND_SHARE);
-                    let limit = started + BACKGROUND_STEP_LIMIT.saturating_sub(step.ran);
+                    let progress =
+                        std::cell::RefCell::new(crate::spaces::BatchProgress::new(batch.len()));
                     let outcome = {
                         let queue = &*queue;
-                        let mut running = Box::pin(client.background_step(&db, &step.space));
+                        let batch = &batch;
+                        let progress = &progress;
+                        let spaces: Vec<_> = batch.iter().map(|step| step.space.clone()).collect();
+                        let mut running = Box::pin(client.background_steps(&db, &spaces, progress));
                         std::future::poll_fn(|context| {
-                            if let Poll::Ready(outcome) = running.as_mut().poll(context) {
-                                return Poll::Ready(StepOutcome::Done(outcome));
+                            if running.as_mut().poll(context).is_ready() {
+                                return Poll::Ready(StepOutcome::Done);
                             }
                             let now = client.shared.now();
+                            // The running step's bound: what is left of
+                            // its time.
+                            let limit = {
+                                let progress = progress.borrow();
+                                progress.running().map_or(
+                                    started + BACKGROUND_STEP_LIMIT,
+                                    |(at, since)| {
+                                        since
+                                            + BACKGROUND_STEP_LIMIT
+                                                .saturating_sub(batch[at].ran + progress.ran[at])
+                                    },
+                                )
+                            };
                             let sharing = share_ends.is_some_and(|ends| now < ends);
                             // Background work never pre-empts background
                             // work: a stalled step ends at its bound.
@@ -2511,60 +2544,68 @@ async fn main_loop(this: Rc<Encryption>) {
                         .await
                     };
                     let ended = client.shared.now();
-                    step.ran += ended.saturating_duration_since(started);
+                    let mut progress = progress.into_inner();
+                    // The step the batch was at when it stopped.
+                    let stopped = progress.running().map(|(at, _)| at);
+                    progress.stop(ended);
+                    for (step, ran) in batch.iter_mut().zip(&progress.ran) {
+                        step.ran += *ran;
+                    }
                     // A step that ended, or was given its share, is
                     // progress: reads come first again for the next wait.
                     if share_ends.is_some() || !matches!(outcome, StepOutcome::Interrupted) {
                         queue.progressed(ended);
                     }
+                    // Steps that ended are settled, whatever stopped the
+                    // batch after them.
+                    let mut left = Vec::new();
+                    for (at, (step, outcome)) in
+                        batch.into_iter().zip(progress.outcomes).enumerate()
+                    {
+                        match outcome {
+                            Some(outcome) => settle_background_step(&client, queue, step, outcome),
+                            None => left.push((at, step)),
+                        }
+                    }
                     match outcome {
-                        // A step that served its space is done. One whose
-                        // pass stopped at its most batches with members left
-                        // stays queued: due again at once while each finds
-                        // fewer members lacking than the one before, else
-                        // counted as a failure, with its back-off.
-                        // One whose pass read this account's member row at
-                        // the authority but no accepted root served
-                        // nothing: it stays queued, retried with the
-                        // back-off and never given up (protocol §3.4). It is
-                        // no failure to tell. One whose read showed no
-                        // member row of this account is done.
-                        StepOutcome::Done(Ok(false)) => {
-                            let online = client.shared.keys.borrow().online;
-                            queue.failed(step, client.shared.now(), online);
-                        }
-                        StepOutcome::Done(Ok(true)) => {
-                            if let Some((_, lacking)) =
-                                client.take_capped_passes(Some(&step.space.space)).pop()
-                            {
-                                let online = client.shared.keys.borrow().online;
-                                queue.partial(step, lacking, client.shared.now(), online);
+                        // Not run: the batch ended before them.
+                        StepOutcome::Done => {
+                            for (_, step) in left {
+                                queue.put_back(step);
                             }
                         }
-                        StepOutcome::Done(Err(error)) => {
-                            // Told once per space and reason in the
-                            // session, however often the step is retried.
-                            let reason = error.to_string();
-                            if step.told.as_ref() != Some(&reason) {
-                                client.tell_delivery_failed(&step.space.space, &error);
-                                step.told = Some(reason);
-                            }
-                            let online = client.shared.keys.borrow().online;
-                            queue.failed(step, client.shared.now(), online);
-                        }
+                        // Only the step that ran past its bound failed,
+                        // and runs alone from now on; the batch's other
+                        // steps are put back, due at once.
                         StepOutcome::TimedOut => {
-                            let error = ClientError::Database(jazz::db::Error::new(
-                                ErrorCode::NotObserved,
-                                "the background pass over this space ran past its 15 s bound",
-                            ));
-                            let reason = error.to_string();
-                            if step.told.as_ref() != Some(&reason) {
-                                client.tell_delivery_failed(&step.space.space, &error);
-                                step.told = Some(reason);
+                            for (at, mut step) in left {
+                                if Some(at) != stopped {
+                                    queue.put_back(step);
+                                    continue;
+                                }
+                                let error = ClientError::Database(jazz::db::Error::new(
+                                    ErrorCode::NotObserved,
+                                    "the background pass over this space ran past its 15 s bound",
+                                ));
+                                let reason = error.to_string();
+                                if step.told.as_ref() != Some(&reason) {
+                                    client.tell_delivery_failed(&step.space.space, &error);
+                                    step.told = Some(reason);
+                                }
+                                step.alone = true;
+                                queue.failed(step, client.shared.now(), true);
                             }
-                            queue.failed(step, client.shared.now(), true);
                         }
-                        StepOutcome::Interrupted => queue.put_back(step),
+                        // Behind the others, its first space last: a batch
+                        // stopped again and again holds none of them back.
+                        StepOutcome::Interrupted => {
+                            if !left.is_empty() {
+                                left.rotate_left(1);
+                            }
+                            for (_, step) in left {
+                                queue.put_back(step);
+                            }
+                        }
                     }
                 }
                 if background.as_ref().is_some_and(BackgroundQueue::is_empty) {
@@ -2701,11 +2742,55 @@ const BACKGROUND_SHARE: Duration = Duration::from_secs(2);
 
 /// How a background step's run ended.
 enum StepOutcome {
-    /// It ran to its end: whether it served its space, or its error.
-    Done(Result<bool, ClientError>),
+    /// It ran to its end: for each of its spaces, whether it served the
+    /// space, or its error, in its progress; none for a space it did not run.
+    Done,
     /// Stopped for a read, the app's work or a connection notice: put back.
     Interrupted,
     TimedOut,
+}
+
+/// Settles a background step that ran to its end with `outcome`.
+fn settle_background_step(
+    client: &E2eeClient,
+    queue: &mut BackgroundQueue,
+    mut step: BackgroundStep,
+    outcome: Result<bool, ClientError>,
+) {
+    match outcome {
+        // A step that served its space is done. One whose
+        // pass stopped at its most batches with members left
+        // stays queued: due again at once while each finds
+        // fewer members lacking than the one before, else
+        // counted as a failure, with its back-off.
+        // One whose pass read this account's member row at
+        // the authority but no accepted root served
+        // nothing: it stays queued, retried with the
+        // back-off and never given up (protocol §3.4). It is
+        // no failure to tell. One whose read showed no
+        // member row of this account is done.
+        Ok(false) => {
+            let online = client.shared.keys.borrow().online;
+            queue.failed(step, client.shared.now(), online);
+        }
+        Ok(true) => {
+            if let Some((_, lacking)) = client.take_capped_passes(Some(&step.space.space)).pop() {
+                let online = client.shared.keys.borrow().online;
+                queue.partial(step, lacking, client.shared.now(), online);
+            }
+        }
+        Err(error) => {
+            // Told once per space and reason in the
+            // session, however often the step is retried.
+            let reason = error.to_string();
+            if step.told.as_ref() != Some(&reason) {
+                client.tell_delivery_failed(&step.space.space, &error);
+                step.told = Some(reason);
+            }
+            let online = client.shared.keys.borrow().online;
+            queue.failed(step, client.shared.now(), online);
+        }
+    }
 }
 
 /// The session's background pass (protocol §3.4): the spaces not yet
@@ -2736,6 +2821,9 @@ struct BackgroundStep {
     /// How long it ran, over its runs since it last failed: it fails
     /// once that reaches [`BACKGROUND_STEP_LIMIT`].
     ran: Duration,
+    /// It ran past its bound: it runs alone, so that a space that stalls
+    /// holds no batch back again.
+    alone: bool,
 }
 
 impl BackgroundQueue {
@@ -2752,6 +2840,7 @@ impl BackgroundQueue {
                     told: None,
                     ran: Duration::ZERO,
                     lacking: None,
+                    alone: false,
                 })
                 .collect(),
             progress_at: now,
@@ -2785,6 +2874,19 @@ impl BackgroundQueue {
     /// Takes the first step due at `now`.
     fn next_due(&mut self, now: web_time::Instant) -> Option<BackgroundStep> {
         let at = self.steps.iter().position(|step| Self::is_due(step, now))?;
+        self.steps.remove(at)
+    }
+
+    /// Takes the first step due at `now` that `fits`.
+    fn next_due_where(
+        &mut self,
+        now: web_time::Instant,
+        fits: impl Fn(&BackgroundStep) -> bool,
+    ) -> Option<BackgroundStep> {
+        let at = self
+            .steps
+            .iter()
+            .position(|step| Self::is_due(step, now) && fits(step))?;
         self.steps.remove(at)
     }
 
@@ -2829,6 +2931,7 @@ impl BackgroundQueue {
                 told: None,
                 ran: Duration::ZERO,
                 lacking: None,
+                alone: false,
             };
             self.failed(step, now, online);
         }
@@ -2884,6 +2987,7 @@ impl BackgroundQueue {
                 told: None,
                 ran: Duration::ZERO,
                 lacking: None,
+                alone: false,
             },
         };
         self.partial(step, lacking, now, online);

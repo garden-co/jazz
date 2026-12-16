@@ -4265,3 +4265,393 @@ fn a_device_holding_every_version_acquires_nothing_at_reopen() {
         session.close();
     });
 }
+
+/// Alice's `spaces` one-row spaces, each with her as its only member, and
+/// her device that opened once since.
+fn alice_alone_holding(server: &Db, dir: &Path, spaces: usize) -> (Returning, Vec<uuid::Uuid>) {
+    let alice = Returning::new(dir, account(0xa1), 1);
+    let session = alice.open(server);
+    let created = (0..spaces)
+        .map(|_| session.space_of(server, &[alice.id()]))
+        .collect();
+    session.settle(server);
+    session.close();
+    (alice, created)
+}
+
+/// The account rows a reopen of Alice's device is shipped: her one row in
+/// each of these tables, once per read of her public account.
+const ACCOUNT_TABLES: [&str; 3] = [
+    "__e2ee_account_keys",
+    "__e2ee_device_keys",
+    "__e2ee_account_roots",
+];
+
+/// Contract: a returning device's background pass reads the accounts its
+/// spaces name once per batch of spaces, not once per space (protocol
+/// §3.4): its spaces share one transaction, whose read set still holds
+/// each account the batch reads. Alice holds 32 spaces, so 2 batches; the
+/// session's own account reads add 3. A reopen is shipped each of her
+/// account rows 5 times, where a transaction per space ships it 35 times,
+/// and the rows it is shipped stay under 3.5 KB per space (about 3 KB:
+/// each space's root and member rows, and the accounts once per batch;
+/// about 7.6 KB with a transaction per space).
+///
+/// ```text
+/// alice ──32 spaces, alone──► server
+/// alice ──reopen: 2 batches of 16──► each account row shipped 3 + 2 times
+/// ```
+#[test]
+fn a_reopen_reads_each_account_once_per_batch_of_spaces() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, spaces) = alice_alone_holding(&server, dir.path(), 32);
+        for reopen in 0..2 {
+            count_shipped_rows();
+            let session = alice.open(&server);
+            let shipped = shipped_rows();
+            let (_, background) = split(session.work());
+            assert_eq!(background.len(), 32, "reopen {reopen}");
+            for table in ACCOUNT_TABLES {
+                assert_eq!(
+                    shipped.get(table).map(|(rows, _)| *rows),
+                    Some(5),
+                    "reopen {reopen}: {table}: {shipped:?}"
+                );
+            }
+            // Her device's two published post-quantum keys.
+            assert_eq!(
+                shipped.get("__e2ee_commitments").map(|(rows, _)| *rows),
+                Some(10),
+                "reopen {reopen}: {shipped:?}"
+            );
+            let (_, bytes) = shipped["Rows"];
+            assert!(
+                bytes / spaces.len() < 3_500,
+                "reopen {reopen}: {} B of rows per space: {shipped:?}",
+                bytes / spaces.len()
+            );
+            session.close();
+        }
+    });
+}
+
+/// Contract: a space whose pass fails in a batch holds back no other
+/// space's deliveries: the batch writes nothing, every space of it runs its
+/// own step, and only the failing one fails.
+///
+/// ```text
+/// alice ──adds carol to S1, S2, S3, then dies
+/// bob   ──background steps [S1 ✕, S2, S3]──► carol served in S2 and S3; S1 failed
+/// ```
+#[test]
+fn a_space_failing_in_a_batch_holds_back_no_other_spaces_deliveries() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let adder = alice.open_quiet(&server);
+        for space in &spaces {
+            adder.add_member(&server, *space, &carol.id());
+        }
+        adder.close();
+
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        session
+            .client
+            .fail_passes_of_for_test(Some(&addresses[0]))
+            .unwrap();
+        let outcomes = drive(
+            &server,
+            &[&session.db],
+            session
+                .client
+                .background_steps_for_test(&session.db, &addresses),
+        )
+        .unwrap();
+        assert!(matches!(outcomes[0], Some(Err(_))), "{outcomes:?}");
+        assert!(matches!(outcomes[1], Some(Ok(true))), "{outcomes:?}");
+        assert!(matches!(outcomes[2], Some(Ok(true))), "{outcomes:?}");
+        pump(&server, &session.db);
+        assert_eq!(deliveries_to(&server, spaces[0], &carol.id()), 0);
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 1);
+        assert_eq!(deliveries_to(&server, spaces[2], &carol.id()), 1);
+        session.close();
+    });
+}
+
+/// Contract: offline, every space of a batch fails with the offline
+/// reason, as a single space's step does (jazz#6648).
+#[test]
+fn offline_every_space_of_a_batch_fails_with_the_offline_reason() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        session.client.set_online(false);
+        let outcomes = drive(
+            &server,
+            &[&session.db],
+            session
+                .client
+                .background_steps_for_test(&session.db, &addresses),
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes {
+            let error = outcome
+                .as_ref()
+                .expect("run")
+                .as_ref()
+                .expect_err("offline");
+            assert!(
+                error.to_string().contains("this client is offline"),
+                "{outcomes:?}"
+            );
+        }
+        session.close();
+    });
+}
+
+/// Bob's background pass over three spaces carol was added to, the space
+/// at `stalled` stalling in every pass, on the held clock: rounds that
+/// pass each space's bound and back-off. What carol got, per space, and
+/// the `delivery-failed` reasons told, per space.
+fn serve_with_one_space_stalled(stalled: usize) -> (Vec<usize>, Vec<Vec<String>>) {
+    {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let adder = alice.open_quiet(&server);
+        for space in &spaces {
+            adder.add_member(&server, *space, &carol.id());
+        }
+        adder.close();
+
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        let heard = observe_reports(&session.client);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session
+            .client
+            .stall_passes_of_for_test(Some(&addresses[stalled]))
+            .unwrap();
+        session.turn(&server, 200);
+        for _ in 0..6 {
+            for wait in [16, 70] {
+                session
+                    .client
+                    .advance_settle_clock(std::time::Duration::from_secs(wait));
+                session.turn(&server, 200);
+            }
+        }
+        let served = spaces
+            .iter()
+            .map(|space| deliveries_to(&server, *space, &carol.id()))
+            .collect();
+        let told = addresses
+            .iter()
+            .map(|address| delivery_failures(&heard, address))
+            .collect();
+        session.close();
+        (served, told)
+    }
+}
+
+/// Contract: a space whose pass stalls in a batch of the background pass
+/// fails alone at its bound: every other space of the batch is served,
+/// and only the stalled one is told `delivery-failed`.
+///
+/// Revert check: charging the batch's time to every step and failing the
+/// whole batch at the bound (`b5a0afa4dc`) serves carol nothing in the
+/// spaces batched with the stalled one (`[0, 0, 0]`, `[1, 0, 0]`) and tells
+/// each of them `delivery-failed`.
+#[test]
+fn a_space_stalling_in_a_batch_fails_alone_and_the_others_are_served() {
+    within(|| {
+        for stalled in [0, 1] {
+            let (served, told) = serve_with_one_space_stalled(stalled);
+            let mut expected = vec![1, 1, 1];
+            expected[stalled] = 0;
+            assert_eq!(served, expected, "space {stalled} stalled");
+            for (at, reasons) in told.iter().enumerate() {
+                if at == stalled {
+                    assert!(
+                        reasons.iter().any(|reason| reason.contains("15 s bound")),
+                        "space {stalled} stalled: {told:?}"
+                    );
+                } else {
+                    assert!(reasons.is_empty(), "space {stalled} stalled: {told:?}");
+                }
+            }
+        }
+    });
+}
+
+/// Contract: a batch ends at the first space that writes deliveries, so a
+/// transaction writes at most one space's: that space's own step goes on
+/// with it, and the spaces after it are not run.
+///
+/// Revert check: without the batch's end at a space that wrote, the
+/// second space is run in the same transaction (`Some`).
+#[test]
+fn a_batch_ends_at_the_first_space_that_writes() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 2);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let adder = alice.open_quiet(&server);
+        for space in &spaces {
+            adder.add_member(&server, *space, &carol.id());
+        }
+        adder.close();
+
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        let outcomes = drive(
+            &server,
+            &[&session.db],
+            session
+                .client
+                .background_steps_for_test(&session.db, &addresses),
+        )
+        .unwrap();
+        assert!(matches!(outcomes[0], Some(Ok(true))), "{outcomes:?}");
+        assert!(outcomes[1].is_none(), "{outcomes:?}");
+        pump(&server, &session.db);
+        assert_eq!(deliveries_to(&server, spaces[0], &carol.id()), 1);
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 0);
+        session.close();
+    });
+}
+
+/// Bob's session over three spaces carol was added to, not yet run, on the
+/// held clock: the server, carol, the spaces and their addresses.
+fn bob_owing_carol_three(
+    server: &Db,
+    dir: &Path,
+) -> (Returning, Opened, Vec<uuid::Uuid>, Vec<SpaceAddress>) {
+    let (alice, bob, spaces) = bob_holding(server, dir, 3);
+    let carol = Returning::new(dir, account(0xc0), 3);
+    carol.open(server).close();
+    let adder = alice.open_quiet(server);
+    for space in &spaces {
+        adder.add_member(server, *space, &carol.id());
+    }
+    adder.close();
+    let session = bob.open_quiet(server);
+    let addresses = spaces.iter().map(|space| session.address(*space)).collect();
+    session
+        .client
+        .advance_settle_clock(std::time::Duration::ZERO);
+    (carol, session, spaces, addresses)
+}
+
+/// Contract: a batch whose transaction never begins (it never gets the
+/// write lock, say) fails its first space at its bound, which is told and
+/// runs alone from then on, as a single step charged with that wait is:
+/// the batch does not time out over and over with no space failing.
+///
+/// Revert check: without the first space charged from the batch's start,
+/// each timeout fails no step and puts every one back: carol is served
+/// nothing and no `delivery-failed` is told.
+#[test]
+fn a_batch_that_never_begins_fails_its_first_space_at_its_bound() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (carol, session, spaces, addresses) = bob_owing_carol_three(&server, dir.path());
+        let heard = observe_reports(&session.client);
+        session.client.stall_batches_for_test(true);
+        session.turn(&server, 200);
+        for _ in 0..6 {
+            for wait in [16, 70] {
+                session
+                    .client
+                    .advance_settle_clock(std::time::Duration::from_secs(wait));
+                session.turn(&server, 200);
+            }
+        }
+        let told: Vec<_> = addresses
+            .iter()
+            .map(|address| delivery_failures(&heard, address))
+            .collect();
+        assert!(
+            told.iter()
+                .flatten()
+                .any(|reason| reason.contains("15 s bound")),
+            "{told:?}"
+        );
+        let served: Vec<_> = spaces
+            .iter()
+            .map(|space| deliveries_to(&server, *space, &carol.id()))
+            .collect();
+        assert_eq!(served, [1, 1, 1], "{told:?}");
+        session.close();
+    });
+}
+
+/// Contract: a space that ran past its bound in a batch runs alone from
+/// then on: it never joins a batch again, even when other spaces are due
+/// with it.
+///
+/// Revert check: without the step marked to run alone, the stalled space
+/// is batched again with the failing one once both are due.
+#[test]
+fn a_space_that_stalled_never_joins_a_batch_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_carol, session, _spaces, addresses) = bob_owing_carol_three(&server, dir.path());
+        let heard = observe_reports(&session.client);
+        session
+            .client
+            .stall_passes_of_for_test(Some(&addresses[0]))
+            .unwrap();
+        // Due again and again, with its back-off: a step to batch with.
+        session
+            .client
+            .fail_passes_of_for_test(Some(&addresses[1]))
+            .unwrap();
+        session.turn(&server, 200);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(16));
+        session.turn(&server, 200);
+        assert!(
+            delivery_failures(&heard, &addresses[0])
+                .iter()
+                .any(|reason| reason.contains("15 s bound")),
+            "the stalled space failed at its bound"
+        );
+        session.client.take_batched_for_test();
+        let mut work = Vec::new();
+        for _ in 0..4 {
+            for wait in [16, 70] {
+                session
+                    .client
+                    .advance_settle_clock(std::time::Duration::from_secs(wait));
+                work.extend(session.turn(&server, 200));
+            }
+        }
+        assert!(
+            work.contains(&("background", addresses[0].clone())),
+            "the stalled space runs again: {work:?}"
+        );
+        let batched = session.client.take_batched_for_test();
+        assert!(!batched.contains(&addresses[0]), "batched: {batched:?}");
+        session.close();
+    });
+}
