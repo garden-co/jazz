@@ -1502,3 +1502,77 @@ fn another_runtime_keeps_held_keys_unattested_after_a_reset() {
     assert!(reopened.with_held(|keys| keys.space(&kept_root).is_some()));
     assert_eq!(stored_verified_depth(&store, &kept_root), Some(0));
 }
+
+/// Contract: a held-key save after a reset that meets another writer's save
+/// of the same document, and merges, still stores it unattested.
+///
+/// Revert check: without the staged space attested again before each
+/// attempt, the merged save stores it authenticated (`Some(0)`).
+#[test]
+fn a_conflicting_save_after_a_reset_stays_unattested() {
+    let settings = EncryptionSettings {
+        allow_account_reset: true,
+        ..Default::default()
+    };
+    let alice = account(0xa6);
+    let server = secure_authority_with(&settings, None);
+    let first_store = MemoryStore::new();
+    let first = open_account(Rc::new(first_store.clone()), alice, settings.clone(), None);
+    let (first_db, _first_link) = session(&first, &server, alice, &settings, 1, None);
+    assert_eq!(
+        drive(&server, &[&first_db], first.ensure_account(&first_db)).unwrap(),
+        AccountStatus::Active
+    );
+    let space = project(&first_db, "plans");
+    let later = project(&first_db, "later");
+
+    let store = MemoryStore::new();
+    let armed: Rc<std::cell::Cell<Option<String>>> = Rc::new(std::cell::Cell::new(None));
+    let raced = Rc::new(std::cell::Cell::new(false));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, armed, raced) = (store.clone(), armed.clone(), raced.clone());
+        move |scope, doc, bytes, expected| {
+            let target = armed.take();
+            let hit = target.as_deref() == Some(doc);
+            if !hit {
+                armed.set(target);
+            }
+            let (store, bytes, raced) = (store.clone(), bytes.to_vec(), raced.clone());
+            Box::pin(async move {
+                if hit {
+                    // Another writer of this device stores the same
+                    // document first, so this save conflicts and merges.
+                    let incarnation = store.open_scope(scope).await.unwrap();
+                    store
+                        .save(scope, incarnation, doc, &bytes, expected)
+                        .await
+                        .unwrap();
+                    raced.set(true);
+                }
+                Ok(())
+            })
+        }
+    });
+    let second = open_account(Rc::new(hooked), alice, settings.clone(), None);
+    let (second_db, _second_link) = session(&second, &server, alice, &settings, 2, None);
+    assert_eq!(
+        drive(&server, &[&second_db], second.ensure_account(&second_db)).unwrap(),
+        AccountStatus::AwaitingApproval
+    );
+    let held = new_space_key(&second.device().unwrap(), &address(&first_db, space));
+    let root = held.root_id().to_owned();
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+    assert_eq!(
+        drive(&server, &[&second_db], second.reset_account(&second_db)).unwrap(),
+        AccountStatus::Active
+    );
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let kept = new_space_key(&second.device().unwrap(), &address(&first_db, later));
+    let kept_root = kept.root_id().to_owned();
+    armed.set(Some(format!("held-{kept_root}")));
+    block_on(second.keep(kept)).unwrap();
+    assert!(raced.get(), "the save met another writer");
+    assert_eq!(stored_verified_depth(&store, &kept_root), None);
+}
