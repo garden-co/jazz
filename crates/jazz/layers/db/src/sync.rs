@@ -2947,12 +2947,10 @@ impl LiveRead {
 }
 
 enum ReadLifetime {
-    /// `historical`: answered as of a position, not the present. `past`:
-    /// a read of the past ([`ReadOpts::as_of`]), whose answer judges
-    /// nothing this replica holds now; a transaction's read at its
+    /// `past`: a read of the past ([`ReadOpts::as_of`]), whose answer
+    /// judges nothing this replica holds now; a transaction's read at its
     /// snapshot is judged as of that position.
     Once {
-        historical: bool,
         past: bool,
     },
     Live(Box<LiveRead>),
@@ -9767,9 +9765,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> ActiveRead {
         let resumable = match &lifetime {
             ReadLifetime::Live(_) => true,
-            ReadLifetime::Once { historical, .. } => {
-                !historical && matches!(view, ReadViewSourceSpec::Current)
-            }
+            // A transaction's read at its snapshot resumes as a read of the
+            // present does: the authority resumes it only from a `since` at
+            // or before the snapshot (see [`Store::resume_from`]). A read of
+            // the past lists what was, not what this replica holds.
+            ReadLifetime::Once { past } => !past && matches!(view, ReadViewSourceSpec::Current),
         };
         let watermark = resumable.then(|| {
             watermark_key(
@@ -9820,8 +9820,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 include_deleted,
                 view.clone(),
                 ReadLifetime::Once {
-                    historical: at.is_some(),
-                    past: mode == Some(PinnedRead::Past),
+                    past: at.is_some() && mode == Some(PinnedRead::Past),
                 },
             )
             .await;
@@ -11402,9 +11401,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// are not the ones its sessions resume from. A window resumes as any
     /// other read: a write to its own table makes the result as of `since`
     /// decide which unchanged rows entered or left it, and its opening lists
-    /// its rows. A flat-join, aggregate, relation or history read opens
-    /// fresh, as does a `since` past what this store serves (a reset
-    /// store), one at or before the current schema's activation (its
+    /// its rows. A read at a transaction's snapshot resumes as of that
+    /// cut, from a `since` at or before it. A flat-join, aggregate,
+    /// relation or history read opens fresh, as does a `since` past the
+    /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
     /// policies may read differently), or one below a delete this store
     /// purged of a table the read depends on (the purged row left no
     /// version to find). A session's claims are part of its read context:
@@ -11431,7 +11431,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let query = &prepared.query;
         if self.client().is_some()
-            || read.cut.is_some()
+            // A read at a cut (a transaction's snapshot) resumes only from a
+            // result settled at or before it: the rows unchanged since then
+            // are the ones the replica holds as of the cut.
+            || read.cut.as_ref().is_some_and(|cut| cut.seq < Pos::at(since))
             // A frozen base's superseded versions are gated by the history
             // rule as things stand now, which the prior result can't replay.
             || read.view.as_ref().is_some_and(|view| view.base_cut.is_some())
@@ -20471,7 +20474,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .await?;
                 }
                 let support = inner.support_of(schema, &prepared.query, namespace)?;
-                let resume = if at.is_none()
+                let resume = if mode != Some(PinnedRead::Past)
                     && matches!(opts.read_view.source, ReadViewSourceSpec::Current)
                 {
                     // Only from a result settled under this session's bundle
@@ -20684,7 +20687,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .follow_support(&support, image, floor, &mut follow)
                         .await?;
                 }
-                images.retain(|image| !unchanged.contains(&RowUuid::from_bytes(image.id)));
+                // A row unchanged since `since` ships only its versions after
+                // it: a pinned answer's current image of a row changed past
+                // its cut is one the replica does not hold.
+                images.retain(|image| {
+                    !unchanged.contains(&RowUuid::from_bytes(image.id))
+                        || resume
+                            .as_ref()
+                            .is_some_and(|resume| image.at > Pos::at(resume.since))
+                });
                 // A pinned answer's support walk may already have shipped
                 // a current image the follow walk reaches again.
                 let mut shipped: HashSet<(String, [u8; 16], Vec<u8>, Pos)> = images
