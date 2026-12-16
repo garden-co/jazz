@@ -1182,11 +1182,14 @@ impl E2eeClient {
     /// transaction's cut). The batch ends at the first space that writes a
     /// delivery, so a transaction writes at most one space's batch of
     /// deliveries, as a single pass does; that space's own step goes on
-    /// with it, and the spaces after it are not run. A batch that fails
-    /// (offline, a refused read, a space whose history fails) wrote
-    /// nothing: each of its spaces then runs its own step, so a failing
-    /// space holds back no other one's deliveries, and offline each fails
-    /// with the offline reason.
+    /// with it, and the spaces after it are not run. When the batch fails
+    /// (offline, a refused read, a space whose history fails), each of its
+    /// spaces runs its own step, so a failing space holds back no other
+    /// one's deliveries, and offline each fails with the offline reason.
+    /// A failed batch wrote nothing, unless the space that wrote published
+    /// its commit and no confirmation came (`publish_unless_offline` gave
+    /// it back unconfirmed): that commit may still reach the authority, and
+    /// the spaces' own steps read it there like any other.
     pub(crate) async fn background_steps(
         &self,
         db: &Db,
@@ -1264,8 +1267,9 @@ impl E2eeClient {
     /// One batch of the background pass over `spaces`, in one serializable
     /// transaction (see [`E2eeClient::background_steps`]): what it did for
     /// each space, in order; `progress` tells which space it is at. A
-    /// failure fails the whole batch, which wrote nothing: every space then
-    /// runs its own step.
+    /// failure fails the whole batch, and every space then runs its own
+    /// step. The batch wrote nothing then, unless the space that wrote
+    /// published its commit unconfirmed: that commit may still go out.
     async fn pass_batch(
         &self,
         db: &Db,
