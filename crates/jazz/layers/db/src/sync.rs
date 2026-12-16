@@ -4429,6 +4429,14 @@ impl Watches {
 struct Kept {
     rows: BTreeMap<String, BTreeMap<(RowUuid, Vec<u8>), (bool, u32)>>,
     by_owner: HashMap<u64, HashSet<RowKey>>,
+    /// Rows that joined a correlation of the owners named while the reader
+    /// could not read them, and are not kept above: rechecked with the rows
+    /// above, and kept there once she may read them. Apart from `rows`: a
+    /// row `rows` says she could not read is a version the replica knows it
+    /// may not read, so a later write of it ships only once she may, while
+    /// the replica may hold one of these (its own write), and each write of
+    /// it is answered as before.
+    joined: BTreeMap<String, BTreeMap<(RowUuid, Vec<u8>), HashSet<u64>>>,
 }
 
 impl Kept {
@@ -4447,7 +4455,46 @@ impl Kept {
         }
     }
 
+    /// Keep `row`, which joined a correlation of `owner` while the reader
+    /// may not read it, for a recheck (see `joined`). A row kept already is
+    /// rechecked as it is.
+    fn keep_joined(&mut self, owner: u64, table: &str, row: RowUuid, key: &[u8]) {
+        let entry = (row, key.to_vec());
+        if self
+            .rows
+            .get(table)
+            .is_some_and(|rows| rows.contains_key(&entry))
+        {
+            return;
+        }
+        self.joined
+            .entry(table.to_owned())
+            .or_default()
+            .entry(entry)
+            .or_default()
+            .insert(owner);
+    }
+
+    /// `row` is deleted: a joined row the reader could not read supports
+    /// nothing, so nothing rechecks it any more (a restore keeps it again,
+    /// as it joins).
+    fn forget_joined(&mut self, table: &str, row: RowUuid, key: &[u8]) {
+        if let Some(rows) = self.joined.get_mut(table) {
+            rows.remove(&(row, key.to_vec()));
+            if rows.is_empty() {
+                self.joined.remove(table);
+            }
+        }
+    }
+
     fn release(&mut self, owner: u64) {
+        self.joined.retain(|_, rows| {
+            rows.retain(|_, owners| {
+                owners.remove(&owner);
+                !owners.is_empty()
+            });
+            !rows.is_empty()
+        });
         for (table, row, key) in self.by_owner.remove(&owner).unwrap_or_default() {
             let Some(rows) = self.rows.get_mut(&table) else {
                 continue;
@@ -4464,47 +4511,67 @@ impl Kept {
         }
     }
 
+    /// The tables of the rows kept, and of the joined rows to recheck.
     fn tables(&self) -> impl Iterator<Item = &String> {
-        self.rows.keys()
+        self.rows.keys().chain(
+            self.joined
+                .keys()
+                .filter(|table| !self.rows.contains_key(*table)),
+        )
     }
 
     fn of(&self, table: &str) -> Option<&BTreeMap<(RowUuid, Vec<u8>), (bool, u32)>> {
         self.rows.get(table)
     }
 
-    /// `row` is deleted: an entry the client never could read goes for every
-    /// owner (one it could read stays, so its tombstone reaches whoever
-    /// holds it).
-    fn forget_unreadable(&mut self, table: &str, row: RowUuid, key: &[u8]) {
-        let Some(rows) = self.rows.get_mut(table) else {
-            return;
-        };
-        let entry = (row, key.to_vec());
-        if rows.get(&entry).is_none_or(|(can, _)| *can) {
-            return;
-        }
-        rows.remove(&entry);
-        if rows.is_empty() {
-            self.rows.remove(table);
-        }
-        let named = (table.to_owned(), row, key.to_vec());
-        for kept in self.by_owner.values_mut() {
-            kept.remove(&named);
-        }
+    /// The rows of `table` a recheck judges: those kept, and the joined
+    /// rows the reader could not read.
+    fn to_recheck(&self, table: &str) -> Vec<(RowUuid, Vec<u8>)> {
+        self.rows
+            .get(table)
+            .into_iter()
+            .flat_map(|rows| rows.keys())
+            .chain(
+                self.joined
+                    .get(table)
+                    .into_iter()
+                    .flat_map(|rows| rows.keys()),
+            )
+            .cloned()
+            .collect()
     }
 
-    /// Record a re-check: whether the client's access to `row` changed.
+    /// Record a re-check: whether the client's access to `row` changed. A
+    /// joined row the reader may read now is kept for its owners.
     fn recheck(&mut self, table: &str, row: RowUuid, key: &[u8], can: bool) -> bool {
+        let entry = (row, key.to_vec());
         match self
             .rows
             .get_mut(table)
-            .and_then(|rows| rows.get_mut(&(row, key.to_vec())))
+            .and_then(|rows| rows.get_mut(&entry))
         {
-            Some(entry) if entry.0 != can => {
-                entry.0 = can;
+            Some(kept) if kept.0 != can => {
+                kept.0 = can;
                 true
             }
-            _ => false,
+            Some(_) => false,
+            None if can => {
+                let Some(owners) = self
+                    .joined
+                    .get_mut(table)
+                    .and_then(|rows| rows.remove(&entry))
+                else {
+                    return false;
+                };
+                if self.joined.get(table).is_some_and(BTreeMap::is_empty) {
+                    self.joined.remove(table);
+                }
+                for owner in owners {
+                    self.keep(owner, table, row, key, true);
+                }
+                true
+            }
+            None => false,
         }
     }
 }
@@ -4594,10 +4661,11 @@ fn keep_joined(
         return;
     };
     if deleted {
+        held.forget_joined(table, row, key);
         return;
     }
     for owner in owners {
-        held.keep(owner, table, row, key, false);
+        held.keep_joined(owner, table, row, key);
     }
 }
 
@@ -17450,18 +17518,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     &mut written_values,
                                 )
                                 .await?;
-                        let sessions = inner.sessions.borrow();
-                        let Some(held) = sessions[index].held.of(&table) else {
-                            continue;
-                        };
+                        let held = inner.sessions.borrow()[index].held.to_recheck(&table);
                         if touched {
                             recheck.extend(
-                                held.keys()
-                                    .map(|(row, key)| (table.clone(), *row, key.clone())),
+                                held.into_iter().map(|(row, key)| (table.clone(), row, key)),
                             );
                         } else if written_tables.contains(table.as_str()) {
+                            let held: HashSet<_> = held.into_iter().collect();
                             for ((t, row, key), _) in &written_keys {
-                                if *t == table && held.contains_key(&(*row, key.clone())) {
+                                if *t == table && held.contains(&(*row, key.clone())) {
                                     recheck.push((table.clone(), *row, key.clone()));
                                 }
                             }
@@ -17677,8 +17742,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             // A deleted row the client never could read
                             // supports nothing: nothing rechecks it any more
                             // (a restore keeps it again, as it joins).
-                            if hidden && deleted {
-                                held_rows.forget_unreadable(table, *row, key);
+                            if deleted {
+                                held_rows.forget_joined(table, *row, key);
                             }
                             let live = current.is_some() && !deleted;
                             image = Some((live, current.filter(|_| can && live)));
@@ -17747,7 +17812,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 // of a read rule's input rechecks it and
                                 // follows its support then (`gained`).
                                 Some((true, None)) => {
-                                    held_rows.keep(owner, table, *row, key, false);
+                                    held_rows.keep_joined(owner, table, *row, key);
                                 }
                                 _ => break,
                             }
