@@ -45,6 +45,11 @@ const HELD_PREFIX: &str = "held-";
 const FLOOR_PREFIX: &str = "floor-";
 /// Held-chain records, one per space root (§6.2).
 const CHAIN_PREFIX: &str = "chain-";
+/// A random marker written anew each time a runtime clears the stored
+/// verification ([`E2eeClient::clear_verified_history`]): a runtime that
+/// finds it changed since it opened knows verification was cleared, by
+/// another runtime of this device too.
+const VERIFICATION_DOCUMENT: &str = "verification";
 /// Attempts of a save that keeps meeting another writer's save.
 const SAVE_ATTEMPTS: usize = 3;
 
@@ -175,10 +180,14 @@ struct Documents {
     chains: BTreeMap<String, ChainDocumentState>,
     /// Documents of a format this runtime does not read: never written.
     unrecognised: BTreeSet<String>,
-    /// Verification was cleared this session ([`E2eeClient::clear_verified_history`]):
+    /// Verification was cleared this session, by this runtime or another
+    /// one of this device ([`E2eeClient::clear_verified_history`]):
     /// held-key documents are saved without their authenticator, so the
     /// next load checks every record again.
     unattested: bool,
+    /// The verification marker as this runtime last read or wrote it
+    /// ([`VERIFICATION_DOCUMENT`]).
+    verification: Option<Vec<u8>>,
 }
 
 /// A space whose root a write stored, and its members other than this
@@ -522,7 +531,8 @@ impl E2eeClient {
             if (name.starts_with(HELD_PREFIX)
                 || name.starts_with(FLOOR_PREFIX)
                 || name.starts_with(CHAIN_PREFIX)
-                || name == crate::merges::ANNOTATIONS_DOCUMENT)
+                || name == crate::merges::ANNOTATIONS_DOCUMENT
+                || name == VERIFICATION_DOCUMENT)
                 && let Some(stored) = self.store.load(&self.scope, &name).await?
             {
                 self.accept_document(&mut documents, &name, stored, &mut floor_verifier)
@@ -550,6 +560,8 @@ impl E2eeClient {
             self.load_floor(documents, name, account_id, stored, floor_verifier)?;
         } else if let Some(root_id) = name.strip_prefix(CHAIN_PREFIX) {
             self.read_chain_record(documents, name, root_id, stored);
+        } else if name == VERIFICATION_DOCUMENT {
+            documents.verification = Some(stored.bytes);
         } else if name == crate::merges::ANNOTATIONS_DOCUMENT {
             // Read with the rest at open; given to the database by
             // `restore_merge_annotations`, with no store call of its own.
@@ -2304,6 +2316,7 @@ impl E2eeClient {
         {
             return Ok(());
         }
+        self.notice_cleared_verification(&mut documents).await?;
         for _ in 0..SAVE_ATTEMPTS {
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
@@ -2391,6 +2404,32 @@ impl E2eeClient {
         }
     }
 
+    /// Before a save that would authenticate a held-key document: whether
+    /// another runtime of this device cleared the stored verification since
+    /// this one opened (its marker changed). Then this runtime stops
+    /// authenticating too, for the rest of the session, and forgets the
+    /// depths it checked, so it writes no authenticator back to a document
+    /// that runtime cleared. One read of the small marker document, only
+    /// before a save.
+    async fn notice_cleared_verification(
+        &self,
+        documents: &mut Documents,
+    ) -> Result<(), ClientError> {
+        if documents.unattested {
+            return Ok(());
+        }
+        let stored = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?;
+        self.ensure_open()?;
+        if stored.map(|stored| stored.bytes) != documents.verification {
+            documents.unattested = true;
+            self.shared.keys.borrow_mut().held.clear_verified_history();
+            for state in documents.held.values_mut() {
+                state.confirmed = false;
+            }
+        }
+        Ok(())
+    }
+
     /// Fails closed, as a save into a wiped store does, when the store no
     /// longer holds this runtime's device: another runtime wiped it, and
     /// perhaps opened a new device since. One read of the small device
@@ -2413,6 +2452,38 @@ impl E2eeClient {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
         documents.unattested = true;
+        // The marker first, so that another runtime of this device that
+        // saves after these documents were cleared finds it changed.
+        let mut marker = vec![0u8; 16];
+        self.shared
+            .random
+            .borrow_mut()
+            .fill(&mut marker)
+            .map_err(|_| StoreError::Failed("no random marker".into()))?;
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            let current = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?;
+            let saved = self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    VERIFICATION_DOCUMENT,
+                    &marker,
+                    current.map(|stored| stored.revision),
+                )
+                .await;
+            match retry_save(saved) {
+                Ok(Some(_)) => {
+                    documents.verification = Some(marker);
+                    break;
+                }
+                // Another runtime changed it meanwhile: it changed either way.
+                Ok(None) => {}
+                Err(StoreError::Wiped) => return Err(self.close()),
+                Err(error) => return Err(error.into()),
+            }
+        }
         self.shared.keys.borrow_mut().held.clear_verified_history();
         for state in documents.held.values_mut() {
             state.confirmed = false;
