@@ -2,7 +2,7 @@
 use super::account_store::{RegistryError, StoredAccountRegistry};
 use crate::kv::HostSql;
 use crate::portable::device_account_keys::{
-    ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey,
+    ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey, StageSummary,
 };
 use crate::portable::encryption_settings::{EncryptionKeyCounts, EncryptionSettings};
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Assignment, Principal};
@@ -47,6 +47,7 @@ enum Request {
     ),
     DeviceAccountKeyCounts(oneshot::Sender<Result<KeyCounts, RegistryError>>),
     ClassicalKeys(oneshot::Sender<Result<ClassicalKeys, RegistryError>>),
+    DeviceAccountStage(oneshot::Sender<Result<StageSummary, RegistryError>>),
     SetClassicalKeys(
         ClassicalKeys,
         bool,
@@ -189,6 +190,9 @@ impl AccountRegistryOwner {
                         }
                         Request::ClassicalKeys(response) => {
                             let _ = response.send(registry.classical_keys());
+                        }
+                        Request::DeviceAccountStage(response) => {
+                            let _ = response.send(registry.device_account_stage());
                         }
                         Request::SetClassicalKeys(stage, allow_lowering, response) => {
                             let _ =
@@ -362,6 +366,10 @@ impl AccountRegistryOwner {
 
     pub(crate) async fn classical_keys(&self) -> Result<ClassicalKeys, RegistryError> {
         self.ask(Request::ClassicalKeys).await
+    }
+
+    pub(crate) async fn device_account_stage(&self) -> Result<StageSummary, RegistryError> {
+        self.ask(Request::DeviceAccountStage).await
     }
 
     pub(crate) async fn set_classical_keys(
