@@ -5,6 +5,7 @@ use internment::Intern;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::*;
+use crate::model::public_schema_convert::{SchemaConversionError, validate_sharding};
 
 /// Interned name identifying a table in the schema.
 /// Pointer-sized (8 bytes), Copy, fast equality via pointer comparison.
@@ -512,6 +513,12 @@ impl RowDescriptor {
         self.columns.iter().find(|c| c.name.as_str() == name)
     }
 
+    pub(crate) fn routing_target(&self, column: &str) -> Option<TableName> {
+        self.column(column)
+            .filter(|c| c.column_type == ColumnType::Uuid && !c.nullable)
+            .and_then(|c| c.references)
+    }
+
     /// Combine multiple descriptors into one (for join outputs).
     /// Column names from later descriptors are preserved as-is.
     /// Use with table-qualified names to avoid ambiguity.
@@ -720,6 +727,13 @@ impl From<RowDescriptor> for TableSchema {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ShardingDeclaration {
+    Explicit(ShardingRule),
+    RoutedBy(String),
+    Duplicate,
+}
+
 /// Builder for creating TableSchema with a fluent API.
 #[derive(Debug, Clone)]
 pub struct TableSchemaBuilder {
@@ -728,7 +742,7 @@ pub struct TableSchemaBuilder {
     indexed_columns: Option<Vec<ColumnName>>,
     composite_indexes: Vec<Vec<ColumnName>>,
     policies: TablePolicies,
-    sharding: Option<ShardingRule>,
+    sharding: Option<ShardingDeclaration>,
     branch_by: Vec<ColumnName>,
     history: HistoryRetention,
 }
@@ -811,8 +825,27 @@ impl TableSchemaBuilder {
     }
 
     /// Declare how this table belongs to a partition.
-    pub fn sharding(mut self, rule: ShardingRule) -> Self {
-        self.sharding = Some(rule);
+    pub fn sharding(self, rule: ShardingRule) -> Self {
+        self.declare_sharding(ShardingDeclaration::Explicit(rule))
+    }
+
+    /// Each row of this table identifies a partition.
+    pub fn root(self) -> Self {
+        self.sharding(ShardingRule::Root)
+    }
+
+    /// Route through a required UUID foreign key to a root table.
+    /// The column may be added before or after this call.
+    pub fn routed_by(self, column: impl Into<String>) -> Self {
+        self.declare_sharding(ShardingDeclaration::RoutedBy(column.into()))
+    }
+
+    fn declare_sharding(mut self, declaration: ShardingDeclaration) -> Self {
+        self.sharding = Some(if self.sharding.is_some() {
+            ShardingDeclaration::Duplicate
+        } else {
+            declaration
+        });
         self
     }
 
@@ -856,32 +889,48 @@ impl TableSchemaBuilder {
         &self.name
     }
 
-    /// Build the TableSchema (returns just the schema, not the name).
+    /// Build a table, panicking on invalid local sharding declarations.
+    /// Use `SchemaBuilder::try_build` to check the target table as well.
     pub fn build(self) -> TableSchema {
-        TableSchema {
-            columns: RowDescriptor::new(self.columns),
+        self.try_build().unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Resolve a route from this table's columns. The complete schema
+    /// determines whether the referenced table is a root.
+    pub fn try_build(self) -> Result<TableSchema, SchemaConversionError> {
+        let columns = RowDescriptor::new(self.columns);
+        let error =
+            |message| SchemaConversionError::new(format!("$.{}.sharding", self.name), message);
+        let sharding = match self.sharding {
+            None => None,
+            Some(ShardingDeclaration::Duplicate) => {
+                return Err(error("a table may declare sharding only once".to_owned()));
+            }
+            Some(ShardingDeclaration::Explicit(rule)) => Some(rule),
+            Some(ShardingDeclaration::RoutedBy(column)) => {
+                let root = columns.routing_target(&column).ok_or_else(|| {
+                    error(format!("`{column}` must be a non-null UUID reference"))
+                })?;
+                Some(ShardingRule::Routed {
+                    column,
+                    root: root.as_str().to_owned(),
+                })
+            }
+        };
+        Ok(TableSchema {
+            columns,
             indexed_columns: self.indexed_columns,
             composite_indexes: canonicalize_composite_indexes(self.composite_indexes),
             policies: self.policies,
-            sharding: self.sharding,
+            sharding,
             branch_by: self.branch_by,
             history: self.history,
-        }
+        })
     }
 
     /// Build and return both name and schema (for inserting into Schema map).
     pub fn build_named(self) -> (TableName, TableSchema) {
-        let name = TableName::new(&self.name);
-        let schema = TableSchema {
-            columns: RowDescriptor::new(self.columns),
-            indexed_columns: self.indexed_columns,
-            composite_indexes: canonicalize_composite_indexes(self.composite_indexes),
-            policies: self.policies,
-            sharding: self.sharding,
-            branch_by: self.branch_by,
-            history: self.history,
-        };
-        (name, schema)
+        (TableName::new(&self.name), self.build())
     }
 }
 
@@ -917,11 +966,19 @@ impl SchemaBuilder {
         self
     }
 
-    /// Build the complete schema.
+    /// Build the complete schema, panicking on invalid sharding declarations.
     pub fn build(self) -> Schema {
-        Schema {
-            tables: self.tables.into_iter().map(|t| t.build_named()).collect(),
+        self.try_build().unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Resolve routing columns and validate all partition roots.
+    pub fn try_build(self) -> Result<Schema, SchemaConversionError> {
+        let mut schema = Schema::new();
+        for table in self.tables {
+            schema.insert(TableName::new(table.name()), table.try_build()?);
         }
+        validate_sharding(&schema, "$")?;
+        Ok(schema)
     }
 
     /// Compute the schema hash.

@@ -846,3 +846,65 @@ fn encrypted_renames_cannot_share_a_source() {
     assert_eq!(app_after, edited);
     assert_eq!(bindings_after, bindings);
 }
+
+/// Alice adds routing, then removes it. Inspect the embedded schema because
+/// each generator must preserve the version used by the next migration.
+#[test]
+fn sharding_round_trips_through_every_binding() {
+    use jazz::tools::public_schema::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+    let plain = file(
+        r#"{
+        "teams": {"columns":{"name":"string"}},
+        "tasks": {"columns":{"team":{"type":"uuid","references":"teams"}}}
+    }"#,
+    );
+    let sharded = file(
+        r#"{
+        "teams": {"columns":{"name":"string"},"sharding":{"kind":"root"}},
+        "tasks": {"columns":{"team":{"type":"uuid","references":"teams"}},
+                  "sharding":{"kind":"routed","column":"team","root":"teams"}}
+    }"#,
+    );
+    let builder = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("tasks")
+                .routed_by("team")
+                .fk_column("team", "teams"),
+        )
+        .table(
+            TableSchemaBuilder::new("teams")
+                .column("name", ColumnType::Text)
+                .root(),
+        );
+    let expected = builder.clone().try_build().unwrap();
+    let plain_app = App::load(plain.as_bytes()).unwrap();
+    assert_ne!(builder.hash(), plain_app.compiled.current);
+    for lang in [
+        Lang::Go,
+        Lang::Kotlin,
+        Lang::Swift,
+        Lang::Rust,
+        Lang::TypeScript,
+    ] {
+        let original = generate(lang, plain.as_bytes()).unwrap();
+        let added = create(lang, sharded.as_bytes(), Some(&original), "route").unwrap();
+        assert!(added.changed && added.todos.is_empty());
+        assert!(migration(&added).contains("sharding"));
+        let generated = generate(lang, added.app.as_bytes()).unwrap();
+        let recorded = bindings::read(lang, &generated).unwrap();
+        assert_eq!(recorded.current_schema, expected);
+        assert_eq!(recorded.current, builder.hash());
+        let removed = create(lang, plain.as_bytes(), Some(&generated), "remove").unwrap();
+        assert!(removed.changed && removed.todos.is_empty());
+        let reverted = App::load(removed.app.as_bytes()).unwrap();
+        assert_eq!(reverted.compiled.current, plain_app.compiled.current);
+        assert!(
+            reverted
+                .compiled
+                .schemas
+                .iter()
+                .any(|(hash, schema)| *hash == recorded.current && schema == &expected)
+        );
+    }
+}

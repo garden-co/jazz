@@ -66,7 +66,7 @@ pub struct SchemaConversionError {
 }
 
 impl SchemaConversionError {
-    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             message: message.into(),
@@ -132,14 +132,11 @@ pub fn validate_sharding(schema: &Schema, path: &str) -> Result<(), SchemaConver
             ) {
                 return Err(err(&path, format!("`{root}` must be declared as a root")));
             }
-            if !table.columns.column(column).is_some_and(|stored| {
-                stored.column_type == ColumnType::Uuid
-                    && !stored.nullable
-                    && stored
-                        .references
-                        .as_ref()
-                        .is_some_and(|target| target.as_str() == root)
-            }) {
+            if table
+                .columns
+                .routing_target(column)
+                .is_none_or(|target| target.as_str() != root)
+            {
                 return Err(err(
                     &path,
                     format!("`{column}` must be a non-null UUID reference to `{root}`"),
