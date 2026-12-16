@@ -434,6 +434,22 @@ pub(super) trait SqliteProvider<C: jazz::storage::SqlConnection + Send>:
     }
 }
 
+fn configure_namespace(file: StoreFile) -> Result<StoreFile, String> {
+    let namespace = match std::env::var("JAZZ_AUTHORITY_NAMESPACE") {
+        Ok(value) => Some(
+            uuid::Uuid::parse_str(&value).map_err(|_| "JAZZ_AUTHORITY_NAMESPACE must be a UUID")?,
+        ),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("JAZZ_AUTHORITY_NAMESPACE must be a UUID".into());
+        }
+    };
+    Ok(match namespace {
+        Some(id) => file.with_authority_namespace(id),
+        None => file,
+    })
+}
+
 struct FileStore(PathBuf);
 
 impl SqliteProvider<jazz::storage::DefaultConnection> for FileStore {
@@ -452,6 +468,7 @@ impl SqliteProvider<jazz::storage::DefaultConnection> for FileStore {
             },
         ))
         .map_err(writer_error)
+        .and_then(configure_namespace)
     }
 
     fn open_reader(&self) -> Result<HostReader, String> {
@@ -481,7 +498,9 @@ struct MemoryStore(String);
 
 impl SqliteProvider<jazz::storage::DefaultConnection> for MemoryStore {
     fn open_writer(&self) -> Result<StoreFile, String> {
-        block_on(StoreFile::shared_memory(&self.0)).map_err(writer_error)
+        block_on(StoreFile::shared_memory(&self.0))
+            .map_err(writer_error)
+            .and_then(configure_namespace)
     }
 
     fn open_reader(&self) -> Result<HostReader, String> {
