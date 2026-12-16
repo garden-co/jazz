@@ -69,6 +69,7 @@ const INSERT_TRIGGER: &str = "__seq_v1_ins";
 const UPDATE_TRIGGER: &str = "__seq_v1_upd";
 
 /// Whether `trigger` is one of this encoding's (by its name's suffix).
+#[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
 pub(crate) fn is_seq_trigger(trigger: &str) -> bool {
     trigger.ends_with(INSERT_TRIGGER) || trigger.ends_with(UPDATE_TRIGGER)
 }

@@ -109,6 +109,7 @@ impl Storage {
     }
 
     /// The SQLite connection itself.
+    #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
     pub(crate) fn native_connection(&self) -> &rusqlite::Connection {
         &self.provider
     }
