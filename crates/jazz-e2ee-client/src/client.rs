@@ -1031,6 +1031,7 @@ impl E2eeClient {
     /// only when it goes down. Like [`Self::set_online`], it lets the
     /// delivery pass's reads wait for the server, which the offline notice
     /// ends; whether the client is online is left as it is.
+    #[doc(hidden)]
     pub fn note_link_reported(&self) {
         self.shared.keys.borrow_mut().link_reported = true;
     }

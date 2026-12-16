@@ -119,6 +119,7 @@ pub trait EncryptionRuntime {
     /// nothing changes for it (no [`Self::link_changed`]), but from here
     /// this client tells it when the link goes down, so a step that waits
     /// for the server may rely on that notice to end its wait.
+    #[doc(hidden)]
     fn link_first_live(&self) {}
     /// Called when the client shuts down: ends the loop.
     fn stop(&self);

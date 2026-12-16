@@ -107,9 +107,21 @@ impl Storage {
     pub fn native(conn: rusqlite::Connection) -> Self {
         Self::from_connection(conn)
     }
+
+    /// The SQLite connection itself.
+    #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+    pub(crate) fn native_connection(&self) -> &rusqlite::Connection {
+        &self.provider
+    }
 }
 
 impl<C: SqlConnection> Storage<C> {
+    /// Whether this handle was opened read-only (see
+    /// [`SqlConnection::is_read_only`]).
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.provider.is_read_only()
+    }
+
     /// A second handle on a managed store's backend, for the chunk cache to
     /// read what it lacks: a Durable Object has one connection, which the
     /// cache shares (no hooks of its own; it sees the owner's open scope,

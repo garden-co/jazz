@@ -205,6 +205,8 @@ mod prepared_claim_routing;
 mod provenance;
 #[path = "../purged_deletions.rs"]
 mod purged_deletions;
+#[path = "../read_pool.rs"]
+mod read_pool;
 #[path = "../recheck_policies.rs"]
 mod recheck_policies;
 #[path = "../recheck_queries.rs"]
