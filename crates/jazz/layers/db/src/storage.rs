@@ -116,17 +116,17 @@ impl Storage {
 }
 
 impl<C: SqlConnection> Storage<C> {
-    /// A second handle on a managed store's backend, for the chunk cache to
-    /// read what it lacks: a Durable Object has one connection, which the
-    /// cache shares (no hooks of its own; it sees the owner's open scope,
-    /// whose writes the cache already holds pinned). `None` on native
-    /// storage, where a file store opens its own read-only connection.
     /// Whether this handle was opened read-only (see
     /// [`SqlConnection::is_read_only`]).
     pub(crate) fn is_read_only(&self) -> bool {
         self.provider.is_read_only()
     }
 
+    /// A second handle on a managed store's backend, for the chunk cache to
+    /// read what it lacks: a Durable Object has one connection, which the
+    /// cache shares (no hooks of its own; it sees the owner's open scope,
+    /// whose writes the cache already holds pinned). `None` on native
+    /// storage, where a file store opens its own read-only connection.
     pub(crate) fn shared_reader(&self) -> Option<Self> {
         self.provider.shared_reader().map(Storage::from_connection)
     }

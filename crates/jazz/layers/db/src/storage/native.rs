@@ -130,11 +130,14 @@ impl SqlConnection for rusqlite::Connection {
         } else {
             format!("ROLLBACK TO {name}; RELEASE {name}")
         };
-        match self.execute_batch(&sql) {
+        let ended = match self.execute_batch(&sql) {
             // SQLite can roll back the entire transaction on an error.
             Err(_) if !keep && self.is_autocommit() => Ok(()),
             result => result.map_err(crate::values::storage),
-        }
+        };
+        #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+        crate::db::read_pool::note_transaction_end(self);
+        ended
     }
 
     async fn transaction(

@@ -27,32 +27,49 @@
 //!
 //! A worker's [`Db`] keeps the caches the writer keeps (schema, names and
 //! enum tags, withheld rows, ...), loaded from the file when it opened.
-//! They must describe the snapshot each read runs at. Two signals say
-//! they may not:
+//! They must describe the snapshot each read runs at. A worker loads them
+//! inside the read transaction of the first read it serves with them, so
+//! they describe that snapshot; a later read reuses them only if nothing
+//! they depend on committed in between. The writer's cache generation
+//! ([`Db::track_cache_generation`], a [`CacheGeneration`]) says so with
+//! two counters:
 //!
-//! - the writer's cache generation ([`Db::track_cache_generation`]),
-//!   bumped as the writer prepares any statement that writes one of
-//!   Jazz's own tables other than the ones only rows and their
-//!   bookkeeping live in ([`feeds_caches`]), or changes the schema. It is
-//!   bumped before that statement runs, and so before its commit is
-//!   visible, and a worker reads it after pinning its snapshot: a snapshot
-//!   that holds such a commit always sees its bump;
-//! - the file's `schema_version`, read inside the snapshot, which any DDL
-//!   moves.
+//! - `started`, bumped as the writer prepares any statement that writes
+//!   one of Jazz's own tables other than the ones only rows and their
+//!   bookkeeping live in ([`feeds_caches`]), or changes the schema: before
+//!   that statement runs, and so before its commit is visible;
+//! - `done`, which catches up with `started` once the writer is outside
+//!   any transaction again (that commit is visible, or rolled back).
 //!
-//! On either, the worker drops its [`Db`] and opens a new one, inside the
-//! new snapshot, before it runs the read. A bump for a commit past the
-//! snapshot, or one that rolled back, only costs that reopen.
+//! A worker notes `done` before it begins the snapshot it loads its caches
+//! in: every write counted there is visible in that snapshot. A later read
+//! reuses them only if `started`, read inside its own snapshot, still
+//! equals that note: no write that may change a cache began since, so none
+//! is in the new snapshot that was not in the old one. Otherwise, or if
+//! the file's `schema_version` (which any DDL moves) changed, the worker
+//! opens a new [`Db`] inside the new snapshot. A write counted but not
+//! committed yet, or one that rolled back, only costs reopens.
+//!
+//! # Writes
+//!
+//! A read that would write is noticed where the engine turns a backend
+//! error into its own (`values::storage`): SQLite's `SQLITE_READONLY` there
+//! hands the read back ([`ReadOutcome::NeedsWriter`]). A read that swallows
+//! a backend error itself and goes on without its write is not noticed;
+//! the host's shadow checks (which answer pooled reads on the writer too)
+//! are where such a read would show up.
 //!
 //! # Cancellation and failures
 //!
 //! Dropping (or cancelling) a [`ReadTicket`] cancels its read: one still
-//! queued never runs, and one running is interrupted at its next SQLite
-//! step; either way no outcome is kept. A read that panics fails alone
-//! ([`ReadOutcome::Failed`]) and its worker opens a new [`Db`]. A worker
-//! that cannot open one fails the reads it takes, and marks the pool
-//! faulted ([`ReadPool::fault`]): the host decides whether to serve those
-//! reads on the writer.
+//! queued never runs, and one running is interrupted, or stops at its
+//! next check every few SQLite steps (where no statement was running to
+//! interrupt); either way no outcome is kept. A read that panics fails
+//! alone ([`ReadOutcome::Failed`]) and its worker opens a new [`Db`]; so
+//! does one whose worker panicked opening or pinning for it. A worker that
+//! cannot open one fails the reads it takes, and marks the pool faulted
+//! ([`ReadPool::fault`]): the host decides whether to serve those reads on
+//! the writer.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -69,11 +86,42 @@ use crate::values::storage;
 use super::Db;
 
 /// Opens a worker's [`Db`] on the read-only file it is handed, configured
-/// as the host configures its writer. Runs on the worker's thread.
+/// as the host configures its writer. Runs on the worker's thread, inside
+/// the read transaction of the read it is opened for, and again each time
+/// the worker's caches may be stale.
+///
+/// Whatever the host sets on its writer after opening it, and is not kept
+/// in the file, must be set here again, since every reopen builds a new
+/// [`Db`]: session pins ([`Db::require_session_pins`]), the account
+/// registry, the authority role, encryption stages and E2EE settings, the
+/// chunk store and fetch deferral, the merge budget, staging policy and
+/// durability. Per-read state (claims, the schema version and bundle a
+/// session is pinned to) travels with each read instead.
 pub type OpenReader = Arc<dyn Fn(StoreFile) -> Result<Db, Error> + Send + Sync>;
 
 /// Wakes the writer's host to take finished reads.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// A writer's cache generation (see the module docs): writes that may
+/// change what a store keeps in memory, as begun (`started`) and as
+/// finished (`done`, visible or rolled back).
+#[derive(Clone, Default)]
+pub struct CacheGeneration {
+    started: Arc<AtomicU64>,
+    done: Arc<AtomicU64>,
+}
+
+impl CacheGeneration {
+    /// Cache-changing writes begun so far.
+    pub fn started(&self) -> u64 {
+        self.started.load(Ordering::Acquire)
+    }
+
+    /// Cache-changing writes finished so far.
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Acquire)
+    }
+}
 
 type Job = Box<dyn FnOnce(&Db) -> Box<dyn Any + Send> + Send>;
 
@@ -98,11 +146,11 @@ struct Shared {
     vfs: Option<&'static str>,
     cache_kib: u64,
     open: OpenReader,
-    generation: Arc<AtomicU64>,
+    generation: CacheGeneration,
     queue: Mutex<Queue>,
     ready: Condvar,
     /// The read each worker is running, cancelled when the pool drops.
-    running: Mutex<Vec<Option<Arc<TicketState>>>>,
+    running: Arc<Mutex<Vec<Option<Arc<TicketState>>>>>,
     wake: Wake,
     stats: Stats,
     fault: Mutex<Option<String>>,
@@ -226,7 +274,7 @@ impl ReadPool {
     pub fn start(
         path: &Path,
         vfs: Option<&'static str>,
-        generation: Arc<AtomicU64>,
+        generation: CacheGeneration,
         config: ReadPoolConfig,
         open: OpenReader,
         wake: Wake,
@@ -245,7 +293,7 @@ impl ReadPool {
             generation,
             queue: Mutex::default(),
             ready: Condvar::new(),
-            running: Mutex::new(vec![None; config.workers]),
+            running: Arc::new(Mutex::new(vec![None; config.workers])),
             wake,
             stats: Stats::default(),
             fault: Mutex::default(),
@@ -260,7 +308,21 @@ impl ReadPool {
             let shared = Arc::clone(&pool.shared);
             let join = std::thread::Builder::new()
                 .name(format!("{}-{index}", config.name))
-                .spawn(move || Worker::default().run(&shared, index))
+                .spawn(move || {
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Worker::default().run(&shared, index)
+                    }));
+                    if let Err(panic) = ran {
+                        // Nothing a worker runs should get here (reads and
+                        // opens are caught where they run): say so loudly.
+                        if let Ok(mut fault) = shared.fault.lock() {
+                            *fault = Some(format!(
+                                "read worker {index} stopped: {}",
+                                panic_message(&panic)
+                            ));
+                        }
+                    }
+                })
                 .map_err(|error| {
                     Error::new(
                         ErrorCode::Storage,
@@ -394,7 +456,9 @@ fn closed() -> Error {
 /// A worker's [`Db`] and what its caches were loaded under.
 struct Reader {
     db: Db,
-    generation: u64,
+    /// [`CacheGeneration::done`] before the snapshot its caches were
+    /// loaded in began.
+    done: u64,
     schema_version: i64,
 }
 
@@ -425,11 +489,26 @@ impl Worker {
                 shared.stats.cancelled.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let outcome = self.serve(shared, job, &ticket);
+            let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.serve(shared, index, job, &ticket)
+            }));
+            let outcome = served.unwrap_or_else(|panic| {
+                // Outside the read itself (opening, pinning): start afresh.
+                self.reader = None;
+                ReadOutcome::Failed(Error::new(
+                    ErrorCode::Storage,
+                    format!("a read worker panicked: {}", panic_message(&panic)),
+                ))
+            });
             if let Ok(mut running) = shared.running.lock() {
                 running[index] = None;
             }
-            ReadPool::finish(shared, &ticket, outcome);
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ReadPool::finish(shared, &ticket, outcome)
+            }));
+            if let Err(panic) = finished {
+                tracing::error!(panic = %panic_message(&panic), "a read pool's wake panicked");
+            }
         }
         // Closes the worker's connection before the pool's drop returns.
         self.reader.take();
@@ -457,10 +536,11 @@ impl Worker {
     fn serve(
         &mut self,
         shared: &Shared,
+        index: usize,
         job: Job,
         ticket: &TicketState,
     ) -> ReadOutcome<Box<dyn Any + Send>> {
-        let at = match self.pin(shared) {
+        let at = match self.pin(shared, index) {
             Ok(at) => at,
             Err(error) => return ReadOutcome::Failed(error),
         };
@@ -510,29 +590,12 @@ impl Worker {
     }
 
     /// Begin a read transaction on a reader whose caches describe its
-    /// snapshot, opening a new one when they may not; the snapshot's
-    /// commit seq.
-    fn pin(&mut self, shared: &Shared) -> Result<u64, Error> {
-        loop {
-            if self.reader.is_none() {
-                match Self::open(shared) {
-                    Ok(reader) => {
-                        if let Ok(mut fault) = shared.fault.lock() {
-                            fault.take();
-                        }
-                        self.reader = Some(reader);
-                    }
-                    Err(error) => {
-                        if let Ok(mut fault) = shared.fault.lock() {
-                            *fault = Some(error.to_string());
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            let reader = self.reader.as_ref().expect("opened above");
+    /// snapshot, opening a new one inside it when they may not; the
+    /// snapshot's commit seq.
+    fn pin(&mut self, shared: &Shared, index: usize) -> Result<u64, Error> {
+        if let Some(reader) = &self.reader {
             let pinned = reader.db.begin_read_snapshot()?;
-            if shared.generation.load(Ordering::Acquire) == reader.generation
+            if shared.generation.started() == reader.done
                 && pinned.schema_version == reader.schema_version
             {
                 return Ok(pinned.seq);
@@ -540,36 +603,76 @@ impl Worker {
             let _ = reader.db.end_read_snapshot();
             self.reader = None;
         }
+        match Self::open(shared, index) {
+            Ok((reader, seq)) => {
+                if let Ok(mut fault) = shared.fault.lock() {
+                    fault.take();
+                }
+                self.reader = Some(reader);
+                Ok(seq)
+            }
+            Err(error) => {
+                if let Ok(mut fault) = shared.fault.lock() {
+                    *fault = Some(error.to_string());
+                }
+                Err(error)
+            }
+        }
     }
 
-    fn open(shared: &Shared) -> Result<Reader, Error> {
-        // Read before the snapshot: a bump it misses is for a commit the
-        // snapshot does not hold.
-        let generation = shared.generation.load(Ordering::Acquire);
+    /// Open a [`Db`] inside a new read transaction, which the read it is
+    /// opened for runs in; the snapshot's commit seq.
+    fn open(shared: &Shared, index: usize) -> Result<(Reader, u64), Error> {
+        // Before the snapshot: every write counted here is in it.
+        let done = shared.generation.done();
         let file = crate::db::block_on(StoreFile::open_read_only(
             &shared.path,
             shared.vfs,
             shared.cache_kib,
         ))?;
-        file.conn
-            .native_connection()
-            .execute_batch("BEGIN")
+        let conn = file.conn.native_connection();
+        conn.execute_batch("BEGIN").map_err(storage)?;
+        let opened = (|| {
+            let schema_version = schema_version(conn)?;
+            // A read is cancelled at its next steps even where no
+            // statement was running when it was interrupted.
+            let watched = Arc::clone(&shared.running);
+            conn.progress_handler(
+                CANCEL_CHECK_STEPS,
+                Some(move || {
+                    watched.lock().is_ok_and(|running| {
+                        running[index]
+                            .as_ref()
+                            .is_some_and(|ticket| ticket.cancelled.load(Ordering::Acquire))
+                    })
+                }),
+            )
             .map_err(storage)?;
-        let schema_version = schema_version(file.conn.native_connection())?;
+            Ok::<_, Error>(schema_version)
+        })();
+        let schema_version = match opened {
+            Ok(schema_version) => schema_version,
+            Err(error) => {
+                let _ = conn.execute_batch("COMMIT");
+                return Err(error);
+            }
+        };
         let db = (shared.open)(file)?;
-        db.inner
-            .conn
-            .native_connection()
-            .execute_batch("COMMIT")
-            .map_err(storage)?;
+        let seq = db.read_snapshot_position()?;
         shared.stats.opened.fetch_add(1, Ordering::Relaxed);
-        Ok(Reader {
-            db,
-            generation,
-            schema_version,
-        })
+        Ok((
+            Reader {
+                db,
+                done,
+                schema_version,
+            },
+            seq,
+        ))
     }
 }
+
+/// SQLite steps between a worker's checks for a cancelled read.
+const CANCEL_CHECK_STEPS: i32 = 1000;
 
 fn panic_message(panic: &Box<dyn Any + Send>) -> String {
     panic
@@ -610,6 +713,9 @@ pub(crate) fn feeds_caches(table: &str, trigger: Option<&str>) -> bool {
         // Author codes never change once committed, and a miss reads the
         // table (`Store::author_parts`).
         "_jazz_authors" => false,
+        // Node codes likewise (`node_code`); a node's claiming author
+        // (`claim_node`) is read from the table, never cached.
+        "_jazz_nodes" => false,
         // Large-value nodes are content-addressed: a cached node never
         // changes. Their bookkeeping is read where it is needed.
         _ if table.starts_with("_jazz_lv_") => false,
@@ -626,7 +732,7 @@ pub(crate) fn feeds_caches(table: &str, trigger: Option<&str>) -> bool {
 /// that write caches are remembered by their SQL and bump at each use
 /// ([`note_prepare`]).
 pub(crate) struct Tracker {
-    generation: Arc<AtomicU64>,
+    generation: CacheGeneration,
     /// The authorizer saw a cache written since this was last cleared.
     saw: AtomicBool,
     /// Cached statements that write caches, by their SQL.
@@ -636,7 +742,16 @@ pub(crate) struct Tracker {
 impl Tracker {
     fn bump(&self) {
         self.saw.store(true, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.generation.started.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The writer is outside any transaction: every write begun is
+    /// visible or rolled back.
+    fn settle(&self, conn: &rusqlite::Connection) {
+        if conn.is_autocommit() {
+            let started = self.generation.started.load(Ordering::Acquire);
+            self.generation.done.fetch_max(started, Ordering::AcqRel);
+        }
     }
 }
 
@@ -673,6 +788,9 @@ pub(crate) fn note_prepare<T>(
     let Some(tracker) = tracker_for(conn) else {
         return prepare();
     };
+    // Before this statement counts: what came before it is finished if no
+    // transaction is open (an autocommit write committed as it ran).
+    tracker.settle(conn);
     let known = cached
         && tracker
             .writes
@@ -693,17 +811,26 @@ pub(crate) fn note_prepare<T>(
     prepared
 }
 
+/// The writer ended a transaction (or savepoint) on `conn`: once it is
+/// outside any, what it began is finished ([`Tracker::settle`]). A no-op
+/// on untracked connections.
+pub(crate) fn note_transaction_end(conn: &rusqlite::Connection) {
+    if let Some(tracker) = tracker_for(conn) {
+        tracker.settle(conn);
+    }
+}
+
 impl Db {
     /// Track writes that may change what this store (and so a read
     /// worker's) keeps in memory: the returned generation is bumped before
     /// each such commit becomes visible (see the module docs and
     /// [`Tracker`]). For the writer a [`ReadPool`] serves, on the thread
     /// that runs it; once per store.
-    pub fn track_cache_generation(&self) -> Result<Arc<AtomicU64>, Error> {
+    pub fn track_cache_generation(&self) -> Result<CacheGeneration, Error> {
         use rusqlite::hooks::{AuthAction, Authorization};
-        let generation = Arc::new(AtomicU64::new(0));
+        let generation = CacheGeneration::default();
         let tracker = Arc::new(Tracker {
-            generation: Arc::clone(&generation),
+            generation: generation.clone(),
             saw: AtomicBool::new(false),
             writes: Mutex::default(),
         });
@@ -744,6 +871,14 @@ impl Db {
         // The tracker lives as long as the connection's authorizer.
         drop(tracker);
         Ok(generation)
+    }
+
+    /// The position of the read transaction a worker opened its [`Db`]
+    /// in, taken as this store's own (see [`Self::begin_read_snapshot`]).
+    pub(crate) fn read_snapshot_position(&self) -> Result<u64, Error> {
+        let seq = crate::db::block_on(crate::commit_seq::read(&self.inner.conn))?.unwrap_or(0);
+        self.inner.seq.set(self.inner.seq.get().max(seq));
+        Ok(seq)
     }
 
     /// Begin the read transaction a read worker runs a read in, and take

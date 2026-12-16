@@ -100,8 +100,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, workers: usize) -> Self {
+        Self::with_schema(name, workers, v1)
+    }
+
+    /// A fixture whose writer and workers open under `schema()`.
+    fn with_schema(name: &str, workers: usize, schema: fn() -> JazzSchema) -> Self {
         let path = scratch(name);
-        let writer = block_on(Db::open_at(config(v1()), &path, FileOptions::default())).unwrap();
+        let writer =
+            block_on(Db::open_at(config(schema()), &path, FileOptions::default())).unwrap();
         let generation = writer.track_cache_generation().unwrap();
         let (wake, woken) = channel();
         let wake = Mutex::new(wake);
@@ -114,7 +120,7 @@ impl Fixture {
                 cache_kib: 1024,
                 name: "jazz-read-test".to_owned(),
             },
-            Arc::new(|file| block_on(Db::open_file(config(v1()), file))),
+            Arc::new(move |file| block_on(Db::open_file(config(schema()), file))),
             Arc::new(move || {
                 let _ = wake.lock().unwrap().send(());
             }),
@@ -126,6 +132,14 @@ impl Fixture {
             writer,
             path,
         }
+    }
+
+    /// The file's `PRAGMA schema_version`.
+    fn schema_version(&self) -> i64 {
+        rusqlite::Connection::open(&self.path)
+            .unwrap()
+            .query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .unwrap()
     }
 
     /// Wait for `ticket`'s outcome.
@@ -309,7 +323,8 @@ fn dropping_the_pool_lets_the_writer_close_cleanly() {
     let Fixture {
         pool, writer, path, ..
     } = fixture;
-    // The held read is cancelled and released; the pool's drop joins it.
+    // The held read is cancelled, then released; the pool's drop joins it.
+    held.cancel();
     drop(hold.release);
     drop(pool);
     assert!(held.take().is_none());
@@ -334,4 +349,166 @@ fn row_writes_do_not_reopen_a_worker() {
         assert_eq!(saw.len(), n + 1);
     }
     assert_eq!(fixture.pool.stats().opened, 1);
+}
+
+// ---- caches across a writer's transaction, and failures outside a read ----
+
+/// v1 with one more enum variant on `items.kind`: a new schema version
+/// whose admission changes no table (no DDL, so `schema_version` stays).
+fn kinds(variants: &[&str]) -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(items().column(
+                "kind",
+                ColumnType::Enum {
+                    variants: variants.iter().map(|v| (*v).to_owned()).collect(),
+                },
+            ))
+            .build(),
+    )
+}
+
+/// A worker that (re)opens while the writer's transaction admitting a new
+/// version is in flight loads its caches without it, as its snapshot is.
+/// Once the admission commits, its next read reopens and serves the new
+/// version: the caches it loaded mid-transaction are not kept.
+///
+/// ```text
+/// writer : admit v1b ─ (counted, not committed) ───────────── commit
+/// worker :                 read ──► no v1b (its snapshot)           read ──► v1b
+/// ```
+#[test]
+fn caches_loaded_during_a_writers_transaction_are_not_kept_after_it() {
+    let fixture = Fixture::with_schema("mid-transaction", 1, || kinds(&["a"]));
+    let v1b = kinds(&["a", "b"]).version_id();
+    let knows_v1b = move |db: &Db| block_on(db.pinned_view(v1b, None)).unwrap().is_some();
+    // The tables a first write makes lazily exist before: the admission
+    // runs no DDL, which would reopen the worker anyway.
+    block_on(fixture.writer.insert(
+        "items",
+        BTreeMap::from([
+            ("label".to_owned(), Value::String("a".to_owned())),
+            ("kind".to_owned(), Value::String("a".to_owned())),
+        ]),
+        Default::default(),
+    ))
+    .unwrap();
+    assert!(!fixture.done(&fixture.pool.submit(knows_v1b)).0);
+    let schema_version = fixture.schema_version();
+
+    let change = jazz::catalogue::CatalogueChange {
+        admit: vec![(kinds(&["a", "b"]), vec![])],
+        ..Default::default()
+    };
+    let during = std::cell::Cell::new(None);
+    block_on(
+        fixture
+            .writer
+            .apply_catalogue_checked(change, &[], async |_| {
+                during.set(Some(fixture.done(&fixture.pool.submit(knows_v1b)).0));
+                Ok(())
+            }),
+    )
+    .unwrap();
+    assert_eq!(during.get(), Some(false), "the snapshot holds no v1b yet");
+    assert_eq!(fixture.schema_version(), schema_version, "no DDL");
+    assert!(
+        block_on(fixture.writer.pinned_view(v1b, None))
+            .unwrap()
+            .is_some()
+    );
+
+    assert!(
+        fixture.done(&fixture.pool.submit(knows_v1b)).0,
+        "the worker serves v1b once it committed"
+    );
+}
+
+/// A panic opening a worker's store (outside any read) fails the read it
+/// was opening for, and the worker serves the next one.
+#[test]
+fn a_panic_while_opening_fails_that_read_alone() {
+    let path = scratch("open-panic");
+    let writer = block_on(Db::open_at(config(v1()), &path, FileOptions::default())).unwrap();
+    insert(&writer, "items", "label", "a");
+    let generation = writer.track_cache_generation().unwrap();
+    let (wake, woken) = channel();
+    let wake = Mutex::new(wake);
+    let panics = std::sync::atomic::AtomicBool::new(true);
+    let pool = ReadPool::start(
+        &path,
+        None,
+        generation,
+        ReadPoolConfig {
+            workers: 1,
+            cache_kib: 1024,
+            name: "jazz-read-test".to_owned(),
+        },
+        Arc::new(move |file| {
+            if panics.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                panic!("the host could not open");
+            }
+            block_on(Db::open_file(config(v1()), file))
+        }),
+        Arc::new(move || {
+            let _ = wake.lock().unwrap().send(());
+        }),
+    )
+    .unwrap();
+    let fixture = Fixture {
+        pool,
+        woken,
+        writer,
+        path,
+    };
+    match fixture.wait(&fixture.pool.submit(labels)) {
+        ReadOutcome::Failed(error) => {
+            assert!(error.message.contains("could not open"), "{error}")
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    assert_eq!(fixture.done(&fixture.pool.submit(labels)).0, ["a"]);
+}
+
+/// Writes a client makes as its own node (thin clients' origin writes,
+/// which claim the node) leave a worker's caches as they are.
+#[test]
+fn origin_writes_do_not_reopen_a_worker() {
+    use jazz::db::{InsertOptions, WriteIdentity};
+    use jazz::time::TxTime;
+    use jazz::tx::TxId;
+    let fixture = Fixture::new("origin-writes", 1);
+    let user = AuthorSubject::for_test_bytes([3; 16]);
+    let client = NodeUuid::from_bytes([
+        b'j', b'z', b'R', b'B', 0, 0, 0x80, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+    ]);
+    let write = |n: u64| {
+        block_on(
+            fixture
+                .writer
+                .write_as_origin(TxId::new(TxTime(n), client), &user, async |db| {
+                    db.insert(
+                        "items",
+                        BTreeMap::from([("label".to_owned(), Value::String(format!("i{n:02}")))]),
+                        InsertOptions {
+                            identity: WriteIdentity::Session(user),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                }),
+        )
+        .unwrap();
+    };
+    // The first claims the node and interns the user: caches may change.
+    write(1);
+    let (saw, _) = fixture.done(&fixture.pool.submit(labels));
+    assert_eq!(saw.len(), 1);
+    let opened = fixture.pool.stats().opened;
+    for n in 2..12 {
+        write(n);
+        let (saw, _) = fixture.done(&fixture.pool.submit(labels));
+        assert_eq!(saw.len(), n as usize);
+    }
+    assert_eq!(fixture.pool.stats().opened, opened);
 }
