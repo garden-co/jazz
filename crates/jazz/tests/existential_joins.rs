@@ -11,9 +11,12 @@ use crate::common::duplex_transport;
 use std::collections::BTreeMap;
 
 use duplex_transport::duplex;
-use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, block_on};
+use jazz::db::{
+    Db, DbConfig, DbIdentity, DeleteOptions, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier,
+    WriteTarget, block_on,
+};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::protocol::ReadViewSpec;
+use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSpec};
 use jazz::query::{JoinCorrelation, Query, col, eq, lit, ne};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
@@ -654,6 +657,275 @@ fn a_synced_join_does_not_walk_past_a_deleted_row() {
     );
 }
 
+/// A membership of team 3 for user 1, on `server`.
+fn late_membership(server: &Db, row: RowUuid) {
+    seed(
+        server,
+        "memberships",
+        row,
+        &[
+            ("team_id", Value::Uuid(id(2, 3).0)),
+            ("member", member(1)),
+            ("kind", text("eng")),
+        ],
+    );
+}
+
+/// A team deleted after the opening supports no org, as one deleted before
+/// it does: the server stops following what only the team reached, so a
+/// membership added under it later does not reach the client. The
+/// membership the client got before the delete stays.
+///
+/// ```
+/// alice ──subscribe──► server ──org 1, team 3, membership 6──► alice
+/// server: delete team 3 ──tombstone──► alice
+/// server: insert membership 8 of team 3 ──✗── alice
+/// ```
+#[test]
+fn a_synced_join_stops_following_a_row_deleted_after_the_opening() {
+    let server = server();
+    team_three(&server);
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)]
+    );
+
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        held_with_deleted(&client, "teams"),
+        [id(2, 1), id(2, 3)],
+        "the deleted team's tombstone ships"
+    );
+    late_membership(&server, id(3, 8));
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "a membership added under the deleted team is not shipped"
+    );
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+}
+
+/// The same when the membership is added in the tick that deletes the
+/// team: the delete is judged before the rows written with it.
+#[test]
+fn a_synced_join_stops_following_a_row_deleted_with_a_new_child() {
+    let server = server();
+    team_three(&server);
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+
+    late_membership(&server, id(3, 8));
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6)],
+        "a membership added with the delete is not shipped"
+    );
+    assert_eq!(held_with_deleted(&client, "teams"), [id(2, 1), id(2, 3)]);
+}
+
+/// The org, team and membership schema with each table branched by
+/// `branch_id`.
+fn branched_schema() -> JazzSchema {
+    let branched = |name: &str| {
+        TableSchemaBuilder::new(name)
+            .column("branch_id", ColumnType::Uuid)
+            .branch_by("branch_id")
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                branched("orgs")
+                    .column("name", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                branched("teams")
+                    .fk_column("org_id", "orgs")
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                branched("memberships")
+                    .fk_column("team_id", "teams")
+                    .column("member", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .build(),
+    )
+}
+
+fn branch(byte: u8) -> BranchSelector {
+    BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
+}
+
+/// Insert `row` into `table` on branch `on`.
+fn seed_on(db: &Db, table: &str, row: RowUuid, pairs: &[(&str, Value)], on: &BranchSelector) {
+    let cells = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect::<BTreeMap<_, _>>();
+    block_on(db.insert(
+        table,
+        cells,
+        InsertOptions {
+            row_id: Some(row),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            target: ExactWriteTarget::Branch(on.clone()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+}
+
+/// A team deleted on a draft branch is still alive on main: alice, reading
+/// main, keeps getting the memberships added under it there. A delete lets
+/// go of a row's support only once no copy of it is alive.
+///
+/// ```
+/// alice ──subscribe on main──► server ──org 1, teams 1 and 3──► alice
+/// server: delete team 3 on draft (base main)
+/// server: insert membership 8 of team 3 on main ──► alice
+/// ```
+#[test]
+fn a_synced_join_keeps_following_a_row_deleted_on_another_branch() {
+    let (main, draft) = (branch(0xe1), branch(0xe2));
+    let schema = branched_schema();
+    let open_on = |node: u8, author: AuthorSubject| {
+        let config = DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        );
+        if node == 0 {
+            block_on(Db::open_history_complete(config))
+        } else {
+            block_on(Db::open(config))
+        }
+        .unwrap()
+    };
+    let server = open_on(0, AuthorSubject::SYSTEM);
+    seed_on(&server, "orgs", id(1, 1), &[("name", text("org 1"))], &main);
+    for n in [1, 3] {
+        seed_on(
+            &server,
+            "teams",
+            id(2, n),
+            &[("org_id", Value::Uuid(id(1, 1).0))],
+            &main,
+        );
+        seed_on(
+            &server,
+            "memberships",
+            id(3, n),
+            &[("team_id", Value::Uuid(id(2, n).0)), ("member", member(1))],
+            &main,
+        );
+    }
+    let client = open_on(1, user(1));
+    let (client_side, server_side) = duplex();
+    let _ = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    let view = ReadOpts::default().branch_view(main.clone(), None);
+    let memberships = client.prepare_query(&Query::from("memberships")).unwrap();
+    let held = |client: &Db| -> Vec<RowUuid> {
+        let mut ids: Vec<RowUuid> = block_on(client.all(
+            &memberships,
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                ..view.clone()
+            },
+        ))
+        .unwrap()
+        .iter()
+        .map(|row| row.row_uuid())
+        .collect();
+        ids.sort();
+        ids
+    };
+    let prepared = client.prepare_query(&orgs_with_members()).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, view.clone())).unwrap();
+    pump(&server, &client);
+    assert_eq!(held(&client), [id(3, 1), id(3, 3)]);
+
+    block_on(server.delete(
+        "teams",
+        id(2, 3),
+        DeleteOptions {
+            target: WriteTarget::BranchView {
+                head: draft,
+                base: Some(BranchViewBase::Current(main.clone())),
+            },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    pump(&server, &client);
+    seed_on(
+        &server,
+        "memberships",
+        id(3, 8),
+        &[("team_id", Value::Uuid(id(2, 3).0)), ("member", member(1))],
+        &main,
+    );
+    pump(&server, &client);
+    assert_eq!(
+        held(&client),
+        [id(3, 1), id(3, 3), id(3, 8)],
+        "team 3 is alive on main: its new membership ships"
+    );
+}
+
+/// A team deleted after the opening and then restored supports its org
+/// again: the server follows its support anew, so the membership added
+/// while it was deleted arrives, and the org stays when the team that
+/// first brought it is deleted.
+#[test]
+fn a_synced_join_follows_a_row_restored_after_a_live_delete() {
+    let server = server();
+    team_three(&server);
+    let client = connect(&server, user(1));
+    let query = orgs_with_members();
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    late_membership(&server, id(3, 8));
+    pump(&server, &client);
+
+    block_on(server.restore("teams", id(2, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6), id(3, 8)],
+        "the restored team's support ships"
+    );
+    late_membership(&server, id(3, 9));
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("memberships"), ReadTier::LocalOnly),
+        [id(3, 1), id(3, 6), id(3, 8), id(3, 9)],
+        "a membership added under the restored team ships"
+    );
+    block_on(server.delete("teams", id(2, 1), Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, &query, ReadTier::LocalOnly), [id(1, 1)]);
+    assert_eq!(ids(&client, &query, ReadTier::Remote), [id(1, 1)]);
+}
+
 /// Orgs whose teams have a lead (a person, reached by id) with a skill
 /// user 1 may read: each person's skills hold their `member`.
 fn leads_schema() -> JazzSchema {
@@ -786,6 +1058,99 @@ fn a_synced_join_follows_a_row_by_id_restored_after_the_opening() {
         ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
         [id(5, 1), id(5, 3), id(5, 8)],
         "the restored lead's skills ship"
+    );
+}
+
+/// The same when the lead is deleted after the opening: the delete lets go
+/// of its support, and the restore follows it again through its id watch.
+#[test]
+fn a_synced_join_follows_a_row_by_id_restored_after_a_live_delete() {
+    let (server, client) = leads_pair();
+    let prepared = client.prepare_query(&orgs_with_skilled_leads()).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3)]
+    );
+
+    block_on(server.delete("people", id(4, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.restore("people", id(4, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "skills",
+        id(5, 8),
+        &[
+            ("person_id", Value::Uuid(id(4, 3).0)),
+            ("member", member(1)),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3), id(5, 8)],
+        "a skill of the restored lead ships"
+    );
+}
+
+/// A lead whose team is deleted after the opening stays alive but is reached
+/// through nothing the read follows: a write to it does not bring its
+/// support back, so a skill added afterwards does not ship. Restoring
+/// the team reaches the lead again, and its support follows.
+///
+/// ```
+/// alice ──subscribe──► server ──org 1, teams 1 and 3, persons, skills──► alice
+/// server: delete team 3 ──tombstone──► alice
+/// server: rename person 3 ──► alice (she holds it)
+/// server: insert skill 8 of person 3 ──✗── alice
+/// server: restore team 3 ──skill 8──► alice
+/// ```
+#[test]
+fn a_synced_join_does_not_follow_a_row_by_id_whose_parent_was_deleted() {
+    let (server, client) = leads_pair();
+    let prepared = client.prepare_query(&orgs_with_skilled_leads()).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3)]
+    );
+
+    block_on(server.delete("teams", id(2, 3), Default::default())).unwrap();
+    pump(&server, &client);
+    block_on(server.update(
+        "people",
+        id(4, 3),
+        BTreeMap::from([("name".to_owned(), text("renamed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    pump(&server, &client);
+    seed(
+        &server,
+        "skills",
+        id(5, 8),
+        &[
+            ("person_id", Value::Uuid(id(4, 3).0)),
+            ("member", member(1)),
+        ],
+    );
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3)],
+        "a skill of the orphaned lead is not shipped"
+    );
+
+    // Team 3 restored reaches its lead again: the lead's support follows.
+    block_on(server.restore("teams", id(2, 3), None, Default::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        ids(&client, &Query::from("skills"), ReadTier::LocalOnly),
+        [id(5, 1), id(5, 3), id(5, 8)],
+        "the lead's skills ship once its team is restored"
     );
 }
 
