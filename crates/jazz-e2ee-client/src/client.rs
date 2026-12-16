@@ -2326,8 +2326,12 @@ impl E2eeClient {
         {
             return Ok(());
         }
-        self.notice_cleared_verification(&mut documents).await?;
-        for _ in 0..SAVE_ATTEMPTS {
+        // One more attempt for a save found authenticated after another
+        // runtime cleared verification: that is noticed once a session.
+        let mut attempts = SAVE_ATTEMPTS;
+        let mut attempt = 0;
+        while attempt < attempts {
+            attempt += 1;
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
             self.ensure_open()?;
@@ -2358,11 +2362,16 @@ impl E2eeClient {
                     state.revision = Some(revision);
                     state.lineage = None;
                     state.sealed = sealed;
-                    // A reset another runtime began after the check above
-                    // wrote its marker before it listed the documents to
-                    // clear, perhaps before this one existed: if the marker
-                    // changed, this document is saved again unattested.
-                    if self.notice_cleared_verification(&mut documents).await? {
+                    // An authenticated save is checked once it is stored:
+                    // if another runtime cleared verification since this
+                    // one opened (its marker changed), before this save or
+                    // while it was stored, perhaps before this document
+                    // existed to be cleared, the document is saved again
+                    // unattested.
+                    if staged.is_checked()
+                        && self.notice_cleared_verification(&mut documents).await?
+                    {
+                        attempts += 1;
                         continue;
                     }
                     let state = documents.held.get_mut(&root_id).expect("saved");
@@ -2422,13 +2431,13 @@ impl E2eeClient {
         }
     }
 
-    /// Before and after a save that would authenticate a held-key document: whether
-    /// another runtime of this device cleared the stored verification since
-    /// this one opened (its marker changed). Then this runtime stops
+    /// After a save that authenticated a held-key document: whether another
+    /// runtime of this device cleared the stored verification since this
+    /// one opened (its marker changed). Then this runtime stops
     /// authenticating too, for the rest of the session, and forgets the
     /// depths it checked, so it writes no authenticator back to a document
-    /// that runtime cleared. One read of the small marker document, only
-    /// around a save. Returns whether it noticed the clear now.
+    /// that runtime cleared. One read of the small marker document per
+    /// authenticated save. Returns whether it noticed the clear now.
     async fn notice_cleared_verification(
         &self,
         documents: &mut Documents,

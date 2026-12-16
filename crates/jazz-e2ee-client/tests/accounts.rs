@@ -1961,3 +1961,81 @@ fn a_runtime_reading_the_first_marker_of_a_reset_keeps_held_keys_unattested() {
     block_on(opener.keep(kept)).unwrap();
     assert_eq!(stored_verified_depth(&mid, &kept_root), None);
 }
+
+/// Contract: a held-key save that met other writers on its first attempts,
+/// and finds on its last that another runtime cleared verification, saves
+/// the document again unattested and holds its keys: it gets one more
+/// attempt.
+///
+/// Revert check: without that attempt, the keep fails with a conflict,
+/// its keys are not held, and the document stays authenticated
+/// (`Some(0)`).
+#[test]
+fn a_clear_noticed_on_the_last_save_attempt_gets_one_more() {
+    let account = ResettableAccount::new(0xd3);
+    let store = MemoryStore::new();
+    let conflicts = Rc::new(std::cell::Cell::new(0u32));
+    let target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, conflicts, target) = (store.clone(), conflicts.clone(), target.clone());
+        move |scope, doc, bytes, expected| {
+            let hit = target.borrow().as_deref() == Some(doc);
+            let seen = if hit { conflicts.get() } else { 99 };
+            if hit {
+                conflicts.set(seen + 1);
+            }
+            let (store, bytes) = (store.clone(), bytes.to_vec());
+            Box::pin(async move {
+                let incarnation = store.open_scope(scope).await.unwrap();
+                if seen < 2 {
+                    // Another writer saves the document first.
+                    store
+                        .save(scope, incarnation, doc, &bytes, expected)
+                        .await
+                        .unwrap();
+                } else if seen == 2 {
+                    // Another runtime's reset writes its marker before
+                    // the last attempt.
+                    let current = store
+                        .load(scope, "verification")
+                        .await
+                        .unwrap()
+                        .map(|stored| stored.revision);
+                    store
+                        .save(
+                            scope,
+                            incarnation,
+                            "verification",
+                            b"another-reset-xx",
+                            current,
+                        )
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            })
+        }
+    });
+    let second = account.open(Rc::new(hooked));
+    let (second_db, _link) = session(
+        &second,
+        &account.server,
+        account.alice,
+        &account.settings,
+        2,
+        None,
+    );
+    drive(
+        &account.server,
+        &[&second_db],
+        second.ensure_account(&second_db),
+    )
+    .unwrap();
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    *target.borrow_mut() = Some(format!("held-{root}"));
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(conflicts.get(), 4, "two conflicts, then two saves");
+    assert_eq!(stored_verified_depth(&store, &root), None);
+    assert!(second.with_held(|keys| keys.space(&root).is_some()));
+}

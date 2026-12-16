@@ -300,6 +300,12 @@ impl HeldSpace {
         self.verified_through = self.published_run();
     }
 
+    /// Whether the space is marked checked: its stored document is
+    /// authenticated.
+    pub fn is_checked(&self) -> bool {
+        self.verified_through.is_some()
+    }
+
     /// Forgets that the space was checked: its stored document is sealed
     /// without its authenticator, and its next load checks every record.
     pub fn clear_checked(&mut self) {
