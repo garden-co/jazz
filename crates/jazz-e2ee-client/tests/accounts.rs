@@ -1857,3 +1857,32 @@ fn a_runtime_opening_during_a_reset_keeps_held_keys_unattested() {
     block_on(opener.keep(kept)).unwrap();
     assert_eq!(stored_verified_depth(&before, &kept_root), None);
 }
+
+/// Contract: a runtime that opens after a reset, which an earlier session
+/// made, stores the held keys it keeps authenticated: the marker it read at
+/// open is the one it finds before it saves.
+///
+/// Revert check: without the marker read at open, every runtime of a
+/// device that was ever reset finds it changed and stores them unattested
+/// (`None`).
+#[test]
+fn a_runtime_opened_after_a_reset_keeps_held_keys_attested() {
+    let account = ResettableAccount::new(0xb3);
+    let store = MemoryStore::new();
+    let (second, second_db, _second_link) = account.second(&store);
+    assert_eq!(
+        drive(
+            &account.server,
+            &[&second_db],
+            second.reset_account(&second_db)
+        )
+        .unwrap(),
+        AccountStatus::Active
+    );
+    drop(second);
+    let reopened = account.open(Rc::new(store.clone()));
+    let kept = account.new_key(&reopened, "plans");
+    let kept_root = kept.root_id().to_owned();
+    block_on(reopened.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &kept_root), Some(0));
+}
