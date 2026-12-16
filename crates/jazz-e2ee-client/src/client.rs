@@ -175,6 +175,10 @@ struct Documents {
     chains: BTreeMap<String, ChainDocumentState>,
     /// Documents of a format this runtime does not read: never written.
     unrecognised: BTreeSet<String>,
+    /// Verification was cleared this session ([`E2eeClient::clear_verified_history`]):
+    /// held-key documents are saved without their authenticator, so the
+    /// next load checks every record again.
+    unattested: bool,
 }
 
 /// A space whose root a write stored, and its members other than this
@@ -2283,6 +2287,7 @@ impl E2eeClient {
                 None => space,
             }
         };
+        self.attest(&documents, &mut staged);
         let unchanged = |staged: &HeldSpace| {
             self.shared
                 .keys
@@ -2303,15 +2308,8 @@ impl E2eeClient {
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
             self.ensure_open()?;
+            self.attest(&documents, &mut staged);
             let state = documents.held.entry(root_id.clone()).or_default();
-            // Its keys all passed their checks here, so the document is
-            // stored authenticated: the next load checks no record again
-            // and writes nothing back.
-            staged.mark_checked();
-            #[cfg(any(test, feature = "testing"))]
-            if self.shared.member_watch.borrow().saves_unattested {
-                staged.clear_checked_for_test();
-            }
             let (bytes, sealed) = {
                 let device = self.shared.device()?;
                 Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
@@ -2338,7 +2336,13 @@ impl E2eeClient {
                     state.lineage = None;
                     state.sealed = sealed;
                     self.ensure_open()?;
-                    self.shared.keys.borrow_mut().held.hold(staged.clone())?;
+                    {
+                        let mut keys = self.shared.keys.borrow_mut();
+                        keys.held.hold(staged.clone())?;
+                        // What it holds is what was stored, checked depth
+                        // included.
+                        keys.held.set_checked_as(&staged);
+                    }
                     state.confirmed = unchanged(&staged);
                     return Ok(());
                 }
@@ -2371,6 +2375,22 @@ impl E2eeClient {
         Err(StoreError::Conflict.into())
     }
 
+    /// Marks `staged` checked through its published run before it is sealed
+    /// (every key a held space holds passed its checks on this device), so
+    /// its document is stored authenticated and the next load checks no
+    /// record again and writes nothing back; unless verification was
+    /// cleared this session.
+    fn attest(&self, documents: &Documents, staged: &mut HeldSpace) {
+        let unattested = documents.unattested;
+        #[cfg(any(test, feature = "testing"))]
+        let unattested = unattested || self.shared.member_watch.borrow().saves_unattested;
+        if unattested {
+            staged.clear_checked();
+        } else {
+            staged.mark_checked();
+        }
+    }
+
     /// Fails closed, as a save into a wiped store does, when the store no
     /// longer holds this runtime's device: another runtime wiped it, and
     /// perhaps opened a new device since. One read of the small device
@@ -2392,6 +2412,7 @@ impl E2eeClient {
     pub(crate) async fn clear_verified_history(&self) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
+        documents.unattested = true;
         self.shared.keys.borrow_mut().held.clear_verified_history();
         for state in documents.held.values_mut() {
             state.confirmed = false;

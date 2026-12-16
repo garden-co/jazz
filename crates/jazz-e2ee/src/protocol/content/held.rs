@@ -301,11 +301,8 @@ impl HeldSpace {
     }
 
     /// Forgets that the space was checked: its stored document is sealed
-    /// without its authenticator, as clients stored it before
-    /// [`Self::mark_checked`].
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "testing"))]
-    pub fn clear_checked_for_test(&mut self) {
+    /// without its authenticator, and its next load checks every record.
+    pub fn clear_checked(&mut self) {
         self.verified_through = None;
     }
 
@@ -561,6 +558,18 @@ impl HeldKeys {
 
     pub fn spaces(&self) -> &[HeldSpace] {
         &self.spaces
+    }
+
+    /// Sets the checked depth of the held space of `stored`'s root to
+    /// `stored`'s, after `stored` was saved as it is.
+    pub fn set_checked_as(&mut self, stored: &HeldSpace) {
+        if let Some(space) = self
+            .spaces
+            .iter_mut()
+            .find(|space| space.root.id == stored.root.id)
+        {
+            space.verified_through = stored.verified_through;
+        }
     }
 
     /// Discards reopen verification after an account lifecycle change.
