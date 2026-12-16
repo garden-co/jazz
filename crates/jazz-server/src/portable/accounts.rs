@@ -675,6 +675,22 @@ pub struct AccountResponse {
     pub account: Uuid,
     pub identity: Principal,
     pub generation: u64,
+    /// `found-local-first` only: the core's `classicalKeys` stage, so a
+    /// backend that keeps admissions learns it without another call.
+    #[serde(
+        default,
+        rename = "classicalKeys",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub classical_keys: Option<device_account_keys::ClassicalKeys>,
+    /// `found-local-first` only: under `refuse`, whether a device account
+    /// that never published a composite key remains, when known.
+    #[serde(
+        default,
+        rename = "unpublishedRemain",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unpublished_remain: Option<bool>,
 }
 
 impl AccountResponse {
@@ -683,7 +699,16 @@ impl AccountResponse {
             account: assignment.account.0,
             identity,
             generation: assignment.generation,
+            classical_keys: None,
+            unpublished_remain: None,
         }
+    }
+
+    /// With the stage a backend keeping admissions decides by.
+    pub fn with_stage(mut self, stage: device_account_keys::StageSummary) -> Self {
+        self.classical_keys = Some(stage.classical_keys);
+        self.unpublished_remain = stage.unpublished_remain;
+        self
     }
 }
 
@@ -1120,10 +1145,10 @@ pub async fn found_device_account(
     )
     .await
     .map_err(registry_failure)?;
-    Ok(AccountResponse::new(
-        request.identity,
-        assignment_of(result),
-    ))
+    let stage = device_account_keys::stage_summary(storage)
+        .await
+        .map_err(registry_failure)?;
+    Ok(AccountResponse::new(request.identity, assignment_of(result)).with_stage(stage))
 }
 
 /// `link`: the app's backend vouches for both identities: link `to` to the

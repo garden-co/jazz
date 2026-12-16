@@ -410,6 +410,22 @@ export interface CreateJazzOptions {
    */
   streamAuthReuseSeconds?: number;
   /**
+   * How long a device account's admission by the core is reused for its
+   * later plain requests (`sessionFor`), in
+   * seconds. Each request's proof is still checked here; only the core's
+   * answer to "is this key still allowed, and whose account does it open"
+   * is reused, so a device's page doesn't wake the core on every request.
+   * A key the core starts refusing (a link retired it, or a stricter
+   * `deviceAccounts.classicalKeys`) is let in here for at most this long.
+   *
+   * Defaults to `sessionTtlSeconds` (an hour), as a signed-in user's
+   * account is kept, or to 0 (ask the core every time) when that could
+   * matter: with `guestKeyAfterLink: "revoke"`, for Ed25519 proofs under
+   * `"unpublished-only"` or `"refuse"`, or when the core can't confirm that
+   * reuse is allowed by its stage. Set it to override either way.
+   */
+  deviceAccountReuseSeconds?: number;
+  /**
    * Removed. Sessions no longer re-check `authenticate` from a timer: each
    * lasts until the `expiresAt` `authenticate` returns, then its client
    * connects again and `authenticate` decides on that new request. To end a
@@ -1354,11 +1370,13 @@ function jazzSettings(options: CreateJazzOptions): JazzSettings {
     throw new Error(
       "createJazz: recheckSeconds was removed. A sync session now lasts until the expiresAt your authenticate returns, and then authenticates again on its client's new connection; to end a user's sessions at once, call jazz.revokeUser(userId).",
     );
-  const reuse = options.streamAuthReuseSeconds;
-  if (reuse !== undefined && !(typeof reuse === "number" && reuse >= 0 && Number.isFinite(reuse)))
-    throw new Error(
-      `createJazz: streamAuthReuseSeconds must be a number of seconds, 0 or more; got ${JSON.stringify(reuse)}`,
-    );
+  for (const name of ["streamAuthReuseSeconds", "deviceAccountReuseSeconds"] as const) {
+    const reuse = options[name];
+    if (reuse !== undefined && !(typeof reuse === "number" && reuse >= 0 && Number.isFinite(reuse)))
+      throw new Error(
+        `createJazz: ${name} must be a number of seconds, 0 or more; got ${JSON.stringify(reuse)}`,
+      );
+  }
   const basePath = (options.basePath ?? DEFAULT_BASE_PATH).replace(/\/+$/, "");
   const publicUrls = [options.publicUrl ?? []].flat().map((value) => {
     try {
@@ -1494,6 +1512,12 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     }
   }
 
+  /** Kept device-key admissions, by key (see `deviceAccountReuseMs`). */
+  const deviceAccounts = new Map<string, { account: string; until: number }>();
+  let classicalKeysSeen: ClassicalKeys | undefined;
+  let allDeviceKeysPublished = false;
+  let admissionEpoch = 0;
+
   try {
     await sendDeviceAccountSettings(options);
     await sendEncryptionSettings(options);
@@ -1529,6 +1553,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       // Compiled once, for the options that brought them.
       await compiledApp(next, options);
     }
+    clearDeviceAdmissions();
     options = next;
     ({ basePath, publicUrls, allowedOrigins } = settings);
     backendClients = backendClientVerifier(next.backendClients ?? []);
@@ -1666,10 +1691,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   }
 
   /** One admin account request to the core: this backend vouches for the identities. */
-  async function adminAccounts(operation: string, body: unknown): Promise<{ account: string }> {
-    const parsed = (await adminAccountsCall(operation, body)) as {
-      account: unknown;
-    };
+  async function adminAccounts(
+    operation: string,
+    body: unknown,
+  ): Promise<{ account: string; classicalKeys?: unknown; unpublishedRemain?: unknown }> {
+    const parsed = (await adminAccountsCall(operation, body)) as { account: unknown };
     return { ...parsed, account: String(parsed.account) };
   }
 
@@ -1763,6 +1789,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         `createJazz: sending deviceAccounts.classicalKeys to the core failed (${answer.status}): ${text}`,
       );
     }
+    // A new stage: kept admissions and counts are read again.
+    clearDeviceAdmissions();
     return (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys;
   }
 
@@ -2476,6 +2504,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     // The guest's account follows from its key and the namespace it was
     // founded in: this app's id, or one of this endpoint's URLs for an
     // app-less client. Any other namespace is another app's guest.
+    // Whatever this link does, the key's admission is asked again.
+    forgetDeviceAccount(guest.subject);
     const founding = linkAudience(request, body.audience);
     if (!founding) return new Response("invalid_local_first_proof", { status: 401 });
     const account = localFirstAccountId(founding.endpoint ?? appId, guest.subject);
@@ -2569,6 +2599,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         return new Response("guest_key_revoke_failed", { status: 500 });
       }
     }
+    forgetDeviceAccount(guest.subject);
     const expiresAt = reportedExpiry(user.expiresAt);
     return Response.json(
       {
@@ -3737,6 +3768,53 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     return device && deviceAccountSession(device, appId, device.audience);
   }
 
+  // The core's admission of a device key (`found-local-first`), reused for
+  // a while: a device's page sends many plain requests, and each would
+  // otherwise wake the core. Only admissions are kept, never a refusal, and
+  // each request's proof is still verified here. What a kept admission can
+  // miss is the core starting to refuse the key meanwhile: a link retiring
+  // it, or a stricter `classicalKeys`. So reuse is off by default where
+  // either can happen (see `deviceAccountReuseMs`), and a link or a
+  // post-quantum refusal on this backend forgets what it kept at once.
+  const DEVICE_ACCOUNT_CACHE_LIMIT = 10_000;
+  const deviceAccountKey = (subject: string, endpoint: string | undefined, mechanism: string) =>
+    JSON.stringify([subject, endpoint ?? null, mechanism]);
+  function forgetDeviceAccount(subject: string) {
+    admissionEpoch += 1;
+    for (const key of deviceAccounts.keys()) {
+      if ((JSON.parse(key) as [string])[0] === subject) deviceAccounts.delete(key);
+    }
+  }
+
+  function clearDeviceAdmissions() {
+    admissionEpoch += 1;
+    deviceAccounts.clear();
+    classicalKeysSeen = undefined;
+    allDeviceKeysPublished = false;
+  }
+
+  function noteStage(answer: { classicalKeys?: unknown; unpublishedRemain?: unknown }) {
+    const stage = CLASSICAL_KEYS_VALUES.includes(answer.classicalKeys)
+      ? (answer.classicalKeys as ClassicalKeys)
+      : undefined;
+    const allPublished = answer.unpublishedRemain === false;
+    if (stage !== classicalKeysSeen || allPublished !== allDeviceKeysPublished) {
+      clearDeviceAdmissions();
+      classicalKeysSeen = stage;
+      allDeviceKeysPublished = allPublished;
+    }
+  }
+
+  function deviceAccountReuseMs(mechanism: ProofMechanism): number {
+    if (options.deviceAccountReuseSeconds !== undefined) {
+      return options.deviceAccountReuseSeconds * 1000;
+    }
+    if (options.guestKeyAfterLink === "revoke" || classicalKeysSeen === undefined) return 0;
+    if (classicalKeysSeen !== "accept" && mechanism === "ed25519") return 0;
+    if (classicalKeysSeen === "refuse" && !allDeviceKeysPublished) return 0;
+    return (options.sessionTtlSeconds ?? 3600) * 1000;
+  }
+
   /**
    * The device account a plain request proves it is, for a request
    * `authenticate` let in as one: its local-first token as `Authorization:
@@ -3767,33 +3845,66 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     }
     const { subject } = audience;
     const verifiedFor = audience.endpoint ?? appId;
-    let account: string;
+    // The proof was verified above (signature, expiry, audience) on this
+    // request, as always; only the core's admission is reused.
+    const key = deviceAccountKey(subject, audience.endpoint, audience.mechanism);
+    const admitted =
+      deviceAccountReuseMs(audience.mechanism) > 0 ? deviceAccounts.get(key) : undefined;
+    if (admitted && admitted.until > Date.now()) {
+      return {
+        token,
+        subject,
+        account: admitted.account,
+        audience: verifiedFor,
+        mechanism: audience.mechanism,
+        publishedKey: audience.publishedKey,
+      };
+    }
+    deviceAccounts.delete(key);
+    const epoch = admissionEpoch;
+    let answer: Awaited<ReturnType<typeof adminAccounts>>;
     try {
-      ({ account } = await adminAccounts("found-local-first", {
+      answer = await adminAccounts("found-local-first", {
         identity: { issuer: LOCAL_FIRST_JWT_ISSUER, subject },
         ...mechanismField(audience.mechanism),
         ...(audience.endpoint !== undefined ? { audience: audience.endpoint } : {}),
-      }));
+      });
     } catch (error) {
       const { status, code } = error as { status?: number; code?: string };
       if (code === LOCAL_FIRST_AUTH_DISABLED) {
+        clearDeviceAdmissions();
         warnGuestsOffOnCore();
         throw error;
       }
       // The core refuses this key: a link retired it (`guestKeyAfterLink`).
       if (status === 403 && code === IDENTITY_NOT_AUTHORIZED) {
+        forgetDeviceAccount(subject);
         throw new RequestAuthenticationError("the request's device account key was revoked", {
           code: "device_account_revoked",
         });
       }
-      // `deviceAccounts.classicalKeys` refuses this proof's mechanism.
+      // `deviceAccounts.classicalKeys` refuses this proof's mechanism: the
+      // stage may have been raised, so what was kept is read again.
       if (status === 426) {
+        clearDeviceAdmissions();
         throw new RequestAuthenticationError(
           "the app requires post-quantum sign-in for this device account: the client must update",
           { code: POST_QUANTUM_REQUIRED },
         );
       }
       throw error;
+    }
+    const { account } = answer;
+    // Settings changes and revocations can invalidate an in-flight admission.
+    if (epoch === admissionEpoch) {
+      noteStage(answer);
+      const reuseMs = deviceAccountReuseMs(audience.mechanism);
+      if (reuseMs > 0) {
+        if (deviceAccounts.size >= DEVICE_ACCOUNT_CACHE_LIMIT) {
+          deviceAccounts.delete(deviceAccounts.keys().next().value!);
+        }
+        deviceAccounts.set(key, { account, until: Date.now() + reuseMs });
+      }
     }
     return {
       token,
