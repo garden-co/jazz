@@ -1729,7 +1729,23 @@ impl E2eeClient {
                 })
             })
             .collect::<Result<Vec<_>, ClientError>>()?;
-        Ok(self.background_steps(db, &steps).await)
+        let progress = std::cell::RefCell::new(crate::spaces::BatchProgress::new(steps.len()));
+        self.background_steps(db, &steps, &progress).await;
+        Ok(progress.into_inner().outcomes)
+    }
+
+    /// Every pass over `space` waits forever from now on, once it begins,
+    /// in a batch of the background pass or on its own (`None`: none
+    /// does).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn stall_passes_of_for_test(
+        &self,
+        space: Option<&jazz::e2ee::SpaceAddress>,
+    ) -> Result<(), ClientError> {
+        self.shared.member_watch.borrow_mut().stall_passes_of =
+            space.map(crate::spaces::protocol_address).transpose()?;
+        Ok(())
     }
 
     /// Every pass over `space` fails from now on, in a batch of the

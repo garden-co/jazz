@@ -991,6 +991,10 @@ pub(crate) struct MemberWatch {
     /// Every pass over this space fails, in a batch or on its own.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes_of: Option<SpaceAddress>,
+    /// Tests: every pass over this space waits forever once it begins, in
+    /// a batch or on its own.
+    #[cfg(any(test, feature = "testing"))]
+    pub stall_passes_of: Option<SpaceAddress>,
     /// Tests: a delivery pass waits after its last read, before it settles
     /// the queue, while this is set.
     #[cfg(any(test, feature = "testing"))]

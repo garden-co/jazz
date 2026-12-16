@@ -2441,12 +2441,14 @@ async fn main_loop(this: Rc<Encryption>) {
                 {
                     // The due spaces that run together: their passes share
                     // one transaction's account reads (protocol §3.4).
-                    let batchable = client.batchable(&first.space);
+                    // A space that once stalled runs alone.
+                    let batchable = !first.alone && client.batchable(&first.space);
                     let mut batch = vec![first];
                     while batchable
                         && batch.len() < crate::spaces::BACKGROUND_BATCH
-                        && let Some(next) =
-                            queue.next_due_where(now, |step| client.batchable(&step.space))
+                        && let Some(next) = queue.next_due_where(now, |step| {
+                            !step.alone && client.batchable(&step.space)
+                        })
                     {
                         batch.push(next);
                     }
@@ -2461,21 +2463,39 @@ async fn main_loop(this: Rc<Encryption>) {
                     // A step that outlasts its bound has failed. The bound
                     // counts the time the step runs, over all its runs:
                     // being stopped and put back does not renew it, and
-                    // waiting put back does not use it up.
+                    // waiting put back does not use it up. In a batch,
+                    // each space's bound counts its own time only: the
+                    // space that stalls is the one that fails, and the
+                    // others go on.
                     let notices = this.notices.get();
                     let started = now;
                     let share_ends = starved.then(|| started + BACKGROUND_SHARE);
-                    let ran = batch.iter().map(|step| step.ran).max().unwrap_or_default();
-                    let limit = started + BACKGROUND_STEP_LIMIT.saturating_sub(ran);
+                    let progress =
+                        std::cell::RefCell::new(crate::spaces::BatchProgress::new(batch.len()));
                     let outcome = {
                         let queue = &*queue;
+                        let batch = &batch;
+                        let progress = &progress;
                         let spaces: Vec<_> = batch.iter().map(|step| step.space.clone()).collect();
-                        let mut running = Box::pin(client.background_steps(&db, &spaces));
+                        let mut running = Box::pin(client.background_steps(&db, &spaces, progress));
                         std::future::poll_fn(|context| {
-                            if let Poll::Ready(outcomes) = running.as_mut().poll(context) {
-                                return Poll::Ready(StepOutcome::Done(outcomes));
+                            if running.as_mut().poll(context).is_ready() {
+                                return Poll::Ready(StepOutcome::Done);
                             }
                             let now = client.shared.now();
+                            // The running step's bound: what is left of
+                            // its time.
+                            let limit = {
+                                let progress = progress.borrow();
+                                progress.running().map_or(
+                                    started + BACKGROUND_STEP_LIMIT,
+                                    |(at, since)| {
+                                        since
+                                            + BACKGROUND_STEP_LIMIT
+                                                .saturating_sub(batch[at].ran + progress.ran[at])
+                                    },
+                                )
+                            };
                             let sharing = share_ends.is_some_and(|ends| now < ends);
                             // Background work never pre-empts background
                             // work: a stalled step ends at its bound.
@@ -2513,28 +2533,45 @@ async fn main_loop(this: Rc<Encryption>) {
                         .await
                     };
                     let ended = client.shared.now();
-                    for step in &mut batch {
-                        step.ran += ended.saturating_duration_since(started);
+                    let mut progress = progress.into_inner();
+                    // The step the batch was at when it stopped.
+                    let stopped = progress.running().map(|(at, _)| at);
+                    progress.stop(ended);
+                    for (step, ran) in batch.iter_mut().zip(&progress.ran) {
+                        step.ran += *ran;
                     }
                     // A step that ended, or was given its share, is
                     // progress: reads come first again for the next wait.
                     if share_ends.is_some() || !matches!(outcome, StepOutcome::Interrupted) {
                         queue.progressed(ended);
                     }
+                    // Steps that ended are settled, whatever stopped the
+                    // batch after them.
+                    let mut left = Vec::new();
+                    for (at, (step, outcome)) in
+                        batch.into_iter().zip(progress.outcomes).enumerate()
+                    {
+                        match outcome {
+                            Some(outcome) => settle_background_step(&client, queue, step, outcome),
+                            None => left.push((at, step)),
+                        }
+                    }
                     match outcome {
-                        StepOutcome::Done(outcomes) => {
-                            for (step, outcome) in batch.into_iter().zip(outcomes) {
-                                match outcome {
-                                    Some(outcome) => {
-                                        settle_background_step(&client, queue, step, outcome);
-                                    }
-                                    // Not run: the batch ended before it.
-                                    None => queue.put_back(step),
-                                }
+                        // Not run: the batch ended before them.
+                        StepOutcome::Done => {
+                            for (_, step) in left {
+                                queue.put_back(step);
                             }
                         }
+                        // Only the step that ran past its bound failed,
+                        // and runs alone from now on; the batch's other
+                        // steps are put back, due at once.
                         StepOutcome::TimedOut => {
-                            for mut step in batch {
+                            for (at, mut step) in left {
+                                if Some(at) != stopped {
+                                    queue.put_back(step);
+                                    continue;
+                                }
                                 let error = ClientError::Database(jazz::db::Error::new(
                                     ErrorCode::NotObserved,
                                     "the background pass over this space ran past its 15 s bound",
@@ -2544,14 +2581,17 @@ async fn main_loop(this: Rc<Encryption>) {
                                     client.tell_delivery_failed(&step.space.space, &error);
                                     step.told = Some(reason);
                                 }
+                                step.alone = true;
                                 queue.failed(step, client.shared.now(), true);
                             }
                         }
                         // Behind the others, its first space last: a batch
                         // stopped again and again holds none of them back.
                         StepOutcome::Interrupted => {
-                            batch.rotate_left(1);
-                            for step in batch {
+                            if !left.is_empty() {
+                                left.rotate_left(1);
+                            }
+                            for (_, step) in left {
                                 queue.put_back(step);
                             }
                         }
@@ -2692,8 +2732,8 @@ const BACKGROUND_SHARE: Duration = Duration::from_secs(2);
 /// How a background step's run ended.
 enum StepOutcome {
     /// It ran to its end: for each of its spaces, whether it served the
-    /// space, or its error; `None` for a space it did not run.
-    Done(Vec<Option<Result<bool, ClientError>>>),
+    /// space, or its error, in its progress; none for a space it did not run.
+    Done,
     /// Stopped for a read, the app's work or a connection notice: put back.
     Interrupted,
     TimedOut,
@@ -2770,6 +2810,9 @@ struct BackgroundStep {
     /// How long it ran, over its runs since it last failed: it fails
     /// once that reaches [`BACKGROUND_STEP_LIMIT`].
     ran: Duration,
+    /// It ran past its bound: it runs alone, so that a space that stalls
+    /// holds no batch back again.
+    alone: bool,
 }
 
 impl BackgroundQueue {
@@ -2786,6 +2829,7 @@ impl BackgroundQueue {
                     told: None,
                     ran: Duration::ZERO,
                     lacking: None,
+                    alone: false,
                 })
                 .collect(),
             progress_at: now,
@@ -2876,6 +2920,7 @@ impl BackgroundQueue {
                 told: None,
                 ran: Duration::ZERO,
                 lacking: None,
+                alone: false,
             };
             self.failed(step, now, online);
         }
@@ -2931,6 +2976,7 @@ impl BackgroundQueue {
                 told: None,
                 ran: Duration::ZERO,
                 lacking: None,
+                alone: false,
             },
         };
         self.partial(step, lacking, now, online);

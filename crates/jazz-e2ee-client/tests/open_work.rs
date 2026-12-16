@@ -4418,3 +4418,82 @@ fn offline_every_space_of_a_batch_fails_with_the_offline_reason() {
         session.close();
     });
 }
+
+/// Bob's background pass over three spaces carol was added to, the space
+/// at `stalled` stalling in every pass, on the held clock: rounds that
+/// pass each space's bound and back-off. What carol got, per space, and
+/// the `delivery-failed` reasons told, per space.
+fn serve_with_one_space_stalled(stalled: usize) -> (Vec<usize>, Vec<Vec<String>>) {
+    {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let adder = alice.open_quiet(&server);
+        for space in &spaces {
+            adder.add_member(&server, *space, &carol.id());
+        }
+        adder.close();
+
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        let heard = observe_reports(&session.client);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session
+            .client
+            .stall_passes_of_for_test(Some(&addresses[stalled]))
+            .unwrap();
+        session.turn(&server, 200);
+        for _ in 0..6 {
+            for wait in [16, 70] {
+                session
+                    .client
+                    .advance_settle_clock(std::time::Duration::from_secs(wait));
+                session.turn(&server, 200);
+            }
+        }
+        let served = spaces
+            .iter()
+            .map(|space| deliveries_to(&server, *space, &carol.id()))
+            .collect();
+        let told = addresses
+            .iter()
+            .map(|address| delivery_failures(&heard, address))
+            .collect();
+        session.close();
+        (served, told)
+    }
+}
+
+/// Contract: a space whose pass stalls in a batch of the background pass
+/// fails alone at its bound: every other space of the batch is served,
+/// and only the stalled one is told `delivery-failed`.
+///
+/// Revert check: charging the batch's time to every step and failing the
+/// whole batch at the bound (`b5a0afa4dc`) serves carol nothing in the
+/// spaces batched with the stalled one (`[0, 0, 0]`, `[1, 0, 0]`) and tells
+/// each of them `delivery-failed`.
+#[test]
+fn a_space_stalling_in_a_batch_fails_alone_and_the_others_are_served() {
+    within(|| {
+        for stalled in [0, 1] {
+            let (served, told) = serve_with_one_space_stalled(stalled);
+            let mut expected = vec![1, 1, 1];
+            expected[stalled] = 0;
+            assert_eq!(served, expected, "space {stalled} stalled");
+            for (at, reasons) in told.iter().enumerate() {
+                if at == stalled {
+                    assert!(
+                        reasons.iter().any(|reason| reason.contains("15 s bound")),
+                        "space {stalled} stalled: {told:?}"
+                    );
+                } else {
+                    assert!(reasons.is_empty(), "space {stalled} stalled: {told:?}");
+                }
+            }
+        }
+    });
+}
