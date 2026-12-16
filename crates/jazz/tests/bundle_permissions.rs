@@ -1343,3 +1343,82 @@ fn a_one_shot_read_whose_claim_changed_reads_exactly_the_new_claims_rows() {
     assert_eq!(rows, by_team("blue"));
     assert_eq!(shipped, 0, "and with that claim kept, it resumes");
 }
+
+/// What a client of `server` with `claims`, as `author` and pinned to
+/// `bundle`, reads on its first one-shot read of every user.
+fn fresh_read(
+    server: &Db,
+    author: AuthorSubject,
+    claims: Option<BTreeMap<String, Value>>,
+    bundle: BundleId,
+) -> Vec<RowUuid> {
+    let db = client(9, author);
+    let (client_side, server_side, _) = counting_pipe();
+    let _upstream = block_on(db.connect_upstream(client_side));
+    server
+        .accept_pinned_subscriber(server_side, author, claims, Some(bundle))
+        .unwrap();
+    pump(server, &[&db]);
+    read_once(server, &db)
+}
+
+/// An authority whose users are named by `names`, row `n + 1` each, and
+/// written by `writers[n]`.
+fn server_with_named_users(names: &[&str], writers: &[AuthorSubject]) -> Db {
+    let server = block_on(Db::open(config(0, AuthorSubject::SYSTEM, PolicyExpr::True))).unwrap();
+    jazz::db::block_on(server.set_authority()).unwrap();
+    for (n, name) in names.iter().enumerate() {
+        jazz::db::block_on(server.insert(
+            "users",
+            BTreeMap::from([("name".to_owned(), Value::String((*name).to_owned()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(RowUuid::from_bytes([n as u8 + 1; 16])),
+                identity: jazz::db::WriteIdentity::Attribution(writers[n]),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    server
+}
+
+/// The rows `n + 1` for each `n` that `keep` picks.
+fn rows_where(count: usize, keep: impl Fn(usize) -> bool) -> Vec<RowUuid> {
+    (0..count)
+        .filter(|n| keep(*n))
+        .map(|n| RowUuid::from_bytes([n as u8 + 1; 16]))
+        .collect()
+}
+
+/// The same store reconnected as another identity, with the same claims
+/// and under the same bundle, opens fresh: under a policy on who wrote a
+/// row, it reads exactly the new identity's rows, and the old one's leave
+/// the replica.
+///
+/// ```text
+/// users by alice ×2, by bob ×3; policy "$createdBy.account = session.user"
+/// store reads once as alice {}: alice's 2
+/// ──► reconnects as bob {} (same bundle): bob's 3 ship, alice's 2 leave
+/// ```
+#[test]
+fn a_one_shot_read_as_another_identity_opens_fresh() {
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let bob = AuthorSubject::for_test_bytes([0x66; 16]);
+    let writers = [alice, bob, alice, bob, bob];
+    let server = server_with_named_users(&["a", "b", "c", "d", "e"], &writers);
+    let own = block_on(
+        server.publish_bundle(&users(common::session_eq("$createdBy.account", &["user"]))),
+    )
+    .unwrap();
+    let by = |who: AuthorSubject| rows_where(writers.len(), |n| writers[n] == who);
+    let (db, upstream, opened) = read_once_pinned(&server, alice, Some(BTreeMap::new()), own);
+    assert_eq!(opened, 2);
+
+    let (shipped, rows, _upstream) =
+        reconnect_and_read_once(&server, &db, bob, Some(BTreeMap::new()), own, &upstream);
+    assert_eq!(rows, by(bob), "exactly the new identity's rows");
+    assert_eq!(shipped, 3, "another identity opens fresh");
+    let mut held = local(&db);
+    held.sort();
+    assert_eq!(held, by(bob), "the old identity's rows leave the replica");
+}
