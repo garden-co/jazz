@@ -863,12 +863,13 @@ impl E2eeClient {
             }
         }
         let probe = successor_probe(address, version.epoch())?;
-        Ok(db
-            .tx_ref(tx)
-            .ledger_read(&db.prepare_query(&probe)?)
-            .await?
-            .rows
-            .is_empty())
+        let probe = db.prepare_query(&probe)?;
+        let read = if self.shared.authority_reads.borrow().contains(&tx) {
+            db.tx_ref(tx).ledger_read_from_authority(&probe).await?
+        } else {
+            db.tx_ref(tx).ledger_read(&probe).await?
+        };
+        Ok(read.rows.is_empty())
     }
 
     /// Authenticate the chain using the normal acquisition read. The mark

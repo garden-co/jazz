@@ -319,6 +319,27 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
+/// Marks a serializable transaction's ledger reads as ones only the
+/// authority answers (see `Shared::authority_reads`), until dropped.
+pub(crate) struct AuthorityReads<'a>(&'a crate::state::Shared, OpenTransactionId);
+
+impl<'a> AuthorityReads<'a> {
+    /// Marks `tx` once the host has told the link's state; a host that
+    /// never says could not end the wait (see `KeyState::link_reported`).
+    pub(crate) fn new(shared: &'a crate::state::Shared, tx: OpenTransactionId) -> Self {
+        if shared.keys.borrow().link_reported {
+            shared.authority_reads.borrow_mut().insert(tx);
+        }
+        Self(shared, tx)
+    }
+}
+
+impl Drop for AuthorityReads<'_> {
+    fn drop(&mut self) {
+        self.0.authority_reads.borrow_mut().remove(&self.1);
+    }
+}
+
 fn by_account(table: &str, account: &Value) -> Query {
     Query::from(table).filter(eq(col("accountId"), lit(account.clone())))
 }
@@ -333,7 +354,13 @@ impl E2eeClient {
         skipped: &Cell<usize>,
         query: Query,
     ) -> Result<(Vec<Accepted<R>>, u64), ClientError> {
-        let read = db.tx_ref(tx).ledger_read_query(&query).await?;
+        let read = if self.shared.authority_reads.borrow().contains(&tx) {
+            db.tx_ref(tx)
+                .ledger_read_query_from_authority(&query)
+                .await?
+        } else {
+            db.tx_ref(tx).ledger_read_query(&query).await?
+        };
         #[cfg(any(test, feature = "testing"))]
         if R::TABLE == rows::SPACE_DELIVERIES {
             let bounded = query.filters.iter().any(|filter| matches!(filter,

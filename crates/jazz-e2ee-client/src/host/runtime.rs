@@ -734,6 +734,16 @@ impl Encryption {
         (self.wake)();
     }
 
+    /// The host's link is live for the first time, and the host told
+    /// nothing before: the runtime took the connection for up already, so
+    /// this is no notice ([`Self::set_online`]) and starts nothing. It only
+    /// records that the host reports the link from here, so the delivery
+    /// pass's reads wait for the server and its offline notice ends them
+    /// (see [`E2eeClient::note_link_reported`]).
+    pub fn note_link_live(&self) {
+        self.client.note_link_reported();
+    }
+
     /// The connection to the server went away (`false`) or came back
     /// (`true`): offline, equality queries match every row of a space; back
     /// online, the loop verifies the account and runs the delivery pass.
