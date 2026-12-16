@@ -2106,7 +2106,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// no file: chunks live in the store itself.
     pub async fn open_storage(config: DbConfig, storage: Storage<Driver>) -> Result<Self, Error> {
         let chunk_reader = storage.shared_reader();
-        Self::open_on(config, storage, chunk_reader, false).await
+        Self::open_on(config, storage, chunk_reader, false, None).await
     }
 
     /// Open on a file [`crate::host::StoreFile::open`] admitted, whose host
@@ -2116,7 +2116,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         file: crate::host::StoreFile<Driver>,
     ) -> Result<Self, Error> {
         let chunk_reader = file.chunk_reader()?;
-        Self::open_on(config, file.conn, chunk_reader, file.open_reader.is_some()).await
+        Self::open_on(
+            config,
+            file.conn,
+            chunk_reader,
+            file.open_reader.is_some(),
+            file.authority_namespace,
+        )
+        .await
     }
 
     /// Initialize the real store and publish its first catalogue atomically.
@@ -2145,6 +2152,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
             let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            db.provision_namespace(file.authority_namespace).await?;
             db.apply_catalogue_checked(change, kept, check).await?;
             Ok(db)
         })
@@ -2162,16 +2170,37 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         f(&conn).await
     }
 
+    async fn provision_namespace(&self, namespace: Option<uuid::Uuid>) -> Result<(), Error> {
+        if let Some(namespace) = namespace {
+            let inner = self.inner.without_overlay();
+            // Before set_authority, namespace() only reads and cannot mint.
+            match inner.namespace().await? {
+                Some(stored) if stored != *namespace.as_bytes() => {
+                    return Err(Error::new(
+                        ErrorCode::AuthorityChanged,
+                        "configured authority namespace differs from the stored namespace",
+                    ));
+                }
+                Some(_) => {}
+                None => inner.persist_namespace(*namespace.as_bytes()).await?,
+            }
+        }
+        Ok(())
+    }
+
     async fn open_on(
         config: DbConfig,
         conn: crate::storage::Storage<Driver>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
+        namespace: Option<uuid::Uuid>,
     ) -> Result<Self, Error> {
         let conn = Rc::new(conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await
+            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            db.provision_namespace(namespace).await?;
+            Ok(db)
         })
         .await
     }
