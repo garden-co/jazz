@@ -4602,3 +4602,56 @@ fn a_batch_that_never_begins_fails_its_first_space_at_its_bound() {
         session.close();
     });
 }
+
+/// Contract: a space that ran past its bound in a batch runs alone from
+/// then on: it never joins a batch again, even when other spaces are due
+/// with it.
+///
+/// Revert check: without the step marked to run alone, the stalled space
+/// is batched again with the failing one once both are due.
+#[test]
+fn a_space_that_stalled_never_joins_a_batch_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_carol, session, _spaces, addresses) = bob_owing_carol_three(&server, dir.path());
+        let heard = observe_reports(&session.client);
+        session
+            .client
+            .stall_passes_of_for_test(Some(&addresses[0]))
+            .unwrap();
+        // Due again and again, with its back-off: a step to batch with.
+        session
+            .client
+            .fail_passes_of_for_test(Some(&addresses[1]))
+            .unwrap();
+        session.turn(&server, 200);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(16));
+        session.turn(&server, 200);
+        assert!(
+            delivery_failures(&heard, &addresses[0])
+                .iter()
+                .any(|reason| reason.contains("15 s bound")),
+            "the stalled space failed at its bound"
+        );
+        session.client.take_batched_for_test();
+        let mut work = Vec::new();
+        for _ in 0..4 {
+            for wait in [16, 70] {
+                session
+                    .client
+                    .advance_settle_clock(std::time::Duration::from_secs(wait));
+                work.extend(session.turn(&server, 200));
+            }
+        }
+        assert!(
+            work.contains(&("background", addresses[0].clone())),
+            "the stalled space runs again: {work:?}"
+        );
+        let batched = session.client.take_batched_for_test();
+        assert!(!batched.contains(&addresses[0]), "batched: {batched:?}");
+        session.close();
+    });
+}
