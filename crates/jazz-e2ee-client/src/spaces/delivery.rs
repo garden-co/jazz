@@ -604,6 +604,10 @@ impl E2eeClient {
             // started offline does, to be tried again online.
             let outcome = self
                 .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    // What the pass finds lacking is the authority's to
+                    // say: offline, it fails rather than answer from the
+                    // replica (see `Shared::authority_reads`).
+                    let _authority = crate::account::AuthorityReads::new(&self.shared, tx);
                     self.deliver_step(db, tx, space, &mut previous, resume, None)
                         .await
                 }))
@@ -667,6 +671,10 @@ impl E2eeClient {
         for _ in 0..self.max_batches() {
             let outcome = self
                 .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    // What the pass finds lacking is the authority's to
+                    // say: offline, it fails rather than answer from the
+                    // replica (see `Shared::authority_reads`).
+                    let _authority = crate::account::AuthorityReads::new(&self.shared, tx);
                     self.deliver_step(db, tx, space, &mut previous, false, Some(&mut targets))
                         .await
                 }))
