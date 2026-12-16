@@ -258,6 +258,29 @@ Lower it once, on purpose, with `jazz.deviceAccounts.setClassicalKeys("accept")`
 `{"classicalKeys":"accept","allowLowering":true}` to the core's
 `/apps/<appId>/admin/accounts/device-account-settings` with its admin secret.
 
+The first sign-in decides even when it comes from a client on an older release, which then can't
+sign in again. This also applies to an existing app that has users but no device accounts yet
+(only your own auth): its first device-account sign-in decides as a new app's does. So if clients
+on older releases can reach a new app or environment (a cached tab, an installed build), set
+`"accept"` for `deviceAccounts.classicalKeys`, and for `encryption.classicalKeys` if the app
+encrypts, from the start. With `remote()`, `vercel()` or Durable Objects, the setting arrives when
+your backend starts, so deploy the backend before clients can reach the new core. With `sqlite()` or
+`memory()` the core stores it when it opens.
+
+A user who signed in first from an older release and has since updated can't publish their key
+either: the app answers `post_quantum_required` and the client reports
+`DeviceAccountUpdateRequiredError`. To let them back in:
+
+1. Lower the setting once, on purpose: `jazz.deviceAccounts.setClassicalKeys("unpublished-only")`
+   (and `jazz.encryption.setClassicalKeys("unpublished-only")` if the app encrypts; see
+   [Devices and recovery](/docs/e2ee/devices-and-recovery)).
+2. Let those users open the updated app. Their client publishes its key and signs in with it.
+3. Optionally raise it back to `"refuse"`, once `await jazz.deviceAccounts.keyCounts()` shows
+   `unpublished: 0`. Accounts that have published keep signing in. Raising locks out again every
+   account that hasn't published by then, including accounts that clients on older releases
+   created while the setting was lowered: they can't sign in, and once updated they can't publish,
+   until you lower it again.
+
 `await jazz.deviceAccounts.keyCounts()` tells you how far the switch has gone before you tighten it:
 
 ```ts
