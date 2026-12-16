@@ -12,9 +12,14 @@
  *                              packages (default: this checkout's
  *                              packages/jazz-tools, built with
  *                              `pnpm --filter jazz-tools build:runtime`)
- *     [--work <dir>]           where to put the app, stores and projects
+ *     [--work <dir>]           where to put the stores and projects
  *     [--direction <which>]    `candidate-server`, `released-server` or
  *                              `both` (the default)
+ *
+ * Each run writes its app into fresh directories inside the projects (so
+ * the app resolves each project's jazz-tools), removed when the run ends,
+ * and its stores into a fresh directory inside the work directory: a run in
+ * a reused project or work directory starts from scratch.
  *
  * Steps, each printed PASS or FAIL (the first FAIL stops the run, exit 1):
  *  1. The released CLI writes the app (`migrations create`, `generate`): its
@@ -64,6 +69,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -91,10 +97,26 @@ const work = resolve(option("--work", mkdtempSync(join(tmpdir(), "jazz-e2ee-comp
 mkdirSync(work, { recursive: true });
 console.log(`work directory: ${work}`);
 
+// This run's stores and device data, apart from an earlier run's in a reused
+// `--work`.
+const runDir = mkdtempSync(join(work, "run-"));
+
 const children = new Set();
+/** This run's app directories inside the projects, removed when it ends. */
+const appDirs = [];
 process.on("exit", () => {
   for (const child of children) child.kill("SIGKILL");
+  for (const dir of appDirs) rmSync(dir, { recursive: true, force: true });
 });
+/**
+ * A fresh directory inside `project` for this run's copy of the app, so a
+ * second run in the same project doesn't find the first one's files.
+ */
+function appDir(project, name) {
+  const dir = mkdtempSync(join(project, `e2ee-compaction-${name}-`));
+  appDirs.push(dir);
+  return dir;
+}
 
 function run(command, argv, cwd) {
   const result = spawnSync(command, argv, { cwd, encoding: "utf8" });
@@ -264,8 +286,7 @@ const candidate = await step("find the candidate's jazz-tools", () => newProject
 console.log(`old ${installed(old)}, new ${installed(candidate)} (${candidate})`);
 
 const first = await step(`the ${oldVersion} CLI writes the app on system policies 1`, () => {
-  const dir = join(old, "app");
-  mkdirSync(dir, { recursive: true });
+  const dir = appDir(old, "app");
   writeJson(join(dir, "package.json"), { private: true, type: "module" });
   writeFileSync(join(dir, "schema.ts"), SCHEMA);
   cli(old, ["migrations", "create", "--name", "init"], dir);
@@ -283,7 +304,7 @@ const first = await step(`the ${oldVersion} CLI writes the app on system policie
 const moved = await step(
   "the candidate's migrations create moves the unchanged app to system policies 2",
   () => {
-    const dir = join(candidate, "app");
+    const dir = appDir(candidate, "app");
     cpSync(first.dir, dir, { recursive: true });
     const printed = cli(candidate, ["migrations", "create", "--name", "newest-policies"], dir);
     check(/system policies version 2/.test(printed), `no note that the app moved:\n${printed}`);
@@ -308,7 +329,7 @@ const moved = await step(
 );
 
 await step(`the ${oldVersion} CLI refuses the moved app and never writes it back`, () => {
-  const dir = join(old, "moved-app");
+  const dir = appDir(old, "moved-app");
   cpSync(moved.dir, dir, { recursive: true });
   const tree = () => spawnSync("ls", ["-laR", "--time-style=full-iso"], { cwd: dir }).stdout;
   const before = { app: readFileSync(join(dir, "jazz.app.json"), "utf8"), tree: tree() };
@@ -379,7 +400,7 @@ async function purged(path, what) {
 
 /** The candidate's backend, moved to system policies 2 on the way. */
 async function candidateServer() {
-  const store = join(work, "core.sqlite");
+  const store = join(runDir, "core.sqlite");
   // Deleted deliveries are purged at once, so a device that was offline
   // across a compaction comes back after its deliveries' purge.
   const server = await child(candidate, "e2ee-compaction-server.mjs", "backend", {
@@ -482,7 +503,7 @@ async function candidateServer() {
     },
   );
   const sofar = ["m1 alice v1", "m2 bob v2", "m3 alice v2", "m4 alice v3", "m5 bob v3"];
-  const kept = (name) => ({ ...first, dataPath: join(work, `${name}-data`) });
+  const kept = (name) => ({ ...first, dataPath: join(runDir, `${name}-data`) });
   const [dave, erin] = await step(
     `Bob adds Dave and Erin (${oldVersion}, new accounts, devices with stored state); they read`,
     async () => {
@@ -537,14 +558,14 @@ async function candidateServer() {
 
 /** The released backend: the app stays on system policies 1. */
 async function releasedServer() {
-  const store = join(work, "released-core.sqlite");
+  const store = join(runDir, "released-core.sqlite");
   const server = await child(old, "e2ee-compaction-server.mjs", "released backend");
   await step(`the ${oldVersion} backend refuses the moved app files`, async () => {
     const refused = await server
       .call("start", {
         appFile: moved.appFile,
         permissionsFile: moved.permissionsFile,
-        store: join(work, "refused-core.sqlite"),
+        store: join(runDir, "refused-core.sqlite"),
       })
       .then(
         () => undefined,
