@@ -604,3 +604,21 @@ fn a_session_has_at_most_four_reads_on_workers_at_once() {
 async fn submitted(runtime: &ServerRuntimeHandle) -> u64 {
     on_reads(runtime, |reads| reads.pool.stats().submitted).await
 }
+
+/// `JAZZ_READ_WORKERS` and `--read-workers` take `auto`, `off` or a count;
+/// `auto` runs 2 to 4, and a count is capped.
+#[test]
+fn read_worker_settings_parse_and_size() {
+    assert_eq!(ReadWorkers::parse("auto"), Some(ReadWorkers::Auto));
+    assert_eq!(ReadWorkers::parse(" off "), Some(ReadWorkers::Off));
+    assert_eq!(ReadWorkers::parse("3"), Some(ReadWorkers::Count(3)));
+    assert_eq!(ReadWorkers::parse("many"), None);
+    assert_eq!(ReadWorkers::default(), ReadWorkers::Auto);
+    assert_eq!(ReadWorkers::Off.count(), 0);
+    assert_eq!(ReadWorkers::Count(0).count(), 0);
+    assert!((2..=4).contains(&ReadWorkers::Auto.count()));
+    assert_eq!(
+        ReadWorkers::Count(10_000).count(),
+        super::read_workers::MAX_READ_WORKERS
+    );
+}

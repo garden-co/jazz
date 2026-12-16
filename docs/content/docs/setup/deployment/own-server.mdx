@@ -185,6 +185,22 @@ process.on("SIGTERM", () => {
 });
 ```
 
+### Read workers
+
+A server with a `sqlite()` store answers [thin clients](/docs/setup/web-client/thin-client)' one-shot queries on a few read threads beside
+its store thread, so a slow query doesn't hold up writes or other users' reads. Each read thread
+opens the store file read-only and answers from the latest committed state. By default, a server runs
+as many as it has CPU cores, between 2 and 4. To choose a number, set `JAZZ_READ_WORKERS` to a
+count, to `auto`, or to `off` (or `0`) to answer every read on the store thread. The `jazz-tools`
+server takes `--read-workers` too.
+
+If the read threads can't open the store, reads run on the store thread instead. The server logs
+it once and stays up, and `/health` shows it under `readWorkers`:
+
+```json
+{ "status": "healthy", "readWorkers": { "workers": 4, "fault": "…", "fallbacks": 12 } }
+```
+
 ### Proxies, paths and origins
 
 These `createJazz` options cover a backend behind a proxy or on a non-default path:

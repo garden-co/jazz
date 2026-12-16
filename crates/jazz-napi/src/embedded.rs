@@ -29,6 +29,9 @@ struct JazzCoreOpenOptions {
     /// The backend's `encryption.classicalKeys`: stored when the store holds
     /// no stage yet, in place of the one the core would decide.
     encryption_classical_keys: Option<jazz_server::portable::encryption_settings::ClassicalKeys>,
+    /// Read workers beside a SQLite store's thread: `"auto"` (the
+    /// default), `"off"` or a count.
+    read_workers: Option<crate::serve_core::ReadWorkersOption>,
 }
 
 #[derive(Deserialize)]
@@ -81,7 +84,7 @@ impl JazzCore {
     /// Open the core's storage and serve it in this process.
     #[napi(
         factory,
-        ts_args_type = r#"options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse"; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }"#,
+        ts_args_type = r#"options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse"; readWorkers?: "auto" | "off" | number; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }"#,
         ts_return_type = "Promise<JazzCore>"
     )]
     pub async fn open(options: serde_json::Value) -> napi::Result<Self> {
@@ -126,6 +129,9 @@ impl JazzCore {
         }
         if let Some(stage) = opts.encryption_classical_keys {
             builder = builder.with_encryption_classical_keys(stage);
+        }
+        if let Some(workers) = opts.read_workers {
+            builder = builder.with_read_workers(workers.into_workers());
         }
         let built = builder.build().await.map_err(napi::Error::from_reason)?;
         Ok(Self {

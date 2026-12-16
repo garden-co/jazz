@@ -381,6 +381,9 @@ pub async fn run_until(
     if let Some(dump) = diagnostics.heap_profiler {
         builder = builder.with_heap_profiler(dump);
     }
+    if let Some(workers) = limits.read_workers {
+        builder = builder.with_read_workers(workers);
+    }
     let built = if in_memory {
         builder.with_storage(StorageBackend::InMemory).build().await
     } else {

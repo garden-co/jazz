@@ -17,8 +17,9 @@
 //! ([`AppStore::read_workers`]). Under the `test` feature a fault fails
 //! the read instead, so a broken pool can't hide behind the fallback.
 //!
-//! Off by default in this release (`JAZZ_READ_WORKERS` or
-//! [`StorageConfig::with_read_workers`] turn them on). Shadow mode
+//! On by default for a persistent store ([`ReadWorkers::Auto`]);
+//! `JAZZ_READ_WORKERS` or [`StorageConfig::with_read_workers`] set how many,
+//! `off` or `0` none. Shadow mode
 //! (`JAZZ_READ_WORKERS_SHADOW=1`, `test` feature) has the store thread
 //! answer pooled reads too and fails when the answers differ.
 
@@ -31,9 +32,9 @@ use jazz::db::read_pool::{ReadPool, ReadPoolConfig};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadWorkers {
     /// None: every read runs on the store thread.
-    #[default]
     Off,
-    /// One per available CPU, at least 2 and at most 4.
+    /// One per available CPU, at least 2 and at most 4 (the default).
+    #[default]
     Auto,
     /// This many (0 is [`ReadWorkers::Off`]).
     Count(usize),
@@ -56,12 +57,18 @@ const PROBE_EVERY: Duration = Duration::from_secs(5);
 pub(super) const SESSION_READS_IN_FLIGHT: usize = 4;
 
 /// The most workers a store runs.
-const MAX_READ_WORKERS: usize = 64;
+pub(super) const MAX_READ_WORKERS: usize = 64;
 
 impl ReadWorkers {
-    /// `JAZZ_READ_WORKERS` (`auto`, `off`, or a count), if set and valid.
+    /// `JAZZ_READ_WORKERS` (`auto`, `off`, or a count), if set and valid
+    /// (an invalid one is logged and ignored).
     pub fn from_env() -> Option<Self> {
-        Self::parse(&std::env::var("JAZZ_READ_WORKERS").ok()?)
+        let value = std::env::var("JAZZ_READ_WORKERS").ok()?;
+        let parsed = Self::parse(&value);
+        if parsed.is_none() {
+            tracing::warn!(%value, "JAZZ_READ_WORKERS is not auto, off or a count; ignored");
+        }
+        parsed
     }
 
     /// `auto`, `off`, or a count.
@@ -220,6 +227,10 @@ impl Reads {
             Arc::new(move |file| setup.open(file)),
             wake,
         )?;
+        tracing::info!(
+            workers,
+            "read workers serve thin queries beside the store thread"
+        );
         status.update(|state| {
             *state = Some(ReadWorkersState {
                 workers,

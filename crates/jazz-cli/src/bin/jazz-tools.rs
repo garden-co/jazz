@@ -310,6 +310,12 @@ enum Commands {
         #[arg(long, env = "JAZZ_EGRESS_STALL_GRACE_SECS", value_parser = clap::value_parser!(u64).range(1..))]
         egress_stall_grace_secs: Option<u64>,
 
+        /// Read workers that serve thin clients' one-shot queries beside the
+        /// store thread: `auto` (one per CPU, 2 to 4; the default), `off`, or
+        /// a count.
+        #[arg(long, env = "JAZZ_READ_WORKERS", value_parser = parse_read_workers)]
+        read_workers: Option<jazz_server::runtime::ReadWorkers>,
+
         /// Internal testing hook: write the resolved listen port after binding.
         #[arg(long, env = "JAZZ_BOUND_PORT_FILE", hide = true)]
         bound_port_file: Option<String>,
@@ -568,6 +574,7 @@ async fn run() {
             slow_reader_timeout_secs,
             slow_reader_min_bytes_per_sec,
             egress_stall_grace_secs,
+            read_workers,
             bound_port_file,
             diagnostics_listen,
             diagnostics_token,
@@ -635,6 +642,7 @@ async fn run() {
                     slow_reader_timeout_secs,
                     egress_stall_grace_secs,
                     slow_reader_min_bytes_per_sec,
+                    read_workers,
                 },
             )
             .await
@@ -804,6 +812,12 @@ fn shutdown_tracing() {
             eprintln!("OTel meter shutdown error: {e}");
         }
     }
+}
+
+/// `--read-workers`: `auto`, `off`, or a count.
+fn parse_read_workers(value: &str) -> Result<jazz_server::runtime::ReadWorkers, String> {
+    jazz_server::runtime::ReadWorkers::parse(value)
+        .ok_or_else(|| format!("expected auto, off or a count, not {value:?}"))
 }
 
 #[cfg(test)]

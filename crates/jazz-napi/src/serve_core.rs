@@ -24,6 +24,35 @@ struct ServeCoreOptions {
     memory_limit_bytes: Option<u64>,
     /// Warn when the core's memory runs low ([`jazz_server::memory_warning`]).
     memory_warning: Option<ServeCoreMemoryWarning>,
+    /// Read workers beside the store thread: `"auto"` (the default), `"off"`
+    /// or a count.
+    read_workers: Option<ReadWorkersOption>,
+}
+
+/// `"auto"`, `"off"`, or a count of read workers (0 is off).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReadWorkersOption {
+    Count(usize),
+    Named(ReadWorkersName),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReadWorkersName {
+    Auto,
+    Off,
+}
+
+impl ReadWorkersOption {
+    pub(crate) fn into_workers(self) -> jazz_server::runtime::ReadWorkers {
+        use jazz_server::runtime::ReadWorkers;
+        match self {
+            Self::Count(0) | Self::Named(ReadWorkersName::Off) => ReadWorkers::Off,
+            Self::Count(count) => ReadWorkers::Count(count),
+            Self::Named(ReadWorkersName::Auto) => ReadWorkers::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,7 +210,7 @@ impl ServedCore {
 /// budget, so a second call fails until the first core has stopped.
 #[napi(
     js_name = "serveCore",
-    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number } }"
+    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number }; readWorkers?: \"auto\" | \"off\" | number }"
 )]
 pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     let options: ServeCoreOptions = serde_json::from_value(options)
@@ -273,6 +302,7 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
                 slow_reader_timeout_secs: None,
                 egress_stall_grace_secs: None,
                 slow_reader_min_bytes_per_sec: None,
+                read_workers: options.read_workers.map(ReadWorkersOption::into_workers),
             },
             options
                 .memory_warning

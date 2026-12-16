@@ -287,10 +287,15 @@ pub(super) async fn health_handler(State(state): State<Arc<ServerState>>) -> imp
     }
     let mut phase = state.shutdown.phase();
     if !state.shutdown.is_shutting_down() && phase.is_running() {
-        return Json(serde_json::json!({
+        let mut health = serde_json::json!({
             "status": "healthy"
-        }))
-        .into_response();
+        });
+        // Read workers that cannot serve leave the server healthy (their
+        // reads run on the store thread), but say so.
+        if let Some(workers) = state.store.as_ref().and_then(|store| store.read_workers()) {
+            health["readWorkers"] = serde_json::to_value(workers).unwrap_or_default();
+        }
+        return Json(health).into_response();
     }
     if phase.is_running() {
         phase = ShutdownPhase::ShuttingDown;

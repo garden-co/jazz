@@ -192,10 +192,10 @@ impl StorageConfig {
             backend,
             blobs: Blobs::InFile,
             store_stack: None,
-            // Off unless `JAZZ_READ_WORKERS` says otherwise (CI runs suites
-            // with workers on).
+            // `JAZZ_READ_WORKERS`, else as many as suit the machine. Only
+            // a persistent store runs them.
             #[cfg(feature = "native")]
-            read_workers: ReadWorkers::from_env().unwrap_or_default(),
+            read_workers: ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto),
         }
     }
 
@@ -240,7 +240,8 @@ impl StorageConfig {
     /// The same store, serving thin clients' one-shot queries on `workers`
     /// read workers beside its store thread, so a slow query holds up
     /// neither writes nor other sessions' reads. Only a persistent store
-    /// runs them (in memory and managed stores ignore it).
+    /// runs them (in memory and managed stores ignore it). Defaults to
+    /// `JAZZ_READ_WORKERS`, else [`ReadWorkers::Auto`].
     #[cfg(feature = "native")]
     pub fn with_read_workers(mut self, workers: ReadWorkers) -> Self {
         self.read_workers = workers;
