@@ -1734,6 +1734,25 @@ impl E2eeClient {
         Ok(progress.into_inner().outcomes)
     }
 
+    /// Every batch of the background pass waits forever from now on before
+    /// its transaction begins, as one that never gets it does.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn stall_batches_for_test(&self, stall: bool) {
+        self.shared.member_watch.borrow_mut().stall_batches = stall;
+    }
+
+    /// The spaces of the batches of the background pass begun since the
+    /// last call, in order: a space appears once per batch it was in.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_batched_for_test(&self) -> Vec<jazz::e2ee::SpaceAddress> {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().batched)
+            .iter()
+            .map(crate::state::db_address)
+            .collect()
+    }
+
     /// Every pass over `space` waits forever from now on, once it begins,
     /// in a batch of the background pass or on its own (`None`: none
     /// does).

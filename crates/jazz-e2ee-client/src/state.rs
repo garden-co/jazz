@@ -995,6 +995,14 @@ pub(crate) struct MemberWatch {
     /// a batch or on its own.
     #[cfg(any(test, feature = "testing"))]
     pub stall_passes_of: Option<SpaceAddress>,
+    /// Tests: every batch of the background pass waits forever before its
+    /// transaction begins.
+    #[cfg(any(test, feature = "testing"))]
+    pub stall_batches: bool,
+    /// Tests: the spaces of every batch of the background pass begun, in
+    /// order.
+    #[cfg(any(test, feature = "testing"))]
+    pub batched: Vec<SpaceAddress>,
     /// Tests: a delivery pass waits after its last read, before it settles
     /// the queue, while this is set.
     #[cfg(any(test, feature = "testing"))]

@@ -4536,3 +4536,69 @@ fn a_batch_ends_at_the_first_space_that_writes() {
         session.close();
     });
 }
+
+/// Bob's session over three spaces carol was added to, not yet run, on the
+/// held clock: the server, carol, the spaces and their addresses.
+fn bob_owing_carol_three(
+    server: &Db,
+    dir: &Path,
+) -> (Returning, Opened, Vec<uuid::Uuid>, Vec<SpaceAddress>) {
+    let (alice, bob, spaces) = bob_holding(server, dir, 3);
+    let carol = Returning::new(dir, account(0xc0), 3);
+    carol.open(server).close();
+    let adder = alice.open_quiet(server);
+    for space in &spaces {
+        adder.add_member(server, *space, &carol.id());
+    }
+    adder.close();
+    let session = bob.open_quiet(server);
+    let addresses = spaces.iter().map(|space| session.address(*space)).collect();
+    session
+        .client
+        .advance_settle_clock(std::time::Duration::ZERO);
+    (carol, session, spaces, addresses)
+}
+
+/// Contract: a batch whose transaction never begins (it never gets the
+/// write lock, say) fails its first space at its bound, which is told and
+/// runs alone from then on, as a single step charged with that wait is:
+/// the batch does not time out over and over with no space failing.
+///
+/// Revert check: without the first space charged from the batch's start,
+/// each timeout fails no step and puts every one back: carol is served
+/// nothing and no `delivery-failed` is told.
+#[test]
+fn a_batch_that_never_begins_fails_its_first_space_at_its_bound() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (carol, session, spaces, addresses) = bob_owing_carol_three(&server, dir.path());
+        let heard = observe_reports(&session.client);
+        session.client.stall_batches_for_test(true);
+        session.turn(&server, 200);
+        for _ in 0..6 {
+            for wait in [16, 70] {
+                session
+                    .client
+                    .advance_settle_clock(std::time::Duration::from_secs(wait));
+                session.turn(&server, 200);
+            }
+        }
+        let told: Vec<_> = addresses
+            .iter()
+            .map(|address| delivery_failures(&heard, address))
+            .collect();
+        assert!(
+            told.iter()
+                .flatten()
+                .any(|reason| reason.contains("15 s bound")),
+            "{told:?}"
+        );
+        let served: Vec<_> = spaces
+            .iter()
+            .map(|space| deliveries_to(&server, *space, &carol.id()))
+            .collect();
+        assert_eq!(served, [1, 1, 1], "{told:?}");
+        session.close();
+    });
+}

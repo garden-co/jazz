@@ -1270,12 +1270,28 @@ impl E2eeClient {
     /// failure fails the whole batch, and every space then runs its own
     /// step. The batch wrote nothing then, unless the space that wrote
     /// published its commit unconfirmed: that commit may still go out.
+    /// Until the transaction reaches a space, its time (waiting for the
+    /// transaction to begin, say) is its first space's.
     async fn pass_batch(
         &self,
         db: &Db,
         spaces: &[&SpaceAddress],
         progress: &std::cell::RefCell<BatchProgress>,
     ) -> Result<Vec<BatchServed>, ClientError> {
+        progress.borrow_mut().run(0, self.shared.now());
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let stall = {
+                let mut watch = self.shared.member_watch.borrow_mut();
+                watch
+                    .batched
+                    .extend(spaces.iter().map(|space| (*space).clone()));
+                watch.stall_batches
+            };
+            if stall {
+                std::future::pending::<()>().await;
+            }
+        }
         self.ensure_open()?;
         if !self.shared.keys.borrow().online {
             return Err(offline());
