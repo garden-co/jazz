@@ -3241,3 +3241,374 @@ fn edits_above_a_deduplicated_offset_page_reach_it() {
     pump(&server, &client);
     check("a row inserted at the top and a prefix row edited");
 }
+
+/// Runs `step` to completion, pumping `server` and `client` between polls.
+fn drive_with<T>(server: &Db, client: &Db, step: impl std::future::Future<Output = T>) -> T {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    let mut step = pin!(step);
+    for _ in 0..60 {
+        if let Poll::Ready(output) = step.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return output;
+        }
+        pump(server, client);
+    }
+    panic!("the step did not finish");
+}
+
+/// The messages alice's snapshot read returns, and what it cost.
+struct SnapshotRead {
+    /// (id, body) of each message, by id.
+    rows: Vec<(RowUuid, String)>,
+    /// Row images the server shipped while the read ran.
+    shipped: usize,
+    /// Whether the read of `messages` resumed (carried a `since`).
+    resumed: bool,
+}
+
+fn bodies(rows: &[jazz::db::CurrentRow]) -> Vec<(RowUuid, String)> {
+    let mut rows: Vec<(RowUuid, String)> = rows
+        .iter()
+        .map(|row| {
+            let Some(Value::String(body)) = row.cell("body") else {
+                panic!("a message has a body");
+            };
+            (row.row_uuid(), body)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Every message `identity` reads (`None`: as `db` holds them locally),
+/// with its body.
+fn messages(db: &Db, identity: Option<AuthorSubject>) -> Vec<(RowUuid, String)> {
+    let prepared = db.prepare_query(&Query::from("messages")).unwrap();
+    let rows = match identity {
+        Some(identity) => {
+            block_on(db.all_for_identity(&prepared, ReadOpts::default(), identity)).unwrap()
+        }
+        None => block_on(db.all(
+            &prepared,
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                ..ReadOpts::default()
+            },
+        ))
+        .unwrap(),
+    };
+    bodies(&rows)
+}
+
+/// In transaction `open`, reads `rooms` (the first read, which pins the
+/// transaction's snapshot), runs `between`, then reads every message at
+/// the snapshot.
+fn snapshot_read_in(
+    server: &Db,
+    client: &Db,
+    shipped: &Rc<RefCell<usize>>,
+    resumes: &Resumes,
+    open: jazz::tools::OpenTransactionId,
+    between: impl FnOnce(),
+) -> SnapshotRead {
+    let rooms = client.prepare_query(&Query::from("rooms")).unwrap();
+    drive_with(server, client, client.tx_ref(open).all_prepared(&rooms)).unwrap();
+    between();
+    let before = *shipped.borrow();
+    let asked = resumes.borrow().len();
+    let messages = client.prepare_query(&Query::from("messages")).unwrap();
+    let rows = drive_with(server, client, client.tx_ref(open).all_prepared(&messages)).unwrap();
+    let sent = resumes.borrow()[asked..].to_vec();
+    assert_eq!(sent.len(), 1, "one read of messages goes out");
+    SnapshotRead {
+        rows: bodies(&rows),
+        shipped: *shipped.borrow() - before,
+        resumed: sent[0],
+    }
+}
+
+/// [`snapshot_read_in`] in a transaction of its own, abandoned after.
+fn snapshot_read(
+    server: &Db,
+    client: &Db,
+    shipped: &Rc<RefCell<usize>>,
+    resumes: &Resumes,
+    between: impl FnOnce(),
+) -> SnapshotRead {
+    let open = jazz::tools::OpenTransactionId::new();
+    block_on(client.begin_serializable(open)).unwrap();
+    let read = snapshot_read_in(server, client, shipped, resumes, open, between);
+    client.abandon_transaction_handle(open).unwrap();
+    read
+}
+
+fn seed_as_system(server: &Db, table: &str, row: RowUuid, values: BTreeMap<String, Value>) {
+    jazz::db::block_on(server.insert(
+        table,
+        values,
+        jazz::db::InsertOptions {
+            row_id: Some(row),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+}
+
+fn membership(room: u32) -> BTreeMap<String, Value> {
+    cells(&[
+        ("room", Value::Uuid(id(1, room).0)),
+        ("member", Value::String(subject())),
+    ])
+}
+
+/// Alice, connected to `server` with a watched pipe: (her replica, its
+/// link, the rows shipped to her, whether each of her reads resumed).
+fn alice_on(server: &Db) -> (Db, jazz::db::Upstream, Rc<RefCell<usize>>, Resumes) {
+    let client = open(1, alice());
+    let (client_side, server_side, shipped, resumes) = watched_pipe();
+    let upstream = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, alice()).unwrap();
+    pump(server, &client);
+    (client, upstream, shipped, resumes)
+}
+
+/// A transaction's read at its snapshot resumes from where alice's last
+/// one settled, and returns exactly what a fresh one would: a message
+/// deleted, one moved to a room she cannot read and the messages of a
+/// room she left (unchanged themselves) are gone from the result and
+/// from her replica, and nothing ships.
+///
+/// ```text
+/// alice in rooms 0, 1 ──snapshot read: m0..m5──► m0 deleted, m2 moved to room 2,
+/// alice leaves room 1 ──snapshot read (resumes): m4 only, 0 rows ship
+/// ```
+#[test]
+fn a_resumed_snapshot_read_drops_rows_that_left_before_its_snapshot() {
+    let server = seeded(3);
+    seed_as_system(&server, "memberships", id(2, 1), membership(1));
+    seed_as_system(
+        &server,
+        "rooms",
+        id(1, 2),
+        cells(&[("name", Value::String("room 2".into()))]),
+    );
+    let (client, _upstream, shipped, resumes) = alice_on(&server);
+    let first = snapshot_read(&server, &client, &shipped, &resumes, || {});
+    assert_eq!(first.rows.len(), 6);
+    assert!(!first.resumed);
+
+    block_on(server.delete("messages", id(3, 0), Default::default())).unwrap();
+    block_on(server.update(
+        "messages",
+        id(3, 2),
+        cells(&[("room", Value::Uuid(id(1, 2).0))]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(server.delete("memberships", id(2, 1), Default::default())).unwrap();
+
+    let second = snapshot_read(&server, &client, &shipped, &resumes, || {});
+    assert!(second.resumed, "the snapshot read resumes");
+    assert_eq!(second.shipped, 0, "nothing that left ships");
+    assert_eq!(second.rows, messages(&server, Some(alice())));
+    assert_eq!(second.rows, [(id(3, 4), "m4".to_owned())]);
+    assert_eq!(
+        messages(&client, None),
+        second.rows,
+        "the rows that left leave the replica"
+    );
+}
+
+/// A resumed snapshot read ships what entered or changed before its
+/// snapshot, the messages of a room alice joined (unchanged themselves)
+/// included, and nothing else; a message changed after the snapshot is
+/// read as it was then, and its current version still reaches the
+/// replica, as a fresh read's would.
+///
+/// ```text
+/// alice in room 0 ──snapshot read: m0, m2, m4──► m0 edited, m6 added, alice joins room 1
+/// ──snapshot read (resumes), m2 edited after its snapshot:
+///   m0', m1, m2, m3, m4, m5, m6; ships m0', m6, m1, m3, m5 and m2' (current),
+///   and the memberships that make them readable
+/// ```
+#[test]
+fn a_resumed_snapshot_read_ships_rows_that_entered_or_changed_before_its_snapshot() {
+    let server = seeded(3);
+    let (client, _upstream, shipped, resumes) = alice_on(&server);
+    let first = snapshot_read(&server, &client, &shipped, &resumes, || {});
+    assert_eq!(first.rows.len(), 3);
+
+    block_on(server.update(
+        "messages",
+        id(3, 0),
+        cells(&[("body", Value::String("m0 edited".into()))]),
+        Default::default(),
+    ))
+    .unwrap();
+    seed_as_system(
+        &server,
+        "messages",
+        id(3, 6),
+        cells(&[
+            ("room", Value::Uuid(id(1, 0).0)),
+            ("body", Value::String("m6".into())),
+        ]),
+    );
+    seed_as_system(&server, "memberships", id(2, 1), membership(1));
+    let at_snapshot = messages(&server, Some(alice()));
+
+    let second = snapshot_read(&server, &client, &shipped, &resumes, || {
+        block_on(server.update(
+            "messages",
+            id(3, 2),
+            cells(&[("body", Value::String("m2 edited".into()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    });
+    assert!(second.resumed, "the snapshot read resumes");
+    assert_eq!(second.rows, at_snapshot, "the result as of its snapshot");
+    assert_eq!(
+        messages(&client, None),
+        messages(&server, Some(alice())),
+        "the replica holds every message as it is now"
+    );
+    assert_eq!(
+        second.shipped, 8,
+        "m0', m6, the three messages of room 1 and m2's current version, with \
+         the two memberships that make them readable"
+    );
+}
+
+/// A row a snapshot read's listing dropped (access lost while away, no
+/// `AccessLost` crosses), then readable again without changing, reaches
+/// the replica when an older snapshot read of it resumes: the eviction
+/// made that read's resume point untrue.
+///
+/// ```text
+/// alice reads m0 at a snapshot ──► access lost while away; a snapshot read of
+/// every message drops m0 ──► access regained, m0 unchanged ──► the read of m0: m0 ships
+/// ```
+#[test]
+fn a_row_a_snapshot_listing_dropped_returns_when_an_older_snapshot_read_resumes() {
+    use jazz::query::{col, eq, lit};
+    let server = seeded(1);
+    let (client, upstream, _, _) = alice_on(&server);
+    let m0 = client
+        .prepare_query(
+            &Query::from("messages").filter(eq(col("body"), lit(Value::String("m0".into())))),
+        )
+        .unwrap();
+    let read_m0 = |client: &Db| {
+        let open = jazz::tools::OpenTransactionId::new();
+        block_on(client.begin_serializable(open)).unwrap();
+        let rooms = client.prepare_query(&Query::from("rooms")).unwrap();
+        drive_with(&server, client, client.tx_ref(open).all_prepared(&rooms)).unwrap();
+        let rows = drive_with(&server, client, client.tx_ref(open).all_prepared(&m0)).unwrap();
+        client.abandon_transaction_handle(open).unwrap();
+        bodies(&rows)
+    };
+    assert_eq!(read_m0(&client), [(id(3, 0), "m0".to_owned())]);
+
+    // Access lost while away; a new session never shipped m0.
+    assert!(client.detach_connection(&upstream));
+    block_on(server.delete("memberships", id(2, 0), Default::default())).unwrap();
+    let (client_side, server_side, shipped, resumes) = watched_pipe();
+    let _upstream = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, alice()).unwrap();
+    pump(&server, &client);
+    let every = snapshot_read(&server, &client, &shipped, &resumes, || {});
+    assert!(every.rows.is_empty());
+    assert!(messages(&client, None).is_empty(), "its listing drops m0");
+
+    seed_as_system(&server, "memberships", id(2, 1), membership(0));
+    assert_eq!(
+        read_m0(&client),
+        [(id(3, 0), "m0".to_owned())],
+        "m0 returns, unchanged"
+    );
+    assert_eq!(messages(&client, None), [(id(3, 0), "m0".to_owned())]);
+}
+
+/// A transaction whose snapshot read resumed, and so shipped none of the
+/// rows it read, still names them in its read set: a change to one of
+/// them before the commit conflicts, and with none the commit holds.
+///
+/// ```text
+/// alice snapshot-reads m0, m2, m4 (resumed: 0 ship), adds a room:
+///   nothing changed ──► commits; m4 edited before the commit ──► conflicts
+/// ```
+#[test]
+fn a_resumed_snapshot_read_still_validates_the_rows_it_did_not_ship() {
+    let server = seeded(3);
+    let (client, _upstream, shipped, resumes) = alice_on(&server);
+    snapshot_read(&server, &client, &shipped, &resumes, || {});
+    let commit = |edit: bool| {
+        let open = jazz::tools::OpenTransactionId::new();
+        block_on(client.begin_serializable(open)).unwrap();
+        let read = snapshot_read_in(&server, &client, &shipped, &resumes, open, || {});
+        assert!(read.resumed, "the snapshot read resumes");
+        assert_eq!(read.shipped, 0, "nothing ships");
+        assert_eq!(read.rows.len(), 3);
+        drive_with(
+            &server,
+            &client,
+            client.tx_ref(open).insert(
+                "rooms",
+                cells(&[("name", Value::String("counted".into()))]),
+                Default::default(),
+            ),
+        )
+        .expect("the note is written");
+        if edit {
+            block_on(server.update(
+                "messages",
+                id(3, 4),
+                cells(&[("body", Value::String("m4 edited".into()))]),
+                Default::default(),
+            ))
+            .unwrap();
+        }
+        let receipt = drive_with(&server, &client, client.commit_serializable_handle(open))?;
+        drive_with(
+            &server,
+            &client,
+            client.wait_for_transaction(receipt.0, jazz::tx::DurabilityTier::Global),
+        )
+    };
+    commit(false).expect("nothing it read changed");
+    let error = commit(true).expect_err("m4 changed after the snapshot");
+    common::assert_serialization_conflict(&error);
+}
+
+/// A transaction's snapshot read whose last result settled after its
+/// snapshot opens fresh: the replica holds that later result, not the
+/// one as of the snapshot, so a row deleted in between must ship again.
+///
+/// ```text
+/// tx: read rooms (snapshot S) ──► m0 deleted; a one-shot read of messages settles past S,
+/// and m0 leaves the replica ──► tx reads messages at S: fresh, m0 m2 m4
+/// ```
+#[test]
+fn a_snapshot_read_whose_last_result_settled_after_its_snapshot_opens_fresh() {
+    let server = seeded(3);
+    let (client, _upstream, shipped, resumes) = alice_on(&server);
+    let open = jazz::tools::OpenTransactionId::new();
+    block_on(client.begin_serializable(open)).unwrap();
+    let read = snapshot_read_in(&server, &client, &shipped, &resumes, open, || {
+        block_on(server.delete("messages", id(3, 0), Default::default())).unwrap();
+        assert_eq!(read_once(&server, &client), [id(3, 2), id(3, 4)]);
+        assert_eq!(messages(&client, None).len(), 2, "m0 left the replica");
+    });
+    client.abandon_transaction_handle(open).unwrap();
+    assert_eq!(
+        read.rows,
+        [
+            (id(3, 0), "m0".to_owned()),
+            (id(3, 2), "m2".to_owned()),
+            (id(3, 4), "m4".to_owned())
+        ],
+        "the result as of the snapshot"
+    );
+}
