@@ -296,14 +296,13 @@ fn rotation_dispatches_the_remaining_deliveries_after_the_successor_commits() {
     );
     {
         let saved = saves.borrow();
-        assert_eq!(saved.len(), 2, "both saves must use compare-and-swap");
         assert_eq!(
             (
                 client.delivery_chain_replays() - replays_before,
-                saved[0] == saved[1]
+                saved.len()
             ),
-            (0, true),
-            "expected the batch alone, without the pass's chain replay, and reuse of the first sealing",
+            (0, 1),
+            "expected the batch alone, without the pass's chain replay, and no second save of an unchanged document",
         );
     }
     let reports = Rc::new(RefCell::new(Vec::new()));
@@ -1116,4 +1115,82 @@ fn an_older_and_a_newer_runtime_race_a_save_on_one_store() {
     block_on(store.delete(&older.scope)).unwrap();
     assert!(matches!(block_on(older.save()), Err(StoreError::Wiped)));
     assert!(store.scopes().is_empty());
+}
+
+/// Contract: a runtime that predates held-chain records shares Alice's
+/// private store with a newer one. It never reads the record (it lists
+/// held-key documents only), opens the held-key document rejecting
+/// nothing, and saves it with a lineage longer than the record covers, as
+/// it would after acquiring newer versions. The newer runtime then opens
+/// without skipping anything and resumes from the record over that longer
+/// lineage, and records the deeper prefix.
+///
+/// ```text
+/// newer ──rotate ×3──► store: held [3], chain record 3
+/// store: chain record set back to 1 (lineage 3)   (what an older runtime
+/// older ──read (nothing rejected), save [3]──► store       leaves behind)
+/// newer, reopened ──acquire──► resumes from 1, records 3
+/// ```
+#[test]
+fn an_older_runtime_on_the_same_store_leaves_the_chain_record_usable() {
+    let settings = EncryptionSettings::default();
+    let server = secure_authority_with(&settings, None);
+    let alice = account(0xa1);
+    let store = MemoryStore::new();
+    let client = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    let (db, _link) = session(&client, &server, alice, &settings, 1, None);
+    assert_eq!(
+        drive(&server, &[&db], client.ensure_account(&db)).unwrap(),
+        AccountStatus::Active
+    );
+    let space = project(&db, "plans");
+    pump(&server, &db);
+    add_member(&server, &db, space, alice);
+    drive(
+        &server,
+        &[&db],
+        host_write(&client, &db, async || {
+            db.insert("notes", note(space, SECRET), Default::default())
+                .await
+        }),
+    )
+    .unwrap();
+    let address = space_address(&db, space);
+    let record = || {
+        let scope = store.scopes().pop().unwrap();
+        let name = block_on(store.list(&scope))
+            .unwrap()
+            .into_iter()
+            .find(|name| name.starts_with("chain-"))
+            .unwrap();
+        let bytes = block_on(store.load(&scope, &name)).unwrap().unwrap().bytes;
+        (scope, name, bytes)
+    };
+    drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
+    let (scope, name, at_one) = record();
+    for _ in 0..2 {
+        drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
+    }
+    assert_ne!(record().2, at_one, "the record follows the rotations");
+    store.overwrite(&scope, &name, at_one);
+
+    let mut older = OlderRuntime::open(&store, &client);
+    assert_eq!(older.depths(), [3]);
+    block_on(older.save()).unwrap();
+    assert_eq!(stored_depths(&store), [3]);
+    drop((_link, db, client));
+
+    let reopened = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    assert!(skipped(&reopened).is_empty());
+    let (db, _link) = session(&reopened, &server, alice, &settings, 2, None);
+    drive(&server, &[&db], reopened.ensure_account(&db)).unwrap();
+    reopened.take_chain_read_counts();
+    assert_eq!(
+        drive(&server, &[&db], reopened.acquire(&db, &address)).unwrap(),
+        SpaceKeyState::Held
+    );
+    let counts = reopened.take_chain_read_counts();
+    assert_eq!((counts.resumed, counts.replayed), (1, 0));
+    assert_eq!(counts.records_written, 1, "the deeper prefix is recorded");
+    assert!(skipped(&reopened).is_empty());
 }

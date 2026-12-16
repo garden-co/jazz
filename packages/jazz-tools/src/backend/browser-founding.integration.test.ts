@@ -101,14 +101,14 @@ it("tells a restored key's holder where its account was founded: the app id, the
 
   // Founded under the app id (a browser that learned it proves itself for it).
   const app = generateSecret();
-  await jazz.accountFor(request(signToken(app, { audience: jazz.appId })), {
+  await jazz.sessionFor(request(signToken(app, { audience: jazz.appId })), {
     deviceAccounts: true,
   });
   expect(await located(jazz, proof(app))).toEqual({ appId, founded: "app" });
 
   // Founded under this endpoint (a browser from before).
   const old = generateSecret();
-  await jazz.accountFor(request(proof(old)), { deviceAccounts: true });
+  await jazz.sessionFor(request(proof(old)), { deviceAccounts: true });
   expect(await located(jazz, proof(old))).toEqual({ appId, founded: "endpoint" });
 
   // Founded under another endpoint (another origin): not said.
@@ -118,7 +118,7 @@ it("tells a restored key's holder where its account was founded: the app id, the
       authorization: `Bearer ${signToken(other, { audience: "http://127.0.0.1:4000/jazz" })}`,
     },
   });
-  await jazz.accountFor(elsewhere, { deviceAccounts: true });
+  await jazz.sessionFor(elsewhere, { deviceAccounts: true });
   expect(await located(jazz, proof(other))).toEqual({ appId });
 });
 

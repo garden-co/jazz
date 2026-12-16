@@ -13,18 +13,17 @@ const app = testApp({
 describe("createJazz with the files", () => {
   it("publishes the bound app with jazz.permissions.json and serves writes it allows", async () => {
     const core = await startLocalJazzServer({ appId: randomUUID(), inMemory: true });
-    const jazz = await startTestJazz({
-      app,
-      permissions: { format: 1, tables: { notes: { read: "true", insert: "true" } } },
-      core,
-    });
+    const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
+    const jazz = await startTestJazz({ app, permissions, core });
+    const client = await jazz.jazz.createClient();
     try {
-      const db = jazz.jazz.db;
+      const db = client.db;
       const note = await db.insert(app.notes, { label: "hello" }).wait({ tier: "global" });
       expect(await db.all(app.notes, { tier: "remote" })).toEqual([
         { id: note.id, label: "hello", ownerId: null },
       ]);
     } finally {
+      await client.close();
       await jazz.stop();
       await core.stop();
     }

@@ -187,6 +187,42 @@ impl StoreFile {
         })
     }
 
+    /// Open the file at `path`, which a writer opened already in WAL mode,
+    /// read-only: for a read worker  that runs reads
+    /// beside the writer. SQLite refuses any write on it
+    /// (`SQLITE_READONLY`), so a read that would write fails instead of
+    /// touching the store. `cache_kib` is its own page cache.
+    #[cfg(feature = "sqlite")]
+    pub async fn open_read_only(
+        path: &Path,
+        vfs: Option<&'static str>,
+        cache_kib: u64,
+    ) -> Result<Self, Error> {
+        let conn = Storage::open_read_only(path, vfs).map_err(storage)?;
+        crate::format::check(&conn).await?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .await
+            .map_err(storage)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Error::new(
+                ErrorCode::Storage,
+                format!("read workers are not supported on a {mode} journal yet"),
+            ));
+        }
+        conn.execute_batch(&format!("PRAGMA cache_size = -{cache_kib};"))
+            .await
+            .map_err(storage)?;
+        Ok(Self {
+            operation: futures::lock::Mutex::new(()),
+            conn,
+            open_reader: Some(Box::new({
+                let path = path.to_owned();
+                move || Storage::open_read_only(&path, vfs)
+            })),
+        })
+    }
+
     /// A store that lives only as long as what is opened on it.
     #[cfg(feature = "sqlite")]
     pub async fn memory() -> Result<Self, Error> {

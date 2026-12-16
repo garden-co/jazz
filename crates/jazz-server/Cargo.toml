@@ -18,6 +18,7 @@ default = ["native"]
 # (jazz-wasm) uses it on wasm32.
 native = [
   "jazz/runtime",
+  "jazz/read-pool",
   "dep:axum",
   "dep:hyper",
   "dep:hyper-util",

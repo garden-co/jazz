@@ -205,6 +205,8 @@ mod prepared_claim_routing;
 mod provenance;
 #[path = "../purged_deletions.rs"]
 mod purged_deletions;
+#[path = "../read_pool.rs"]
+mod read_pool;
 #[path = "../recheck_policies.rs"]
 mod recheck_policies;
 #[path = "../recheck_queries.rs"]
@@ -363,6 +365,8 @@ mod thin_origin_entry_ages;
 mod thin_origin_writes;
 #[path = "../thin_transactions.rs"]
 mod thin_transactions;
+#[path = "../time_travel.rs"]
+mod time_travel;
 #[path = "../transaction_commit_kind.rs"]
 mod transaction_commit_kind;
 #[path = "../transaction_handles.rs"]

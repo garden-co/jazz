@@ -10,6 +10,7 @@ import { pendingSpace, retryAfterKey } from "../../encryption/key-retry.js";
 import { plainSchema, type PlainEntries } from "../../encryption/plain-schema.js";
 import { SpaceUse, type SubscriptionSpaceUse } from "../../encryption/space-use.js";
 import { withUnreadable, type UnreadableRow } from "../../encryption/unreadable.js";
+import { withAnsweredAt } from "../as-of.js";
 import { streamingChunks } from "../streaming-source.js";
 import { isHistoryTable, resolveQueryTable } from "../history-relation.js";
 import { AuxiliaryReceiveDeadline } from "./auxiliary-receive-deadline.js";
@@ -306,8 +307,12 @@ type PendingNativeRead = {
   cancel(): void;
   /** A one-shot read's rows left out as undecryptable, as JSON (see {@link UnreadableRow}). */
   unreadable?(): string | null;
+  /** The position a read of the past was answered at; null for a read of the present. */
+  answeredAt?(): number | null;
 };
 type NativeReadResult = Uint8Array | PendingNativeRead;
+/** Told what a finished read left out, and where a read of the past was answered. */
+type ReadOutcome = (unreadable: UnreadableRow[] | null, answeredAt: number | null) => void;
 type PendingNativeSubscriptionBatch = { retryAfterMs?(): number | null };
 type PendingNativePermissionAdvice = {
   poll(): string | null;
@@ -3377,8 +3382,11 @@ export class NativeRuntimeAdapter implements Runtime {
     // Rows the read left out because they could not be decrypted: kept
     // with the result it returns (see `unreadableRows`).
     let unreadable: UnreadableRow[] | undefined;
-    const leftOut = (rows: UnreadableRow[]) => {
-      unreadable = rows;
+    // A read of the past also says the position it was answered at.
+    let answered: number | null | undefined;
+    const leftOut = (rows: UnreadableRow[] | null, at: number | null) => {
+      if (rows) unreadable = rows;
+      answered = at;
     };
     if (queryHasArraySubqueries(coreQueryJson)) {
       const payload = await this.readRowsForContextAsync(
@@ -3389,21 +3397,27 @@ export class NativeRuntimeAdapter implements Runtime {
         leftOut,
       );
       this.emitQueryCoverageTrace("covered");
-      return withUnreadable(
-        rowsFromRelationSnapshot(
-          readRelationSnapshot(payload),
-          this.schema,
-          subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns,
+      return withAnsweredAt(
+        withUnreadable(
+          rowsFromRelationSnapshot(
+            readRelationSnapshot(payload),
+            this.schema,
+            subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns,
+          ),
+          unreadable,
         ),
-        unreadable,
+        answered,
       );
     }
     const projectedColumns = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
     const rows = await this.readPlainRows(query, opts, session ?? undefined, pendingTx, leftOut);
     this.emitQueryCoverageTrace("covered");
-    return withUnreadable(
-      rowsFromBatches(readRowBatches(rows), this.schema, projectedColumns),
-      unreadable,
+    return withAnsweredAt(
+      withUnreadable(
+        rowsFromBatches(readRowBatches(rows), this.schema, projectedColumns),
+        unreadable,
+      ),
+      answered,
     );
   }
 
@@ -4330,7 +4344,7 @@ export class NativeRuntimeAdapter implements Runtime {
     opts: unknown,
     session: RuntimeSession | undefined,
     pendingTx: PendingTx | undefined,
-    leftOut?: (rows: UnreadableRow[]) => void,
+    leftOut?: ReadOutcome,
   ): Promise<Uint8Array> {
     const context = this.nativeReadContext(session, pendingTx);
     return this.readRowsForContextAsync(query, opts, context, pendingTx?.id, leftOut);
@@ -4362,19 +4376,25 @@ export class NativeRuntimeAdapter implements Runtime {
     return result as Uint8Array;
   }
 
-  /** `leftOut` is told the rows the read left out as undecryptable, if any. */
+  /** `outcome` is told the rows the read left out as undecryptable, and the
+   * position a read of the past was answered at. */
   private async readRowsForContextAsync(
     query: NativeQueryInput,
     opts: unknown,
     context: NativeReadContext,
     openTransactionId?: OpenTransactionId,
-    leftOut?: (rows: UnreadableRow[]) => void,
+    outcome?: ReadOutcome,
   ): Promise<Uint8Array> {
     const started = this.startRowsForContext(query, opts, context, openTransactionId);
     const bytes = await this.awaitNativeRead(started, (opts as { tier?: string }).tier);
     const read = await started;
-    const unreadable = isPendingNativeRead(read) ? read.unreadable?.() : null;
-    if (leftOut && unreadable) leftOut(JSON.parse(unreadable) as UnreadableRow[]);
+    if (outcome && isPendingNativeRead(read)) {
+      const unreadable = read.unreadable?.();
+      outcome(
+        unreadable ? (JSON.parse(unreadable) as UnreadableRow[]) : null,
+        read.answeredAt?.() ?? null,
+      );
+    }
     return bytes;
   }
 
@@ -6177,6 +6197,7 @@ export function readOptions(
   if (Array.isArray(options.splices) && options.splices.length > 0) {
     readOptions.splices = options.splices;
   }
+  if (typeof options.as_of_ms === "number") readOptions.as_of_ms = options.as_of_ms;
   return readOptions;
 }
 

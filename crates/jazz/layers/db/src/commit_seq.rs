@@ -57,7 +57,7 @@ use crate::storage::Storage;
 use crate::values::{quote, storage};
 
 /// The `_jazz_meta` key of the commit seq row, named for its encoding.
-const SEQ_META: &str = "commit_seq.v1";
+pub(crate) const SEQ_META: &str = "commit_seq.v1";
 
 /// The table whose `t` records the seq an accepted upload took, also when
 /// it wrote no rows (its dedupe entry).
@@ -67,6 +67,12 @@ const TRANSACTIONS: &str = "_jazz_transactions";
 /// they do, is a new encoding.
 const INSERT_TRIGGER: &str = "__seq_v1_ins";
 const UPDATE_TRIGGER: &str = "__seq_v1_upd";
+
+/// Whether `trigger` is one of this encoding's (by its name's suffix).
+#[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+pub(crate) fn is_seq_trigger(trigger: &str) -> bool {
+    trigger.ends_with(INSERT_TRIGGER) || trigger.ends_with(UPDATE_TRIGGER)
+}
 
 /// A table whose seqs the row covers, and its seq column.
 struct Target {
@@ -215,7 +221,9 @@ pub(crate) async fn recover<'a, Driver: SqlConnection + Send>(
 /// The row's seq, if the store has one. Anything but a non-negative
 /// accepted INTEGER is a store this build cannot trust to resume from, and
 /// fails the open rather than reuse a seq.
-async fn read<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Result<Option<u64>, Error> {
+pub(crate) async fn read<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Option<u64>, Error> {
     let value: Option<crate::storage::Value> = {
         use crate::storage::OptionalExtension;
         conn.query_row("SELECT v FROM _jazz_meta WHERE k = ?1", [SEQ_META], |r| {

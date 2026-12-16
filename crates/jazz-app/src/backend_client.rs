@@ -198,7 +198,8 @@ pub(crate) async fn connect(
 }
 
 /// The session `user_id` is acted for with (`backend/user-session`): the
-/// account the main backend's `forReqUser` would act as. Never creates one.
+/// account `client.forUser(await jazz.sessionFor(request))` would act as on the
+/// main backend. Never creates one.
 async fn user_session(link: &BackendClientLink, user_id: &str, claims: Value) -> Result<Session> {
     let bearer = token(&link.credential, TokenReason::Renew).await?;
     let response = http()?
@@ -256,7 +257,7 @@ impl Jazz {
     }
 
     /// This trusted backend client acting for one of the app's users (TS
-    /// `client.forUser(userId, { claims })`): reads and writes carry their
+    /// `client.forUser({ userId, claims })`): reads and writes carry their
     /// identity and are checked against their permissions, which see
     /// exactly `claims` (`{}` for `Value::Null`). `user_id` is the id the
     /// main backend's `authenticate` names them by.

@@ -208,7 +208,7 @@ fn own_deliveries_query(
     }
 }
 
-async fn local_members(
+pub(crate) async fn local_members(
     db: &Db,
     space: &SpaceAddress,
 ) -> Result<Vec<jazz::db::CurrentRow>, ClientError> {
@@ -531,6 +531,13 @@ impl E2eeClient {
                 ready.insert(space);
                 done.push(row);
             } else if self.shared.now().duration_since(staged) >= MEMBER_CHANGE_WAIT {
+                // Never committed: nothing to deliver for it.
+                self.shared.added_members.borrow_mut().settle_row(
+                    row,
+                    crate::state::MemberDelivery::Pending(
+                        "database: the member row was not committed".to_owned(),
+                    ),
+                );
                 done.push(row);
             }
         }
@@ -762,6 +769,12 @@ impl E2eeClient {
         let members_changed = std::mem::take(&mut self.shared.member_watch.borrow_mut().changed);
         let mut served = committed;
         served.extend(member_passes.iter().cloned());
+        // Spaces with added members the app waits for whose targeted pass
+        // is due: rows waited for since the last one. One that settled
+        // none waits for the space's retry.
+        if self.shared.keys.borrow().online {
+            served.extend(self.shared.added_members.borrow().due_spaces());
+        }
         for (table, stream) in &mut watch.own {
             let (changed, _) = stream.changes(row_space);
             if *table == rows::SPACE_DELIVERIES {
@@ -863,12 +876,37 @@ impl E2eeClient {
                     self.rotation_attempt_failed(&space);
                 }
             }
+            // The accounts member rows of this client's writes added get a
+            // targeted pass of their own first, which settles whoever waits
+            // for those rows at the global tier; the full pass follows.
+            // Its failure is the space's pass failing: the full pass waits
+            // for the retry.
+            let mut targeted_failed = None;
+            let mut targeted = BTreeMap::new();
+            if !retry_only.contains(&space)
+                && self.shared.added_members.borrow().has_targets(&space)
+            {
+                (targeted_failed, targeted) =
+                    self.serve_added(db, &space, &state, needs_pass).await;
+            }
             // The pass: members that lack a version this device holds.
             let pass = needs_pass && !retry_only.contains(&space);
             let mut passed = None;
-            if pass {
+            if pass && let Some(error) = targeted_failed {
+                if state.is_ok() {
+                    state = Err(error);
+                }
+            } else if pass {
+                // The rows queued before the pass reads leave the queue
+                // once it served the space.
+                let queued = self.shared.added_members.borrow().queued_rows(&space);
                 match self.deliver_pass_served(db, &space).await {
-                    Ok(outcome) => passed = Some(outcome),
+                    Ok(outcome) => {
+                        if outcome == PassOutcome::Served {
+                            self.shared.added_members.borrow_mut().pass_ran(&queued);
+                        }
+                        passed = Some(outcome);
+                    }
                     Err(error) => {
                         if state.is_ok() {
                             state = Err(error);
@@ -912,6 +950,16 @@ impl E2eeClient {
                     .borrow_mut()
                     .capped_passes
                     .insert(space.clone(), lacking);
+            }
+            // Rows waited for while this space's passes ran wait for a
+            // targeted pass of their own, now.
+            if self
+                .shared
+                .added_members
+                .borrow()
+                .has_targets_beyond(&space, &targeted)
+            {
+                self.owe_member_pass(&space);
             }
             // An acquisition that failed before a pass this sync owed the
             // space (it was not served only for its rotation's retry) is a

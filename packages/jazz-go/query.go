@@ -295,6 +295,53 @@ func (q *Query[R]) One(ctx context.Context, db Querier) (*R, error) {
 	return &row, nil
 }
 
+// AllAsOf reads every matching row as of Unix milliseconds, returning the
+// rows and the time the server answered at, in milliseconds.
+func (q *Query[R]) AllAsOf(ctx context.Context, db Querier, milliseconds uint64) ([]R, uint64, error) {
+	if err := checkSelect[R](q.table, q.readable()); err != nil {
+		return nil, 0, err
+	}
+	args := q.args()
+	args["asOf"] = milliseconds
+	var result struct {
+		Rows []json.RawMessage `json:"rows"`
+		AsOf uint64            `json:"asOf"`
+	}
+	if err := db.call(ctx, "allAsOf", args, &result); err != nil {
+		return nil, 0, err
+	}
+	rows, err := decodeRows[R](db.computed(), q.table, result.Rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rows, result.AsOf, nil
+}
+
+// OneAsOf reads the first matching row as of Unix milliseconds, returning
+// nil if none matches and the time the server answered at, in milliseconds.
+func (q *Query[R]) OneAsOf(ctx context.Context, db Querier, milliseconds uint64) (*R, uint64, error) {
+	if err := checkSelect[R](q.table, q.readable()); err != nil {
+		return nil, 0, err
+	}
+	args := q.args()
+	args["asOf"] = milliseconds
+	var result struct {
+		Row  *json.RawMessage `json:"row"`
+		AsOf uint64           `json:"asOf"`
+	}
+	if err := db.call(ctx, "oneAsOf", args, &result); err != nil {
+		return nil, 0, err
+	}
+	if result.Row == nil {
+		return nil, result.AsOf, nil
+	}
+	var row R
+	if err := decodeRow(db.computed(), q.table, *result.Row, &row); err != nil {
+		return nil, 0, err
+	}
+	return &row, result.AsOf, nil
+}
+
 // Insert inserts row (an insert struct N) into table and returns the
 // inserted row R, with its id.
 func Insert[N, R any](ctx context.Context, db Querier, table string, row N, opts ...WriteOption) (R, error) {

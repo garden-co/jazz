@@ -630,6 +630,11 @@ class BackendDb extends Db implements BackendMutationErrorSink {
     );
   }
 
+  /** The shared backend runtime owns uploads outside Db's connection manager. */
+  pendingBackendUploads(): number {
+    return this.coreSource.currentRuntime?.uploadStatus?.().pending ?? 0;
+  }
+
   override get encryption(): Encryption {
     return (this.keylessEncryption ??= this.coreSource.encryptionFor(this)) ?? super.encryption;
   }
@@ -746,6 +751,11 @@ class BackendDb extends Db implements BackendMutationErrorSink {
     if (this.mutationErrorSinkRef)
       this.coreSource.detachMutationErrorSink(this.mutationErrorSinkRef);
   }
+}
+
+/** @internal Count writes at risk when closing a backend client. */
+export function pendingBackendUploads(db: Db): number {
+  return db instanceof BackendDb ? db.pendingBackendUploads() : db.getSyncStatus().pendingUploads;
 }
 
 function assertValidBackendConfig(config: BackendContextConfig): void {

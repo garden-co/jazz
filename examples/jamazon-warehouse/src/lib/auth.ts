@@ -2,7 +2,7 @@ import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
 import { jazzAdapter } from "jazz-tools/better-auth-adapter";
 import { app } from "@/jazz.generated";
-import { jazz } from "./jazz.server";
+import { jazzClient } from "./jazz.server";
 import { appOrigin, serverSecret, trustedOrigins } from "./config";
 
 export const auth = betterAuth({
@@ -13,7 +13,7 @@ export const auth = betterAuth({
   rateLimit: process.env.JAZZ_E2E_DISABLE_AUTH_RATE_LIMIT === "1" ? { enabled: false } : undefined,
   trustedOrigins,
   secret: serverSecret("BETTER_AUTH_SECRET"),
-  database: jazzAdapter({ db: async () => (await jazz()).db, schema: app.wasmSchema }),
+  database: jazzAdapter({ db: async () => (await jazzClient()).db, schema: app.wasmSchema }),
   emailAndPassword: {
     enabled: true,
     autoSignIn: true,

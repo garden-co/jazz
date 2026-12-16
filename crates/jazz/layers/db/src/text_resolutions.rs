@@ -365,7 +365,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // is refused whatever this sees. The cut keeps check 1 from ever
         // depending on that order.
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),

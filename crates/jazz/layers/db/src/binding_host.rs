@@ -356,7 +356,9 @@ fn restore_options_as<O: HostObject>(
 }
 
 /// `{ read_view? | readView?, tier?, include_deleted?, first_load_remote_wait_ms?, splices?,
-/// backlog_rows? }`.
+/// backlog_rows?, as_of_ms? }`. A read as of an exact position
+/// ([`crate::db::AsOf::Position`]) is Rust's alone: `as_of_position` is
+/// refused, not read as a present read.
 pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     let mut opts = ReadOpts::default();
     for name in ["read_view", "readView"] {
@@ -395,7 +397,28 @@ pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     if let Some(rows) = options.get("backlog_rows")? {
         opts.backlog_rows = Some(backlog_rows(O::number(&rows))?);
     }
+    if let Some(ms) = options.get("as_of_ms")? {
+        opts.as_of = Some(crate::db::AsOf::Time(whole_number(
+            O::number(&ms),
+            "as_of_ms must be a non-negative whole number of Unix milliseconds",
+        )?));
+    }
+    if options.get("as_of_position")?.is_some() {
+        return Err(HostError::Argument(
+            "as_of_position is not a read option: read as of a time with as_of_ms".into(),
+        ));
+    }
     Ok(opts)
+}
+
+/// A whole, non-negative number a host passes, or `error`.
+fn whole_number(value: Option<f64>, error: &str) -> HostResult<u64> {
+    match value {
+        Some(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 => {
+            Ok(n as u64)
+        }
+        _ => Err(HostError::Argument(error.to_owned())),
+    }
 }
 
 /// A backlog limit as a host passes it: a whole number of rows, at least 1.
@@ -1962,7 +1985,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         open_transaction_id: Option<&str>,
         author: Option<&[u8]>,
         claims: Option<serde_json::Value>,
-    ) -> HostResult<HostFuture<(Vec<u8>, Vec<UnreadableRow>)>> {
+    ) -> HostResult<HostFuture<(Vec<u8>, Vec<UnreadableRow>, Option<u64>)>> {
         let opts = read_opts(opts)?;
         let open_tx = open_transaction_id.map(open_transaction).transpose()?;
         // A transaction bound to a session reads as it.
@@ -2006,6 +2029,8 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             .is_none()
             .then(|| self.waiting_reader(&opts))
             .flatten();
+        // The position a read of the past was answered at, by its last run.
+        let answered = Rc::new(Cell::new(None));
         Ok(Box::pin(self.parked(async move {
             let coverage: Option<&dyn Fn() -> bool> = require_coverage.then_some(&expired);
             let coverage_again: Option<&dyn Fn() -> bool> =
@@ -2021,14 +2046,19 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     let left = deadline.saturating_duration_since(web_time::Instant::now());
                     *timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                 }
-                let read = db.all_serialized_query_reporting(
+                let read = db.all_serialized_query_answered(
                     &query,
                     opts,
                     open_tx,
                     admission.clone(),
                     if again { coverage_again } else { coverage },
                 );
-                Box::pin(read) as futures::future::LocalBoxFuture<'_, _>
+                let answered = Rc::clone(&answered);
+                Box::pin(async move {
+                    let (result, unreadable, at) = read.await?;
+                    answered.set(at);
+                    Ok((result, unreadable))
+                }) as futures::future::LocalBoxFuture<'_, _>
             };
             let mut read = std::pin::pin!(async {
                 match &waiting {
@@ -2055,7 +2085,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     crate::binding_codec::encode_relation_snapshot(&snapshot)
                 }
             }?;
-            Ok((bytes, unreadable))
+            Ok((bytes, unreadable, answered.get()))
         })))
     }
 
@@ -2680,16 +2710,19 @@ pub fn unreadable_json(rows: &[UnreadableRow]) -> String {
     .to_string()
 }
 
-/// Keep omitted rows with their read until JavaScript asks for them.
+/// Keep omitted rows, and the position a read of the past was answered at,
+/// with their read until JavaScript asks for them.
 pub fn reporting_read(
-    future: HostFuture<(Vec<u8>, Vec<UnreadableRow>)>,
+    future: HostFuture<(Vec<u8>, Vec<UnreadableRow>, Option<u64>)>,
     unreadable: Rc<RefCell<Option<String>>>,
+    answered: Rc<Cell<Option<u64>>>,
 ) -> HostFuture<Vec<u8>> {
     Box::pin(async move {
-        let (bytes, rows) = future.await?;
+        let (bytes, rows, at) = future.await?;
         if !rows.is_empty() {
             *unreadable.borrow_mut() = Some(unreadable_json(&rows));
         }
+        answered.set(at);
         Ok(bytes)
     })
 }

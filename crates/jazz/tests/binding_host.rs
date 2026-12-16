@@ -176,6 +176,22 @@ fn options_objects_decode_as_the_typescript_runtime_sends_them() {
         binding_host::read_opts(&none()).unwrap(),
         ReadOpts::default()
     );
+    // A read of the past names a time in Unix ms. An exact position is
+    // Rust's alone: a binding or thin client naming one is refused.
+    assert_eq!(
+        binding_host::read_opts(&json!({ "as_of_ms": 1_793_523_600_000u64 }))
+            .unwrap()
+            .as_of,
+        Some(jazz::db::AsOf::Time(1_793_523_600_000))
+    );
+    assert!(
+        argument(binding_host::read_opts(&json!({ "as_of_position": 300 }))).contains("as_of_ms")
+    );
+    for bad in [json!(-1), json!(1.5), json!("1")] {
+        assert!(
+            argument(binding_host::read_opts(&json!({ "as_of_ms": bad }))).contains("as_of_ms")
+        );
+    }
 }
 
 #[test]
@@ -951,7 +967,8 @@ fn local_first_proof_expiring(seed: u8, app: &str, seconds: u64) -> (String, Str
     (token, author)
 }
 
-/// A backend admits each device account a request names (`forReqUser`), so
+/// A backend admits each device account a request names
+/// (`sessionFor(request, { deviceAccounts: true })`), so
 /// its admissions must not pile up: an admission drops the ones whose proof
 /// has expired. Reads the admission count through a testing-only accessor,
 /// since an expired admission is otherwise indistinguishable from a dropped

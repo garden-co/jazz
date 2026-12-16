@@ -96,9 +96,17 @@ describe("offline persistent schema bootstrap", () => {
         });
         await redeployFront(oldApp, oldPermissionsFile);
         // The app's backend seeds the row.
-        await front!.jazz.db
-          .upsert(oldApp.entries, randomUUID(), { text: "retained row" })
-          .wait({ tier: "global" });
+        const backend = await front!.jazz.createClient({
+          app: oldApp,
+          permissions: oldPermissionsFile,
+        });
+        try {
+          await backend.db
+            .upsert(oldApp.entries, randomUUID(), { text: "retained row" })
+            .wait({ tier: "global" });
+        } finally {
+          await backend.close();
+        }
         const original = await open(oldApp, "reader");
         expect(await original.db.all(oldApp.entries, { tier: "remote" })).toHaveLength(1);
         await close(original.session);
