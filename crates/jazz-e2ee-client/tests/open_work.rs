@@ -4497,3 +4497,42 @@ fn a_space_stalling_in_a_batch_fails_alone_and_the_others_are_served() {
         }
     });
 }
+
+/// Contract: a batch ends at the first space that writes deliveries, so a
+/// transaction writes at most one space's: that space's own step goes on
+/// with it, and the spaces after it are not run.
+///
+/// Revert check: without the batch's end at a space that wrote, the
+/// second space is run in the same transaction (`Some`).
+#[test]
+fn a_batch_ends_at_the_first_space_that_writes() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 2);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let adder = alice.open_quiet(&server);
+        for space in &spaces {
+            adder.add_member(&server, *space, &carol.id());
+        }
+        adder.close();
+
+        let session = bob.open_quiet(&server);
+        let addresses: Vec<_> = spaces.iter().map(|space| session.address(*space)).collect();
+        let outcomes = drive(
+            &server,
+            &[&session.db],
+            session
+                .client
+                .background_steps_for_test(&session.db, &addresses),
+        )
+        .unwrap();
+        assert!(matches!(outcomes[0], Some(Ok(true))), "{outcomes:?}");
+        assert!(outcomes[1].is_none(), "{outcomes:?}");
+        pump(&server, &session.db);
+        assert_eq!(deliveries_to(&server, spaces[0], &carol.id()), 1);
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 0);
+        session.close();
+    });
+}
