@@ -2377,31 +2377,27 @@ fn a_complete_read_conflicts_once_its_reader_lost_the_row() {
 }
 
 /// The check reads the rows evidence written since the cut governs, not
-/// the table: ten times the unrelated projects cost about the same.
+/// the table: ten times the unrelated projects take about the same SQLite
+/// steps.
 #[test]
 fn a_complete_read_past_an_unrelated_change_does_not_scan_its_table() {
-    let timed = |others| {
+    let work = |others| {
         let (world, cut) = projects_and_an_unrelated_join(others);
-        (0..5)
-            .map(|_| {
-                let start = std::time::Instant::now();
-                let answer = pinned_answer(
-                    &world,
-                    the_project(),
-                    cut,
-                    Some(jazz::db::PinnedRead::Complete),
-                );
-                let spent = start.elapsed();
-                assert!(!conflicted(&answer), "{answer:?}");
-                spent
-            })
-            .min()
-            .unwrap()
+        work_done();
+        let answer = pinned_answer(
+            &world,
+            the_project(),
+            cut,
+            Some(jazz::db::PinnedRead::Complete),
+        );
+        let spent = work_done();
+        assert!(!conflicted(&answer), "{answer:?}");
+        spent
     };
-    let (few, many) = (timed(500), timed(5_000));
+    let (few, many) = (work(500), work(5_000));
     assert!(
         many < few * 2,
-        "500 projects {few:?}, 5000 projects {many:?}"
+        "500 projects {few} steps, 5000 projects {many} steps"
     );
 }
 
@@ -2700,29 +2696,24 @@ fn a_complete_read_of_inherited_rows_traces_a_relation_policy() {
 
 /// Tracing the relation policy through the inherited tasks reads the rows
 /// the member written since governs: ten times the unrelated projects and
-/// tasks cost about the same. (It reads the tasks of Bob's project, so
+/// tasks take about the same SQLite steps. (It reads the tasks of Bob's project, so
 /// the read itself reads no more rows.)
 #[test]
 fn a_complete_read_of_inherited_rows_does_not_scan_their_table() {
     let his_tasks = tasks().filter(eq(col("project"), lit(Value::Uuid(project().0))));
-    let timed = |others| {
+    let work = |others| {
         let (world, cut) = projects_and_an_unrelated_join_under(member_relation(), others);
-        (0..5)
-            .map(|_| {
-                let start = std::time::Instant::now();
-                let complete = Some(jazz::db::PinnedRead::Complete);
-                let answer = pinned_answer(&world, his_tasks.clone(), cut, complete);
-                let spent = start.elapsed();
-                assert!(!conflicted(&answer), "{answer:?}");
-                spent
-            })
-            .min()
-            .unwrap()
+        work_done();
+        let complete = Some(jazz::db::PinnedRead::Complete);
+        let answer = pinned_answer(&world, his_tasks.clone(), cut, complete);
+        let spent = work_done();
+        assert!(!conflicted(&answer), "{answer:?}");
+        spent
     };
-    let (few, many) = (timed(500), timed(5_000));
+    let (few, many) = (work(500), work(5_000));
     assert!(
         many < few * 2,
-        "500 projects {few:?}, 5000 projects {many:?}"
+        "500 projects {few} steps, 5000 projects {many} steps"
     );
 }
 
@@ -4640,4 +4631,11 @@ fn a_pinned_gathers_edges_follow_the_readers_access() {
         }
     }
     assert!(leaks.is_empty(), "sent what Bob may not have: {leaks:#?}");
+}
+
+/// The SQLite steps this thread's reads and policy checks ran since the
+/// last call: work that grows with the rows visited, unlike wall time,
+/// which grows with whatever else the machine is doing.
+fn work_done() -> u64 {
+    jazz::db::take_vm_steps_for_test() + jazz::db::take_check_vm_steps_for_test()
 }
