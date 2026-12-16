@@ -1000,6 +1000,15 @@ impl E2eeClient {
         Ok(db.all(&query, read).await?.len())
     }
 
+    /// The host reports the link's state from here, without a change to
+    /// it: a host that took the connection for up at its start and tells
+    /// only when it goes down. Like [`Self::set_online`], it lets the
+    /// delivery pass's reads wait for the server, which the offline notice
+    /// ends; whether the client is online is left as it is.
+    pub fn note_link_reported(&self) {
+        self.shared.keys.borrow_mut().link_reported = true;
+    }
+
     /// Whether the client is online: offline, equality queries compute no
     /// tokens and match every row of the space instead (protocol §4.5).
     pub fn set_online(&self, online: bool) {
@@ -1011,6 +1020,7 @@ impl E2eeClient {
                 .invalidate_rotation_checks(&mut keys);
         }
         keys.online = online;
+        keys.link_reported = true;
         drop(keys);
         if !online {
             for (_, waiter) in self.shared.offline_waiters.take() {

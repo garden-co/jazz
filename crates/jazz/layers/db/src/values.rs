@@ -27,6 +27,13 @@ pub(crate) fn query_error(what: impl std::fmt::Display) -> Error {
 
 pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
     let error = error.into();
+    #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+    if let crate::storage::SqlError::Backend {
+        code: Some(code), ..
+    } = &error
+    {
+        crate::db::read_pool::note_refused_write(*code);
+    }
     // Only the large-value collation and functions interrupt a statement,
     // when a chunk it needs is not local (see `crate::large`).
     if matches!(error, crate::storage::SqlError::Backend { code: Some(code), .. } if code & 0xff == crate::storage::SQLITE_INTERRUPT)

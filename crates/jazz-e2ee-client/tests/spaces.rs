@@ -10616,3 +10616,193 @@ fn a_wait_that_timed_out_leaves_its_rows_and_a_later_wait_is_answered() {
         runtime.stop();
     });
 }
+
+/// Which part of Alice's client hears of the cut first, in
+/// [`deliver_after_a_cut`].
+#[derive(Clone, Copy, Debug)]
+enum CutOrder {
+    /// The runtime is told offline (the store still linked, the server
+    /// silent), then the app calls `keysDeliver`.
+    RuntimeFirst,
+    /// The store drops its link while the runtime still counts as online,
+    /// then the app calls `keysDeliver`.
+    StoreFirst,
+    /// The app calls `keysDeliver` online and its pass waits for the silent
+    /// server; then the store drops its link, the runtime still online.
+    StoreFirstDuringTheCall,
+}
+
+/// How Alice's host told her runtime about the link before the cut, in
+/// [`deliver_after_a_cut`].
+#[derive(Clone, Copy, Debug)]
+enum HostStart {
+    /// Told online (`set_online(true)`), as the browser and Node hosts do.
+    ToldOnline,
+    /// Told nothing, the first live link only noted (`note_link_live`): a
+    /// Rust-client host, whose runtime takes the connection for up and is
+    /// told only when it goes down.
+    FirstLiveNoted,
+}
+
+/// Alice's owner-only space "plans", every delivery done, with her runtime
+/// online and idle, its host started as `start`; then the link is lost,
+/// heard of in `order`, and the app calls `keysDeliver`. Its answer, once
+/// the runtime and the store both know if it did not answer before.
+fn deliver_after_a_cut(start: HostStart, order: CutOrder) -> serde_json::Value {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let mut alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    pump(&server, &alice.db);
+    let link = alice._link.take().unwrap();
+    let client = Rc::new(alice.client);
+    let db = Rc::new(alice.db);
+    let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+        jazz_e2ee_client::host::runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+        Rc::clone(&db),
+    );
+    match start {
+        HostStart::ToldOnline => runtime.set_online(true),
+        HostStart::FirstLiveNoted => runtime.note_link_live(),
+    }
+    let mut idle = 0;
+    drive(&server, &[&db], async {
+        while idle <= 50 {
+            runtime.drive();
+            let state = runtime.state();
+            if state["status"] == "active" && state["stage"] == "idle" {
+                idle += 1;
+            }
+            futures::pending!();
+        }
+    });
+
+    // From here the server never runs again.
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut store_linked = true;
+    let mut runtime_online = true;
+    let mut call = match order {
+        CutOrder::RuntimeFirst => {
+            runtime.set_online(false);
+            runtime_online = false;
+            runtime.call("keysDeliver".to_owned(), serde_json::Value::Null)
+        }
+        CutOrder::StoreFirst => {
+            assert!(db.detach_connection(&link));
+            store_linked = false;
+            runtime.call("keysDeliver".to_owned(), serde_json::Value::Null)
+        }
+        CutOrder::StoreFirstDuringTheCall => {
+            let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+            for _ in 0..200 {
+                runtime.drive();
+                assert!(
+                    call.as_mut().poll(&mut context).is_pending(),
+                    "the pass needs the authority's read"
+                );
+                block_on(db.tick()).unwrap();
+            }
+            assert!(db.detach_connection(&link));
+            store_linked = false;
+            call
+        }
+    };
+    for _ in 0..200 {
+        runtime.drive();
+        if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+            runtime.stop();
+            return answer.unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    }
+    // Still waiting: the other side hears of the cut too, as it does soon
+    // after in an app.
+    if runtime_online {
+        runtime.set_online(false);
+    }
+    if store_linked {
+        assert!(db.detach_connection(&link));
+    }
+    runtime.drive();
+    let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+        panic!("the call still waits once both know: {}", runtime.state());
+    };
+    runtime.stop();
+    answer.unwrap()
+}
+
+/// Contract: an explicit delivery made offline over a space whose
+/// deliveries are all done answers the same whichever part of the client
+/// hears of the cut first: the store dropping its link (before the call,
+/// or while the call's pass waits for the server), or the runtime being
+/// told it is offline. In an app the two arrive by separate paths (in the
+/// browser, the worker relays its link), so either may come first. The
+/// answer is the offline failure: what the space lacks is the authority's
+/// to say, and the replica the store keeps offline may not show a member
+/// added on another device.
+///
+/// ```text
+/// alice: "plans", nothing lacking ── link lost ──► keysDeliver
+///   runtime told offline first              ──► { failed: 1, reason: "…offline" }
+///   store's link dropped first              ──► the same
+///   store's link dropped during the call    ──► the same
+/// ```
+#[test]
+fn an_offline_delivery_answers_the_same_whichever_side_hears_of_the_cut_first() {
+    within(|| {
+        for order in [
+            CutOrder::RuntimeFirst,
+            CutOrder::StoreFirst,
+            CutOrder::StoreFirstDuringTheCall,
+        ] {
+            let answer = deliver_after_a_cut(HostStart::ToldOnline, order);
+            assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
+            assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
+            let reason = answer["failures"][0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("this client is offline"),
+                "{order:?}: {reason}"
+            );
+        }
+    });
+}
+
+/// Contract: a host that never tells its runtime the link is up (a
+/// Rust-client host: the runtime takes the connection for up, the first
+/// live link is only noted) gets the same offline answer on the session's
+/// first drop, whichever side hears of it first: once noted, the delivery
+/// pass's reads wait for the server, and the host's offline notice ends
+/// them.
+///
+/// ```text
+/// alice: never told online, first live link noted ── link lost ──► keysDeliver
+///   runtime told offline first              ──► { failed: 1, reason: "…offline" }
+///   store's link dropped first              ──► the same
+///   store's link dropped during the call    ──► the same
+/// ```
+#[test]
+fn an_offline_delivery_on_the_first_drop_after_a_noted_live_link_fails_offline() {
+    within(|| {
+        for order in [
+            CutOrder::RuntimeFirst,
+            CutOrder::StoreFirst,
+            CutOrder::StoreFirstDuringTheCall,
+        ] {
+            let answer = deliver_after_a_cut(HostStart::FirstLiveNoted, order);
+            assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
+            assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
+            let reason = answer["failures"][0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("this client is offline"),
+                "{order:?}: {reason}"
+            );
+        }
+    });
+}

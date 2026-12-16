@@ -1756,6 +1756,76 @@ mod tests {
         core.shutdown().await;
     }
 
+    /// The recovery the docs give for a new app whose first user is on an
+    /// older client: lowering the locked `refuse` to `unpublished-only`
+    /// through the admin route (what `setClassicalKeys(..., { allowLowering:
+    /// true })` calls) and raising it back tells the core exactly the
+    /// stages the E2EE recovery test in `jazz-e2ee-client`
+    /// (`a_frozen_classical_first_user_after_lowering_to_unpublished_only`)
+    /// builds with [`EncryptionSettings::switched`]: the earlier `refuse`
+    /// span kept, then `unpublished-only`, then `refuse` again.
+    ///
+    /// [`EncryptionSettings::switched`]: crate::portable::encryption_settings::EncryptionSettings::switched
+    #[tokio::test]
+    async fn lowering_and_raising_through_the_admin_route_tells_the_switched_stages() {
+        use crate::portable::encryption_settings::ClassicalKeys;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start_encrypted(dir.path(), jazz::tools::AppId::random()).await;
+        first_e2ee_row(&core).await;
+        let locked = stored_settings(&core).await;
+        assert_eq!(locked.classical_keys, ClassicalKeys::Refuse);
+        let cut = locked.refuse_from.expect("a refusal cut");
+
+        let told_stages = async |core: &JazzServer| {
+            core.server_state()
+                .runtime()
+                .unwrap()
+                .with_db_for_test(|db| Ok(db.encryption_stages()))
+                .await
+                .unwrap()
+        };
+
+        let lowered_at = accepted_through(&core).await;
+        let unpublished = serde_json::json!({ "classicalKeys": "unpublished-only" });
+        assert_eq!(
+            command(
+                &core,
+                "encryption-settings",
+                ADMIN,
+                serde_json::json!({ "classicalKeys": "unpublished-only", "allowLowering": true }),
+            )
+            .await,
+            (StatusCode::OK, unpublished)
+        );
+        let lowered = locked
+            .clone()
+            .switched(ClassicalKeys::UnpublishedOnly, lowered_at);
+        assert_eq!(stored_settings(&core).await, lowered);
+        assert_eq!(told_stages(&core).await, Some(lowered.stages()));
+        assert_eq!(
+            lowered.stages().earlier.last().map(|earlier| earlier.stage),
+            Some(jazz::protocol::EncryptionStage::Refuse {
+                unpublished_from: cut,
+                from: cut,
+            }),
+            "the locked refuse span is kept"
+        );
+
+        insert_device_key(&core).await;
+        core.server_state().runtime().unwrap().tick_for_test().await;
+        let raised_at = accepted_through(&core).await;
+        let refuse = serde_json::json!({ "classicalKeys": "refuse" });
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, refuse.clone()).await,
+            (StatusCode::OK, refuse)
+        );
+        let raised = lowered.switched(ClassicalKeys::Refuse, raised_at);
+        assert_eq!(stored_settings(&core).await, raised);
+        assert_eq!(told_stages(&core).await, Some(raised.stages()));
+        assert!(!admits_older_clients(&core).await);
+        core.shutdown().await;
+    }
+
     /// An app upgraded to encryption whose E2EE tables are still empty, by
     /// a restart onto an encrypting schema or by a deployment to a running
     /// core, stays provisional: nothing stored, `accept` told, and clients
