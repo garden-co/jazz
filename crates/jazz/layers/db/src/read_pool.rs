@@ -157,7 +157,7 @@ pub struct ReadPoolTuning {
     pub idle_close: Duration,
     /// How many workers may hold a connection, set from outside (a memory
     /// governor): workers from this index up close theirs within
-    /// [`ALLOWANCE_POLL`] and take no new reads while another may. At 0 the
+    /// a quarter second and take no new reads while another may. At 0 the
     /// host should not submit (it would still be served, by a worker that
     /// closes again after).
     pub allowance: Arc<AtomicUsize>,

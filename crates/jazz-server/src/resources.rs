@@ -197,10 +197,10 @@ const RESTORE_MARGIN_DIVISOR: u64 = 10;
 /// for a wide schema), which a lower cache budget cannot release.
 ///
 /// - Over the RSS target, while read worker pools run, it allows one worker
-///   per store, then none, waiting [`SHED_WAIT_STEPS`] after each for the
+///   per store, then none, waiting a few steps after each for the
 ///   memory to go; only then does the cache budget step down.
 /// - A level comes back (none, then one, then all) only after memory has
-///   stayed a tenth under the target for [`RESTORE_CALM_STEPS`] with the
+///   stayed a tenth under the target for a minute of steps with the
 ///   cache budget back at its ceiling, so workers don't flap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadWorkerShedder {
