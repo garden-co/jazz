@@ -9,6 +9,7 @@
  */
 import type { WasmSchema } from "../drivers/types.js";
 import {
+  DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS,
   PersistedWriteRejectedError,
   resolveWriteWaitTier,
   setAfterGlobalWait,
@@ -1160,12 +1161,16 @@ export function encryptedTable(schema: WasmSchema, table: string): boolean {
 /**
  * @internal How `members.add` checks for an existing membership, and how
  * `members.list` reads, whatever the client's default read tier. Online, a
- * read waits up to 5 s for the server's answer, so a device with a fresh
+ * read waits for the server's answer up to a client's default first-load
+ * wait (`DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS`), so a device with a fresh
  * store sees memberships other devices made. Offline it reads this client's
  * local data at once: a remote read (Node's default) fails offline, and an
  * add would be lost before it was written.
  */
-export const MEMBERS_READ = { tier: "local-first", firstLoadRemoteWaitMs: 5_000 } as const;
+export const MEMBERS_READ = {
+  tier: "local-first",
+  firstLoadRemoteWaitMs: DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS,
+} as const;
 
 type MemberTable = TableMeta<"__e2ee_members", MemberRow, MemberAddress, Partial<MemberAddress>>;
 type MemberSpace = [space: SpaceRef] | [table: EncryptionSpaceTable, id: string];
