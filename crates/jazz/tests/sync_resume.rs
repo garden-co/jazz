@@ -3375,18 +3375,16 @@ fn alice_on(server: &Db) -> (Db, jazz::db::Upstream, Rc<RefCell<usize>>, Resumes
 
 /// A transaction's read at its snapshot resumes from where alice's last
 /// one settled, and returns exactly what a fresh one would: a message
-/// deleted, one moved to a room she cannot read and the messages of a
-/// room she left (unchanged themselves) are gone from the result and
-/// from her replica, and nothing ships.
+/// deleted and one moved to a room she cannot read are gone from the
+/// result and from her replica, and nothing ships.
 ///
 /// ```text
-/// alice in rooms 0, 1 ──snapshot read: m0..m5──► m0 deleted, m2 moved to room 2,
-/// alice leaves room 1 ──snapshot read (resumes): m4 only, 0 rows ship
+/// alice in room 0 ──snapshot read: m0, m2, m4──► m0 deleted, m2 moved to room 2
+/// ──snapshot read (resumes): m4 only, 0 rows ship
 /// ```
 #[test]
 fn a_resumed_snapshot_read_drops_rows_that_left_before_its_snapshot() {
     let server = seeded(3);
-    seed_as_system(&server, "memberships", id(2, 1), membership(1));
     seed_as_system(
         &server,
         "rooms",
@@ -3395,7 +3393,7 @@ fn a_resumed_snapshot_read_drops_rows_that_left_before_its_snapshot() {
     );
     let (client, _upstream, shipped, resumes) = alice_on(&server);
     let first = snapshot_read(&server, &client, &shipped, &resumes, || {});
-    assert_eq!(first.rows.len(), 6);
+    assert_eq!(first.rows.len(), 3);
     assert!(!first.resumed);
 
     block_on(server.delete("messages", id(3, 0), Default::default())).unwrap();
@@ -3406,7 +3404,6 @@ fn a_resumed_snapshot_read_drops_rows_that_left_before_its_snapshot() {
         Default::default(),
     ))
     .unwrap();
-    block_on(server.delete("memberships", id(2, 1), Default::default())).unwrap();
 
     let second = snapshot_read(&server, &client, &shipped, &resumes, || {});
     assert!(second.resumed, "the snapshot read resumes");
@@ -3421,16 +3418,16 @@ fn a_resumed_snapshot_read_drops_rows_that_left_before_its_snapshot() {
 }
 
 /// A resumed snapshot read ships what entered or changed before its
-/// snapshot, the messages of a room alice joined (unchanged themselves)
-/// included, and nothing else; a message changed after the snapshot is
+/// snapshot and nothing else; a message changed after the snapshot is
 /// read as it was then, and its current version still reaches the
-/// replica, as a fresh read's would.
+/// replica, as a fresh read's would. (Rows that enter without changing
+/// need an access input to move, and then the read opens fresh: see
+/// [`a_snapshot_read_after_access_lost_and_regained_returns_what_a_fresh_one_would`].)
 ///
 /// ```text
-/// alice in room 0 ──snapshot read: m0, m2, m4──► m0 edited, m6 added, alice joins room 1
+/// alice in room 0 ──snapshot read: m0, m2, m4──► m0 edited, m6 added
 /// ──snapshot read (resumes), m2 edited after its snapshot:
-///   m0', m1, m2, m3, m4, m5, m6; ships m0', m6, m1, m3, m5 and m2' (current),
-///   and the memberships that make them readable
+///   m0', m2, m4, m6; ships m0', m6 and m2' (current), with what makes them readable
 /// ```
 #[test]
 fn a_resumed_snapshot_read_ships_rows_that_entered_or_changed_before_its_snapshot() {
@@ -3455,7 +3452,6 @@ fn a_resumed_snapshot_read_ships_rows_that_entered_or_changed_before_its_snapsho
             ("body", Value::String("m6".into())),
         ]),
     );
-    seed_as_system(&server, "memberships", id(2, 1), membership(1));
     let at_snapshot = messages(&server, Some(alice()));
 
     let second = snapshot_read(&server, &client, &shipped, &resumes, || {
@@ -3475,16 +3471,17 @@ fn a_resumed_snapshot_read_ships_rows_that_entered_or_changed_before_its_snapsho
         "the replica holds every message as it is now"
     );
     assert_eq!(
-        second.shipped, 8,
-        "m0', m6, the three messages of room 1 and m2's current version, with \
-         the two memberships that make them readable"
+        second.shipped, 4,
+        "m0', m6 and m2's current version, with the membership that makes \
+         them readable; m2 as of the snapshot and m4 are held"
     );
 }
 
 /// A row a snapshot read's listing dropped (access lost while away, no
 /// `AccessLost` crosses), then readable again without changing, reaches
-/// the replica when an older snapshot read of it resumes: the eviction
-/// made that read's resume point untrue.
+/// the replica when an older snapshot read of it asks again: the eviction
+/// made that read's resume point untrue, and the change to access since
+/// it settled opens it fresh too.
 ///
 /// ```text
 /// alice reads m0 at a snapshot ──► access lost while away; a snapshot read of
@@ -3587,28 +3584,103 @@ fn a_resumed_snapshot_read_still_validates_the_rows_it_did_not_ship() {
 /// one as of the snapshot, so a row deleted in between must ship again.
 ///
 /// ```text
-/// tx: read rooms (snapshot S) ──► m0 deleted; a one-shot read of messages settles past S,
-/// and m0 leaves the replica ──► tx reads messages at S: fresh, m0 m2 m4
+/// tx B: read rooms (snapshot S) ──► m0 deleted ──► tx A: read rooms (snapshot S' > S),
+/// read messages at S': m2, m4 (m0 leaves the replica, resume point S')
+/// ──► tx B reads messages at S: fresh, m0 m2 m4
 /// ```
 #[test]
 fn a_snapshot_read_whose_last_result_settled_after_its_snapshot_opens_fresh() {
     let server = seeded(3);
     let (client, _upstream, shipped, resumes) = alice_on(&server);
-    let open = jazz::tools::OpenTransactionId::new();
-    block_on(client.begin_serializable(open)).unwrap();
-    let read = snapshot_read_in(&server, &client, &shipped, &resumes, open, || {
-        block_on(server.delete("messages", id(3, 0), Default::default())).unwrap();
-        assert_eq!(read_once(&server, &client), [id(3, 2), id(3, 4)]);
-        assert_eq!(messages(&client, None).len(), 2, "m0 left the replica");
-    });
-    client.abandon_transaction_handle(open).unwrap();
+    let rooms = client.prepare_query(&Query::from("rooms")).unwrap();
+    let earlier = jazz::tools::OpenTransactionId::new();
+    block_on(client.begin_serializable(earlier)).unwrap();
+    drive_with(
+        &server,
+        &client,
+        client.tx_ref(earlier).all_prepared(&rooms),
+    )
+    .unwrap();
+    block_on(server.delete("messages", id(3, 0), Default::default())).unwrap();
+    let later = snapshot_read(&server, &client, &shipped, &resumes, || {});
+    assert_eq!(later.rows.len(), 2);
+    assert_eq!(messages(&client, None).len(), 2, "m0 left the replica");
+
+    let messages_query = client.prepare_query(&Query::from("messages")).unwrap();
+    let asked = resumes.borrow().len();
+    let rows = drive_with(
+        &server,
+        &client,
+        client.tx_ref(earlier).all_prepared(&messages_query),
+    )
+    .unwrap();
+    client.abandon_transaction_handle(earlier).unwrap();
     assert_eq!(
-        read.rows,
+        resumes.borrow()[asked..],
+        [true],
+        "it names the later resume point"
+    );
+    assert_eq!(
+        bodies(&rows),
         [
             (id(3, 0), "m0".to_owned()),
             (id(3, 2), "m2".to_owned()),
             (id(3, 4), "m4".to_owned())
         ],
-        "the result as of the snapshot"
+        "the result as of the earlier snapshot"
+    );
+}
+
+/// A read at a transaction's snapshot judges the versions it reads by
+/// access as it is when it is answered: alice's membership ended between
+/// her snapshot and her read, so the read returned nothing, and her
+/// replica holds nothing from it. Once she rejoins, a later snapshot read
+/// returns every message again, though none changed: a policy input moved
+/// since that read settled, so it opens fresh rather than resuming from a
+/// result its replica never held.
+///
+/// ```text
+/// tx: read rooms (snapshot S) ──► alice's membership deleted ──► tx reads messages at S: none
+/// alice rejoins room 0 (m0, m2, m4 unchanged) ──► a snapshot read: m0, m2, m4 ship
+/// ```
+#[test]
+fn a_snapshot_read_after_access_lost_and_regained_returns_what_a_fresh_one_would() {
+    let server = seeded(3);
+    let (client, _upstream, shipped, resumes) = alice_on(&server);
+    let first = snapshot_read(&server, &client, &shipped, &resumes, || {
+        block_on(server.delete("memberships", id(2, 0), Default::default())).unwrap();
+    });
+    assert!(
+        first.rows.is_empty(),
+        "access is judged when the read is answered"
+    );
+    seed_as_system(&server, "memberships", id(2, 1), membership(0));
+    let second = snapshot_read(&server, &client, &shipped, &resumes, || {});
+    assert_eq!(second.rows, messages(&server, Some(alice())));
+    assert_eq!(second.rows.len(), 3);
+    assert_eq!(messages(&client, None), second.rows);
+}
+
+/// A present read never resumes from where a snapshot read of the same
+/// query settled: the snapshot read's result was judged by access when it
+/// was answered, so it is kept apart.
+///
+/// ```text
+/// tx: read rooms (snapshot S) ──► alice's membership deleted ──► tx reads messages at S: none
+/// alice rejoins room 0 ──► a one-shot read of messages: m0, m2, m4
+/// ```
+#[test]
+fn a_present_read_never_resumes_from_where_a_snapshot_read_settled() {
+    let server = seeded(3);
+    let (client, _upstream, shipped, resumes) = alice_on(&server);
+    let first = snapshot_read(&server, &client, &shipped, &resumes, || {
+        block_on(server.delete("memberships", id(2, 0), Default::default())).unwrap();
+    });
+    assert!(first.rows.is_empty());
+    seed_as_system(&server, "memberships", id(2, 1), membership(0));
+    assert_eq!(read_once(&server, &client), [id(3, 0), id(3, 2), id(3, 4)]);
+    assert!(
+        !*resumes.borrow().last().unwrap(),
+        "the present read opens fresh"
     );
 }
