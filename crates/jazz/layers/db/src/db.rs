@@ -11867,6 +11867,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 };
                 cells.insert(column.name.clone(), value);
             }
+            // A replacement can satisfy the new row's policy even when the
+            // tombstone belongs to another tenant on this same authority.
+            // Branch columns stay in the exact target and are omitted from
+            // the update. Check them too if explicitly supplied.
+            if let Some(name) = &table.partition_key
+                && let Some(proposed) = cells.get(name).or_else(|| content.get(name))
+            {
+                let column = table
+                    .column(name)
+                    .ok_or_else(|| rejected("Unknown partition column"))?;
+                let original = self.stored_cell(table, row, &key, column).await?;
+                if !matches!((original, proposed),
+                    (Some(Sql::Blob(bytes)), Value::Uuid(id)) if bytes == id.as_bytes()
+                ) {
+                    return Err(rejected("RESTORE cannot change the partition key"));
+                }
+            }
         }
         self.set_cells(
             stamp,
