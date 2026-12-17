@@ -11194,7 +11194,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// served to the reading session, or (one it wasn't, as after a restart)
     /// from the cut's own time, which is no later. A retry pins a fresh
     /// snapshot.
-    async fn require_complete(
+    pub(super) async fn require_complete(
         &self,
         prepared: &PreparedQuery,
         author: AuthorSubject,
@@ -19899,6 +19899,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // schema version does; commits by stored names (see below).
         let db = self.session_db(index).await;
         let active_schema = db.operation_schema();
+        if let SyncMessage::Read { view, span, .. } = &message
+            && self.session_features(index) & crate::wire::FEATURE_EXACT_SNAPSHOTS != 0
+        {
+            let pinned = match span {
+                ReadSpan::Once { at, .. } => *at,
+                ReadSpan::Live => None,
+            };
+            let frozen = frozen_at(view).map(|s| s.global_base.0);
+            if let Some(at) = pinned.max(frozen) {
+                self.shard().close_snapshot_locked(at).await?;
+            }
+        }
         match message {
             SyncMessage::Read {
                 id,
