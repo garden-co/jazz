@@ -42,7 +42,10 @@ jazz = { workspace = true, features = ["e2ee-client", "testing"] }
 jazz-e2ee = { workspace = true, features = ["conformance"] }
 postcard = { version = "1.1", features = ["alloc"] }
 # The core's `encryption-key-counts`, over the rows these tests' accounts write.
-jazz-server = { workspace = true, default-features = false }
+# Path only, no version: jazz-server depends on this crate, so a versioned dev
+# dependency would have to be on crates.io before this crate is published.
+# Cargo drops unversioned dev dependencies when it packages the crate.
+jazz-server = { path = "../jazz-server", default-features = false }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3.27.0"
 # Wall-clock benches (`benches/`).
