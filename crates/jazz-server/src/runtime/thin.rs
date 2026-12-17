@@ -1543,6 +1543,28 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                 )))),
             }
         }
+        ThinOp::CloseSnapshot {
+            at,
+            transaction: None,
+        } => {
+            block_on(db.shard().close_snapshot(*at)).map_err(|e| error_body(&e))?;
+            ThinBody::Ok
+        }
+        ThinOp::CloseSnapshot {
+            at,
+            transaction: Some(transaction),
+        } => {
+            let open = open_transaction(transaction).map_err(host_error)?;
+            block_on(db.begin_serializable_at(open, *at)).map_err(|e| error_body(&e))?;
+            thin.transactions.insert(
+                open,
+                ThinTransaction {
+                    serializable: true,
+                    refused: None,
+                },
+            );
+            ThinBody::Ok
+        }
         ThinOp::Begin { transaction, kind } => {
             let open = open_transaction(transaction).map_err(host_error)?;
             let kind = TransactionKind::parse(kind).map_err(host_error)?;

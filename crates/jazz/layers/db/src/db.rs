@@ -13754,6 +13754,8 @@ enum BatchKind {
         snapshot: Pos,
         reads: Vec<ReadRecord>,
         pinned: bool,
+        /// A supplied cut predates admission and requires history permission checks.
+        supplied: bool,
         /// On a client, its own commits still unsettled at begin: the
         /// snapshot includes them (reads see what this client wrote).
         own: Rc<[u64]>,
@@ -14510,6 +14512,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 reads: Vec::new(),
                 pinned: !self.is_client(),
                 own: own.into(),
+                supplied: false,
+            },
+        )
+    }
+
+    /// Begin on an authority at an exact, externally captured position.
+    /// Never substitute the current frontier for an unavailable snapshot.
+    pub async fn begin_serializable_at(&self, id: OpenTransactionId, at: u64) -> Result<(), Error> {
+        let _operation = self.write_operation().await;
+        self.shard().close_snapshot_locked(at).await?;
+        self.begin(
+            id,
+            BatchKind::Serializable {
+                snapshot: Pos::at(at),
+                pinned: true,
+                reads: Vec::new(),
+                own: Rc::default(),
+                supplied: true,
             },
         )
     }
@@ -15971,15 +15991,18 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         // Except for LocalOnly, a client hydrates a serializable read from
         // the authority at the snapshot first. LocalFirst may answer from
         // the replica when the link cannot answer.
-        let snapshot = match self.db.inner.batches.borrow().get(&self.id) {
+        let (snapshot, supplied) = match self.db.inner.batches.borrow().get(&self.id) {
             Some(Batch {
                 kind:
                     BatchKind::Serializable {
-                        snapshot, pinned, ..
+                        snapshot,
+                        pinned,
+                        supplied,
+                        ..
                     },
                 ..
-            }) => Some((*snapshot, *pinned)),
-            _ => None,
+            }) => (Some((*snapshot, *pinned)), *supplied),
+            _ => (None, false),
         };
         if let (Some(_), Some(flat_join)) = (snapshot, &prepared.query.flat_join) {
             // Its read set would need each occurrence's joined rows.
@@ -16022,6 +16045,24 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             Some(_) => Some(self.read_view(source, include_deleted).await?),
             None => None,
         };
+        // A caller-supplied position predates admission. Apply the same
+        // completeness check as a replica hydrating a serializable read.
+        if supplied && let (Some((at, _)), Some(author)) = (snapshot, identity) {
+            let inner = self.db.inner.without_overlay();
+            let owner = inner.owner();
+            let namespace = inner
+                .identity_namespace(prepared.source_schema(&owner))
+                .await?;
+            let read = ReadSpec {
+                include_deleted,
+                view: view.clone().flatten(),
+                cut: Some(Cut::at(at)),
+                ..ReadSpec::default()
+            };
+            inner
+                .require_complete(prepared, author, &read, None, namespace)
+                .await?;
+        }
         let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly

@@ -1428,6 +1428,19 @@ those bytes are refused with it at once until the fetch backoff ends.
   binding-codec subscription deltas, the same bytes the WASM and Node
   bindings hand to JavaScript, until `Unsubscribe` (answered `Closed` on the
   live query's id, then `Ok`) or an error that ends it.
+- Exact snapshots v1 is an opt-in authority extension on wire v6.
+  `FEATURE_EXACT_SNAPSHOTS` (bit 23) enables `CloseSnapshot` (appended thin
+  op tag 19, postcard fields `at: u64`, `transaction: Option<String>` in
+  order). The authority closes through the requested position and, if an
+  id is supplied, opens a serializable transaction at exactly that point.
+  It answers `Ok` or an error. A pending hold or a clock tick that has
+  not finished can prevent closure. A supplied position grants no history
+  access. Transaction reads require complete results under the session's
+  permissions. On sync links negotiating this feature, a pinned or frozen
+  read likewise closes through its position or returns `Refused` instead
+  of clamping it. Existing frame encodings and persisted snapshot references
+  are unchanged. A peer must not send tag 19 without negotiation. Links
+  without this feature keep the existing as-of behavior.
 - `UpdateLargeValuesWithOptions` is `UpdateLargeValues` with JSON write
   options `{ head, base?, updatedAtMs? }`: partial-value updates through a
   branch view (ch. 19 §19.12). It is an appended op (postcard tag 18) behind

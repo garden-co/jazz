@@ -1089,7 +1089,10 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         }
     };
     let thin = link.thin;
-    let mut thin_reader = ThinReader::default();
+    let mut thin_reader = ThinReader {
+        exact_snapshots: hello.features & jazz::wire::FEATURE_EXACT_SNAPSHOTS != 0,
+        ..Default::default()
+    };
     let opened = if thin {
         early
             .reporting(
@@ -1478,6 +1481,7 @@ type ThinAdmission = std::pin::Pin<
 /// the wait is a future the connection loop polls beside its other work.
 #[derive(Default)]
 struct ThinReader {
+    exact_snapshots: bool,
     /// Frames read and not yet handed on, oldest first, with their length.
     queue: VecDeque<(WireFrame, usize)>,
     assembler: jazz::thin::ThinAssembler,
@@ -1597,6 +1601,12 @@ impl ThinReader {
                 ),
             };
             match frame {
+                WireFrame::ThinRequest(request)
+                    if !self.exact_snapshots
+                        && matches!(request.op, jazz::thin::ThinOp::CloseSnapshot { .. }) =>
+                {
+                    return Err(thin_malformed("exact snapshots were not negotiated"));
+                }
                 WireFrame::ThinRequest(request) => runtime
                     .receive_thin_request(session, request, room)
                     .map_err(thin_stopped)?,
