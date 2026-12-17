@@ -2947,10 +2947,12 @@ impl LiveRead {
 }
 
 enum ReadLifetime {
-    /// `past`: a read of the past ([`ReadOpts::as_of`]), whose answer
-    /// judges nothing this replica holds now; a transaction's read at its
-    /// snapshot is judged as of that position.
+    /// `pinned`: answered as of a position, not the present. `past`: a
+    /// read of the past ([`ReadOpts::as_of`]), whose answer judges nothing
+    /// this replica holds now; a transaction's read at its snapshot is
+    /// judged as of that position.
     Once {
+        pinned: bool,
         past: bool,
     },
     Live(Box<LiveRead>),
@@ -7346,6 +7348,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
+    /// Stored tables whose rows decide whether `author` may read a version
+    /// of stored table `table`: what its read policy and its history rule
+    /// read, `table` itself included when they read other rows of it.
+    pub(super) fn access_tables(
+        &self,
+        schema: &Schema,
+        table: &str,
+        author: AuthorSubject,
+    ) -> Result<BTreeSet<String>, Error> {
+        let table = owned_table(schema, table)?;
+        let session = self.session(author);
+        let binding = BTreeMap::new();
+        let claims = crate::compile::Session::default();
+        let mut ctx = crate::compile::Ctx::new(schema, None, &claims, &binding);
+        ctx.operation_policy(table, Operation::Select, "a", &session)?;
+        ctx.history_policy(table, "hc", "a", &session)?;
+        Ok(ctx.tables)
+    }
+
     /// Whether written rows of `deps` may change what `author` can read in
     /// `table`. A dependency the read policy pins to a session value (`EXISTS
     /// memberships WHERE member = session.user ...`) matters only when a
@@ -9400,14 +9421,24 @@ const WATERMARKS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_watermarks \
 /// A remote query's `_jazz_watermarks` key: what it reads, and as whom.
 /// How far it reaches (tier and wait) is not part of it: every tier's
 /// result settles from the same server state.
+/// `pinned`: a read at a transaction's snapshot, whose resume point is
+/// kept apart from the present reads' of the same query: what it holds is
+/// its result as of the snapshot, judged by access when it was answered,
+/// which only a snapshot read resumes from (see [`Store::resume_from`]).
+/// A present read, or a client that predates snapshot resumes, never
+/// looks up that key.
 fn watermark_key(
     query: &Query,
     binding: &BTreeMap<String, Value>,
     include_deleted: bool,
     view: &ReadViewSourceSpec,
     author: AuthorSubject,
+    pinned: bool,
 ) -> [u8; 32] {
     let mut hasher = jazz_types::sha256::Hasher::new();
+    if pinned {
+        hasher.update(b"jazz snapshot read resume point v1");
+    }
     // A current-state read keeps the key it had before views were part of
     // it, so its resume point survives the upgrade.
     match view {
@@ -9769,7 +9800,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // present does: the authority resumes it only from a `since` at
             // or before the snapshot (see [`Store::resume_from`]). A read of
             // the past lists what was, not what this replica holds.
-            ReadLifetime::Once { past } => !past && matches!(view, ReadViewSourceSpec::Current),
+            ReadLifetime::Once { past, .. } => !past && matches!(view, ReadViewSourceSpec::Current),
         };
         let watermark = resumable.then(|| {
             watermark_key(
@@ -9778,6 +9809,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 include_deleted,
                 &view,
                 self.identity.author,
+                matches!(lifetime, ReadLifetime::Once { pinned: true, .. }),
             )
         });
         // A replica that cannot read its watermark opens fresh.
@@ -9820,6 +9852,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 include_deleted,
                 view.clone(),
                 ReadLifetime::Once {
+                    pinned: at.is_some(),
                     past: at.is_some() && mode == Some(PinnedRead::Past),
                 },
             )
@@ -11484,6 +11517,55 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             for table in inputs.clone() {
                 if policies.by_stored(&table).is_some() {
                     inputs.extend(self.read_policy_tables(policies, &table, author)?);
+                }
+            }
+        }
+        // A read at a cut (a transaction's snapshot) judges each version it
+        // reads by access as it is when the read is answered, not as of the
+        // cut (the history rule, and the read policy of a version still
+        // current). The result the replica holds from `since` was judged
+        // that way, when it was answered: it is the result as of `since`
+        // only if nothing access is judged by has changed since. So it
+        // resumes only when no table but the read's own has a version after
+        // `since`, nor its own when its access reads other rows of it;
+        // otherwise it opens fresh. A row of its own table changed since
+        // ships as changed, or is judged again below as any resume does.
+        if read.cut.is_some() {
+            let root = self.owner().table(&query.table)?.stored.clone();
+            let mut judged: BTreeSet<String> = inputs
+                .iter()
+                .filter(|table| **table != root)
+                .cloned()
+                .collect();
+            if let Some(author) = identity {
+                let mut schemas = vec![policies];
+                if let Some(then) = then {
+                    schemas.push(then.policies.policy_schema());
+                }
+                for schema in schemas {
+                    for table in &inputs {
+                        if schema.by_stored(table).is_some() {
+                            judged.extend(self.access_tables(schema, table, author)?);
+                        }
+                    }
+                }
+            }
+            for table in &judged {
+                if self.owner().by_stored(table).is_none() {
+                    return Ok(None);
+                }
+                let newer: Option<i64> = self
+                    .conn
+                    .cached_row(
+                        &format!("SELECT 1 FROM {} WHERE _clock > ?1 LIMIT 1", quote(table)),
+                        [since as i64],
+                        |r| r.get(0),
+                    )
+                    .await
+                    .optional()
+                    .map_err(storage)?;
+                if newer.is_some() {
+                    return Ok(None);
                 }
             }
         }
