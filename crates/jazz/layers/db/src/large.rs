@@ -3290,6 +3290,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
@@ -3355,6 +3356,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = |name: &str| Column {
             name: name.to_owned(),
@@ -3726,6 +3728,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
