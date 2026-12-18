@@ -4,8 +4,9 @@ description: "Learn how to query and subscribe to earlier versions of your data.
 ---
 
 Every table has a read-only history table, available as `app.$history.tableName`.
-It contains all accepted versions of each row, including the current version.
-Pending writes do not appear until the server accepts them.
+It lists the accepted versions you have permission to see, including the current version if allowed.
+Pending writes do not appear until the server accepts them. To read a whole query as it
+was at a past time, see [Time Travel](/docs/reading/time-travel).
 
 ## Querying history
 
@@ -81,6 +82,16 @@ while that version was current: `allOf(hasCurrentAccess(), hasHistoricalAccess()
 Granting read access to a row then shows its history from the time of the grant, not
 the versions written before it.
 
+The default hides the row's history when you lose read access. Every entry in
+`app.$history` must pass `readHistory`. The current entry must also pass `read`
+today. For example, if you leave a project with `readHistory: true`, you can
+still see earlier drafts, but you cannot see the current draft until someone
+replaces it.
+
+With `readHistory: false`, the history listing is empty. You can still use
+[time travel](/docs/reading/time-travel#permissions) to read a version that
+has stayed current if you could read it then and can read it now.
+
 <Callout type="info" title="All history to current readers">
   To let anyone who can read the row now read all of its history, including versions written before
   they had access, set `readHistory: hasCurrentAccess()`. That was the earlier default.
@@ -99,18 +110,26 @@ definePermissions({
     // Or: whoever can read the row now sees all of its history.
     // readHistory: hasCurrentAccess(),
 
-    // Or: current admins see all history; others none.
+    // Or: only current admins can list history.
     // readHistory: { now: { role: "admin" } },
 
     // Or: admins see what they could see while they were admins.
     // readHistory: { now: { role: "admin" }, past: { role: "admin" } },
 
-    // Or: no history for anyone, or (with a warning) for everyone.
+    // Or: hide all entries, or allow everyone to see replaced versions.
     // readHistory: false,
     // readHistory: true,
   },
 });
 ```
+
+<Callout type="warn" title="readHistory: true makes past versions public">
+  Every replaced version is readable by everyone, even people who can't read the row. You may choose
+  to keep the current version restricted to some users using read permissions. Be aware that in this
+  case, the moment someone edits the row, the version they replaced becomes readable to everyone, so
+  anyone can see when a row was edited and what it said before. Jazz warns you at deploy when a
+  table's `readHistory` is `true` but its `read` is not.
+</Callout>
 
 - `now` is checked against current state, `past` against the version itself: it
   passes if it holds at either end of the time the version was current.
@@ -138,6 +157,8 @@ import type { Jazz } from "jazz-tools/backend";
 import { app } from "./jazz.generated.js";
 
 declare const jazz: Jazz;
+const client = await jazz.createClient();
+
 // Your own check of who may see this record's history.
 declare function canAudit(request: Request, documentId: string): Promise<boolean>;
 
@@ -145,8 +166,8 @@ export async function documentHistory(request: Request, documentId: string) {
   if (!(await canAudit(request, documentId))) {
     return new Response("Forbidden", { status: 403 });
   }
-  // `jazz.db` reads with backend authority: readHistory doesn't apply.
-  const versions = await jazz.db.all(
+  // Backend reads bypass the readHistory policy
+  const versions = await client.db.all(
     app.$history.documents
       .where({ id: documentId })
       .orderBy("$acceptedAt", "desc")

@@ -179,9 +179,8 @@ export function readableApp(tables: Record<string, DefinedTable>): ReadableApp {
       if (builder._encryption) {
         // A text strategy on an encrypted string column makes an encrypted
         // text column (E2EE §1.5): the strategy goes on the stored `bytes`
-        // column, where Core decides merges by it. Whether this build of
-        // Jazz takes one (the `e2ee-text-merge` gate) is for the loaders
-        // and the deploy to say.
+        // column, where Core decides merges by it. The loaders and the
+        // deploy check the rest.
         const textMerge =
           column.mergeStrategy !== undefined &&
           TEXT_STRATEGIES.has(column.mergeStrategy) &&

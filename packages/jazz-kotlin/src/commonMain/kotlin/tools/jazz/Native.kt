@@ -26,6 +26,11 @@ public interface Native : AutoCloseable {
     ): () -> Unit
 
     /** [all] at a read tier: `local`, `localFirst` or `remote`. */
+    public fun allAsOf(queryJson: String, asOfMs: Long): String =
+        throw JazzException.Refused("This native core cannot read as of a past time")
+    public fun oneAsOf(queryJson: String, asOfMs: Long): String =
+        throw JazzException.Refused("This native core cannot read as of a past time")
+
     public fun allAt(queryJson: String, tier: String): String = all(queryJson)
     public fun oneAt(queryJson: String, tier: String): String? = one(queryJson)
 

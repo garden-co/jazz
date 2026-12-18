@@ -10,6 +10,8 @@ export interface ColumnObject {
   optional?: boolean;
   default?: unknown;
   merge?: string;
+  /** A text column's merge-function version pin (SPEC 4 §4.3); 1 is the default. */
+  mergeFn?: unknown;
   references?: string;
   transform?: string;
   $comment?: string;
@@ -62,6 +64,8 @@ export interface AppJson {
   /** The current version's system tables version; left out at the first. */
   systemTablesVersion?: number;
   transforms?: Record<string, { stored: ColumnJson; view: ColumnJson }>;
+  /** The merge-function version new text columns take; 1 is the default. */
+  defaultMergeFn?: unknown;
   /** App-wide encryption settings from the app file. */
   encryption?: Record<string, unknown>;
 }

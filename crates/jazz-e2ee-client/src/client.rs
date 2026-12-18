@@ -9,6 +9,7 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
+use jazz::ids::RowUuid;
 use jazz::tools::deployment::artifact::system_tables::{
     LATEST_RELEASED_SYSTEM_POLICIES, ROTATE_KEYS_SYSTEM_POLICIES, UnsupportedSystemPolicies,
 };
@@ -19,17 +20,17 @@ use jazz_e2ee::protocol::account::AccountFloor;
 use jazz_e2ee::protocol::account::build::LocalDevice;
 use jazz_e2ee::protocol::content::HeldSpace;
 use jazz_e2ee::protocol::content::local::{
-    DeviceSecrets, FLOOR_FORMAT, FloorRecord, FloorVerifier, StoredApproval, StoredDevice,
-    decode_device_document,
+    DeviceSecrets, FLOOR_FORMAT, FloorRecord, FloorVerifier, HELD_CHAIN_FORMAT, HeldChainRecord,
+    StoredApproval, StoredDevice, decode_device_document,
 };
 use jazz_e2ee::protocol::content::store::{
-    HeldKeyRecord, Rejected, RejectedRecord, SealedKeys, StoreOwner,
+    HeldKeyRecord, Rejected, RejectedRecord, Rejection, SealedKeys, StoreOwner,
 };
 use jazz_e2ee::protocol::derive;
 use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
 use jazz_e2ee::protocol::domain::AppDomain;
-#[cfg(any(test, feature = "testing"))]
 use jazz_e2ee::protocol::records::space::SpaceAddress;
+use jazz_e2ee::protocol::space::{SpaceChain, VerifiedPrefix};
 use jazz_e2ee::registry::Registry;
 
 use crate::account::OwnAccount;
@@ -42,6 +43,13 @@ use crate::store::{PrivateStore, ScopeDocuments, StoreError, Stored};
 const DEVICE_DOCUMENT: &str = "device";
 const HELD_PREFIX: &str = "held-";
 const FLOOR_PREFIX: &str = "floor-";
+/// Held-chain records, one per space root (§6.2).
+const CHAIN_PREFIX: &str = "chain-";
+/// A random marker written anew each time a runtime clears the stored
+/// verification ([`E2eeClient::clear_verified_history`]): a runtime that
+/// finds it changed since it opened knows verification was cleared, by
+/// another runtime of this device too.
+const VERIFICATION_DOCUMENT: &str = "verification";
 /// Attempts of a save that keeps meeting another writer's save.
 const SAVE_ATTEMPTS: usize = 3;
 
@@ -137,8 +145,10 @@ pub struct ClientConfig<'a> {
 struct HeldDocumentState {
     /// The store's revision of the document, `None` before it exists.
     revision: Option<u64>,
-    /// Bytes confirmed by a save whose held state still matches memory.
-    confirmed_bytes: Option<Vec<u8>>,
+    /// Whether the document at `revision` stores exactly what memory holds
+    /// of this root (after a clean open, or a save memory still matches):
+    /// a keep that changes nothing then writes nothing.
+    confirmed: bool,
     /// The document's own removal counter (§6.4).
     removals: u64,
     /// Records skipped as unsupported, carried over unchanged (§6.2).
@@ -150,12 +160,42 @@ struct HeldDocumentState {
     sealed: SealedKeys,
 }
 
+/// One held-chain record as last read or written.
+#[derive(Default)]
+struct ChainDocumentState {
+    /// The store's revision of the document, `None` before it exists.
+    revision: Option<u64>,
+    /// The record the store holds; `None` when there is none, or it failed
+    /// its checks and is written over.
+    record: Option<HeldChainRecord>,
+    /// The record's prefix, once checked against the held lineage.
+    prefix: Option<VerifiedPrefix>,
+}
+
 #[derive(Default)]
 struct Documents {
     held: BTreeMap<String, HeldDocumentState>,
     floors: BTreeMap<String, (Option<AccountFloor>, u64)>,
+    /// Held-chain records by root ID.
+    chains: BTreeMap<String, ChainDocumentState>,
     /// Documents of a format this runtime does not read: never written.
     unrecognised: BTreeSet<String>,
+    /// Verification was cleared this session, by this runtime or another
+    /// one of this device ([`E2eeClient::clear_verified_history`]):
+    /// held-key documents are saved without their authenticator, so the
+    /// next load checks every record again.
+    unattested: bool,
+    /// The verification marker as this runtime last read or wrote it
+    /// ([`VERIFICATION_DOCUMENT`]).
+    verification: Option<Vec<u8>>,
+}
+
+/// A space whose root a write stored, and its members other than this
+/// account: their row IDs and accounts.
+#[derive(Debug, Clone)]
+pub struct RootMembers {
+    pub space: jazz_e2ee::protocol::records::space::SpaceAddress,
+    pub members: Vec<(RowUuid, String)>,
 }
 
 /// The encryption runtime of one account on this device.
@@ -487,9 +527,21 @@ impl E2eeClient {
             }
             return Ok(());
         }
-        for name in self.store.list(&self.scope).await? {
+        let names = self.store.list(&self.scope).await?;
+        // The verification marker, if listed, before the held-key
+        // documents: one read during a reset in another runtime pairs them
+        // with the marker from before it, which that reset changes again
+        // once they are cleared. One not listed is written by any reset
+        // after the listing, and found changed before a save.
+        if names.iter().any(|name| name == VERIFICATION_DOCUMENT)
+            && let Some(stored) = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?
+        {
+            documents.verification = Some(stored.bytes);
+        }
+        for name in names {
             if (name.starts_with(HELD_PREFIX)
                 || name.starts_with(FLOOR_PREFIX)
+                || name.starts_with(CHAIN_PREFIX)
                 || name == crate::merges::ANNOTATIONS_DOCUMENT)
                 && let Some(stored) = self.store.load(&self.scope, &name).await?
             {
@@ -516,6 +568,10 @@ impl E2eeClient {
             }
         } else if let Some(account_id) = name.strip_prefix(FLOOR_PREFIX) {
             self.load_floor(documents, name, account_id, stored, floor_verifier)?;
+        } else if let Some(root_id) = name.strip_prefix(CHAIN_PREFIX) {
+            self.read_chain_record(documents, name, root_id, stored);
+        } else if name == VERIFICATION_DOCUMENT {
+            documents.verification = Some(stored.bytes);
         } else if name == crate::merges::ANNOTATIONS_DOCUMENT {
             // Read with the rest at open; given to the database by
             // `restore_merge_annotations`, with no store call of its own.
@@ -526,6 +582,215 @@ impl E2eeClient {
             }
         }
         Ok(())
+    }
+
+    /// Decodes a held-chain record; it is checked against the held lineage
+    /// when first needed. One that names another format is a newer
+    /// runtime's: it is never written over. One that does not decode and
+    /// names no other format (damaged, not JSON, no format) is skipped and
+    /// reported, and written over by the next record (§6.2).
+    fn read_chain_record(
+        &self,
+        documents: &mut Documents,
+        name: &str,
+        root_id: &str,
+        stored: Stored,
+    ) {
+        let record = match HeldChainRecord::decode(&stored.bytes) {
+            Ok(record) => Some(record),
+            Err(_)
+                if floor_format(&stored.bytes).is_none_or(|format| format == HELD_CHAIN_FORMAT) =>
+            {
+                self.skipped(name, "a held-chain record that does not decode");
+                None
+            }
+            Err(_) => {
+                documents.unrecognised.insert(name.to_owned());
+                self.skipped(
+                    name,
+                    "a held-chain record of a format this runtime does not read",
+                );
+                None
+            }
+        };
+        documents.chains.insert(
+            root_id.to_owned(),
+            ChainDocumentState {
+                revision: Some(stored.revision),
+                record,
+                prefix: None,
+            },
+        );
+    }
+
+    /// The prefix `state`'s record holds, checked against the held lineage
+    /// of `root_id` once. `None` when there is no record, the root is not
+    /// held, or the record is deeper than the lineage (another runtime of
+    /// this device verified more: kept, and checked again later). A record
+    /// that fails any other check is reported and written over later.
+    fn checked_prefix(
+        &self,
+        state: &mut ChainDocumentState,
+        root_id: &str,
+    ) -> Result<Option<VerifiedPrefix>, ClientError> {
+        if state.prefix.is_none()
+            && let Some(record) = &state.record
+        {
+            let checked = {
+                let keys = self.shared.keys.borrow();
+                let Some(space) = keys.held.space(root_id) else {
+                    return Ok(None);
+                };
+                let device = self.shared.device()?;
+                Self::owner_of(&self.shared, &device).load_held_chain(
+                    record,
+                    space.root(),
+                    space.successors(),
+                )?
+            };
+            match checked {
+                Ok(prefix) => state.prefix = Some(prefix),
+                Err(Rejection::Depth) => {}
+                Err(reason) => {
+                    state.record = None;
+                    self.skipped(&format!("{CHAIN_PREFIX}{root_id}"), format!("{reason:?}"));
+                }
+            }
+        }
+        Ok(state.prefix.clone())
+    }
+
+    /// The prefix of `address`'s chain this device recorded under a root
+    /// of the address it holds, if any (§3.3, "Resuming from a verified
+    /// prefix").
+    pub(crate) async fn verified_prefix(
+        &self,
+        address: &SpaceAddress,
+    ) -> Result<Option<VerifiedPrefix>, ClientError> {
+        let mut documents = self.documents.lock().await;
+        let roots: Vec<String> = self
+            .shared
+            .keys
+            .borrow()
+            .held
+            .roots_of(address)
+            .iter()
+            .map(|space| space.root_id().to_owned())
+            .collect();
+        for root_id in roots {
+            if let Some(state) = documents.chains.get_mut(&root_id)
+                && let Some(prefix) = self.checked_prefix(state, &root_id)?
+            {
+                return Ok(Some(prefix));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Records how far this device verified `chain`: as deep as the held
+    /// lineage of its root that the chain shows (§6.2). Written only when
+    /// deeper than the record kept, or as deep when that record names other
+    /// signing mechanisms or stages: never over a deeper record of this
+    /// device. Nothing is written while `db`'s core has not sent its stage,
+    /// or when the stages the chain was checked under are not the core's
+    /// now.
+    pub(crate) async fn record_verified(
+        &self,
+        db: &jazz::db::Db,
+        chain: &SpaceChain,
+    ) -> Result<(), ClientError> {
+        if !self.stage_settled(db, chain.stage()) {
+            return Ok(());
+        }
+        let root_id = &chain.root.row.id;
+        let depth = {
+            let keys = self.shared.keys.borrow();
+            let Some(held) = keys.held.space(root_id) else {
+                return Ok(());
+            };
+            if *held.root() != chain.root.row {
+                return Ok(());
+            }
+            held.successors()
+                .iter()
+                .zip(&chain.versions[1..])
+                .take_while(|(held, version)| {
+                    version
+                        .successor
+                        .as_ref()
+                        .is_some_and(|successor| successor.row == **held)
+                })
+                .count()
+        };
+        let Some(prefix) = chain.verified_prefix(depth) else {
+            return Ok(());
+        };
+        let name = format!("{CHAIN_PREFIX}{root_id}");
+        let mut documents = self.documents.lock().await;
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            if documents.unrecognised.contains(&name) {
+                return Ok(());
+            }
+            let state = documents.chains.entry(root_id.clone()).or_default();
+            let kept = self.checked_prefix(state, root_id)?;
+            // A record that is kept but not checked is deeper than the lineage.
+            let deeper = match &kept {
+                None => state.record.is_some(),
+                Some(kept) => {
+                    kept.depth() > depth
+                        || (kept.depth() == depth
+                            && kept.signing_mechanisms() == prefix.signing_mechanisms()
+                            && kept.stage() == prefix.stage())
+                }
+            };
+            if deeper {
+                return Ok(());
+            }
+            let record = {
+                let device = self.shared.device()?;
+                Self::owner_of(&self.shared, &device).seal_held_chain(&prefix)?
+            };
+            let saved = self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    &name,
+                    &record.encode()?,
+                    state.revision,
+                )
+                .await;
+            match retry_save(saved) {
+                Ok(Some(revision)) => {
+                    self.ensure_open()?;
+                    *state = ChainDocumentState {
+                        revision: Some(revision),
+                        record: Some(record),
+                        prefix: Some(prefix),
+                    };
+                    #[cfg(any(test, feature = "testing"))]
+                    {
+                        self.shared
+                            .member_watch
+                            .borrow_mut()
+                            .chain_read_counts
+                            .records_written += 1;
+                    }
+                    return Ok(());
+                }
+                // Another runtime saved a record of this root: decide again.
+                Ok(None) => {
+                    documents.chains.remove(root_id);
+                    if let Some(stored) = self.store.load(&self.scope, &name).await? {
+                        self.read_chain_record(&mut documents, &name, root_id, stored);
+                    }
+                }
+                Err(StoreError::Wiped) => return Err(self.close()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
     }
 
     fn skipped(&self, document: &str, reason: impl Into<String>) {
@@ -560,9 +825,14 @@ impl E2eeClient {
         for rejected in &loaded.rejected {
             self.skipped(name, rejection(rejected));
         }
+        // At open, memory then holds what loaded: the document stores it
+        // when nothing was skipped and any verification advance was saved.
+        let mut confirmed = advance_verification
+            && loaded.rejected.is_empty()
+            && self.shared.keys.borrow().held.space(root_id).is_none();
         let mut state = HeldDocumentState {
             revision: Some(stored.revision),
-            confirmed_bytes: None,
+            confirmed: false,
             removals: loaded.revision,
             carried: loaded.unsupported,
             lineage: None,
@@ -588,7 +858,7 @@ impl E2eeClient {
             {
                 Ok(revision) => state.revision = Some(revision),
                 Err(StoreError::Wiped) => return Err(self.close()),
-                Err(_) => {}
+                Err(_) => confirmed = false,
             }
         }
         let space = match loaded.space {
@@ -603,6 +873,7 @@ impl E2eeClient {
             }
             space => space,
         };
+        state.confirmed = confirmed && space.is_some();
         documents.held.insert(root_id.to_owned(), state);
         Ok(space)
     }
@@ -755,6 +1026,16 @@ impl E2eeClient {
         Ok(db.all(&query, read).await?.len())
     }
 
+    /// The host reports the link's state from here, without a change to
+    /// it: a host that took the connection for up at its start and tells
+    /// only when it goes down. Like [`Self::set_online`], it lets the
+    /// delivery pass's reads wait for the server, which the offline notice
+    /// ends; whether the client is online is left as it is.
+    #[doc(hidden)]
+    pub fn note_link_reported(&self) {
+        self.shared.keys.borrow_mut().link_reported = true;
+    }
+
     /// Whether the client is online: offline, equality queries compute no
     /// tokens and match every row of the space instead (protocol §4.5).
     pub fn set_online(&self, online: bool) {
@@ -766,6 +1047,254 @@ impl E2eeClient {
                 .invalidate_rotation_checks(&mut keys);
         }
         keys.online = online;
+        keys.link_reported = true;
+        drop(keys);
+        if !online {
+            for (_, waiter) in self.shared.offline_waiters.take() {
+                waiter.wake();
+            }
+        }
+    }
+
+    /// Runs `work`, a step that waits for the authority, unless this client
+    /// is told it is offline first ([`Self::set_online`]): then `work` is
+    /// dropped (a serializable transaction it holds is abandoned) and the
+    /// outcome is the error of a step that started offline. The core keeps
+    /// such a wait for the next upstream, however long that takes, and the
+    /// runtime's loop, which answers the app's calls, must not wait with it.
+    pub(crate) async fn while_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        let work = std::pin::pin!(work);
+        let offline = std::pin::pin!(self.until_offline());
+        match futures::future::select(work, offline).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(((), _)) => Err(crate::spaces::offline()),
+        }
+    }
+
+    /// [`Self::while_online`] for a step that runs whatever this client was
+    /// told about the link (the runtime loop's account steps): raced only
+    /// when the client counts as online as it starts, so going offline
+    /// during its wait ends it. One that starts while the client counts as
+    /// offline (a host that never says) runs as before.
+    pub(crate) async fn while_still_online<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        if self.shared.keys.borrow().online {
+            self.while_online(work).await
+        } else {
+            work.await
+        }
+    }
+
+    /// Settles once this client is told it is offline, at once if it is.
+    pub(crate) fn until_offline(&self) -> impl std::future::Future<Output = ()> + '_ {
+        UntilOffline {
+            client: self,
+            id: None,
+        }
+    }
+
+    /// The key delivery to the accounts the member rows `rows` of this
+    /// client's writes added, once each settled (protocol §3.4): what a
+    /// write's wait at the global tier waits for after its rows. Call
+    /// [`E2eeClient::hurry_member_deliveries`] first. A row this client has
+    /// no outcome for (it added no account) answers `None` at once; every
+    /// waiter reads the outcome, which stays readable. A wait dropped
+    /// before its answer (it timed out) leaves the rows to the spaces'
+    /// passes once nobody waits for them. Closing the client settles
+    /// every row still waited for.
+    pub async fn member_deliveries(
+        &self,
+        rows: &[RowUuid],
+    ) -> Vec<(RowUuid, Option<crate::state::MemberDelivery>)> {
+        /// Ends the waits still open when dropped.
+        struct Waits<'a> {
+            shared: &'a crate::state::Shared,
+            open: Vec<RowUuid>,
+        }
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                let mut added = self.shared.added_members.borrow_mut();
+                for row in self.open.drain(..) {
+                    added.end_wait(row);
+                }
+            }
+        }
+        let started: Vec<(RowUuid, Option<u64>)> = {
+            let mut added = self.shared.added_members.borrow_mut();
+            rows.iter()
+                .map(|row| (*row, added.begin_wait(*row)))
+                .collect()
+        };
+        let mut waits = Waits {
+            shared: &self.shared,
+            open: started
+                .iter()
+                .filter(|(_, at)| at.is_some())
+                .map(|(row, _)| *row)
+                .collect(),
+        };
+        let mut answered: BTreeMap<RowUuid, Option<crate::state::MemberDelivery>> = BTreeMap::new();
+        std::future::poll_fn(|context| {
+            let mut added = self.shared.added_members.borrow_mut();
+            for (row, at) in &started {
+                if answered.contains_key(row) {
+                    continue;
+                }
+                if let Some(outcome) = added.answer(*row, *at) {
+                    answered.insert(*row, outcome);
+                    if let Some(index) = waits.open.iter().position(|open| open == row) {
+                        waits.open.swap_remove(index);
+                        added.end_wait(*row);
+                    }
+                }
+            }
+            if answered.len() == started.len() {
+                std::task::Poll::Ready(())
+            } else {
+                added.wait(context.waker());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        rows.iter()
+            .map(|row| (*row, answered.get(row).cloned().flatten()))
+            .collect()
+    }
+
+    /// For each of `rows` whose write, in transaction `tx`, stored its
+    /// space's root, the space and its members other than this account,
+    /// from the local store. A wait for such a write waits for the key
+    /// delivery to each of them, as for members its write added; they are
+    /// taken in as such.
+    ///
+    /// A row's mark answers only for the transaction that stored the root
+    /// (`tx` is the root's `$transactionId`): a later write of the row has
+    /// nothing to wait for, and a later write does not take the wait away
+    /// from the first. Without `tx`, no row has members to wait for.
+    pub async fn root_members(
+        &self,
+        db: &Db,
+        rows: &[RowUuid],
+        tx: Option<&str>,
+    ) -> Result<BTreeMap<RowUuid, RootMembers>, ClientError> {
+        let mut found = BTreeMap::new();
+        let Some(tx) = tx else {
+            return Ok(found);
+        };
+        for row in rows {
+            let Some(root) = self.shared.added_members.borrow().root_of(*row) else {
+                continue;
+            };
+            if !Self::stored_in(db, &root.root_id, tx).await? {
+                continue;
+            }
+            let members = crate::spaces::local_members(db, &root.space).await?;
+            let bound = self.shared.member_queue_bound();
+            let mut listed = Vec::new();
+            for member in &members {
+                let Some(account) = crate::account::rows::row_account_id(member) else {
+                    continue;
+                };
+                if account == self.shared.account_id {
+                    continue;
+                }
+                let id = member.row_uuid();
+                self.shared.added_members.borrow_mut().add_found(
+                    id,
+                    crate::state::AddedMember {
+                        space: root.space.clone(),
+                        account: account.clone(),
+                    },
+                    bound,
+                );
+                listed.push((id, account));
+            }
+            found.insert(
+                *row,
+                RootMembers {
+                    space: root.space,
+                    members: listed,
+                },
+            );
+        }
+        Ok(found)
+    }
+
+    /// Whether the space root `root_id` was stored by transaction `tx` (a
+    /// committed transaction's portable ID): the root's version in the
+    /// local history names it.
+    async fn stored_in(db: &Db, root_id: &str, tx: &str) -> Result<bool, ClientError> {
+        let query = crate::spaces::by_id(
+            &format!(
+                "{}{}",
+                jazz::schema::history::HISTORY_PREFIX,
+                crate::account::rows::SPACE_ROOTS
+            ),
+            root_id,
+        )?;
+        // From the local store alone, as the space's members are: the wait
+        // runs after the write reached the authority, so the root's version
+        // is here, and the answer needs no round trip.
+        let versions = db
+            .all(
+                &db.prepare_query(&query)?,
+                jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly),
+            )
+            .await?;
+        Ok(versions.iter().any(|version| {
+            matches!(
+                version.cell(jazz::schema::history::TRANSACTION_ID_COLUMN),
+                Some(jazz::records::Value::Tuple(parts))
+                    if matches!(
+                        parts.as_slice(),
+                        [jazz::records::Value::U64(time), jazz::records::Value::Uuid(node)]
+                            if jazz::model::transaction::TransactionId::from_committed_tx(
+                                jazz::tx::TxId::new(
+                                    jazz::time::TxTime(*time),
+                                    jazz::ids::NodeUuid::from_bytes(*node.as_bytes()),
+                                ),
+                            )
+                            .to_string()
+                                == tx
+                    )
+            )
+        }))
+    }
+
+    /// The app waits for the key deliveries to the accounts the member rows
+    /// `rows` added, whose writes reached the authority: each not
+    /// delivered yet gets a targeted pass of its own, due now, so a pass
+    /// that ran too early (before the space's root was accepted) need not
+    /// wait for its retry. Rows nobody waits for are served by the spaces'
+    /// usual passes alone.
+    pub fn hurry_member_deliveries(&self, rows: &[RowUuid]) {
+        // Offline no pass can run: the wait is answered at once, and the
+        // deliveries stay queued for the passes after the reconnect.
+        if !self.shared.keys.borrow().online {
+            let reason = crate::spaces::offline().describe();
+            self.shared
+                .added_members
+                .borrow_mut()
+                .settle_now(rows, crate::state::MemberDelivery::Pending(reason));
+            return;
+        }
+        let spaces = self.shared.added_members.borrow_mut().await_rows(rows);
+        for space in spaces {
+            self.owe_member_pass(&space);
+        }
+    }
+
+    /// Tests: how many deliveries each batch of the targeted passes over
+    /// added members wrote, taken.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_targeted_batches_for_test(&self) -> Vec<usize> {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().targeted_batches)
     }
 
     /// How many staged member rows are still waited for.
@@ -949,6 +1478,15 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().hold_background = hold;
     }
 
+    /// Saves held-key documents from now on as clients before attestation
+    /// at save time stored them: without their verification authenticator,
+    /// which the next load adds.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn save_unattested_for_test(&self, unattested: bool) {
+        self.shared.member_watch.borrow_mut().saves_unattested = unattested;
+    }
+
     /// Leaves the rest of a rotation of `space` pending, its retry due
     /// `after` from now: what a failed batch leaves.
     #[doc(hidden)]
@@ -1049,6 +1587,14 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn expire_next_rotation_for_test(&self) {
         self.shared.member_watch.borrow_mut().expire_next_rotation = true;
+    }
+
+    /// Marks `address` as needing rotation, as a pass that read a member's
+    /// removal would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mark_rotation_pending_for_test(&self, address: &SpaceAddress) {
+        self.shared.keys.borrow_mut().mark_pending(address);
     }
 
     /// Makes every delivery pass drop its writes instead of publishing
@@ -1253,6 +1799,38 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
     }
 
+    /// Whether the app waits for any added member row now.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn member_deliveries_waited_for_test(&self) -> bool {
+        !self.shared.added_members.borrow().due_spaces().is_empty()
+            || self.shared.added_members.borrow().waited_count() > 0
+    }
+
+    /// Whether a write of `row` is marked as one that staged its space's
+    /// root.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn root_write_marked_for_test(&self, row: RowUuid) -> bool {
+        self.shared.added_members.borrow().root_of(row).is_some()
+    }
+
+    /// Makes a targeted pass over added members wait once it served its
+    /// rows, before it settles them, until called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_targeted_passes_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_targeted_passes = hold;
+    }
+
+    /// Whether a targeted pass is waiting (see
+    /// [`E2eeClient::hold_targeted_passes_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn targeted_pass_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().targeted_held
+    }
+
     /// Makes the author's step of a delivery pass wait once the pass has
     /// decided to run it, before the step's first transaction, until called
     /// again with `false`.
@@ -1296,6 +1874,30 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn pass_held_for_test(&self) -> bool {
         self.shared.member_watch.borrow().pass_held
+    }
+
+    /// Makes every commit this client publishes wait for the authority's
+    /// acceptance until called again with `false`, as when the acceptance
+    /// has not arrived yet.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_confirmations_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_confirmations = hold;
+    }
+
+    /// Whether a commit is waiting there now (see
+    /// [`E2eeClient::hold_confirmations_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn confirmation_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().confirmation_held
+    }
+
+    /// How many steps wait to be told this client went offline.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn offline_waiters_for_test(&self) -> usize {
+        self.shared.offline_waiters.borrow().len()
     }
 
     /// The pass over `space` this client still owes after changing its
@@ -1347,6 +1949,21 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_next_sync_for_test(&self) {
         self.shared.member_watch.borrow_mut().fail_next_sync = true;
+    }
+
+    /// How this runtime read space chains since the last call.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_chain_read_counts(&self) -> crate::state::ChainReadCounts {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().chain_read_counts)
+    }
+
+    /// Rewrites what the server shows of space roots and successors to
+    /// this runtime from now on (`None`: what the server holds).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_server_view_for_test(&self, view: Option<Rc<crate::state::ServerView>>) {
+        self.shared.member_watch.borrow_mut().server_view = view;
     }
 
     /// Public account histories requested since the last call.
@@ -1666,7 +2283,9 @@ impl E2eeClient {
     /// save, so a key the device could lose on a restart never seals a
     /// write; a failed save holds nothing. A save that meets another
     /// writer's reads its document again and merges, this device's keys
-    /// winning except over a `refused` mark.
+    /// winning except over a `refused` mark. A keep that changes nothing
+    /// the document stores writes nothing; its caller checks for another
+    /// runtime's wipe instead ([`Self::ensure_not_wiped`]).
     pub async fn keep(&self, space: HeldSpace) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
@@ -1691,33 +2310,44 @@ impl E2eeClient {
                 None => space,
             }
         };
-        for _ in 0..SAVE_ATTEMPTS {
+        self.attest(&documents, &mut staged);
+        let unchanged = |staged: &HeldSpace| {
+            self.shared
+                .keys
+                .borrow()
+                .held
+                .space(&root_id)
+                .is_some_and(|held| held.same_stored_state(staged))
+        };
+        if unchanged(&staged)
+            && documents
+                .held
+                .get(&root_id)
+                .is_some_and(|state| state.confirmed)
+        {
+            return Ok(());
+        }
+        // One more attempt for a save found authenticated after another
+        // runtime cleared verification: that is noticed once a session.
+        let mut attempts = SAVE_ATTEMPTS;
+        let mut attempt = 0;
+        while attempt < attempts {
+            attempt += 1;
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
             self.ensure_open()?;
+            self.attest(&documents, &mut staged);
             let state = documents.held.entry(root_id.clone()).or_default();
-            let unchanged = || {
-                self.shared
-                    .keys
-                    .borrow()
-                    .held
-                    .space(&root_id)
-                    .is_some_and(|held| held.same_stored_state(&staged))
+            let (bytes, sealed) = {
+                let device = self.shared.device()?;
+                Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
+                    &staged,
+                    &state.carried,
+                    state.removals,
+                    &state.sealed,
+                    &mut **self.shared.random.borrow_mut(),
+                )?
             };
-            let (bytes, sealed) =
-                if let Some(bytes) = state.confirmed_bytes.take().filter(|_| unchanged()) {
-                    (bytes, state.sealed.clone())
-                } else {
-                    let device = self.shared.device()?;
-                    Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
-                        &staged,
-                        &state.carried,
-                        state.removals,
-                        &state.sealed,
-                        &mut **self.shared.random.borrow_mut(),
-                    )?
-                };
-            // The store still checks the incarnation and revision for reused bytes.
             match retry_save(
                 self.store
                     .save(
@@ -1733,9 +2363,28 @@ impl E2eeClient {
                     state.revision = Some(revision);
                     state.lineage = None;
                     state.sealed = sealed;
+                    // An authenticated save is checked once it is stored:
+                    // if another runtime cleared verification since this
+                    // one opened (its marker changed), before this save or
+                    // while it was stored, perhaps before this document
+                    // existed to be cleared, the document is saved again
+                    // unattested.
+                    if staged.is_checked()
+                        && self.notice_cleared_verification(&mut documents).await?
+                    {
+                        attempts += 1;
+                        continue;
+                    }
+                    let state = documents.held.get_mut(&root_id).expect("saved");
                     self.ensure_open()?;
-                    self.shared.keys.borrow_mut().held.hold(staged.clone())?;
-                    state.confirmed_bytes = unchanged().then_some(bytes);
+                    {
+                        let mut keys = self.shared.keys.borrow_mut();
+                        keys.held.hold(staged.clone())?;
+                        // What it holds is what was stored, checked depth
+                        // included.
+                        keys.held.set_checked_as(&staged);
+                    }
+                    state.confirmed = unchanged(&staged);
                     return Ok(());
                 }
                 Ok(None) => {
@@ -1767,14 +2416,83 @@ impl E2eeClient {
         Err(StoreError::Conflict.into())
     }
 
+    /// Marks `staged` checked through its published run before it is sealed
+    /// (every key a held space holds passed its checks on this device), so
+    /// its document is stored authenticated and the next load checks no
+    /// record again and writes nothing back; unless verification was
+    /// cleared this session.
+    fn attest(&self, documents: &Documents, staged: &mut HeldSpace) {
+        let unattested = documents.unattested;
+        #[cfg(any(test, feature = "testing"))]
+        let unattested = unattested || self.shared.member_watch.borrow().saves_unattested;
+        if unattested {
+            staged.clear_checked();
+        } else {
+            staged.mark_checked();
+        }
+    }
+
+    /// After a save that authenticated a held-key document: whether another
+    /// runtime of this device cleared the stored verification since this
+    /// one opened (its marker changed). Then this runtime stops
+    /// authenticating too, for the rest of the session, and forgets the
+    /// depths it checked, so it writes no authenticator back to a document
+    /// that runtime cleared. One read of the small marker document per
+    /// authenticated save; a read that fails counts as a clear. Returns
+    /// whether it noticed the clear now. A save of the document again
+    /// that fails then leaves its root unconfirmed and its keys not held,
+    /// so the next keep of it in the session saves it unattested.
+    async fn notice_cleared_verification(
+        &self,
+        documents: &mut Documents,
+    ) -> Result<bool, ClientError> {
+        if documents.unattested {
+            return Ok(false);
+        }
+        // A marker that cannot be read counts as changed: the document just
+        // saved is saved again unattested rather than left trusted.
+        let changed = match self.store.load(&self.scope, VERIFICATION_DOCUMENT).await {
+            Ok(stored) => stored.map(|stored| stored.bytes) != documents.verification,
+            Err(_) => true,
+        };
+        self.ensure_open()?;
+        if changed {
+            documents.unattested = true;
+            self.shared.keys.borrow_mut().held.clear_verified_history();
+            for state in documents.held.values_mut() {
+                state.confirmed = false;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Fails closed, as a save into a wiped store does, when the store no
+    /// longer holds this runtime's device: another runtime wiped it, and
+    /// perhaps opened a new device since. One read of the small device
+    /// document, which never creates a scope; a device document this
+    /// runtime cannot read is left to the next save.
+    pub(crate) async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
+        let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
+        self.ensure_open()?;
+        let ours = match stored.map(|stored| decode_device_document(&stored.bytes)) {
+            None | Some(Ok(None)) => false,
+            Some(Ok(Some(device))) => device.id == self.shared.device()?.id,
+            Some(Err(_)) => true,
+        };
+        if ours { Ok(()) } else { Err(self.close()) }
+    }
+
     /// Removes verification hints before publishing an account reset or
     /// recovering an account with the same local device.
     pub(crate) async fn clear_verified_history(&self) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
+        documents.unattested = true;
+        self.write_verification_marker(&mut documents).await?;
         self.shared.keys.borrow_mut().held.clear_verified_history();
         for state in documents.held.values_mut() {
-            state.confirmed_bytes = None;
+            state.confirmed = false;
         }
         for name in self.store.list(&self.scope).await? {
             let Some(root) = name.strip_prefix(HELD_PREFIX) else {
@@ -1818,6 +2536,50 @@ impl E2eeClient {
             }
             if !cleared {
                 return Err(StoreError::Conflict.into());
+            }
+        }
+        // Again once they are cleared: a runtime that read the marker at
+        // open while they were being cleared finds it changed.
+        self.write_verification_marker(&mut documents).await?;
+        Ok(())
+    }
+
+    /// Writes a new random verification marker ([`VERIFICATION_DOCUMENT`]),
+    /// before the stored verification is cleared, so that another runtime
+    /// of this device that saves after it was cleared finds it changed,
+    /// and again after.
+    async fn write_verification_marker(
+        &self,
+        documents: &mut Documents,
+    ) -> Result<(), ClientError> {
+        let mut marker = vec![0u8; 16];
+        self.shared
+            .random
+            .borrow_mut()
+            .fill(&mut marker)
+            .map_err(|_| StoreError::Failed("no random marker".into()))?;
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            let current = self.store.load(&self.scope, VERIFICATION_DOCUMENT).await?;
+            let saved = self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    VERIFICATION_DOCUMENT,
+                    &marker,
+                    current.map(|stored| stored.revision),
+                )
+                .await;
+            match retry_save(saved) {
+                Ok(Some(_)) => {
+                    documents.verification = Some(marker);
+                    break;
+                }
+                // Another runtime changed it meanwhile: it changed either way.
+                Ok(None) => {}
+                Err(StoreError::Wiped) => return Err(self.close()),
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
@@ -1984,5 +2746,54 @@ impl E2eeClient {
         *documents = Documents::default();
         self.store.delete(&self.scope).await?;
         Ok(())
+    }
+}
+
+/// Settles once `client` is told it is offline, at once if it is (see
+/// [`E2eeClient::while_online`]). It keeps its waker among the client's
+/// offline waiters while it waits, and takes it out when it ends.
+struct UntilOffline<'a> {
+    client: &'a E2eeClient,
+    id: Option<u64>,
+}
+
+impl std::future::Future for UntilOffline<'_> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let shared = &self.client.shared;
+        if !shared.keys.borrow().online {
+            return std::task::Poll::Ready(());
+        }
+        let id = match self.id {
+            Some(id) => id,
+            None => {
+                let id = shared.next_offline_waiter.get();
+                shared.next_offline_waiter.set(id.wrapping_add(1));
+                self.id = Some(id);
+                id
+            }
+        };
+        let mut waiters = shared.offline_waiters.borrow_mut();
+        match waiters.iter_mut().find(|(entry, _)| *entry == id) {
+            Some((_, waker)) => waker.clone_from(context.waker()),
+            None => waiters.push((id, context.waker().clone())),
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for UntilOffline<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.client
+                .shared
+                .offline_waiters
+                .borrow_mut()
+                .retain(|(entry, _)| *entry != id);
+        }
     }
 }

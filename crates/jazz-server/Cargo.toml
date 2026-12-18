@@ -18,6 +18,7 @@ default = ["native"]
 # (jazz-wasm) uses it on wasm32.
 native = [
   "jazz/runtime",
+  "jazz/read-pool",
   "dep:axum",
   "dep:hyper",
   "dep:hyper-util",
@@ -39,9 +40,8 @@ native = [
 otel = ["native", "dep:jazz-otel", "dep:opentelemetry"]
 embedded-server = ["native", "jazz/runtime", "dep:tower"]
 test = ["embedded-server", "jazz/testing"]
-# Encrypted text merges, until they ship (see jazz-core's `e2ee-text-merge`):
-# the deploy accepts a text strategy on an encrypted string column.
-e2ee-text-merge = ["jazz/e2ee-text-merge"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 
 [dependencies]
 async-trait = "0.1"

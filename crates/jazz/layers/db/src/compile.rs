@@ -5,6 +5,7 @@
 //! match a NULL cell by accident.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::db::Pos;
 use crate::db::sync::Rank;
@@ -24,6 +25,7 @@ use crate::values::{
 };
 
 mod cursor;
+mod evidence;
 mod history;
 
 /// Inherits chains with no explicit bound unroll this deep.
@@ -245,9 +247,14 @@ pub(crate) struct Ctx<'a> {
     pub(crate) params: Vec<Sql>,
     /// Every table the compiled SQL reads: the invalidation dependencies.
     pub(crate) tables: BTreeSet<String>,
-    /// Whether `_jazz_withheld` exists: a branch view over a base masks
-    /// base rows its markers name too.
-    withheld: bool,
+    /// The stored tables that may have a `_jazz_withheld` marker: their current
+    /// rows leave out the rows it names, and a branch view over a base
+    /// masks base rows it names too. Other tables read as if it did not
+    /// exist.
+    withheld: Rc<BTreeSet<String>>,
+    /// Whether `_jazz_withheld` has its markers' position column `at`
+    /// (see `sync::WITHHELD_DDL`); without it no marker has a position.
+    withheld_positioned: bool,
     /// The branch view every branched table is read through.
     view: Option<View>,
     /// An as-of cut every table is read through.
@@ -281,6 +288,9 @@ pub(crate) struct Ctx<'a> {
     /// refused rather than followed (it could recurse without end). A
     /// deployment refuses such a policy first (`check_deployable_policies`).
     in_inherits_from: bool,
+    /// Tracing a relation policy's evidence ([`evidence::EvidenceScan`]):
+    /// the relation's scans read the versions it names, not the view.
+    evidence_scan: Option<evidence::EvidenceScan>,
     /// Compiling a history rule (SPEC 7.6) for the version at this alias:
     /// [`PolicyExpr::SelfRead`] and [`PolicyExpr::AtVersion`] are allowed
     /// only then.
@@ -291,8 +301,8 @@ pub(crate) struct Ctx<'a> {
     cut_seq_sql: Option<String>,
     /// Compiling a `past` condition: no other may nest in it.
     in_past: bool,
-    /// Compiling a policy or a superseded version's history gate (see
-    /// [`Ctx::superseded_gate`]): the rows its conditions read are
+    /// Compiling a policy or a version's history gate (see
+    /// [`Ctx::history_gate`]): the rows its conditions read are
     /// evidence, not gated by a history rule.
     in_history_gate: bool,
     /// Pins of the root row's columns: `(column SQL, placeholder)` for each
@@ -305,6 +315,18 @@ pub(crate) struct Ctx<'a> {
     /// Whether a plain read pins its root policy at all (off for the
     /// differential tests' reference compile).
     hoist_pins: bool,
+}
+
+/// How a read checks permission to return versions at its cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CutKind {
+    /// Internal cuts such as a transaction overlay gate only superseded versions.
+    #[default]
+    Snapshot,
+    /// Explicit as_of and snapshot reads check every version they return.
+    AsOf,
+    /// Reconstruct the reader's prior result for resume or comparison only.
+    PriorResult,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -329,10 +351,24 @@ pub struct Cut {
     /// [`PolicyExpr::InsertedByThisTransaction`] holds for. Empty outside a
     /// write check.
     pub(crate) inserted: std::sync::Arc<UnitInserts>,
-    /// The cut reads a result as it was served at `seq` (a resumed read's
-    /// prior result), not the past: the versions current then were read
-    /// live, so no history rule gates them ([`Ctx::read_policy`]).
-    pub(crate) prior_result: bool,
+    pub(crate) kind: CutKind,
+}
+
+/// Longest conditions (filters, policy) a windowed read through a cut
+/// repeats in each arm of its ordered merge (see `compile_shape`): a
+/// longer one is read through the cut's `UNION ALL` as a whole, which
+/// states them once, so the statement stays well inside the hosts' limit
+/// on its text (100 kB on Durable Objects).
+const MERGED_CUT_CONDITIONS_MAX: usize = 16 * 1024;
+
+/// A table's rows as of a cut, as two arms ([`Ctx::cut_arms`]).
+struct CutArms {
+    /// The condition (on the unaliased current table) under which a
+    /// current row is read as it is.
+    visible: String,
+    /// The `SELECT` of the history images that stand in for rows changed
+    /// since the cut, with the current table's columns.
+    history: String,
 }
 
 /// A write check's unit's fresh inserts: those its batch staged before it,
@@ -382,6 +418,21 @@ impl Cut {
         Self {
             seq,
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn as_of(seq: Pos) -> Self {
+        Self {
+            kind: CutKind::AsOf,
+            ..Self::at(seq)
+        }
+    }
+
+    fn gates_history(&self) -> bool {
+        match self.kind {
+            CutKind::AsOf => true,
+            CutKind::Snapshot => self.seq != Pos::SETTLED,
+            CutKind::PriorResult => false,
         }
     }
 
@@ -492,7 +543,8 @@ impl<'a> Ctx<'a> {
             binding,
             params: Vec::new(),
             tables: BTreeSet::new(),
-            withheld: false,
+            withheld: Rc::default(),
+            withheld_positioned: true,
             view: None,
             cut: None,
             settled_only: false,
@@ -503,6 +555,7 @@ impl<'a> Ctx<'a> {
             next_alias: 0,
             namespace: None,
             in_inherits_from: false,
+            evidence_scan: None,
             history_version: None,
             cut_seq_sql: None,
             in_past: false,
@@ -530,8 +583,13 @@ impl<'a> Ctx<'a> {
         self
     }
 
-    pub(crate) fn with_withheld(mut self, withheld: bool) -> Self {
+    pub(crate) fn with_withheld(
+        mut self,
+        withheld: Rc<BTreeSet<String>>,
+        positioned: bool,
+    ) -> Self {
         self.withheld = withheld;
+        self.withheld_positioned = positioned;
         self
     }
 
@@ -559,9 +617,21 @@ impl<'a> Ctx<'a> {
 
     fn rows_at(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> String {
         let name = quote(&table.stored);
-        let Some(cut) = cut else {
-            return name;
-        };
+        match self.cut_arms(table, columns, cut) {
+            None => self.unwithheld(table, name),
+            Some(CutArms { visible, history }) => {
+                format!("(SELECT {columns} FROM {name} WHERE {visible} UNION ALL {history})")
+            }
+        }
+    }
+
+    /// The two arms of a table's rows as of `cut` ([`Ctx::rows`]): the
+    /// condition a current row meets to be read as it is, and the `SELECT`
+    /// of the history images standing in for rows changed since. `None`
+    /// without a cut, when the table is read as it is.
+    fn cut_arms(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> Option<CutArms> {
+        let name = quote(&table.stored);
+        let cut = cut?;
         let seq = match &self.cut_seq_sql {
             Some(seq) => seq.clone(),
             None => self.bind(Sql::Integer(cut.seq.t())),
@@ -687,20 +757,58 @@ impl<'a> Ctx<'a> {
             .map(|c| format!("h.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!(
-            "(SELECT {columns} FROM {name} WHERE {visible} \
-             UNION ALL SELECT CAST(NULL AS INTEGER), {h_columns} FROM {name} AS c \
+        let history = format!(
+            "SELECT CAST(NULL AS INTEGER), {h_columns} FROM {name} AS c \
              CROSS JOIN {history} AS h ON c.id = h.id AND c._branch = h._branch WHERE {newer} \
              AND (h._clock, h._writer) = (SELECT h2._clock, h2._writer FROM {history} AS h2 \
              WHERE h2.id = h.id AND h2._branch = h._branch AND (h2._state & {STATE_AS_SENT}) = 0 AND {h_visible} \
-             ORDER BY h2._clock DESC, h2._writer DESC LIMIT 1))"
-        )
+             ORDER BY h2._clock DESC, h2._writer DESC LIMIT 1)"
+        );
+        Some(CutArms { visible, history })
+    }
+
+    /// The arms of a plain read's root rows through a cut, when its window
+    /// is better read by merging them in order (see `compile_shape`): a
+    /// limited read of a table read through the cut alone, with no branch
+    /// view over it.
+    fn merged_cut_read(&mut self, query: &Query, table: &Table) -> Option<CutArms> {
+        if query.limit.is_none() || (self.view.is_some() && !table.branch_by.is_empty()) {
+            return None;
+        }
+        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
+        for column in table.stored() {
+            columns.push_str(&format!(", {}", quote(&column.stored)));
+        }
+        let cut = self.cut.clone();
+        self.cut_arms(table, &columns, cut)
     }
 
     /// Whether [`Ctx::source`] reads `table`'s stored table itself, not
     /// a branch view or a cut over it.
     fn reads_table_directly(&self, table: &Table) -> bool {
-        self.cut.is_none() && (self.view.is_none() || table.branch_by.is_empty())
+        self.cut.is_none()
+            && (self.view.is_none() || table.branch_by.is_empty())
+            && !self.withholds(table)
+    }
+
+    /// Whether this replica holds a withheld marker of a row of `table`.
+    fn withholds(&self, table: &Table) -> bool {
+        self.withheld.contains(&table.stored)
+    }
+
+    /// `table`'s current rows as `name` reads them, less the rows this
+    /// replica holds a withheld marker of: a version of the row it may not
+    /// read is newer (a history read listed the row's older versions, kept
+    /// here as its current row so history reads still find it).
+    fn unwithheld(&mut self, table: &Table, name: String) -> String {
+        if !self.withholds(table) {
+            return name;
+        }
+        let tbl = self.bind(Sql::Text(table.stored.clone().into_bytes()));
+        format!(
+            "(SELECT * FROM {name} AS u WHERE NOT EXISTS (SELECT 1 FROM _jazz_withheld AS w \
+             WHERE w.tbl = {tbl} AND w.id = u.id AND w._branch = u._branch))"
+        )
     }
 
     /// The SQL source a table is read from. Under a branch view a branched
@@ -716,9 +824,6 @@ impl<'a> Ctx<'a> {
         }
         let view = self.view.clone().filter(|_| !table.branch_by.is_empty());
         let Some(view) = view else {
-            if self.cut.is_none() {
-                return Ok(quote(&table.stored));
-            }
             return Ok(self.rows(table, &columns));
         };
         let head = self.bind(Sql::Blob(table.selector_key(&view.head)?));
@@ -744,33 +849,28 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 let base = self.bind(Sql::Blob(table.selector_key(&base)?));
-                // A frozen base (or a read of the past) can reach a base
-                // version a later one superseded: history, gated by the
-                // table's history rule here, where `m` still has the base's
-                // branch (SPEC 7.6, "Reads of the past").
-                let past_base = view.base_cut.is_some()
-                    || self
-                        .cut
-                        .as_ref()
-                        .is_some_and(|cut| cut.seq != Pos::SETTLED && !cut.prior_result);
+                // Gate inherited versions before projecting them onto the
+                // head key. For as_of, gate the head here too, keeping the
+                // masking lookup below independent of either permission.
+                let as_of = self
+                    .cut
+                    .as_ref()
+                    .is_some_and(|cut| cut.kind == CutKind::AsOf);
+                let past_base =
+                    view.base_cut.is_some() || self.cut.as_ref().is_some_and(Cut::gates_history);
                 let history_gate = match self.policy {
-                    Some(session) if past_base && !session.system && !self.in_history_gate => {
-                        match self.superseded_gate(table, "m", session)? {
-                            Some(gate) => {
-                                let next = self.next_accepted_version(table, "m");
-                                format!(" AND ({next} IS NULL OR {gate})")
-                            }
-                            None => String::new(),
-                        }
-                    }
+                    Some(session) if past_base && !session.system && !self.in_history_gate => self
+                        .history_gate(table, "m", session)?
+                        .map_or_else(String::new, |gate| format!(" AND {gate}")),
                     _ => String::new(),
                 };
+                let head_gate = if as_of { history_gate.as_str() } else { "" };
                 let base_cut = view.base_cut.clone().or_else(|| self.cut.clone());
                 let base_rows = self.rows_at(table, &columns, base_cut);
                 let head_rows = self.rows(table, &columns);
                 // A head version this reader may not read still overrides
                 // the base's row: the replica holds a marker of it.
-                let withheld = if self.withheld {
+                let withheld = if self.withholds(table) {
                     let name = self.bind(Sql::Text(table.stored.clone().into_bytes()));
                     format!(
                         " AND NOT EXISTS (SELECT 1 FROM _jazz_withheld AS w \
@@ -780,7 +880,7 @@ impl<'a> Ctx<'a> {
                     String::new()
                 };
                 format!(
-                    "(SELECT {columns} FROM {rows} WHERE _branch = {head} UNION ALL SELECT {inherited} \
+                    "(SELECT {columns} FROM {rows} AS m WHERE _branch = {head}{head_gate} UNION ALL SELECT {inherited} \
                      FROM {base_rows} AS m WHERE m._branch = {base} AND NOT EXISTS (SELECT 1 FROM {head_rows} AS x \
                      WHERE x.id = m.id AND x._branch = {head}){withheld}{history_gate})"
                 )
@@ -1120,16 +1220,56 @@ impl<'a> Ctx<'a> {
             .collect::<Result<String, Error>>()?;
         let limit = self.bind(Sql::Integer(query.limit.map_or(-1, |l| l as i64)));
         let offset = self.bind(Sql::Integer(query.offset as i64));
-        let source = self.source(table)?;
-        let statement = |order: &str| {
-            format!(
-                "SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer FROM {source} \
-                 AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
-                and(&wheres),
-            )
+        let merged = if wheres.iter().map(String::len).sum::<usize>() <= MERGED_CUT_CONDITIONS_MAX {
+            self.merged_cut_read(query, table)
+        } else {
+            None
+        };
+        let sql = match merged {
+            Some(CutArms { visible, history }) => {
+                // A window read through a cut: its rows are the current
+                // rows visible at the cut and the history images of rows
+                // changed since. Ordering and windowing their `UNION ALL`
+                // as a whole reads, checks and sorts every matching row
+                // before the window cuts it (SQLite carries no index order
+                // through a union). Instead each arm applies the
+                // conditions itself and orders its own rows, the current
+                // one straight off an index that matches the order, and
+                // SQLite merges the two ordered arms (`MERGE (UNION ALL)`),
+                // stopping once the window is full: only the rows up to
+                // the window's end are read and policy-checked. The order
+                // keys ride along after the writer, which the executor
+                // does not read, so the merge can name them.
+                let keys: String = terms.iter().map(|term| format!(", {}", term.sql)).collect();
+                // 1-based: id, _clock, _state, the projection, _writer.
+                let first = 5 + projection.len();
+                let merge: Vec<String> = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, term)| format!("{} {}", first + i, term.sql_direction()))
+                    .collect();
+                let name = quote(&table.stored);
+                let wheres = and(&wheres);
+                format!(
+                    "SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer{keys} \
+                     FROM {name} AS {alias} WHERE ({visible}) AND {wheres} \
+                     UNION ALL SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer{keys} \
+                     FROM ({history}) AS {alias} WHERE {wheres} \
+                     ORDER BY {} LIMIT {limit} OFFSET {offset}",
+                    merge.join(", "),
+                )
+            }
+            None => {
+                let source = self.source(table)?;
+                format!(
+                    "SELECT {alias}.id, {alias}._clock, {alias}._state{columns}, {alias}._writer FROM {source} \
+                     AS {alias} WHERE {} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
+                    and(&wheres),
+                )
+            }
         };
         Ok(Compiled {
-            sql: statement(&order),
+            sql,
             params: self.params,
             projection,
             tables: self.tables,
@@ -2488,42 +2628,47 @@ impl<'a> Ctx<'a> {
 
     // ---- policies -------------------------------------------------------
 
-    /// The SELECT policy of `table` at `alias`, as `session`. A read as
-    /// of a past position (a snapshot, or a pinned one) can reach a version
-    /// a later one has superseded: that version is history, so it is also
-    /// gated by the table's history rule (SPEC 7.6), as `history.<table>`
-    /// is. A frozen base's versions are gated where the view reads them
-    /// ([`Ctx::source`]).
-    fn read_policy(
+    /// Read access at the cut, plus permission to return the version
+    /// today. Policy evidence is read at the cut without another gate.
+    pub(crate) fn read_policy(
         &mut self,
         table: &Table,
         alias: &str,
         session: &Session,
     ) -> Result<String, Error> {
         let read = self.operation_policy(table, Operation::Select, alias, session)?;
-        let past = self
-            .cut
-            .as_ref()
-            .is_some_and(|cut| cut.seq != Pos::SETTLED && !cut.prior_result);
-        if session.system || !past || self.in_history_gate {
-            return Ok(read);
-        }
-        let Some(gate) = self.superseded_gate(table, alias, session)? else {
+        let Some(cut) = &self.cut else {
             return Ok(read);
         };
-        let next = self.next_accepted_version(table, alias);
-        Ok(format!("({read} AND ({next} IS NULL OR {gate}))"))
+        if session.system || self.in_history_gate || !cut.gates_history() {
+            return Ok(read);
+        }
+        // A composed as_of view already gated each physical branch in source().
+        if cut.kind == CutKind::AsOf
+            && !table.branch_by.is_empty()
+            && self.view.as_ref().is_some_and(|view| view.base.is_some())
+        {
+            return Ok(read);
+        }
+        Ok(match self.history_gate(table, alias, session)? {
+            Some(gate) => format!("({read} AND {gate})"),
+            None => read,
+        })
     }
 
-    /// The history rule of `table` for a superseded version at `version`,
-    /// evaluated on its row as it stands now (`now` over current state,
-    /// whatever the read's cut): `None` when every version passes.
-    fn superseded_gate(
+    /// An as_of read checks the current read policy for a version that
+    /// is still current, and the history rule for a version replaced by
+    /// a later write on the same branch (INV-TIME-2).
+    pub(crate) fn history_gate(
         &mut self,
         table: &Table,
         version: &str,
         session: &Session,
     ) -> Result<Option<String>, Error> {
+        let as_of = self
+            .cut
+            .as_ref()
+            .is_some_and(|cut| cut.kind == CutKind::AsOf);
         let rule = &self
             .schema
             .policy_schema()
@@ -2531,25 +2676,45 @@ impl<'a> Ctx<'a> {
             .unwrap_or(table)
             .policies
             .history;
-        match rule {
-            HistoryPolicy::All => return Ok(None),
-            HistoryPolicy::None => return Ok(Some("0".to_owned())),
-            HistoryPolicy::Omitted | HistoryPolicy::Rule(_) => {}
+        if !as_of && matches!(rule, HistoryPolicy::All) {
+            return Ok(None);
         }
-        let current = self.alias("hc");
-        let name = quote(&table.stored);
-        let cut = self.cut.take();
-        let settled_only = std::mem::replace(&mut self.settled_only, false);
-        let in_gate = std::mem::replace(&mut self.in_history_gate, true);
-        let rule = self.history_policy(table, &current, version, session);
-        self.cut = cut;
-        self.settled_only = settled_only;
-        self.in_history_gate = in_gate;
-        Ok(Some(format!(
-            "EXISTS (SELECT 1 FROM {name} AS {current} WHERE {current}.id = {version}.id \
-             AND {current}._branch = {version}._branch AND {})",
-            rule?
-        )))
+        let gate = if !as_of && matches!(rule, HistoryPolicy::None) {
+            "0".to_owned()
+        } else {
+            let current = self.alias("hc");
+            let name = quote(&table.stored);
+            let cut = self.cut.take();
+            let settled_only = std::mem::replace(&mut self.settled_only, false);
+            let in_gate = std::mem::replace(&mut self.in_history_gate, true);
+            let condition = self
+                .history_policy(table, &current, version, session)
+                .and_then(|history| {
+                    if !as_of {
+                        return Ok(history);
+                    }
+                    let read =
+                        self.operation_policy(table, Operation::Select, &current, session)?;
+                    Ok(format!(
+                        "CASE WHEN {current}._clock = {version}._clock THEN ({read}) \
+                         WHEN {current}._clock > {version}._clock THEN ({history}) ELSE 0 END"
+                    ))
+                });
+            self.cut = cut;
+            self.settled_only = settled_only;
+            self.in_history_gate = in_gate;
+            format!(
+                "EXISTS (SELECT 1 FROM {name} AS {current} WHERE {current}.id = {version}.id \
+                 AND {current}._branch = {version}._branch AND ({}))",
+                condition?
+            )
+        };
+        if as_of {
+            Ok(Some(gate))
+        } else {
+            let next = self.next_accepted_version(table, version);
+            Ok(Some(format!("({next} IS NULL OR {gate})")))
+        }
     }
 
     /// The position of the next accepted version of the row version at
@@ -3274,11 +3439,15 @@ impl<'a> Ctx<'a> {
             RelationExpr::TableScan { table, alias } => {
                 let table = self.table(table)?;
                 let r = self.alias("r");
+                let sql = match self.evidence_scan.take() {
+                    Some(scan) => self.evidence_source(table, scan)?,
+                    None => self.source(table)?,
+                };
                 Ok(Rel {
                     ctes: Vec::new(),
                     wheres: vec![format!("({r}._state & {STATE_DELETED}) = 0")],
                     from: vec![Src {
-                        sql: self.source(table)?,
+                        sql,
                         alias: r,
                         scope: alias.clone().unwrap_or_else(|| table.name.clone()),
                         table: Some(table.name.clone()),

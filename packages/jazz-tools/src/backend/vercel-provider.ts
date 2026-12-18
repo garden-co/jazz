@@ -60,7 +60,7 @@ export function vercel(
   if (!options.blobs) throw new Error("vercel(): blobs is required");
   validateBlobCredentials(options.blobs);
   const { local, ...rest } = options;
-  if (backendNative().host === "node" && !serverlessHost()) {
+  if (!serverlessHost()) {
     return local ?? sqlite({ path: ".jazz/local", blobs: files() });
   }
   return new VercelProvider(rest);

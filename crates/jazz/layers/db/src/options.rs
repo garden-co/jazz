@@ -250,6 +250,38 @@ pub struct ReadOpts {
     /// reset of the current result.
     #[serde(default)]
     pub backlog_rows: Option<std::num::NonZeroUsize>,
+    /// Read the database as it was at a past moment (SPEC 11.1): a one-shot
+    /// read, never live, answered by the authority (a client asks the
+    /// server). `None` reads the current state.
+    #[serde(default)]
+    pub as_of: Option<AsOf>,
+}
+
+/// The moment an [`ReadOpts::as_of`] read reads the database at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+pub enum AsOf {
+    /// A wall-clock time, in Unix ms: the state just after every commit
+    /// accepted at or before it (`at_time`, `INV-TIME-3`).
+    Time(u64),
+    /// An exact authority position: the state just after the commit at it.
+    /// Internal: for tests and callers that hold a position already.
+    Position(u64),
+}
+
+impl AsOf {
+    /// The last authority position at or before this moment. Positions are
+    /// hybrid-clock timestamps ([`crate::db::shard::hlc`]), so a time
+    /// resolves by arithmetic: the last position of its millisecond, or 0
+    /// before the first one positions can name.
+    pub fn position(self) -> u64 {
+        match self {
+            Self::Position(at) => at,
+            Self::Time(ms) if ms < crate::db::shard::HLC_EPOCH_MS => 0,
+            Self::Time(ms) => {
+                crate::db::shard::hlc(ms) | ((1 << crate::db::shard::HLC_COUNTER_BITS) - 1)
+            }
+        }
+    }
 }
 
 impl Default for ReadOpts {
@@ -260,6 +292,7 @@ impl Default for ReadOpts {
             first_load: FirstLoad::Deliver,
             splices: Vec::new(),
             backlog_rows: None,
+            as_of: None,
         }
     }
 }
@@ -283,6 +316,12 @@ impl ReadOpts {
     /// rows (see [`ReadOpts::backlog_rows`]).
     pub fn with_backlog_rows(mut self, rows: std::num::NonZeroUsize) -> Self {
         self.backlog_rows = Some(rows);
+        self
+    }
+
+    /// Read as of `as_of` (see [`ReadOpts::as_of`]).
+    pub fn as_of(mut self, as_of: AsOf) -> Self {
+        self.as_of = Some(as_of);
         self
     }
 

@@ -617,6 +617,7 @@ fn a_lost_verification_save_leaves_the_concurrent_document_alone() {
     let client = open_client(Rc::new(store.clone()));
     let server = authority();
     let (db, _link, _) = online(&client, &server, None);
+    client.save_unattested_for_test(true);
     let root = hold_new_space(&client, &db, project(&db, "plans"));
     drop((db, client));
     let name = format!("held-{root}");
@@ -671,6 +672,7 @@ fn a_wipe_before_the_verification_save_aborts_open() {
     let client = open_client(Rc::new(store.clone()));
     let server = authority();
     let (db, _link, _) = online(&client, &server, None);
+    client.save_unattested_for_test(true);
     let root = hold_new_space(&client, &db, project(&db, "plans"));
     drop((db, client));
     let name = format!("held-{root}");

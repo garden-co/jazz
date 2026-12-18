@@ -32,15 +32,12 @@ sql-trace = ["jazz-db/sql-trace"]
 durable-object-limits = ["jazz-db/durable-object-limits"]
 # See jazz-db's `managed-storage-emulation`.
 managed-storage-emulation = ["testing", "jazz-db/managed-storage-emulation"]
+# See jazz-db's `read-pool`.
+read-pool = ["sqlite", "jazz-db/read-pool"]
 # See jazz-db's `e2ee-client`.
 e2ee-client = ["jazz-db/e2ee-client"]
-# Encrypted text merges (E2EE §5.7), until they ship: the deploy accepts a
-# text strategy on an encrypted `string` column only with this on.
-e2ee-text-merge = [
-  "jazz-db/e2ee-text-merge",
-  "jazz-model/e2ee-text-merge",
-  "jazz-protocol/e2ee-text-merge",
-]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 testing = [
   "runtime",
   "jazz-types/testing",
@@ -77,7 +74,10 @@ rand = "0.8"
 web-time = "1.1"
 # Jazz's own tests (and the layer crates' test helpers they call) need the
 # `testing` feature, so a featureless `cargo test -p jazz-core` enables it here.
-jazz = { package = "jazz-core", path = ".", default-features = false, features = ["testing"] }
+jazz = { package = "jazz-core", path = ".", default-features = false, features = [
+  "testing",
+  "read-pool",
+] }
 # The JSON Schemas of the app files, checked against the fixtures (jazz-model
 # already depends on this crate).
 jsonschema = { version = "0.42", default-features = false }
@@ -117,6 +117,10 @@ harness = false
 
 [[bench]]
 name = "open_lineage"
+harness = false
+
+[[bench]]
+name = "ordered_window_through_cut"
 harness = false
 
 [[test]]

@@ -191,7 +191,7 @@ fn read(server: &Db, bob: &Bob, query: &[u8], opts: serde_json::Value) -> Answer
         .binding
         .all_reporting(query.to_vec(), &opts, None, None, None)
         .unwrap();
-    let (bytes, unreadable) = drive(server, &[&bob.binding.db], read).unwrap();
+    let (bytes, unreadable, _) = drive(server, &[&bob.binding.db], read).unwrap();
     answer(&bytes, &unreadable)
 }
 
@@ -204,7 +204,7 @@ fn read_offline(bob: &Bob, query: &[u8], opts: serde_json::Value) -> Answer {
     let mut read = std::pin::pin!(read);
     for _ in 0..200 {
         if let Some(result) = read.as_mut().now_or_never() {
-            let (bytes, unreadable) = result.unwrap();
+            let (bytes, unreadable, _) = result.unwrap();
             return answer(&bytes, &unreadable);
         }
         block_on(bob.binding.db.tick()).unwrap();
@@ -312,7 +312,7 @@ fn a_waiting_read_answers_at_its_deadline_without_the_key() {
             .all_reporting(notes_of(space), &waits(300), None, None, None)
             .unwrap();
         let mut read = std::pin::pin!(read);
-        let (bytes, unreadable) = loop {
+        let (bytes, unreadable, _) = loop {
             if let Some(result) = read.as_mut().now_or_never() {
                 break result.unwrap();
             }
@@ -382,7 +382,7 @@ fn a_local_only_read_answers_at_once() {
                 None,
             )
             .unwrap();
-        let (bytes, unreadable) = read
+        let (bytes, unreadable, _) = read
             .now_or_never()
             .expect("a local read answers in one poll")
             .unwrap();
@@ -596,7 +596,7 @@ fn a_remote_read_waits_for_keys_at_most_its_limit() {
             )
             .unwrap();
         let mut read = std::pin::pin!(read);
-        let (bytes, unreadable) = loop {
+        let (bytes, unreadable, _) = loop {
             if let Some(result) = read.as_mut().now_or_never() {
                 break result.unwrap();
             }
@@ -658,5 +658,133 @@ fn a_waiting_subscription_waits_for_a_settle_already_in_flight() {
         let opening = opening.expect("it opens");
         assert_eq!(added(&opening), [row], "the opening carries the note");
         assert!(left_out(&opening).is_empty());
+    });
+}
+
+/// Unix milliseconds now, with a millisecond on either side so the commits
+/// before and after it fall in other milliseconds.
+fn a_moment_between_commits() -> u64 {
+    std::thread::sleep(Duration::from_millis(2));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::thread::sleep(Duration::from_millis(2));
+    now
+}
+
+/// [`bob_on`] in memory, over a link that negotiated reads of the past
+/// (`FEATURE_HIDDEN_CURRENT`, which pinned reads need).
+fn bob_reading_the_past(server: &Db, waiting: bool) -> Bob {
+    let settings = EncryptionSettings::default();
+    let client = Rc::new(open_account(
+        Rc::new(MemoryStore::new()),
+        account(0xb0),
+        settings.clone(),
+        None,
+    ));
+    let (db, link, _) = session_with_features(
+        &client,
+        server,
+        account(0xb0),
+        &settings,
+        BOB_NODE,
+        None,
+        jazz::wire::FEATURE_HIDDEN_CURRENT,
+    );
+    activate(server, &client, &db);
+    let binding = block_on(Binding::new(db, bob_identity(), false));
+    if waiting {
+        binding.set_waiting_reader(Some(client.waiting_reader(&binding.db, None)));
+    }
+    Bob {
+        client,
+        binding,
+        link: Some(link),
+    }
+}
+
+/// Alice rewrites her note's body.
+fn rewrite(server: &Db, alice: &Alice, row: RowUuid, body: &str) {
+    drive(
+        server,
+        &[&alice.db],
+        host_write(&alice.client, &alice.db, async || {
+            alice
+                .db
+                .update(
+                    "notes",
+                    row,
+                    BTreeMap::from([("body".to_owned(), text(body))]),
+                    Default::default(),
+                )
+                .await
+        }),
+    )
+    .unwrap();
+    pump(server, &alice.db);
+}
+
+/// Contract: bob's read of the past decrypts the version the server lists
+/// as of the time, not the current one, with the key delivered to him.
+///
+/// ```text
+/// alice ──note (SECRET), delivery to bob──► server ── t ── rewrite (LATER)
+/// bob ──read as of t──► [note: SECRET], nothing left out
+/// ```
+#[test]
+fn a_read_of_the_past_decrypts_the_version_it_lists() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = alice(&server);
+        let bob = bob_reading_the_past(&server, true);
+        let (space, row) = shared_note(&server, &alice, &bob);
+        let then = a_moment_between_commits();
+        rewrite(&server, &alice, row, "LATER-SECRET");
+
+        let (rows, unreadable) = read(
+            &server,
+            &bob,
+            &notes_of(space),
+            json!({ "tier": "remote", "as_of_ms": then }),
+        );
+        assert_eq!(rows, [(row, Some(text(SECRET)))]);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+    });
+}
+
+/// Contract: a read of the past fails closed on a version bob can't
+/// decrypt: the row is left out of the rows and named with its code, as a
+/// read of the present names it, never returned undecrypted.
+///
+/// ```text
+/// alice ──note, bob a member, no delivery──► server ── t ── rewrite
+/// bob ──read as of t──► [] + note (left out, with its code)
+/// ```
+#[test]
+fn a_read_of_the_past_leaves_out_and_names_a_version_it_cannot_decrypt() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = alice(&server);
+        let bob = bob_reading_the_past(&server, false);
+        let (space, row) = alices_note(&server, &alice);
+        add_member(&server, &alice, space, account(0xb0));
+        let then = a_moment_between_commits();
+        rewrite(&server, &alice, row, "LATER-SECRET");
+
+        let present = read(&server, &bob, &notes_of(space), json!({ "tier": "remote" }));
+        let (rows, unreadable) = read(
+            &server,
+            &bob,
+            &notes_of(space),
+            json!({ "tier": "remote", "as_of_ms": then }),
+        );
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(unreadable.len(), 1, "{unreadable:?}");
+        assert_eq!(unreadable[0].0, row);
+        assert_eq!(
+            unreadable, present.1,
+            "named as a read of the present names it"
+        );
     });
 }

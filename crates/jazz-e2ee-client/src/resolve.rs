@@ -663,9 +663,6 @@ impl E2eeClient {
     /// handles and at [`Self::next_merge_resolution`]; a test or the
     /// simulator calls it directly. A client that never calls it never
     /// resolves, and its reads still derive every mark.
-    ///
-    /// Without the `e2ee-text-merge` gate there are no marks, and it does
-    /// nothing.
     pub async fn resolve_merges(&self, db: &Db) -> Result<(), ClientError> {
         self.ensure_open()?;
         let mut reread: BTreeSet<(String, RowUuid)> = BTreeSet::new();
@@ -757,6 +754,22 @@ impl E2eeClient {
         // 3. Due marks.
         let now = self.shared.now();
         let due = self.shared.merges.borrow_mut().resolver.take_due(now);
+        // A space whose mark this runtime has not evaluated (one it has not
+        // written since it opened or came back online) waits for a
+        // rotation check before any write is given its key (§3.5). The pass
+        // reads it as a write would, once per space, so that its writer's
+        // resolution is sealed now rather than dropped.
+        let unevaluated: BTreeSet<SpaceAddress> = {
+            let keys = self.shared.keys.borrow();
+            due.iter()
+                .map(|(_, candidate, _)| &candidate.space)
+                .filter(|space| keys.online && keys.needs_evaluation(space))
+                .cloned()
+                .collect()
+        };
+        for space in &unevaluated {
+            self.evaluate_mark(db, space).await;
+        }
         for (key, candidate, trigger) in due {
             let Some(cells) = self.resolution_cells(&key, &candidate) else {
                 // No key to seal under yet: a later read notes it again.
@@ -846,7 +859,8 @@ impl E2eeClient {
     /// value sealed afresh under the newest key this client holds for the
     /// row's space, as a write of the target cell would seal it (even when
     /// it equals `sent`), or `unreadable`. `None` when it cannot be sealed
-    /// now (no key held, the space not published, the catalogue unknown).
+    /// now (no key held, the space not published or waiting for a
+    /// rotation, the catalogue unknown).
     fn resolution_cells(
         &self,
         key: &MarkKey,
@@ -870,8 +884,14 @@ impl E2eeClient {
             None => Value::Nullable(None),
         };
         let plaintext = Zeroizing::new(codec.encode(&value)?);
+        // A member change not yet taken may mark the space for rotation.
+        self.shared.notice_member_changes();
         let keys = self.shared.keys.borrow();
-        if keys.closed {
+        // Sealed only under a key a write of the row would be given at
+        // once: while one waits for a rotation (a removed member may hold
+        // the current version), the resolver neither rotates nor reads the
+        // device document for the held key (§6.4), so it does not resolve.
+        if keys.closed || crate::hooks::waits_for_rotation(&self.shared, &keys, &candidate.space) {
             return None;
         }
         let write = crate::hooks::write_key(

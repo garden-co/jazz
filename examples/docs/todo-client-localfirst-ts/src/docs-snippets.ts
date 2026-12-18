@@ -332,6 +332,23 @@ export function listenForMutationErrors(db: Db) {
 }
 // #endregion writing-mutation-error-listener-ts
 
+// #region writing-mutation-error-trace-ts
+export function traceWriteRejections(db: Db) {
+  return db.onMutationError(
+    (event) => {
+      // `handled` is true when a `wait(...)` already gave this rejection to its caller.
+      console.info("write rejected", {
+        code: event.code,
+        detail: event.detail,
+        rows: event.rows,
+        handled: event.handled,
+      });
+    },
+    { includeHandled: true },
+  );
+}
+// #endregion writing-mutation-error-trace-ts
+
 // #region writing-transaction-ts
 export async function groupTodoWrites(db: Db, existingTodoId: string) {
   const result = await db.transaction(async (tx) => {

@@ -92,10 +92,11 @@ public class CAbiNative private constructor(
 
     private fun stringOrNull(e: JsonElement): String? = (e as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
 
-    private fun query(queryJson: String, tier: String?, tx: String? = null) = buildJsonObject {
+    private fun query(queryJson: String, tier: String?, tx: String? = null, asOfMs: Long? = null) = buildJsonObject {
         put("query", jazzJson.parseToJsonElement(queryJson))
         tier?.let { put("tier", it) }
         tx?.let { put("tx", it) }
+        asOfMs?.let { put("asOf", it) }
     }
 
     private fun write(table: String, tier: String?, tx: String?, more: MutableMap<String, JsonElement>.() -> Unit) =
@@ -111,6 +112,8 @@ public class CAbiNative private constructor(
     override fun account(): String? = stringOrNull(callJson("account"))
     override fun all(queryJson: String): String = call("all", query(queryJson, null))
     override fun one(queryJson: String): String? = nullable(call("one", query(queryJson, null)))
+    override fun allAsOf(queryJson: String, asOfMs: Long): String = call("allAsOf", query(queryJson, null, asOfMs = asOfMs))
+    override fun oneAsOf(queryJson: String, asOfMs: Long): String = call("oneAsOf", query(queryJson, null, asOfMs = asOfMs))
     override fun allAt(queryJson: String, tier: String): String = call("all", query(queryJson, tier))
     override fun oneAt(queryJson: String, tier: String): String? = nullable(call("one", query(queryJson, tier)))
 
