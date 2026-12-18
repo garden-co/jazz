@@ -157,9 +157,9 @@ pub struct ReadPoolTuning {
     pub idle_close: Duration,
     /// How many workers may hold a connection, set from outside (a memory
     /// governor): workers from this index up close theirs within
-    /// a quarter second and take no new reads while another may. At 0 the
-    /// host should not submit (it would still be served, by a worker that
-    /// closes again after).
+    /// a quarter second and take no reads, so at most this many
+    /// connections are open. At 0 the host should not submit (a read would
+    /// still be served, by the first worker, which closes again after).
     pub allowance: Arc<AtomicUsize>,
 }
 
@@ -259,15 +259,15 @@ impl Queue {
         self.idle.retain(|idle| idle.index != index);
     }
 
-    /// The idle worker to wake for a new read: the warm one that read last
-    /// among those the allowance admits, else any admitted, else any.
-    fn pick_idle(&mut self, allowed: usize) -> Option<usize> {
+    /// The idle worker to wake for a read: the warm one that read last
+    /// among those `admitted` takes in (see [`Shared::admitted`]), else
+    /// any of them. None idle: a busy one takes the read when it is done.
+    fn pick_idle(&mut self, admitted: usize) -> Option<usize> {
         let at = (self
             .idle
             .iter()
-            .rposition(|idle| idle.warm && idle.index < allowed))
-        .or_else(|| self.idle.iter().rposition(|idle| idle.index < allowed))
-        .or_else(|| self.idle.len().checked_sub(1))?;
+            .rposition(|idle| idle.warm && idle.index < admitted))
+        .or_else(|| self.idle.iter().rposition(|idle| idle.index < admitted))?;
         Some(self.idle.remove(at).index)
     }
 }
@@ -509,7 +509,7 @@ impl ReadPool {
                 ticket: Arc::clone(&state),
             });
             // None idle: a busy worker takes it when it is done.
-            let woken = queue.pick_idle(self.shared.allowed());
+            let woken = queue.pick_idle(self.shared.admitted());
             drop(queue);
             if let Some(index) = woken {
                 self.shared.ready[index].notify_one();
@@ -644,6 +644,14 @@ impl Shared {
             .load(Ordering::Relaxed)
             .min(self.ready.len())
     }
+
+    /// The workers that take reads: those the allowance admits, and at
+    /// least the first, so reads queued before it fell to 0 still run
+    /// (the caller sends new ones elsewhere then). A worker beyond this
+    /// never opens a connection.
+    fn admitted(&self) -> usize {
+        self.allowed().max(1)
+    }
 }
 
 /// A worker's [`Db`] and what its caches were loaded under.
@@ -691,7 +699,6 @@ impl Worker {
                 }
                 Next::Stop => break,
             };
-            last_read = Instant::now();
             if ticket.cancelled.load(Ordering::Acquire) {
                 shared.stats.cancelled.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -727,6 +734,8 @@ impl Worker {
             if let Err(panic) = finished {
                 tracing::error!(panic = %panic_message(&panic), "a read pool's wake panicked");
             }
+            // Idle from when the read ended: a long read doesn't count.
+            last_read = Instant::now();
         }
         // Closes the worker's connection before the pool's drop returns.
         self.close(shared, index);
@@ -768,7 +777,8 @@ impl Worker {
     fn next(&self, shared: &Shared, index: usize, last_read: Instant) -> Next {
         let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(queued) = queue.jobs.pop_front() {
+            let admitted = index < shared.admitted();
+            if let Some(queued) = queue.jobs.pop_front_if(|_| admitted) {
                 queue.forget_idle(index);
                 if let Ok(mut running) = shared.running.lock() {
                     running[index] = Some(Arc::clone(&queued.ticket));
@@ -789,6 +799,13 @@ impl Worker {
             match queue.idle.iter_mut().find(|idle| idle.index == index) {
                 Some(idle) => idle.warm = warm,
                 None => queue.idle.push(Idle { index, warm }),
+            }
+            if !admitted && !queue.jobs.is_empty() {
+                // Woken for a read the allowance no longer lets it take:
+                // hand it to an admitted worker.
+                if let Some(other) = queue.pick_idle(shared.admitted()) {
+                    shared.ready[other].notify_one();
+                }
             }
             queue = if warm {
                 let wait = (shared.tuning.idle_close - idle_for).min(ALLOWANCE_POLL);

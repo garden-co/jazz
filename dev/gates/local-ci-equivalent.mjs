@@ -13,9 +13,10 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -77,6 +78,18 @@ export const RUSTDOC_PACKAGES = Object.freeze([
   "jazz-core",
   "jazz-server",
 ]);
+
+// Where the workspace Rust tests' read worker pools tally the pooled
+// answers shadow mode checked, one count per line (summed into the log).
+export const SHADOW_TALLY = join(tmpdir(), `jazz-read-workers-shadow-${process.pid}.tally`);
+
+/** The checks a shadow-mode run tallied in `path`: the sum of its lines. */
+export function shadowChecks(path) {
+  if (!existsSync(path)) return 0;
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .reduce((sum, line) => sum + (Number.parseInt(line, 10) || 0), 0);
+}
 
 const command = (label, executable, args, options = {}) =>
   Object.freeze({ label, executable, args: Object.freeze(args), ...options });
@@ -400,7 +413,10 @@ export const ciPartitions = Object.freeze({
       ],
       // Read workers run by default on a file store: every thin query a
       // worker answers is checked against the store thread's answer.
-      { env: { JAZZ_READ_WORKERS_SHADOW: "1" } },
+      {
+        env: { JAZZ_READ_WORKERS_SHADOW: "1", JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY },
+        shadowTally: SHADOW_TALLY,
+      },
     ),
     command("jazz-napi encryption tests", "bash", [
       "-lc",
@@ -769,9 +785,10 @@ export async function runPlan(commands, run = runCommand, baseEnvironment = proc
 }
 
 export async function runCommand(
-  { label, executable, args, env = {} },
+  { label, executable, args, env = {}, shadowTally },
   baseEnvironment = process.env,
 ) {
+  if (shadowTally) rmSync(shadowTally, { force: true });
   const started = performance.now();
   console.log(`local-ci: start ${label}: ${[executable, ...args].join(" ")}`);
   const status = await new Promise((resolvePromise, reject) => {
@@ -789,6 +806,10 @@ export async function runCommand(
       `local-ci: ${label} failed with ${status.signal ?? `exit ${status.code ?? 1}`} after ${elapsedSeconds}s`,
     );
   console.log(`local-ci: done ${label} (${elapsedSeconds}s)`);
+  if (shadowTally)
+    console.log(
+      `local-ci: read worker shadow mode checked ${shadowChecks(shadowTally)} pooled answers against the store thread`,
+    );
 }
 
 function usage() {

@@ -274,9 +274,12 @@ pub async fn run(
 }
 
 /// The server's connection caps and read workers, from its resource
-/// limits.
+/// limits. Its memory governor sheds read workers (with no memory limit
+/// known there is none to keep under), so Auto runs as many as suit the
+/// machine.
 fn with_limits(builder: ServerBuilder, limits: &resources::ServerResourceLimits) -> ServerBuilder {
     let builder = builder
+        .with_memory_governor()
         .with_max_websocket_connections(limits.max_websocket_connections)
         .with_max_websocket_connections_per_user(limits.max_websocket_connections_per_user);
     match limits.read_workers {
@@ -634,7 +637,7 @@ async fn govern_cache_budget(mut governor: resources::CacheBudgetGovernor) {
         let hold = shedder.step(
             rss,
             governor.target_rss_bytes(),
-            storage_cache::READ_POOLS.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            crate::runtime::most_open_read_workers(),
             governor.budget_bytes() == ceiling,
         );
         if shedder.allowance() != allowed {
@@ -726,6 +729,12 @@ mod tests {
             )
         };
         assert_eq!(builder(None).read_workers_setting(), None);
+        // `run_until`'s governor can shed them: Auto runs in full.
+        assert!(builder(None).is_governed());
+        assert!(
+            !crate::server::ServerBuilder::new(jazz::tools::AppId::from_name("plain"))
+                .is_governed()
+        );
         assert_eq!(
             builder(Some(ReadWorkers::Off)).read_workers_setting(),
             Some(ReadWorkers::Off)

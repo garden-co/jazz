@@ -851,7 +851,7 @@ impl AppStore {
         let held = HeldGauge::default();
         let read_status = ReadWorkersStatus::default();
         let thread_read_status = read_status.clone();
-        let read_workers = storage.read_workers.count();
+        let read_workers = storage.read_worker_count();
         let read_tuning = storage.read_tuning.clone();
         let (thread_provider, thread_ticks, thread_fault, thread_app, thread_held) = (
             Arc::clone(&provider),

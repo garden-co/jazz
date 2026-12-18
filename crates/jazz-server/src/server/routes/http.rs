@@ -476,7 +476,8 @@ mod tests {
         // The default: `JAZZ_READ_WORKERS` if the run sets it, else Auto.
         let default = ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto);
         for (setting, workers) in [
-            (None, default.count()),
+            // A server the app runs itself: no governor, one on Auto.
+            (None, default.count_without_governor()),
             (Some(ReadWorkers::Off), 0),
             (Some(ReadWorkers::Count(3)), 3),
         ] {
@@ -519,7 +520,7 @@ mod tests {
             drop(built);
         }
         if std::env::var_os("JAZZ_READ_WORKERS").is_none() {
-            assert!((1..=4).contains(&default.count()), "on by default");
+            assert_eq!(default.count_without_governor(), 1, "on by default");
         }
     }
 

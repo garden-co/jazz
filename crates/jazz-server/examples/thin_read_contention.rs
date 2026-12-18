@@ -291,7 +291,9 @@ fn main() {
         "{rows} rows, {samples} samples each; auto = {} workers",
         ReadWorkers::Auto.count()
     );
-    for (name, workers) in [("off", ReadWorkers::Off), ("auto", ReadWorkers::Auto)] {
+    // Auto as a governed server (`run_until`) runs it.
+    let auto = ReadWorkers::Count(ReadWorkers::Auto.count());
+    for (name, workers) in [("off", ReadWorkers::Off), ("auto", auto)] {
         for contended in [false, true] {
             let case = run_case(dir.path(), workers, contended, rows, samples);
             println!(

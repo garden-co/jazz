@@ -626,8 +626,9 @@ fn a_write_behind_a_pooled_read_reaches_live_queries_at_once() {
         let (session, mut stream) = thin_docs_session(&runtime).await;
         send_thin(&runtime, session, 1, insert_doc("a")).await;
         answer(&mut stream, 1).await;
-        // Everything the watcher was sent so far.
-        while next_thin(&mut watching, Duration::from_millis(300))
+        // Everything the watcher was sent so far (updates may come
+        // batched, several in one receive).
+        while thin_ids(&mut watching, Duration::from_millis(300))
             .await
             .is_some()
         {}
@@ -645,12 +646,31 @@ fn a_write_behind_a_pooled_read_reaches_live_queries_at_once() {
         tokio::time::timeout(PROMPT, answer(&mut stream, 3))
             .await
             .expect("the write behind it runs at once");
-        let (id, _) = next_thin(&mut watching, PROMPT)
+        let ids = thin_ids(&mut watching, PROMPT)
             .await
             .expect("the watcher sees the write at once");
-        assert_eq!(id, 1);
+        assert!(ids.iter().all(|&id| id == 1), "{ids:?}");
     });
     store.close().unwrap();
+}
+
+/// The ids of the thin answers in the next receive within `wait` (one or
+/// a batch of several), or `None`.
+async fn thin_ids(stream: &mut ServerRuntimeFrameStream, wait: Duration) -> Option<Vec<u64>> {
+    let frames = tokio::time::timeout(wait, stream.recv())
+        .await
+        .ok()?
+        .expect("open")
+        .expect("frames");
+    Some(
+        frames
+            .iter()
+            .map(|frame| match jazz::wire::decode_frame(frame).unwrap() {
+                jazz::wire::WireFrame::ThinResponse(response) => response.id,
+                other => panic!("expected a thin response, got {other:?}"),
+            })
+            .collect(),
+    )
 }
 
 /// Reads handed to the runtime's workers so far.
@@ -682,7 +702,10 @@ fn read_worker_settings_parse_and_size() {
     assert_eq!(ReadWorkers::default(), ReadWorkers::Auto);
     assert_eq!(ReadWorkers::Off.count(), 0);
     assert_eq!(ReadWorkers::Count(0).count(), 0);
-    assert!((1..=4).contains(&ReadWorkers::Auto.count()));
+    assert!((2..=4).contains(&ReadWorkers::Auto.count()), "governed");
+    assert_eq!(ReadWorkers::Auto.count_without_governor(), 1);
+    assert_eq!(ReadWorkers::Count(3).count_without_governor(), 3);
+    assert_eq!(ReadWorkers::Off.count_without_governor(), 0);
     assert_eq!(
         ReadWorkers::Count(10_000).count(),
         super::read_workers::MAX_READ_WORKERS
@@ -705,6 +728,33 @@ fn health_shows_why_workers_do_not_serve_without_the_error() {
         })
     );
     assert_eq!(status.usage(), None, "no pool runs");
+}
+
+/// A pool that can't open the store shows a fixed message in `/health`,
+/// never the error itself (logged instead), which could name paths.
+#[test]
+fn health_shows_a_fixed_fault_not_the_open_error() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, store, runtime) = pooled(1);
+    rt.block_on(async {
+        let broken = runtime
+            .run(|owner| Ok(Arc::clone(&owner.reader_setup.as_ref().unwrap().fail_open)))
+            .await
+            .unwrap();
+        broken.store(true, Ordering::Release);
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        send_thin(&runtime, session, 1, thin_query(None)).await;
+        let (_, body) = next_thin(&mut stream, Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&body, ThinBody::Error { message, .. } if message.contains("broke the read workers")),
+            "{body:?}"
+        );
+    });
+    let state = store.read_workers().unwrap();
+    assert_eq!(state.fault.as_deref(), Some(read_workers::UNAVAILABLE));
+    store.close().unwrap();
 }
 
 /// A store with `workers` read workers, set up by `config`.

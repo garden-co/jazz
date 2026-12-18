@@ -19,6 +19,8 @@ import {
   exactCiEnvironment,
   planFor,
   runPlan,
+  SHADOW_TALLY,
+  shadowChecks,
 } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -687,6 +689,14 @@ test("the workspace Rust tests check read workers against the store thread", () 
   );
   assert.ok(rust);
   // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
-  assert.deepEqual(rust.env, { JAZZ_READ_WORKERS_SHADOW: "1" });
+  assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS_SHADOW: "1",
+    JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+  });
+  assert.equal(rust.shadowTally, SHADOW_TALLY);
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  assert.equal(shadowChecks(tally), 0, "no tally yet");
+  fs.writeFileSync(tally, "3\n12\n");
+  assert.equal(shadowChecks(tally), 15);
   assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
 });

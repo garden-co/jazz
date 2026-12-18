@@ -25,6 +25,8 @@ pub use core::ServerCore;
 #[cfg(feature = "native")]
 pub use host::*;
 #[cfg(feature = "native")]
+pub(crate) use read_workers::most_open_read_workers;
+#[cfg(feature = "native")]
 pub use read_workers::{ReadWorkers, ReadWorkersState, ReadWorkersUsage};
 pub use thin::{ThinRegistration, ThinRegistrationObserver};
 
@@ -130,6 +132,10 @@ pub struct StorageConfig {
     /// How they trade memory for reads.
     #[cfg(feature = "native")]
     read_tuning: read_workers::ReadWorkerTuning,
+    /// Whether a memory governor can shed its read workers (see
+    /// [`ReadWorkers::count_without_governor`]).
+    #[cfg(feature = "native")]
+    governed: bool,
 }
 
 /// Where the server and runtime open their row store.
@@ -201,6 +207,8 @@ impl StorageConfig {
             read_workers: ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto),
             #[cfg(feature = "native")]
             read_tuning: read_workers::ReadWorkerTuning::default(),
+            #[cfg(feature = "native")]
+            governed: false,
         }
     }
 
@@ -251,6 +259,24 @@ impl StorageConfig {
     pub fn with_read_workers(mut self, workers: ReadWorkers) -> Self {
         self.read_workers = workers;
         self
+    }
+
+    /// The same store, in a server whose memory governor can shed its read
+    /// workers: Auto runs as many as suit the machine rather than one.
+    #[cfg(feature = "native")]
+    pub(crate) fn governed(mut self) -> Self {
+        self.governed = true;
+        self
+    }
+
+    /// The read workers this store runs.
+    #[cfg(feature = "native")]
+    pub(crate) fn read_worker_count(&self) -> usize {
+        if self.governed {
+            self.read_workers.count()
+        } else {
+            self.read_workers.count_without_governor()
+        }
     }
 
     /// Tests and benchmarks: read workers close their connection after

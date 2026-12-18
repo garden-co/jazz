@@ -15,11 +15,6 @@ pub fn read_worker_allowance() -> std::sync::Arc<std::sync::atomic::AtomicUsize>
     std::sync::Arc::clone(&ALLOWANCE)
 }
 
-/// Read worker pools running in this process (each counts once while it
-/// runs): the memory governor sheds workers only when there are some.
-pub(crate) static READ_POOLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 /// Set the budget; `None` is unbounded.
 pub fn set_budget(bytes: Option<usize>) {
     let limit = bytes.map_or(0, |bytes| i64::try_from(bytes).unwrap_or(i64::MAX));

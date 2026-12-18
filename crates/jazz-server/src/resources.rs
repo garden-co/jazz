@@ -196,9 +196,10 @@ const RESTORE_MARGIN_DIVISOR: u64 = 10;
 /// cache: each holds its own SQLite schema and caches (up to tens of MiB
 /// for a wide schema), which a lower cache budget cannot release.
 ///
-/// - Over the RSS target, while read worker pools run, it allows one worker
-///   per store, then none, waiting a few steps after each for the
-///   memory to go; only then does the cache budget step down.
+/// - Over the RSS target, while some store holds more read worker
+///   connections open than it would then allow, it allows one worker per
+///   store, then none, waiting a few steps after each for the memory to
+///   go. With nothing open to close the cache budget steps down at once.
 /// - A level comes back (none, then one, then all) only after memory has
 ///   stayed a tenth under the target for a minute of steps with the
 ///   cache budget back at its ceiling, so workers don't flap.
@@ -226,27 +227,31 @@ impl ReadWorkerShedder {
     }
 
     /// One step, given the process's resident set, the governor's target,
-    /// whether read worker pools run, and whether the cache budget is at
-    /// its ceiling. Whether the cache budget should hold this step (read
-    /// workers were just shed, and their memory is still going).
+    /// the most read worker connections one store holds open, and whether
+    /// the cache budget is at its ceiling. Whether the cache budget should
+    /// hold this step (read workers were just shed, and their memory is
+    /// still going).
     pub fn step(
         &mut self,
         rss_bytes: u64,
         target_rss_bytes: u64,
-        pools_running: bool,
+        most_open: usize,
         cache_at_ceiling: bool,
     ) -> bool {
         if rss_bytes > target_rss_bytes {
             self.calm = 0;
-            if !pools_running {
-                return false;
-            }
             if self.wait > 0 {
                 self.wait -= 1;
                 return true;
             }
-            if self.allowance > 0 {
-                self.allowance = if self.allowance > 1 { 1 } else { 0 };
+            // One per store if that closes some, else none.
+            let level = if self.allowance > 1 && most_open > 1 {
+                1
+            } else {
+                0
+            };
+            if self.allowance > level && most_open > level {
+                self.allowance = level;
                 self.wait = SHED_WAIT_STEPS;
                 return true;
             }
@@ -406,26 +411,26 @@ mod tests {
         let target = 1000 * MIB;
         let mut shedder = ReadWorkerShedder::default();
         assert_eq!(shedder.allowance(), usize::MAX);
-        // Without pools, nothing to shed: the cache steps.
-        assert!(!shedder.step(target + MIB, target, false, true));
+        // No worker connection open, nothing to shed: the cache steps.
+        assert!(!shedder.step(target + MIB, target, 0, true));
         assert_eq!(shedder.allowance(), usize::MAX);
 
         assert!(
-            shedder.step(target + MIB, target, true, true),
+            shedder.step(target + MIB, target, 4, true),
             "holds the cache"
         );
         assert_eq!(shedder.allowance(), 1);
         for _ in 0..SHED_WAIT_STEPS {
-            assert!(shedder.step(target + MIB, target, true, true));
+            assert!(shedder.step(target + MIB, target, 1, true));
             assert_eq!(shedder.allowance(), 1, "waits for the memory to go");
         }
-        assert!(shedder.step(target + MIB, target, true, true));
+        assert!(shedder.step(target + MIB, target, 1, true));
         assert_eq!(shedder.allowance(), 0);
         for _ in 0..SHED_WAIT_STEPS {
-            assert!(shedder.step(target + MIB, target, true, true));
+            assert!(shedder.step(target + MIB, target, 0, true));
         }
         assert!(
-            !shedder.step(target + MIB, target, true, true),
+            !shedder.step(target + MIB, target, 0, true),
             "nothing left to shed: the cache steps"
         );
         assert_eq!(shedder.allowance(), 0);
@@ -433,26 +438,36 @@ mod tests {
         // Under the target but within the margin, or with the cache still
         // lowered: no calm.
         for _ in 0..RESTORE_CALM_STEPS * 2 {
-            shedder.step(target - MIB, target, true, true);
-            shedder.step(target / 2, target, true, false);
+            shedder.step(target - MIB, target, 0, true);
+            shedder.step(target / 2, target, 0, false);
         }
         assert_eq!(shedder.allowance(), 0);
         // Calm, then a blip over: the spell restarts.
         for _ in 0..RESTORE_CALM_STEPS - 1 {
-            shedder.step(target / 2, target, true, true);
+            shedder.step(target / 2, target, 0, true);
         }
-        shedder.step(target + MIB, target, true, true);
+        shedder.step(target + MIB, target, 0, true);
         assert_eq!(shedder.allowance(), 0);
         for _ in 0..RESTORE_CALM_STEPS - 1 {
-            shedder.step(target / 2, target, true, true);
+            shedder.step(target / 2, target, 0, true);
         }
         assert_eq!(shedder.allowance(), 0);
-        shedder.step(target / 2, target, true, true);
+        shedder.step(target / 2, target, 0, true);
         assert_eq!(shedder.allowance(), 1, "one comes back first");
         for _ in 0..RESTORE_CALM_STEPS {
-            shedder.step(target / 2, target, true, true);
+            shedder.step(target / 2, target, 0, true);
         }
         assert_eq!(shedder.allowance(), usize::MAX, "then all");
+    }
+
+    /// With one connection open per store, allowing one would close
+    /// nothing: the shedder goes straight to none.
+    #[test]
+    fn a_single_open_worker_is_shed_to_none_at_once() {
+        let target = 1000 * MIB;
+        let mut shedder = ReadWorkerShedder::default();
+        assert!(shedder.step(target + MIB, target, 1, true));
+        assert_eq!(shedder.allowance(), 0);
     }
 
     #[test]

@@ -86,6 +86,10 @@ pub(super) const SESSION_READS_IN_FLIGHT: usize = 4;
 /// The most workers a store runs.
 pub(super) const MAX_READ_WORKERS: usize = 64;
 
+/// The fewest and most workers Auto runs where a governor can shed them.
+const AUTO_FLOOR: usize = 2;
+const AUTO_CEILING: usize = 4;
+
 impl ReadWorkers {
     /// `JAZZ_READ_WORKERS`, if set (see [`ReadWorkers::from_setting`]).
     pub fn from_env() -> Option<Self> {
@@ -116,14 +120,27 @@ impl ReadWorkers {
         }
     }
 
-    /// How many workers this is on this machine.
+    /// How many workers this is on this machine, for a server whose
+    /// memory governor can shed them (one run with [`crate::run_until`]).
     pub fn count(self) -> usize {
         match self {
             Self::Off => 0,
             Self::Auto => std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
-                .clamp(1, 4),
+                .clamp(AUTO_FLOOR, AUTO_CEILING),
             Self::Count(n) => n.min(MAX_READ_WORKERS),
+        }
+    }
+
+    /// How many workers this is for a server no memory governor watches
+    /// (an embedded core, a server built with
+    /// [`crate::server::ServerBuilder`] and run by the app): Auto runs one,
+    /// so it adds at most one worker's memory, which nothing could shed.
+    /// A count is taken as given.
+    pub fn count_without_governor(self) -> usize {
+        match self {
+            Self::Auto => 1,
+            workers => workers.count(),
         }
     }
 }
@@ -201,6 +218,8 @@ pub(super) struct Reads {
     pub(super) fail_hard: bool,
     /// Shadow mode: pooled answers checked against the store thread's.
     shadow_checks: std::cell::Cell<u64>,
+    /// This pool's key in [`running_pools`].
+    registered: u64,
     /// The fault last logged, so each is logged once.
     logged: std::cell::RefCell<Option<String>>,
     /// When a read last went to a faulted pool ([`Reads::serving`]).
@@ -210,13 +229,14 @@ pub(super) struct Reads {
     status: ReadWorkersStatus,
 }
 
-/// What `/health` shows of a store's read workers.
 /// What `/health` says while workers cannot serve: the endpoint is
 /// unauthenticated, so the error itself only goes to the log.
-const UNAVAILABLE: &str = "read workers cannot open the store; reads run on the store thread";
+pub(super) const UNAVAILABLE: &str =
+    "read workers cannot open the store; reads run on the store thread";
 /// What `/health` says when the workers did not start.
 const NOT_STARTED: &str = "read workers did not start; reads run on the store thread";
 
+/// What `/health` shows of a store's read workers.
 #[derive(Clone, Default)]
 pub(crate) struct ReadWorkersStatus {
     state: Arc<Mutex<Option<ReadWorkersState>>>,
@@ -341,13 +361,14 @@ impl Reads {
             })
         });
         status.set_pool(Some(pool.usage()));
-        crate::storage_cache::READ_POOLS.fetch_add(1, Ordering::Relaxed);
+        let registered = register_pool(pool.usage());
         Ok(Self {
             pool,
             generation,
             shadow: shadow_mode(),
             fail_hard: cfg!(any(test, feature = "test")),
             shadow_checks: Default::default(),
+            registered,
             logged: Default::default(),
             probed: Default::default(),
             probe_every: PROBE_EVERY,
@@ -423,14 +444,30 @@ impl Reads {
         self.shadow_checks.get()
     }
 
-    /// A worker answered: a fault logged before is over, and the workers'
-    /// memory is as of now.
-    pub(super) fn answered(&self) {
-        let recovered = self.logged.borrow_mut().take().is_some();
-        if recovered {
-            tracing::info!("read workers serve reads again");
+    /// Shadow mode: append this pool's checks to the file
+    /// `JAZZ_READ_WORKERS_SHADOW_TALLY` names (one count per line), so a
+    /// CI run can show how many it made.
+    fn tally_shadow_checks(&self) {
+        let checks = self.shadow_checks.get();
+        if !self.shadow || checks == 0 {
+            return;
         }
-        if recovered {
+        let Some(path) = std::env::var_os("JAZZ_READ_WORKERS_SHADOW_TALLY") else {
+            return;
+        };
+        use std::io::Write;
+        // One short append per pool: whole lines even with tests in parallel.
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(format!("{checks}\n").as_bytes()));
+    }
+
+    /// A worker answered: a fault logged before is over.
+    pub(super) fn answered(&self) {
+        if self.logged.borrow_mut().take().is_some() {
+            tracing::info!("read workers serve reads again");
             self.status.update(|state| {
                 if let Some(state) = state {
                     state.fault = None;
@@ -440,10 +477,37 @@ impl Reads {
     }
 }
 
+/// The read worker pools running in this process, by registration.
+fn running_pools() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, ReadPoolUsage>>
+{
+    static POOLS: Mutex<std::collections::BTreeMap<u64, ReadPoolUsage>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Note a pool as running, until [`running_pools`] forgets its key.
+fn register_pool(usage: ReadPoolUsage) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let key = NEXT.fetch_add(1, Ordering::Relaxed);
+    running_pools().insert(key, usage);
+    key
+}
+
+/// The most read worker connections any one store in this process holds
+/// open now: what shedding them to an allowance would close.
+pub(crate) fn most_open_read_workers() -> usize {
+    running_pools()
+        .values()
+        .map(ReadPoolUsage::open)
+        .max()
+        .unwrap_or(0)
+}
+
 impl Drop for Reads {
     fn drop(&mut self) {
         self.status.update(|state| *state = None);
         self.status.set_pool(None);
-        crate::storage_cache::READ_POOLS.fetch_sub(1, Ordering::Relaxed);
+        running_pools().remove(&self.registered);
+        self.tally_shadow_checks();
     }
 }
