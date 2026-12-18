@@ -4,7 +4,7 @@
 //! Moved unchanged from `runtime/mod.rs`; the runtime's engine side
 //! ([`Owner`]) stays there.
 
-use super::read_workers::{ReadWorkersStatus, Reads};
+use super::read_workers::{ReadWorkerTuning, ReadWorkersStatus, Reads};
 use super::*;
 use crate::portable::accounts::{self as registry, RegistryError};
 use crate::portable::backend_signing_key as signing;
@@ -325,6 +325,10 @@ pub(super) enum Work {
     Start(Start),
     /// Stop the runtime; the store keeps serving its host tables.
     Stop(std_mpsc::Sender<()>),
+    /// Read workers finished reads: answer them
+    /// (`Owner::collect_pooled_thin`), without a whole tick unless that ran
+    /// work on the store.
+    ReadsDone,
     Close,
 }
 
@@ -422,6 +426,7 @@ pub(super) trait SqliteProvider<C: jazz::storage::SqlConnection + Send>:
         &self,
         _owner: &mut Owner<C>,
         _workers: usize,
+        _tuning: ReadWorkerTuning,
         _wake: jazz::db::read_pool::Wake,
         _status: ReadWorkersStatus,
     ) -> Result<(), String> {
@@ -457,6 +462,7 @@ impl SqliteProvider<jazz::storage::DefaultConnection> for FileStore {
         &self,
         owner: &mut Owner,
         workers: usize,
+        tuning: ReadWorkerTuning,
         wake: jazz::db::read_pool::Wake,
         status: ReadWorkersStatus,
     ) -> Result<(), String> {
@@ -464,7 +470,7 @@ impl SqliteProvider<jazz::storage::DefaultConnection> for FileStore {
             return Ok(());
         };
         owner.reads = Some(
-            Reads::start(&owner.db, &self.0, workers, setup, wake, status)
+            Reads::start(&owner.db, &self.0, workers, setup, tuning, wake, status)
                 .map_err(|error| format!("start read workers: {error}"))?,
         );
         Ok(())
@@ -845,7 +851,8 @@ impl AppStore {
         let held = HeldGauge::default();
         let read_status = ReadWorkersStatus::default();
         let thread_read_status = read_status.clone();
-        let read_workers = storage.read_workers.count();
+        let read_workers = storage.read_worker_count();
+        let read_tuning = storage.read_tuning.clone();
         let (thread_provider, thread_ticks, thread_fault, thread_app, thread_held) = (
             Arc::clone(&provider),
             Arc::clone(&tick_queued),
@@ -890,7 +897,10 @@ impl AppStore {
                     encryption_configured: thread_encryption_configured,
                     held: thread_held,
                     read_workers,
+                    read_tuning,
                     read_status: thread_read_status,
+                    reads_queued: Arc::default(),
+                    tick_wanted: false,
                     state: State::Idle(Ok(file)),
                     started: None,
                     restarted: None,
@@ -1022,6 +1032,13 @@ impl AppStore {
     /// instead) and how many reads did.
     pub fn read_workers(&self) -> Option<ReadWorkersState> {
         self.inner.read_status.get()
+    }
+
+    /// What the running runtime's read workers hold now, if it runs any:
+    /// how many keep a connection open, how many may, and each one's
+    /// SQLite memory (page cache, schema, prepared statements).
+    pub fn read_worker_usage(&self) -> Option<ReadWorkersUsage> {
+        self.inner.read_status.usage()
     }
 
     pub(super) fn sender(&self) -> Result<std_mpsc::Sender<Work>, String> {
@@ -1495,7 +1512,13 @@ pub(super) struct StoreLoop<C: jazz::storage::SqlConnection + Send> {
     /// How many read workers a runtime runs beside this thread, if its
     /// store can ([`SqliteProvider::start_reads`]).
     pub(super) read_workers: usize,
+    /// How they trade memory for reads.
+    pub(super) read_tuning: ReadWorkerTuning,
     pub(super) read_status: ReadWorkersStatus,
+    /// A [`Work::ReadsDone`] is on its way.
+    pub(super) reads_queued: Arc<AtomicBool>,
+    /// Work handled since the last check needs a tick.
+    pub(super) tick_wanted: bool,
     pub(super) state: State<C>,
     /// What the running runtime was opened with, to restart it.
     pub(super) started: Option<Runtime>,
@@ -1592,7 +1615,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             let mut next = first;
             while let Some(item) = next.take() {
                 self.host_work(deadline);
-                tick |= !matches!(item, Work::Host);
+                tick |= !matches!(item, Work::Host | Work::ReadsDone);
                 #[cfg(test)]
                 if let Work::Owner(job) = &item {
                     // Large-value I/O lanes send their results directly.
@@ -1607,6 +1630,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     self.stop();
                     return;
                 }
+                tick |= std::mem::take(&mut self.tick_wanted);
                 if self.slice_over(deadline) {
                     break;
                 }
@@ -1712,6 +1736,12 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                 self.stop();
                 let _ = reply.send(());
             }
+            Work::ReadsDone => {
+                self.reads_queued.store(false, Ordering::Release);
+                let mut ran = false;
+                self.on_owner(|owner| ran = owner.collect_pooled_thin());
+                self.tick_wanted |= ran;
+            }
             Work::Close => return false,
         }
         true
@@ -1757,6 +1787,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
             match self.provider.start_reads(
                 &mut owner,
                 self.read_workers,
+                self.read_tuning.clone(),
                 self.read_wake(),
                 self.read_status.clone(),
             ) {
@@ -1766,6 +1797,7 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                 Err(error) if cfg!(any(test, feature = "test")) => Err(error.into()),
                 Err(error) => {
                     tracing::error!(%error, "read workers did not start; reads run on the store thread");
+                    self.read_status.not_started(self.read_workers);
                     Ok(owner)
                 }
             }
@@ -1788,17 +1820,16 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
         }
     }
 
-    /// Asks this thread for a tick, for read workers that finished a read
-    /// (the tick answers it, `Owner::collect_pooled_thin`). Requests
-    /// coalesce, as [`AppStore::queue_tick`]'s do.
+    /// Asks this thread to answer reads its read workers finished
+    /// ([`Work::ReadsDone`]). Requests coalesce.
     fn read_wake(&self) -> jazz::db::read_pool::Wake {
         let work = Mutex::new(self.wake.clone());
-        let tick_queued = Arc::clone(&self.tick_queued);
+        let queued = Arc::clone(&self.reads_queued);
         Arc::new(move || {
-            if !tick_queued.swap(true, Ordering::AcqRel)
+            if !queued.swap(true, Ordering::AcqRel)
                 && let Ok(work) = work.lock()
             {
-                let _ = work.send(Work::Owner(Job::Wake));
+                let _ = work.send(Work::ReadsDone);
             }
         })
     }

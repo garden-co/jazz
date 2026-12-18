@@ -27,6 +27,35 @@ struct ServeCoreOptions {
     /// Read the store into the page cache right after it opens
     /// ([`jazz_server::store_warmup`]). Defaults to on.
     warm_store: Option<bool>,
+    /// Read workers beside the store thread: `"auto"` (the default), `"off"`
+    /// or a count.
+    read_workers: Option<ReadWorkersOption>,
+}
+
+/// `"auto"`, `"off"`, or a count of read workers (0 is off).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReadWorkersOption {
+    Count(usize),
+    Named(ReadWorkersName),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReadWorkersName {
+    Auto,
+    Off,
+}
+
+impl ReadWorkersOption {
+    pub(crate) fn into_workers(self) -> jazz_server::runtime::ReadWorkers {
+        use jazz_server::runtime::ReadWorkers;
+        match self {
+            Self::Count(0) | Self::Named(ReadWorkersName::Off) => ReadWorkers::Off,
+            Self::Count(count) => ReadWorkers::Count(count),
+            Self::Named(ReadWorkersName::Auto) => ReadWorkers::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,7 +213,7 @@ impl ServedCore {
 /// budget, so a second call fails until the first core has stopped.
 #[napi(
     js_name = "serveCore",
-    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number }; warmStore?: boolean }"
+    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number }; warmStore?: boolean; readWorkers?: \"auto\" | \"off\" | number }"
 )]
 pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     let options: ServeCoreOptions = serde_json::from_value(options)
@@ -277,6 +306,7 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
                 egress_stall_grace_secs: None,
                 slow_reader_min_bytes_per_sec: None,
                 warm_store: options.warm_store.unwrap_or(true),
+                read_workers: options.read_workers.map(ReadWorkersOption::into_workers),
             },
             options
                 .memory_warning
@@ -356,6 +386,49 @@ mod tests {
             refused
                 .reason
                 .contains("a trustedWorkload replaces adminSecret and backendSecret")
+        );
+    }
+
+    /// `readWorkers` takes a count, `"auto"` or `"off"`, and 0 is off;
+    /// anything else is refused rather than taken as on.
+    #[test]
+    fn read_workers_take_a_count_auto_or_off() {
+        use jazz_server::runtime::ReadWorkers;
+        let workers = |value: serde_json::Value| {
+            serde_json::from_value::<super::ReadWorkersOption>(value)
+                .map(super::ReadWorkersOption::into_workers)
+        };
+        assert_eq!(
+            workers(serde_json::json!(3)).unwrap(),
+            ReadWorkers::Count(3)
+        );
+        assert_eq!(workers(serde_json::json!(0)).unwrap(), ReadWorkers::Off);
+        assert_eq!(workers(serde_json::json!("off")).unwrap(), ReadWorkers::Off);
+        assert_eq!(
+            workers(serde_json::json!("auto")).unwrap(),
+            ReadWorkers::Auto
+        );
+        for refused in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("none"),
+            serde_json::json!(true),
+        ] {
+            assert!(workers(refused.clone()).is_err(), "{refused}");
+        }
+        let options: super::ServeCoreOptions = serde_json::from_value(serde_json::json!({
+            "appId": "00000000-0000-0000-0000-000000000001",
+            "port": 0,
+            "dataDir": "/nonexistent",
+            "blobs": { "kind": "sqlite" },
+            "readWorkers": "off",
+        }))
+        .unwrap();
+        assert_eq!(
+            options
+                .read_workers
+                .map(super::ReadWorkersOption::into_workers),
+            Some(ReadWorkers::Off)
         );
     }
 

@@ -78,9 +78,10 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::host::StoreFile;
 use crate::options::{Error, ErrorCode};
@@ -138,6 +139,77 @@ pub struct ReadPoolConfig {
     pub name: String,
 }
 
+/// How long a worker keeps its connection open with nothing to read, by
+/// default ([`ReadPoolTuning::idle_close`]).
+pub const IDLE_CLOSE: Duration = Duration::from_secs(60);
+
+/// How often an idle worker looks at its pool's allowance
+/// ([`ReadPoolTuning::allowance`]).
+const ALLOWANCE_POLL: Duration = Duration::from_millis(250);
+
+/// How a [`ReadPool`] trades memory for reads.
+#[derive(Clone)]
+pub struct ReadPoolTuning {
+    /// A worker that has had nothing to read for this long closes its
+    /// connection (and its [`Db`]'s caches), and reopens at its next read.
+    /// New reads go to the worker that read last, so a steady trickle keeps
+    /// one worker warm while the others close.
+    pub idle_close: Duration,
+    /// How many workers may hold a connection, set from outside (a memory
+    /// governor): workers from this index up close theirs within
+    /// a quarter second and take no reads, so at most this many
+    /// connections are open. At 0 the host should not submit (a read would
+    /// still be served, by the first worker, which closes again after).
+    pub allowance: Arc<AtomicUsize>,
+}
+
+impl Default for ReadPoolTuning {
+    fn default() -> Self {
+        Self {
+            idle_close: IDLE_CLOSE,
+            allowance: Arc::new(AtomicUsize::new(usize::MAX)),
+        }
+    }
+}
+
+/// A handle on a pool's workers' memory, for a status page: shareable
+/// across threads, valid after the pool drops (it then reports nothing
+/// open).
+#[derive(Clone)]
+pub struct ReadPoolUsage(Arc<Shared>);
+
+impl ReadPoolUsage {
+    /// The SQLite memory each worker's connection holds (page cache,
+    /// schema, prepared statements) as of its last read; 0 for a worker
+    /// with no connection open.
+    pub fn worker_memory(&self) -> Vec<u64> {
+        self.0
+            .memory
+            .iter()
+            .map(|bytes| bytes.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Workers holding a connection now.
+    pub fn open(&self) -> usize {
+        self.0
+            .connected
+            .iter()
+            .filter(|open| open.load(Ordering::Relaxed))
+            .count()
+    }
+
+    /// How many workers may hold a connection now
+    /// ([`ReadPoolTuning::allowance`]), at most the pool's size.
+    pub fn allowed(&self) -> usize {
+        self.0
+            .tuning
+            .allowance
+            .load(Ordering::Relaxed)
+            .min(self.0.memory.len())
+    }
+}
+
 /// Read workers for one store (see the module docs).
 pub struct ReadPool {
     shared: Arc<Shared>,
@@ -151,12 +223,19 @@ struct Shared {
     open: OpenReader,
     generation: CacheGeneration,
     queue: Mutex<Queue>,
-    ready: Condvar,
+    /// One per worker: a read for it, a pool closing, or its allowance.
+    ready: Vec<Condvar>,
+    tuning: ReadPoolTuning,
     /// The read each worker is running, cancelled when the pool drops.
     running: Mutex<Vec<Option<Arc<TicketState>>>>,
     wake: Wake,
     stats: Stats,
     fault: Mutex<Option<String>>,
+    /// The SQLite memory each worker's connection held after its last
+    /// read ([`ReadPool::worker_memory`]).
+    memory: Vec<AtomicU64>,
+    /// Whether each worker holds a connection.
+    connected: Vec<AtomicBool>,
     #[cfg(any(test, feature = "testing"))]
     pinned: Mutex<Option<Wake>>,
 }
@@ -165,6 +244,32 @@ struct Shared {
 struct Queue {
     jobs: VecDeque<Queued>,
     closed: bool,
+    /// Workers waiting for a read, the one that went idle last at the end.
+    idle: Vec<Idle>,
+}
+
+struct Idle {
+    index: usize,
+    /// It holds a connection: a read it takes needs no open.
+    warm: bool,
+}
+
+impl Queue {
+    fn forget_idle(&mut self, index: usize) {
+        self.idle.retain(|idle| idle.index != index);
+    }
+
+    /// The idle worker to wake for a read: the warm one that read last
+    /// among those `admitted` takes in (see [`Shared::admitted`]), else
+    /// any of them. None idle: a busy one takes the read when it is done.
+    fn pick_idle(&mut self, admitted: usize) -> Option<usize> {
+        let at = (self
+            .idle
+            .iter()
+            .rposition(|idle| idle.warm && idle.index < admitted))
+        .or_else(|| self.idle.iter().rposition(|idle| idle.index < admitted))?;
+        Some(self.idle.remove(at).index)
+    }
 }
 
 struct Queued {
@@ -304,6 +409,27 @@ impl ReadPool {
         open: OpenReader,
         wake: Wake,
     ) -> Result<Self, Error> {
+        Self::start_with(
+            path,
+            vfs,
+            generation,
+            config,
+            ReadPoolTuning::default(),
+            open,
+            wake,
+        )
+    }
+
+    /// [`ReadPool::start`], trading memory for reads as `tuning` says.
+    pub fn start_with(
+        path: &Path,
+        vfs: Option<&'static str>,
+        generation: CacheGeneration,
+        config: ReadPoolConfig,
+        tuning: ReadPoolTuning,
+        open: OpenReader,
+        wake: Wake,
+    ) -> Result<Self, Error> {
         if config.workers == 0 {
             return Err(Error::new(
                 ErrorCode::Protocol,
@@ -317,11 +443,16 @@ impl ReadPool {
             open,
             generation,
             queue: Mutex::default(),
-            ready: Condvar::new(),
+            ready: (0..config.workers).map(|_| Condvar::new()).collect(),
+            tuning,
             running: Mutex::new(vec![None; config.workers]),
             wake,
             stats: Stats::default(),
             fault: Mutex::default(),
+            memory: (0..config.workers).map(|_| AtomicU64::new(0)).collect(),
+            connected: (0..config.workers)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             #[cfg(any(test, feature = "testing"))]
             pinned: Mutex::default(),
         });
@@ -377,8 +508,12 @@ impl ReadPool {
                 job,
                 ticket: Arc::clone(&state),
             });
+            // None idle: a busy worker takes it when it is done.
+            let woken = queue.pick_idle(self.shared.admitted());
             drop(queue);
-            self.shared.ready.notify_one();
+            if let Some(index) = woken {
+                self.shared.ready[index].notify_one();
+            }
         }
         ReadTicket {
             state,
@@ -411,6 +546,20 @@ impl ReadPool {
                 .lock()
                 .map_or(0, |queue| queue.jobs.len() as u64),
         }
+    }
+
+    /// The SQLite memory each worker's connection held after its last read
+    /// (its page cache, schema and prepared statements; 0 before it
+    /// opened). The process's SQLite budget
+    /// ([`sqlite3_soft_heap_limit64`](https://sqlite.org/c3ref/hard_heap_limit64.html))
+    /// already bounds it, with the writer's.
+    pub fn worker_memory(&self) -> Vec<u64> {
+        self.usage().worker_memory()
+    }
+
+    /// A handle on the workers' memory and connections, for a status page.
+    pub fn usage(&self) -> ReadPoolUsage {
+        ReadPoolUsage(Arc::clone(&self.shared))
     }
 
     /// Workers.
@@ -467,7 +616,9 @@ impl Drop for ReadPool {
         {
             running.cancel();
         }
-        self.shared.ready.notify_all();
+        for ready in &self.shared.ready {
+            ready.notify_all();
+        }
         for join in self.joins.drain(..) {
             let _ = join.join();
         }
@@ -476,6 +627,31 @@ impl Drop for ReadPool {
 
 fn closed() -> Error {
     Error::new(ErrorCode::Closed, "the read pool is closed")
+}
+
+/// What a worker does next ([`Worker::next`]).
+enum Next {
+    Read(Queued),
+    Close,
+    Stop,
+}
+
+impl Shared {
+    /// How many workers may hold a connection now.
+    fn allowed(&self) -> usize {
+        self.tuning
+            .allowance
+            .load(Ordering::Relaxed)
+            .min(self.ready.len())
+    }
+
+    /// The workers that take reads: those the allowance admits, and at
+    /// least the first, so reads queued before it fell to 0 still run
+    /// (the caller sends new ones elsewhere then). A worker beyond this
+    /// never opens a connection.
+    fn admitted(&self) -> usize {
+        self.allowed().max(1)
+    }
 }
 
 /// A worker's [`Db`] and what its caches were loaded under.
@@ -513,7 +689,16 @@ pub(crate) fn note_refused_write(code: i32) {
 
 impl Worker {
     fn run(mut self, shared: &Shared, index: usize) {
-        while let Some(Queued { job, ticket }) = Self::next(shared, index) {
+        let mut last_read = Instant::now();
+        loop {
+            let Queued { job, ticket } = match self.next(shared, index, last_read) {
+                Next::Read(queued) => queued,
+                Next::Close => {
+                    self.close(shared, index);
+                    continue;
+                }
+                Next::Stop => break,
+            };
             if ticket.cancelled.load(Ordering::Acquire) {
                 shared.stats.cancelled.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -537,15 +722,41 @@ impl Worker {
             if let Ok(mut running) = shared.running.lock() {
                 running[index] = None;
             }
+            if index >= shared.allowed() {
+                // Served beyond the allowance (queued before it fell).
+                self.close(shared, index);
+            } else {
+                self.note_memory(shared, index);
+            }
             let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ReadPool::finish(shared, &ticket, outcome)
             }));
             if let Err(panic) = finished {
                 tracing::error!(panic = %panic_message(&panic), "a read pool's wake panicked");
             }
+            // Idle from when the read ended: a long read doesn't count.
+            last_read = Instant::now();
         }
         // Closes the worker's connection before the pool's drop returns.
-        self.reader.take();
+        self.close(shared, index);
+    }
+
+    /// Close the worker's connection and drop its [`Db`]'s caches.
+    fn close(&mut self, shared: &Shared, index: usize) {
+        self.reader = None;
+        self.note_memory(shared, index);
+    }
+
+    /// Note what the worker's connection holds (see
+    /// [`ReadPoolUsage::worker_memory`]).
+    fn note_memory(&self, shared: &Shared, index: usize) {
+        shared.memory[index].store(
+            self.reader.as_ref().map_or(0, |reader| {
+                sqlite_memory(reader.db.inner.conn.native_connection())
+            }),
+            Ordering::Relaxed,
+        );
+        shared.connected[index].store(self.reader.is_some(), Ordering::Relaxed);
     }
 
     /// Point `ticket`'s cancellation at this worker's flag.
@@ -559,22 +770,58 @@ impl Worker {
         }
     }
 
-    /// The next read, noted as worker `index`'s while it runs (under the
-    /// queue's lock, so the pool's drop cancels it whether queued or
-    /// running).
-    fn next(shared: &Shared, index: usize) -> Option<Queued> {
+    /// What to do next: the next read, noted as worker `index`'s while it
+    /// runs (under the queue's lock, so the pool's drop cancels it whether
+    /// queued or running); or close the connection, idle since `last_read`
+    /// for [`ReadPoolTuning::idle_close`] or beyond the allowance; or stop.
+    fn next(&self, shared: &Shared, index: usize, last_read: Instant) -> Next {
         let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(queued) = queue.jobs.pop_front() {
+            // One reading of the allowance per pass: the hand-off below
+            // must not pick this worker, which would then sleep on its own
+            // wake.
+            let admitting = shared.admitted();
+            let admitted = index < admitting;
+            if let Some(queued) = queue.jobs.pop_front_if(|_| admitted) {
+                queue.forget_idle(index);
                 if let Ok(mut running) = shared.running.lock() {
                     running[index] = Some(Arc::clone(&queued.ticket));
                 }
-                return Some(queued);
+                return Next::Read(queued);
             }
             if queue.closed {
-                return None;
+                queue.forget_idle(index);
+                return Next::Stop;
             }
-            queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+            let warm = self.reader.is_some();
+            let idle_for = last_read.elapsed();
+            if warm && (index >= shared.allowed() || idle_for >= shared.tuning.idle_close) {
+                // Waiting as a cold worker from here.
+                queue.forget_idle(index);
+                return Next::Close;
+            }
+            match queue.idle.iter_mut().find(|idle| idle.index == index) {
+                Some(idle) => idle.warm = warm,
+                None => queue.idle.push(Idle { index, warm }),
+            }
+            if !admitted && !queue.jobs.is_empty() {
+                // Woken for a read the allowance no longer lets it take:
+                // hand it to an admitted worker.
+                if let Some(other) = queue.pick_idle(admitting) {
+                    shared.ready[other].notify_one();
+                }
+            }
+            queue = if warm {
+                let wait = (shared.tuning.idle_close - idle_for).min(ALLOWANCE_POLL);
+                shared.ready[index]
+                    .wait_timeout(queue, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                shared.ready[index]
+                    .wait(queue)
+                    .unwrap_or_else(|e| e.into_inner())
+            };
         }
     }
 
@@ -734,6 +981,31 @@ impl Worker {
             seq,
         ))
     }
+}
+
+/// What `conn` holds in SQLite's memory: its page cache, schema and
+/// prepared statements.
+fn sqlite_memory(conn: &rusqlite::Connection) -> u64 {
+    use rusqlite::ffi;
+    [
+        ffi::SQLITE_DBSTATUS_CACHE_USED,
+        ffi::SQLITE_DBSTATUS_SCHEMA_USED,
+        ffi::SQLITE_DBSTATUS_STMT_USED,
+    ]
+    .into_iter()
+    .map(|op| {
+        let (mut current, mut highwater) = (0, 0);
+        // SAFETY: `conn` is open for the call; the status is read under
+        // the connection's own mutex, into the two locals.
+        let status =
+            unsafe { ffi::sqlite3_db_status(conn.handle(), op, &mut current, &mut highwater, 0) };
+        if status == ffi::SQLITE_OK {
+            u64::try_from(current).unwrap_or(0)
+        } else {
+            0
+        }
+    })
+    .sum()
 }
 
 /// SQLite steps between a worker's checks for a cancelled read.

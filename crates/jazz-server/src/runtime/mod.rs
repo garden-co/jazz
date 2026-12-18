@@ -25,7 +25,9 @@ pub use core::ServerCore;
 #[cfg(feature = "native")]
 pub use host::*;
 #[cfg(feature = "native")]
-pub use read_workers::{ReadWorkers, ReadWorkersState};
+pub(crate) use read_workers::most_open_read_workers;
+#[cfg(feature = "native")]
+pub use read_workers::{ReadWorkers, ReadWorkersState, ReadWorkersUsage};
 pub use thin::{ThinRegistration, ThinRegistrationObserver};
 
 use std::cell::RefCell;
@@ -127,6 +129,13 @@ pub struct StorageConfig {
     /// The read workers a persistent store runs beside its store thread.
     #[cfg(feature = "native")]
     read_workers: ReadWorkers,
+    /// How they trade memory for reads.
+    #[cfg(feature = "native")]
+    read_tuning: read_workers::ReadWorkerTuning,
+    /// Whether a memory governor can shed its read workers (see
+    /// [`ReadWorkers::count_without_governor`]).
+    #[cfg(feature = "native")]
+    governed: bool,
 }
 
 /// Where the server and runtime open their row store.
@@ -192,10 +201,14 @@ impl StorageConfig {
             backend,
             blobs: Blobs::InFile,
             store_stack: None,
-            // Off unless `JAZZ_READ_WORKERS` says otherwise (CI runs suites
-            // with workers on).
+            // `JAZZ_READ_WORKERS`, else as many as suit the machine. Only
+            // a persistent store runs them.
             #[cfg(feature = "native")]
-            read_workers: ReadWorkers::from_env().unwrap_or_default(),
+            read_workers: ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto),
+            #[cfg(feature = "native")]
+            read_tuning: read_workers::ReadWorkerTuning::default(),
+            #[cfg(feature = "native")]
+            governed: false,
         }
     }
 
@@ -240,10 +253,51 @@ impl StorageConfig {
     /// The same store, serving thin clients' one-shot queries on `workers`
     /// read workers beside its store thread, so a slow query holds up
     /// neither writes nor other sessions' reads. Only a persistent store
-    /// runs them (in memory and managed stores ignore it).
+    /// runs them (in memory and managed stores ignore it). Defaults to
+    /// `JAZZ_READ_WORKERS`, else [`ReadWorkers::Auto`].
     #[cfg(feature = "native")]
     pub fn with_read_workers(mut self, workers: ReadWorkers) -> Self {
         self.read_workers = workers;
+        self
+    }
+
+    /// The same store, in a server whose memory governor can shed its read
+    /// workers: Auto runs as many as suit the machine rather than one.
+    #[cfg(feature = "native")]
+    pub(crate) fn governed(mut self) -> Self {
+        self.governed = true;
+        self
+    }
+
+    /// The read workers this store runs.
+    #[cfg(feature = "native")]
+    pub(crate) fn read_worker_count(&self) -> usize {
+        if self.governed {
+            self.read_workers.count()
+        } else {
+            self.read_workers.count_without_governor()
+        }
+    }
+
+    /// Tests and benchmarks: read workers close their connection after
+    /// `idle` with nothing to read (60 s by default).
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn with_read_worker_idle_close(mut self, idle: std::time::Duration) -> Self {
+        self.read_tuning.idle_close = idle;
+        self
+    }
+
+    /// Tests and benchmarks: how many read workers may keep a connection
+    /// open, set through `allowance` instead of the process's memory
+    /// governor ([`crate::storage_cache::read_worker_allowance`]).
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn with_read_worker_allowance(
+        mut self,
+        allowance: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.read_tuning.allowance = allowance;
         self
     }
 }
