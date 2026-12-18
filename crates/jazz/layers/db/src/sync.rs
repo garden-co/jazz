@@ -19855,9 +19855,27 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
         f: impl AsyncFnOnce() -> R,
     ) -> R {
-        let Some((author, claims)) = vouched else {
-            return f().await;
-        };
+        let _restore = self.bind_request_claims(vouched);
+        f().await
+    }
+
+    /// Run a synchronous host request with the claims of its authenticated
+    /// connection. The host must serialize requests on this store.
+    #[doc(hidden)]
+    pub fn with_session_claims<R>(
+        &self,
+        vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let _restore = self.bind_request_claims(vouched);
+        f()
+    }
+
+    fn bind_request_claims(
+        &self,
+        vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+    ) -> Option<impl Drop + '_> {
+        let (author, claims) = vouched?;
         struct Restore<'a, Driver: SqlConnection + Send> {
             db: &'a Db<Driver>,
             author: AuthorSubject,
@@ -19873,12 +19891,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
         }
         let previous = self.inner.claims.borrow_mut().insert(author, claims);
-        let _restore = Restore {
+        Some(Restore {
             db: self,
             author,
             previous,
-        };
-        f().await
+        })
     }
 
     async fn serve_as(
