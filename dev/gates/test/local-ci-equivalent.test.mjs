@@ -699,6 +699,7 @@ test("the workspace Rust tests check read workers against the store thread", () 
   assert.equal(shadowChecks(tally), 0, "no tally yet");
   fs.writeFileSync(tally, "3\n12\n");
   assert.equal(shadowChecks(tally), 15);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
 });
 
 test("a shadow-mode run that checked nothing fails the gate", async () => {
@@ -711,6 +712,8 @@ test("a shadow-mode run that checked nothing fails the gate", async () => {
     shadowTally: tally,
   });
   await runCommand(writes(4), { PATH: process.env.PATH });
-  await assert.rejects(runCommand(writes(null), { PATH: process.env.PATH }), /checked no pooled answers/);
-  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+  await assert.rejects(
+    runCommand(writes(null), { PATH: process.env.PATH }),
+    /checked no pooled answers/,
+  );
 });
