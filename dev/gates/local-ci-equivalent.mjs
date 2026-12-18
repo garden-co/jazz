@@ -806,10 +806,17 @@ export async function runCommand(
       `local-ci: ${label} failed with ${status.signal ?? `exit ${status.code ?? 1}`} after ${elapsedSeconds}s`,
     );
   console.log(`local-ci: done ${label} (${elapsedSeconds}s)`);
-  if (shadowTally)
+  if (shadowTally) {
+    const checks = shadowChecks(shadowTally);
+    // None checked: shadow mode no longer reaches the tests' pools.
+    if (checks === 0)
+      throw new Error(
+        `local-ci: ${label} passed, but read worker shadow mode checked no pooled answers`,
+      );
     console.log(
-      `local-ci: read worker shadow mode checked ${shadowChecks(shadowTally)} pooled answers against the store thread`,
+      `local-ci: read worker shadow mode checked ${checks} pooled answers against the store thread`,
     );
+  }
 }
 
 function usage() {

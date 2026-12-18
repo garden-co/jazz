@@ -18,6 +18,7 @@ import {
   commandEnvironment,
   exactCiEnvironment,
   planFor,
+  runCommand,
   runPlan,
   SHADOW_TALLY,
   shadowChecks,
@@ -698,5 +699,18 @@ test("the workspace Rust tests check read workers against the store thread", () 
   assert.equal(shadowChecks(tally), 0, "no tally yet");
   fs.writeFileSync(tally, "3\n12\n");
   assert.equal(shadowChecks(tally), 15);
+});
+
+test("a shadow-mode run that checked nothing fails the gate", async () => {
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  const writes = (count) => ({
+    label: "shadow run",
+    executable: "sh",
+    args: ["-c", count === null ? "true" : `echo ${count} >> "$JAZZ_READ_WORKERS_SHADOW_TALLY"`],
+    env: { JAZZ_READ_WORKERS_SHADOW_TALLY: tally },
+    shadowTally: tally,
+  });
+  await runCommand(writes(4), { PATH: process.env.PATH });
+  await assert.rejects(runCommand(writes(null), { PATH: process.env.PATH }), /checked no pooled answers/);
   assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
 });

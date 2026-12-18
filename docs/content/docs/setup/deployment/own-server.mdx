@@ -202,6 +202,8 @@ connection after a minute with nothing to read, and opens it again for its next 
 standalone `jazz-tools` server (and the native core's `serveCore`) also watches its memory limit
 (`--memory-limit-bytes` or `memoryLimitBytes`, else the container's): under pressure it closes read threads first, down to one and then none, before it
 shrinks its storage cache, and brings them back once memory has stayed below the limit for a while.
+With no limit set and none from its container, it has nothing to keep under and closes none: set
+`--memory-limit-bytes`, or cap the read threads as below.
 A backend that runs Jazz in its own process (with `createJazz`, the `jazz-tools` dev server, or a
 Rust app built on `ServerBuilder`) doesn't do this yet, so there `auto` runs a single read thread;
 set a count to run more.

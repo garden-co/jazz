@@ -777,7 +777,11 @@ impl Worker {
     fn next(&self, shared: &Shared, index: usize, last_read: Instant) -> Next {
         let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let admitted = index < shared.admitted();
+            // One reading of the allowance per pass: the hand-off below
+            // must not pick this worker, which would then sleep on its own
+            // wake.
+            let admitting = shared.admitted();
+            let admitted = index < admitting;
             if let Some(queued) = queue.jobs.pop_front_if(|_| admitted) {
                 queue.forget_idle(index);
                 if let Ok(mut running) = shared.running.lock() {
@@ -803,7 +807,7 @@ impl Worker {
             if !admitted && !queue.jobs.is_empty() {
                 // Woken for a read the allowance no longer lets it take:
                 // hand it to an admitted worker.
-                if let Some(other) = queue.pick_idle(shared.admitted()) {
+                if let Some(other) = queue.pick_idle(admitting) {
                     shared.ready[other].notify_one();
                 }
             }

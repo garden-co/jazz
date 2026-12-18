@@ -475,11 +475,13 @@ mod tests {
             .build();
         // The default: `JAZZ_READ_WORKERS` if the run sets it, else Auto.
         let default = ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto);
-        for (setting, workers) in [
+        for (setting, governed, workers) in [
             // A server the app runs itself: no governor, one on Auto.
-            (None, default.count_without_governor()),
-            (Some(ReadWorkers::Off), 0),
-            (Some(ReadWorkers::Count(3)), 3),
+            (None, false, default.count_without_governor()),
+            // `run_until`'s: Auto in full.
+            (None, true, default.count()),
+            (Some(ReadWorkers::Off), true, 0),
+            (Some(ReadWorkers::Count(3)), false, 3),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut builder = ServerBuilder::new(AppId::from_name("health-workers"))
@@ -489,6 +491,9 @@ mod tests {
                 });
             if let Some(setting) = setting {
                 builder = builder.with_read_workers(setting);
+            }
+            if governed {
+                builder = builder.with_memory_governor();
             }
             let built = builder.build().await.expect("build a file store");
             let (status, json) = health(built.state.clone()).await;

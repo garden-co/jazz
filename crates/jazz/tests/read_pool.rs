@@ -771,3 +771,85 @@ fn reads_queued_as_the_allowance_falls_run_on_admitted_workers() {
     }
     assert!(fixture.pool.usage().open() <= 1);
 }
+
+/// A worker's idle time counts from when its read ended: one whose read
+/// took longer than the idle-close time keeps its connection after it.
+#[test]
+fn a_long_read_does_not_count_as_idle_time() {
+    const IDLE: std::time::Duration = std::time::Duration::from_millis(600);
+    let fixture = Fixture::with_tuning(
+        "idle-from-end",
+        1,
+        v1,
+        ReadPoolTuning {
+            idle_close: IDLE,
+            ..ReadPoolTuning::default()
+        },
+    );
+    insert(&fixture.writer, "items", "label", "a");
+    let hold = hold_first(&fixture.pool);
+    let read = fixture.pool.submit(labels);
+    hold.pinned.recv().unwrap();
+    std::thread::sleep(IDLE * 2);
+    hold.release.send(()).unwrap();
+    assert_eq!(fixture.done(&read).0, ["a"]);
+    std::thread::sleep(IDLE / 4);
+    assert_eq!(
+        fixture.pool.usage().open(),
+        1,
+        "still open after the long read"
+    );
+}
+
+/// Reads keep being answered while the allowance moves under them, with
+/// workers that go cold after each read (so an idle worker waits until
+/// it is woken): a read handed to a worker the allowance no longer admits
+/// by the time it wakes goes on to an admitted one.
+#[test]
+fn reads_are_answered_while_the_allowance_moves() {
+    let allowance = Arc::new(AtomicUsize::new(2));
+    let fixture = Fixture::with_tuning(
+        "allowance-moves",
+        3,
+        v1,
+        ReadPoolTuning {
+            idle_close: std::time::Duration::ZERO,
+            allowance: Arc::clone(&allowance),
+        },
+    );
+    insert(&fixture.writer, "items", "label", "a");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mover = {
+        let (allowance, stop) = (Arc::clone(&allowance), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                allowance.store(1 + n % 3, Ordering::Relaxed);
+                n += 1;
+                std::thread::yield_now();
+            }
+        })
+    };
+    for _ in 0..2000 {
+        let read = fixture.pool.submit(labels);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(outcome) = read.take() {
+                break outcome;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a read was left waiting: {:?} open {} allowance {}",
+                fixture.pool.stats(),
+                fixture.pool.usage().open(),
+                allowance.load(Ordering::Relaxed)
+            );
+            let _ = fixture
+                .woken
+                .recv_timeout(std::time::Duration::from_millis(50));
+        };
+        assert!(matches!(outcome, ReadOutcome::Done { .. }));
+    }
+    stop.store(true, Ordering::Relaxed);
+    mover.join().unwrap();
+}

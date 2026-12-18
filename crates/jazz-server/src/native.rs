@@ -274,9 +274,10 @@ pub async fn run(
 }
 
 /// The server's connection caps and read workers, from its resource
-/// limits. Its memory governor sheds read workers (with no memory limit
-/// known there is none to keep under), so Auto runs as many as suit the
-/// machine.
+/// limits. Its memory governor sheds read workers under a memory limit,
+/// so Auto runs as many as suit the machine; with no limit known nothing
+/// sheds them, as nothing caps the process's memory either (the docs say
+/// so, and how to cap them).
 fn with_limits(builder: ServerBuilder, limits: &resources::ServerResourceLimits) -> ServerBuilder {
     let builder = builder
         .with_memory_governor()
