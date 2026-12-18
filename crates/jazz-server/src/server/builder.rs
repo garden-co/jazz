@@ -398,6 +398,7 @@ impl ServerBuilder {
             #[cfg(any(test, feature = "test"))]
             deploy_hooks: Default::default(),
             shutdown: crate::server::ShutdownController::new(self.shutdown_timeout),
+            warmup: Default::default(),
         });
 
         let app = routes::create_router(state.clone()).merge(profiling::admin_router(
