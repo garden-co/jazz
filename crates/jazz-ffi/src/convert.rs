@@ -226,9 +226,50 @@ pub(crate) fn row_json(shape: &Shape, id: ObjectId, fields: Vec<QueryResultField
             .find(|column| column.name.as_str() == field.name)
         {
             row.insert(field.name, to_json(field.value, Some(&column.column_type)));
+        } else if MAGIC_SELECTS.contains(&field.name.as_str()) {
+            let value = magic_json(field.value);
+            row.insert(field.name, value);
         }
     }
     Json::Object(row)
+}
+
+/// The magic columns a `select` may name: when a row was created, last
+/// updated and deleted, and by whom.
+pub(crate) const MAGIC_SELECTS: [&str; 6] = [
+    "$createdAt",
+    "$updatedAt",
+    "$deletedAt",
+    "$createdBy",
+    "$updatedBy",
+    "$deletedBy",
+];
+
+/// A magic column's value as JSON: a timestamp as milliseconds, an author
+/// as `{ "account", "identity": { "issuer", "subject" } }` (TS's
+/// `RowAuthor`), `null` for a live row's deletion.
+fn magic_json(value: Value) -> Json {
+    match value {
+        Value::Row { values, .. } => author_json(values),
+        other => to_json(other, None),
+    }
+}
+
+fn author_json(values: Vec<Value>) -> Json {
+    let mut values = values.into_iter();
+    let account = values.next().map_or(Json::Null, |v| to_json(v, None));
+    let identity = match values.next() {
+        Some(Value::Row { values, .. }) => {
+            let mut parts = values.into_iter().map(|v| to_json(v, None));
+            json!({
+                "issuer": parts.next().unwrap_or(Json::Null),
+                "subject": parts.next().unwrap_or(Json::Null),
+            })
+        }
+        Some(Value::Null) | None => Json::Null,
+        Some(other) => to_json(other, None),
+    };
+    json!({ "account": account, "identity": identity })
 }
 
 fn included_json(include: &IncludeShape, value: Value) -> Json {
@@ -619,9 +660,12 @@ fn level(
             if name == "id" {
                 continue;
             }
-            column(table, table_name, name)?;
             if name.starts_with('$') {
-                return Err(unsupported(format!("selecting {name} ({at})")));
+                if !MAGIC_SELECTS.contains(&name) || !root {
+                    return Err(unsupported(format!("selecting {name} ({at})")));
+                }
+            } else {
+                column(table, table_name, name)?;
             }
             if !chosen.iter().any(|n| n == name) {
                 chosen.push(name.to_owned());
@@ -640,6 +684,16 @@ fn level(
         }
         if !every {
             parts.select = Some(chosen);
+        } else if chosen.iter().any(|name| name.starts_with('$')) {
+            // `"*"` with magic columns: every column, and those.
+            let mut all: Vec<String> = table
+                .columns
+                .columns
+                .iter()
+                .map(|column| column.name.as_str().to_owned())
+                .collect();
+            all.extend(chosen.into_iter().filter(|name| name.starts_with('$')));
+            parts.select = Some(all);
         }
     }
 
