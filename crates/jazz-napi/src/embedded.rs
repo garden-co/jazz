@@ -130,9 +130,11 @@ impl JazzCore {
         if let Some(stage) = opts.encryption_classical_keys {
             builder = builder.with_encryption_classical_keys(stage);
         }
-        if let Some(workers) = opts.read_workers {
-            builder = builder.with_read_workers(workers.into_workers());
-        }
+        builder = builder.with_read_workers(embedded_read_workers(
+            opts.read_workers
+                .map(crate::serve_core::ReadWorkersOption::into_workers),
+            jazz_server::runtime::ReadWorkers::from_env(),
+        ));
         let built = builder.build().await.map_err(napi::Error::from_reason)?;
         Ok(Self {
             server: Arc::new(EmbeddedServer::new(built)),
@@ -404,9 +406,40 @@ pub fn set_store_app_id(data_dir: String, app_id: String) -> napi::Result<()> {
     jazz_server::set_store_app_id(path, &app_id).map_err(napi::Error::from_reason)
 }
 
+/// The read workers an embedded core runs: the option, else
+/// `JAZZ_READ_WORKERS`, else Auto. Auto runs one worker here, not one per
+/// CPU: an embedded core has no memory governor to shed workers under
+/// pressure, so it adds at most one worker's cache it can't give back (idle
+/// close still applies). A count is taken as given.
+fn embedded_read_workers(
+    option: Option<jazz_server::runtime::ReadWorkers>,
+    env: Option<jazz_server::runtime::ReadWorkers>,
+) -> jazz_server::runtime::ReadWorkers {
+    use jazz_server::runtime::ReadWorkers;
+    match option.or(env).unwrap_or(ReadWorkers::Auto) {
+        ReadWorkers::Auto => ReadWorkers::Count(1),
+        workers => workers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::JazzCoreOpenOptions;
+
+    /// Auto runs one worker in an embedded core, which has no governor; a
+    /// count or off is taken as given, the option before the env.
+    #[test]
+    fn an_embedded_core_runs_one_worker_on_auto() {
+        use jazz_server::runtime::ReadWorkers::{Auto, Count, Off};
+        let workers = super::embedded_read_workers;
+        assert_eq!(workers(None, None), Count(1));
+        assert_eq!(workers(Some(Auto), None), Count(1));
+        assert_eq!(workers(None, Some(Auto)), Count(1));
+        assert_eq!(workers(Some(Count(3)), None), Count(3));
+        assert_eq!(workers(None, Some(Count(3))), Count(3));
+        assert_eq!(workers(Some(Off), Some(Count(3))), Off);
+        assert_eq!(workers(Some(Count(2)), Some(Off)), Count(2));
+    }
 
     /// `JazzCore.open` takes `readWorkers` beside the store.
     #[test]
