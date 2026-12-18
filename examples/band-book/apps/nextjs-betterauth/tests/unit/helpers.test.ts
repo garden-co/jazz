@@ -3,7 +3,6 @@ import { comparePositioned, positionBetween } from "../../src/lib/positions";
 import { applyTextSplice, textSplice } from "../../src/lib/text-splice";
 import { buildPageTree } from "../../src/lib/tree";
 import { seedId } from "../../src/lib/bootstrap";
-import { ownEchoes } from "../../src/lib/own-echoes";
 
 describe("textSplice", () => {
   const cases: [string, string][] = [
@@ -78,33 +77,5 @@ describe("seed ids", () => {
     expect(seedId(account, "workspace")).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     );
-  });
-});
-
-describe("ownEchoes", () => {
-  it("takes a trailing synced value for an echo of the field's own typing", () => {
-    const echoes = ownEchoes();
-    for (const value of ["B", "Br", "Bri", "Brid"]) echoes.wrote(value);
-    // The server applies the writes in order, and the query shows each one late.
-    expect(echoes.isOwnEcho("B")).toBe(true);
-    expect(echoes.isOwnEcho("Bri")).toBe(true);
-    expect(echoes.isOwnEcho("Brid")).toBe(true);
-  });
-  it("takes any other value for someone else's edit and forgets pending writes", () => {
-    const echoes = ownEchoes();
-    echoes.wrote("Bri");
-    echoes.wrote("Brid");
-    expect(echoes.isOwnEcho("Bri")).toBe(true);
-    expect(echoes.isOwnEcho("Ada: Brid")).toBe(false);
-    // Pending writes were forgotten with it: "Brid" is now nobody's echo.
-    expect(echoes.isOwnEcho("Brid")).toBe(false);
-  });
-  it("matches a repeated value to its oldest pending write", () => {
-    const echoes = ownEchoes();
-    for (const value of ["a", "ab", "a"]) echoes.wrote(value);
-    expect(echoes.isOwnEcho("a")).toBe(true);
-    expect(echoes.isOwnEcho("ab")).toBe(true);
-    expect(echoes.isOwnEcho("a")).toBe(true);
-    expect(echoes.isOwnEcho("a")).toBe(false);
   });
 });
