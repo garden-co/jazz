@@ -13,9 +13,10 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -77,6 +78,18 @@ export const RUSTDOC_PACKAGES = Object.freeze([
   "jazz-core",
   "jazz-server",
 ]);
+
+// Where the workspace Rust tests' read worker pools tally the pooled
+// answers shadow mode checked, one count per line (summed into the log).
+export const SHADOW_TALLY = join(tmpdir(), `jazz-read-workers-shadow-${process.pid}.tally`);
+
+/** The checks a shadow-mode run tallied in `path`: the sum of its lines. */
+export function shadowChecks(path) {
+  if (!existsSync(path)) return 0;
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .reduce((sum, line) => sum + (Number.parseInt(line, 10) || 0), 0);
+}
 
 const command = (label, executable, args, options = {}) =>
   Object.freeze({ label, executable, args: Object.freeze(args), ...options });
@@ -346,55 +359,65 @@ export const ciPartitions = Object.freeze({
     ]),
   ]),
   "rust-workspace": Object.freeze([
-    command("workspace Rust tests", "node", [
-      "dev/gates/run-rust-tests.mjs",
-      "--require-nextest",
-      // These benchmark-derived correctness tests run through the broad
-      // workspace Nextest selection. Keep their exact selected inventory
-      // explicit here: the standalone smoke gate remains available to callers
-      // that do not already run this partition.
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s1_saas_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=micro_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s2_canvas_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s3_permissions_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s7_migrations_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s8_branch_views_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
-      "--timeout-seconds",
-      "780",
-      "--nextest-profile",
-      "jazz-ci",
-      "--",
-      "--workspace",
-      "--lib",
-      "--bins",
-      "--tests",
-      "--features",
-      RUST_CI_FEATURES,
-    ]),
+    command(
+      "workspace Rust tests",
+      "node",
+      [
+        "dev/gates/run-rust-tests.mjs",
+        "--require-nextest",
+        // These benchmark-derived correctness tests run through the broad
+        // workspace Nextest selection. Keep their exact selected inventory
+        // explicit here: the standalone smoke gate remains available to callers
+        // that do not already run this partition.
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s1_saas_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=micro_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s2_canvas_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s3_permissions_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s7_migrations_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s8_branch_views_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
+        "--timeout-seconds",
+        "780",
+        "--nextest-profile",
+        "jazz-ci",
+        "--",
+        "--workspace",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--features",
+        RUST_CI_FEATURES,
+      ],
+      // Read workers run by default on a file store: every thin query a
+      // worker answers is checked against the store thread's answer.
+      {
+        env: { JAZZ_READ_WORKERS_SHADOW: "1", JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY },
+        shadowTally: SHADOW_TALLY,
+      },
+    ),
     command("jazz-napi encryption tests", "bash", [
       "-lc",
       "unset RUSTC_WRAPPER; exec cargo test -p jazz-napi --lib --features rn-test-bridge",
@@ -762,9 +785,10 @@ export async function runPlan(commands, run = runCommand, baseEnvironment = proc
 }
 
 export async function runCommand(
-  { label, executable, args, env = {} },
+  { label, executable, args, env = {}, shadowTally },
   baseEnvironment = process.env,
 ) {
+  if (shadowTally) rmSync(shadowTally, { force: true });
   const started = performance.now();
   console.log(`local-ci: start ${label}: ${[executable, ...args].join(" ")}`);
   const status = await new Promise((resolvePromise, reject) => {
@@ -782,6 +806,17 @@ export async function runCommand(
       `local-ci: ${label} failed with ${status.signal ?? `exit ${status.code ?? 1}`} after ${elapsedSeconds}s`,
     );
   console.log(`local-ci: done ${label} (${elapsedSeconds}s)`);
+  if (shadowTally) {
+    const checks = shadowChecks(shadowTally);
+    // None checked: shadow mode no longer reaches the tests' pools.
+    if (checks === 0)
+      throw new Error(
+        `local-ci: ${label} passed, but read worker shadow mode checked no pooled answers`,
+      );
+    console.log(
+      `local-ci: read worker shadow mode checked ${checks} pooled answers against the store thread`,
+    );
+  }
 }
 
 function usage() {
