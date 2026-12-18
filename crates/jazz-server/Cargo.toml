@@ -153,3 +153,11 @@ required-features = ["test"]
 [[test]]
 name = "purge_horizon_setting"
 required-features = ["test"]
+
+[[example]]
+name = "thin_read_contention"
+required-features = ["native"]
+
+[[example]]
+name = "read_worker_memory"
+required-features = ["native"]

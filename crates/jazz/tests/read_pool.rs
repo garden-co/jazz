@@ -11,10 +11,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use jazz::db::read_pool::{ReadOutcome, ReadPool, ReadPoolConfig, ReadTicket};
+use jazz::db::read_pool::{ReadOutcome, ReadPool, ReadPoolConfig, ReadPoolTuning, ReadTicket};
 use jazz::db::{AsOf, CurrentRow, Db, DbConfig, DbIdentity, FileOptions, ReadOpts, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{OrderDirection, Query, col, eq, lit};
@@ -107,13 +108,23 @@ impl Fixture {
 
     /// A fixture whose writer and workers open under `schema()`.
     fn with_schema(name: &str, workers: usize, schema: fn() -> JazzSchema) -> Self {
+        Self::with_tuning(name, workers, schema, ReadPoolTuning::default())
+    }
+
+    /// A fixture whose pool runs with `tuning`.
+    fn with_tuning(
+        name: &str,
+        workers: usize,
+        schema: fn() -> JazzSchema,
+        tuning: ReadPoolTuning,
+    ) -> Self {
         let path = scratch(name);
         let writer =
             block_on(Db::open_at(config(schema()), &path, FileOptions::default())).unwrap();
         let generation = writer.track_cache_generation().unwrap();
         let (wake, woken) = channel();
         let wake = Mutex::new(wake);
-        let pool = ReadPool::start(
+        let pool = ReadPool::start_with(
             &path,
             None,
             generation,
@@ -122,6 +133,7 @@ impl Fixture {
                 cache_kib: 1024,
                 name: "jazz-read-test".to_owned(),
             },
+            tuning,
             Arc::new(move |file| block_on(Db::open_file(config(schema()), file))),
             Arc::new(move || {
                 let _ = wake.lock().unwrap().send(());
@@ -682,4 +694,162 @@ fn history_rules_and_past_reads_answer_the_same_on_a_worker() {
             fixture.done(&fixture.pool.submit(move |db: &Db| history_reads(db, past)));
         assert_eq!(on_worker, on_writer, "{name}");
     }
+}
+
+/// A pool with `workers`, of which `allowed` may hold a connection.
+fn allowing(name: &str, workers: usize, allowed: usize) -> Fixture {
+    Fixture::with_tuning(
+        name,
+        workers,
+        v1,
+        ReadPoolTuning {
+            allowance: Arc::new(AtomicUsize::new(allowed)),
+            ..ReadPoolTuning::default()
+        },
+    )
+}
+
+/// The allowance caps open connections: with one allowed of two workers,
+/// a read submitted while the first is held waits for that worker rather
+/// than opening the idle second one.
+#[test]
+fn the_allowance_caps_open_connections() {
+    let fixture = allowing("allowance-caps", 2, 1);
+    insert(&fixture.writer, "items", "label", "a");
+    let hold = hold_first(&fixture.pool);
+    let first = fixture.pool.submit(labels);
+    hold.pinned.recv().unwrap();
+    let second = fixture.pool.submit(labels);
+    hold.release.send(()).unwrap();
+    assert_eq!(fixture.done(&first).0, ["a"]);
+    assert_eq!(fixture.done(&second).0, ["a"]);
+    assert_eq!(
+        fixture.pool.stats().opened,
+        1,
+        "the second worker never opened"
+    );
+    assert_eq!(fixture.pool.usage().open(), 1);
+}
+
+/// At an allowance of 0 a read submitted anyway (one queued as the
+/// allowance fell) is still served, by the first worker, which then
+/// closes its connection.
+#[test]
+fn a_read_submitted_at_no_allowance_runs_and_its_worker_closes() {
+    let fixture = allowing("allowance-none", 2, 0);
+    insert(&fixture.writer, "items", "label", "a");
+    let read = fixture.pool.submit(labels);
+    assert_eq!(fixture.done(&read).0, ["a"]);
+    assert_eq!(fixture.pool.stats().opened, 1);
+    assert_eq!(fixture.pool.usage().open(), 0);
+}
+
+/// Lowering the allowance while reads queue hands them to the workers it
+/// still admits.
+#[test]
+fn reads_queued_as_the_allowance_falls_run_on_admitted_workers() {
+    let allowance = Arc::new(AtomicUsize::new(2));
+    let fixture = Fixture::with_tuning(
+        "allowance-falls",
+        2,
+        v1,
+        ReadPoolTuning {
+            allowance: Arc::clone(&allowance),
+            ..ReadPoolTuning::default()
+        },
+    );
+    insert(&fixture.writer, "items", "label", "a");
+    let hold = hold_first(&fixture.pool);
+    let first = fixture.pool.submit(labels);
+    hold.pinned.recv().unwrap();
+    allowance.store(1, Ordering::Relaxed);
+    let queued: Vec<_> = (0..3).map(|_| fixture.pool.submit(labels)).collect();
+    hold.release.send(()).unwrap();
+    assert_eq!(fixture.done(&first).0, ["a"]);
+    for read in &queued {
+        assert_eq!(fixture.done(read).0, ["a"]);
+    }
+    assert!(fixture.pool.usage().open() <= 1);
+}
+
+/// A worker's idle time counts from when its read ended: one whose read
+/// took longer than the idle-close time keeps its connection after it.
+#[test]
+fn a_long_read_does_not_count_as_idle_time() {
+    const IDLE: std::time::Duration = std::time::Duration::from_millis(600);
+    let fixture = Fixture::with_tuning(
+        "idle-from-end",
+        1,
+        v1,
+        ReadPoolTuning {
+            idle_close: IDLE,
+            ..ReadPoolTuning::default()
+        },
+    );
+    insert(&fixture.writer, "items", "label", "a");
+    let hold = hold_first(&fixture.pool);
+    let read = fixture.pool.submit(labels);
+    hold.pinned.recv().unwrap();
+    std::thread::sleep(IDLE * 2);
+    hold.release.send(()).unwrap();
+    assert_eq!(fixture.done(&read).0, ["a"]);
+    std::thread::sleep(IDLE / 4);
+    assert_eq!(
+        fixture.pool.usage().open(),
+        1,
+        "still open after the long read"
+    );
+}
+
+/// Reads keep being answered while the allowance moves under them, with
+/// workers that go cold after each read (so an idle worker waits until
+/// it is woken): a read handed to a worker the allowance no longer admits
+/// by the time it wakes goes on to an admitted one.
+#[test]
+fn reads_are_answered_while_the_allowance_moves() {
+    let allowance = Arc::new(AtomicUsize::new(2));
+    let fixture = Fixture::with_tuning(
+        "allowance-moves",
+        3,
+        v1,
+        ReadPoolTuning {
+            idle_close: std::time::Duration::ZERO,
+            allowance: Arc::clone(&allowance),
+        },
+    );
+    insert(&fixture.writer, "items", "label", "a");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mover = {
+        let (allowance, stop) = (Arc::clone(&allowance), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                allowance.store(1 + n % 3, Ordering::Relaxed);
+                n += 1;
+                std::thread::yield_now();
+            }
+        })
+    };
+    for _ in 0..2000 {
+        let read = fixture.pool.submit(labels);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(outcome) = read.take() {
+                break outcome;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a read was left waiting: {:?} open {} allowance {}",
+                fixture.pool.stats(),
+                fixture.pool.usage().open(),
+                allowance.load(Ordering::Relaxed)
+            );
+            let _ = fixture
+                .woken
+                .recv_timeout(std::time::Duration::from_millis(50));
+        };
+        assert!(matches!(outcome, ReadOutcome::Done { .. }));
+    }
+    stop.store(true, Ordering::Relaxed);
+    mover.join().unwrap();
 }
