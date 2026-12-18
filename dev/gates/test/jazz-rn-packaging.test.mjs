@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import test from "node:test";
+import test, { after } from "node:test";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 import { createRequire } from "node:module";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -14,8 +16,10 @@ import {
   prepareJazzRnConsumerFixture,
 } from "../../scripts/prepare-jazz-rn-consumer-fixture.mjs";
 
+const api = new API();
+after(() => api.close());
+
 const require = createRequire(import.meta.url);
-const ts = require("typescript");
 const packageJson = JSON.parse(
   await readFile(new URL("../../../crates/jazz-rn/package.json", import.meta.url), "utf8"),
 );
@@ -311,22 +315,23 @@ function assertExactNames(surface, actual, allowed) {
 }
 
 function exportedStatements(surface, source) {
-  const file = ts.createSourceFile(
-    `${surface}.ts`,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TSX,
+  const file = api.createSourceFile(`${surface}.ts`, source, {
+    scriptKind: ts.ScriptKind.TSX,
+  }).sourceFile;
+  assert.deepEqual(
+    api.transpileModule(source, { fileName: "surface.tsx", reportDiagnostics: true }).diagnostics ??
+      [],
+    [],
+    `${surface} must be valid TypeScript`,
   );
-  assert.deepEqual(file.parseDiagnostics, [], `${surface} must be valid TypeScript`);
   return file.statements.filter(
     (statement) =>
       ts.isExportAssignment(statement) ||
       ts.isExportDeclaration(statement) ||
       ts.isNamespaceExportDeclaration(statement) ||
       (ts.canHaveModifiers(statement) &&
-        ts
-          .getModifiers(statement)
+        statement
+          .getModifiers()
           ?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)),
   );
 }
@@ -388,7 +393,7 @@ function assertNamedRelayReexport(surface, statement, names, typeOnly) {
 function assertExactNativeSpecMethod(member, name) {
   assert.ok(member, `NativeJazzRelay Spec omits ${name}`);
   assert.ok(
-    ts.isMethodSignature(member),
+    ts.isMethodSignatureDeclaration(member),
     `NativeJazzRelay Spec member ${name} must be a method signature, not another TypeScript member kind`,
   );
   assert.ok(ts.isIdentifier(member.name));
@@ -537,7 +542,7 @@ function assertExactTsRelaySurface(nativeSpec, relay, index) {
   const membersByName = new Map();
   for (const member of spec.members) {
     assert.ok(
-      ts.isMethodSignature(member) && ts.isIdentifier(member.name),
+      ts.isMethodSignatureDeclaration(member) && ts.isIdentifier(member.name),
       "NativeJazzRelay TurboModule may contain only named method signatures",
     );
     assert.ok(
@@ -1921,7 +1926,10 @@ test("the packaged Expo consumer fixture materializes catalog specs before isola
     const materializedJson = JSON.stringify(materialized);
     assert.equal(materialized.dependencies["jazz-rn"], `file:${tarball}`);
     assert.equal(materialized.dependencies["jazz-tools"], undefined);
-    assert.equal(materialized.devDependencies.typescript, "6.0.2");
+    const workspace = parse(
+      readFileSync(new URL("../../../pnpm-workspace.yaml", import.meta.url), "utf8"),
+    );
+    assert.equal(materialized.devDependencies.typescript, workspace.catalogs.default.typescript);
     assert.doesNotMatch(
       materializedJson,
       /"[^"]+":\s*"(?:catalog|workspace):/,
@@ -2113,7 +2121,7 @@ test("the foreground host shared with NitroUI imports nothing from React Native"
     "utf8",
   );
   assert.equal(packageJson.exports["./foreground-host"].source, "./src/foreground-host.ts");
-  const file = ts.createSourceFile("foreground-host.ts", foregroundHost, ts.ScriptTarget.Latest);
+  const file = api.createSourceFile("foreground-host.ts", foregroundHost).sourceFile;
   const imports = file.statements
     .filter((statement) => ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
     .map((statement) => statement.moduleSpecifier?.text)

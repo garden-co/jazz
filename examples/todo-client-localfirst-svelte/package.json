@@ -13,9 +13,10 @@
   "dependencies": {
     "jazz-tools": "workspace:*",
     "svelte": "^5.0.0",
-    "svelte-sonner": "^1.0.5"
+    "svelte-sonner": "^1.2.3"
   },
   "devDependencies": {
+    "@sveltejs/ts-content-mapper": "catalog:default",
     "@sveltejs/vite-plugin-svelte": "catalog:default",
     "@vitest/browser-playwright": "catalog:default",
     "svelte-check": "catalog:default",

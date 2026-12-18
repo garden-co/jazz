@@ -3,9 +3,13 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import ts from "typescript";
+import test, { after } from "node:test";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 import { DEVICE_DIAGNOSTIC_CODES } from "../src/device-diagnostics.ts";
+
+const api = new API();
+after(() => api.close());
 
 const root = path.resolve(import.meta.dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -321,13 +325,13 @@ function isPropertyAccess(node, object, property) {
 }
 
 function relayReadbackFunction(source) {
-  const file = ts.createSourceFile(
-    "high-level-foreground.ts",
-    source,
-    ts.ScriptTarget.Latest,
-    true,
+  const file = api.createSourceFile("high-level-foreground.ts", source).sourceFile;
+  assert.deepEqual(
+    api.transpileModule(source, { fileName: "high-level-foreground.ts", reportDiagnostics: true })
+      .diagnostics ?? [],
+    [],
+    "high-level foreground source must parse",
   );
-  assert.deepEqual(file.parseDiagnostics, [], "high-level foreground source must parse");
   const matches = file.statements.filter(
     (statement) =>
       ts.isFunctionDeclaration(statement) &&
@@ -1523,12 +1527,7 @@ test("Android validates the synchronous boundary sink before awaiting native Cor
 
 test("both platforms use the shared Rust-generated schema through account admission", () => {
   const fixture = JSON.parse(read("native/device-fixture.json"));
-  const source = ts.createSourceFile(
-    "scope-fixture.ts",
-    read("src/scope-fixture.ts"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
+  const source = api.createSourceFile("scope-fixture.ts", read("src/scope-fixture.ts")).sourceFile;
   const declaration = source.statements
     .filter(ts.isVariableStatement)
     .flatMap((statement) => [...statement.declarationList.declarations])

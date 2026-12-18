@@ -1,8 +1,12 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
+import { afterAll, describe, expect, it } from "vitest";
+
+const api = new API();
+afterAll(() => api.close());
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const srcRoot = fileURLToPath(new URL(".", import.meta.url));
@@ -34,7 +38,8 @@ function distPath(path: string): string {
  * bundlers still run a listed module that an included module imports.
  */
 function topLevelEffects(path: string, listed: (distPath: string) => boolean = () => false) {
-  const file = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+  using parsed = api.createSourceFile(path, readFileSync(path, "utf8"));
+  const file = parsed.sourceFile;
   return file.statements.flatMap((statement) => {
     if (ts.isImportDeclaration(statement)) {
       if (statement.importClause) return [];
@@ -141,7 +146,8 @@ function isNamePath(node: ts.Expression): boolean {
  * Function bodies don't run on import, so they're skipped.
  */
 function initializerCalls(path: string): string[] {
-  const file = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+  using parsed = api.createSourceFile(path, readFileSync(path, "utf8"));
+  const file = parsed.sourceFile;
   const calls: string[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isFunctionLike(node) || ts.isClassExpression(node)) return;
@@ -155,7 +161,7 @@ function initializerCalls(path: string): string[] {
           : callee.getText(file),
       );
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   for (const statement of file.statements) {
     if (ts.isVariableStatement(statement)) {

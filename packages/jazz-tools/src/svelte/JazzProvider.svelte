@@ -28,15 +28,17 @@
       | { config: JazzClientConfig; session?: never }
       | { session: JazzSession<JazzClient>; config?: never }
     );
-  let { children, signedOut, loading, error, closed, config, session: external, ...rest }: Props = $props();
+  let { children: renderChildren, signedOut, loading, error, closed, config, session: external, ...rest }: Props = $props();
   // Re-checked whenever the props change: Classic configuration arriving
   // later is refused too.
   $effect.pre(() => {
     refuseAutoAttachDevTools("JazzProvider", rest);
     assertNoClassicProviderProps("JazzProvider", rest);
   });
-  refuseAutoAttachDevTools("JazzProvider", rest);
-  assertNoClassicProviderProps("JazzProvider", rest);
+  untrack(() => {
+    refuseAutoAttachDevTools("JazzProvider", rest);
+    assertNoClassicProviderProps("JazzProvider", rest);
+  });
   // One provider, one session: key the provider to replace its configuration.
   const owned = untrack(() => !external);
   const session = untrack(() => {
@@ -101,7 +103,7 @@
 {#if client}
   {#key client}
     <JazzSvelteClientProvider {client} inSession>
-      {#snippet children()}{@render children()}{/snippet}
+      {#snippet children()}{@render renderChildren()}{/snippet}
       {#snippet fallback()}{@render pending()}{/snippet}
     </JazzSvelteClientProvider>
   {/key}

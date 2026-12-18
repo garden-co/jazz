@@ -54,9 +54,10 @@ catalogs:
     "@vitest/browser-playwright": 5.1.0
     "@vitejs/plugin-react": 6.3.0
     "@vitejs/plugin-vue": 6.0.11
-    next: 16.2.11
-    svelte-check: "^4.0.0"
-    typescript: 6.0.2
+    next: 16.5.3
+    svelte-check: 4.8.1
+    "@sveltejs/ts-content-mapper": 0.2.1
+    typescript: 7.1.2
     vite: 8.3.8
     vite-plus: 1.7.0
     vite-plugin-solid: 2.11.17
@@ -64,7 +65,7 @@ catalogs:
     "vite-plugin-wasm": 3.6.0
     jsdom: 26.1.0
     vitest: 5.1.0
-    vue-tsc: "^2.1.10"
+    "@vue/content-mapper": 4.0.0-alpha.0
 
 # Expose Vite+'s tsrs binary to workspace type-check scripts.
 publicHoistPattern:
