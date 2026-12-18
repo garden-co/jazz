@@ -740,10 +740,18 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             }
             return None;
         }
-        match serve_thin_op(&db, thin, id, op, missing) {
+        // Another connection for this author may have different claims.
+        // Bind writes, staged operations and commits to this session, just
+        // as the sync request path does. Queries bind their claims directly.
+        let scope = if matches!(op, ThinOp::Query { .. }) {
+            None
+        } else {
+            thin.claims.clone().map(|claims| (thin.identity, claims))
+        };
+        db.with_session_claims(scope, || match serve_thin_op(&db, thin, id, op, missing) {
             Ok(body) => body,
             Err(body) => Some(body),
-        }
+        })
     }
 
     /// After a tick: every thin session's held answers and its live
@@ -1278,7 +1286,6 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
         result
     };
     let identity = thin.identity;
-    let scope = thin.claims.clone().map(|claims| (identity, claims));
     let body = match op {
         ThinOp::Schema { .. } | ThinOp::Unsubscribe { .. } | ThinOp::Subscribe { .. } => {
             unreachable!("served by the owner")
@@ -1292,6 +1299,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                 Some(transaction) => Some(session_transaction(thin, transaction)?.0),
                 None => None,
             };
+            let scope = thin.claims.clone().map(|claims| (identity, claims));
             thin_query(db, scope, query, options, open, missing)?
         }
         ThinOp::Insert {
@@ -1533,6 +1541,28 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                     table, row, patch, mutations, options,
                 )))),
             }
+        }
+        ThinOp::CloseSnapshot {
+            at,
+            transaction: None,
+        } => {
+            block_on(db.shard().close_snapshot(*at)).map_err(|e| error_body(&e))?;
+            ThinBody::Ok
+        }
+        ThinOp::CloseSnapshot {
+            at,
+            transaction: Some(transaction),
+        } => {
+            let open = open_transaction(transaction).map_err(host_error)?;
+            block_on(db.begin_serializable_at(open, *at)).map_err(|e| error_body(&e))?;
+            thin.transactions.insert(
+                open,
+                ThinTransaction {
+                    serializable: true,
+                    refused: None,
+                },
+            );
+            ThinBody::Ok
         }
         ThinOp::Begin { transaction, kind } => {
             let open = open_transaction(transaction).map_err(host_error)?;

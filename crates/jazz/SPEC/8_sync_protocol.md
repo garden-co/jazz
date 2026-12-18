@@ -69,7 +69,7 @@ source of truth and names each invariant's tests):
 - `INV-SYNC-51`: A store that committed writes before it became a replica MUST keep them and refuse every upstream, saying why.
 - `INV-SYNC-52`: A replica MUST upload each commit's ops by stored names, as the schema view that wrote them stores them, keeping it pending while offline; a server MUST refuse a commit naming a stored table or column of a version it has not deployed, at once, with reason `schema_version_not_deployed`.
 - `INV-SYNC-53`: The authority MUST NOT name a writer's own row as written (instead of shipping it) unless the commit applied unmerged over the very version the writer built on and that version is still current (§8.3); every other row ships, and a writer whose image differs from the digest asks for the row whole. A pending mark on an encrypted text column (E2EE §5.7) leaves the commit unmerged; its mark rows MUST travel in the same message as the fate.
-- `INV-SYNC-54`: An authority MUST mint its namespace when it is opened as the authority and keep it in its store. A replica that keeps another namespace than its upstream's MUST refuse that link with `AuthorityChanged`, upload nothing to it, fail its remote reads and its `Global` waits on writes still pending with that error, and keep its local rows and pending writes; only a new link tries again (§8.10).
+- `INV-SYNC-54`: An authority MUST persist its provisioned or freshly generated namespace when opened and refuse a different configured namespace. A replica that keeps another namespace than its upstream's MUST refuse that link with `AuthorityChanged`, upload nothing to it, fail its remote reads and its `Global` waits on writes still pending with that error, and keep its local rows and pending writes; only a new link tries again (§8.10).
 - `INV-SYNC-55`: A store whose file writes complete after its commits return MUST NOT tell a session a commit is in the store (`Stored`, or its own acceptance) until a persist covering that commit succeeded.
 - `INV-SYNC-56`: A relay MUST NOT pass a session an accepted `Global` fate until the position it knows its upstream through (`known`) covers where the commit landed, so a session's `Global` means a read through its relay sees the write; it passes held fates on once no later position can come (no server, stranded, another authority), and asks a link that sends none for its position, again while it lags them.
 - `INV-TX-2`, `INV-TX-11`, `INV-TX-23`: commit, seq and relay rules (ch. 3).
@@ -1110,9 +1110,9 @@ catalogue.
   the column is added as it would be without it, and the catalogue applies.
 - `namespace` is the authority's, once the sender knows it. Table and column
   identities are UUIDs derived from it and the stored names, so the authority
-  mints them and replicas only mirror them. An authority mints its namespace
-  when it is opened as the authority (a store from before that mints it then,
-  or when it first serves), so a copy of its store taken before any replica
+  mints them and replicas only mirror them. An authority without a namespace
+  persists the provisioned UUID or generates one on open. A configured UUID
+  must match an existing namespace. A copy of the store taken before any replica
   connected carries it (`INV-SYNC-54`). A replica that keeps another
   namespace follows another history than the upstream's: the upstream's
   store was recreated, or it is another app's. Nothing on the wire tells
@@ -1428,6 +1428,19 @@ those bytes are refused with it at once until the fetch backoff ends.
   binding-codec subscription deltas, the same bytes the WASM and Node
   bindings hand to JavaScript, until `Unsubscribe` (answered `Closed` on the
   live query's id, then `Ok`) or an error that ends it.
+- Exact snapshots v1 is an opt-in authority extension on wire v6.
+  `FEATURE_EXACT_SNAPSHOTS` (bit 23) enables `CloseSnapshot` (appended thin
+  op tag 19, postcard fields `at: u64`, `transaction: Option<String>` in
+  order). The authority closes through the requested position and, if an
+  id is supplied, opens a serializable transaction at exactly that point.
+  It answers `Ok` or an error. A pending hold or a clock tick that has
+  not finished can prevent closure. A supplied position grants no history
+  access. Transaction reads require complete results under the session's
+  permissions. On sync links negotiating this feature, a pinned or frozen
+  read likewise closes through its position or returns `Refused` instead
+  of clamping it. Existing frame encodings and persisted snapshot references
+  are unchanged. A peer must not send tag 19 without negotiation. Links
+  without this feature keep the existing as-of behavior.
 - `UpdateLargeValuesWithOptions` is `UpdateLargeValues` with JSON write
   options `{ head, base?, updatedAtMs? }`: partial-value updates through a
   branch view (ch. 19 §19.12). It is an appended op (postcard tag 18) behind

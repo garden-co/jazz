@@ -721,6 +721,34 @@ impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
         Ok(observed)
     }
 
+    /// Close through a completed clock tick or refuse an unavailable cut.
+    /// A caller may retry after a pending hold has been resolved.
+    pub async fn close_snapshot(&self, at: u64) -> Result<(), Error> {
+        let _operation = self.db.write_operation().await;
+        self.close_snapshot_locked(at).await
+    }
+
+    /// Used by the sync pump and begin while they hold the store operation.
+    pub(super) async fn close_snapshot_locked(&self, at: u64) -> Result<(), Error> {
+        let inner = self.db.inner.without_overlay();
+        self.require(inner)?;
+        if at > inner.seq.get() {
+            // Never let an untrusted reader push the clock into the future.
+            if at >= hlc((inner.clock)()) {
+                return Err(super::sync::snapshot_unavailable(
+                    "the position is ahead of the authority clock",
+                ));
+            }
+            observe(inner, at).await?;
+        }
+        if inner.served_through() < at {
+            return Err(super::sync::snapshot_unavailable(
+                "a transaction is still pending at this position",
+            ));
+        }
+        Ok(())
+    }
+
     /// The position the store serves its sessions as settled: its newest,
     /// or just below its lowest hold while one stands.
     pub fn served_through(&self) -> u64 {

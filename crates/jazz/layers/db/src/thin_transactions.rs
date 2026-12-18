@@ -737,7 +737,8 @@ fn names_transaction(op: &ThinOp) -> bool {
         | ThinOp::Schema { .. }
         | ThinOp::Subscribe { .. }
         | ThinOp::Unsubscribe { .. }
-        | ThinOp::CaptureSnapshot => false,
+        | ThinOp::CaptureSnapshot
+        | ThinOp::CloseSnapshot { .. } => false,
     }
 }
 

@@ -11194,7 +11194,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// served to the reading session, or (one it wasn't, as after a restart)
     /// from the cut's own time, which is no later. A retry pins a fresh
     /// snapshot.
-    async fn require_complete(
+    pub(super) async fn require_complete(
         &self,
         prepared: &PreparedQuery,
         author: AuthorSubject,
@@ -19855,9 +19855,27 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
         f: impl AsyncFnOnce() -> R,
     ) -> R {
-        let Some((author, claims)) = vouched else {
-            return f().await;
-        };
+        let _restore = self.bind_request_claims(vouched);
+        f().await
+    }
+
+    /// Run a synchronous host request with the claims of its authenticated
+    /// connection. The host must serialize requests on this store.
+    #[doc(hidden)]
+    pub fn with_session_claims<R>(
+        &self,
+        vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let _restore = self.bind_request_claims(vouched);
+        f()
+    }
+
+    fn bind_request_claims(
+        &self,
+        vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+    ) -> Option<impl Drop + '_> {
+        let (author, claims) = vouched?;
         struct Restore<'a, Driver: SqlConnection + Send> {
             db: &'a Db<Driver>,
             author: AuthorSubject,
@@ -19873,12 +19891,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
         }
         let previous = self.inner.claims.borrow_mut().insert(author, claims);
-        let _restore = Restore {
+        Some(Restore {
             db: self,
             author,
             previous,
-        };
-        f().await
+        })
     }
 
     async fn serve_as(
@@ -19899,6 +19916,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // schema version does; commits by stored names (see below).
         let db = self.session_db(index).await;
         let active_schema = db.operation_schema();
+        if let SyncMessage::Read { view, span, .. } = &message
+            && self.session_features(index) & crate::wire::FEATURE_EXACT_SNAPSHOTS != 0
+        {
+            let pinned = match span {
+                ReadSpan::Once { at, .. } => *at,
+                ReadSpan::Live => None,
+            };
+            let frozen = frozen_at(view).map(|s| s.global_base.0);
+            if let Some(at) = pinned.max(frozen) {
+                self.shard().close_snapshot_locked(at).await?;
+            }
+        }
         match message {
             SyncMessage::Read {
                 id,

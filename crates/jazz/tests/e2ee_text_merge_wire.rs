@@ -90,6 +90,7 @@ fn schema_source(sealed: bool, branched: bool) -> Schema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: read_and_allow_all_writes(session_eq("team", &["claims", "team"])),
+            sharding: None,
             branch_by: if branched {
                 vec!["branch_id".into()]
             } else {

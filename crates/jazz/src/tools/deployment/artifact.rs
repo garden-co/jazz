@@ -155,6 +155,9 @@ pub struct Codegen {
     /// The file's `transforms`, by name: what every language implements.
     #[serde(default)]
     pub transforms: BTreeMap<String, TransformDecl>,
+    /// Derived from the current schema for gateway consumers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sharding: BTreeMap<String, ShardingRule>,
     /// Slices a .63 `schema.ts` exported. Slicing is gone in alpha.66:
     /// accepted from the .63 writer's input and ignored, never written.
     #[serde(default, skip_serializing)]
@@ -171,6 +174,8 @@ pub struct Codegen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_merge_fn: Option<u32>,
 }
+
+pub use crate::tools::public_schema::ShardingRule;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
