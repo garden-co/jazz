@@ -610,6 +610,27 @@ impl Query {
         self
     }
 
+    /// Validate the query and return the distinct tables it references.
+    /// Includes intermediate reference targets and the source of a history
+    /// relation. Does not expand permissions applied separately at execution.
+    ///
+    /// ```rust
+    /// # extern crate jazz_model as jazz;
+    /// # use jazz::query::{doctest_support, Query};
+    /// let query = Query::from("issues").include("project.org");
+    /// let tables = query.referenced_tables(&doctest_support::schema())?;
+    /// assert_eq!(tables, ["issues", "orgs", "projects"].map(String::from).into());
+    /// # Ok::<(), jazz::query::QueryError>(())
+    /// ```
+    pub fn referenced_tables(&self, schema: &JazzSchema) -> Result<BTreeSet<String>, QueryError> {
+        let mut tables = BTreeSet::new();
+        validate_query_canonical_parts(self, &mut ValidationSchema {
+            runtime: schema.runtime(),
+            referenced: Some(&mut tables),
+        })?;
+        Ok(tables)
+    }
+
     /// Validate and canonicalize this query against a Jazz schema.
     pub fn validate(&self, schema: &JazzSchema) -> Result<ValidatedQuery, QueryError> {
         self.validate_runtime(schema.runtime())
