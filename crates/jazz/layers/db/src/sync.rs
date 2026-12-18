@@ -2947,12 +2947,12 @@ impl LiveRead {
 }
 
 enum ReadLifetime {
-    /// `historical`: answered as of a position, not the present. `past`:
-    /// a read of the past ([`ReadOpts::as_of`]), whose answer judges
-    /// nothing this replica holds now; a transaction's read at its
-    /// snapshot is judged as of that position.
+    /// `pinned`: answered as of a position, not the present. `past`: a
+    /// read of the past ([`ReadOpts::as_of`]), whose answer judges nothing
+    /// this replica holds now; a transaction's read at its snapshot is
+    /// judged as of that position.
     Once {
-        historical: bool,
+        pinned: bool,
         past: bool,
     },
     Live(Box<LiveRead>),
@@ -7348,6 +7348,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
+    /// Stored tables whose rows decide whether `author` may read a version
+    /// of stored table `table`: what its read policy and its history rule
+    /// read, `table` itself included when they read other rows of it.
+    pub(super) fn access_tables(
+        &self,
+        schema: &Schema,
+        table: &str,
+        author: AuthorSubject,
+    ) -> Result<BTreeSet<String>, Error> {
+        let table = owned_table(schema, table)?;
+        let session = self.session(author);
+        let binding = BTreeMap::new();
+        let claims = crate::compile::Session::default();
+        let mut ctx = crate::compile::Ctx::new(schema, None, &claims, &binding);
+        ctx.operation_policy(table, Operation::Select, "a", &session)?;
+        ctx.history_policy(table, "hc", "a", &session)?;
+        Ok(ctx.tables)
+    }
+
     /// Whether written rows of `deps` may change what `author` can read in
     /// `table`. A dependency the read policy pins to a session value (`EXISTS
     /// memberships WHERE member = session.user ...`) matters only when a
@@ -9402,14 +9421,24 @@ const WATERMARKS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_watermarks \
 /// A remote query's `_jazz_watermarks` key: what it reads, and as whom.
 /// How far it reaches (tier and wait) is not part of it: every tier's
 /// result settles from the same server state.
+/// `pinned`: a read at a transaction's snapshot, whose resume point is
+/// kept apart from the present reads' of the same query: what it holds is
+/// its result as of the snapshot, judged by access when it was answered,
+/// which only a snapshot read resumes from (see [`Store::resume_from`]).
+/// A present read, or a client that predates snapshot resumes, never
+/// looks up that key.
 fn watermark_key(
     query: &Query,
     binding: &BTreeMap<String, Value>,
     include_deleted: bool,
     view: &ReadViewSourceSpec,
     author: AuthorSubject,
+    pinned: bool,
 ) -> [u8; 32] {
     let mut hasher = jazz_types::sha256::Hasher::new();
+    if pinned {
+        hasher.update(b"jazz snapshot read resume point v1");
+    }
     // A current-state read keeps the key it had before views were part of
     // it, so its resume point survives the upgrade.
     match view {
@@ -9767,9 +9796,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> ActiveRead {
         let resumable = match &lifetime {
             ReadLifetime::Live(_) => true,
-            ReadLifetime::Once { historical, .. } => {
-                !historical && matches!(view, ReadViewSourceSpec::Current)
-            }
+            // A transaction's read at its snapshot resumes as a read of the
+            // present does: the authority resumes it only from a `since` at
+            // or before the snapshot (see [`Store::resume_from`]). A read of
+            // the past lists what was, not what this replica holds.
+            ReadLifetime::Once { past, .. } => !past && matches!(view, ReadViewSourceSpec::Current),
         };
         let watermark = resumable.then(|| {
             watermark_key(
@@ -9778,6 +9809,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 include_deleted,
                 &view,
                 self.identity.author,
+                matches!(lifetime, ReadLifetime::Once { pinned: true, .. }),
             )
         });
         // A replica that cannot read its watermark opens fresh.
@@ -9820,8 +9852,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 include_deleted,
                 view.clone(),
                 ReadLifetime::Once {
-                    historical: at.is_some(),
-                    past: mode == Some(PinnedRead::Past),
+                    pinned: at.is_some(),
+                    past: at.is_some() && mode == Some(PinnedRead::Past),
                 },
             )
             .await;
@@ -11402,9 +11434,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// are not the ones its sessions resume from. A window resumes as any
     /// other read: a write to its own table makes the result as of `since`
     /// decide which unchanged rows entered or left it, and its opening lists
-    /// its rows. A flat-join, aggregate, relation or history read opens
-    /// fresh, as does a `since` past what this store serves (a reset
-    /// store), one at or before the current schema's activation (its
+    /// its rows. A read at a transaction's snapshot resumes as of that
+    /// cut, from a `since` at or before it. A flat-join, aggregate,
+    /// relation or history read opens fresh, as does a `since` past the
+    /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
     /// policies may read differently), or one below a delete this store
     /// purged of a table the read depends on (the purged row left no
     /// version to find). A session's claims are part of its read context:
@@ -11431,7 +11464,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let query = &prepared.query;
         if self.client().is_some()
-            || read.cut.is_some()
+            // A read at a cut (a transaction's snapshot) resumes only from a
+            // result settled at or before it: the rows unchanged since then
+            // are the ones the replica holds as of the cut.
+            || read.cut.as_ref().is_some_and(|cut| cut.seq < Pos::at(since))
             // A frozen base's superseded versions are gated by the history
             // rule as things stand now, which the prior result can't replay.
             || read.view.as_ref().is_some_and(|view| view.base_cut.is_some())
@@ -11481,6 +11517,55 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             for table in inputs.clone() {
                 if policies.by_stored(&table).is_some() {
                     inputs.extend(self.read_policy_tables(policies, &table, author)?);
+                }
+            }
+        }
+        // A read at a cut (a transaction's snapshot) judges each version it
+        // reads by access as it is when the read is answered, not as of the
+        // cut (the history rule, and the read policy of a version still
+        // current). The result the replica holds from `since` was judged
+        // that way, when it was answered: it is the result as of `since`
+        // only if nothing access is judged by has changed since. So it
+        // resumes only when no table but the read's own has a version after
+        // `since`, nor its own when its access reads other rows of it;
+        // otherwise it opens fresh. A row of its own table changed since
+        // ships as changed, or is judged again below as any resume does.
+        if read.cut.is_some() {
+            let root = self.owner().table(&query.table)?.stored.clone();
+            let mut judged: BTreeSet<String> = inputs
+                .iter()
+                .filter(|table| **table != root)
+                .cloned()
+                .collect();
+            if let Some(author) = identity {
+                let mut schemas = vec![policies];
+                if let Some(then) = then {
+                    schemas.push(then.policies.policy_schema());
+                }
+                for schema in schemas {
+                    for table in &inputs {
+                        if schema.by_stored(table).is_some() {
+                            judged.extend(self.access_tables(schema, table, author)?);
+                        }
+                    }
+                }
+            }
+            for table in &judged {
+                if self.owner().by_stored(table).is_none() {
+                    return Ok(None);
+                }
+                let newer: Option<i64> = self
+                    .conn
+                    .cached_row(
+                        &format!("SELECT 1 FROM {} WHERE _clock > ?1 LIMIT 1", quote(table)),
+                        [since as i64],
+                        |r| r.get(0),
+                    )
+                    .await
+                    .optional()
+                    .map_err(storage)?;
+                if newer.is_some() {
+                    return Ok(None);
                 }
             }
         }
@@ -20471,7 +20556,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .await?;
                 }
                 let support = inner.support_of(schema, &prepared.query, namespace)?;
-                let resume = if at.is_none()
+                let resume = if mode != Some(PinnedRead::Past)
                     && matches!(opts.read_view.source, ReadViewSourceSpec::Current)
                 {
                     // Only from a result settled under this session's bundle
@@ -20684,7 +20769,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .follow_support(&support, image, floor, &mut follow)
                         .await?;
                 }
-                images.retain(|image| !unchanged.contains(&RowUuid::from_bytes(image.id)));
+                // A row unchanged since `since` ships only its versions after
+                // it: a pinned answer's current image of a row changed past
+                // its cut is one the replica does not hold.
+                images.retain(|image| {
+                    !unchanged.contains(&RowUuid::from_bytes(image.id))
+                        || resume
+                            .as_ref()
+                            .is_some_and(|resume| image.at > Pos::at(resume.since))
+                });
                 // A pinned answer's support walk may already have shipped
                 // a current image the follow walk reaches again.
                 let mut shipped: HashSet<(String, [u8; 16], Vec<u8>, Pos)> = images

@@ -282,3 +282,63 @@ fn a_reopen_with_claims_ships_no_unchanged_space_root() {
         assert_eq!(root_images_per_reopen(Some(BTreeMap::new()), 5), vec![0, 0]);
     });
 }
+
+/// Opens a device signed in without claims, makes `spaces` spaces it
+/// alone is a member of, then reopens it twice with nothing changed, and
+/// returns, for each reopen, the row images of every table the authority
+/// shipped and the bytes of every message it sent.
+fn shipped_per_reopen(spaces: usize) -> Vec<(usize, usize)> {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let dir = tempfile::tempdir().unwrap();
+    let device = Returning::new(dir.path(), account(0xa1), None);
+    let first = device.open(&server);
+    for _ in 0..spaces {
+        first.space(&server);
+    }
+    first.settle(&server);
+    first.close();
+    (0..2)
+        .map(|_| {
+            let session = device.open(&server);
+            let shipped = session.shipped.borrow();
+            let images = shipped
+                .iter()
+                .map(|message| match message {
+                    SyncMessage::Rows { images, .. } => images.len(),
+                    _ => 0,
+                })
+                .sum();
+            let bytes = shipped
+                .iter()
+                .map(|message| postcard::to_allocvec(message).unwrap().len())
+                .sum();
+            drop(shipped);
+            session.close();
+            (images, bytes)
+        })
+        .collect()
+}
+
+/// Contract: a reopen with nothing new ships no row of any table again,
+/// though each space's background pass reads its members, deliveries
+/// and the accounts they name in a transaction, after the read that pins
+/// its snapshot: those reads resume as the first one does. What is left
+/// is the reads' own messages, a few hundred bytes per space.
+///
+/// ```text
+/// alice ──first open: 10 spaces──► reopen ×2: 0 row images, < 600 bytes per space
+/// ```
+#[test]
+fn a_reopen_ships_no_row_of_any_table_again() {
+    within(|| {
+        const SPACES: usize = 10;
+        for (images, bytes) in shipped_per_reopen(SPACES) {
+            assert_eq!(images, 0, "no row ships again");
+            assert!(
+                bytes / SPACES < 600,
+                "{} bytes per space shipped",
+                bytes / SPACES
+            );
+        }
+    });
+}
