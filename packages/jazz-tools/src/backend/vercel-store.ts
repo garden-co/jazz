@@ -45,6 +45,7 @@ import {
 } from "./vercel-handover-driver.js";
 import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
+import type { ReadWorkers } from "./read-workers.js";
 import { accountAppId } from "../accounts/local-first.js";
 
 const VERCEL_CORE_PORT = 1625;
@@ -113,6 +114,15 @@ export interface VercelStoreOptions {
   blobs: BlobStore;
   /** vCPUs for the core (2 GB of memory each). Defaults to 1. Fixed at creation. */
   vcpus?: number;
+  /**
+   * Read workers beside the core's store thread, so a slow query holds up
+   * neither writes nor other users' reads (see {@link ReadWorkers}).
+   * Unset, `"auto"`: one per vCPU, at least 2 and at most 4; the core closes
+   * them under memory pressure. Applies from the core's next start (a
+   * running core keeps its workers), and in dev to the default `local`
+   * store.
+   */
+  readWorkers?: ReadWorkers;
   /** Drive size in bytes. Defaults to 10 GiB. Fixed at creation. */
   maxDriveBytes?: number;
   /**
@@ -581,6 +591,7 @@ export function startScript(
   root = "",
   /** The core's Sandbox name, for its memory warning. */
   core?: string,
+  start: CoreStartOptions = {},
 ): string {
   const trustLine = `${trust.issuer} ${trust.audience} ${trust.subject}`;
   return `#!/bin/bash
@@ -674,7 +685,7 @@ date +%s > "$run/jazz.launched"
 exec 9>&-
 # The core admits only the deploying function's own workload.${blobsSetup(blobs)}
 exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
-    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, core)),
+    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, core, start)),
   )}
 `;
 }
@@ -803,12 +814,19 @@ export function environmentOf(trust: TrustedWorkload): string | undefined {
   return /:environment:([^:]+)$/.exec(trust.subject)?.[1];
 }
 
+/** What `vercel()`'s options set on the core when it starts. */
+export interface CoreStartOptions {
+  /** `vercel({ readWorkers })`. */
+  readWorkers?: ReadWorkers;
+}
+
 /** The core's options, but its app id, which the Drive keeps. */
 function coreOptions(
   dataDir: string,
   trust: TrustedWorkload,
   blobs: SandboxBlobs | undefined,
   core: string | undefined,
+  start: CoreStartOptions = {},
 ): Record<string, unknown> {
   // A bucket or Blob store is claimed for the core's environment: one
   // environment's OIDC token reaches the whole store, so preview and
@@ -846,6 +864,8 @@ function coreOptions(
     // store and its live subscriptions hold nears its memory: its cgroup
     // limit, else 2 GiB per vCPU.
     ...(core === undefined ? {} : { memoryWarning: { core } }),
+    // Unset, the core runs Auto (or JAZZ_READ_WORKERS, if its Sandbox sets it).
+    ...(start.readWorkers === undefined ? {} : { readWorkers: start.readWorkers }),
   };
 }
 
@@ -1466,7 +1486,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
         )
       : undefined;
   void storeChecked?.catch(() => {});
-  const script = Buffer.from(startScript(version, tarballUrl, trust, blobs, "", name));
+  const script = Buffer.from(
+    startScript(version, tarballUrl, trust, blobs, "", name, {
+      readWorkers: options.readWorkers,
+    }),
+  );
 
   /** This instance's recent starts, by id (its script's file name). */
   const starts: string[] = [];
