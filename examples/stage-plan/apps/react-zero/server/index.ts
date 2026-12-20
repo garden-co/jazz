@@ -14,7 +14,14 @@ import { mutators } from "../mutators.js";
 import { queries } from "../queries.js";
 import { schema, type AuthData } from "../schema.js";
 
-const secret = new TextEncoder().encode(process.env.AUTH_SECRET ?? "stage-plan-dev-secret");
+// Fails closed: production must set AUTH_SECRET; the fixed value is for local development only.
+function authSecret(): string {
+  const configured = process.env.AUTH_SECRET;
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "production") throw new Error("AUTH_SECRET must be set in production");
+  return "stage-plan-dev-secret";
+}
+const secret = new TextEncoder().encode(authSecret());
 const dbProvider = zeroNodePg(schema, new pg.Pool({ connectionString: process.env.ZERO_UPSTREAM_DB }));
 
 async function authData(c: Context): Promise<AuthData | undefined> {

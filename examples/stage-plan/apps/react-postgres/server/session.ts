@@ -2,7 +2,14 @@
 // request gets a random account id in an HMAC-signed, HTTP-only cookie.
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-const secret = process.env.AUTH_SECRET ?? "stage-plan-dev-secret";
+// Fails closed: production must set AUTH_SECRET; the fixed value is for local development only.
+function authSecret(): string {
+  const configured = process.env.AUTH_SECRET;
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "production") throw new Error("AUTH_SECRET must be set in production");
+  return "stage-plan-dev-secret";
+}
+const secret = authSecret();
 export const COOKIE = "sid";
 
 const sign = (account: string) => createHmac("sha256", secret).update(account).digest("base64url");

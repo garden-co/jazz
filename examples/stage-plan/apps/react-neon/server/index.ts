@@ -18,7 +18,14 @@ const realtime = createRealtime({
   secret: process.env.NEON_REALTIME_SECRET!,
   db: new URL(databaseUrl).pathname.slice(1),
 });
-const secret = new TextEncoder().encode(process.env.AUTH_SECRET ?? "stage-plan-dev-secret");
+// Fails closed: production must set AUTH_SECRET; the fixed value is for local development only.
+function authSecret(): string {
+  const configured = process.env.AUTH_SECRET;
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "production") throw new Error("AUTH_SECRET must be set in production");
+  return "stage-plan-dev-secret";
+}
+const secret = new TextEncoder().encode(authSecret());
 
 /** The anonymous account from the session cookie. */
 async function account(c: Context): Promise<string | undefined> {
