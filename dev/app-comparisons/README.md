@@ -15,8 +15,9 @@ The findings are in the reports. Their numbers are unchanged from the runs that 
 
 This code was developed in a separate repository and moved here. Its
 [raw captures (team-only)](https://github.com/garden-co/jazz-app-comparisons), its history and the port
-PRs stay there: CPU profiles, traces, debug logs and run logs, per-sample JSON over 64 KB, bundle
-treemaps. The reports' `#name` references point to internal team threads.
+PRs stay there: CPU profiles, traces, debug logs and run logs, per-run JSON (`run-N.json`, per-sample
+network timelines), bundle treemaps. What's kept here are the reports, summaries, medians and marks
+(every file under 64 KB). The reports' `#name` references point to internal team threads.
 
 ## Where everything is
 
@@ -135,4 +136,5 @@ BigLabel ships thin-only upstream, so its harness variant `thin` is BigLabel as 
   the upstream apps, but without that instrumentation they record no app marks.
   `harness/lf-patches/` and `biglabel-writes/apply.py` patched a published dist and don't apply to the
   workspace build.
-- Raw captures and run logs (see above).
+- Raw captures and run logs (see above). The profile write-ups still name some of those files
+  (`raw/…`, `runs/<variant>/run-N.json`, `trace.json`): they are in the old repository.

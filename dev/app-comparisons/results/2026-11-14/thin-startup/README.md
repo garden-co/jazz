@@ -1,5 +1,7 @@
 # Jazz thin-client reload: where the time goes (2026-11-14)
 
+> Moved from the team's comparisons repository: the per-run JSON, CPU profiles and traces this write-up names stayed there (see `dev/app-comparisons/README.md`).
+
 Question: what does even the **thin** Jazz client, with no local store and no WASM, pay before its first query result? StagePlan thin reload was 283 ms (report machine) vs. Convex 122 ms and InstantDB 123 ms.
 
 Short answer: about a fifth of it (49 of 227 ms here) is **one pure-JS Ed25519 signature**, minted again on every load. The rest is a serial chain: a lazy client, an IndexedDB lookup before the socket, and three protocol round trips before the first subscribe goes out. Three small jazz-tools patches take the local reload from **227 → 170 ms** (−25%) on this machine. At 40 ms RTT they take it from **518 → 419 ms**.

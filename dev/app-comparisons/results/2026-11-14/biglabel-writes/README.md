@@ -1,5 +1,7 @@
 # BigLabel on Jazz: why writes, paging and cross-client trail (2026-11-14)
 
+> Moved from the team's comparisons repository: the per-run JSON, CPU profiles and traces this write-up names stayed there (see `dev/app-comparisons/README.md`).
+
 Scope: `big-label/jazz` on published jazz-tools 2.0.0-alpha.62. Three scenarios where report v3 has Jazz behind
 every other stack:
 
