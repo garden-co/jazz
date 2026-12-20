@@ -10760,6 +10760,42 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// For a latest-only table whose row's current version is an accepted
+    /// tombstone, drop every accepted version in its history too
+    /// (`INV-HIST-26`). No later write is built over a deleted row: a
+    /// restore supersedes the tombstone, which holds the cells of the
+    /// version it deleted (a delete authors none), so keyed fanout reads
+    /// the row's keys from the tombstone and the superseded image is a
+    /// second copy of the row. Pending versions stay, and a tombstone that
+    /// is still pending (a replica's own delete) keeps the settled image
+    /// under it, which a rejection restores.
+    pub(crate) async fn prune_deleted_history(
+        &self,
+        prune: bool,
+        stored: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        if !prune {
+            return Ok(());
+        }
+        let pending = Pos::UNSETTLED.t();
+        self.exec(
+            &format!(
+                "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
+                 AND _clock BETWEEN 0 AND ?3 - 1 AND EXISTS (SELECT 1 FROM {current} \
+                 WHERE id = ?1 AND _branch = ?2 AND _writer = X'' AND _clock BETWEEN 0 AND ?3 - 1 \
+                 AND (_state & {STATE_DELETED}) <> 0)",
+                history = quote(&format!("{stored}__h")),
+                current = quote(stored),
+            ),
+            crate::storage::params![row.0.as_bytes().to_vec(), key, pending],
+        )
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
     /// Copy-on-write: materialize an inherited base row into the head.
     #[allow(clippy::too_many_arguments)]
     async fn copy_on_write(
@@ -11686,6 +11722,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     false,
                 )
                 .await?;
+                self.prune_deleted_history(prune, &table.stored, row, &key)
+                    .await?;
             }
             // Deleting an inherited row is a head register: a head tombstone
             // that masks the base row.

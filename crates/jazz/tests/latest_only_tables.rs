@@ -1,7 +1,8 @@
 //! Latest-only tables (SPEC 4 §4.9, `INV-HIST-26`): a node keeps each row's
 //! newest accepted version and the one it just superseded, and drops older
 //! ones as it writes or receives the next, while a full-history table keeps
-//! them all. Reads, subscriptions and rebases behave as they do on a full
+//! them all; a deleted row keeps only its tombstone once the delete is
+//! accepted. Reads, subscriptions and rebases behave as they do on a full
 //! table. Chunked values, which name versions a latest-only table drops,
 //! are refused.
 //!
@@ -978,4 +979,255 @@ fn latest_only_pruning_preserves_a_cross_shard_decision() {
         server.shard().resolution(part).unwrap(),
         Some(Resolution::Committed(held))
     );
+}
+
+fn delete(db: &Db, table: &str, id: RowUuid) {
+    block_on(db.delete(table, id, Default::default())).unwrap();
+}
+
+/// Reads that keep deleted rows, as a device must hold a row to restore it.
+fn with_deleted() -> ReadOpts {
+    let mut opts = ReadOpts::default();
+    opts.read_view.include_deleted = true;
+    opts
+}
+
+/// Stored bytes of the SQLite file at `path`, compacted (`VACUUM INTO`), so
+/// free pages a delete left behind don't count.
+fn compacted_bytes(path: &Path) -> u64 {
+    let copy = path.with_extension("compacted");
+    let _ = std::fs::remove_file(&copy);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    let bytes = std::fs::metadata(&copy).unwrap().len();
+    std::fs::remove_file(&copy).unwrap();
+    bytes
+}
+
+/// A presence payload of `bytes` bytes, under the inline threshold.
+fn payload(n: usize, bytes: usize) -> String {
+    format!("{n:04}{}", "x".repeat(bytes - 4))
+}
+
+/// 64 rows of 48 KiB each (3 MiB) in the latest-only `presence` table,
+/// then every one deleted on the authority. A delete authors no cells, so
+/// its tombstone holds the row as it was: the version it superseded is a
+/// second copy no reader needs, and the table's history ends empty. The
+/// store does not grow past what it held before the deletes. The
+/// full-history `notes` table keeps each deleted row's last version.
+#[test]
+fn deleting_latest_only_rows_keeps_no_history_copy() {
+    const ROWS: u8 = 64;
+    const BYTES: usize = 48 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority.sqlite");
+    let db = authority_at(&path);
+    for n in 1..=ROWS {
+        insert(&db, "presence", row(n), &payload(n.into(), BYTES), "0");
+        insert(&db, "notes", row(n), "a", "0");
+    }
+    drop(db);
+    let before = compacted_bytes(&path);
+
+    let db = authority_at(&path);
+    for n in 1..=ROWS {
+        delete(&db, "presence", row(n));
+        delete(&db, "notes", row(n));
+    }
+    assert_eq!(read(&db, "presence", None), []);
+    drop(db);
+    let after = compacted_bytes(&path);
+
+    eprintln!("presence: {before} bytes before the deletes, {after} after");
+    assert_eq!(history_rows(&path, "presence"), 0);
+    assert_eq!(history_rows(&path, "notes"), i64::from(ROWS));
+    // The tombstones keep the payload (a restore without values brings it
+    // back), so the store stays about the size it was, never doubles.
+    assert!(
+        after < before + before / 20,
+        "{after} bytes after deleting, {before} before"
+    );
+}
+
+/// Alice deletes her presence row on her device, Bob watches it. While
+/// her delete is pending her device keeps the settled version under it;
+/// once the authority accepts it, no node keeps a superseded version of
+/// the deleted row.
+///
+/// ```
+/// alice ──delete──► server ──► bob
+/// history of row 1 after sync: 0 on each
+/// ```
+#[test]
+fn an_accepted_latest_only_delete_leaves_no_history_on_any_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["server", "alice", "bob"].map(|name| dir.path().join(format!("{name}.sqlite")));
+    let server = authority_at(&paths[0]);
+    let alice = open_at(1, &paths[1]);
+    let bob = open_at(2, &paths[2]);
+    let _alice_link = link(&alice, &server);
+    let _bob_link = link(&bob, &server);
+    let all = Query::from("presence");
+    let _subs = [&alice, &bob].map(|db| {
+        block_on(db.subscribe(&db.prepare_query(&all).unwrap(), ReadOpts::default())).unwrap()
+    });
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice, &bob]);
+    assert_eq!(read(&bob, "presence", None), [("a".into(), "1".into())]);
+
+    delete(&alice, "presence", row(1));
+    assert_eq!(read(&alice, "presence", None), []);
+    pump(&server, &[&alice, &bob]);
+
+    for db in [&server, &alice, &bob] {
+        assert_eq!(read(db, "presence", None), []);
+    }
+    drop((_subs, _alice_link, _bob_link, server, alice, bob));
+    for path in &paths {
+        assert_eq!(history_rows(path, "presence"), 0, "{path:?}");
+    }
+}
+
+/// A deleted presence row comes back with what it held when restored
+/// without values, and with the given ones when restored with them, on
+/// the authority and on a device that syncs it; deleting it again keeps
+/// no history either.
+#[test]
+fn a_deleted_latest_only_row_restores_without_its_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_path = dir.path().join("server.sqlite");
+    let alice_path = dir.path().join("alice.sqlite");
+    let server = authority_at(&server_path);
+    let alice = open_at(1, &alice_path);
+    let _link = link(&alice, &server);
+    let all = Query::from("presence");
+    let _sub =
+        block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), with_deleted())).unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    delete(&server, "presence", row(1));
+    pump(&server, &[&alice]);
+    assert_eq!(read(&alice, "presence", None), []);
+
+    block_on(alice.restore("presence", row(1), None, Default::default())).unwrap();
+    pump(&server, &[&alice]);
+    for db in [&server, &alice] {
+        assert_eq!(read(db, "presence", None), [("a".into(), "1".into())]);
+    }
+
+    delete(&alice, "presence", row(1));
+    pump(&server, &[&alice]);
+    block_on(server.restore(
+        "presence",
+        row(1),
+        Some(cells("b", "2")),
+        Default::default(),
+    ))
+    .unwrap();
+    pump(&server, &[&alice]);
+    for db in [&server, &alice] {
+        assert_eq!(read(db, "presence", None), [("b".into(), "2".into())]);
+    }
+    delete(&server, "presence", row(1));
+    pump(&server, &[&alice]);
+    drop((_sub, _link, server, alice));
+    assert_eq!(history_rows(&server_path, "presence"), 0);
+    assert_eq!(history_rows(&alice_path, "presence"), 0);
+}
+
+/// A deleted presence row erases like any other: the erasure leaves its
+/// erased tombstone and nothing else, on the authority and on a device
+/// that held the row, and the authority refuses a restore.
+#[test]
+fn a_deleted_latest_only_row_erases() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_path = dir.path().join("server.sqlite");
+    let alice_path = dir.path().join("alice.sqlite");
+    let server = authority_at(&server_path);
+    let alice = open_at(1, &alice_path);
+    let _link = link(&alice, &server);
+    let all = Query::from("presence");
+    let _sub =
+        block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), with_deleted())).unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice]);
+    delete(&alice, "presence", row(1));
+    pump(&server, &[&alice]);
+
+    block_on(server.erase_rows("presence", &[row(1)])).unwrap();
+    pump(&server, &[&alice]);
+    let error = block_on(server.restore("presence", row(1), None, Default::default()))
+        .expect_err("an erased row is never restored");
+    assert!(error.message.contains("erased"), "{}", error.message);
+    drop((_sub, _link, server, alice));
+    assert_eq!(history_rows(&server_path, "presence"), 0);
+    assert_eq!(history_rows(&alice_path, "presence"), 0);
+}
+
+/// [`schema`] where only the authority's own backend may delete
+/// `presence` rows.
+fn undeletable_schema() -> JazzSchema {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("presence")
+                    .column("doc", ColumnType::Text)
+                    .column("cursor", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::True)
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_delete(PolicyExpr::False),
+                    )
+                    .latest_only(),
+            )
+            .build(),
+    )
+}
+
+/// Alice may not delete presence rows, but her device lets her try: until
+/// the authority refuses it, the settled version stays under her pending
+/// delete, and the refusal brings the row back as it was.
+#[test]
+fn a_refused_latest_only_delete_brings_the_row_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = open_with(0, &dir.path().join("server.sqlite"), undeletable_schema());
+    jazz::db::block_on(server.set_authority()).unwrap();
+    let alice_path = dir.path().join("alice.sqlite");
+    let alice = open_with(1, &alice_path, undeletable_schema());
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let _link = block_on(alice.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down,
+                inbound: up,
+            }),
+            AuthorSubject::for_test_bytes([0xa1; 16]),
+        )
+        .unwrap();
+    let all = Query::from("presence");
+    let _sub = block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), ReadOpts::default()))
+        .unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice]);
+    assert_eq!(read(&alice, "presence", None), [("a".into(), "1".into())]);
+
+    delete(&alice, "presence", row(1));
+    assert_eq!(read(&alice, "presence", None), []);
+    pump(&server, &[&alice]);
+
+    assert_eq!(read(&server, "presence", None), [("a".into(), "1".into())]);
+    assert_eq!(read(&alice, "presence", None), [("a".into(), "1".into())]);
 }
