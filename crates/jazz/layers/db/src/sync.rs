@@ -22075,6 +22075,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .check_serializable_bases(&ops, &prepared, &latest, seq)
                             .await?;
                     }
+                    inner.prune_unit_deletes().await?;
                     inner.settle_possession().await
                 })
                 .await;
