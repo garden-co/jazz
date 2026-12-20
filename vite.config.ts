@@ -16,8 +16,15 @@ const sharedIgnores = [
   // dev/app-comparisons: the hero apps ported to other stacks, their bench hooks
   // in the Jazz heroes, and the harness and results. Kept out of every gate for
   // now (see dev/app-comparisons/README.md).
-  "examples/*/apps/*-{zero,convex,instantdb,postgres,neon}/**",
-  "examples/**/comparison/**",
+  // Literal paths, so a future real example with one of these names is not silently skipped.
+  "examples/stage-plan/apps/react-{zero,convex,instantdb,postgres,neon}/**",
+  "examples/band-chat/apps/react-hono-{zero,convex,instantdb,postgres,neon}/**",
+  "examples/wequencer/apps/next-{zero,convex,instantdb,postgres,neon}/**",
+  "examples/big-label/apps/next-{zero,convex,instantdb,postgres,neon}/**",
+  "examples/stage-plan/apps/react-localfirst/comparison/**",
+  "examples/band-chat/apps/react-hono-betterauth/comparison/**",
+  "examples/wequencer/apps/next-betterauth/comparison/**",
+  "examples/big-label/comparison/**",
   "dev/app-comparisons/**",
 ];
 
