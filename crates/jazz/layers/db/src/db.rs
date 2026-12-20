@@ -4835,6 +4835,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .db_scope("w", async || {
                     // Boxed: applying a write is a large future, and every
                     // scope above would otherwise carry and move its state.
+                    inner.unit_deletes.borrow_mut().clear();
                     let handle = Box::pin(apply(inner, seq, origin, ops)).await?;
                     inner.prune_unit_deletes().await?;
                     // The authority records the fate of a commit made under a
@@ -10765,14 +10766,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// For a latest-only table whose row's current version is an accepted
-    /// tombstone, drop every accepted version in its history too
-    /// (`INV-HIST-26`). No later write is built over a deleted row: a
-    /// restore supersedes the tombstone, which holds the cells of the
-    /// version it deleted (a delete authors none), so keyed fanout reads
-    /// the row's keys from the tombstone and the superseded image is a
-    /// second copy of the row. Pending versions stay, and a tombstone that
-    /// is still pending (a replica's own delete) keeps the settled image
-    /// under it, which a rejection restores.
+    /// tombstone that authored no content ([`STATE_NO_CONTENT`]), drop
+    /// every accepted version in its history too (`INV-HIST-26`). Such a
+    /// tombstone holds the cells of the version it deleted, so keyed fanout
+    /// reads the row's keys from it and the superseded image is a second
+    /// copy of the row; no later write is built over a deleted row (a
+    /// restore supersedes the tombstone). A tombstone whose commit also
+    /// wrote the row (an update and a delete in one transaction, or an edit
+    /// merged over a delete) holds other cells than the version it
+    /// superseded, which keyed fanout still reads to find the subscriptions
+    /// the row leaves: that one stays, as for any write. Pending versions
+    /// stay, and a tombstone that is still pending (a replica's own delete)
+    /// keeps the settled image under it, which a rejection restores.
     pub(crate) async fn prune_deleted_history(
         &self,
         prune: bool,
@@ -10789,7 +10794,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
                  AND _clock BETWEEN 0 AND ?3 - 1 AND EXISTS (SELECT 1 FROM {current} \
                  WHERE id = ?1 AND _branch = ?2 AND _writer = X'' AND _clock BETWEEN 0 AND ?3 - 1 \
-                 AND (_state & {STATE_DELETED}) <> 0)",
+                 AND (_state & {STATE_DELETED}) <> 0 AND (_state & {STATE_NO_CONTENT}) <> 0)",
                 history = quote(&format!("{stored}__h")),
                 current = quote(stored),
             ),
@@ -13054,9 +13059,8 @@ struct Store<
     /// Rows of latest-only tables the current unit deleted: (stored table,
     /// row, branch key). Their history is pruned once the unit has passed
     /// its checks ([`Store::prune_unit_deletes`]), which read the versions
-    /// the deletes superseded; cleared when a unit starts or rolls back.
-    /// One left by a write that was undone names no accepted tombstone, so
-    /// pruning it later changes nothing.
+    /// the deletes superseded; cleared when a unit or a standalone write
+    /// starts, and when a unit rolls back.
     unit_deletes: RefCell<Vec<(String, RowUuid, Vec<u8>)>>,
     /// Each stored table's column positions, the codes authored-column
     /// bitmasks use (SPEC 4 §4.6), read on first use.

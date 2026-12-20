@@ -1231,3 +1231,168 @@ fn a_refused_latest_only_delete_brings_the_row_back() {
     assert_eq!(read(&server, "presence", None), [("a".into(), "1".into())]);
     assert_eq!(read(&alice, "presence", None), [("a".into(), "1".into())]);
 }
+
+/// Events of `stream` after a tick of `db`, folded into the row ids it
+/// holds.
+fn drain_ids(db: &Db, stream: &mut jazz::db::SubscriptionStream, ids: &mut BTreeSet<RowUuid>) {
+    block_on(db.tick()).unwrap();
+    while let Some(event) = stream.try_next_event() {
+        if let SubscriptionEvent::Delta {
+            reset,
+            added,
+            removed,
+            ..
+        } = event
+        {
+            if reset {
+                ids.clear();
+            }
+            ids.extend(added.iter().map(|r| r.row.row_uuid()));
+            for gone in removed {
+                ids.remove(&gone.row_uuid);
+            }
+        }
+    }
+}
+
+/// How the row leaves doc `a` before the subscription hears of it: moved
+/// to `b` and deleted in one transaction, or in two writes.
+#[derive(Clone, Copy, Debug)]
+enum MoveThenDelete {
+    OneTransaction,
+    TwoWrites,
+}
+
+/// On `db`, move row 1 of `table` to doc `b` and delete it, as `how` says.
+fn move_then_delete(db: &Db, table: &str, how: MoveThenDelete) {
+    match how {
+        MoveThenDelete::OneTransaction => {
+            let open = OpenTransactionId::new();
+            block_on(db.begin_mergeable(open)).unwrap();
+            block_on(
+                db.tx_ref(open)
+                    .update(table, row(1), cells("b", "2"), Default::default()),
+            )
+            .unwrap();
+            block_on(db.tx_ref(open).delete(table, row(1), Default::default())).unwrap();
+            block_on(db.commit_mergeable_handle(open)).unwrap();
+        }
+        MoveThenDelete::TwoWrites => {
+            update(db, table, row(1), "b", "2");
+            delete(db, table, row(1));
+        }
+    }
+}
+
+/// A backend on the authority watches the rows in doc `a`. Alice's row
+/// moves to `b` and is deleted before the subscription hears of either,
+/// in one transaction or in two writes: the row leaves the result, on the
+/// latest-only `presence` table as on the full-history `notes` table. A
+/// tombstone whose transaction also wrote the row holds other cells than
+/// the version it superseded, which keyed fanout reads to find the
+/// subscriptions the row leaves, so that version stays.
+///
+/// ```
+/// alice@server ──(a→b, delete)──► server ──► backend (doc = a): []
+/// ```
+#[test]
+fn a_row_moved_and_deleted_leaves_a_keyed_subscription_on_the_authority() {
+    for how in [MoveThenDelete::OneTransaction, MoveThenDelete::TwoWrites] {
+        for table in ["presence", "notes"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = authority_at(&dir.path().join("authority.sqlite"));
+            insert(&db, table, row(1), "a", "0");
+            update(&db, table, row(1), "a", "1");
+            let in_a = Query::from(table).filter(eq(col("doc"), lit(Value::String("a".into()))));
+            let mut stream =
+                block_on(db.subscribe(&db.prepare_query(&in_a).unwrap(), ReadOpts::default()))
+                    .unwrap();
+            let mut ids = BTreeSet::new();
+            drain_ids(&db, &mut stream, &mut ids);
+            assert_eq!(ids, BTreeSet::from([row(1)]));
+
+            move_then_delete(&db, table, how);
+            drain_ids(&db, &mut stream, &mut ids);
+
+            assert_eq!(read(&db, table, Some("a")), [], "{table}, {how:?}");
+            assert_eq!(
+                ids,
+                BTreeSet::new(),
+                "{table}, {how:?}: the row stays watched"
+            );
+        }
+    }
+}
+
+/// [`a_row_moved_and_deleted_leaves_a_keyed_subscription_on_the_authority`],
+/// with Bob watching doc `a` through the authority.
+///
+/// ```
+/// alice@server ──(a→b, delete)──► server ──► bob (doc = a): []
+/// ```
+#[test]
+fn a_row_moved_and_deleted_leaves_a_keyed_subscription_on_a_replica() {
+    for how in [MoveThenDelete::OneTransaction, MoveThenDelete::TwoWrites] {
+        for table in ["presence", "notes"] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = authority_at(&dir.path().join("server.sqlite"));
+            let bob = open_at(2, &dir.path().join("bob.sqlite"));
+            let _link = link(&bob, &server);
+            insert(&server, table, row(1), "a", "0");
+            update(&server, table, row(1), "a", "1");
+            let in_a = Query::from(table).filter(eq(col("doc"), lit(Value::String("a".into()))));
+            let mut stream =
+                block_on(bob.subscribe(&bob.prepare_query(&in_a).unwrap(), ReadOpts::default()))
+                    .unwrap();
+            let mut ids = BTreeSet::new();
+            pump(&server, &[&bob]);
+            drain_ids(&bob, &mut stream, &mut ids);
+            assert_eq!(ids, BTreeSet::from([row(1)]));
+
+            move_then_delete(&server, table, how);
+            pump(&server, &[&bob]);
+            drain_ids(&bob, &mut stream, &mut ids);
+
+            assert_eq!(read(&bob, table, Some("a")), [], "{table}, {how:?}");
+            assert_eq!(ids, BTreeSet::new(), "{table}, {how:?}: bob keeps the row");
+        }
+    }
+}
+
+/// Alice edits her presence row offline while the authority deletes it.
+/// Her edit lands after the delete as a merged edit (`INV-HIST-8`) and
+/// leaves the row deleted with her cells. That tombstone authored content,
+/// so the authority keeps the version it superseded, as for any write
+/// (`INV-HIST-26`); both nodes read the row as deleted.
+///
+/// ```
+/// alice (offline) ──a:2──┐
+/// server ──delete──► server ◄┘ merged: deleted, a:2
+/// ```
+#[test]
+fn an_edit_merged_over_an_accepted_delete_keeps_the_superseded_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_path = dir.path().join("server.sqlite");
+    let alice_path = dir.path().join("alice.sqlite");
+    let server = authority_at(&server_path);
+    let alice = open_at(1, &alice_path);
+    let _link = link(&alice, &server);
+    let all = Query::from("presence");
+    let _sub =
+        block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), with_deleted())).unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice]);
+    // Alice's upload waits in the link until the server ticks.
+    update(&alice, "presence", row(1), "a", "2");
+    block_on(alice.tick()).unwrap();
+    delete(&server, "presence", row(1));
+    pump(&server, &[&alice]);
+
+    for db in [&server, &alice] {
+        assert_eq!(read(db, "presence", None), []);
+    }
+    drop((_sub, _link, server, alice));
+    assert_eq!(history_rows(&server_path, "presence"), 1);
+    assert!(history_rows(&alice_path, "presence") <= 1);
+}
