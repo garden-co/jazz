@@ -1325,7 +1325,9 @@ fn a_row_moved_and_deleted_leaves_a_keyed_subscription_on_the_authority() {
 }
 
 /// [`a_row_moved_and_deleted_leaves_a_keyed_subscription_on_the_authority`],
-/// with Bob watching doc `a` through the authority.
+/// with Bob watching doc `a` through the authority. Bob's store keeps the
+/// latest-only row's history as the authority does: the version under a
+/// tombstone that also wrote the row, none under a plain delete.
 ///
 /// ```
 /// alice@server ──(a→b, delete)──► server ──► bob (doc = a): []
@@ -1335,8 +1337,10 @@ fn a_row_moved_and_deleted_leaves_a_keyed_subscription_on_a_replica() {
     for how in [MoveThenDelete::OneTransaction, MoveThenDelete::TwoWrites] {
         for table in ["presence", "notes"] {
             let dir = tempfile::tempdir().unwrap();
-            let server = authority_at(&dir.path().join("server.sqlite"));
-            let bob = open_at(2, &dir.path().join("bob.sqlite"));
+            let server_path = dir.path().join("server.sqlite");
+            let bob_path = dir.path().join("bob.sqlite");
+            let server = authority_at(&server_path);
+            let bob = open_at(2, &bob_path);
             let _link = link(&bob, &server);
             insert(&server, table, row(1), "a", "0");
             update(&server, table, row(1), "a", "1");
@@ -1355,15 +1359,26 @@ fn a_row_moved_and_deleted_leaves_a_keyed_subscription_on_a_replica() {
 
             assert_eq!(read(&bob, table, Some("a")), [], "{table}, {how:?}");
             assert_eq!(ids, BTreeSet::new(), "{table}, {how:?}: bob keeps the row");
+            drop((stream, _link, server, bob));
+            if table == "presence" {
+                let kept = match how {
+                    MoveThenDelete::OneTransaction => 1,
+                    MoveThenDelete::TwoWrites => 0,
+                };
+                assert_eq!(history_rows(&server_path, table), kept, "server, {how:?}");
+                assert_eq!(history_rows(&bob_path, table), kept, "bob, {how:?}");
+            }
         }
     }
 }
 
 /// Alice edits her presence row offline while the authority deletes it.
 /// Her edit lands after the delete as a merged edit (`INV-HIST-8`) and
-/// leaves the row deleted with her cells. That tombstone authored content,
-/// so the authority keeps the version it superseded, as for any write
-/// (`INV-HIST-26`); both nodes read the row as deleted.
+/// leaves the row deleted with her cells. That write is an edit, not a
+/// delete, so it keeps the version it superseded, as any write does
+/// (`INV-HIST-26`), and the prune that follows a plain delete never runs
+/// for it; both nodes read the row as deleted. A guard: nothing that
+/// prunes under a delete may reach an edit.
 ///
 /// ```
 /// alice (offline) ──a:2──┐
