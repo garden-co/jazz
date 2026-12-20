@@ -39,7 +39,7 @@ on:
         }
       previous_version:
         {
-          description: "Previous release for sizes and the upgrade diff (default: npm latest)",
+          description: "Previous release for sizes (default: npm latest)",
           required: false,
           type: string,
         }
@@ -81,7 +81,6 @@ jobs:
     outputs:
       rc_ref: ${{ steps.ref.outputs.rc_ref }}
       expect_sha: ${{ steps.ref.outputs.expect_sha }}
-      upgrade_changed: ${{ steps.diff.outputs.upgrade_changed }}
       previous: ${{ steps.prev.outputs.previous }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -114,21 +113,12 @@ jobs:
           echo "rc_ref=$expect" >> "$GITHUB_OUTPUT"
       - id: prev
         run: echo "previous=${{ inputs.previous_version }}" | sed "s/=$/=$(npm view jazz-tools dist-tags.latest)/" >> "$GITHUB_OUTPUT"
-      - id: diff
-        name: Did the upgrade codemod change since the previous release?
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          # The compare API lists at most 300 files: at the cap, or on any error, assume it changed (run the refusals).
-          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/v${{ steps.prev.outputs.previous }}...${{ steps.ref.outputs.rc_ref }}?per_page=100" -q '.files[].filename' 2>/dev/null) || files=
-          n=$(printf '%s\n' "$files" | grep -c . || true)
-          if [ -n "$files" ] && [ "$n" -lt 300 ] && ! printf '%s\n' "$files" | grep -q '^packages/jazz-tools/src/upgrade/'; then
-            echo "upgrade_changed=false" >> "$GITHUB_OUTPUT"; else echo "upgrade_changed=true" >> "$GITHUB_OUTPUT"; fi
-          echo "compared $n files since v${{ steps.prev.outputs.previous }}"
 
   checks:
     needs: inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    # rivet waits for release-artifacts' jazz-rivet release build when the RC started before it finished.
+    timeout-minutes: ${{ matrix.job == 'rivet' && 45 || 12 }}
     strategy:
       fail-fast: false
       matrix:
@@ -140,6 +130,7 @@ jobs:
             bed-t6,
             fixtures,
             t10,
+            rivet,
             sizes,
             t4-noregion,
             t9-ts,
@@ -193,7 +184,7 @@ jobs:
           {
             GH_TOKEN: "${{ github.token }}",
             AG_EXPECT_SHA: "${{ needs.inputs.outputs.expect_sha }}",
-            AG_NEED: "${{ matrix.job == 't10' && 'npm,server' || ((matrix.job == 't9-go' || matrix.job == 't9-kotlin') && 'npm,languages' || 'npm') }}",
+            AG_NEED: "${{ matrix.job == 't10' && 'npm,server' || (matrix.job == 'rivet' && 'npm,rivet' || ((matrix.job == 't9-go' || matrix.job == 't9-kotlin') && 'npm,languages' || 'npm')) }}",
           }
         run: |
           if [ -n "${{ inputs.artifacts_run_id }}" ]; then
@@ -274,46 +265,14 @@ jobs:
             include-hidden-files: true,
           }
 
-  refusals:
-    needs: inputs
-    if: needs.inputs.outputs.upgrade_changed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with: { sparse-checkout: "dev/adopter-gate\n.github/actions" }
-      - name: Fetch the RC files this job needs
-        env:
-          {
-            GH_TOKEN: "${{ github.token }}",
-            AG_EXPECT_SHA: "${{ needs.inputs.outputs.expect_sha }}",
-            AG_NEED: "npm",
-          }
-        run: |
-          if [ -n "${{ inputs.artifacts_run_id }}" ]; then
-            $AG/fetch-rc.sh --run "${{ inputs.artifacts_run_id }}" --npm-run "${{ inputs.rc_npm_run_id || inputs.artifacts_run_id }}"
-          else $AG/fetch-rc.sh "${{ inputs.rc_tag }}" "${{ inputs.language_run_id }}"; fi
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
-        with: { node-version-file: .nvmrc }
-      - name: pnpm (retried)
-        run: for i in 1 2 3; do npm install --global "pnpm@$PNPM_VERSION" > /dev/null && exit 0; sleep $((i * 5)); done; exit 1
-      - run: $AG/refusals.sh
-      - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          {
-            name: results-refusals,
-            path: dev/adopter-gate/.results,
-            retention-days: 14,
-            include-hidden-files: true,
-          }
-
   # One long-lived Vercel eval project, one core: never two runs at once, never cancelled midway. The missing-region
   # check is t4-noregion in `checks` (no secrets), off this critical path.
   t4:
     needs: inputs
     runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 15
+    # 15 min of checks plus a preview's teardown: up to 10 min for the removed deployment to stop answering, up to 10
+    # for the core to stay gone (it can be resumed for minutes after), about 1 for each wait's end and the Drive.
+    timeout-minutes: 36
     # Serialized only in production (the long-lived core). A preview has its own core (ci-<run id>; t4.sh FAILs a CI
     # preview without T4_TEARDOWN=1, which would share cli-previews) and a skip touches nothing, so those runs go side
     # by side: a test dispatch never queues a real RC's t4. (Environment vars such as T4_TEARDOWN are empty here:
@@ -367,6 +326,22 @@ jobs:
             $AG/fetch-rc.sh --run "${{ inputs.artifacts_run_id }}" --npm-run "${{ inputs.rc_npm_run_id || inputs.artifacts_run_id }}"
           else $AG/fetch-rc.sh "${{ inputs.rc_tag }}" "${{ inputs.language_run_id }}"; fi
       - run: $AG/t4.sh
+      - name: Check RC large values on Vercel Drive and private Blob
+        if: inputs.t4_mode != 'skip'
+        env:
+          T4_BLOB_READ_WRITE_TOKEN: ${{ secrets.T4_BLOB_READ_WRITE_TOKEN }}
+        run: |
+          result="$AG/.results/t4-storage.txt"
+          echo "FAIL t4-storage did not complete" > "$result"
+          app="$RUNNER_TEMP/t4-work/app"
+          smoke="$app/storage-smoke"
+          mkdir -p "$smoke"
+          cp "$AG/t4/scripts/live-storage.mjs" "$smoke/"
+          echo '{"private":true,"type":"module"}' > "$smoke/package.json"
+          npm install --prefix "$smoke" --no-audit --no-fund --ignore-scripts @vercel/blob@2.3.0
+          archive="$app/tgz/garden-co-jazz-napi-linux-x64-gnu-$(cat "$AG/.rc/VERSION").tgz"
+          (cd "$app" && node storage-smoke/live-storage.mjs "$archive")
+          echo "PASS t4-storage RC read back offloaded bytes from Vercel Drive and private Blob" > "$result"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -387,10 +362,11 @@ jobs:
           }
 
   verdict:
-    needs: [inputs, checks, t9-swift, refusals, t4]
+    needs: [inputs, checks, t9-swift, t4]
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    # Up to 45 min for the artifacts run to finish (its manifest comes last; RC 45312279311's was queued), then the verdict.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with: { sparse-checkout: dev/adopter-gate }
@@ -416,23 +392,27 @@ jobs:
             EXPECT: "${{ needs.inputs.outputs.expect_sha }}",
           }
         run: |
-          mkdir -p results/provenance; out=results/provenance/provenance.txt; m="$RUNNER_TEMP/release-manifest"; end=$(( $(date +%s) + 240 ))
-          until timeout 60 gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n release-manifest -D "$m" 2>/dev/null; do
-            if [ "$(gh run view "$RUN" -R "$GITHUB_REPOSITORY" --json status --jq .status)" = completed ] || [ "$(date +%s)" -ge $end ]; then
-              timeout 60 gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n release-manifest -D "$m" 2>/dev/null && break
-              echo "FAIL provenance: run $RUN has no release-manifest (finished without one, or not within 4 min)" > "$out"; exit 0
-            fi
-            sleep 15
+          mkdir -p results/provenance; out=results/provenance/provenance.txt; m="$RUNNER_TEMP/release-manifest"
+          # Wait for the artifacts run to finish (up to 45 min, polled every 30 s): its manifest is uploaded last, and
+          # a queued run can finish long after this gate (RC 45312279311). Then it must have succeeded, and have one.
+          end=$(( $(date +%s) + 45 * 60 ))
+          until [ "$(gh run view "$RUN" -R "$GITHUB_REPOSITORY" --json status --jq .status 2>/dev/null)" = completed ]; do
+            [ "$(date +%s)" -ge $end ] && { echo "FAIL provenance: artifacts run $RUN hasn't finished after 45 min, so its release-manifest can't be checked" > "$out"; cat "$out"; exit 0; }
+            sleep 30
           done
+          conclusion=$(gh run view "$RUN" -R "$GITHUB_REPOSITORY" --json conclusion --jq .conclusion)
+          [ "$conclusion" = success ] || { echo "FAIL provenance: artifacts run $RUN ended $conclusion" > "$out"; cat "$out"; exit 0; }
+          for i in 1 2 3; do timeout 60 gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n release-manifest -D "$m" 2>/dev/null && break; rm -rf "$m"; sleep $((i * 10)); done
+          [ -f "$m/manifest.json" ] || { echo "FAIL provenance: artifacts run $RUN succeeded without a downloadable release-manifest" > "$out"; cat "$out"; exit 0; }
           sha=$(node -p 'require(process.argv[1]).sha' "$m/manifest.json")
           if [ -n "$EXPECT" ] && [ "$sha" = "$EXPECT" ]; then echo "PASS provenance: run $RUN's release manifest names $EXPECT" > "$out"
           else echo "FAIL provenance: run $RUN's release manifest is for $sha, not '${EXPECT}'" > "$out"; fi
           cat "$out"
       - name: Verdict
         run: |
-          expected=bed-t1,bed-t3,bed-t5,bed-t6,fixtures,t10,sizes,t4-noregion,t9-ts,t9-rust,t9-go,t9-kotlin,t9-swift,t4
+          expected=bed-t1,bed-t3,bed-t5,bed-t6,fixtures,t10,rivet,sizes,t4-noregion,t9-ts,t9-rust,t9-go,t9-kotlin,t9-swift,t4
+          [ "${{ inputs.t4_mode }}" = skip ] || expected=$expected,t4-storage
           [ -n "${{ inputs.artifacts_run_id }}" ] && expected=$expected,provenance
-          [ "${{ needs.inputs.outputs.upgrade_changed }}" = true ] && expected=$expected,refusals
           node $AG/verdict.mjs results "$expected"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -41,13 +41,20 @@ function activeNapiManifest(root) {
   );
 }
 
-async function wasmFingerprint(root) {
-  const pkg = join(root, "crates/jazz-wasm/pkg");
-  const bindings = await import(pathToFileURL(join(pkg, "jazz_wasm.js")).href);
-  bindings.initSync({ module: readFileSync(join(pkg, "jazz_wasm_bg.wasm")) });
+// The two browser builds: with end-to-end encryption, and the plain one without.
+const wasmPackages = {
+  wasm: { label: "WASM", dir: "crates/jazz-wasm/pkg", name: "jazz_wasm" },
+  "wasm-plain": { label: "plain WASM", dir: "crates/jazz-wasm/plain/pkg", name: "jazz_wasm_plain" },
+};
+
+async function wasmFingerprint(root, kind = "wasm") {
+  const { label, dir, name } = wasmPackages[kind];
+  const pkg = join(root, dir);
+  const bindings = await import(pathToFileURL(join(pkg, `${name}.js`)).href);
+  bindings.initSync({ module: readFileSync(join(pkg, `${name}_bg.wasm`)) });
   const actual = bindings.nativeArtifactFingerprint();
   if (!/^[a-f0-9]{64}$/.test(actual))
-    throw new Error("WASM module lacks a native artifact fingerprint");
+    throw new Error(`${label} module lacks a native artifact fingerprint`);
   return actual;
 }
 function napiFingerprints(root) {
@@ -69,6 +76,10 @@ export async function verifyPackageArtifacts(
       join(root, "crates/jazz-wasm/pkg/.jazz-artifact-manifest.json"),
       "wasm",
     ),
+    "wasm-plain": manifestFingerprint(
+      join(root, "crates/jazz-wasm/plain/pkg/.jazz-artifact-manifest.json"),
+      "wasm-plain",
+    ),
     napi: manifestFingerprint(activeNapiManifest(root), "napi"),
   };
   const compiled = {
@@ -76,22 +87,29 @@ export async function verifyPackageArtifacts(
       join(root, "packages/jazz-tools/dist/runtime/native-artifact-fingerprint-wasm.js"),
       "EXPECTED_WASM_ARTIFACT_FINGERPRINT",
     ),
+    "wasm-plain": compiledFingerprint(
+      join(root, "packages/jazz-tools/dist/runtime/native-artifact-fingerprint-wasm.js"),
+      "EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT",
+    ),
     napi: compiledFingerprint(
       join(root, "packages/jazz-tools/dist/runtime/native-artifact-fingerprint-napi.js"),
       "EXPECTED_NAPI_ARTIFACT_FINGERPRINT",
     ),
   };
-  for (const kind of ["wasm", "napi"]) {
+  const labels = { wasm: "WASM", "wasm-plain": "plain WASM", napi: "NAPI" };
+  for (const kind of ["wasm", "wasm-plain", "napi"]) {
     if (compiled[kind] !== expected[kind])
       throw new Error(
-        `${kind.toUpperCase()} package hand-off mismatch: jazz-tools expects ${compiled[kind]}, native artifact is ${expected[kind]}. Re-stage native fingerprints and rebuild jazz-tools.`,
+        `${labels[kind]} package hand-off mismatch: jazz-tools expects ${compiled[kind]}, native artifact is ${expected[kind]}. Re-stage native fingerprints and rebuild jazz-tools.`,
       );
   }
-  const actualWasm = await loadWasmFingerprint(root);
-  if (actualWasm !== expected.wasm)
-    throw new Error(
-      `WASM package hand-off mismatch: manifest expects ${expected.wasm}, module returns ${actualWasm}.`,
-    );
+  for (const kind of ["wasm", "wasm-plain"]) {
+    const actual = await loadWasmFingerprint(root, kind);
+    if (actual !== expected[kind])
+      throw new Error(
+        `${labels[kind]} package hand-off mismatch: manifest expects ${expected[kind]}, module returns ${actual}.`,
+      );
+  }
   const napi = await loadNapiFingerprints(root);
   if (
     napi.actual !== expected.napi ||

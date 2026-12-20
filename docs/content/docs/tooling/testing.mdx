@@ -155,7 +155,7 @@ The returned `PolicyTestApp` provides:
 - `testApp.shutdown()`&hairsp;—&hairsp;stop the local client and server
 
 `as()` acts for any user, whether or not they have a Jazz account yet. Your real backend is
-stricter: `jazz.forReqUser` throws `NoJazzAccountError` for a user who has no account until they
+stricter: `jazz.sessionFor` returns `null` for a user without an account until they
 sign in from a Jazz client or you call `jazz.createAccountFor(userId)` (see
 [Users without an account](/docs/setup/deployment/own-server#users-without-an-account)). Test
 that path through `startTestJazz` below.
@@ -213,7 +213,7 @@ const testJazz: TestJazz = await startTestJazz({ app, permissions });
   token: `testJazz.bearer(userId, claims)` returns one your permissions see as that user. Pass it
   as `bearer: () => token` on `createJazzClient`, with `serverUrl: testJazz.url`, and call
   `refresh()`, as below. There, the `serverUrl` from `testJazz.as()` doesn't sign anyone in:
-  `refresh()` throws "loginWithBackend and linkWithBackend need a browser".
+  `refresh()` throws "refresh() and linkDeviceAccount() need a browser".
 - **Signed-in users in a real browser** (Vitest browser mode, Playwright) call
   `await testJazz.as(userId, claims)` instead and point the client at its `serverUrl`: each user
   gets their own origin, which stands in for their session cookie. `bearer` is refused wherever
@@ -222,8 +222,10 @@ const testJazz: TestJazz = await startTestJazz({ app, permissions });
 - **React Native logic** runs in plain Node the same way (see
   [React Native](/docs/setup/react-native#testing-without-a-device)), not under the React Native
   Jest preset, where `bearer` on `createJazzClient` from `jazz-tools/client` is refused.
-- `testJazz.jazz` is the app's `Jazz` handle, for `forReqUser`, `db` and the rest of your backend
-  code.
+- `testJazz.jazz` is the app's `Jazz` handle, for `sessionFor` and the rest of your backend code.
+  Open your backend's client of it with
+  `testJazz.jazz.createClient()`, and
+  close it before `testJazz.stop()`.
 - `await testJazz.stop()` stops everything it started.
 
 ```typescript
@@ -253,6 +255,9 @@ Close every client before `testJazz.stop()`: a client left open keeps the test p
 
 To share one core between suites, start it yourself with `startLocalJazzServer` and pass it as
 `startTestJazz({ core, app, permissions })`, or tune the core it starts with `coreOptions`.
+
+Test cores accept Ed25519 sign-in (`deviceAccounts.classicalKeys: "accept"`) unless you pass
+`jazz: { deviceAccounts: { classicalKeys } }`, for example `"refuse"` to test a new app's default.
 
 ### Testing sign-in
 
@@ -293,9 +298,11 @@ it("signs in the user authenticate names", async () => {
     claims: { role: "admin" },
   });
 
-  const asAlice = await jazz.forReqUser(
+  const session = await jazz.sessionFor(
     new Request("http://app/", { headers: { "x-test-user": "alice" } }),
   );
+  const client = await jazz.createClient();
+  const asAlice = await client.forUser(session!);
   await asAlice.insert(app.todos, { title: "Buy milk", done: false }).wait({ tier: "local" });
 });
 ```

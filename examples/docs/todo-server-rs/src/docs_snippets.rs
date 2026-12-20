@@ -92,6 +92,37 @@ pub async fn read_todos_sorted_by_title(jazz: &Jazz) -> jazz_app::Result<Vec<Tod
 }
 // #endregion reading-sorting-rust
 
+// #region reading-edit-metadata-magic-columns-rust
+pub async fn read_todo_edit_metadata(
+    jazz: &Jazz,
+    author: jazz_app::AccountId,
+    updated_since: Timestamp,
+) -> jazz_app::Result<Vec<jazz_app::WithMetadata<Todo>>> {
+    let todos = jazz
+        .all(
+            todos::query()
+                .filter(jazz_app::created_by().eq(author))
+                .filter(jazz_app::updated_at().gt(updated_since))
+                .with_metadata(),
+        )
+        .await?;
+    for todo in &todos {
+        // The row's columns read through: `todo.title`.
+        let jazz_app::Metadata {
+            created_by,
+            created_at,
+            updated_by,
+            updated_at,
+        } = &todo.metadata;
+        println!(
+            "{}: created by {} at {created_at:?}, updated by {} at {updated_at:?}",
+            todo.title, created_by.account.0, updated_by.account.0
+        );
+    }
+    Ok(todos)
+}
+// #endregion reading-edit-metadata-magic-columns-rust
+
 // #region reading-pagination-rust
 pub async fn read_todo_page(
     jazz: &Jazz,

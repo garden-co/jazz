@@ -332,3 +332,49 @@ it("names pending upload rows, keeps a core error to its call, and goes unknown 
   expect(db.pendingUploadRows("todos")).toBeNull();
   expect(execute).toHaveBeenCalledTimes(4);
 });
+
+it("sends a branch-view partial-value update, and refuses it explicitly on an older native build", () => {
+  const encoded: unknown[] = [];
+  let older = false;
+  const db = new NativeForegroundDb(
+    {
+      execute: (command: Uint8Array) => {
+        if (older)
+          throw Object.assign(new Error("Jazz native foreground runtime failed during execute"), {
+            code: "invalid_command",
+          });
+        return command;
+      },
+      tick: vi.fn(),
+      close: () => true,
+    },
+    {
+      encodeNativeForegroundCommand: (command: unknown) => {
+        encoded.push(command);
+        return Uint8Array.of(47);
+      },
+      decodeNativeForegroundResponse: () => ({
+        type: "transactionCommitted",
+        txId: new Uint8Array(16).fill(1),
+      }),
+    } as never,
+  );
+  const rowId = new Uint8Array(16).fill(0x11);
+  const head = { values: { branch: [1] } };
+  db.updateLargeValuesWithOptions("docs", rowId, Uint8Array.of(9), [], { head, updatedAtMs: 7 });
+  expect(encoded).toEqual([
+    {
+      type: "updateLargeValuesWithOptions",
+      table: "docs",
+      rowId,
+      patch: Uint8Array.of(9),
+      descriptorsJson: "[]",
+      optionsJson: JSON.stringify({ head, updatedAtMs: 7 }),
+    },
+  ]);
+
+  older = true;
+  expect(() =>
+    db.updateLargeValuesWithOptions("docs", rowId, Uint8Array.of(9), [], { head }),
+  ).toThrow(/in branch views are not supported by this native build yet/);
+});

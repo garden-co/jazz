@@ -2,6 +2,7 @@ packages:
   - docs
   - packages/*
   - crates/jazz-rn
+  - crates/jazz-nitro-ui
   - crates/jazz-rn/npm/*
   - examples/*
   - examples/*/apps/*
@@ -31,6 +32,9 @@ packages:
   - "!examples/big-label/apps/next-neon"
   - examples/docs/*
   - "!examples/docs/todo-client-localfirst-expo"
+  # A NitroUI app, installed on its own: NitroUI's toolchain (React 19.3, its
+  # Vite-based bundler) would otherwise move shared peers across the workspace.
+  - "!examples/todo-client-localfirst-nitro-ui"
   - dev/stress-tests/*
   - "!dev/stress-tests/stress-test-expo"
   - dev/local-telemetry/web
@@ -47,7 +51,6 @@ catalogs:
   default:
     "@sveltejs/vite-plugin-svelte": 7.3.1
     "@types/node": "^22.0.0"
-    "@vitest/browser": 5.1.0
     "@vitest/browser-playwright": 5.1.0
     "@vitejs/plugin-react": 6.3.0
     "@vitejs/plugin-vue": 6.0.11
@@ -75,7 +78,12 @@ allowBuilds:
   workerd: true
 
 overrides:
-  "libsodium-wrappers@0.8.3>libsodium": 0.8.3
+  # jazz-tools' Durable Object tests force evictions through Miniflare. The
+  # workerd that Miniflare 4.20260730.0 pins sometimes keeps a reference to an
+  # object with open hibernatable WebSockets, so the eviction times out after
+  # 30 s ("it still has active references") although the object is idle; newer
+  # workerd releases it. Drop this once a Miniflare release pins a newer workerd.
+  "miniflare@4.20260730.0>workerd": 1.20261129.1
   react: 19.2.4
   react-dom: 19.2.4
 

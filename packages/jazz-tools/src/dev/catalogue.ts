@@ -5,17 +5,16 @@
  * bindings ship, and the compiled permissions. This only sends it, leaving
  * out the versions and migrations the server already stores.
  */
+import { SYSTEM_PREFIX } from "../encryption/table-names.js";
 import type { SchemaSourceInput } from "../schema-source.js";
 import {
   publishDeployment,
   type DeploymentBody,
   type DeploymentResponse,
 } from "./catalogue-api.js";
-import { shortSchemaHash } from "./schema-utils.js";
 import { fetchMigrationGraph } from "./migration-graph.js";
 import { isPermissionsFile, loadBackendAppFor, type PermissionsFile } from "./codegen-napi.js";
 
-export { shortSchemaHash };
 export type { SchemaSourceInput };
 
 export interface CatalogueServerOptions {
@@ -59,7 +58,9 @@ export interface LoadedDeployment {
  * browser test publishes what a Node command loaded.
  */
 export async function publishLoadedDeployment(
-  options: CatalogueServerOptions & { allowDroppingHistory?: boolean },
+  options: CatalogueServerOptions & {
+    allowDroppingHistory?: boolean;
+  },
   loaded: LoadedDeployment,
 ): Promise<DeployResult> {
   const deployment = loaded.deployment as DeploymentBody;
@@ -104,6 +105,8 @@ export function permissionCoverageWarnings(deployment: DeploymentBody): string[]
   >;
   return Object.keys(tables)
     .filter((table) => {
+      // Jazz's system tables get their policies from the encryption declarations.
+      if (table.startsWith(SYSTEM_PREFIX)) return false;
       const operations = Object.values(permissions[table] ?? {});
       return !operations.some((policy) => policy?.using != null || policy?.with_check != null);
     })
@@ -134,6 +137,3 @@ export async function deploy(options: DeployOptions): Promise<DeployResult> {
     await loadBackendAppFor(options.app, options.permissions),
   );
 }
-
-/** {@link deploy}, by the name `createJazz` and the test servers use. */
-export const deployApp = deploy;

@@ -61,7 +61,7 @@ const VITE_PREBUNDLED_MODULE_PATH =
 const VITE_WORKER_ENTRY_QUERY = "worker_file&type=module";
 
 /** The package export the Vite dev server resolves to the broker worker entry. */
-export const BROKER_WORKER_EXPORT = "jazz-tools/_worker/broker";
+const BROKER_WORKER_EXPORT = "jazz-tools/_worker/broker";
 
 /**
  * Where the Vite dev server serves the broker worker when Jazz runs from its
@@ -113,7 +113,7 @@ export function resolveBrowserWorkerRuntimeSources(
 
   if (
     (runtimeSources.baseUrl ||
-      (runtimeSources.wasmUrl && !isBundledWasmUrl(runtimeSources.wasmUrl)) ||
+      (runtimeSources.wasmUrl && !isBundledWasmUrl(runtimeSources)) ||
       runtimeSources.brokerWorkerUrl) &&
     !runtimeSources.wasmVersion
   ) {
@@ -145,12 +145,12 @@ export function resolveBrowserWorkerRuntimeSources(
 function withBundledWasmUrl(
   runtimeSources: RuntimeSourcesConfig | undefined,
 ): RuntimeSourcesConfig | undefined {
-  const wasmUrl = bundledWasmUrl();
+  const wasmUrl = bundledWasmUrl(runtimeSources?.wasmVariant ?? "full");
   return wasmUrl ? { ...runtimeSources, wasmUrl } : runtimeSources;
 }
 
-function isBundledWasmUrl(wasmUrl: string): boolean {
-  return wasmUrl === bundledWasmUrl();
+function isBundledWasmUrl(runtimeSources: RuntimeSourcesConfig): boolean {
+  return runtimeSources.wasmUrl === bundledWasmUrl(runtimeSources.wasmVariant ?? "full");
 }
 
 /**
@@ -169,6 +169,9 @@ export function createBrowserWorkerAssetScope(runtimeSources?: RuntimeSourcesCon
     protocolVersion: SHARED_RUNTIME_PROTOCOL_VERSION,
     workerUrl: resolveBrowserWorkerUrl(resolvedSources),
     wasmAsset: workerWasmAssetIdentity(resolvedSources),
+    // The plain build (no end-to-end encryption) gets realms of its own: a
+    // realm loads one build for life. Full-build realms keep their names.
+    ...(resolvedSources?.wasmVariant === "plain" ? { wasmVariant: "plain" } : {}),
   });
 }
 

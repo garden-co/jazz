@@ -48,6 +48,11 @@ pub struct Config {
     /// host other than this machine (a dev server on the LAN). Off: they
     /// go over `https://`, or to `localhost`.
     pub allow_insecure_http: bool,
+    /// Where an end user's device keeps its encryption keys, for an app that
+    /// declares end-to-end encryption: its private store (the app supplies
+    /// one; none ships). A backend takes none: it holds no keys.
+    #[cfg(feature = "e2ee-client")]
+    pub encryption: Option<crate::EncryptionConfig>,
 }
 
 impl Config {
@@ -60,6 +65,8 @@ impl Config {
             backend: None,
             user: None,
             allow_insecure_http: false,
+            #[cfg(feature = "e2ee-client")]
+            encryption: None,
         }
     }
 
@@ -99,6 +106,14 @@ impl Config {
         self.user(Auth::Credential(bearer))
     }
 
+    /// The private store of an end user's device, for an app that declares
+    /// end-to-end encryption (see [`crate::EncryptionConfig`]).
+    #[cfg(feature = "e2ee-client")]
+    pub fn encryption(mut self, encryption: crate::EncryptionConfig) -> Self {
+        self.encryption = Some(encryption);
+        self
+    }
+
     /// See [`Config::allow_insecure_http`].
     pub fn allow_insecure_http(mut self) -> Self {
         self.allow_insecure_http = true;
@@ -130,7 +145,13 @@ impl Config {
 pub enum Storage {
     /// In memory, for the life of the process.
     Memory,
-    /// `jazz.sqlite` in this directory.
+    /// `jazz.sqlite` in this directory, for an app with no user, the app's
+    /// backend or a trusted backend client. An end user, or a scoped
+    /// backend client, keeps theirs in `<dir>/<account id>/`, so each user of
+    /// one directory has a store of their own. An app with no user refuses
+    /// a store at the directory itself that a signed-in user wrote (an
+    /// earlier version kept users' stores there): open it as that user, or
+    /// delete it.
     Dir(PathBuf),
 }
 

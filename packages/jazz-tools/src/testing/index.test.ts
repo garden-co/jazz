@@ -316,8 +316,13 @@ describe("deploy", () => {
       });
       expect(response.status).toBe(200);
 
-      const body = (await response.json()) as { hashes?: string[] };
-      expect(body.hashes?.length).toBeGreaterThan(0);
+      const body = (await response.json()) as {
+        hashes?: unknown;
+        schemas: Array<{ hash: string; publishedAt: number | null }>;
+      };
+      expect(body.hashes).toBeUndefined();
+      expect(body.schemas.length).toBeGreaterThan(0);
+      expect(body.schemas.map((schema) => schema.hash)).toContain(result.schema.hash);
     } finally {
       await stopTrackedLocalJazzServer(server);
     }
@@ -1033,12 +1038,17 @@ describe("startLocalJazzServer with an app that ships a migration", () => {
     });
     try {
       await jazz.ready();
-      const note = await jazz.db
-        .insert(app.notes, { title: "first", body: "hello" })
-        .wait({ tier: "global" });
-      await expect(jazz.db.all(app.notes, { tier: "remote" })).resolves.toEqual([
-        expect.objectContaining({ id: note.id, title: "first", body: "hello" }),
-      ]);
+      const client = await jazz.createClient();
+      try {
+        const note = await client.db
+          .insert(app.notes, { title: "first", body: "hello" })
+          .wait({ tier: "global" });
+        await expect(client.db.all(app.notes, { tier: "remote" })).resolves.toEqual([
+          expect.objectContaining({ id: note.id, title: "first", body: "hello" }),
+        ]);
+      } finally {
+        await client.close();
+      }
     } finally {
       await jazz.close();
       await server.stop();

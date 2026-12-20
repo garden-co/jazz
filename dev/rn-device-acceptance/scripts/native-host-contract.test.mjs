@@ -18,8 +18,8 @@ const prose = (text) => text.replace(/[`*]/g, "").replace(/\s+/g, " ").trim();
 function assertCurrentRnBoundary(packageReadme, installGuide, spec) {
   assert.match(
     packageReadme,
-    /supported React Native alpha/,
-    "the package must describe the supported alpha client",
+    /supported React Native client/,
+    "the package must describe the supported client",
   );
   assert.match(
     packageReadme,
@@ -33,8 +33,8 @@ function assertCurrentRnBoundary(packageReadme, installGuide, spec) {
   );
   assert.match(
     installGuide,
-    /supported as an alpha.*jazz-tools\/react-native.*jazz-rn.*matching development or release build.*Expo Go is unsupported/i,
-    "the public install guide must retain the alpha native-build boundary",
+    /supported in the beta.*jazz-tools\/react-native.*jazz-rn.*matching development or release build.*Expo Go is unsupported/i,
+    "the public install guide must retain the native-build boundary",
   );
   assert.match(
     spec,
@@ -757,7 +757,10 @@ test("foreground wake lifecycle clears native callbacks before close or runtime 
     foregroundRuntime,
     /jazz_native_relay_host_lease_set_foreground_wake_callback\([\s\S]*nullptr, nullptr\)/,
   );
-  assert.match(foregroundRuntime, /if \(!active_ \|\| !pending_\) return;/);
+  assert.match(
+    foregroundRuntime,
+    /if \(!active_ \|\| \(!pending_ && !pendingEncryptionState_\)\) return;/,
+  );
   assert.match(foregroundRuntime, /if \(kind == kWakeCancelled\) \{[\s\S]*active_ = false;/);
   assert.match(foregroundRuntime, /catch \(\.\.\.\) \{[\s\S]*scheduled_ = false;/);
   // Native handle close/revoke reaches the same clear-before-free operation;
@@ -771,8 +774,9 @@ test("post-commit wake tracing is private, default-off, and enabled only for B",
     path.resolve(root, "../../crates/jazz-rn/native/foreground-runtime.cpp"),
     "utf8",
   );
+  // The foreground factory adapter is the host-neutral half of the relay.
   const relayAdapter = fs.readFileSync(
-    path.resolve(root, "../../crates/jazz-rn/src/relay.ts"),
+    path.resolve(root, "../../crates/jazz-rn/src/foreground-host.ts"),
     "utf8",
   );
   const receipt = read("src/foreground-byte-abi.ts");
@@ -806,7 +810,7 @@ test("Expo config plugin describes the real iOS receipt boundary without claimin
   assert.doesNotMatch(plugin, /this workflow is source-only/);
 });
 
-test("RN packaging and public docs describe the proven alpha boundary semantically", () => {
+test("RN packaging and public docs describe the proven RN boundary semantically", () => {
   const packageReadme = prose(
     fs.readFileSync(path.resolve(root, "../../crates/jazz-rn/README.md"), "utf8"),
   );
@@ -888,8 +892,15 @@ test("protocol receipt builds its workspace API prerequisites from clean outputs
 });
 
 test("the React Native public entrypoint cannot reach the browser WASM loader", () => {
-  const runtimeSource = fs.readFileSync(
+  // React Native's runtime source is a thin wrapper over the runtime source it
+  // shares with other native hosts (NitroUI): both must stay free of the
+  // browser runtime, and the shared one carries the memory refusal.
+  const wrapperSource = fs.readFileSync(
     path.resolve(root, "../../packages/jazz-tools/src/react-native/runtime-source.ts"),
+    "utf8",
+  );
+  const runtimeSource = fs.readFileSync(
+    path.resolve(root, "../../packages/jazz-tools/src/native-host/runtime-source.ts"),
     "utf8",
   );
   const browserRuntimeLoader = fs.readFileSync(
@@ -908,6 +919,10 @@ test("the React Native public entrypoint cannot reach the browser WASM loader", 
     assert.match(source, /REACT_NATIVE_MEMORY_RUNTIME_UNSUPPORTED_ERROR/);
   };
   assertNoBrowserRuntime(runtimeSource);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*DefaultRuntimeSource/m);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*wasm-loader/m);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*jazz-wasm/m);
+  assert.match(wrapperSource, /from "\.\.\/native-host\/runtime-source\.js"/);
   assert.match(browserRuntimeLoader, /wasm-loader/);
 
   // Plant the historical fallback. The receipt must fail rather than relying
@@ -973,12 +988,8 @@ test("the emitted React Native graph cannot reach browser WASM through barrel ex
   // Plant the former `../index.js` re-export. This follows the emitted barrel
   // graph, unlike a direct source-import scan, and must discover its WASM
   // loader through runtime/index.
-  const oldBarrel = fs.readFileSync(entry, "utf8");
-  assert.ok(
-    oldBarrel.includes("../removed-schema-api.js"),
-    "the RN entry re-exports the removed-API stubs",
-  );
-  const planted = new Map([[entry, oldBarrel.replace("../removed-schema-api.js", "../index.js")]]);
+  const barrel = fs.readFileSync(entry, "utf8");
+  const planted = new Map([[entry, `${barrel}\nexport * from "../index.js";\n`]]);
   assert.throws(
     () => assertEmittedRnGraphHasNoBrowserWasm(emittedRelativeModuleGraph(entry, planted)),
     /browser\/Node runtime loading|browser WASM package/,
@@ -1161,42 +1172,31 @@ test("device acceptance is a registered, narrowly scoped pnpm workspace package"
 
   assert.match(workspace, /^  - dev\/rn-device-acceptance$/m);
   assert.match(lockfile, /^  dev\/rn-device-acceptance:/m);
-  // Registering the app gives CI its declared Expo dependencies. Explicit
-  // package-task overrides prevent the root generic build/test rules from
-  // inheriting their `^build` closure; device work remains reachable only
-  // through the app's explicit `verify`/`device:*` scripts in its workflow.
+  // Registration installs Expo dependencies. Ordinary workspace builds and
+  // tests must leave device work to the explicit verify and device scripts.
   assert.doesNotMatch(rootPackage, /rn-device-acceptance/);
-  const turboConfig = JSON.parse(turbo);
-  for (const task of ["rn-device-acceptance#test", "rn-device-acceptance#build"]) {
-    assert.deepEqual(turboConfig.tasks[task]?.dependsOn, [], `${task} must not inherit ^build`);
-  }
-
-  for (const task of ["test", "build"]) {
-    // `build` has unrelated repository-wide documentation configuration, so
-    // resolve that package's generic build task directly. Root `test` remains
-    // intentionally unfiltered: it is the everyday command this registration
-    // must keep cheap.
-    const args = ["exec", "turbo", "run", task, "--dry-run=json"];
-    if (task === "build") args.push("--filter=rn-device-acceptance");
-    const graph = JSON.parse(
-      execFileSync("pnpm", args, {
-        cwd: path.resolve(root, "../.."),
-        encoding: "utf8",
-      }),
-    );
-    const acceptanceTask = graph.tasks.find(
-      (candidate) => candidate.taskId === `rn-device-acceptance#${task}`,
-    );
-    assert.ok(
-      acceptanceTask,
-      `root Turbo graph must resolve the registered acceptance ${task} task`,
-    );
-    assert.deepEqual(
-      acceptanceTask.dependencies,
-      [],
-      `root Turbo ${task} must not schedule Jazz builds through rn-device-acceptance`,
-    );
-  }
+  assert.deepEqual(JSON.parse(turbo).tasks["rn-device-acceptance#build"].dependsOn, []);
+  const cwd = path.resolve(root, "../..");
+  const buildGraph = JSON.parse(
+    execFileSync(
+      "pnpm",
+      ["exec", "turbo", "run", "build", "--filter=rn-device-acceptance", "--dry-run=json"],
+      { cwd, encoding: "utf8" },
+    ),
+  );
+  assert.deepEqual(
+    buildGraph.tasks.find((task) => task.taskId === "rn-device-acceptance#build")?.dependencies,
+    [],
+  );
+  const args = JSON.parse(rootPackage).scripts.test.split(" ");
+  args.splice(args.indexOf("run") + 1, 0, "--dry-run", "--json");
+  const { plan } = JSON.parse(execFileSync("pnpm", ["exec", ...args], { cwd, encoding: "utf8" }));
+  assert.ok(Object.keys(plan).length > 0);
+  assert.ok(
+    Object.values(plan).every(
+      (task) => task.name === "test" && task.package !== "dev/rn-device-acceptance",
+    ),
+  );
 });
 
 test("Android bootstrap rejects corrupt pinned archives before extraction", () => {

@@ -13,7 +13,7 @@ pub fn simple_test() {
     throw_events();
 }
 
-pub fn throw_events() {
+fn throw_events() {
     event!(Level::INFO, "Foobar");
     event!(Level::WARN, "Warn log");
     let span = span!(Level::INFO, "Test span");

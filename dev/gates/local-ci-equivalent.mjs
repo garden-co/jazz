@@ -13,9 +13,10 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -43,6 +44,7 @@ export const ciPartitionJobs = Object.freeze({
   "rust-differential": "test-storage-compat",
   "storage-compat": "test-storage-compat",
   "durable-object-limits": "test-durable-object-limits",
+  "wasm-durable-object": "test-wasm-durable-object",
   // One test-ts matrix job per TypeScript shard (see typescriptPartitions).
   "typescript-tools-node-1": "test-ts",
   "typescript-tools-node-2": "test-ts",
@@ -60,6 +62,10 @@ export const ciPartitionJobs = Object.freeze({
   "go-ts-backend": "test-go-ts-backend",
   kotlin: "test-kotlin",
   "kotlin-android": "test-kotlin-android",
+  "kotlin-android-emulator": "test-kotlin-android-emulator",
+  "text-merge-changes": "text-merge-changes",
+  "text-merge-corpus-macos": "test-text-merge-corpus-macos",
+  "text-merge-corpus-windows": "test-text-merge-corpus-windows",
   "warm-native-builds": "warm-native-builds",
 });
 
@@ -72,6 +78,18 @@ export const RUSTDOC_PACKAGES = Object.freeze([
   "jazz-core",
   "jazz-server",
 ]);
+
+// Where the workspace Rust tests' read worker pools tally the pooled
+// answers shadow mode checked, one count per line (summed into the log).
+export const SHADOW_TALLY = join(tmpdir(), `jazz-read-workers-shadow-${process.pid}.tally`);
+
+/** The checks a shadow-mode run tallied in `path`: the sum of its lines. */
+export function shadowChecks(path) {
+  if (!existsSync(path)) return 0;
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .reduce((sum, line) => sum + (Number.parseInt(line, 10) || 0), 0);
+}
 
 const command = (label, executable, args, options = {}) =>
   Object.freeze({ label, executable, args: Object.freeze(args), ...options });
@@ -225,6 +243,28 @@ export const ciPartitionGroups = Object.freeze({
  * Keep the labels stable: contracts use them to prove a selected failure stops
  * the partition before an unrelated later command can hide it.
  */
+/** jazz-text and its frozen conformance corpus, natively on this platform. */
+const textMergeCorpus = Object.freeze([
+  command("jazz-text and its conformance corpus", "cargo", [
+    "test",
+    "--release",
+    "-p",
+    "jazz-text",
+    "-p",
+    "jazz-text-conformance",
+  ]),
+  command("the text merge corpus is frozen", "cargo", [
+    "run",
+    "--release",
+    "-p",
+    "jazz-text-conformance",
+    "--bin",
+    "text-merge-corpus",
+    "--",
+    "frozen",
+  ]),
+]);
+
 export const ciPartitions = Object.freeze({
   lint: Object.freeze([
     command("format check", "pnpm", ["format:check"]),
@@ -260,15 +300,27 @@ export const ciPartitions = Object.freeze({
     command("changesets release plan", "node", ["dev/gates/changesets.mjs"]),
     command("jazz module layers", "node", ["dev/gates/jazz-module-layers.mjs"]),
     command("actions pinned to commit SHAs", "node", ["dev/gates/actions-pinned.mjs"]),
+    // Only clients seal and open encrypted cells: the server never builds
+    // with the client's encryption hooks.
+    command("server excludes e2ee-client", "node", [
+      "dev/gates/server-excludes-e2ee-client.mjs",
+      "--self-test",
+    ]),
     // The exhaustive target-class compile lives here rather than in front of
     // the TypeScript artifact build: it gates the same push, but no longer
     // delays the longest job's native artifacts by a serial workspace check.
+    // It runs as Clippy, so tests, benches and examples are linted under the
+    // CI features in the same compile (`pnpm lint` above covers the default
+    // features' libs and bins); Clippy checks everything `cargo check` does.
     command("all Rust workspace target classes", "cargo", [
-      "check",
+      "clippy",
       "--workspace",
       ...RUST_WORKSPACE_TARGETS,
       "--features",
       RUST_CI_FEATURES,
+      "--",
+      "-D",
+      "warnings",
     ]),
     // The published API crates' docs are their Rust reference: broken
     // intra-doc links (a feature-gated item linked from the default build,
@@ -307,58 +359,110 @@ export const ciPartitions = Object.freeze({
     ]),
   ]),
   "rust-workspace": Object.freeze([
-    command("workspace Rust tests", "node", [
+    command(
+      "workspace Rust tests",
+      "node",
+      [
+        "dev/gates/run-rust-tests.mjs",
+        "--require-nextest",
+        // These benchmark-derived correctness tests run through the broad
+        // workspace Nextest selection. Keep their exact selected inventory
+        // explicit here: the standalone smoke gate remains available to callers
+        // that do not already run this partition.
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s1_saas_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=micro_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s2_canvas_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s3_permissions_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s7_migrations_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s8_branch_views_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
+        "--timeout-seconds",
+        "780",
+        "--nextest-profile",
+        "jazz-ci",
+        "--",
+        "--workspace",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--features",
+        RUST_CI_FEATURES,
+      ],
+      // Read workers run by default on a file store: every thin query a
+      // worker answers is checked against the store thread's answer.
+      {
+        env: { JAZZ_READ_WORKERS_SHADOW: "1", JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY },
+        shadowTally: SHADOW_TALLY,
+      },
+    ),
+    command("jazz-napi encryption tests", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec cargo test -p jazz-napi --lib --features rn-test-bridge",
+    ]),
+    command("jazz-wasm encryption tests", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-pack-test.sh --node crates/jazz-wasm",
+    ]),
+    // The SLH-DSA key-generation vectors on wasm32 under Node, as the
+    // browser and Durable Object builds run them. wasm-pack would build every
+    // jazz-e2ee test target, and the libsodium cross-checks don't build for
+    // wasm32, so cargo runs just these targets under wasm-bindgen's runner.
+    command("jazz-e2ee SLH-DSA vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --lib --test slh_dsa",
+    ]),
+    command("jazz-e2ee X-Wing vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test xwing",
+    ]),
+    command("jazz-e2ee composite signature vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test composite_signature",
+    ]),
+    // Run jazz-core's integration tests without the client encryption hooks,
+    // which the workspace run above unifies on through its binding crates.
+    command("jazz-core integration tests without e2ee-client", "node", [
       "dev/gates/run-rust-tests.mjs",
       "--require-nextest",
-      // These benchmark-derived correctness tests run through the broad
-      // workspace Nextest selection. Keep their exact selected inventory
-      // explicit here: the standalone smoke gate remains available to callers
-      // that do not already run this partition.
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s1_saas_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=micro_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s2_canvas_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s3_permissions_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s7_migrations_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s8_branch_views_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
       "--timeout-seconds",
-      "780",
+      "600",
       "--nextest-profile",
       "jazz-ci",
       "--",
-      "--workspace",
-      "--lib",
-      "--bins",
-      "--tests",
+      "-p",
+      "jazz-core",
+      "--test",
+      "integration",
+      "--no-default-features",
       "--features",
-      RUST_CI_FEATURES,
+      "jazz-core/testing",
     ]),
-    // jazz-ffi's C ABI from a C program linking its staticlib, and the Swift
-    // and Kotlin sources uniffi-bindgen generates (target/jazz-ffi-bindings).
-    command("jazz-ffi C ABI and UniFFI bindings", "bash", ["dev/gates/jazz-ffi.sh"]),
+    // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
+    // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
+    // starts with it: running it here as well only lengthened this job.
     // Runs after the workspace tests with the same feature selection, so its
     // `cargo nextest list` reuses the test binaries that were just built.
     command("ignored-test inventory", "node", ["dev/gates/ignored-tests.mjs"]),
@@ -432,17 +536,13 @@ export const ciPartitions = Object.freeze({
   ]),
   // The whole suite on native SQLite with Cloudflare Durable Object SQLite's
   // limits (100 bound parameters, 100 KB statements, expression depth 100,
-  // ...), so SQL that would fail there fails here. See
-  // dev/durable-objects/README.md.
-  // This is `cargo test --workspace` in three commands. Nextest builds the
+  // ...), so SQL that would fail there fails here.
+  // This is `cargo test --workspace` in two commands. Nextest builds the
   // same targets and runs the unit, integration, bin and example tests, but
   // runs test binaries in parallel where cargo test ran them one after
-  // another (~200s of a 260s step). The docs todo server's snippet tests
-  // keep cargo test's harness (one process, tests on threads): one of them
-  // depends on that timing under these limits and fails in a process of its
-  // own. Nextest skips doc tests, so the last command runs exactly those.
-  // All three use the same --workspace feature selection, so they share one
-  // build.
+  // another (~200s of a 260s step). Nextest skips doc tests, so the second
+  // command runs exactly those. Both use the same --workspace feature
+  // selection, so they share one build.
   "durable-object-limits": Object.freeze([
     command("Durable Object SQLite limits", "cargo", [
       "nextest",
@@ -452,16 +552,6 @@ export const ciPartitions = Object.freeze({
       "--workspace",
       "--features",
       "jazz-core/durable-object-limits",
-      "-E",
-      "not (package(todo-server-docs) and binary(snippets))",
-    ]),
-    command("Durable Object SQLite limits, docs todo server snippets", "cargo", [
-      "test",
-      "--workspace",
-      "--features",
-      "jazz-core/durable-object-limits",
-      "--test",
-      "snippets",
     ]),
     command("Durable Object SQLite limits doc tests", "cargo", [
       "test",
@@ -469,6 +559,18 @@ export const ciPartitions = Object.freeze({
       "--workspace",
       "--features",
       "jazz-core/durable-object-limits",
+    ]),
+  ]),
+  // jazz-wasm's own Durable Object suite in workerd, through Miniflare (the
+  // host, its smoke test and R2 large values; crates/jazz-wasm/tests/
+  // durable-objects). It needs dev builds with the test-only
+  // `durable-object-tests` feature (a panic route, held limits), so it can't
+  // reuse the -O1 host tools-other builds; its two builds share one compile.
+  "wasm-durable-object": Object.freeze([
+    command("jazz-wasm Durable Object suite", "pnpm", [
+      "--filter",
+      "jazz-wasm",
+      "test:durable-objects",
     ]),
   ]),
   // jazz-ffi's generated Kotlin and Swift, compiled with smoke programs and
@@ -483,7 +585,7 @@ export const ciPartitions = Object.freeze({
       "dev/gates/jazz-swift.sh",
     ]),
   ]),
-  // Every crate publish-jazz-crates-alpha.yml publishes packages and builds from its
+  // Every crate release-publish.yml publishes packages and builds from its
   // .crate against the others, as crates.io will see them.
   "crates-package": Object.freeze([
     command("cargo package, published crates", "node", [
@@ -538,6 +640,23 @@ export const ciPartitions = Object.freeze({
   "kotlin-android": Object.freeze([
     command("Kotlin Android AAR build", "bash", ["dev/scripts/test-kotlin-android.sh"]),
   ]),
+  // A minified app of that AAR (x86_64) on an emulator, against a Jazz server
+  // and the test relay. Needs /dev/kvm.
+  "kotlin-android-emulator": Object.freeze([
+    command("Kotlin Android emulator smoke test", "bash", [
+      "dev/scripts/test-kotlin-android-emulator.sh",
+    ]),
+  ]),
+  // Whether the merge group changes the jazz-text merge or its corpus: the
+  // macOS and Windows corpus jobs run only then (never failing open).
+  "text-merge-changes": Object.freeze([
+    command("text merge change detection", "node", ["dev/gates/text-merge-changed.mjs"]),
+  ]),
+  // The text merge must give the same bytes on every platform (E2EE §5.7):
+  // jazz-text and its frozen conformance corpus, natively on macOS and on
+  // Windows (Linux runs them in rust-workspace).
+  "text-merge-corpus-macos": textMergeCorpus,
+  "text-merge-corpus-windows": textMergeCorpus,
 });
 
 export const focusedCommands = Object.freeze([
@@ -568,10 +687,13 @@ export function planFor({ mode, partition } = {}) {
 export function assertFullWorkspaceCoverage(commands) {
   const workspaceCheck = commands.find(
     ({ executable, args }) =>
-      executable === "cargo" && args[0] === "check" && args.includes("--workspace"),
+      executable === "cargo" && args[0] === "clippy" && args.includes("--workspace"),
   );
   if (!workspaceCheck)
     throw new Error("CI-equivalent plan omits the workspace target-class check.");
+  const lintArgs = workspaceCheck.args.slice(workspaceCheck.args.indexOf("--") + 1);
+  if (!workspaceCheck.args.includes("--") || lintArgs.join(" ") !== "-D warnings")
+    throw new Error("CI-equivalent workspace check must deny every Clippy warning.");
   for (const target of RUST_WORKSPACE_TARGETS)
     if (!workspaceCheck.args.includes(target))
       throw new Error(`CI-equivalent workspace check omits required target class ${target}.`);
@@ -663,9 +785,10 @@ export async function runPlan(commands, run = runCommand, baseEnvironment = proc
 }
 
 export async function runCommand(
-  { label, executable, args, env = {} },
+  { label, executable, args, env = {}, shadowTally },
   baseEnvironment = process.env,
 ) {
+  if (shadowTally) rmSync(shadowTally, { force: true });
   const started = performance.now();
   console.log(`local-ci: start ${label}: ${[executable, ...args].join(" ")}`);
   const status = await new Promise((resolvePromise, reject) => {
@@ -683,6 +806,17 @@ export async function runCommand(
       `local-ci: ${label} failed with ${status.signal ?? `exit ${status.code ?? 1}`} after ${elapsedSeconds}s`,
     );
   console.log(`local-ci: done ${label} (${elapsedSeconds}s)`);
+  if (shadowTally) {
+    const checks = shadowChecks(shadowTally);
+    // None checked: shadow mode no longer reaches the tests' pools.
+    if (checks === 0)
+      throw new Error(
+        `local-ci: ${label} passed, but read worker shadow mode checked no pooled answers`,
+      );
+    console.log(
+      `local-ci: read worker shadow mode checked ${checks} pooled answers against the store thread`,
+    );
+  }
 }
 
 function usage() {

@@ -97,3 +97,39 @@ test("rejects stale generated WASM write identity exports", () => {
   assert.match(failures, /write export still exposes wasmwrite_batchId/);
   rmSync(root, { recursive: true, force: true });
 });
+
+// A module importing one function `name` from module `from`.
+function wasmImporting(from, name) {
+  const bytes = (text) => [...new TextEncoder().encode(text)];
+  const entry = [from.length, ...bytes(from), name.length, ...bytes(name), 0x00, 0x00];
+  return new Uint8Array([
+    ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+    ...[0x01, 0x04, 0x01, 0x60, 0x00, 0x00],
+    ...[0x02, entry.length + 1, 0x01, ...entry],
+  ]);
+}
+
+test("checks both builds the shipped broker worker carries", () => {
+  const root = fixture();
+  const worker = join(root, "packages/jazz-tools/dist/worker");
+  mkdirSync(worker, { recursive: true });
+  const glue = (module) =>
+    `function a(){return{__proto__:null,${JSON.stringify(module)}:{__proto__:null,__wbg_x:()=>{}}}}`;
+  const writeWorker = (...modules) =>
+    writeFileSync(join(worker, "jazz-broker-worker.js"), modules.map(glue).join(""));
+  writeWorker("./jazz_wasm_bg.js", "./jazz_wasm_plain_bg.js");
+  writeFileSync(join(worker, "jazz_wasm_bg.wasm"), wasmImporting("./jazz_wasm_bg.js", "__wbg_x"));
+  const failures = () =>
+    verifyCorrectnessTestArtifacts(root, { allowUnsealedFixture: true }).join("\n");
+  // The plain binary must ship beside the worker too.
+  assert.match(failures(), /browser worker artifacts are missing/);
+  writeFileSync(
+    join(worker, "jazz_wasm_plain_bg.wasm"),
+    wasmImporting("./jazz_wasm_plain_bg.js", "__wbg_x"),
+  );
+  assert.doesNotMatch(failures(), /broker worker|browser worker/);
+  // A worker carrying the full glue twice does not serve the plain binary.
+  writeWorker("./jazz_wasm_bg.js", "./jazz_wasm_bg.js");
+  assert.match(failures(), /broker worker the full binary is served by 2/);
+  rmSync(root, { recursive: true, force: true });
+});

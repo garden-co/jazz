@@ -73,6 +73,9 @@ export const blogPosts = defineCollections({
   schema: pageSchema.extend({
     author: z.string(),
     date: z.string().date().or(z.date()),
+    // Optional hero image, a path under `public/`. Shown above the post and
+    // used as its Open Graph image.
+    image: z.string().optional(),
   }),
 });
 

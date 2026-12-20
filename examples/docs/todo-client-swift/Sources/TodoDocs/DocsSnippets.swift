@@ -49,6 +49,15 @@ public func readOpenTodosByTitle(_ jazz: Jazz.Client) async throws -> [JazzApp.T
 }
 // #endregion reading-sorting-swift
 
+// #region reading-cursor-pagination-swift
+public func readNextTodoPage(_ jazz: Jazz.Client) async throws -> [JazzApp.Todo] {
+    let page = JazzApp.todos.query().orderBy(JazzApp.todos.title.asc).limit(20)
+    let firstPage = try await jazz.all(page)
+    guard let lastRow = firstPage.last else { return [] }
+    return try await jazz.all(page.after(lastRow))
+}
+// #endregion reading-cursor-pagination-swift
+
 // #region reading-pagination-swift
 public func readTodoPage(_ jazz: Jazz.Client, page: Int, pageSize: Int = 20) async throws
     -> [JazzApp.Todo]

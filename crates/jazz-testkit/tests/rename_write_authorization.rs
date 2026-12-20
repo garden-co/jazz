@@ -116,7 +116,7 @@ fn open_writer(
     .expect("open writer");
     let (client_side, authority_side) = duplex();
     let upstream = block_on(writer.connect_upstream(client_side));
-    authority.accept_subscriber(authority_side, author).unwrap();
+    block_on(authority.accept_subscriber(authority_side, author)).unwrap();
     let query = writer
         .prepare_query(&Query::from(table))
         .expect("prepare writer query");
@@ -580,7 +580,7 @@ async fn merged_schema_via_sibling_path_defaults_reintroduced_column_without_era
             let schema = |columns: &[&str]| {
                 let mut table = TableSchemaBuilder::new("notes").column("title", ColumnType::Text);
                 for column in columns {
-                    table = table.column(*column, ColumnType::Text);
+                    table = table.column(column, ColumnType::Text);
                 }
                 SchemaBuilder::new().table(table).build()
             };

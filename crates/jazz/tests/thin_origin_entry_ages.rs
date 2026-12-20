@@ -8,9 +8,9 @@
 //! may resend any time.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -130,7 +130,7 @@ fn update_as(
     block_on(db.write_as_origin(
         TxId::new(TxTime(seq), NodeUuid::from_bytes(client)),
         &alice(),
-        async || {
+        async |db| {
             db.update(
                 table,
                 id,
@@ -333,13 +333,13 @@ fn an_aged_out_thin_writer_leaves_no_rows_behind() {
     const PHONE: [u8; 16] = bounded(0x7e);
     let path = scratch("nodes");
     let core = block_on(Db::open_at(config(0), &path, FileOptions::default())).unwrap();
-    core.set_authority();
+    jazz::db::block_on(core.set_authority()).unwrap();
     let t0 = start_clock(&core);
     let replica = open(1);
     let (up, down) = duplex();
     let _link = block_on(replica.connect_upstream(up));
     core.accept_subscriber(down, AuthorSubject::SYSTEM).unwrap();
-    replica.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(replica.set_remote_link_hint(RemoteLinkHint::Live));
     let settle = || {
         for _ in 0..8 {
             for db in [&replica, &core] {
@@ -472,4 +472,84 @@ fn an_old_clients_entry_is_kept_past_the_hour() {
         row(1),
         "a"
     )));
+}
+
+/// Alice's old tab (an unmarked node) writes a note first, so the
+/// authority learns it has no entry-age table yet. Her current tab then
+/// moves her cursor (latest-only `presence`), which creates that table.
+/// From then on only unmarked runtimes write: an hour later her old
+/// laptop's write still drops the tab's aged-out entry, so a resend of the
+/// tab's write (which a client no longer sends by then) is written again,
+/// as for any other expired entry.
+///
+/// On managed storage (a Durable Object's SQL, emulated), where the
+/// authority's memory of its tables lasts until one of its own scopes is
+/// undone. Native SQLite forgets it sooner (a statement re-prepared after
+/// the table's `CREATE` counts as a rollback there), which would hide the
+/// case under test.
+///
+/// ```
+/// t0       old tab ──notes──► core      (no entry-age table yet)
+/// t0       tab ──presence──► core       (creates it, entry at t0)
+/// t0+61m   old laptop ──notes──► core   (drops the tab's entry)
+///          tab resends its write        → written again
+/// ```
+#[test]
+fn an_unmarked_write_prunes_entries_of_a_table_created_after_it_looked() {
+    use jazz::storage::Storage;
+    use jazz::storage::managed_emulation::{EmulatedConnection, EmulatedObjectSql};
+
+    /// Another alpha.60/.61 runtime of Alice's: unmarked.
+    const ALICE_OLD_LAPTOP: [u8; 16] = [0x7e; 16];
+    let core: Db<EmulatedConnection> = block_on(Db::open_storage(
+        config(0),
+        Storage::from_connection(EmulatedObjectSql::open_in_memory().unwrap().connect()),
+    ))
+    .unwrap();
+    let update = |client: [u8; 16], seq: u64, table: &str, id: RowUuid, text: &str| {
+        written(
+            block_on(core.write_as_origin(
+                TxId::new(TxTime(seq), NodeUuid::from_bytes(client)),
+                &alice(),
+                async |db| {
+                    db.update(
+                        table,
+                        id,
+                        body(text),
+                        UpdateOptions {
+                            identity: WriteIdentity::Session(alice()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                },
+            ))
+            .unwrap(),
+        )
+    };
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    core.set_clock_for_test(Some(t0));
+    for (table, id) in [("notes", row(1)), ("presence", row(2))] {
+        block_on(core.insert(
+            table,
+            body("start"),
+            InsertOptions {
+                row_id: Some(id),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+
+    assert!(update(ALICE_OLD_TAB, 1, "notes", row(1), "old"));
+    assert!(update(ALICE_TAB, 1, "presence", row(2), "here"));
+    core.set_clock_for_test(Some(t0 + 61 * MINUTE));
+    assert!(update(ALICE_OLD_LAPTOP, 1, "notes", row(1), "older"));
+    assert!(
+        update(ALICE_TAB, 1, "presence", row(2), "here"),
+        "the old laptop's write dropped the tab's aged-out entry"
+    );
 }

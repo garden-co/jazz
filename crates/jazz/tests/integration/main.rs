@@ -3,10 +3,11 @@
 //! Tests that need a process of their own (durable_file re-executes and
 //! measures its binary) stay separate targets.
 
-#[allow(dead_code)]
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../address_policy_encoding.rs"]
+mod address_policy_encoding;
 #[path = "../aggregate_nullable_keys.rs"]
 mod aggregate_nullable_keys;
 #[path = "../aggregate_ordering.rs"]
@@ -15,16 +16,22 @@ mod aggregate_ordering;
 mod array_columns;
 #[path = "../authorization_scope_reentry.rs"]
 mod authorization_scope_reentry;
+#[path = "../band_chat_room_list_plan.rs"]
+mod band_chat_room_list_plan;
 #[path = "../binding_host.rs"]
 mod binding_host;
 #[path = "../branch_column_evolution.rs"]
 mod branch_column_evolution;
+#[path = "../branch_view_partial_updates.rs"]
+mod branch_view_partial_updates;
 #[path = "../branch_view_sync.rs"]
 mod branch_view_sync;
 #[path = "../branch_views.rs"]
 mod branch_views;
 #[path = "../bundle_permissions.rs"]
 mod bundle_permissions;
+#[path = "../catalogue_keeping.rs"]
+mod catalogue_keeping;
 #[path = "../catalogue_rows.rs"]
 mod catalogue_rows;
 #[path = "../catalogue_unsupported_versions.rs"]
@@ -41,14 +48,43 @@ mod column_operators;
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
 mod composite_indexes;
+#[path = "../created_by_index.rs"]
+mod created_by_index;
+#[path = "../created_by_seek.rs"]
+mod created_by_seek;
+#[path = "../created_by_wake.rs"]
+mod created_by_wake;
 #[path = "../deferred_durability_acks.rs"]
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]
 mod deleted_rows;
+#[path = "../denial_messages.rs"]
+mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
 #[path = "../dynamic_schema_views.rs"]
 mod dynamic_schema_views;
+#[path = "../e2ee_author_columns.rs"]
+mod e2ee_author_columns;
+#[cfg(feature = "e2ee-client")]
+#[path = "../e2ee_client_hooks.rs"]
+mod e2ee_client_hooks;
+#[path = "../e2ee_declarations.rs"]
+mod e2ee_declarations;
+#[path = "../e2ee_system_tables.rs"]
+mod e2ee_system_tables;
+#[path = "../e2ee_text_merge_marks.rs"]
+mod e2ee_text_merge_marks;
+#[path = "../e2ee_text_merge_resolutions.rs"]
+mod e2ee_text_merge_resolutions;
+#[path = "../e2ee_text_merge_schema.rs"]
+mod e2ee_text_merge_schema;
+#[path = "../e2ee_text_merge_serializable.rs"]
+mod e2ee_text_merge_serializable;
+#[path = "../e2ee_text_merge_wire.rs"]
+mod e2ee_text_merge_wire;
+#[path = "../encryption_stage.rs"]
+mod encryption_stage;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]
@@ -63,26 +99,46 @@ mod fanout_correlation;
 mod fanout_differential;
 #[path = "../fanout_policy_pins.rs"]
 mod fanout_policy_pins;
+#[path = "../first_release_pins.rs"]
+mod first_release_pins;
 #[path = "../flat_joins.rs"]
 mod flat_joins;
 #[path = "../follow_memo.rs"]
 mod follow_memo;
 #[path = "../follow_memo_policy.rs"]
 mod follow_memo_policy;
+#[path = "../fresh_store_mixed_lineages.rs"]
+mod fresh_store_mixed_lineages;
+#[path = "../frozen_reference_column.rs"]
+mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]
 mod gather_policy_double_ref;
+#[path = "../held_rows.rs"]
+mod held_rows;
+#[path = "../history_permissions.rs"]
+mod history_permissions;
+#[path = "../history_policy_encoding.rs"]
+mod history_policy_encoding;
 #[path = "../history_reads.rs"]
 mod history_reads;
+#[path = "../history_truncation.rs"]
+mod history_truncation;
 #[path = "../host_tables.rs"]
 mod host_tables;
 #[path = "../include_live.rs"]
 mod include_live;
+#[path = "../inherits_from_policies.rs"]
+mod inherits_from_policies;
+#[path = "../inherits_from_refusals.rs"]
+mod inherits_from_refusals;
 #[path = "../kept_plans.rs"]
 mod kept_plans;
 #[path = "../large_value_append.rs"]
 mod large_value_append;
 #[path = "../large_value_chunk_store.rs"]
 mod large_value_chunk_store;
+#[path = "../large_value_keys.rs"]
+mod large_value_keys;
 #[path = "../large_value_read_scaling.rs"]
 mod large_value_read_scaling;
 #[path = "../large_value_streaming_create.rs"]
@@ -113,12 +169,18 @@ mod maybe_conflicting;
 mod mirrored_lens_defaults;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
+#[path = "../negated_exists_policies.rs"]
+mod negated_exists_policies;
 #[path = "../nested_exists_outer_row.rs"]
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
 mod nested_relation_reuse;
+#[path = "../open_long_lineage.rs"]
+mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
 mod order_by_unselected_column;
+#[path = "../ordered_window_through_cut.rs"]
+mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
 #[path = "../pending_commit_reopen.rs"]
@@ -141,6 +203,10 @@ mod pre_sync_writes;
 mod prepared_claim_routing;
 #[path = "../provenance.rs"]
 mod provenance;
+#[path = "../purged_deletions.rs"]
+mod purged_deletions;
+#[path = "../read_pool.rs"]
+mod read_pool;
 #[path = "../recheck_policies.rs"]
 mod recheck_policies;
 #[path = "../recheck_queries.rs"]
@@ -171,6 +237,8 @@ mod relay_local_seqs;
 mod relay_policy_subscriptions;
 #[path = "../relay_serves_on_arrival.rs"]
 mod relay_serves_on_arrival;
+#[path = "../relay_tick_missing_chunks.rs"]
+mod relay_tick_missing_chunks;
 #[path = "../relayed_read_refusal.rs"]
 mod relayed_read_refusal;
 #[path = "../remote_read_after_bulk_writes.rs"]
@@ -181,16 +249,24 @@ mod reopened_admitted_versions;
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../row_erasure.rs"]
+mod row_erasure;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
 mod schema_activation;
+#[path = "../schema_object_reads.rs"]
+mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
+#[path = "../serializable_gather.rs"]
+mod serializable_gather;
 #[path = "../serializable_relay.rs"]
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
 mod serializable_sqlite;
+#[path = "../serializable_stale_base.rs"]
+mod serializable_stale_base;
 #[path = "../serializable_sync.rs"]
 mod serializable_sync;
 #[path = "../serializable_windows.rs"]
@@ -205,6 +281,8 @@ mod session_write_checks;
 mod shard_role;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
+#[path = "../sibling_builds.rs"]
+mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
 #[path = "../snapshots.rs"]
@@ -225,6 +303,8 @@ mod streaming_upload_ownership;
 mod structured_result_tree;
 #[path = "../subscription_backlog.rs"]
 mod subscription_backlog;
+#[path = "../subscription_cost.rs"]
+mod subscription_cost;
 #[path = "../subscription_scope_sharing.rs"]
 mod subscription_scope_sharing;
 #[path = "../sync_access_loss.rs"]
@@ -261,10 +341,22 @@ mod sync_untrusted_clients;
 mod sync_wire_corpus;
 #[path = "../sync_write_only.rs"]
 mod sync_write_only;
+#[path = "../system_only_policy_nodes.rs"]
+mod system_only_policy_nodes;
+#[path = "../system_policies.rs"]
+mod system_policies;
+#[path = "../system_table_joins.rs"]
+mod system_table_joins;
+#[path = "../system_table_row_id_joins.rs"]
+mod system_table_row_id_joins;
+#[path = "../system_table_upgrade.rs"]
+mod system_table_upgrade;
 #[path = "../text_affix_predicates.rs"]
 mod text_affix_predicates;
 #[path = "../text_merge.rs"]
 mod text_merge;
+#[path = "../text_merge_fn_pinning.rs"]
+mod text_merge_fn_pinning;
 #[path = "../text_splices.rs"]
 mod text_splices;
 #[path = "../thin_origin_entry_ages.rs"]
@@ -273,6 +365,8 @@ mod thin_origin_entry_ages;
 mod thin_origin_writes;
 #[path = "../thin_transactions.rs"]
 mod thin_transactions;
+#[path = "../time_travel.rs"]
+mod time_travel;
 #[path = "../transaction_commit_kind.rs"]
 mod transaction_commit_kind;
 #[path = "../transaction_handles.rs"]
@@ -296,3 +390,6 @@ mod write_receipt_owner;
 
 #[path = "../transaction_read_prefix.rs"]
 mod transaction_read_prefix;
+
+#[path = "../listed_view_required_relations.rs"]
+mod listed_view_required_relations;

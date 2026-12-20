@@ -83,9 +83,10 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Renamed to `generate`.
-    #[command(hide = true)]
-    Validate {
+    /// Removed in 2.0.0-beta.0: refuses, pointing at alpha.70's `upgrade`
+    /// and the upgrade guide.
+    #[command(hide = true, disable_help_flag = true)]
+    Upgrade {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -309,6 +310,12 @@ enum Commands {
         #[arg(long, env = "JAZZ_EGRESS_STALL_GRACE_SECS", value_parser = clap::value_parser!(u64).range(1..))]
         egress_stall_grace_secs: Option<u64>,
 
+        /// Read workers that serve thin clients' one-shot queries beside the
+        /// store thread: `auto` (one per CPU, at most 4; the default), `off`, or
+        /// a count.
+        #[arg(long, env = "JAZZ_READ_WORKERS", value_parser = parse_read_workers)]
+        read_workers: Option<jazz_server::runtime::ReadWorkers>,
+
         /// Internal testing hook: write the resolved listen port after binding.
         #[arg(long, env = "JAZZ_BOUND_PORT_FILE", hide = true)]
         bound_port_file: Option<String>,
@@ -368,7 +375,7 @@ fn finish_app_files(result: Result<jazz_cli::app_files::Outcome, String>) -> ! {
 }
 
 /// Where a TS app keeps its `schema.ts`, relative to the app's directory
-/// (jazz-tools' `SCHEMA_ROOTS`, `packages/jazz-tools/src/upgrade/project.ts`).
+/// (jazz-tools' `SCHEMA_ROOTS`, `packages/jazz-tools/src/dev/ts-project.ts`).
 const SCHEMA_ROOTS: &[&str] = &[".", "src", "src/lib"];
 
 /// The app's `schema.ts`, when it is authored in TypeScript.
@@ -383,16 +390,24 @@ fn ts_schema(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 /// only authoring source): shared with `npx jazz-tools`
 /// (`packages/jazz-tools/src/dev/ts-project.ts`).
 const JSON_ONLY_APP: &str = "TS is the source in alpha.66: this app has jazz.app.json but no \
-     schema.ts. Run `npx jazz-tools upgrade` to write schema.ts from it (it keeps the schema \
-     hashes and bundle id), then edit schema.ts beside your app's manifest (package.json, \
-     Cargo.toml, go.mod, Package.swift, build.gradle, …) and run `npx jazz-tools generate`.";
+     schema.ts. Write schema.ts from it with `npx jazz-tools@2.0.0-alpha.70 upgrade` (it keeps \
+     the schema hashes and bundle id; see \
+     https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0), \
+     then edit schema.ts beside your app's manifest (package.json, Cargo.toml, go.mod, \
+     Package.swift, build.gradle, …) and run `npx jazz-tools generate`.";
+
+/// `jazz-tools upgrade` is gone: shared with `npx jazz-tools`
+/// (`packages/jazz-tools/src/cli.ts`).
+const UPGRADE_REMOVED: &str = "`jazz-tools upgrade` was removed in 2.0.0-beta.0. To convert an \
+     alpha.65 (or older) app, run `npx jazz-tools@2.0.0-alpha.70 upgrade`, then follow the upgrade \
+     guide: https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0";
 
 /// Refuse to write an app's files: TypeScript is the only authoring source,
 /// so `jazz.app.json`, `jazz.permissions.json` and the bindings are written
 /// from `schema.ts` by `npx jazz-tools generate` (and migrations by `npx
 /// jazz-tools migrations create`), which this binary can't run. An app
-/// with `jazz.app.json` but no `schema.ts` is pointed at `npx jazz-tools
-/// upgrade`, which writes its `schema.ts`.
+/// with `jazz.app.json` but no `schema.ts` is pointed at alpha.70's `npx
+/// jazz-tools upgrade`, which writes its `schema.ts`.
 fn refuse_writing(dir: &std::path::Path, command: &str) -> String {
     if let Some(schema) = ts_schema(dir) {
         return format!(
@@ -511,9 +526,7 @@ async fn run() {
     }
 
     match cli.command {
-        Commands::Validate { .. } => finish_app_files(Err(
-            "`jazz-tools validate` is renamed to `jazz-tools generate`: run `npx jazz-tools generate` (`jazz-tools generate --check` for CI)".into(),
-        )),
+        Commands::Upgrade { .. } => finish_app_files(Err(UPGRADE_REMOVED.into())),
         Commands::Generate {
             dir,
             lang: name,
@@ -561,6 +574,7 @@ async fn run() {
             slow_reader_timeout_secs,
             slow_reader_min_bytes_per_sec,
             egress_stall_grace_secs,
+            read_workers,
             bound_port_file,
             diagnostics_listen,
             diagnostics_token,
@@ -628,6 +642,7 @@ async fn run() {
                     slow_reader_timeout_secs,
                     egress_stall_grace_secs,
                     slow_reader_min_bytes_per_sec,
+                    read_workers,
                 },
             )
             .await
@@ -799,6 +814,12 @@ fn shutdown_tracing() {
     }
 }
 
+/// `--read-workers`: `auto`, `off`, or a count.
+fn parse_read_workers(value: &str) -> Result<jazz_server::runtime::ReadWorkers, String> {
+    jazz_server::runtime::ReadWorkers::parse(value)
+        .ok_or_else(|| format!("expected auto, off or a count, not {value:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,6 +913,40 @@ mod tests {
             .is_err(),
             "the flag is gone"
         );
+    }
+
+    #[test]
+    fn server_command_takes_read_workers_from_flag_or_env() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let read_workers = |extra: &[&str]| {
+            let mut args = vec![
+                "jazz-tools",
+                "server",
+                "7c5fd0da-4bd1-4ba9-9203-41e1f0da142c",
+            ];
+            args.extend_from_slice(extra);
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Commands::Server { read_workers, .. }) => Ok(read_workers),
+                Ok(_) => panic!("expected server command"),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        use jazz_server::runtime::ReadWorkers;
+        {
+            let _env = EnvVarGuard::remove("JAZZ_READ_WORKERS");
+            assert_eq!(read_workers(&[]), Ok(None), "the store's default");
+            assert_eq!(
+                read_workers(&["--read-workers", "off"]),
+                Ok(Some(ReadWorkers::Off))
+            );
+            assert_eq!(
+                read_workers(&["--read-workers", "3"]),
+                Ok(Some(ReadWorkers::Count(3)))
+            );
+            assert!(read_workers(&["--read-workers", "-1"]).is_err());
+        }
+        let _env = EnvVarGuard::set("JAZZ_READ_WORKERS", "OFF");
+        assert_eq!(read_workers(&[]), Ok(Some(ReadWorkers::Off)));
     }
 
     #[test]

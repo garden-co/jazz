@@ -3,6 +3,7 @@ package jazz
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -76,5 +77,62 @@ func TestGatherFollowsASelfRelation(t *testing.T) {
 	}
 	if one, err := Gather(NewQuery[gTodo]("todos").Where(done.Eq(false)), parent, 1).All(ctx, db); err != nil || len(one) != 2 {
 		t.Fatalf("one hop: %+v %v", one, err)
+	}
+}
+
+func TestAfterPagesAcrossNullsAndTies(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, Config{App: todosApp, Storage: StorageMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	type insert struct {
+		Title  string  `json:"title"`
+		Done   bool    `json:"done"`
+		Parent *string `json:"parent"`
+	}
+	root, err := Insert[insert, gTodo](ctx, db, "todos", insert{Title: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, parent := range []*string{nil, &root.ID} {
+		if _, err := Insert[insert, gTodo](ctx, db, "todos", insert{Title: "other", Parent: parent}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ordered := NewQuery[gTodo]("todos").OrderBy(NewColumn[gTodo, *string]("parent").Asc())
+	all, err := ordered.All(ctx, db)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("all: %v, %v", all, err)
+	}
+	page := ordered.Limit(1)
+	for i, last := range all {
+		next, err := page.After(last).One(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i+1 == len(all) {
+			if next != nil {
+				t.Fatalf("expected end, got %v", next)
+			}
+		} else if next == nil || next.ID != all[i+1].ID {
+			t.Fatalf("after %s: got %v, want %s", last.ID, next, all[i+1].ID)
+		}
+	}
+}
+
+func TestAfterRefusesTransformedSortKeys(t *testing.T) {
+	const app = `{"format":1,"tables":{"todos":{"columns":{"title":{"type":"string","transform":"lowercase"}}}},"transforms":{"lowercase":{"stored":"string","view":"string"}}}`
+	ctx := context.Background()
+	db, err := Open(ctx, Config{App: app, Storage: StorageMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	last := gTodo{ID: "00000000-0000-0000-0000-000000000001", Title: "visible"}
+	_, err = NewQuery[gTodo]("todos").OrderBy(NewColumn[gTodo, string]("title").Asc()).After(last).All(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), "transformed column `title`") {
+		t.Fatalf("expected transformed cursor column error, got %v", err)
 	}
 }

@@ -4,11 +4,311 @@
 //! Moved unchanged from `runtime/mod.rs`; the runtime's engine side
 //! ([`Owner`]) stays there.
 
+use super::read_workers::{ReadWorkerTuning, ReadWorkersStatus, Reads};
 use super::*;
+use crate::portable::accounts::{self as registry, RegistryError};
+use crate::portable::backend_signing_key as signing;
+use crate::portable::encryption_settings::ClassicalKeys;
+use jazz::account_registry::{AccountCommand, AccountCommandResult, Principal};
 
-pub(super) type Job = Box<dyn FnOnce(&mut Owner) + Send>;
+type JobReply<T> = oneshot::Sender<Result<T, String>>;
+
+pub(super) enum Job {
+    Open(
+        bool,
+        ServerSession,
+        AuthorSubject,
+        BTreeMap<String, Value>,
+        Option<jazz::catalogue::BundleId>,
+        tokio_mpsc::UnboundedSender<Outbound>,
+        Arc<Egress>,
+        jazz::wire::WireFeatures,
+        JobReply<Result<(), SessionOpenError>>,
+    ),
+    OpenThin(
+        ServerSession,
+        AuthorSubject,
+        BTreeMap<String, Value>,
+        Option<jazz::catalogue::BundleId>,
+        tokio_mpsc::UnboundedSender<Outbound>,
+        Arc<Egress>,
+        JobReply<Result<(), jazz::db::Error>>,
+    ),
+    PublishLens(JazzSchema, MigrationLens, JobReply<SchemaVersionId>),
+    ContainsSchema(SchemaVersionId, JobReply<bool>),
+    Catalogue(JobReply<CatalogueRows>),
+    Schema(JobReply<JazzSchema>),
+    ApplyCatalogue(
+        CatalogueChange,
+        Option<jazz::catalogue::BundleId>,
+        crate::portable::deployment::KeptValues,
+        JobReply<(usize, Result<(), CatalogueApplyError>)>,
+    ),
+    Reload(JobReply<()>),
+    TruncateHistory(
+        String,
+        Vec<jazz::ids::RowUuid>,
+        JobReply<Result<jazz::db::HistoryTruncation, jazz::db::Error>>,
+    ),
+    EraseRows(
+        String,
+        Vec<jazz::ids::RowUuid>,
+        JobReply<Result<jazz::db::RowErasure, jazz::db::Error>>,
+    ),
+    Encrypts(JobReply<bool>),
+    Registry(JobReply<bool>),
+    Sheds(JobReply<EgressSheds>),
+    Contains(SchemaVersionId, MigrationLensId, JobReply<(bool, bool)>),
+    Receive(ServerSession, Vec<AbiBytes>, WireIngress),
+    Thin(ServerSession, jazz::thin::ThinRequest, ThinIngress),
+    Close(ServerSession),
+    ChunkIo(jazz::chunk_store::ChunkIoDone),
+    ChunkFetch(jazz::chunk_store::ChunkIoDone),
+    Wake,
+    #[cfg(test)]
+    Test(Box<dyn FnOnce(&mut Owner) + Send>),
+}
+impl Job {
+    fn run<C: jazz::storage::SqlConnection + Send>(self, owner: &mut Owner<C>) {
+        match self {
+            Self::Open(
+                paced,
+                session,
+                served_as,
+                claims,
+                bundle,
+                output,
+                egress,
+                negotiated_features,
+                reply,
+            ) => {
+                let _ = reply.send(Ok(owner.paced(paced).and_then(|()| {
+                    owner.admit_encryption_features(negotiated_features)?;
+                    owner.open_session(session, served_as, claims, bundle, output, egress)?;
+                    owner.set_session_features(session, negotiated_features);
+                    Ok(())
+                })));
+            }
+            Self::OpenThin(session, served_as, claims, bundle, output, egress, reply) => {
+                let _ = reply.send(Ok(
+                    owner.open_thin_session(session, served_as, claims, bundle, output, egress)
+                ));
+            }
+            Self::PublishLens(schema, lens, reply) => {
+                let _ = reply.send((|| {
+                    LensEffects::of(&lens).map_err(|error| error.to_string())?;
+                    if !owner.catalogue.schemas.contains_key(&lens.source) {
+                        return Err("lens source schema is not admitted".to_owned());
+                    }
+                    let id = schema.version_id();
+                    let mut lenses = owner.catalogue.lenses_for(id);
+                    if !lenses.iter().any(|admitted| admitted.id == lens.id) {
+                        lenses.push(lens.clone());
+                    }
+                    // Clients on the published version read and write by it before
+                    // (and without) it becoming current.
+                    block_on(owner.db.admit_schema_with_lenses(schema, &lenses))
+                        .map_err(|error| error.to_string())?;
+                    owner.reload_catalogue()?;
+                    owner.catalogue.admit_lens(id, lens);
+                    Ok(id)
+                })());
+            }
+            Self::ContainsSchema(schema, reply) => {
+                let _ = reply.send(Ok(owner.catalogue.schemas.contains_key(&schema)));
+            }
+            Self::Catalogue(reply) => {
+                let _ =
+                    reply.send(block_on(owner.db.catalogue()).map_err(|error| error.to_string()));
+            }
+            Self::Schema(reply) => {
+                let _ = reply.send(Ok(owner.db.current_schema()));
+            }
+            Self::ApplyCatalogue(change, supersedes, kept, reply) => {
+                let _ = reply.send(Ok(owner.apply_catalogue_keeping(change, supersedes, &kept)));
+            }
+            Self::Reload(reply) => {
+                let _ = reply.send(owner.reload_catalogue());
+            }
+            Self::TruncateHistory(table, ids, reply) => {
+                let _ = reply.send(Ok(block_on(owner.db.truncate_history(&table, &ids))));
+            }
+            Self::EraseRows(table, ids, reply) => {
+                let _ = reply.send(Ok(block_on(owner.db.erase_rows(&table, &ids))));
+            }
+            Self::Encrypts(reply) => {
+                let _ = reply.send(Ok(owner.encrypts()));
+            }
+            Self::Registry(reply) => {
+                let _ = reply.send(Ok(owner.registry_installed));
+            }
+            Self::Sheds(reply) => {
+                let _ = reply.send(Ok(owner.sheds));
+            }
+            Self::Contains(schema, lens, reply) => {
+                let _ = reply.send(Ok((
+                    owner.catalogue.schemas.contains_key(&schema),
+                    owner
+                        .catalogue
+                        .incoming
+                        .values()
+                        .flatten()
+                        .any(|admitted| admitted.id == lens),
+                )));
+            }
+            Self::Receive(session, frames, ingress) => owner.receive(session, frames, ingress),
+            Self::Thin(session, request, ingress) => owner.thin_request(session, request, ingress),
+            Self::Close(session) => owner.close_session(session),
+            Self::ChunkIo(done) => owner.finish_chunk_io(done),
+            Self::ChunkFetch(done) => owner.finish_chunk_fetches(done),
+            Self::Wake => {}
+            #[cfg(test)]
+            Self::Test(job) => job((owner as &mut dyn std::any::Any)
+                .downcast_mut()
+                .expect("native test owner")),
+        }
+    }
+}
+type HostTableJob = Box<dyn FnOnce(&dyn HostTables) + Send>;
+pub(crate) type WriteReply<T> = std_mpsc::SyncSender<Result<T, jazz::db::Error>>;
 /// Work on the store's host tables, before or after the runtime opened.
-pub(crate) type HostJob = Box<dyn FnOnce(&dyn HostTables) + Send>;
+pub(crate) enum HostJob {
+    Tables(HostTableJob),
+    OpenRegistry(WriteReply<()>),
+    ExecuteAccount(
+        AccountCommand,
+        WriteReply<Result<AccountCommandResult, RegistryError>>,
+    ),
+    RevokeSessions {
+        principal: Principal,
+        before_ms: u64,
+        now_ms: u64,
+        reply: WriteReply<u64>,
+    },
+    BackendSigningKey(WriteReply<signing::Key>),
+    PublishDeviceAccountKey {
+        verified: jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
+        reply:
+            WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
+    },
+    /// With no stage stored, store this one: the one the app's backend
+    /// configured, before the runtime opens.
+    ConfigureClassicalKeys(
+        crate::portable::device_account_keys::ClassicalKeys,
+        WriteReply<Option<crate::portable::device_account_keys::ClassicalKeys>>,
+    ),
+    /// The stage, and whether it may lower the stored one.
+    SetClassicalKeys(
+        crate::portable::device_account_keys::ClassicalKeys,
+        bool,
+        WriteReply<()>,
+    ),
+    /// Set the encryption stage at the core's accepted position and tell
+    /// the core, in one step of the store's thread (no commit lands
+    /// between). Without a running core, only a store with no schema. The
+    /// stage, and whether it may lower the stored one.
+    SetEncryptionSettings(
+        crate::portable::encryption_settings::ClassicalKeys,
+        bool,
+        WriteReply<crate::portable::encryption_settings::EncryptionSettings>,
+    ),
+    /// The device counts over the running core's rows, for the app (its
+    /// UUID) its clients open in the environment, under the settings
+    /// ([`crate::portable::encryption_key_counts::device_key_counts`]); none
+    /// for a store with no schema.
+    EncryptionKeyCounts(
+        String,
+        String,
+        crate::portable::encryption_settings::EncryptionSettings,
+        WriteReply<crate::portable::encryption_key_counts::DeviceKeyCounts>,
+    ),
+}
+
+impl HostJob {
+    fn run<C: jazz::storage::SqlConnection + Send>(self, state: &State<C>) {
+        match self {
+            Self::Tables(job) => match state {
+                State::Idle(Ok(file)) => job(file),
+                State::Running(owner) => job(&owner.db),
+                State::Idle(Err(error)) => job(&Unavailable(error.clone())),
+            },
+            Self::OpenRegistry(reply) => {
+                state.write("jazz_account_registry_open", registry::create_tables, reply)
+            }
+            Self::ExecuteAccount(command, reply) => state.write(
+                "jazz_account_registry_command",
+                async |conn| registry::apply_command(conn, &command).await,
+                reply,
+            ),
+            Self::RevokeSessions {
+                principal,
+                before_ms,
+                now_ms,
+                reply,
+            } => state.write(
+                "jazz_account_session_revocation",
+                async |conn| registry::record_revocation(conn, &principal, before_ms, now_ms).await,
+                reply,
+            ),
+            Self::PublishDeviceAccountKey { verified, reply } => state.write(
+                "jazz_device_account_key_publish",
+                async |conn| {
+                    crate::portable::device_account_keys::apply_publish(conn, &verified).await
+                },
+                reply,
+            ),
+            Self::ConfigureClassicalKeys(stage, reply) => state.write(
+                "jazz_device_account_settings_decide",
+                async |conn| crate::portable::device_account_keys::decide(conn, Some(stage)).await,
+                reply,
+            ),
+            Self::SetClassicalKeys(stage, allow_lowering, reply) => state.write(
+                "jazz_device_account_settings",
+                async |conn| {
+                    crate::portable::device_account_keys::store_classical_keys(
+                        conn,
+                        stage,
+                        allow_lowering,
+                    )
+                    .await
+                },
+                reply,
+            ),
+            Self::SetEncryptionSettings(next, allow_lowering, reply) => {
+                let _ = reply.send(state.core_db().and_then(|db| {
+                    let now = db.map_or(0, Db::accepted_through);
+                    let settings = state.written("jazz_encryption_settings", async |conn| {
+                        crate::portable::encryption_settings::store(conn, next, now, allow_lowering)
+                            .await
+                    })?;
+                    if db.is_some()
+                        && let State::Running(owner) = state
+                    {
+                        owner.set_encryption_settings(settings.clone());
+                    }
+                    Ok(settings)
+                }));
+            }
+            Self::EncryptionKeyCounts(app_id, environment, settings, reply) => {
+                let _ = reply.send(state.core_db().and_then(|db| {
+                    db.map_or(Ok(Default::default()), |db| {
+                        crate::portable::encryption_key_counts::device_key_counts(
+                            db,
+                            &app_id,
+                            &environment,
+                            &settings,
+                        )
+                    })
+                }));
+            }
+            Self::BackendSigningKey(reply) => state.write(
+                "jazz_backend_signing_key",
+                async |conn| signing::store_key(conn, signing::generate(uuid::Uuid::new_v4)).await,
+                reply,
+            ),
+        }
+    }
+}
 
 /// After a panic the runtime restarts on the store at most this often; a
 /// second panic sooner leaves it stopped and the store reports the fault.
@@ -25,6 +325,10 @@ pub(super) enum Work {
     Start(Start),
     /// Stop the runtime; the store keeps serving its host tables.
     Stop(std_mpsc::Sender<()>),
+    /// Read workers finished reads: answer them
+    /// (`Owner::collect_pooled_thin`), without a whole tick unless that ran
+    /// work on the store.
+    ReadsDone,
     Close,
 }
 
@@ -38,7 +342,7 @@ pub(super) struct Runtime {
 /// Open the runtime on the store.
 pub(super) struct Start {
     pub(super) runtime: Runtime,
-    pub(super) initial: Option<CatalogueChange>,
+    pub(super) initial: Option<InitialCatalogue>,
     pub(super) reply: std_mpsc::Sender<Result<(), CatalogueApplyError>>,
 }
 
@@ -55,66 +359,163 @@ pub(super) struct StoreThread {
     pub(super) host: std_mpsc::Sender<HostJob>,
     /// Committed host tables, read without waiting for the store's thread.
     /// An in-memory store lives as long as this connection to it.
-    pub(super) reader: Arc<HostReader>,
+    pub(super) reader: Arc<dyn crate::kv::CommittedReader>,
     pub(super) join: Mutex<Option<thread::JoinHandle<()>>>,
     pub(super) tick_queued: Arc<AtomicBool>,
     pub(super) fault: Arc<Mutex<Option<String>>>,
     /// The app the store serves (see [`AppStore::set_app`]).
     pub(super) app: Arc<Mutex<Option<String>>>,
+    /// The encryption stage the app's backend configured (see
+    /// [`AppStore::configure_encryption`]).
+    pub(super) encryption_configured: Arc<Mutex<Option<ClassicalKeys>>>,
+    /// The running runtime's held-rows gauge (see [`AppStore::held_rows`]).
+    pub(super) held: HeldGauge,
+    /// The running runtime's read workers (see [`AppStore::read_workers`]).
+    pub(super) read_status: ReadWorkersStatus,
     /// Tests: runtime ticks so far.
     #[cfg(test)]
     pub(super) ticks: Arc<AtomicU64>,
+    /// Tests: sessions served ahead of each host job ([`HostWaits`]).
+    #[cfg(test)]
+    pub(super) host_waits: HostWaits,
 }
 
-/// The file a store lives in.
-#[derive(Clone)]
-pub(super) enum Source {
-    /// The database file, and where its large-value bytes live.
-    File(PathBuf, Blobs),
-    /// An in-memory store shared by name within this process.
-    Memory(String),
-}
+/// The running runtime's [`jazz::db::HeldRows`], readable from any thread.
+#[derive(Clone, Default)]
+pub(super) struct HeldGauge(Arc<Mutex<Option<Arc<jazz::db::HeldRows>>>>);
 
-impl Source {
-    pub(super) fn new(storage: &StorageConfig) -> Self {
-        static NEXT_MEMORY_STORE: AtomicU64 = AtomicU64::new(0);
-        match storage {
-            StorageConfig::InMemory => Self::Memory(format!(
-                "jazz-server-{}-{}",
-                std::process::id(),
-                NEXT_MEMORY_STORE.fetch_add(1, Ordering::Relaxed)
-            )),
-            StorageConfig::SQLite { path, blobs } => Self::File(path.clone(), blobs.clone()),
+impl HeldGauge {
+    pub(super) fn publish(&self, held: Option<Arc<jazz::db::HeldRows>>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = held;
         }
     }
 
-    pub(super) fn open(&self) -> Result<StoreFile, String> {
-        match self {
-            Self::Memory(name) => StoreFile::shared_memory(name),
-            Self::File(path, _) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| format!("create {}: {error}", parent.display()))?;
-                }
-                // Every commit (rows, catalogue, account registry) is durable
-                // when it returns.
-                StoreFile::open(
-                    path,
-                    FileOptions {
-                        synchronous_full: true,
-                        ..FileOptions::default()
-                    },
-                )
-            }
+    fn sample(&self) -> HeldRowsSample {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map_or_else(HeldRowsSample::default, |held| HeldRowsSample {
+                rows: held.rows(),
+                bytes: held.bytes(),
+            })
+    }
+}
+
+/// Rows live subscriptions hold, as [`AppStore::held_rows`] read them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldRowsSample {
+    pub rows: u64,
+    /// An estimate, from a sample of each result's rows.
+    pub bytes: u64,
+}
+
+/// Opens the store-thread writer and reads of committed host tables for one database.
+/// Reopening the writer during runtime recovery must reach that same database.
+pub(super) trait SqliteProvider<C: jazz::storage::SqlConnection + Send>:
+    Send + Sync
+{
+    fn open_writer(&self) -> Result<StoreFile<C>, String>;
+    fn open_reader(&self) -> Result<HostReader<C>, String>;
+
+    /// Start `workers` read workers beside `owner`'s store thread, if this
+    /// store can run them (a SQLite file in WAL mode). `wake` asks the store
+    /// thread for a tick.
+    fn start_reads(
+        &self,
+        _owner: &mut Owner<C>,
+        _workers: usize,
+        _tuning: ReadWorkerTuning,
+        _wake: jazz::db::read_pool::Wake,
+        _status: ReadWorkersStatus,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct FileStore(PathBuf);
+
+impl SqliteProvider<jazz::storage::DefaultConnection> for FileStore {
+    fn open_writer(&self) -> Result<StoreFile, String> {
+        let path = &self.0;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
         }
-        .map_err(|error| format!("open server store: {error}"))
+        // Every commit (rows, catalogue, account registry) is durable when it returns.
+        block_on(StoreFile::open(
+            path,
+            FileOptions {
+                synchronous_full: true,
+                ..FileOptions::default()
+            },
+        ))
+        .map_err(writer_error)
     }
 
+    fn open_reader(&self) -> Result<HostReader, String> {
+        HostReader::open(&self.0, None).map_err(reader_error)
+    }
+
+    fn start_reads(
+        &self,
+        owner: &mut Owner,
+        workers: usize,
+        tuning: ReadWorkerTuning,
+        wake: jazz::db::read_pool::Wake,
+        status: ReadWorkersStatus,
+    ) -> Result<(), String> {
+        let Some(setup) = owner.reader_setup.clone().filter(|_| workers > 0) else {
+            return Ok(());
+        };
+        owner.reads = Some(
+            Reads::start(&owner.db, &self.0, workers, setup, tuning, wake, status)
+                .map_err(|error| format!("start read workers: {error}"))?,
+        );
+        Ok(())
+    }
+}
+
+struct MemoryStore(String);
+
+impl SqliteProvider<jazz::storage::DefaultConnection> for MemoryStore {
+    fn open_writer(&self) -> Result<StoreFile, String> {
+        block_on(StoreFile::shared_memory(&self.0)).map_err(writer_error)
+    }
+
+    fn open_reader(&self) -> Result<HostReader, String> {
+        HostReader::shared_memory(&self.0).map_err(reader_error)
+    }
+}
+
+impl<C, F> SqliteProvider<C> for F
+where
+    C: jazz::storage::SqlConnection + Send,
+    F: Fn() -> jazz::storage::Storage<C> + Send + Sync,
+{
+    fn open_writer(&self) -> Result<StoreFile<C>, String> {
+        block_on(StoreFile::from_storage(self())).map_err(writer_error)
+    }
+    fn open_reader(&self) -> Result<HostReader<C>, String> {
+        Ok(HostReader::from_storage(self()))
+    }
+}
+
+fn writer_error(error: jazz::db::Error) -> String {
+    format!("open server store: {error}")
+}
+
+fn reader_error(error: jazz::db::Error) -> String {
+    format!("open server store reader: {error}")
+}
+
+impl Blobs {
     /// The chunk store the runtime's large-value bytes go to, if not the
     /// database file.
     pub(super) fn chunk_store(&self) -> Result<Option<ChunkStoreChoice>, String> {
         match self {
-            Self::File(_, Blobs::Files(dir)) => jazz::chunk_store::FileChunkStore::new(dir)
+            Self::Files(dir) => jazz::chunk_store::FileChunkStore::new(dir)
                 .map(|store| {
                     Some(ChunkStoreChoice {
                         store: Arc::new(store),
@@ -122,20 +523,12 @@ impl Source {
                     })
                 })
                 .map_err(|error| format!("open large-value directory {}: {error}", dir.display())),
-            Self::File(_, Blobs::Network(network)) => Ok(Some(ChunkStoreChoice {
+            Self::Network(network) => Ok(Some(ChunkStoreChoice {
                 store: Arc::clone(&network.store),
                 network: true,
             })),
-            _ => Ok(None),
+            Self::InFile => Ok(None),
         }
-    }
-
-    pub(super) fn reader(&self) -> Result<HostReader, String> {
-        match self {
-            Self::Memory(name) => HostReader::shared_memory(name),
-            Self::File(path, _) => HostReader::open(path, None),
-        }
-        .map_err(|error| format!("open server store reader: {error}"))
     }
 }
 
@@ -272,7 +665,7 @@ impl Lane {
         name: &str,
         store: Arc<dyn jazz::chunk_store::ChunkStore>,
         work: std_mpsc::Sender<Work>,
-        finish: fn(&mut Owner, jazz::chunk_store::ChunkIoDone),
+        finish: fn(jazz::chunk_store::ChunkIoDone) -> Job,
     ) -> Result<Self, String> {
         let (sender, receiver) = std_mpsc::channel::<jazz::chunk_store::ChunkIo>();
         let (cancel, mut cancelled) = futures::channel::oneshot::channel::<()>();
@@ -290,7 +683,7 @@ impl Lane {
                             futures::future::Either::Left((done, _)) => done,
                             futures::future::Either::Right(_) => return,
                         };
-                    let finish: Job = Box::new(move |owner: &mut Owner| finish(owner, done));
+                    let finish = finish(done);
                     if work.send(Work::Owner(finish)).is_err() {
                         return;
                     }
@@ -332,11 +725,11 @@ impl ChunkIoRunner {
                 "jazz-chunk-io",
                 Arc::clone(&store),
                 work.clone(),
-                Owner::finish_chunk_io,
+                Job::ChunkIo,
             )?,
             out: std::cell::Cell::new(false),
             backoff: Backoff::default(),
-            fetches: Lane::start("jazz-chunk-fetch", store, work, Owner::finish_chunk_fetches)?,
+            fetches: Lane::start("jazz-chunk-fetch", store, work, Job::ChunkFetch)?,
             fetching: std::cell::Cell::new(false),
             fetch_backoff: Backoff::default(),
         })
@@ -345,7 +738,7 @@ impl ChunkIoRunner {
     /// Hand the runtime's next batch over, unless one is out or the last
     /// failed too recently; then hand over what reads wait on beside it,
     /// unless fetches are out or failed too recently.
-    pub(super) fn pump(&self, owner: &Owner) {
+    pub(super) fn pump<C: jazz::storage::SqlConnection + Send>(&self, owner: &Owner<C>) {
         let Plan {
             batch,
             fetches,
@@ -353,9 +746,9 @@ impl ChunkIoRunner {
         } = self.plan();
         if batch {
             let taken = if fetches {
-                owner.db.take_chunk_io()
+                block_on(owner.db.take_chunk_io())
             } else {
-                owner.db.take_chunk_io_holding_fetches()
+                block_on(owner.db.take_chunk_io_holding_fetches())
             };
             match taken {
                 // Nothing to do: dropping an empty batch ends it.
@@ -373,7 +766,7 @@ impl ChunkIoRunner {
         if !fetch_lane {
             return;
         }
-        match owner.db.take_chunk_fetches() {
+        match block_on(owner.db.take_chunk_fetches()) {
             Ok(Some(io)) => {
                 self.fetching.set(true);
                 if !self.fetches.send(io) {
@@ -423,7 +816,29 @@ impl ChunkIoRunner {
 impl AppStore {
     /// Open the store `storage` names on its own thread.
     pub fn open(storage: &StorageConfig) -> Result<Self, String> {
-        let source = Source::new(storage);
+        match &storage.backend {
+            StorageBackend::Persistent { path } => {
+                Self::open_provider(Arc::new(FileStore(path.join("jazz.sqlite"))), storage)
+            }
+            StorageBackend::Managed(store) => store.0.clone().open_store(storage),
+            StorageBackend::InMemory => {
+                static NEXT_MEMORY_STORE: AtomicU64 = AtomicU64::new(0);
+                Self::open_provider(
+                    Arc::new(MemoryStore(format!(
+                        "jazz-server-{}-{}",
+                        std::process::id(),
+                        NEXT_MEMORY_STORE.fetch_add(1, Ordering::Relaxed)
+                    ))),
+                    storage,
+                )
+            }
+        }
+    }
+    pub(super) fn open_provider<C: jazz::storage::SqlConnection + Send>(
+        provider: Arc<dyn SqliteProvider<C>>,
+        storage: &StorageConfig,
+    ) -> Result<Self, String> {
+        let blobs = storage.blobs.clone();
         let (work, receiver) = std_mpsc::channel::<Work>();
         let thread_wake = work.clone();
         let (host, host_jobs) = std_mpsc::channel::<HostJob>();
@@ -431,20 +846,35 @@ impl AppStore {
         let tick_queued = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(Mutex::new(None));
         let app = Arc::new(Mutex::new(None));
-        let (thread_source, thread_ticks, thread_fault, thread_app) = (
-            source.clone(),
+        let encryption_configured = Arc::new(Mutex::new(None));
+        let thread_encryption_configured = Arc::clone(&encryption_configured);
+        let held = HeldGauge::default();
+        let read_status = ReadWorkersStatus::default();
+        let thread_read_status = read_status.clone();
+        let read_workers = storage.read_worker_count();
+        let read_tuning = storage.read_tuning.clone();
+        let (thread_provider, thread_ticks, thread_fault, thread_app, thread_held) = (
+            Arc::clone(&provider),
             Arc::clone(&tick_queued),
             Arc::clone(&fault),
             Arc::clone(&app),
+            held.clone(),
         );
         #[cfg(test)]
         let ticks = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let thread_tick_count = Arc::clone(&ticks);
-        let join = thread::Builder::new()
-            .name("jazz-server-store".to_owned())
+        #[cfg(test)]
+        let host_waits = HostWaits::default();
+        #[cfg(test)]
+        let thread_host_waits = host_waits.clone();
+        let mut thread = thread::Builder::new().name("jazz-server-store".to_owned());
+        if let Some(bytes) = storage.store_stack {
+            thread = thread.stack_size(bytes);
+        }
+        let join = thread
             .spawn(move || {
-                let file = match thread_source.open() {
+                let file = match thread_provider.open_writer() {
                     Ok(file) => {
                         let _ = opened_tx.send(Ok(()));
                         file
@@ -455,7 +885,8 @@ impl AppStore {
                     }
                 };
                 StoreLoop {
-                    source: thread_source,
+                    provider: thread_provider,
+                    blobs,
                     work: receiver,
                     wake: thread_wake,
                     host: host_jobs,
@@ -463,11 +894,20 @@ impl AppStore {
                     tick_queued: thread_ticks,
                     fault: thread_fault,
                     app: thread_app,
+                    encryption_configured: thread_encryption_configured,
+                    held: thread_held,
+                    read_workers,
+                    read_tuning,
+                    read_status: thread_read_status,
+                    reads_queued: Arc::default(),
+                    tick_wanted: false,
                     state: State::Idle(Ok(file)),
                     started: None,
                     restarted: None,
                     #[cfg(test)]
                     ticks: thread_tick_count,
+                    #[cfg(test)]
+                    host_waits: thread_host_waits,
                 }
                 .run();
             })
@@ -476,7 +916,7 @@ impl AppStore {
             .recv()
             .map_err(|_| "server store thread exited before opening".to_owned())
             .and_then(|opened| opened)
-            .and_then(|()| source.reader());
+            .and_then(|()| provider.open_reader());
         let reader = match opened {
             Ok(reader) => Arc::new(reader),
             Err(error) => {
@@ -494,10 +934,21 @@ impl AppStore {
                 tick_queued,
                 fault,
                 app,
+                encryption_configured,
+                held,
+                read_status,
                 #[cfg(test)]
                 ticks,
+                #[cfg(test)]
+                host_waits,
             }),
         })
+    }
+
+    /// Tests: sessions served ahead of each host job ([`HostWaits`]).
+    #[cfg(test)]
+    pub(crate) fn host_waits(&self) -> HostWaits {
+        self.inner.host_waits.clone()
     }
 
     /// Name the app this store serves in its reports (slow queries).
@@ -508,9 +959,25 @@ impl AppStore {
         }
     }
 
+    /// The `encryption.classicalKeys` the app's backend configured for a
+    /// core it opens itself: stored when the runtime opens on a store that
+    /// holds no stage yet, in place of the one the core would decide.
+    /// Takes effect when the runtime next opens.
+    pub fn configure_encryption(&self, stage: ClassicalKeys) {
+        if let Ok(mut slot) = self.inner.encryption_configured.lock() {
+            *slot = Some(stage);
+        }
+    }
+
+    /// Rows the running runtime's live subscriptions hold, and an estimate
+    /// of their bytes ([`jazz::db::HeldRows`]); zero while none runs.
+    pub fn held_rows(&self) -> HeldRowsSample {
+        self.inner.held.sample()
+    }
+
     /// A store that lives as long as its handles.
     pub fn memory() -> Result<Self, String> {
-        Self::open(&StorageConfig::InMemory)
+        Self::open(&StorageConfig::in_memory())
     }
 
     /// Key-value access to one host table.
@@ -521,6 +988,8 @@ impl AppStore {
             HostSender {
                 host: self.inner.host.clone(),
                 wake: self.sender()?,
+                #[cfg(test)]
+                waits: self.inner.host_waits.clone(),
             },
         ))
     }
@@ -532,6 +1001,8 @@ impl AppStore {
             HostSender {
                 host: self.inner.host.clone(),
                 wake: self.sender()?,
+                #[cfg(test)]
+                waits: self.inner.host_waits.clone(),
             },
         ))
     }
@@ -543,6 +1014,8 @@ impl AppStore {
             HostSender {
                 host: self.inner.host.clone(),
                 wake: self.sender()?,
+                #[cfg(test)]
+                waits: self.inner.host_waits.clone(),
             },
         ))
     }
@@ -552,6 +1025,20 @@ impl AppStore {
     /// reports itself unhealthy so it is restarted.
     pub fn fault(&self) -> Option<String> {
         self.inner.fault.lock().ok().and_then(|fault| fault.clone())
+    }
+
+    /// The running runtime's read workers, if it runs any: how many, and
+    /// while they cannot serve, why (their reads run on the store thread
+    /// instead) and how many reads did.
+    pub fn read_workers(&self) -> Option<ReadWorkersState> {
+        self.inner.read_status.get()
+    }
+
+    /// What the running runtime's read workers hold now, if it runs any:
+    /// how many keep a connection open, how many may, and each one's
+    /// SQLite memory (page cache, schema, prepared statements).
+    pub fn read_worker_usage(&self) -> Option<ReadWorkersUsage> {
+        self.inner.read_status.usage()
     }
 
     pub(super) fn sender(&self) -> Result<std_mpsc::Sender<Work>, String> {
@@ -596,8 +1083,9 @@ impl AppStore {
         &self,
         schema: JazzSchema,
         change: CatalogueChange,
+        kept: crate::portable::deployment::KeptValues,
     ) -> Result<ServerRuntimeHandle, CatalogueApplyError> {
-        self.start_with_catalogue(schema, NodeRole::Core, true, false, Some(change))
+        self.start_with_catalogue(schema, NodeRole::Core, true, false, Some((change, kept)))
     }
 
     fn start_with_catalogue(
@@ -606,7 +1094,7 @@ impl AppStore {
         role: NodeRole,
         any_stored_catalogue: bool,
         owns_store: bool,
-        initial: Option<CatalogueChange>,
+        initial: Option<InitialCatalogue>,
     ) -> Result<ServerRuntimeHandle, CatalogueApplyError> {
         if role == NodeRole::Relay {
             return Err("relay nodes are not supported yet on SQLite"
@@ -683,11 +1171,271 @@ impl AppStore {
 pub(crate) struct HostSender {
     pub(super) host: std_mpsc::Sender<HostJob>,
     pub(super) wake: std_mpsc::Sender<Work>,
+    #[cfg(test)]
+    pub(super) waits: HostWaits,
+}
+
+/// Tests: how many runtime ticks finished, and how many sessions they
+/// served, while each host job waited in the queue, counted at its enqueue
+/// and when it runs. The store drains host work before every tick, so a job
+/// waits for at most the tick in progress when it was queued.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct HostWaits(Arc<HostWaitsInner>);
+
+/// Tests: what ran ahead of one host job while it was queued.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ahead {
+    /// Runtime ticks that finished.
+    pub(crate) ticks: u64,
+    /// Sessions those ticks served.
+    pub(crate) sessions: u64,
+}
+
+/// Tests: store rounds a [`HostWaits`] wait lets pass without what it waits
+/// for before failing. Rounds, not real time: a store thread that is slow
+/// under load still counts the same rounds.
+#[cfg(test)]
+const HOST_WAIT_ROUNDS: u64 = 1000;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct HostWaitsInner {
+    /// Sessions served by finished ticks so far.
+    served: AtomicU64,
+    /// Runtime ticks finished so far.
+    ticks: AtomicU64,
+    /// Rounds the store thread started so far.
+    rounds: AtomicU64,
+    /// The store thread's loop has ended (returned or panicked).
+    stopped: std::sync::atomic::AtomicBool,
+    /// The `served` and `ticks` counts at each queued job's enqueue, oldest
+    /// first: host work runs in the order it was queued.
+    queued: Mutex<VecDeque<(u64, u64)>>,
+    /// What ran ahead of each job that ran.
+    ahead: Mutex<Vec<Ahead>>,
+    /// The store's slices of real time never run out ([`Self::hold_slices`]).
+    held: std::sync::atomic::AtomicBool,
+    /// A runtime tick is in progress.
+    ticking: std::sync::atomic::AtomicBool,
+    /// The store waits for work without its idle tick
+    /// ([`HostWaits::hold_idle_ticks`]).
+    idle_held: std::sync::atomic::AtomicBool,
+    /// Received frame batches the store thread took so far.
+    receives: AtomicU64,
+    /// `receives` when the store thread last waited for work with nothing
+    /// left to do.
+    idle_after: AtomicU64,
+    /// The store thread is waiting for work now, with nothing left to do.
+    waiting: std::sync::atomic::AtomicBool,
+    /// Runtime jobs sent to the store thread through the runtime handle so
+    /// far (large-value I/O results are not).
+    jobs_sent: AtomicU64,
+    /// Runtime jobs the store thread took so far.
+    jobs_taken: AtomicU64,
+}
+
+#[cfg(test)]
+impl HostWaits {
+    fn enqueue(&self, send: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let mut queued = self.0.queued.lock().expect("host waits");
+        queued.push_back((
+            self.0.served.load(Ordering::Acquire),
+            self.0.ticks.load(Ordering::Acquire),
+        ));
+        let sent = send();
+        if sent.is_err() {
+            queued.pop_back();
+        }
+        sent
+    }
+
+    fn ran(&self) {
+        let queued_at = self.0.queued.lock().expect("host waits").pop_front();
+        if let Some((served, ticks)) = queued_at {
+            let ahead = Ahead {
+                ticks: self.0.ticks.load(Ordering::Acquire) - ticks,
+                sessions: self.0.served.load(Ordering::Acquire) - served,
+            };
+            self.0.ahead.lock().expect("host waits").push(ahead);
+        }
+    }
+
+    /// A tick finished; `served` is the sessions served so far, when the
+    /// runtime is still running.
+    fn ticked(&self, served: Option<u64>) {
+        if let Some(total) = served {
+            self.0.served.store(total, Ordering::Release);
+        }
+        self.0.ticks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn round(&self) {
+        self.0.rounds.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks the store loop stopped when dropped, also on a panic.
+    fn stopped_on_drop(&self) -> impl Drop + use<> {
+        struct Stopped(HostWaits);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                self.0.0.stopped.store(true, Ordering::Release);
+            }
+        }
+        Stopped(self.clone())
+    }
+
+    /// Wait until `done`, failing with `what` if the store thread stops or
+    /// [`HOST_WAIT_ROUNDS`] of its rounds pass without it.
+    pub(crate) fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+        let start = self.0.rounds.load(Ordering::Acquire);
+        while !done() {
+            assert!(
+                !self.0.stopped.load(Ordering::Acquire),
+                "{what}: the store thread stopped"
+            );
+            let rounds = self.0.rounds.load(Ordering::Acquire) - start;
+            assert!(
+                rounds <= HOST_WAIT_ROUNDS,
+                "{what}: {rounds} store rounds passed without it"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Hold the store's slice clock still: a round's work is never cut
+    /// short by real time, so what runs ahead of host work does not depend
+    /// on the machine's speed or load.
+    pub(crate) fn hold_slices(&self) {
+        self.0.held.store(true, Ordering::Release);
+    }
+
+    /// No idle ticks: with nothing to do the store waits for work as long
+    /// as it takes, so every tick is one that work asked for.
+    pub(crate) fn hold_idle_ticks(&self) {
+        self.0.idle_held.store(true, Ordering::Release);
+    }
+
+    fn idle_ticks_held(&self) -> bool {
+        self.0.idle_held.load(Ordering::Acquire)
+    }
+
+    fn received(&self) {
+        self.0.receives.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn idle(&self) {
+        let receives = self.0.receives.load(Ordering::Acquire);
+        self.0.idle_after.store(receives, Ordering::Release);
+        self.0.waiting.store(true, Ordering::Release);
+    }
+
+    fn woke(&self) {
+        self.0.waiting.store(false, Ordering::Release);
+    }
+
+    fn job_sent(&self) {
+        self.0.jobs_sent.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn job_taken(&self) {
+        self.0.jobs_taken.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Runtime jobs or host work sent to the store thread that it has not
+    /// taken yet.
+    fn in_flight(&self) -> bool {
+        self.0.jobs_sent.load(Ordering::Acquire) != self.0.jobs_taken.load(Ordering::Acquire)
+            || !self.0.queued.lock().expect("host waits").is_empty()
+    }
+
+    /// Received frame batches the store thread has taken so far.
+    pub(crate) fn receives(&self) -> u64 {
+        self.0.receives.load(Ordering::Acquire)
+    }
+
+    /// Wait until the store thread has taken `receives` received frame
+    /// batches in all and then had nothing left to do, failing as
+    /// [`Self::wait_until`] does. Yields to the calling task's runtime,
+    /// which may be what still has to hand the batches over.
+    ///
+    /// Also fails when the batches can no longer come: the store waits for
+    /// work short of them, and stays waiting, with nothing sent to it and
+    /// not taken, while every task of the calling runtime (a current-thread
+    /// one, which hands the batches over) runs until it waits too. That is
+    /// seen on tokio's paused clock, which moves on only once no task can
+    /// run.
+    pub(crate) async fn idle_after_receives(&self, what: &str, receives: u64) {
+        let mut since = self.0.rounds.load(Ordering::Acquire);
+        let mut seen = self.0.receives.load(Ordering::Acquire);
+        while self.0.idle_after.load(Ordering::Acquire) < receives {
+            if self.0.waiting.load(Ordering::Acquire) {
+                let rounds = self.0.rounds.load(Ordering::Acquire);
+                let taken = self.0.receives.load(Ordering::Acquire);
+                tokio::time::pause();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::time::resume();
+                let still = self.0.waiting.load(Ordering::Acquire)
+                    && !self.in_flight()
+                    && self.0.rounds.load(Ordering::Acquire) == rounds
+                    && self.0.receives.load(Ordering::Acquire) == taken;
+                assert!(
+                    !still,
+                    "{what}: the store has nothing left to do after taking {taken} of {receives} received batches, and no more are on their way"
+                );
+            }
+            assert!(
+                !self.0.stopped.load(Ordering::Acquire),
+                "{what}: the store thread stopped"
+            );
+            // Batches still on their way count as progress.
+            let now = self.0.receives.load(Ordering::Acquire);
+            if now != seen {
+                seen = now;
+                since = self.0.rounds.load(Ordering::Acquire);
+            }
+            let rounds = self.0.rounds.load(Ordering::Acquire) - since;
+            assert!(
+                rounds <= HOST_WAIT_ROUNDS,
+                "{what}: {rounds} store rounds passed without it"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait until a runtime tick is in progress.
+    pub(crate) fn wait_for_tick(&self) {
+        self.wait_until("a runtime tick", || self.0.ticking.load(Ordering::Acquire));
+    }
+
+    /// Runtime ticks finished so far.
+    pub(crate) fn ticks(&self) -> u64 {
+        self.0.ticks.load(Ordering::Acquire)
+    }
+
+    /// Sessions served by the runtime's ticks so far.
+    pub(crate) fn sessions_served(&self) -> u64 {
+        self.0.served.load(Ordering::Acquire)
+    }
+
+    /// What ran ahead of each host job that ran since the last call.
+    pub(crate) fn take(&self) -> Vec<Ahead> {
+        std::mem::take(&mut *self.0.ahead.lock().expect("host waits"))
+    }
 }
 
 impl HostSender {
-    pub(crate) fn send(&self, job: HostJob) -> Result<(), String> {
+    pub(crate) fn send(&self, job: HostTableJob) -> Result<(), String> {
+        self.enqueue(HostJob::Tables(job))
+    }
+
+    pub(crate) fn enqueue(&self, job: HostJob) -> Result<(), String> {
         let closed = "server store is closed";
+        #[cfg(test)]
+        self.waits
+            .enqueue(|| self.host.send(job).map_err(|_| closed.to_owned()))?;
+        #[cfg(not(test))]
         self.host.send(job).map_err(|_| closed.to_owned())?;
         self.wake.send(Work::Host).map_err(|_| closed.to_owned())
     }
@@ -696,33 +1444,37 @@ impl HostSender {
 /// Host tables of a store that could not be opened: each use reports why.
 pub(super) struct Unavailable(pub(super) String);
 
+#[async_trait::async_trait(?Send)]
 impl HostTables for Unavailable {
-    fn catalogue(&self) -> Result<CatalogueRows, jazz::db::Error> {
+    async fn catalogue(&self) -> Result<CatalogueRows, jazz::db::Error> {
         Err(self.error())
     }
 
-    fn catalogue_put(&self, _: &jazz::catalogue::CataloguePut) -> Result<(), jazz::db::Error> {
+    async fn catalogue_put(
+        &self,
+        _: &jazz::catalogue::CataloguePut,
+    ) -> Result<(), jazz::db::Error> {
         Err(self.error())
     }
 
-    fn host_get(&self, _: HostTable, _: &[u8]) -> Result<Option<Vec<u8>>, jazz::db::Error> {
+    async fn host_get(&self, _: HostTable, _: &[u8]) -> Result<Option<Vec<u8>>, jazz::db::Error> {
         Err(self.error())
     }
-    fn host_prefix(
+    async fn host_prefix(
         &self,
         _: HostTable,
         _: &[u8],
     ) -> Result<Vec<jazz::host::HostPair>, jazz::db::Error> {
         Err(self.error())
     }
-    fn host_put_many(
+    async fn host_put_many(
         &self,
         _: HostTable,
         _: &[jazz::host::HostPair],
     ) -> Result<(), jazz::db::Error> {
         Err(self.error())
     }
-    fn host_put_if_absent(
+    async fn host_put_if_absent(
         &self,
         _: HostTable,
         _: &[u8],
@@ -730,13 +1482,7 @@ impl HostTables for Unavailable {
     ) -> Result<Option<Vec<u8>>, jazz::db::Error> {
         Err(self.error())
     }
-    fn host_delete(&self, _: HostTable, _: &[u8]) -> Result<(), jazz::db::Error> {
-        Err(self.error())
-    }
-    fn host_sql(
-        &self,
-        _: &mut dyn FnMut(&jazz::storage::Storage) -> Result<(), jazz::db::Error>,
-    ) -> Result<(), jazz::db::Error> {
+    async fn host_delete(&self, _: HostTable, _: &[u8]) -> Result<(), jazz::db::Error> {
         Err(self.error())
     }
 }
@@ -748,8 +1494,9 @@ impl Unavailable {
 }
 
 /// The store thread.
-pub(super) struct StoreLoop {
-    pub(super) source: Source,
+pub(super) struct StoreLoop<C: jazz::storage::SqlConnection + Send> {
+    provider: Arc<dyn SqliteProvider<C>>,
+    blobs: Blobs,
     pub(super) work: std_mpsc::Receiver<Work>,
     /// Hands runtime work back to this loop (a network chunk store's
     /// finished batches).
@@ -760,26 +1507,82 @@ pub(super) struct StoreLoop {
     pub(super) tick_queued: Arc<AtomicBool>,
     pub(super) fault: Arc<Mutex<Option<String>>>,
     pub(super) app: Arc<Mutex<Option<String>>>,
-    pub(super) state: State,
+    pub(super) encryption_configured: Arc<Mutex<Option<ClassicalKeys>>>,
+    pub(super) held: HeldGauge,
+    /// How many read workers a runtime runs beside this thread, if its
+    /// store can ([`SqliteProvider::start_reads`]).
+    pub(super) read_workers: usize,
+    /// How they trade memory for reads.
+    pub(super) read_tuning: ReadWorkerTuning,
+    pub(super) read_status: ReadWorkersStatus,
+    /// A [`Work::ReadsDone`] is on its way.
+    pub(super) reads_queued: Arc<AtomicBool>,
+    /// Work handled since the last check needs a tick.
+    pub(super) tick_wanted: bool,
+    pub(super) state: State<C>,
     /// What the running runtime was opened with, to restart it.
     pub(super) started: Option<Runtime>,
     pub(super) restarted: Option<Instant>,
     #[cfg(test)]
     pub(super) ticks: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(super) host_waits: HostWaits,
 }
 
 // One per store: its size does not matter.
 #[allow(clippy::large_enum_variant)]
-pub(super) enum State {
+pub(super) enum State<C: jazz::storage::SqlConnection + Send> {
     /// No runtime: the host tables on the file, or why it could not be
     /// opened (tried again on the next host work).
-    Idle(Result<StoreFile, String>),
-    Running(Owner),
+    Idle(Result<StoreFile<C>, String>),
+    Running(Owner<C>),
 }
 
-impl StoreLoop {
+impl<C: jazz::storage::SqlConnection + Send> State<C> {
+    fn write<T>(
+        &self,
+        name: &str,
+        f: impl AsyncFnOnce(&jazz::storage::Storage<C>) -> Result<T, jazz::db::Error>,
+        reply: WriteReply<T>,
+    ) {
+        let _ = reply.send(self.written(name, f));
+    }
+
+    /// The running core's database; `None` for a store no core runs on that
+    /// has no schema (no rows, position 0); else why its rows are out of reach.
+    fn core_db(&self) -> Result<Option<&Db<C>>, jazz::db::Error> {
+        let unavailable = |error: String| jazz::db::Error::new(jazz::db::ErrorCode::Storage, error);
+        match self {
+            Self::Running(owner) => Ok(Some(&owner.db)),
+            Self::Idle(Ok(file)) if block_on(file.catalogue())?.schemas.is_empty() => Ok(None),
+            Self::Idle(Ok(_)) => Err(unavailable("the app's core is not running".to_owned())),
+            Self::Idle(Err(error)) => Err(unavailable(error.clone())),
+        }
+    }
+
+    fn written<T>(
+        &self,
+        name: &str,
+        f: impl AsyncFnOnce(&jazz::storage::Storage<C>) -> Result<T, jazz::db::Error>,
+    ) -> Result<T, jazz::db::Error> {
+        match self {
+            Self::Idle(Ok(file)) => block_on(file.host_write(name, f)),
+            Self::Running(owner) => block_on(owner.db.host_write(name, f)),
+            Self::Idle(Err(error)) => Err(jazz::db::Error::new(
+                jazz::db::ErrorCode::Storage,
+                error.clone(),
+            )),
+        }
+    }
+}
+
+impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
     pub(super) fn run(mut self) {
+        #[cfg(test)]
+        let _stopped = self.host_waits.stopped_on_drop();
         loop {
+            #[cfg(test)]
+            self.host_waits.round();
             let inbound = self.owner().is_some_and(|owner| owner.inbound_pending());
             let busy = inbound || !self.backlog.is_empty();
             let first = if busy {
@@ -788,14 +1591,19 @@ impl StoreLoop {
                     Err(std_mpsc::TryRecvError::Empty) => None,
                     Err(std_mpsc::TryRecvError::Disconnected) => break,
                 }
-            } else if self.owner().is_some() {
+            } else if self.owner().is_some() && !self.idle_ticks_held() {
                 match self.work.recv_timeout(IDLE_TICK) {
                     Ok(next) => Some(next),
                     Err(std_mpsc::RecvTimeoutError::Timeout) => None,
                     Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
-                match self.work.recv() {
+                #[cfg(test)]
+                self.host_waits.idle();
+                let next = self.work.recv();
+                #[cfg(test)]
+                self.host_waits.woke();
+                match next {
                     Ok(next) => Some(next),
                     Err(_) => break,
                 }
@@ -807,12 +1615,23 @@ impl StoreLoop {
             let mut next = first;
             while let Some(item) = next.take() {
                 self.host_work(deadline);
-                tick |= !matches!(item, Work::Host);
+                tick |= !matches!(item, Work::Host | Work::ReadsDone);
+                #[cfg(test)]
+                if let Work::Owner(job) = &item {
+                    // Large-value I/O lanes send their results directly.
+                    if !matches!(job, Job::ChunkIo(..) | Job::ChunkFetch(..)) {
+                        self.host_waits.job_taken();
+                    }
+                    if matches!(job, Job::Receive(..)) {
+                        self.host_waits.received();
+                    }
+                }
                 if !self.handle(item) {
                     self.stop();
                     return;
                 }
-                if Instant::now() >= deadline {
+                tick |= std::mem::take(&mut self.tick_wanted);
+                if self.slice_over(deadline) {
                     break;
                 }
                 next = self.work.try_recv().ok();
@@ -820,15 +1639,40 @@ impl StoreLoop {
             self.host_work(deadline);
             if tick && self.owner().is_some() {
                 self.tick_queued.store(false, Ordering::Release);
+                #[cfg(test)]
+                self.host_waits.0.ticking.store(true, Ordering::Release);
                 self.on_owner(Owner::tick);
                 #[cfg(test)]
                 self.ticks.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                self.host_waits
+                    .ticked(self.owner().map(|owner| owner.sessions_served_for_test()));
+                #[cfg(test)]
+                self.host_waits.0.ticking.store(false, Ordering::Release);
             }
         }
         self.stop();
     }
 
-    pub(super) fn owner(&self) -> Option<&Owner> {
+    /// Tests may turn the idle tick off ([`HostWaits::hold_idle_ticks`]).
+    fn idle_ticks_held(&self) -> bool {
+        #[cfg(test)]
+        return self.host_waits.idle_ticks_held();
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Whether this round's [`TICK_SLICE`] of real time is used up. Never,
+    /// for a test that holds the slice clock ([`HostWaits::hold_slices`]).
+    fn slice_over(&self, deadline: Instant) -> bool {
+        #[cfg(test)]
+        if self.host_waits.0.held.load(Ordering::Acquire) {
+            return false;
+        }
+        Instant::now() >= deadline
+    }
+
+    pub(super) fn owner(&self) -> Option<&Owner<C>> {
         match &self.state {
             State::Running(owner) => Some(owner),
             State::Idle(_) => None,
@@ -838,7 +1682,7 @@ impl StoreLoop {
     /// Run queued host work, ahead of runtime work, until `deadline`.
     pub(super) fn host_work(&mut self, deadline: Instant) {
         self.backlog.extend(self.host.try_iter());
-        while Instant::now() < deadline
+        while !self.slice_over(deadline)
             && let Some(job) = self.backlog.pop_front()
         {
             self.host_job(job);
@@ -846,20 +1690,18 @@ impl StoreLoop {
     }
 
     pub(super) fn host_job(&mut self, job: HostJob) {
+        #[cfg(test)]
+        self.host_waits.ran();
         if let State::Idle(Err(_)) = self.state {
-            self.state = State::Idle(self.source.open());
+            self.state = State::Idle(self.provider.open_writer());
         }
-        let ran = match &self.state {
-            State::Idle(Ok(file)) => catch_unwind(AssertUnwindSafe(|| job(file))),
-            State::Idle(Err(error)) => {
-                catch_unwind(AssertUnwindSafe(|| job(&Unavailable(error.clone()))))
-            }
-            State::Running(owner) => catch_unwind(AssertUnwindSafe(|| {
-                job(&owner.db);
-                #[cfg(test)]
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            job.run(&self.state);
+            #[cfg(test)]
+            if let State::Running(owner) = &self.state {
                 owner.assert_holds_nothing("host work");
-            })),
-        };
+            }
+        }));
         if let Err(panic) = ran {
             let panic = panic_message(&*panic);
             match self.state {
@@ -868,7 +1710,7 @@ impl StoreLoop {
                 State::Idle(_) => {
                     tracing::error!(%panic, "server store host work panicked");
                     self.state = State::Idle(Err(String::new()));
-                    self.state = State::Idle(self.source.open());
+                    self.state = State::Idle(self.provider.open_writer());
                 }
             }
         }
@@ -880,7 +1722,7 @@ impl StoreLoop {
             // Run before every item.
             Work::Host => {}
             // Without a runtime the job is dropped, and its caller told so.
-            Work::Owner(job) => self.on_owner(job),
+            Work::Owner(job) => self.on_owner(|owner| job.run(owner)),
             Work::Start(start) => {
                 let started = match &self.state {
                     State::Running(_) => {
@@ -894,6 +1736,12 @@ impl StoreLoop {
                 self.stop();
                 let _ = reply.send(());
             }
+            Work::ReadsDone => {
+                self.reads_queued.store(false, Ordering::Release);
+                let mut ran = false;
+                self.on_owner(|owner| ran = owner.collect_pooled_thin());
+                self.tick_wanted |= ran;
+            }
             Work::Close => return false,
         }
         true
@@ -905,7 +1753,7 @@ impl StoreLoop {
     pub(super) fn open_runtime(
         &mut self,
         runtime: Runtime,
-        initial: Option<CatalogueChange>,
+        initial: Option<InitialCatalogue>,
     ) -> Result<(), CatalogueApplyError> {
         let file = match std::mem::replace(&mut self.state, State::Idle(Err(String::new()))) {
             State::Idle(file) => file,
@@ -919,19 +1767,44 @@ impl StoreLoop {
                 Owner::open(
                     runtime.schema.clone(),
                     file,
-                    self.source.chunk_store()?,
+                    self.blobs.chunk_store()?,
                     self.wake.clone(),
                     runtime.any_stored_catalogue,
                     self.app.lock().ok().and_then(|app| app.clone()),
+                    self.provider.open_reader().is_ok(),
                     initial,
+                    self.encryption_configured
+                        .lock()
+                        .ok()
+                        .and_then(|stage| *stage),
                 )
             }))
             .unwrap_or_else(|panic| {
                 Err(format!("opening the runtime panicked: {}", panic_message(&*panic)).into())
             })
         });
+        let opened = opened.and_then(|mut owner| {
+            match self.provider.start_reads(
+                &mut owner,
+                self.read_workers,
+                self.read_tuning.clone(),
+                self.read_wake(),
+                self.read_status.clone(),
+            ) {
+                Ok(()) => Ok(owner),
+                // Tests see a pool that cannot start instead of its
+                // fallback.
+                Err(error) if cfg!(any(test, feature = "test")) => Err(error.into()),
+                Err(error) => {
+                    tracing::error!(%error, "read workers did not start; reads run on the store thread");
+                    self.read_status.not_started(self.read_workers);
+                    Ok(owner)
+                }
+            }
+        });
         match opened {
             Ok(owner) => {
+                self.held.publish(Some(owner.db.held_rows()));
                 self.state = State::Running(owner);
                 self.started = Some(runtime);
                 // A runtime is serving again: the server is healthy.
@@ -941,14 +1814,28 @@ impl StoreLoop {
                 Ok(())
             }
             Err(error) => {
-                self.state = State::Idle(self.source.open());
+                self.state = State::Idle(self.provider.open_writer());
                 Err(error)
             }
         }
     }
 
+    /// Asks this thread to answer reads its read workers finished
+    /// ([`Work::ReadsDone`]). Requests coalesce.
+    fn read_wake(&self) -> jazz::db::read_pool::Wake {
+        let work = Mutex::new(self.wake.clone());
+        let queued = Arc::clone(&self.reads_queued);
+        Arc::new(move || {
+            if !queued.swap(true, Ordering::AcqRel)
+                && let Ok(work) = work.lock()
+            {
+                let _ = work.send(Work::ReadsDone);
+            }
+        })
+    }
+
     /// Run `f` on the runtime, if one is running.
-    pub(super) fn on_owner(&mut self, f: impl FnOnce(&mut Owner)) {
+    pub(super) fn on_owner(&mut self, f: impl FnOnce(&mut Owner<C>)) {
         let State::Running(owner) = &mut self.state else {
             return;
         };
@@ -1006,10 +1893,11 @@ impl StoreLoop {
             return;
         };
         self.started = None;
+        self.held.publish(None);
         // A runtime that panicked may panic again on its way down; the file
         // is reopened either way.
         let _ = catch_unwind(AssertUnwindSafe(move || owner.close()));
-        self.state = State::Idle(self.source.open());
+        self.state = State::Idle(self.provider.open_writer());
     }
 }
 
@@ -1149,6 +2037,11 @@ impl EgressRelease {
 }
 
 impl ServerRuntimeHandle {
+    /// Rows this runtime's live subscriptions hold ([`AppStore::held_rows`]).
+    pub fn held_rows(&self) -> HeldRowsSample {
+        self.inner.store.held_rows()
+    }
+
     /// Start a core runtime over `storage`.
     pub fn start_with_storage(schema: JazzSchema, storage: StorageConfig) -> Result<Self, String> {
         Self::start_with_storage_config(schema, storage, NodeRole::Core)
@@ -1207,7 +2100,7 @@ impl ServerRuntimeHandle {
         claims: BTreeMap<String, Value>,
         bundle: Option<jazz::catalogue::BundleId>,
         trust: CommitUnitTrust,
-        _negotiated_features: jazz::wire::WireFeatures,
+        negotiated_features: jazz::wire::WireFeatures,
         _session_context: Option<ConnectionSessionContext>,
         link_admission: ServerLinkAdmission,
     ) -> Result<ServerSession, SessionOpenError> {
@@ -1225,13 +2118,24 @@ impl ServerRuntimeHandle {
         // Trusted links are served with full access; a session reads and
         // writes under its identity's policies.
         let served_as = trust.served_as(identity);
+        let paced = trust != CommitUnitTrust::TrustedBackend;
         let session = ServerSession(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
         let (output, receiver) = tokio_mpsc::unbounded_channel();
         let egress = Arc::new(Egress::default());
         self.insert_edge(session, receiver, Arc::clone(&egress))?;
         let opened = self
-            .run(move |owner| {
-                Ok(owner.open_session(session, served_as, claims, bundle, output, egress))
+            .request(|reply| {
+                Job::Open(
+                    paced,
+                    session,
+                    served_as,
+                    claims,
+                    bundle,
+                    output,
+                    egress,
+                    negotiated_features,
+                    reply,
+                )
             })
             .await;
         self.settle_open(session, opened)
@@ -1261,11 +2165,11 @@ impl ServerRuntimeHandle {
     pub(super) fn settle_open(
         &self,
         session: ServerSession,
-        opened: Result<Result<(), jazz::db::Error>, String>,
+        opened: Result<Result<(), SessionOpenError>, String>,
     ) -> Result<ServerSession, SessionOpenError> {
         let opened = match opened {
             Ok(Ok(())) => return Ok(session),
-            Ok(Err(error)) => SessionOpenError::Refused(error),
+            Ok(Err(error)) => error,
             Err(message) => SessionOpenError::Runtime(message),
         };
         self.edges()
@@ -1356,9 +2260,7 @@ impl ServerRuntimeHandle {
         if !self.edges()?.contains_key(&session) {
             return Err("unknown server session".to_owned());
         }
-        self.send(Box::new(move |owner| {
-            owner.receive(session, frames, ingress)
-        }))
+        self.dispatch(Job::Receive(session, frames, ingress))
     }
 
     /// Admit an authenticated thin client connection (SPEC 8.14). It is
@@ -1378,11 +2280,14 @@ impl ServerRuntimeHandle {
         let egress = Arc::new(Egress::default());
         self.insert_edge(session, receiver, Arc::clone(&egress))?;
         let opened = self
-            .run(move |owner| {
-                Ok(owner.open_thin_session(session, served_as, claims, bundle, output, egress))
+            .request(|reply| {
+                Job::OpenThin(session, served_as, claims, bundle, output, egress, reply)
             })
             .await;
-        self.settle_open(session, opened)
+        self.settle_open(
+            session,
+            opened.map(|opened| opened.map_err(SessionOpenError::Refused)),
+        )
     }
 
     /// Wait for room for a thin request `bytes` long on the wire, before
@@ -1438,9 +2343,7 @@ impl ServerRuntimeHandle {
         if !self.edges()?.contains_key(&session) {
             return Err("unknown server session".to_owned());
         }
-        self.send(Box::new(move |owner| {
-            owner.thin_request(session, request, ingress);
-        }))
+        self.dispatch(Job::Thin(session, request, ingress))
     }
 
     /// Count `bytes` against `session`'s egress budget as if they were
@@ -1473,7 +2376,7 @@ impl ServerRuntimeHandle {
 
     /// Sessions this runtime closed because their client fell behind.
     pub async fn egress_sheds(&self) -> Result<EgressSheds, String> {
-        self.run(|owner| Ok(owner.sheds)).await
+        self.request(Job::Sheds).await
     }
 
     /// Whether `session` is an open thin session.
@@ -1482,6 +2385,28 @@ impl ServerRuntimeHandle {
         self.run(move |owner| Ok(owner.thin.contains_key(&session)))
             .await
             .expect("owner")
+    }
+
+    /// Size the owner's ticks as if serving one session cost `cost`.
+    #[cfg(test)]
+    pub(crate) async fn fix_tick_cost_for_test(&self, cost: Duration) {
+        self.run(move |owner| {
+            owner.fix_tick_cost_for_test(cost);
+            Ok(())
+        })
+        .await
+        .expect("owner");
+    }
+
+    /// Run one owner tick now, as a host does after input.
+    #[cfg(test)]
+    pub(crate) async fn tick_for_test(&self) {
+        self.run(|owner| {
+            owner.tick();
+            Ok(())
+        })
+        .await
+        .expect("owner");
     }
 
     /// Wait until the owner has run everything queued before this call.
@@ -1496,7 +2421,8 @@ impl ServerRuntimeHandle {
         self.queue_tick()
     }
 
-    pub(super) fn queue_tick(&self) -> Result<(), String> {
+    /// Ask the owner for a tick; requests coalesce.
+    pub(crate) fn queue_tick(&self) -> Result<(), String> {
         if self
             .inner
             .store
@@ -1506,7 +2432,7 @@ impl ServerRuntimeHandle {
         {
             return Ok(());
         }
-        self.send(Box::new(|_| {}))
+        self.dispatch(Job::Wake)
     }
 
     /// Close a session.
@@ -1514,7 +2440,7 @@ impl ServerRuntimeHandle {
         if let Ok(mut edges) = self.edges() {
             edges.remove(&session);
         }
-        let _ = self.send(Box::new(move |owner| owner.close_session(session)));
+        let _ = self.dispatch(Job::Close(session));
     }
 
     /// Stop the runtime and wait for it. A runtime started on a store of its
@@ -1547,25 +2473,8 @@ impl ServerRuntimeHandle {
         schema: JazzSchema,
         lens: MigrationLens,
     ) -> Result<SchemaVersionId, String> {
-        self.run(move |owner| {
-            LensEffects::of(&lens).map_err(|error| error.to_string())?;
-            if !owner.catalogue.schemas.contains_key(&lens.source) {
-                return Err("lens source schema is not admitted".to_owned());
-            }
-            let id = schema.version_id();
-            let mut lenses = owner.catalogue.lenses_for(id);
-            if !lenses.iter().any(|admitted| admitted.id == lens.id) {
-                lenses.push(lens.clone());
-            }
-            // Clients on the published version read and write by it before
-            // (and without) it becoming current.
-            block_on(owner.db.admit_schema_with_lenses(schema, &lenses))
-                .map_err(|error| error.to_string())?;
-            owner.reload_catalogue()?;
-            owner.catalogue.admit_lens(id, lens);
-            Ok(id)
-        })
-        .await
+        self.request(|reply| Job::PublishLens(schema, lens, reply))
+            .await
     }
 
     /// Whether `schema` is admitted.
@@ -1573,7 +2482,7 @@ impl ServerRuntimeHandle {
         &self,
         schema: SchemaVersionId,
     ) -> Result<bool, String> {
-        self.run(move |owner| Ok(owner.catalogue.schemas.contains_key(&schema)))
+        self.request(|reply| Job::ContainsSchema(schema, reply))
             .await
     }
 
@@ -1584,30 +2493,42 @@ impl ServerRuntimeHandle {
         schema: SchemaVersionId,
         lens: MigrationLensId,
     ) -> Result<(bool, bool), String> {
-        self.run(move |owner| {
-            Ok((
-                owner.catalogue.schemas.contains_key(&schema),
-                owner
-                    .catalogue
-                    .incoming
-                    .values()
-                    .flatten()
-                    .any(|admitted| admitted.id == lens),
-            ))
-        })
-        .await
+        self.request(|reply| Job::Contains(schema, lens, reply))
+            .await
+    }
+
+    /// Truncate the history of rows `ids` of table `table`
+    /// ([`jazz::db::Db::truncate_history`]): the outer error is the
+    /// runtime's, the inner one the store's refusal.
+    pub async fn truncate_history(
+        &self,
+        table: String,
+        ids: Vec<jazz::ids::RowUuid>,
+    ) -> Result<Result<jazz::db::HistoryTruncation, jazz::db::Error>, String> {
+        self.request(|reply| Job::TruncateHistory(table, ids, reply))
+            .await
+    }
+
+    /// Erase rows `ids` of table `table` ([`jazz::db::Db::erase_rows`]):
+    /// the outer error is the runtime's, the inner one the store's refusal.
+    pub async fn erase_rows(
+        &self,
+        table: String,
+        ids: Vec<jazz::ids::RowUuid>,
+    ) -> Result<Result<jazz::db::RowErasure, jazz::db::Error>, String> {
+        self.request(|reply| Job::EraseRows(table, ids, reply))
+            .await
     }
 
     /// The store's catalogue: every schema, lens and permissions revision.
     pub async fn catalogue(&self) -> Result<CatalogueRows, String> {
-        self.run(|owner| owner.db.catalogue().map_err(|error| error.to_string()))
-            .await
+        self.request(Job::Catalogue).await
     }
 
     /// The current schema, with its policies.
     #[doc(hidden)]
     pub async fn current_schema(&self) -> Result<JazzSchema, String> {
-        self.run(|owner| Ok(owner.db.current_schema())).await
+        self.request(Job::Schema).await
     }
 
     /// Apply `change` to the store's catalogue in one transaction (see
@@ -1619,13 +2540,30 @@ impl ServerRuntimeHandle {
     /// a publish that commits always ends them, so a deployment retried
     /// after a later failure (which then changes nothing) leaves no session
     /// on the permissions it replaced.
+    ///
+    /// A change that admits a schema version also ends every sync session,
+    /// told to reconnect later: its client resumes and is sent only what
+    /// changed, instead of every subscription's result again.
     pub async fn apply_catalogue(
         &self,
         change: CatalogueChange,
         supersedes: Option<jazz::catalogue::BundleId>,
     ) -> Result<(), CatalogueApplyError> {
+        self.apply_catalogue_keeping(change, supersedes, Vec::new())
+            .await
+    }
+
+    /// [`Self::apply_catalogue`] that also keeps `kept` host-table values
+    /// (table, key, value) in the same transaction: a key holding a different
+    /// value fails the whole change ([`Db::apply_catalogue_checked`]).
+    pub async fn apply_catalogue_keeping(
+        &self,
+        change: CatalogueChange,
+        supersedes: Option<jazz::catalogue::BundleId>,
+        kept: crate::portable::deployment::KeptValues,
+    ) -> Result<(), CatalogueApplyError> {
         let (ended, result) = self
-            .run(move |owner| Ok(owner.apply_catalogue(change, supersedes)))
+            .request(|reply| Job::ApplyCatalogue(change, supersedes, kept, reply))
             .await
             .unwrap_or_else(|error| (0, Err(CatalogueApplyError::Failed(error))));
         // Sessions that ended are gone even when a later step failed: the
@@ -1639,7 +2577,18 @@ impl ServerRuntimeHandle {
     /// Read the store's catalogue again into the runtime's view of it,
     /// which a change that committed and then failed may have left behind.
     pub async fn reload_catalogue(&self) -> Result<(), String> {
-        self.run(|owner| owner.reload_catalogue()).await
+        self.request(Job::Reload).await
+    }
+
+    /// Whether the app the runtime serves has Jazz's E2EE system tables.
+    pub async fn encrypts(&self) -> Result<bool, String> {
+        self.request(Job::Encrypts).await
+    }
+
+    /// Whether the runtime has the account registry its checks read, which
+    /// an app that encrypts columns needs.
+    pub async fn has_account_registry(&self) -> Result<bool, String> {
+        self.request(Job::Registry).await
     }
 
     /// Tests: how many sessions (sync and thin) the runtime serves now.
@@ -1662,6 +2611,29 @@ impl ServerRuntimeHandle {
         .unwrap();
     }
 
+    /// Tests: every later stage lock fails, as a failed write, so the
+    /// stage stays provisional however many E2EE rows are accepted.
+    #[cfg(test)]
+    pub(crate) async fn fail_stage_locks_for_test(&self) {
+        self.run(|owner| {
+            owner.fail_stage_lock = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Tests: whether the runtime would open a sync session over a link
+    /// that negotiated `features` ([`Owner::admit_encryption_features`]).
+    #[cfg(test)]
+    pub(crate) async fn admits_link_for_test(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<bool, String> {
+        self.run(move |owner| Ok(owner.admit_encryption_features(features).is_ok()))
+            .await
+    }
+
     /// Tests: run `f` on the runtime's database.
     #[cfg(test)]
     pub(crate) async fn with_db_for_test<T: Send + 'static>(
@@ -1680,10 +2652,42 @@ impl ServerRuntimeHandle {
             .map_err(|_| "server runtime session lock poisoned".to_owned())
     }
 
-    pub(super) fn send(&self, job: Job) -> Result<(), String> {
+    fn dispatch(&self, job: Job) -> Result<(), String> {
+        #[cfg(test)]
+        self.inner.store.inner.host_waits.job_sent();
         self.inner.store.send(Work::Owner(job))
     }
 
+    async fn request<T>(&self, job: impl FnOnce(JobReply<T>) -> Job) -> Result<T, String> {
+        let (reply, response) = oneshot::channel();
+        self.dispatch(job(reply))?;
+        response
+            .await
+            .map_err(|_| "server runtime thread dropped the response".to_owned())?
+    }
+
+    #[cfg(test)]
+    pub(super) fn send(&self, job: Box<dyn FnOnce(&mut Owner) + Send>) -> Result<(), String> {
+        self.dispatch(Job::Test(job))
+    }
+
+    /// Tests: hold the store's owner thread in one runtime job, as a cold
+    /// query stuck on storage IO holds it, until the returned sender sends
+    /// (or drops). Returns once the job runs.
+    #[cfg(test)]
+    pub(crate) fn hold_owner_for_test(&self) -> std_mpsc::Sender<()> {
+        let (entered, running) = std_mpsc::channel();
+        let (release, released) = std_mpsc::channel::<()>();
+        self.send(Box::new(move |_| {
+            let _ = entered.send(());
+            let _ = released.recv();
+        }))
+        .expect("store thread takes the hold");
+        running.recv().expect("store thread runs the hold");
+        release
+    }
+
+    #[cfg(test)]
     pub(super) async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Owner) -> Result<T, String> + Send + 'static,

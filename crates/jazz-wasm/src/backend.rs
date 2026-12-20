@@ -127,17 +127,27 @@ impl WasmDb {
         }))
     }
 
-    /// Admit a verified device account for this backend runtime only.
-    /// (napi: `admitLocalFirstSession`, the name jazz-tools calls.)
+    /// Admit a verified device account for this backend runtime only; a
+    /// composite token is checked against `published_key`, the account's
+    /// published composite key. (napi: `admitLocalFirstSession`, the name
+    /// jazz-tools calls.)
     #[wasm_bindgen(js_name = admitLocalFirstSession)]
     pub fn admit_local_first_session(
         &self,
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
+        published_key: Option<Vec<u8>>,
     ) -> Result<(), JsValue> {
         self.binding()?
-            .admit_device_account_session(&token, &app_id, &claimed_author)
+            .admit_founded_device_account_session_with_key(
+                &token,
+                &app_id,
+                founding.as_deref(),
+                &claimed_author,
+                published_key.as_deref(),
+            )
             .map_err(host_error)
     }
 
@@ -198,9 +208,11 @@ pub struct WasmThinRouter {
 
 /// One step a [`WasmThinRouter`] releases: a message for the core, or a
 /// request frame for the backend's client (`serveThinTransaction`).
-#[wasm_bindgen(getter_with_clone)]
+#[wasm_bindgen]
 pub struct WasmThinStep {
+    #[wasm_bindgen(getter_with_clone)]
     pub core: Option<js_sys::Uint8Array>,
+    #[wasm_bindgen(getter_with_clone)]
     pub backend: Option<js_sys::Uint8Array>,
     /// The backend request's id.
     pub id: Option<f64>,

@@ -8,8 +8,8 @@ use crate::query::{
 use crate::tools::deployment::{DeploymentCatalogue, prepare_deployment};
 use crate::tools::public_schema::Value;
 use crate::tools::public_schema::{
-    CmpOp, ColumnDescriptor, ColumnType, HistoryRetention, Operation, OperationPolicy, PolicyExpr,
-    PolicyValue, RowDescriptor, SchemaBuilder, TableName,
+    CmpOp, ColumnDescriptor, ColumnType, HistoryPolicy, HistoryRetention, Operation,
+    OperationPolicy, PolicyExpr, PolicyValue, RowDescriptor, SchemaBuilder, TableName,
 };
 use std::collections::BTreeSet;
 
@@ -48,6 +48,7 @@ fn always() -> TablePolicies {
         insert: OperationPolicy::with_check(PolicyExpr::True),
         update: OperationPolicy::using_and_check(PolicyExpr::True, PolicyExpr::True),
         delete: OperationPolicy::using(PolicyExpr::True),
+        ..TablePolicies::default()
     }
 }
 
@@ -243,6 +244,7 @@ fn shared_todos() -> ArtifactInput {
                         column: "owner".into(),
                     })),
                 ])),
+                ..TablePolicies::default()
             },
         ),
         (
@@ -723,6 +725,9 @@ fn unknown_keys_are_refused_at_every_level_with_the_nearest() {
     .unwrap();
 }
 
+/// A file whose version this Jazz can't read (a newer `$schema` or legacy
+/// `format`, another `$schema` URL, or none) is refused for that before any
+/// other check.
 #[test]
 fn an_unknown_version_is_refused_before_anything_else() {
     // `$schema` carries the version.
@@ -1355,6 +1360,10 @@ fn policy_variants(expr: &PolicyExpr, seen: &mut BTreeSet<&'static str>) {
         }
         PolicyExpr::Inherits { .. } => "Inherits",
         PolicyExpr::InheritsReferencing { .. } => "InheritsReferencing",
+        // Jazz derives these for its system tables; the file has no
+        // spelling for them, so they are not among the variants above.
+        PolicyExpr::InheritsFrom { .. } => "InheritsFrom",
+        PolicyExpr::InsertedByThisTransaction => "InsertedByThisTransaction",
         PolicyExpr::And(all) => {
             all.iter().for_each(|e| policy_variants(e, seen));
             "And"
@@ -1366,6 +1375,11 @@ fn policy_variants(expr: &PolicyExpr, seen: &mut BTreeSet<&'static str>) {
         PolicyExpr::Not(inner) => {
             policy_variants(inner, seen);
             "Not"
+        }
+        PolicyExpr::SelfRead => "SelfRead",
+        PolicyExpr::AtVersion(inner) => {
+            policy_variants(inner, seen);
+            "AtVersion"
         }
         PolicyExpr::True => "True",
         PolicyExpr::False => "False",
@@ -1388,6 +1402,7 @@ fn through_the_permissions_file(expr: &PolicyExpr) -> TablePolicies {
             using: Some(expr.clone()),
             with_check: Some(PolicyExpr::False),
         },
+        ..TablePolicies::default()
     };
     permissions.insert(TableName::from("todos"), policies.clone());
     let file = permissions_file::write(&permissions, &current, &relations).unwrap();
@@ -1438,6 +1453,71 @@ fn only_strings(file: &json::Json, text: &str) {
             };
             ops.iter().for_each(|(_, p)| policy(p, text));
         }
+    }
+}
+
+/// `table_id('T')` reads as table `T`'s catalogue identity, compared with
+/// a `uuid` column, and the file writes it back so; a table the schema lacks,
+/// or a column that is no `uuid`, is refused where it is written.
+#[test]
+fn a_table_identity_reads_and_writes_as_table_id() {
+    let expr = read_policy("todos", "owner = table_id('shares')").unwrap();
+    assert_eq!(
+        expr,
+        PolicyExpr::Cmp {
+            column: "owner".into(),
+            op: CmpOp::Eq,
+            value: PolicyValue::TableIdentity {
+                table: "shares".into(),
+            },
+        }
+    );
+    assert_eq!(printed("todos", &expr), "owner = table_id('shares')");
+    through_the_permissions_file(&expr);
+
+    let error = read_policy("todos", "owner = table_id('notes')").unwrap_err();
+    assert!(
+        error.contains("`table_id('notes')` names no table"),
+        "{error}"
+    );
+    let error = read_policy("todos", "name = table_id('shares')").unwrap_err();
+    assert!(error.contains("a table identity is a uuid"), "{error}");
+}
+
+/// The nodes Jazz derives for its system tables have no spelling in the
+/// file: writing one is refused, naming it, rather than written as text that
+/// would read back as something else.
+#[test]
+fn derived_policy_nodes_are_not_written_to_the_file() {
+    let codegen = shared_todos().codegen;
+    let relations = codegen.relations();
+    let loaded = loaded(shared_todos());
+    let context = expr::Context {
+        schema: loaded.current_schema(),
+        relations: &relations,
+        computed: &expr::ComputedNames::new(),
+    };
+    for (expr, name) in [
+        (
+            PolicyExpr::InheritsFrom {
+                operation: Operation::Select,
+                table_column: "owner".into(),
+                id_column: "owner".into(),
+                tables: vec!["shares".into()],
+                branch_column: None,
+            },
+            "InheritsFrom",
+        ),
+        (
+            PolicyExpr::Exists {
+                table: "shares".into(),
+                condition: Box::new(PolicyExpr::InsertedByThisTransaction),
+            },
+            "InsertedByThisTransaction",
+        ),
+    ] {
+        let error = expr::print(&expr, &context, "todos").unwrap_err();
+        assert!(error.contains(&format!("`{name}`")), "{error}");
     }
 }
 
@@ -2299,16 +2379,7 @@ fn every_committed_app_file_fits_its_json_schema() {
         // Legacy files (`format` and/or the unversioned URL) still load, and
         // the old JSON Schema still describes them.
         let legacy_validator = jsonschema::validator_for(&json_schema(legacy_schema)).unwrap();
-        // `jazz-tools upgrade`'s input fixtures are alpha.64 apps on purpose:
-        // their files carry alpha.63's `tsOnly`, which upgrade converts. What
-        // upgrade writes from them (`expected/`) is checked like any app.
-        let legacy = repo_root().join("packages/jazz-tools/tests/upgrade/fixtures");
-        let files: Vec<_> = committed(file)
-            .into_iter()
-            .filter(|path| {
-                !path.starts_with(&legacy) || path.components().any(|c| c.as_os_str() == "expected")
-            })
-            .collect();
+        let files = committed(file);
         assert!(files.len() > 10, "{file}: {files:?}");
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
@@ -2477,6 +2548,30 @@ fn recursive_relations_with_several_selected_columns_print_and_read_back() {
     let printed = expr::print(&policy, &context, "shares").unwrap_or_else(|e| panic!("{e}"));
     let again = expr::compile(&expr::parse(&printed).unwrap(), &context, "shares").unwrap();
     assert_eq!(again, policy, "{printed}");
+}
+
+/// A migration can't make a kept column optional: the deploy's lens check
+/// refuses it, as `migrations create` does. So an app whose old reference
+/// column is required can't loosen it before switching to a new reference
+/// column (the encryption guide's copy recipe relies on this).
+#[test]
+fn a_migration_cannot_make_a_kept_required_reference_optional() {
+    let file = r#"{"$schema":"https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables":{"tasks":{"columns":{"title":"string"}},
+                  "comments":{"columns":{"body":"string","taskId":{"type":"uuid","references":"tasks","optional":true}}}},
+        "history":{"v1":{"tables":{"tasks":{"columns":{"title":"string"}},
+                  "comments":{"columns":{"body":"string","taskId":{"type":"uuid","references":"tasks"}}}}}},
+        "migrations":[{"from":"v1","migrate":{}}]}"#;
+    let permissions =
+        br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json", "tables": {} }"#;
+    let error = load(file.as_bytes(), permissions)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        error.contains("\"taskId\" comes out required but is optional")
+            && error.contains("must keep its type and optionality"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2983,6 +3078,38 @@ fn the_policy_corpus_matches_its_fixture() {
             },
         },
     }));
+    // `readHistory` (SPEC 7.6), in each form deploy accepts.
+    let both =
+        serde_json::json!({ "allOf": ["owner = session.user", "past(owner = session.user)"] });
+    for (name, history) in [
+        ("readHistory true", serde_json::json!("true")),
+        ("readHistory false", serde_json::json!("false")),
+        ("readHistory now", serde_json::json!("owner = session.user")),
+        (
+            "readHistory hasCurrentAccess()",
+            serde_json::json!("hasCurrentAccess()"),
+        ),
+        (
+            "readHistory both helpers",
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+        ),
+        ("readHistory now and past", both.clone()),
+        (
+            "readHistory anyOf a helper and now and past",
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", both.clone()] }),
+        ),
+    ] {
+        cases.push(serde_json::json!({
+            "name": name,
+            "permissions": {
+                "format": 1,
+                "tables": {
+                    "todos": { "read": "owner = session.user", "readHistory": history },
+                    "shares": { "read": "true", "update": "true" },
+                },
+            },
+        }));
+    }
     let variant = every_policy_variant();
     let mut exprs = vec![("every policy variant".to_string(), variant.clone())];
     if let PolicyExpr::And(items) | PolicyExpr::Or(items) = &variant {
@@ -3295,4 +3422,500 @@ fn the_removed_local_first_auth_mode_is_refused_by_name() {
     );
     // A claim may still hold the text: only `session.authMode` changed.
     read_policy("todos", "session.claims.mode = 'local-first'").unwrap();
+}
+
+/// An enum whose cases carry fields may stay in a `history` version, plain
+/// or encrypted, so that a migration can drop it: the JSON Schema takes
+/// such a file as the reader does, and refuses the same enum in the current
+/// tables as the reader does.
+#[test]
+fn the_json_schema_takes_enum_cases_with_fields_in_history_only() {
+    let validator = jsonschema::validator_for(&json_schema("jazz.app.v1.json")).unwrap();
+    let permissions = br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "notes": { "read": "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)" } } }"#;
+    let encrypted = r#"{"$schema":"https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables":{"notes":{"columns":{"summary":"bytes"},"encryption":{"space":"id","scope":"notes","columns":{"summary":"string?"}}}},
+        "history":{"old":{"tables":{"notes":{"columns":{"detail":"bytes"},"encryption":{"space":"id","scope":"notes","columns":{"detail":{"enum":{"pending":{"reason":"string"}}}}}}}}},
+        "migrations":[{"from":"old","migrate":{"notes":{"detail":{"drop":"bytes","backwardsDefault":""},"summary":{"add":"bytes","default":""}}}}]}"#;
+    let plain = r#"{"$schema":"https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables":{"todos":{"columns":{"title":"string"}}},
+        "history":{"v1":{"tables":{"todos":{"columns":{"title":"string","status":{"enum":{"open":{},"done":{"at":"timestamp"}},"optional":true}}}}}},
+        "migrations":[{"from":"v1","migrate":{"todos":{"status":{"drop":{"enum":{"open":{},"done":{"at":"timestamp"}}}}}}}]}"#;
+    let plain_permissions =
+        br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json", "tables": {} }"#;
+    let current = r#"{"$schema":"https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables":{"todos":{"columns":{"title":"string","status":{"enum":{"open":{},"done":{"at":"timestamp"}},"optional":true}}}}}"#;
+    // A case's field takes what a column's type takes (a type string with
+    // `?`, or a type object), not an empty object.
+    let field = |spec: &str| {
+        plain.replace(
+            r#""done":{"at":"timestamp"}"#,
+            &format!(r#""done":{{"at":{spec}}}"#),
+        )
+    };
+    let (optional_field, empty_field) = (field(r#"{"type":"string?"}"#), field("{}"));
+    for (text, permissions, expected) in [
+        (encrypted, &permissions[..], true),
+        (plain, &plain_permissions[..], true),
+        (current, &plain_permissions[..], false),
+        (optional_field.as_str(), &plain_permissions[..], true),
+        (empty_field.as_str(), &plain_permissions[..], false),
+    ] {
+        let instance: serde_json::Value = serde_json::from_str(text).unwrap();
+        let by_schema = validator.is_valid(&instance);
+        let by_reader = load(text.as_bytes(), permissions);
+        assert_eq!(
+            (by_schema, by_reader.is_ok()),
+            (expected, expected),
+            "{text}: schema {by_schema}, reader {:?}",
+            by_reader.err().map(|e| e.to_string())
+        );
+    }
+}
+
+/// The app file's JSON Schema takes an encrypted column's declaration
+/// exactly when the reader does (`load`, what `loadAppArtifact` calls): each
+/// declaration below sits in an otherwise valid encrypted app, and the 2020-12
+/// validator and the reader must both accept it or both refuse it.
+#[test]
+fn the_json_schema_takes_exactly_the_encrypted_columns_the_reader_takes() {
+    let validator = jsonschema::validator_for(&json_schema("jazz.app.v1.json")).unwrap();
+    let permissions = br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "notes": { "read": "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)" } } }"#;
+    let app = |declaration: &str| {
+        format!(
+            r#"{{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+            "tables": {{ "notes": {{ "columns": {{ "title": "bytes" }},
+                "encryption": {{ "space": "id", "scope": "notes", "columns": {{ "title": {declaration} }} }} }} }} }}"#
+        )
+    };
+    let accepted = [
+        r#""string""#,
+        r#""string?""#,
+        r#"{ "type": "string" }"#,
+        r#"{ "type": "string", "default": "untitled" }"#,
+        r#"{ "type": "string", "optional": true }"#,
+        r#"{ "enum": ["low", "high"] }"#,
+        r#"{ "enum": ["low", "high"], "default": "low" }"#,
+        r#"{ "json": true }"#,
+        r#"{ "array": "string" }"#,
+        r#"{ "array": { "enum": ["low", "high"] } }"#,
+        r#"{ "type": { "enum": ["low", "high"] } }"#,
+        r#"{ "type": { "enum": ["low", "high"] }, "default": "low" }"#,
+        r#"{ "type": { "enum": ["low", "high", "top"] }, "sealedType": { "enum": ["low", "high"] } }"#,
+        r#"{ "type": "string", "$comment": "a note" }"#,
+        r#"{ "array": { "type": "string", "$comment": "a note" } }"#,
+        r#"{ "type": { "array": { "enum": ["low"], "$comment": "a note" } } }"#,
+        r#"{ "json": { "type": "integer", "minimum": 1, "maximum": 10 } }"#,
+        r#"{ "array": { "json": { "enum": [1, "two", null, true] } } }"#,
+        r#"{ "json": { "minimum": -9223372036854775808, "maximum": 18446744073709551615 } }"#,
+    ];
+    let refused = [
+        r#"42"#,
+        r#"{}"#,
+        r#""strng""#,
+        r#"{ "type": "string", "from": "etc" }"#,
+        r#"{ "type": "string", "anything": 1 }"#,
+        r#"{ "type": "string", "enum": ["low"] }"#,
+        r#"{ "type": "string", "merge": "counter" }"#,
+        r#"{ "type": "string", "references": "notes" }"#,
+        r#"{ "type": "string", "transform": "upper" }"#,
+        r#"{ "sealedType": "string" }"#,
+        r#"{ "type": "string", "sealedType": {} }"#,
+        r#"{ "type": "string", "sealedType": { "enum": ["low"], "anything": 1 } }"#,
+        r#"{ "type": "string", "sealedType": { "type": "string", "enum": ["low"] } }"#,
+        r#"{ "type": { "enum": ["low"] }, "optional": true }"#,
+        r#"{ "type": { "enum": ["low"], "default": "low" }, "sealedType": { "enum": ["low"] } }"#,
+        r#"{ "type": { "enum": ["low"] }, "sealedType": { "enum": ["low"] }, "from": "etc" }"#,
+        r#"{ "array": { "type": "string", "from": "etc" } }"#,
+        r#"{ "type": { "array": { "type": "string", "reverse": "etc" } } }"#,
+        r#"{ "type": { "enum": ["low"], "from": "etc" } }"#,
+        r#"{ "array": { "type": "string", "$comment": 1 } }"#,
+        // The current version may not hold what a client can't seal.
+        r#"{ "json": { "minimum": 0.5 } }"#,
+        r#"{ "type": { "array": { "json": { "multipleOf": 0.25 } } } }"#,
+        r#"{ "enum": { "pending": { "reason": "string" } } }"#,
+        r#"{ "array": { "enum": { "pending": { "reason": "string" } } } }"#,
+        // Just past the largest unsigned 64-bit integer: this validator
+        // compares it exactly (a JavaScript editor reads it as the nearest
+        // double, which is the bound itself).
+        r#"{ "json": { "maximum": 18446744073709551616 } }"#,
+        r#"{ "json": { "maximum": 100000000000000000000000000000 } }"#,
+        r#"{ "json": { "minimum": -100000000000000000000000000000 } }"#,
+    ];
+    // The known differences, where the JSON Schema takes what the reader
+    // refuses:
+    // - JSON Schema compares numbers by value, so it takes `1.0` (or `1e2`)
+    //   as an integer; the reader goes by how the number is written and
+    //   refuses it, as a client could not encode it.
+    // - A number just below the smallest signed 64-bit integer is read as the
+    //   nearest double, which is that bound, so it passes the JSON Schema's
+    //   `minimum`; the reader refuses it.
+    let schema_only = [
+        r#"{ "json": { "minimum": 1.0 } }"#,
+        r#"{ "json": { "minimum": -9223372036854775809 } }"#,
+    ];
+    for declaration in schema_only {
+        let text = app(declaration);
+        let instance: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(validator.is_valid(&instance), "{declaration}");
+        assert!(load(text.as_bytes(), permissions).is_err(), "{declaration}");
+    }
+    for (declarations, expected) in [(&accepted[..], true), (&refused[..], false)] {
+        for declaration in declarations {
+            let text = app(declaration);
+            let instance: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let by_schema = validator.is_valid(&instance);
+            let by_reader = load(text.as_bytes(), permissions);
+            assert_eq!(
+                (by_schema, by_reader.is_ok()),
+                (expected, expected),
+                "{declaration}: schema {by_schema}, reader {:?}",
+                by_reader.err().map(|e| e.to_string())
+            );
+        }
+    }
+}
+
+/// A space table missing from a version is refused in words that fit
+/// whose entries name it: the version's own (a backstop behind its entry
+/// checks) or the nearest earlier ones it follows.
+#[test]
+fn a_missing_space_table_is_worded_for_own_or_inherited_entries() {
+    let schema = SchemaBuilder::new().build();
+    let entries: encryption::Entries = [(
+        "messages".to_owned(),
+        crate::tools::public_schema::EncryptionEntry {
+            space: "roomId".to_owned(),
+            scope: "rooms".to_owned(),
+            columns: Default::default(),
+            equality: Vec::new(),
+        },
+    )]
+    .into();
+    let own = encryption::check_space_tables(&schema, &entries, false).unwrap_err();
+    assert_eq!(
+        own,
+        "space table rooms is not in this version: its encryption entries name rooms as a \
+         space table. Keep rooms, or declare its entries with a space table this version has."
+    );
+    let inherited = encryption::check_space_tables(&schema, &entries, true).unwrap_err();
+    assert!(
+        inherited.starts_with(
+            "space table rooms is not in this version (dropped or renamed). This version \
+             declares no encryption entries"
+        ),
+        "{inherited}"
+    );
+    assert!(encryption::check_space_tables(&schema, &encryption::Entries::new(), false).is_ok());
+}
+
+/// A retyped encrypted column is refused naming both types as the app
+/// file writes them, the sealed one first, never their Rust debug form.
+#[test]
+fn a_retyped_encrypted_column_names_both_types_as_the_file_writes_them() {
+    use crate::tools::public_schema::{EncryptedColumn, PlainType};
+    let column = |column_type, nullable| EncryptedColumn {
+        plain: PlainType {
+            column_type,
+            nullable,
+            default: None,
+        },
+        sealed_type: None,
+        merge: None,
+    };
+    let refusal = |from: &EncryptedColumn, to: &EncryptedColumn| {
+        encryption::check_stored_column_type("messages.text", from, to, false).unwrap_err()
+    };
+    assert_eq!(
+        refusal(
+            &column(ColumnType::Text, false),
+            &column(ColumnType::Integer, false)
+        ),
+        "messages.text: the encrypted column's type changes from \"string\", which its cells \
+         were sealed under, to \"int\"; only append-only enum widening can pin the old type \
+         with sealedType; to encrypt existing data, copy it into a new encrypted table \
+         (docs/e2ee/limits#queries-and-schema)"
+    );
+    let retyped = refusal(
+        &column(ColumnType::Text, true),
+        &column(
+            ColumnType::Enum {
+                variants: vec!["a".to_owned(), "b".to_owned()],
+            },
+            true,
+        ),
+    );
+    assert!(
+        retyped.starts_with(
+            "messages.text: the encrypted column's type changes from \"string?\", which its \
+             cells were sealed under, to { \"enum\": [\"a\", \"b\"] } (nullable);"
+        ),
+        "{retyped}"
+    );
+    assert!(!retyped.contains("PlainType"), "{retyped}");
+}
+
+/// A deploy pins the text columns it introduces to the app's
+/// `defaultMergeFn`, and only those: a column any earlier version has (or
+/// had under the name a migration renamed it from) keeps that version's pin
+/// (none: version 1), so raising the default never re-pins an existing
+/// column and a rename never changes its version; a column naming its own
+/// version keeps it; a non-text column takes none; and a default of 1
+/// changes nothing. White-box: no build implements a version other than 1
+/// yet, so the file reader refuses such a default before it could pin (see
+/// `text_merge_fn_pinning.rs`); this checks the rule it will apply.
+#[test]
+fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
+    use crate::tools::deployment::published::{PublishLensOp, PublishTableLens};
+    use crate::tools::public_schema::{
+        ColumnDescriptor, ColumnMergeStrategy, ColumnType, RowDescriptor, Schema, TableName,
+        TableSchema,
+    };
+    let text = |name: &str| {
+        ColumnDescriptor::new(name, ColumnType::Text).merge_strategy(ColumnMergeStrategy::Text)
+    };
+    let table = |name: &str, columns: Vec<ColumnDescriptor>| {
+        (
+            TableName::new(name),
+            TableSchema {
+                columns: RowDescriptor::new(columns),
+                indexed_columns: None,
+                composite_indexes: Vec::new(),
+                policies: Default::default(),
+                branch_by: Vec::new(),
+                history: Default::default(),
+            },
+        )
+    };
+    let notes = |columns: Vec<ColumnDescriptor>| Schema::from([table("notes", columns)]);
+    // `kept` is in the oldest version only; `pinned` in the newest; `draft`
+    // (pinned 6, then 5: the newest wins) is renamed `body` by the migration
+    // into the current version, though the oldest version had a `body` of
+    // its own (the rename's source wins); `plain` gains a text strategy only
+    // now; and the table `memos` becomes `jots`.
+    let oldest = notes(vec![
+        text("kept"),
+        text("draft").merge_fn(6),
+        text("body"),
+        ColumnDescriptor::new("plain", ColumnType::Text),
+    ]);
+    let newest = Schema::from([
+        table(
+            "notes",
+            vec![
+                text("pinned").merge_fn(3),
+                text("draft").merge_fn(5),
+                ColumnDescriptor::new("plain", ColumnType::Text),
+            ],
+        ),
+        table("memos", vec![text("line")]),
+    ]);
+    let rename = PublishTableLens {
+        table: "notes".into(),
+        added: false,
+        removed: false,
+        renamed_from: None,
+        operations: vec![PublishLensOp::Rename {
+            column: "draft".into(),
+            value: "body".into(),
+        }],
+    };
+    let retable = PublishTableLens {
+        table: "jots".into(),
+        added: false,
+        removed: false,
+        renamed_from: Some("memos".into()),
+        operations: Vec::new(),
+    };
+    let current = || {
+        Schema::from([
+            table(
+                "notes",
+                vec![
+                    text("kept"),
+                    text("pinned"),
+                    text("body"),
+                    text("introduced"),
+                    text("own").merge_fn(4),
+                    ColumnDescriptor::new("title", ColumnType::Text),
+                    text("plain"),
+                ],
+            ),
+            table("jots", vec![text("line")]),
+        ])
+    };
+    let merge_fns = |schema: &Schema, name: &str| -> Vec<(String, Option<u32>)> {
+        schema[&TableName::new(name)]
+            .columns
+            .columns
+            .iter()
+            .map(|column| (column.name_str().to_owned(), column.merge_fn))
+            .collect()
+    };
+
+    let mut pinned = current();
+    app_file::pin_introduced_text_columns(
+        &mut pinned,
+        [&oldest, &newest],
+        &[&rename, &retable],
+        Some(2),
+    );
+    assert_eq!(
+        merge_fns(&pinned, "notes"),
+        [
+            ("kept".to_owned(), None),
+            ("pinned".to_owned(), Some(3)),
+            ("body".to_owned(), Some(5)),
+            ("introduced".to_owned(), Some(2)),
+            ("own".to_owned(), Some(4)),
+            ("title".to_owned(), None),
+            ("plain".to_owned(), Some(2)),
+        ]
+    );
+    assert_eq!(merge_fns(&pinned, "jots"), [("line".to_owned(), None)]);
+    // Without the migration, `body` is the oldest version's own column again.
+    let mut unlinked = current();
+    app_file::pin_introduced_text_columns(&mut unlinked, [&oldest, &newest], &[], Some(2));
+    assert_eq!(merge_fns(&unlinked, "notes")[2], ("body".to_owned(), None));
+    // The default of 1 (or none) pins nothing: hashes stay as before.
+    for default in [None, Some(1)] {
+        let mut unchanged = current();
+        app_file::pin_introduced_text_columns(
+            &mut unchanged,
+            [&oldest, &newest],
+            &[&rename],
+            default,
+        );
+        assert_eq!(unchanged, current());
+    }
+}
+
+/// A table's history rule (`readHistory`, SPEC 7.6) round-trips through
+/// jazz.permissions.json in each of its forms, as strings in the policy
+/// grammar: `"true"`, `"false"`, and rules over `hasCurrentAccess()`,
+/// `hasHistoricalAccess()` and `past(…)`.
+#[test]
+fn history_rules_round_trip_through_the_permissions_file() {
+    let input = shared_todos();
+    let current = loaded(shared_todos()).current_schema().clone();
+    let relations = input.codegen.relations();
+    let owner = PolicyExpr::eq_session("owner", vec!["user".into()]);
+    let both =
+        serde_json::json!({ "allOf": ["owner = session.user", "past(owner = session.user)"] });
+    for (history, expected) in [
+        (HistoryPolicy::All, serde_json::json!("true")),
+        (HistoryPolicy::None, serde_json::json!("false")),
+        (
+            HistoryPolicy::Rule(PolicyExpr::SelfRead),
+            serde_json::json!("hasCurrentAccess()"),
+        ),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::current_and_historical_access()),
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+        ),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::now_past(
+                Some(owner.clone()),
+                Some(owner.clone()),
+            )),
+            both.clone(),
+        ),
+        (
+            HistoryPolicy::Rule(PolicyExpr::Or(vec![
+                PolicyExpr::SelfRead,
+                HistoryPolicy::now_past(Some(owner.clone()), Some(owner.clone())),
+            ])),
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", both.clone()] }),
+        ),
+    ] {
+        let policies = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_history(history.clone());
+        let permissions =
+            crate::catalogue::Permissions::from([(TableName::from("todos"), policies.clone())]);
+        let file = permissions_file::write(&permissions, &current, &relations).unwrap();
+        let printed = json::print(&file);
+        let value: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(
+            value["tables"]["todos"]["readHistory"], expected,
+            "{printed}"
+        );
+        let reread = json::parse(printed.as_bytes()).unwrap();
+        let read = permissions_file::read(&reread, &current, &relations, &Default::default())
+            .unwrap_or_else(|e| panic!("{e:?}\n{printed}"));
+        assert_eq!(read[&TableName::from("todos")], policies, "{printed}");
+    }
+}
+
+/// `readHistory: true` while `read` isn't `true` loads with a warning:
+/// the table's history is public.
+#[test]
+fn a_public_history_over_a_private_table_warns() {
+    let written = write(shared_todos()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&written.permissions).unwrap();
+    value["tables"]["todos"]["readHistory"] = serde_json::json!("true");
+    let app = load(written.app.as_bytes(), value.to_string().as_bytes()).unwrap();
+    assert!(
+        app.warnings()
+            .iter()
+            .any(|w| w.contains("tables.todos.readHistory") && w.contains("public")),
+        "{:?}",
+        app.warnings()
+    );
+    value["tables"]["todos"]["readHistory"] = serde_json::json!("hasCurrentAccess()");
+    let app = load(written.app.as_bytes(), value.to_string().as_bytes()).unwrap();
+    assert!(!app.warnings().iter().any(|w| w.contains("readHistory")));
+}
+
+/// A history helper outside readHistory, or a misspelt key, is refused
+/// where the file is read or the schema compiles.
+#[test]
+fn history_helpers_belong_to_read_history() {
+    let error =
+        edited_permissions(|v| v["tables"]["todos"]["readHistroy"] = serde_json::json!("true"));
+    assert!(error.contains("did you mean `readHistory`?"), "{error}");
+    let error = edited_permissions(|v| {
+        v["tables"]["todos"]["read"] = serde_json::json!("hasCurrentAccess()")
+    });
+    assert!(
+        error.contains("only allowed in a table's readHistory rule"),
+        "{error}"
+    );
+    let error = edited_permissions(|v| {
+        v["tables"]["todos"]["readHistory"] = serde_json::json!("hasCurrentAccess(true)")
+    });
+    assert!(error.contains("takes no arguments"), "{error}");
+}
+
+/// The loader refuses a history rule that can pass without a current check,
+/// as deploy does, so `jazz-tools generate` reports it first.
+#[test]
+fn a_history_rule_without_a_current_check_is_refused_on_load() {
+    let written = write(shared_todos()).unwrap();
+    for (rule, allowed) in [
+        (serde_json::json!("hasHistoricalAccess()"), false),
+        (serde_json::json!("past(owner = session.user)"), false),
+        (
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+            false,
+        ),
+        (
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+            true,
+        ),
+    ] {
+        let mut value: serde_json::Value = serde_json::from_str(&written.permissions).unwrap();
+        value["tables"]["todos"]["readHistory"] = rule.clone();
+        let result = load(written.app.as_bytes(), value.to_string().as_bytes());
+        match result {
+            Ok(_) => assert!(allowed, "{rule} loaded"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(!allowed, "{rule}: {error}");
+                assert!(error.contains("tables.todos.readHistory"), "{error}");
+                assert!(error.contains("must check current access"), "{error}");
+            }
+        }
+    }
 }

@@ -93,8 +93,17 @@ impl VercelBlobOptions {
         credentials: Option<VercelBlobCredentials>,
     ) -> Result<Self, String> {
         let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let read_write = env("BLOB_READ_WRITE_TOKEN");
+        let read_write = if matches!(credentials, Some(VercelBlobCredentials::ReadWriteToken(_))) {
+            None
+        } else {
+            env("BLOB_READ_WRITE_TOKEN")
+        };
+        let token_store = match &credentials {
+            Some(VercelBlobCredentials::ReadWriteToken(token)) => store_of_read_write_token(token),
+            _ => None,
+        };
         let store_id = store_id
+            .or(token_store)
             .or_else(|| env("BLOB_STORE_ID"))
             .or_else(|| read_write.as_deref().and_then(store_of_read_write_token))
             .ok_or(
@@ -148,8 +157,9 @@ fn normalize_store_id(id: &str) -> String {
 /// The store a read-write token is for: `vercel_blob_rw_<store>_<secret>`.
 fn store_of_read_write_token(token: &str) -> Option<String> {
     token
-        .split('_')
-        .nth(3)
+        .strip_prefix("vercel_blob_rw_")?
+        .split_once('_')
+        .map(|(store, _)| store)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
@@ -187,7 +197,7 @@ impl VercelBlobChunkStore {
             .enable_all()
             .build()
             .map_err(|error| format!("vercel blobs: start runtime: {error}"))?;
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .timeout(OPERATION_TIMEOUT)
             .build()
             .map_err(|error| format!("vercel blobs: http client: {error}"))?;
@@ -475,7 +485,7 @@ impl Inner {
     /// and the other is refused the next time it starts (a `vercel()`
     /// core restarts with every deployment and every idle recycle), before
     /// it reads or writes anything. Until then it writes under its own
-    /// prefix: with the default prefixes (`jazz/<app id>/<store id>/`) the
+    /// prefix: with the default prefixes (`jazz/<store id>/`) the
     /// other environment never reads or deletes there. Explicit prefixes
     /// two cores share also share the owner claim's race (see
     /// [`Self::claim`]), so give each environment's cores prefixes of
@@ -703,6 +713,50 @@ mod tests {
             .insert(format!("p/{}", key.object_name()), b"tampered".to_vec());
         let error = block(store.get(&key)).unwrap_err();
         assert!(error.message.contains("does not hold its node"), "{error}");
+    }
+
+    /// The v1 store layout, as bytes: a store under the default Rivet
+    /// prefix (`jazz/<app id>/`) writes the literal owner blob and node blob
+    /// below, and a store opened over a Blob store that already holds
+    /// exactly those blobs reads and deletes the node. A change here strands
+    /// every store written before it.
+    #[test]
+    fn v1_layout_fixture() {
+        const OWNER: &str = crate::blob_fixtures::OWNER;
+        const PREFIX: &str = crate::blob_fixtures::PREFIX;
+        let (key, bytes) = crate::blob_fixtures::node();
+        let owner_name = format!("{PREFIX}.jazz-owner");
+        let node_name = format!("{PREFIX}{}", crate::blob_fixtures::NODE_NAME);
+
+        let blob = mock::MockBlob::start();
+        let store = VercelBlobChunkStore::new(blob.options(PREFIX), OWNER.to_owned()).unwrap();
+        block(store.put(&key, &bytes)).unwrap();
+        assert_eq!(
+            *blob.state.blobs.lock().unwrap(),
+            std::collections::BTreeMap::from([
+                (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+                (node_name.clone(), bytes.clone()),
+            ])
+        );
+
+        let seeded = mock::MockBlob::start();
+        seeded.state.blobs.lock().unwrap().extend([
+            (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+            (node_name, bytes.clone()),
+        ]);
+        let store = VercelBlobChunkStore::new(seeded.options(PREFIX), OWNER.to_owned()).unwrap();
+        assert_eq!(block(store.get(&key)).unwrap().as_deref(), Some(&bytes[..]));
+        block(store.delete(&key)).unwrap();
+        assert_eq!(
+            seeded
+                .state
+                .blobs
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&owner_name]
+        );
     }
 
     /// A prefix is claimed by the first store to use it; another store is

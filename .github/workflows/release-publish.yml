@@ -11,10 +11,15 @@ name: Release publish
 #     so one review approves them all), in parallel:
 #     npm             the prebuilt tarballs, dependencies first
 #     crates.io       cargo publish in dependency order (already verified)
-#     Maven Central   the prebuilt jar/aar, signed, through the Portal API
+#     Maven           the prebuilt jar/aar, bundled and checked; uploaded to
+#                     Maven Central only when dev/release-publish/kotlin-channel.sh
+#                     says central (paused: the GitHub release's files until then)
 #     Go              push packages/jazz-go/v<version>
 #     Swift           push and tag garden-co/jazz-swift
 #     Inspector       stage and promote the prebuilt deployment (after npm)
+#   The language files include, once jazz-kotlin is Kotlin Multiplatform,
+#   jazz-kotlin-maven-<version>.zip (a local Maven repository), next to the
+#   jar and AAR, which are unchanged.
 #   finalize: tag v<version> and publish the draft release, as Latest, last.
 #
 # Every leg skips what is already published, so "Re-run failed jobs" resumes
@@ -39,7 +44,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to publish, e.g. 2.0.0-alpha.68 (tag v<version>)."
+        description: "Version to publish, e.g. 2.0.0-beta.0 (tag v<version>)."
         required: true
         type: string
       sha:
@@ -56,7 +61,7 @@ on:
           - publish
           - verify-trust
       maven-publishing-type:
-        description: "Central Portal publishingType: AUTOMATIC publishes once validated (the release waits only for PUBLISHING; a later job waits until repo1 serves it); USER_MANAGED leaves it validated for Publish in the Portal."
+        description: "Only while Kotlin's channel is central. Central Portal publishingType: AUTOMATIC publishes once validated (the release waits only for PUBLISHING; a later job waits until repo1 serves it); USER_MANAGED leaves it validated for Publish in the Portal."
         required: true
         default: AUTOMATIC
         type: choice
@@ -64,7 +69,7 @@ on:
           - AUTOMATIC
           - USER_MANAGED
       maven-portal-dry-run:
-        description: "Dry run only: upload the Maven bundle USER_MANAGED, wait for VALIDATED, then drop it. Needs the publish environment's approval (its Maven secrets)."
+        description: "Dry run only, and only while Kotlin's channel is central: upload the Maven bundle USER_MANAGED, wait for VALIDATED, then drop it. Needs the publish environment's approval (its Maven secrets)."
         required: false
         default: false
         type: boolean
@@ -135,6 +140,7 @@ jobs:
       tree: ${{ steps.artifacts.outputs.tree }}
       inspector_run_id: ${{ steps.artifacts.outputs.inspector_run_id }}
       legacy: ${{ steps.artifacts.outputs.legacy }}
+      kotlin_channel: ${{ steps.kotlin.outputs.channel }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -152,15 +158,36 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${MODE}" = publish ]; then
-            pattern='^2\.0\.0-alpha\.[0-9]+$'
+            pattern='^2\.0\.0-(alpha|beta)\.[0-9]+$'
           else
-            pattern='^2\.0\.0-alpha\.[0-9]+((\.[0-9]+)?-rc\.[0-9]+)?$'
+            pattern='^2\.0\.0-(alpha|beta)\.[0-9]+((\.[0-9]+)?-rc\.[0-9]+)?$'
           fi
           [[ "${VERSION}" =~ ${pattern} ]] || { echo "::error::version '${VERSION}' doesn't match ${pattern}"; exit 1; }
           [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA"; exit 1; }
           at_sha=$(gh api "repos/${GH_REPO}/contents/packages/jazz-tools/package.json?ref=${SHA}" --jq .content | base64 -d | jq -r .version)
           [ "${at_sha}" = "${VERSION}" ] || { echo "::error::${SHA} is jazz-tools ${at_sha}, not ${VERSION}"; exit 1; }
           echo "Publishing ${VERSION} from ${SHA} (${MODE})"
+
+      # From the workflow's commit, for every version: while Central is paused
+      # nothing uploads there, a re-dispatched older version included.
+      - name: Where Kotlin publishes
+        id: kotlin
+        env:
+          PORTAL_DRY_RUN: ${{ inputs.maven-portal-dry-run }}
+        run: |
+          set -euo pipefail
+          channel=$(bash dev/release-publish/kotlin-channel.sh)
+          case "${channel}" in
+            central) ;;
+            github-release)
+              if [ "${PORTAL_DRY_RUN}" = true ]; then
+                echo "::error::maven-portal-dry-run uploads to Maven Central, which is paused (dev/release-publish/kotlin-channel.sh)"
+                exit 1
+              fi ;;
+            *) echo "::error::unknown Kotlin channel '${channel}'"; exit 1 ;;
+          esac
+          echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
+          echo "Kotlin publishes to: ${channel}"
 
       # As "Publish jazz-tools alpha": only a merged Version Packages PR's
       # release commit publishes, and only once the release tests passed on
@@ -345,6 +372,7 @@ jobs:
           sparse-checkout: |
             dev/release-publish
             dev/artifacts
+            dev/scripts
 
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         with:
@@ -357,8 +385,19 @@ jobs:
             gh run download "${RUN}" -n "${name}" -D "art/${name}"
           done
 
+      - name: Verify the Rivet release binary
+        if: needs.resolve.outputs.mode == 'release-artifacts'
+        run: |
+          gh run download "${RUN}" -n release-rivet -D art/release-rivet
+          cd art/release-rivet
+          sha256sum --strict -c jazz-rivet-linux-x64.sha256
+
       - name: npm tarballs
         run: node dev/release-publish/npm-publish.mjs art/release-npm "${VERSION}" --check
+
+      # Vercel refuses functions over 250 MB; beta.3's traced to 414 MB.
+      - name: Budget a jazz-tools/backend function (linux-x64)
+        run: node dev/artifacts/verify-backend-function-size.mjs art/release-npm "${VERSION}"
 
       - name: Server binaries
         working-directory: art/release-server
@@ -389,6 +428,19 @@ jobs:
           built_tree=$(gh api "repos/${GH_REPO}/git/commits/${built}" --jq .tree.sha)
           [ "${built_tree}" = "${TREE}" ] ||
             { echo "::error::libjazz_ffi was built from ${built} (tree ${built_tree}), not tree ${TREE}"; exit 1; }
+
+      # Attached with the other language files (draft copies release-languages
+      # whole); built once jazz-kotlin is Kotlin Multiplatform.
+      - name: Kotlin Multiplatform Maven repository zip
+        working-directory: art/release-languages
+        run: |
+          set -euo pipefail
+          zip="jazz-kotlin-maven-${VERSION}.zip"
+          if ! grep -q " ${zip}\$" SHA256SUMS-languages; then
+            echo "::notice::No ${zip} (jazz-kotlin wasn't Kotlin Multiplatform at this commit); the jar and AAR ship as before."
+            exit 0
+          fi
+          bash "${GITHUB_WORKSPACE}/dev/scripts/check-kotlin-maven-zip.sh" "${zip}" "${VERSION}"
 
       - name: Maven tree (bundled with a throwaway key)
         run: |
@@ -435,7 +487,7 @@ jobs:
           ref: ${{ inputs.sha }}
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: 1.93.1
+          toolchain: 1.100.0
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         with:
           node-version-file: .nvmrc
@@ -470,9 +522,22 @@ jobs:
 
       - name: Install Go
         run: |
-          curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "${RUNNER_TEMP}/go.tgz"
-          echo "${GO_SHA256}  ${RUNNER_TEMP}/go.tgz" | sha256sum -c -
-          tar -C "${RUNNER_TEMP}" -xzf "${RUNNER_TEMP}/go.tgz"
+          # Inline rather than dev/ci/fetch-verified.sh: the checkout is a
+          # release ref that may predate it. Retried on any error, then the
+          # dl.google.com mirror of the same files; a fresh temp file each time.
+          go_tgz="$(mktemp "${RUNNER_TEMP}/go.XXXXXX.tgz")"
+          for url in "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+                     "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz"; do
+            curl --fail --location --silent --show-error --connect-timeout 20 \
+              --retry 5 --retry-all-errors -o "${go_tgz}" "${url}" \
+              && echo "${GO_SHA256}  ${go_tgz}" | sha256sum --check --strict \
+              && break
+            echo "::warning::Go download from ${url} failed or mismatched; trying the next source"
+            : > "${go_tgz}"
+          done
+          echo "${GO_SHA256}  ${go_tgz}" | sha256sum --check --strict
+          tar -C "${RUNNER_TEMP}" -xzf "${go_tgz}"
+          rm -f "${go_tgz}"
           echo "${RUNNER_TEMP}/go/bin" >> "${GITHUB_PATH}"
 
       - name: Download the libjazz_ffi archives
@@ -596,6 +661,11 @@ jobs:
           done
           mkdir -p assets
           cp art/release-server/jazz-tools-linux-x64 art/release-server/jazz-tools-linux-arm64 art/release-server/SHA256SUMS assets/
+          # Legacy dry runs predate the Rivet release artifact.
+          if [ "${{ needs.resolve.outputs.mode }}" = release-artifacts ]; then
+            gh run download "${RUN}" -n release-rivet -D art/release-rivet
+            cp art/release-rivet/jazz-rivet-linux-x64{,.sha256} assets/
+          fi
           cp art/release-languages/* assets/
           cp art/release-swift/JazzFFI.xcframework.zip assets/
           ls -la assets
@@ -626,18 +696,137 @@ jobs:
           gh release upload "${TAG}" assets/* --clobber
           gh release view "${TAG}" --json assets --jq '.assets[].name'
 
+  # The Rivet Node base image, built once here from the attested release-rivet
+  # binary and smoke-tested with a real Rivet engine, before the approval: a
+  # failure blocks `ready` and every publish leg. The exact image tested is
+  # saved (with its image ID) as this run's rivet-image artifact; the publish
+  # leg only loads and pushes it. Nothing here pushes.
+  rivet-image:
+    name: Build and smoke-test the Rivet Node base image
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mode == 'release-artifacts' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ needs.resolve.outputs.run_id }}
+      IMAGE: jazz-rivet:${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          sparse-checkout: crates/jazz-rivet/image
+          persist-credentials: false
+      - name: Build from the verified release binary
+        run: |
+          set -euo pipefail
+          gh run download "${RUN}" -n release-rivet -D "${RUNNER_TEMP}/rivet"
+          (cd "${RUNNER_TEMP}/rivet" && sha256sum --strict -c jazz-rivet-linux-x64.sha256)
+          gh attestation verify "${RUNNER_TEMP}/rivet/jazz-rivet-linux-x64" -R "${GH_REPO}" \
+            --signer-workflow "${GH_REPO}/.github/workflows/release-artifacts.yml" >/dev/null
+          cp "${RUNNER_TEMP}/rivet/jazz-rivet-linux-x64" crates/jazz-rivet/image/
+          docker build --platform linux/amd64 -t "${IMAGE}" crates/jazz-rivet/image
+      - name: Exercise the core and backend together
+        run: bash crates/jazz-rivet/image/smoke.sh "${IMAGE}"
+      - name: Save the tested image
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/rivet-image"
+          cd "${RUNNER_TEMP}/rivet-image"
+          docker image inspect --format '{{.Id}}' "${IMAGE}" > image-id
+          docker save "${IMAGE}" -o jazz-rivet-image.tar
+          sha256sum jazz-rivet-image.tar image-id > SHA256SUMS
+          cat image-id SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rivet-image
+          path: ${{ runner.temp }}/rivet-image
+          if-no-files-found: error
+          retention-days: 7
+
   # The single point every leg waits on: they all reach the `publish`
   # environment at the same moment, so one review approves them all.
   ready:
     name: Ready to publish
-    needs: [resolve, checks, crates-verify, go-prepare, draft]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.crates-verify.result == 'success' && needs.go-prepare.result == 'success' && needs.draft.result == 'success' }}
+    needs: [resolve, checks, crates-verify, go-prepare, draft, rivet-image]
+    if: >-
+      ${{ !cancelled() && needs.checks.result == 'success' && needs.crates-verify.result == 'success' &&
+          needs.go-prepare.result == 'success' && needs.draft.result == 'success' &&
+          (needs.rivet-image.result == 'success' || needs.resolve.outputs.mode == 'legacy') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 2
     steps:
       - run: echo "Ready to publish ${VERSION} from ${SHA} (${MODE})"
 
   # ---------------------------------------------------------------- publish
+  # Pushes the image the prepare phase tested (no rebuild): loaded from
+  # rivet-image, checked against its recorded image ID, tagged
+  # ghcr.io/<owner>/jazz-rivet:<version> (never `latest`) and attested. A tag
+  # that already exists is left alone, so a re-run can't replace it.
+  rivet-image-publish:
+    name: Rivet Node base image
+    needs: [resolve, ready, rivet-image]
+    if: ${{ !cancelled() && needs.ready.result == 'success' && needs.rivet-image.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.mode == 'publish' && 'publish' || '' }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      REPOSITORY: ghcr.io/${{ github.repository_owner }}/jazz-rivet
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: rivet-image
+          path: ${{ runner.temp }}/rivet-image
+      - name: Load the tested image
+        working-directory: ${{ runner.temp }}/rivet-image
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c SHA256SUMS
+          docker load -i jazz-rivet-image.tar
+          id=$(docker image inspect --format '{{.Id}}' "jazz-rivet:${VERSION}")
+          [ "${id}" = "$(cat image-id)" ] || { echo "::error::loaded ${id}, tested $(cat image-id)"; exit 1; }
+          docker tag "jazz-rivet:${VERSION}" "${REPOSITORY}:${VERSION}"
+      - name: Push ${{ inputs.version }}
+        id: push
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name=${REPOSITORY#ghcr.io/}
+          token=$(curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" "https://ghcr.io/token?service=ghcr.io&scope=repository:${name}:pull,push" | jq -er .token)
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer ${token}" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/${name}/manifests/${VERSION}")
+          case "${status}" in
+            200)
+              echo "::warning::${REPOSITORY}:${VERSION} exists already; left as it is (not pushed, not attested again)."
+              exit 0 ;;
+            404) ;;
+            *) echo "::error::checking ${REPOSITORY}:${VERSION} returned HTTP ${status}"; exit 1 ;;
+          esac
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker push "${REPOSITORY}:${VERSION}"
+          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${REPOSITORY}:${VERSION}" | sed -n "s|^${REPOSITORY}@||p" | head -n1)
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for the pushed image"; exit 1; }
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          echo "::notice::pushed ${REPOSITORY}:${VERSION}@${digest}"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.push.outputs.digest != ''
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
   npm:
     name: npm
     needs: [resolve, ready]
@@ -691,7 +880,7 @@ jobs:
           ref: ${{ inputs.sha }}
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: 1.93.1
+          toolchain: 1.100.0
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         with:
           node-version-file: .nvmrc
@@ -730,18 +919,21 @@ jobs:
           CRATES_IO_BOOTSTRAP_TOKEN: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN }}
         run: node dev/scripts/publish-crates.mjs --publish
 
+  # Runs and must succeed whatever the channel (finalize needs it), so the
+  # bundle keeps being checked. Only `central` gets the publish environment
+  # (so its approval and secrets) and uploads.
   maven:
-    name: Maven Central
+    name: Maven
     needs: [resolve, ready]
     if: ${{ !cancelled() && needs.ready.result == 'success' }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 75
-    environment: ${{ (inputs.mode == 'publish' || inputs.maven-portal-dry-run) && 'publish' || '' }}
+    environment: ${{ needs.resolve.outputs.kotlin_channel == 'central' && (inputs.mode == 'publish' || inputs.maven-portal-dry-run) && 'publish' || '' }}
     permissions:
       actions: read
       contents: read
     env:
-      PORTAL: ${{ inputs.mode == 'publish' || inputs.maven-portal-dry-run }}
+      PORTAL: ${{ needs.resolve.outputs.kotlin_channel == 'central' && (inputs.mode == 'publish' || inputs.maven-portal-dry-run) }}
     outputs:
       uploaded_at: ${{ steps.upload.outputs.uploaded_at }}
     steps:
@@ -758,7 +950,7 @@ jobs:
           name: release-maven
           path: maven
 
-      - name: Throwaway signing key (dry run)
+      - name: Throwaway signing key (no upload)
         if: env.PORTAL != 'true'
         run: |
           set -euo pipefail
@@ -793,6 +985,15 @@ jobs:
           DROP: ${{ inputs.mode != 'publish' && '--drop' || '' }}
         run: node dev/release-publish/maven-central.mjs upload "${RUNNER_TEMP}/bundle.zip" "${VERSION}" "${TYPE}" ${DROP}
 
+      - name: Maven Central is paused
+        if: needs.resolve.outputs.kotlin_channel != 'central'
+        run: |
+          {
+            echo "### Maven Central is paused: bundle checked, nothing uploaded"
+            echo
+            echo "jazz-kotlin ${VERSION} installs from the GitHub release's jar and AAR (dev/release-publish/kotlin-channel.sh)."
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
   # With AUTOMATIC the Maven job returns at PUBLISHING (validated, no way
   # back) and the GitHub release need not wait the ~11 min Central takes to
   # publish. This job waits, without credentials (so without a second
@@ -803,7 +1004,7 @@ jobs:
     needs: [resolve, maven, finalize]
     if: >-
       ${{ !cancelled() && inputs.mode == 'publish' && inputs.maven-publishing-type == 'AUTOMATIC' &&
-          needs.maven.result == 'success' }}
+          needs.resolve.outputs.kotlin_channel == 'central' && needs.maven.result == 'success' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 50
     permissions:
@@ -990,9 +1191,21 @@ jobs:
   # --------------------------------------------------------------- finalize
   finalize:
     name: Publish the GitHub release
-    needs: [resolve, npm, crates, maven, go, swift, inspector-preflight, inspector-promote]
+    needs:
+      [
+        resolve,
+        npm,
+        crates,
+        maven,
+        go,
+        swift,
+        inspector-preflight,
+        inspector-promote,
+        rivet-image-publish,
+      ]
     if: >-
       ${{ !cancelled() &&
+          (needs.rivet-image-publish.result == 'success' || needs.resolve.outputs.mode == 'legacy') &&
           needs.npm.result == 'success' && needs.crates.result == 'success' &&
           needs.maven.result == 'success' && needs.go.result == 'success' &&
           needs.swift.result == 'success' && needs.inspector-preflight.result == 'success' &&
@@ -1000,6 +1213,7 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
+      actions: write
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -1026,7 +1240,7 @@ jobs:
       - name: Publish the draft as Latest
         run: |
           set -euo pipefail
-          required=(jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
+          required=(jazz-rivet-linux-x64 jazz-rivet-linux-x64.sha256 jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
             jazz-ffi-bindings.tar.gz "jazz-kotlin-${VERSION}.jar" "jazz-kotlin-android-${VERSION}.aar" JazzFFI.xcframework.zip
             libjazz_ffi-linux-x86_64.tar.gz libjazz_ffi-linux-aarch64.tar.gz libjazz_ffi-darwin-aarch64.tar.gz
             libjazz_ffi-darwin-x86_64.tar.gz libjazz_ffi-windows-x86_64.tar.gz)
@@ -1050,6 +1264,18 @@ jobs:
           curl -sSfL -o xcf.zip "https://github.com/${GH_REPO}/releases/download/${TAG}/JazzFFI.xcframework.zip"
           gh release view "${TAG}" --json url --jq '"Published: " + .url'
 
+      # The post-release hooks. Publishing with the Actions token triggers no
+      # `release` workflows, and they used to follow "Publish jazz-tools
+      # alpha" (workflow_run), now retired: dispatch them (the Actions token
+      # may dispatch workflows).
+      - name: Start the post-release measurements
+        if: inputs.mode == 'publish'
+        run: |
+          gh workflow run bundle-sizes.yml --ref "${{ github.event.repository.default_branch }}" -f version="${VERSION}" ||
+            echo "::warning::couldn't dispatch bundle-sizes.yml; run it by hand with version=${VERSION}"
+          gh workflow run perf-timeline-snapshot.yml --ref "${{ github.event.repository.default_branch }}" ||
+            echo "::warning::couldn't dispatch perf-timeline-snapshot.yml; run it by hand"
+
   # How long each leg took: the run's summary.
   timings:
     name: Timings
@@ -1061,7 +1287,9 @@ jobs:
         crates-verify,
         go-prepare,
         draft,
+        rivet-image,
         ready,
+        rivet-image-publish,
         npm,
         crates,
         maven,

@@ -35,6 +35,11 @@ export interface ColumnTypes {
   readonly nullable: boolean;
   /** The stored value's TS type (for a transformed column, before its transform). */
   readonly value: unknown;
+  /**
+   * An encrypted column (`value` is then its plaintext type): only a client
+   * holding the keys reads it; a keyless backend never does (`KeylessTypes`).
+   */
+  readonly encrypted?: true;
 }
 
 /**
@@ -532,67 +537,67 @@ type TableSelectableFromMeta<TMeta extends AnyTableMeta> =
   | "*";
 
 /** A half-open byte range `[from, to)` for a bytes column. */
-export interface BytePage {
+interface BytePage {
   from: number;
   to: number;
 }
 
 /** A half-open UTF-16 code-unit range `[from, to)` for a text column. */
-export interface TextPage {
+interface TextPage {
   from: number;
   to: number;
 }
 
 /** A half-open UTF-8 byte range `[fromUtf8, toUtf8)` for a text column. */
-export interface Utf8TextPage {
+interface Utf8TextPage {
   fromUtf8: number;
   toUtf8: number;
 }
 
 /** An RFC 6901 pointer selecting a JSON subtree. */
-export interface JsonPointer {
+interface JsonPointer {
   at: string;
 }
 
 export type LargeValuePage = BytePage | TextPage | Utf8TextPage | JsonPointer;
 
 /** A sequential, page-relative byte splice for a BYTEA field. */
-export interface ByteValueSplice {
+interface ByteValueSplice {
   at: number;
   delete: number;
   insert: Uint8Array;
 }
 
 /** A sequential, page-relative UTF-16 splice for a TEXT field. */
-export interface TextValueSplice {
+interface TextValueSplice {
   at: number;
   delete: number;
   insert: string;
 }
 
 /** A sequential, page-relative UTF-8 splice for a TEXT field. */
-export interface Utf8TextValueSplice {
+interface Utf8TextValueSplice {
   atUtf8: number;
   deleteUtf8: number;
   insert: string;
 }
 
-export interface ByteValueUpdate {
+interface ByteValueUpdate {
   within: BytePage;
   splices: readonly ByteValueSplice[];
 }
 
-export interface TextValueUpdate {
+interface TextValueUpdate {
   within: TextPage;
   splices: readonly TextValueSplice[];
 }
 
-export interface Utf8TextValueUpdate {
+interface Utf8TextValueUpdate {
   within: Utf8TextPage;
   splices: readonly Utf8TextValueSplice[];
 }
 
-export interface JsonSetValueUpdate {
+interface JsonSetValueUpdate {
   edits: readonly { op: "set"; at: string; value: unknown }[];
 }
 
@@ -605,7 +610,7 @@ type LargeValueUpdateForColumn<C extends ColumnTypes> = C["kind"] extends "bytes
       : never;
 
 /** Typed diff map accepted by the `applyDiffs` option of `Db.update`. */
-export type TableLargeValueUpdate<
+type TableLargeValueUpdate<
   TSchema extends SchemaLike,
   TTable extends TableName<TSchema>,
 > = Simplify<{
@@ -632,8 +637,7 @@ type TableLargeValueSelection<
 }>;
 
 /** Object-form partial projection accepted by `select`. */
-export type LargeValueSelection<TMeta extends AnyTableMeta> =
-  TableLargeValueSelectionFromMeta<TMeta>;
+type LargeValueSelection<TMeta extends AnyTableMeta> = TableLargeValueSelectionFromMeta<TMeta>;
 
 /**
  * One argument of `select(...)`: a column name, or an object-form partial
@@ -889,6 +893,7 @@ export class TypedTableQueryBuilder<
   private _select?: string[] | Record<string, LargeValuePage>;
   private _partialSelect?: Record<string, LargeValuePage>;
   private _orderBys: Array<[string, "asc" | "desc"]> = [];
+  private _after?: Record<string, unknown>;
   private _limitVal?: number;
   private _offsetVal?: number;
   private _includeDeleted = false;
@@ -974,7 +979,34 @@ export class TypedTableQueryBuilder<
         `Computed field "${String(column)}" cannot be ordered in a stored query.`,
       );
     const clone = this._clone<TInclude, TSelection, TRequired, TDeleted>();
+    if (this._after) throw new TypeError("Call orderBy() before after(row).");
     clone._orderBys.push([column as string, direction]);
+    return clone;
+  }
+
+  /** Resume strictly after a row from this ordering. */
+  after(row: { id: string }): MetaQueryHandle<TMeta, TInclude, TSelection, TRequired, TDeleted> {
+    if (this._unionVal || this._gatherVal || this._hops.length)
+      throw new TypeError(
+        "Reading after a cursor is unsupported on union, gather, or hop queries.",
+      );
+    const clone = this._clone<TInclude, TSelection, TRequired, TDeleted>();
+    const branchColumns = this._schema[this._table]?.branchBy ?? [];
+    const keys = new Set(["id", ...this._orderBys.map(([key]) => key), ...branchColumns]);
+    clone._after = Object.fromEntries(
+      Array.from(keys, (key) => {
+        if (this._columnTransforms?.[key])
+          throw new TypeError(
+            `Reading after a cursor on transformed column "${key}" is not supported yet.`,
+          );
+        if (!Object.hasOwn(row, key))
+          throw new TypeError(
+            `after(row) requires the selected ${branchColumns.includes(key) ? "branch" : "order"} column "${key}".`,
+          );
+        const value = (row as Record<string, unknown>)[key];
+        return [key, value instanceof Date ? value.getTime() : (value ?? null)];
+      }),
+    );
     return clone;
   }
 
@@ -1010,6 +1042,8 @@ export class TypedTableQueryBuilder<
       throw new Error("union(...) currently only supports gather(...) in MVP.");
     }
     const clone = this._clone<TInclude, TSelection, TRequired, TDeleted>();
+    if (this._after)
+      throw new TypeError("Reading after a cursor with relation traversal is not supported yet.");
     clone._hops.push(relation as string);
     // The type now represents the destination table while `_table` at runtime
     // is still the source — the destination is encoded in `_hops` and resolved
@@ -1031,6 +1065,8 @@ export class TypedTableQueryBuilder<
     /** Maximum recursive hops. Zero evaluates the seed only. */
     maxDepth?: number;
   }): MetaQueryHandle<TMeta, TInclude, TSelection, TRequired, TDeleted> {
+    if (this._after)
+      throw new TypeError("Reading after a cursor with relation traversal is not supported yet.");
     if (typeof options.step !== "function") {
       throw new Error("gather(...) requires step callback.");
     }
@@ -1134,6 +1170,7 @@ export class TypedTableQueryBuilder<
         select: this._select,
         ...(this._partialSelect ? { partialSelect: this._partialSelect } : {}),
         orderBy: this._orderBys,
+        after: this._after,
         limit: this._limitVal,
         offset: this._offsetVal,
         includeDeleted: this._includeDeleted || undefined,
@@ -1170,6 +1207,7 @@ export class TypedTableQueryBuilder<
       : this._select
         ? { ...this._select }
         : undefined;
+    clone._after = this._after;
     clone._orderBys = [...this._orderBys];
     clone._partialSelect = this._partialSelect ? { ...this._partialSelect } : undefined;
     clone._limitVal = this._limitVal;
@@ -1235,6 +1273,8 @@ export class TypedTableQueryBuilder<
   }
 
   _serializeRelation(): BuiltRelation {
+    if (this._after)
+      throw new TypeError("Reading after a cursor inside a relation is not supported yet.");
     const output = {
       ...(this._orderBys.length
         ? {
@@ -1305,6 +1345,7 @@ export interface Query<
     column: TableOrderableFromMeta<SchemaMeta<TTable, TSchema>> | DeletedColumn<TDeleted>,
     direction?: "asc" | "desc",
   ): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
+  after(row: { id: string }): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
   limit(n: number): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
   offset(n: number): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
   includeDeleted(): Query<TTable, TInclude, TSelection, TSchema, TRequired, true>;
@@ -1382,7 +1423,17 @@ export type TableHandle<TTable extends string, TSchema extends SchemaLike> = Tab
 
 export type App<TSchema extends SchemaLike> = Simplify<
   {
-    [TTable in TableName<TSchema>]: Table<TTable, TSchema>;
+    /**
+     * The types the app was bound with: on its type only (never set at
+     * runtime), so a type can map them, as `keyless` does for a backend.
+     * A string key, so declarations of an app name it without an import.
+     */
+    readonly "~types"?: TSchema;
+  } & {
+    [TTable in TableName<TSchema>]: Table<TTable, TSchema> &
+      (TSchema[TTable] extends { readonly encryptionSpace: true }
+        ? { readonly _encryptionSpace: true }
+        : unknown);
   } & {
     /** Read-only queries over accepted content versions of each table. */
     readonly $history: {
@@ -1465,6 +1516,16 @@ export interface CompiledAppSchema {
   readonly computed?: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>;
   /** Transformed columns: table → column → transform name. */
   readonly transforms?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Encrypted columns: schema hash → table → the declaration of its encryption. */
+  readonly encryption?: {
+    /** The app-wide settings (Rust `EncryptionSettings`). */
+    readonly settings?: {
+      readonly allowAccountReset?: boolean;
+      /** The mechanism selection and allow-list, as written in the app file. */
+      readonly mechanisms?: unknown;
+    };
+    readonly versions?: Readonly<Record<string, object>>;
+  };
 }
 
 /** Relations as the generator may emit them beside `schema`. */
@@ -1510,7 +1571,7 @@ export type ComputedImpl<TTypes extends SchemaLike> = {
  * Null passes through: Jazz never calls a transform with null, so a null
  * branch is never reached. Either may still return null, so an alpha.64
  * transform on an optional column, which handled null itself and which
- * `jazz-tools upgrade` moves here unchanged, keeps typechecking.
+ * alpha.66's `jazz-tools upgrade` moved here unchanged, keeps typechecking.
  */
 /**
  * Whether every column stored through the transform `TName` is nullable: only
@@ -1785,6 +1846,11 @@ function createAppForTables(
   registeredWasmSchema = wasmSchema;
   const tables = {} as Record<string, TypedTableQueryBuilder<any>>;
   const history = {} as Record<string, unknown>;
+  const compiled = boundApp(wasmSchema)?.schema;
+  const entries = compiled?.encryption?.versions?.[compiled.current] as
+    | Record<string, { scope: string }>
+    | undefined;
+  const spaceTables = new Set(Object.values(entries ?? {}).map((entry) => entry.scope));
 
   for (const tableName of tableNames) {
     assertSchemaNameAllowed(tableName);
@@ -1794,6 +1860,9 @@ function createAppForTables(
       columnTransformsByTable?.[tableName],
       columnTransformsByTable,
     );
+    if (spaceTables.has(tableName)) {
+      Object.defineProperty(tables[tableName], "_encryptionSpace", { value: true });
+    }
     Object.defineProperty(history, tableName, {
       enumerable: true,
       get: () =>

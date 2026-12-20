@@ -62,10 +62,9 @@ function inspector(
       },
     }),
     permissions,
-    db: () => db,
-    dbAs: async (user: unknown) => {
-      sessions.push(user);
-      return db;
+    openDb: async (user?: unknown) => {
+      if (user !== undefined) sessions.push(user);
+      return { db, backend: db, close: async () => {} };
     },
     sessions: () => [],
     hook: () => ({ by: "ops@example.com", write: true }),

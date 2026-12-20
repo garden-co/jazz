@@ -7,7 +7,7 @@
  * enough to be read back in several range windows by the player.
  */
 
-export const DEMO_SAMPLE_RATE = 8_000;
+const DEMO_SAMPLE_RATE = 8_000;
 
 export type DemoTrackSpec = {
   title: string;

@@ -17,7 +17,7 @@ give it the same brief, which always lives at
 
 Each one has a default, so "you pick" is a fine answer.
 
-- **Where will it be deployed?** Vercel or your own server; Cloudflare is coming. Default: Vercel for Next.js, your own server otherwise. See [Vercel](/docs/setup/deployment/vercel) and [Your Own Server](/docs/setup/deployment/own-server).
+- **Where will it be deployed?** Vercel, your own server, Cloudflare or Rivet (the last two are experimental). Default: Vercel for Next.js, your own server otherwise. See [Vercel](/docs/setup/deployment/vercel), [Your Own Server](/docs/setup/deployment/own-server), [Cloudflare](/docs/setup/deployment/cloudflare-durable-objects) and [Rivet](/docs/setup/deployment/rivet).
 - **Which auth?** Whatever your backend already uses; Better Auth for a new app. See [How Auth Works](/docs/setup/auth/backend).
 - **Which backend framework?** Next.js, Hono, Express / Node, Bun or Effect. Default: Next.js.
 - **API routes only, or Jazz from the frontend too?** If the frontend, the thin client (default) or local-first, and React, Vue, Svelte, Solid or plain TypeScript. React Native is always local-first. See [Thin Client](/docs/setup/web-client/thin-client).
@@ -35,21 +35,21 @@ It finishes with the commands to run, what it chose and why, and any docs that w
 
 ## Run it yourself
 
-Install Jazz with `npm install jazz-tools`. That's Jazz 2, in alpha and leaving it soon; versions
+Install Jazz with `npm install jazz-tools`. That's Jazz 2, in [beta](/docs/operating/backups-and-upgrades#what-beta-means); versions
 before 2.0 are Classic Jazz, with a different API.
 
 Jazz runs inside your backend's dev server, so there's nothing extra to start. Create it once and
 mount it under `/jazz`:
 
 ```ts title="jazz.server.ts"
-import { createJazz, sqlite } from "jazz-tools/backend";
+import { createJazz, files, sqlite } from "jazz-tools/backend";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
 
 export const jazz = createJazz({
   app,
   permissions,
-  store: sqlite({ path: "./data/jazz" }),
+  store: sqlite({ path: "./data/jazz", blobs: files() }),
   // Read your session; return { userId, expiresAt, claims? } for a signed-in user, or null
   authenticate: async (request) => null,
 });

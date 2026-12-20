@@ -8,9 +8,9 @@
 //! content are not versions), it is no merged text write's value as sent
 //! ([`crate::values::STATE_AS_SENT`]) and the authority accepted it (`_clock`
 //! in the accepted band: a replica's pending writes are in its own). Access
-//! follows the current row: its read policy, in its branch, gates every
-//! version of it, and a deleted current row hides its history unless the
-//! read includes deleted rows.
+//! follows the current row: the table's history rule, evaluated on it in
+//! its branch, gates every version of it, and a deleted current row hides
+//! its history unless the read includes deleted rows.
 //!
 //! `$transactionId` is the `(tx, node)` the writer committed under, as
 //! `_jazz_transactions` records it for an upload. The authority's own commits
@@ -20,6 +20,9 @@
 //! as an HLC whose logical counter is the position's (distinct per commit,
 //! ordered as the authority accepted them), whatever `updatedAt` the
 //! writer named.
+//!
+//! The history rule (`readHistory`, SPEC 7.6) gates the whole listing.
+//! A version that is still current also requires current read access.
 
 use crate::schema::history::{ACCEPTED_AT_COLUMN, HistoryMetadataColumn, TRANSACTION_ID_COLUMN};
 
@@ -96,13 +99,8 @@ impl Ctx<'_> {
             // Every listed version contributes, current or superseded.
             return self.compile_aggregate(query, aggregate, versions, &source, alias, &wheres);
         }
-        let order = self.order_sql(versions, alias, &query.order_by)?;
-        // Versions of one row share its id: their seq orders them.
-        let tie = match query.order_by.last().map(|key| key.direction) {
-            Some(OrderDirection::Desc) => "DESC",
-            _ => "ASC",
-        };
-        let order = format!("{order}, {alias}._clock {tie}");
+        let terms = row_order_terms(versions, alias, &query.order_by, RowSource::History)?;
+        let order = order_clause(&terms);
         let columns = projection
             .iter()
             .map(|(name, ..)| Ok(format!(", {}", column_sql(versions, alias, name)?)))
@@ -133,8 +131,9 @@ impl Ctx<'_> {
     }
     /// The versions of the rows of `source` that `bound` names, as a SQL
     /// source with the table's columns plus the history metadata, and the
-    /// table they read as. Every version is gated by its current row's
-    /// read policy in its branch (and liveness, unless `include_deleted`).
+    /// table they read as. Every version is gated by the history rule on
+    /// its current row in its branch (and liveness, unless
+    /// `include_deleted`).
     pub(super) fn history_source(
         &mut self,
         source: &str,
@@ -185,8 +184,20 @@ impl Ctx<'_> {
         if !include_deleted {
             gate.push(format!("(a._state & {STATE_DELETED}) = 0"));
         }
+        // A replica told a row's current version is not its reader's
+        // (`CurrentHidden`) lists none from that version on, held or not.
+        // Markers in a table without positions name no version.
+        if self.withholds(table) && self.withheld_positioned {
+            let tbl = self.bind(Sql::Text(table.stored.clone().into_bytes()));
+            keep.push(format!(
+                "NOT EXISTS (SELECT 1 FROM _jazz_withheld AS w WHERE w.tbl = {tbl} \
+                 AND w.id = v.id AND w._branch = v._branch AND v._clock >= w.at)"
+            ));
+        }
         if let Some(session) = self.policy {
-            gate.push(self.read_policy(table, "a", session)?);
+            gate.push(self.history_policy(table, "a", "v", session)?);
+            let read = self.operation_policy(table, Operation::Select, "a", session)?;
+            gate.push(format!("(a._clock > v._clock OR ({read}))"));
         }
         keep.push(format!(
             "EXISTS (SELECT 1 FROM {name} AS a WHERE {})",
@@ -261,6 +272,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
         });
     }
     // Every version reads its current row's deletion (see
@@ -276,6 +288,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
         });
     }
     versions

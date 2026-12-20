@@ -108,7 +108,7 @@ async fn typed_reads_and_writes_locally() {
     jazz.delete::<Todo>(bread.id).await.unwrap();
     assert_eq!(jazz.get::<Todo>(bread.id).await.unwrap(), None);
 
-    // Shutting down lets the calls already made finish.
+    // Shutting down lets local work already started finish.
     let slow = jazz.with_client(|_| async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         Ok(42)
@@ -745,4 +745,70 @@ async fn shutdown_with_open_mergeable_transaction() {
         .collect();
     assert_eq!(titles, ["kept"]);
     jazz.shutdown().await.unwrap();
+}
+
+/// A client opened without encryption configured refuses an app that declares
+/// encryption before it can write any encrypted columns.
+///
+/// ```text
+/// app files declare encryption ──open (no hooks)──► ✗ refused
+/// ```
+#[tokio::test]
+async fn a_client_refuses_an_app_that_declares_encryption() {
+    let app = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": {
+            "projects": { "columns": { "name": "bytes" },
+                "encryption": { "space": "id", "scope": "projects", "columns": { "name": "string" } } }
+        } }"#;
+    let permissions = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "projects": { "read": "exists __e2ee_members(scopeId = table_id('projects'), identifier = this.id, accountId = session.user)" } } }"#;
+    for files in [
+        AppFiles::new(app.as_bytes().to_vec(), None),
+        AppFiles::new(
+            app.as_bytes().to_vec(),
+            Some(permissions.as_bytes().to_vec()),
+        ),
+    ] {
+        let opened = Jazz::open(files, Config::new(AppId::random())).await;
+        match opened {
+            Err(Error::App(message)) => {
+                assert!(
+                    message.contains("declares end-to-end encryption"),
+                    "{message}"
+                )
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+}
+
+/// Shutdown doesn't wait for a blocking task the client's runtime still
+/// runs (a host name lookup, say, which no timeout ends), and still lets go
+/// of a persistent store: it reopens at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_doesnt_wait_for_a_blocking_task_left_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_id = AppId::random();
+    let config = || Config::new(app_id).storage(Storage::Dir(dir.path().to_owned()));
+    let jazz = bindings::open(config()).await.unwrap();
+    jazz.insert(new_todo("kept")).await.unwrap();
+    jazz.with_client(|_| async {
+        // Left running, as a lookup the client stopped waiting for is.
+        drop(tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_secs(20))
+        }));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    jazz.shutdown().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    let again = bindings::open(config()).await.expect("the store reopens");
+    assert_eq!(again.all(todos::query()).await.unwrap().len(), 1);
+    again.shutdown().await.unwrap();
 }

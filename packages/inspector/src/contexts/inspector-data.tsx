@@ -46,7 +46,7 @@ function useJazzWrite() {
 }
 
 /** Rows and writes through the Jazz Db of the surrounding `JazzClientProvider`. */
-export const jazzInspectorData: InspectorDataSource = {
+const jazzInspectorData: InspectorDataSource = {
   useRows: (query, options) => useAll<DynamicTableRow>(query, options),
   useWrite: useJazzWrite,
 };

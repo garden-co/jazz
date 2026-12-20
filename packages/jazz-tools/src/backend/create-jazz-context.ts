@@ -1,12 +1,21 @@
 import { textAnchorsFrom, type TextAnchors } from "../runtime/text-anchors.js";
 import type { WebSocketConstructor } from "../runtime/native-runtime/websocket.js";
 import { clientScope } from "../runtime/client-scope.js";
+import type { Encryption } from "../encryption/index.js";
+import { declaresEncryption, keylessBackend, keylessEncryption } from "../encryption/node-host.js";
+import { declaredEntries } from "../encryption/plain-schema.js";
 import { isWhitespaceOnlySecret, WHITESPACE_BACKEND_SECRET } from "../accounts/registry-client.js";
 import { backendNative } from "./backend-native.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { serializeRuntimeSchema } from "../drivers/schema-wire.js";
 import type { CompiledPermissionsMap as CompiledPermissions } from "../schema-permissions.js";
-import { JazzClient, type MutationErrorEvent, type Runtime, type TxId } from "../runtime/client.js";
+import {
+  JazzClient,
+  type MutationErrorEvent,
+  type MutationErrorListenerOptions,
+  type Runtime,
+  type TxId,
+} from "../runtime/client.js";
 import type { AppContext, Session } from "../runtime/context.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
 import { Db, type DbConfig } from "../runtime/db.js";
@@ -31,7 +40,7 @@ export type BackendSchemaSource = WasmSchemaSource;
 export type BackendQuerySchemaSource = QuerySchemaSource;
 export type BackendSchemaInput = SchemaSourceInput;
 
-export type BackendDriver =
+type BackendDriver =
   | {
       type: "persistent";
       /** Directory of the server runtime's SQLite store. */
@@ -80,6 +89,9 @@ export interface BackendNodeClock {
 }
 
 type FlushableRuntime = Runtime & { flush?: () => void };
+
+/** The environment a backend context opens the app in when its config names none. */
+export const DEFAULT_ENVIRONMENT = "dev";
 
 /** Pre-listener mutation errors a backend context retains for its first listener. */
 export const MAX_PENDING_MUTATION_ERROR_EVENTS = 256;
@@ -192,8 +204,27 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     };
   }
 
+  /** Whether work on this source's client needs the server now (see `JazzClient.needsServer`). */
+  needsServer(): boolean {
+    return this.client?.needsServer() ?? false;
+  }
+
+  /** Call `listener` whenever work starts on this source's client that needs the server. */
+  onServerDemand(listener: () => void): () => void {
+    if (!this.client) throw new Error("onServerDemand: the context has no client yet");
+    return this.client.onServerDemand(listener);
+  }
+
   get currentRuntime(): FlushableRuntime | undefined {
     return this.runtime;
+  }
+
+  encryptionFor(db: Db): Encryption | undefined {
+    const { app } = this.config;
+    const runtime = this.runtime;
+    if (app && runtime instanceof NativeRuntimeAdapter && declaresEncryption(app)) {
+      return keylessEncryption(db, resolveSchemaSource(app), runtime);
+    }
   }
 
   admitSession(session: Session): void {
@@ -203,7 +234,12 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     if (proof.appId !== this.config.appId || !(this.runtime instanceof NativeRuntimeAdapter)) {
       throw new Error("Device account request proof does not match the backend runtime");
     }
-    this.runtime.admitLocalFirstSession(session, proof.token, proof.audience ?? this.config.appId);
+    this.runtime.admitLocalFirstSession(
+      session,
+      proof.token,
+      proof.audience ?? this.config.appId,
+      proof.publishedKey,
+    );
   }
 
   override createClient({
@@ -228,7 +264,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     }
 
     this.initializedSchemaJson = schemaJson;
-    const env = this.config.env ?? "dev";
+    const env = this.config.env ?? DEFAULT_ENVIRONMENT;
     // SYSTEM provenance names this stable node. A persistent store keeps its
     // transaction counter, so it writes as that node too. A memory store
     // starts its counter over on every open, so it writes as a random node:
@@ -259,6 +295,12 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
         },
         subscriptionBacklogRows: this.config.subscriptionBacklogRows,
         migrations,
+        plainEntries: this.config.app
+          ? declaredEntries(resolveSchemaSource(this.config.app))
+          : undefined,
+        keyless: this.config.app
+          ? keylessBackend(this.config.app, this.config.appId, env)
+          : undefined,
       },
     );
 
@@ -281,7 +323,9 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
       },
       { onAuthFailure },
     );
-    this.client.onMutationError((event) => this.handleMutationError(event));
+    this.client.onMutationError((event) => this.handleMutationError(event), {
+      includeHandled: true,
+    });
     this.client.observeCommittedWrites((txId, session, attribution) =>
       this.recordWriter(txId, { session, attribution }),
     );
@@ -360,6 +404,15 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     const writer = this.unsettledWriters.get(txId);
     this.unsettledWriters.delete(txId);
     const listening = this.listeningSinks();
+    // A rejection a wait reported goes only to listeners that asked for
+    // handled ones (the sinks filter), and is never kept or logged.
+    if (event.handled) {
+      const targets = writer
+        ? listening.filter((target) => target.writesAs(writer))
+        : listening.filter((target) => target.backendGlobal);
+      for (const target of targets) target.deliverMutationError(event);
+      return;
+    }
     if (writer) {
       // The write's own facades, or nobody: never another user's.
       const targets = listening.filter((target) => target.writesAs(writer));
@@ -394,7 +447,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     try {
       if (signal?.aborted) throw new Error("Graceful shutdown cancelled");
       if (this.runtime instanceof NativeRuntimeAdapter) {
-        await this.runtime.waitForPendingWrites("global");
+        await this.runtime.waitForPendingWrites("global", { signal });
       }
       // Success keeps the fence until shutdown; failure restores the live source.
     } catch (error) {
@@ -555,6 +608,8 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
 }
 
 class BackendDb extends Db implements BackendMutationErrorSink {
+  private keylessEncryption?: Encryption;
+
   constructor(
     config: DbConfig,
     private readonly coreSource: BackendRuntimeSource,
@@ -573,6 +628,15 @@ class BackendDb extends Db implements BackendMutationErrorSink {
           }
         : undefined,
     );
+  }
+
+  /** The shared backend runtime owns uploads outside Db's connection manager. */
+  pendingBackendUploads(): number {
+    return this.coreSource.currentRuntime?.uploadStatus?.().pending ?? 0;
+  }
+
+  override get encryption(): Encryption {
+    return (this.keylessEncryption ??= this.coreSource.encryptionFor(this)) ?? super.encryption;
   }
 
   protected override getAccessContext(): DbAccessContext | null {
@@ -615,7 +679,11 @@ class BackendDb extends Db implements BackendMutationErrorSink {
     await this.client.waitForSyncAs(this.accessContext?.writeSession ?? undefined, signal);
   }
 
-  private readonly backendMutationErrorListeners = new Set<(event: MutationErrorEvent) => void>();
+  /** Each listener, and whether it asked for handled rejections too. */
+  private readonly backendMutationErrorListeners = new Map<
+    (event: MutationErrorEvent) => void,
+    boolean
+  >();
   private mutationErrorSinkRef: WeakRef<BackendMutationErrorSink> | undefined;
 
   /**
@@ -642,12 +710,18 @@ class BackendDb extends Db implements BackendMutationErrorSink {
    * `Db` you register on (for example a long-lived `const db = context.db()`);
    * a listener on a `Db` you don't keep stops firing once it is collected.
    *
+   * With `{ includeHandled: true }` it also receives the rejections a wait
+   * handled, marked `handled: true`, routed the same way.
+   *
    * @returns an unsubscribe callback
    */
-  override onMutationError(listener: (event: MutationErrorEvent) => void): () => void {
+  override onMutationError(
+    listener: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): () => void {
     this.assertOpen();
     const first = this.backendMutationErrorListeners.size === 0;
-    this.backendMutationErrorListeners.add(listener);
+    this.backendMutationErrorListeners.set(listener, options?.includeHandled === true);
     if (first) {
       if (!this.mutationErrorSinkRef) {
         this.mutationErrorSinkRef = new WeakRef<BackendMutationErrorSink>(this);
@@ -668,7 +742,8 @@ class BackendDb extends Db implements BackendMutationErrorSink {
 
   /** @internal */
   deliverMutationError(event: MutationErrorEvent): void {
-    for (const listener of this.backendMutationErrorListeners) listener(event);
+    for (const [listener, includeHandled] of this.backendMutationErrorListeners)
+      if (includeHandled || !event.handled) listener(event);
   }
 
   private releaseMutationErrorListeners(): void {
@@ -676,6 +751,11 @@ class BackendDb extends Db implements BackendMutationErrorSink {
     if (this.mutationErrorSinkRef)
       this.coreSource.detachMutationErrorSink(this.mutationErrorSinkRef);
   }
+}
+
+/** @internal Count writes at risk when closing a backend client. */
+export function pendingBackendUploads(db: Db): number {
+  return db instanceof BackendDb ? db.pendingBackendUploads() : db.getSyncStatus().pendingUploads;
 }
 
 function assertValidBackendConfig(config: BackendContextConfig): void {
@@ -877,6 +957,23 @@ export class JazzContext {
     const { client, schema } = this.getClientAndSchema(source);
     this.enableBackendSyncIfConfigured(client);
     return this.wrapDb(client, schema, DbAccessContext.forSession(session), true);
+  }
+
+  /**
+   * Whether work on any `Db` of this context needs the server now: a live
+   * subscription, an open transaction, a read at the remote tier, or a
+   * write the server hasn't decided yet.
+   */
+  needsServer(): boolean {
+    return this.coreSource.needsServer();
+  }
+
+  /**
+   * Call `listener`, synchronously, whenever work starts on a `Db` of this
+   * context that needs the server, before it waits for the connection.
+   */
+  onServerDemand(listener: () => void): () => void {
+    return this.coreSource.onServerDemand(listener);
   }
 
   /**

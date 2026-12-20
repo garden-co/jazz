@@ -19,7 +19,13 @@ use jazz::account_registry::{
     self, AccountCommand, AccountCommandResult, AccountError, AccountId, AccountState, Assignment,
     LinkIntent, Principal,
 };
-use jazz::storage::{OptionalExtension, SqlError, Storage, ToSql};
+use jazz::storage::{OptionalExtension, SqlConnection, SqlError, Storage, ToSql};
+use jazz::tools::identity::{
+    DeviceAccountKeyPublish, SignInMechanism, VerifiedDeviceAccountKeyPublish,
+};
+
+use crate::portable::device_account_keys::{self, ClassicalKeys, PublishOutcome, PublishedKey};
+use crate::portable::encryption_settings;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -87,46 +93,59 @@ pub const REVOCATION_MARK_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Create the registry's tables in `storage` if they are missing. Reads
 /// nothing; run it once before the other operations.
-pub fn open(storage: &Storage) -> Result<(), RegistryError> {
+pub async fn open(storage: &Storage<impl SqlConnection + Send>) -> Result<(), RegistryError> {
     storage
-        .scope("jazz_account_registry_open", |storage| {
-            storage.execute_batch(CREATE).map_err(storage_error)
-        })
+        .scope("jazz_account_registry_open", create_tables)
+        .await
         .map_err(unavailable)
 }
 
+pub(crate) async fn create_tables(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<(), jazz::db::Error> {
+    storage.execute_batch(CREATE).await.map_err(storage_error)?;
+    storage
+        .execute_batch(super::device_account_keys::CREATE)
+        .await
+        .map_err(storage_error)
+}
+
 /// Resolve current admission from committed state.
-pub fn login(storage: &Storage, principal: &Principal) -> Result<Assignment, RegistryError> {
-    account_registry::login(&mut Sql(storage), principal)
+pub async fn login(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+) -> Result<Assignment, RegistryError> {
+    account_registry::login(&mut Sql(storage), principal).await
 }
 
 /// Atomically resolve an external identity or durably create its first
 /// assignment, as `new_account` (called only when one is created). Only an
 /// unassigned identity may register; revocation is never undone.
-pub fn login_or_register(
-    storage: &Storage,
+pub async fn login_or_register(
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
     new_account: impl FnOnce() -> AccountId,
 ) -> Result<LoginOrRegisterResult, RegistryError> {
     login_or_register_by(
         principal,
         new_account,
-        |principal| login(storage, principal),
-        |command| execute(storage, command),
+        async |principal| login(storage, principal).await,
+        async |command| execute(storage, command).await,
     )
+    .await
 }
 
 /// [`login_or_register`] over a host's own `login` and `execute` (native
 /// reads committed state on its read connection and writes on the store's
 /// thread).
-pub(crate) fn login_or_register_by(
+pub(crate) async fn login_or_register_by(
     principal: &Principal,
     new_account: impl FnOnce() -> AccountId,
-    login: impl FnOnce(&Principal) -> Result<Assignment, RegistryError>,
-    execute: impl FnOnce(&AccountCommand) -> Result<AccountCommandResult, RegistryError>,
+    login: impl AsyncFnOnce(&Principal) -> Result<Assignment, RegistryError>,
+    execute: impl AsyncFnOnce(&AccountCommand) -> Result<AccountCommandResult, RegistryError>,
 ) -> Result<LoginOrRegisterResult, RegistryError> {
     principal.validate(false)?;
-    match login(principal) {
+    match login(principal).await {
         Ok(assignment) => Ok(LoginOrRegisterResult {
             assignment,
             created: false,
@@ -135,7 +154,8 @@ pub(crate) fn login_or_register_by(
             let result = execute(&AccountCommand::Register {
                 principal: principal.clone(),
                 account: new_account(),
-            })?;
+            })
+            .await?;
             Ok(LoginOrRegisterResult {
                 assignment: assignment_of(result),
                 created: true,
@@ -147,19 +167,28 @@ pub(crate) fn login_or_register_by(
 
 /// Decide and write in one scope: the result is kept when it returns `Ok`,
 /// and a refused or failed command writes nothing.
-pub fn execute(
-    storage: &Storage,
+pub async fn execute(
+    storage: &Storage<impl SqlConnection + Send>,
     command: &AccountCommand,
 ) -> Result<AccountCommandResult, RegistryError> {
     storage
-        .scope(
-            "jazz_account_registry_command",
-            |storage| match account_registry::apply(&mut Sql(storage), command) {
-                Err(RegistryError::Unavailable(error)) => Err(storage_error(error)),
-                decided => Ok(decided),
-            },
-        )
+        .scope("jazz_account_registry_command", async |storage| {
+            apply_command(storage, command).await
+        })
+        .await
         .map_err(unavailable)?
+}
+
+/// Apply inside the caller's transaction. Storage failures roll it back, while
+/// a registry decision is returned to the caller after the scope closes.
+pub(crate) async fn apply_command(
+    storage: &Storage<impl SqlConnection + Send>,
+    command: &AccountCommand,
+) -> Result<Result<AccountCommandResult, RegistryError>, jazz::db::Error> {
+    match account_registry::apply(&mut Sql(storage), command).await {
+        Err(RegistryError::Unavailable(error)) => Err(storage_error(error)),
+        decided => Ok(decided),
+    }
 }
 
 /// Record that `principal`'s sessions authenticated before `before_ms`
@@ -168,54 +197,68 @@ pub fn execute(
 /// mark now in force. Kept in its own table, which a core without session
 /// revocation never reads; recording a mark forgets those older than
 /// [`REVOCATION_MARK_RETENTION_MS`] before `now_ms` (this host's clock).
-pub fn revoke_sessions(
-    storage: &Storage,
+pub async fn revoke_sessions(
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
     before_ms: u64,
     now_ms: u64,
 ) -> Result<u64, RegistryError> {
-    let forget_before = now_ms.saturating_sub(REVOCATION_MARK_RETENTION_MS);
     storage
-        .scope("jazz_account_session_revocation", |storage| {
-            storage
-                .prepare_cached(
-                    "DELETE FROM _jazz_host_account_session_revocations \
+        .scope("jazz_account_session_revocation", async |storage| {
+            record_revocation(storage, principal, before_ms, now_ms).await
+        })
+        .await
+        .map_err(unavailable)
+}
+
+pub(crate) async fn record_revocation(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    before_ms: u64,
+    now_ms: u64,
+) -> Result<u64, jazz::db::Error> {
+    let forget_before = now_ms.saturating_sub(REVOCATION_MARK_RETENTION_MS);
+    async {
+        let mut statement = storage.prepare(
+            "DELETE FROM _jazz_host_account_session_revocations \
                      WHERE revoked_before_ms < ?1",
-                )
-                .and_then(|mut statement| statement.execute([signed(forget_before)?]))
-                .map_err(storage_error)?;
-            // No `RETURNING`: a Durable Object's SQL can't read the rows of
-            // a data-modifying statement. The scope reads its own write.
-            let before = signed(before_ms).map_err(storage_error)?;
-            storage
-                .prepare_cached(
-                    "INSERT INTO _jazz_host_account_session_revocations \
+            true,
+        )?;
+        statement.execute([signed(forget_before)?]).await
+    }
+    .await
+    .map_err(storage_error)?;
+    // No `RETURNING`: a Durable Object's SQL can't read the rows of
+    // a data-modifying statement. The scope reads its own write.
+    let before = signed(before_ms).map_err(storage_error)?;
+    async {
+        let mut statement = storage.prepare(
+            "INSERT INTO _jazz_host_account_session_revocations \
                      (issuer, subject, revoked_before_ms) VALUES (?1, ?2, ?3) \
                      ON CONFLICT (issuer, subject) DO UPDATE SET revoked_before_ms = \
                      max(revoked_before_ms, excluded.revoked_before_ms)",
-                )
-                .and_then(|mut statement| {
-                    statement.execute([
-                        &principal.issuer as &dyn ToSql,
-                        &principal.subject,
-                        &before,
-                    ])
-                })
-                .map_err(storage_error)?;
-            stored_mark(storage, principal)
-                .map_err(storage_error)?
-                .ok_or_else(|| storage_error("the recorded revocation mark is missing"))
-        })
-        .map_err(unavailable)
-        .and_then(unsigned)
+            true,
+        )?;
+        statement
+            .execute([&principal.issuer as &dyn ToSql, &principal.subject, &before])
+            .await
+    }
+    .await
+    .map_err(storage_error)?;
+    let mark = stored_mark(storage, principal)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| storage_error("the recorded revocation mark is missing"))?;
+    unsigned(mark).map_err(storage_error)
 }
 
 /// The latest session revocation mark recorded for `principal`.
-pub fn sessions_revoked_before(
-    storage: &Storage,
+pub async fn sessions_revoked_before(
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
 ) -> Result<Option<u64>, RegistryError> {
     stored_mark(storage, principal)
+        .await
         .map_err(unavailable)?
         .map(unsigned)
         .transpose()
@@ -228,123 +271,141 @@ pub fn session_revoked(mark: Option<u64>, authenticated_at_ms: u64) -> bool {
     mark.is_some_and(|before| before > authenticated_at_ms)
 }
 
-fn stored_mark(storage: &Storage, principal: &Principal) -> Result<Option<i64>, SqlError> {
-    storage
-        .prepare_cached(
+async fn stored_mark(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+) -> Result<Option<i64>, SqlError> {
+    async {
+        let mut statement = storage.prepare(
             "SELECT revoked_before_ms FROM _jazz_host_account_session_revocations \
              WHERE issuer = ?1 AND subject = ?2",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_row([&principal.issuer, &principal.subject], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .optional()
-        })
+            true,
+        )?;
+        statement
+            .query_row([&principal.issuer, &principal.subject], |row| {
+                row.get::<_, i64>(0)
+            })
+            .await
+            .optional()
+    }
+    .await
 }
 
 /// The registry state in the store, inside one read or write.
-struct Sql<'a>(&'a Storage);
+struct Sql<'a, C>(&'a Storage<C>);
 
-impl AccountState for Sql<'_> {
+impl<C: SqlConnection> AccountState for Sql<'_, C> {
     type Error = RegistryError;
 
-    fn assignment(&mut self, principal: &Principal) -> Result<Option<Assignment>, RegistryError> {
-        self.0
-            .prepare_cached(
+    async fn assignment(
+        &mut self,
+        principal: &Principal,
+    ) -> Result<Option<Assignment>, RegistryError> {
+        async {
+            let mut statement = self.0.prepare(
                 "SELECT account, active, manage_identities, generation \
                  FROM _jazz_host_account_identities WHERE issuer = ?1 AND subject = ?2",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row([&principal.issuer, &principal.subject], |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, bool>(1)?,
-                            row.get::<_, bool>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .optional()
-            })
-            .map_err(unavailable)?
-            .map(|(account, active, manage_identities, generation)| {
-                Ok(Assignment {
-                    account: AccountId(uuid(&account)?),
-                    active,
-                    manage_identities,
-                    generation: unsigned(generation)?,
+                true,
+            )?;
+            statement
+                .query_row([&principal.issuer, &principal.subject], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
                 })
+                .await
+                .optional()
+        }
+        .await
+        .map_err(unavailable)?
+        .map(|(account, active, manage_identities, generation)| {
+            Ok(Assignment {
+                account: AccountId(uuid(&account)?),
+                active,
+                manage_identities,
+                generation: unsigned(generation)?,
             })
-            .transpose()
+        })
+        .transpose()
     }
 
-    fn account_assigned(&mut self, account: AccountId) -> Result<bool, RegistryError> {
-        self.0
-            .prepare_cached(
+    async fn account_assigned(&mut self, account: AccountId) -> Result<bool, RegistryError> {
+        async {
+            let mut statement = self.0.prepare(
                 "SELECT EXISTS (SELECT 1 FROM _jazz_host_account_identities WHERE account = ?1)",
-            )
-            .and_then(|mut statement| statement.query_row([account.0.as_bytes()], |row| row.get(0)))
-            .map_err(unavailable)
+                true,
+            )?;
+            statement
+                .query_row([account.0.as_bytes()], |row| row.get(0))
+                .await
+        }
+        .await
+        .map_err(unavailable)
     }
 
-    fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, RegistryError> {
-        self.0
-            .prepare_cached(
+    async fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, RegistryError> {
+        async {
+            let mut statement = self.0.prepare(
                 "SELECT account, approver_issuer, approver_subject, approver_generation, \
                  candidate_issuer, candidate_subject, expires_at, completed \
                  FROM _jazz_host_account_links WHERE nonce = ?1",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row([nonce.as_bytes()], |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            Principal {
-                                issuer: row.get(1)?,
-                                subject: row.get(2)?,
-                            },
-                            row.get::<_, i64>(3)?,
-                            Principal {
-                                issuer: row.get(4)?,
-                                subject: row.get(5)?,
-                            },
-                            row.get::<_, i64>(6)?,
-                            row.get::<_, bool>(7)?,
-                        ))
-                    })
-                    .optional()
-            })
-            .map_err(unavailable)?
-            .map(
-                |(account, approver, approver_generation, candidate, expires_at, completed)| {
-                    Ok(LinkIntent {
-                        account: AccountId(uuid(&account)?),
-                        approver,
-                        approver_generation: unsigned(approver_generation)?,
-                        candidate,
-                        expires_at: unsigned(expires_at)?,
-                        completed,
-                    })
-                },
-            )
-            .transpose()
+                true,
+            )?;
+            statement
+                .query_row([nonce.as_bytes()], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        Principal {
+                            issuer: row.get(1)?,
+                            subject: row.get(2)?,
+                        },
+                        row.get::<_, i64>(3)?,
+                        Principal {
+                            issuer: row.get(4)?,
+                            subject: row.get(5)?,
+                        },
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, bool>(7)?,
+                    ))
+                })
+                .await
+                .optional()
+        }
+        .await
+        .map_err(unavailable)?
+        .map(
+            |(account, approver, approver_generation, candidate, expires_at, completed)| {
+                Ok(LinkIntent {
+                    account: AccountId(uuid(&account)?),
+                    approver,
+                    approver_generation: unsigned(approver_generation)?,
+                    candidate,
+                    expires_at: unsigned(expires_at)?,
+                    completed,
+                })
+            },
+        )
+        .transpose()
     }
 
-    fn put_assignment(
+    async fn put_assignment(
         &mut self,
         principal: &Principal,
         assignment: &Assignment,
     ) -> Result<(), RegistryError> {
         let generation = signed(assignment.generation).map_err(unavailable)?;
-        self.0
-            .prepare_cached(
+        async {
+            let mut statement = self.0.prepare(
                 "INSERT OR REPLACE INTO _jazz_host_account_identities \
                  (issuer, subject, account, active, manage_identities, generation) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .and_then(|mut statement| {
-                statement.execute([
+                true,
+            )?;
+            statement
+                .execute([
                     &principal.issuer as &dyn ToSql,
                     &principal.subject,
                     &assignment.account.0.as_bytes().as_slice(),
@@ -352,23 +413,34 @@ impl AccountState for Sql<'_> {
                     &assignment.manage_identities,
                     &generation,
                 ])
-            })
-            .map(|_| ())
-            .map_err(unavailable)
+                .await
+        }
+        .await
+        .map(|_| ())
+        .map_err(unavailable)?;
+        // A device-account founding decides a new app's stage, in this same
+        // transaction (a no-op once one is stored).
+        if principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+            super::device_account_keys::store_new_app_stage(self.0)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
     }
 
-    fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), RegistryError> {
+    async fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), RegistryError> {
         let approver_generation = signed(link.approver_generation).map_err(unavailable)?;
         let expires_at = signed(link.expires_at).map_err(unavailable)?;
-        self.0
-            .prepare_cached(
+        async {
+            let mut statement = self.0.prepare(
                 "INSERT OR REPLACE INTO _jazz_host_account_links \
                  (nonce, account, approver_issuer, approver_subject, approver_generation, \
                  candidate_issuer, candidate_subject, expires_at, completed) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .and_then(|mut statement| {
-                statement.execute([
+                true,
+            )?;
+            statement
+                .execute([
                     &nonce.as_bytes().as_slice() as &dyn ToSql,
                     &link.account.0.as_bytes().as_slice(),
                     &link.approver.issuer,
@@ -379,19 +451,24 @@ impl AccountState for Sql<'_> {
                     &expires_at,
                     &link.completed,
                 ])
-            })
-            .map(|_| ())
-            .map_err(unavailable)
+                .await
+        }
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
     }
 
-    fn prune_links(&mut self, now: u64) -> Result<(), RegistryError> {
-        self.0
-            .prepare_cached(
+    async fn prune_links(&mut self, now: u64) -> Result<(), RegistryError> {
+        async {
+            let mut statement = self.0.prepare(
                 "DELETE FROM _jazz_host_account_links WHERE completed = 0 AND expires_at <= ?1",
-            )
-            .and_then(|mut statement| statement.execute([signed(now)?]))
-            .map(|_| ())
-            .map_err(unavailable)
+                true,
+            )?;
+            statement.execute([signed(now)?]).await
+        }
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
     }
 }
 
@@ -436,6 +513,18 @@ pub enum AccountRoute {
     Revoke,
     /// `revoke-sessions`: [`RevokeSessionsRequest`] → [`RevokeSessionsResponse`].
     RevokeSessions,
+    /// `publish-device-account-key`: [`DeviceAccountKeyPublish`] → [`PublishDeviceAccountKeyResponse`].
+    PublishDeviceAccountKey,
+    /// `device-account-key`: [`DeviceAccountKeyRequest`] → [`PublishedKey`], or 404.
+    DeviceAccountKey,
+    /// `device-account-keys`: `{}` → [`device_account_keys::KeyCounts`].
+    DeviceAccountKeys,
+    /// `device-account-settings`: [`DeviceAccountSettingsRequest`] → [`DeviceAccountSettings`].
+    DeviceAccountSettings,
+    /// `encryption-settings`: [`EncryptionSettingsRequest`] → [`EncryptionSettingsAnswer`].
+    EncryptionSettings,
+    /// `encryption-key-counts`: `{}` → [`encryption_settings::EncryptionKeyCounts`].
+    EncryptionKeyCounts,
 }
 
 /// Who may call a route.
@@ -461,6 +550,12 @@ impl AccountRoute {
             "found-local-first" => Self::FoundDeviceAccount,
             "revoke" => Self::Revoke,
             "revoke-sessions" => Self::RevokeSessions,
+            "publish-device-account-key" => Self::PublishDeviceAccountKey,
+            "device-account-key" => Self::DeviceAccountKey,
+            "device-account-keys" => Self::DeviceAccountKeys,
+            "device-account-settings" => Self::DeviceAccountSettings,
+            "encryption-settings" => Self::EncryptionSettings,
+            "encryption-key-counts" => Self::EncryptionKeyCounts,
             _ => return None,
         })
     }
@@ -474,29 +569,76 @@ impl AccountRoute {
             Self::FoundDeviceAccount => "found-local-first",
             Self::Revoke => "revoke",
             Self::RevokeSessions => "revoke-sessions",
+            Self::PublishDeviceAccountKey => "publish-device-account-key",
+            Self::DeviceAccountKey => "device-account-key",
+            Self::DeviceAccountKeys => "device-account-keys",
+            Self::DeviceAccountSettings => "device-account-settings",
+            Self::EncryptionSettings => "encryption-settings",
+            Self::EncryptionKeyCounts => "encryption-key-counts",
         }
     }
 
     /// The secret a host checks before calling the route.
     pub fn authority(self) -> RouteAuthority {
         match self {
-            Self::Resolve | Self::LoginOrRegister | Self::FoundDeviceAccount => {
-                RouteAuthority::VouchingBackend
-            }
-            Self::Link | Self::Revoke | Self::RevokeSessions => RouteAuthority::Admin,
+            Self::Resolve
+            | Self::LoginOrRegister
+            | Self::FoundDeviceAccount
+            | Self::PublishDeviceAccountKey
+            | Self::DeviceAccountKey
+            | Self::DeviceAccountKeys
+            | Self::EncryptionKeyCounts => RouteAuthority::VouchingBackend,
+            Self::Link
+            | Self::Revoke
+            | Self::RevokeSessions
+            | Self::DeviceAccountSettings
+            | Self::EncryptionSettings => RouteAuthority::Admin,
         }
     }
 }
 
-/// A refused account request: its status and its `text/plain` body.
+/// A refused account request: its status and its body, a `text/plain`
+/// code, or `{"error": code}` when `json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteFailure {
     pub status: u16,
     pub body: &'static str,
+    pub json: bool,
 }
 
 const fn refuse(status: u16, body: &'static str) -> RouteFailure {
-    RouteFailure { status, body }
+    RouteFailure {
+        status,
+        body,
+        json: false,
+    }
+}
+
+/// A refusal answered as `{"error": body}`: those of device-account keys and
+/// the stage.
+pub const fn refuse_json(status: u16, body: &'static str) -> RouteFailure {
+    RouteFailure {
+        status,
+        body,
+        json: true,
+    }
+}
+
+/// The stage refused an Ed25519-only proof: 426.
+pub const POST_QUANTUM_REFUSAL: RouteFailure = refuse_json(
+    426,
+    crate::portable::device_account_keys::POST_QUANTUM_REQUIRED,
+);
+
+impl RouteFailure {
+    /// The body as the host answers it.
+    pub fn body_text(&self) -> String {
+        if self.json {
+            serde_json::json!({ "error": self.body }).to_string()
+        } else {
+            self.body.to_owned()
+        }
+    }
 }
 
 /// How a registry outcome answers an account request.
@@ -519,6 +661,11 @@ pub fn registry_failure(error: RegistryError) -> RouteFailure {
 #[serde(deny_unknown_fields)]
 pub struct IdentityRequest {
     pub identity: Principal,
+    /// What signed the proof the backend checked for a device-account
+    /// identity: `"ed25519"` or `"jazz.sign.mldsa65-ed25519/1"`. Absent (an
+    /// older backend) means Ed25519, so the stage still applies.
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// The account an identity uses.
@@ -528,6 +675,22 @@ pub struct AccountResponse {
     pub account: Uuid,
     pub identity: Principal,
     pub generation: u64,
+    /// `found-local-first` only: the core's `classicalKeys` stage, so a
+    /// backend that keeps admissions learns it without another call.
+    #[serde(
+        default,
+        rename = "classicalKeys",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub classical_keys: Option<device_account_keys::ClassicalKeys>,
+    /// `found-local-first` only: under `refuse`, whether a device account
+    /// that never published a composite key remains, when known.
+    #[serde(
+        default,
+        rename = "unpublishedRemain",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unpublished_remain: Option<bool>,
 }
 
 impl AccountResponse {
@@ -536,7 +699,16 @@ impl AccountResponse {
             account: assignment.account.0,
             identity,
             generation: assignment.generation,
+            classical_keys: None,
+            unpublished_remain: None,
         }
+    }
+
+    /// With the stage a backend keeping admissions decides by.
+    pub fn with_stage(mut self, stage: device_account_keys::StageSummary) -> Self {
+        self.classical_keys = Some(stage.classical_keys);
+        self.unpublished_remain = stage.unpublished_remain;
+        self
     }
 }
 
@@ -553,6 +725,9 @@ pub struct FoundDeviceAccountRequest {
     /// this app: the endpoint an app-less client's proofs are for.
     #[serde(default)]
     pub audience: Option<String>,
+    /// As [`IdentityRequest::proof_mechanism`].
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// `link`.
@@ -566,6 +741,9 @@ pub struct LinkRequest {
     /// is refused, whoever it names.
     #[serde(default)]
     pub nonce: Option<Uuid>,
+    /// As [`IdentityRequest::proof_mechanism`], for `from`'s proof.
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// `revoke`.
@@ -595,6 +773,244 @@ pub struct RevokeSessionsResponse {
     /// The mark now in force: never earlier than one recorded before.
     #[serde(rename = "revokedBefore")]
     pub revoked_before: u64,
+}
+
+/// `device-account-key`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountKeyRequest {
+    pub subject: String,
+}
+
+/// `device-account-keys`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountKeysRequest {}
+
+/// `device-account-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `deviceAccounts.classicalKeys` (row
+/// `classical-keys`): which sign-in proofs a device account may use. It is
+/// not `encryption-settings`' `classicalKeys` ([`EncryptionSettingsRequest`],
+/// `encryption.classicalKeys`), which says how far E2EE device keys may
+/// still be classical; the two share their values and raise-only rule but
+/// neither reads or moves the other.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountSettingsRequest {
+    #[serde(default, rename = "classicalKeys")]
+    pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
+}
+
+/// The core's device-account settings, as `device-account-settings` answers them.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAccountSettings {
+    #[serde(rename = "classicalKeys")]
+    pub classical_keys: ClassicalKeys,
+}
+
+/// `encryption-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `encryption.classicalKeys` (row
+/// `encryption.classical-keys`): how far E2EE device keys may still be
+/// classical (E2EE §2.13). It is not `device-account-settings`'
+/// `classicalKeys` ([`DeviceAccountSettingsRequest`],
+/// `deviceAccounts.classicalKeys`), which says which sign-in proofs a device
+/// account may use; the two share their values and raise-only rule but
+/// neither reads or moves the other.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionSettingsRequest {
+    #[serde(default, rename = "classicalKeys")]
+    pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
+}
+
+/// What `encryption-settings` answers: the stage, not its cuts (which only
+/// clients are told).
+pub type EncryptionSettingsAnswer = DeviceAccountSettings;
+
+/// `encryption-key-counts`: the environment label the app's clients open it
+/// in, which their key rows' signatures bind (`""` for none).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EncryptionKeyCountsRequest {
+    pub environment: String,
+}
+
+/// What the encryption routes need of the core that serves the store:
+/// its accepted position, its device rows, and its clients.
+pub trait EncryptionCore {
+    /// The core's accepted position now: the cut a stricter stage records.
+    fn accepted_through(&self) -> Result<u64, RegistryError>;
+    /// The device counts of [`encryption_settings::EncryptionKeyCounts`],
+    /// verified under `environment` and `settings`
+    /// ([`super::encryption_key_counts::device_key_counts`]).
+    fn device_key_counts(
+        &self,
+        environment: &str,
+        settings: &encryption_settings::EncryptionSettings,
+    ) -> Result<super::encryption_key_counts::DeviceKeyCounts, RegistryError>;
+    /// Serve the core's clients under `settings` from now on: tell them
+    /// its stage, and refuse older clients as it says
+    /// ([`encryption_settings::EncryptionSettings::refuses_older_clients`]).
+    fn tell(&self, settings: encryption_settings::EncryptionSettings);
+}
+
+/// A host whose store has no core: nothing to tell, nothing to count, and
+/// no position to record, so it cannot set a stage.
+pub struct WithoutCore;
+
+impl EncryptionCore for WithoutCore {
+    fn accepted_through(&self) -> Result<u64, RegistryError> {
+        Err(unavailable("encryption settings need the app's core"))
+    }
+    fn device_key_counts(
+        &self,
+        _: &str,
+        _: &encryption_settings::EncryptionSettings,
+    ) -> Result<super::encryption_key_counts::DeviceKeyCounts, RegistryError> {
+        Err(unavailable("encryption key counts need the app's core"))
+    }
+    fn tell(&self, _: encryption_settings::EncryptionSettings) {}
+}
+
+/// `encryption-settings`: store what the request sets (with `core`'s
+/// position as a stricter stage's cut; a lower stage only with
+/// `allowLowering`) and tell `core`'s clients, then answer the setting in
+/// force.
+pub async fn encryption_settings_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: EncryptionSettingsRequest,
+    core: &dyn EncryptionCore,
+) -> Result<EncryptionSettingsAnswer, RouteFailure> {
+    let settings = match request.classical_keys {
+        Some(next) => {
+            let now = core.accepted_through().map_err(registry_failure)?;
+            let settings = storage
+                .scope("jazz_encryption_settings", async |storage| {
+                    encryption_settings::store(storage, next, now, request.allow_lowering).await
+                })
+                .await
+                .map_err(|error| registry_failure(unavailable(error)))?;
+            core.tell(settings.clone());
+            settings
+        }
+        None => encryption_settings::encryption_settings(storage)
+            .await
+            .map_err(registry_failure)?,
+    };
+    Ok(EncryptionSettingsAnswer {
+        classical_keys: settings.classical_keys,
+    })
+}
+
+/// `encryption-key-counts`: `core`'s device counts, verified under the
+/// request's environment, and the setting.
+pub async fn encryption_key_counts_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: EncryptionKeyCountsRequest,
+    core: &dyn EncryptionCore,
+) -> Result<encryption_settings::EncryptionKeyCounts, RouteFailure> {
+    let settings = encryption_settings::encryption_settings(storage)
+        .await
+        .map_err(registry_failure)?;
+    let counts = core
+        .device_key_counts(&request.environment, &settings)
+        .map_err(registry_failure)?;
+    Ok(encryption_settings::EncryptionKeyCounts::new(
+        counts,
+        settings.classical_keys,
+    ))
+}
+
+/// What `publish-device-account-key` answers.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishDeviceAccountKeyResponse {
+    /// The identity's account, or `null` until a sign-in founds one.
+    pub account: Option<Uuid>,
+    pub published: bool,
+}
+
+/// The mechanism a forwarded proof names: absent is Ed25519.
+pub fn proof_mechanism(named: Option<&str>) -> Result<SignInMechanism, RouteFailure> {
+    match named {
+        None => Ok(SignInMechanism::Ed25519),
+        Some(named) => {
+            SignInMechanism::parse(named).ok_or(refuse_json(400, "unsupported_proof_mechanism"))
+        }
+    }
+}
+
+pub fn publish_answer(
+    outcome: Result<PublishOutcome, RegistryError>,
+) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
+    match outcome.map_err(registry_failure)? {
+        PublishOutcome::Published(account) => Ok(PublishDeviceAccountKeyResponse {
+            account: account.map(|account| account.0),
+            published: true,
+        }),
+        PublishOutcome::Conflict => Err(refuse_json(409, "device_account_key_conflict")),
+        PublishOutcome::Refused => Err(POST_QUANTUM_REFUSAL),
+    }
+}
+
+/// 400 on a bad proof.
+pub fn verify_publish(
+    publish: &DeviceAccountKeyPublish,
+    app_id: Uuid,
+    now_seconds: u64,
+) -> Result<VerifiedDeviceAccountKeyPublish, RouteFailure> {
+    jazz::tools::identity::verify_device_account_key_publish_at(publish, app_id, now_seconds)
+        .map_err(|_| refuse_json(400, "invalid_device_account_key_publish"))
+}
+
+/// `publish-device-account-key`: the core verifies the publish itself.
+pub async fn publish_device_account_key_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    publish: DeviceAccountKeyPublish,
+    app_id: Uuid,
+    now_seconds: u64,
+) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
+    let verified = verify_publish(&publish, app_id, now_seconds)?;
+    publish_answer(device_account_keys::publish(storage, &verified).await)
+}
+
+/// `device-account-settings`: store what the request sets, then answer the
+/// settings in force.
+pub async fn device_account_settings_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: DeviceAccountSettingsRequest,
+) -> Result<DeviceAccountSettings, RouteFailure> {
+    if let Some(stage) = request.classical_keys {
+        device_account_keys::set_classical_keys(storage, stage, request.allow_lowering)
+            .await
+            .map_err(registry_failure)?;
+    }
+    Ok(DeviceAccountSettings {
+        classical_keys: device_account_keys::classical_keys(storage)
+            .await
+            .map_err(registry_failure)?,
+    })
+}
+
+pub async fn device_account_key_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: DeviceAccountKeyRequest,
+) -> Result<PublishedKey, RouteFailure> {
+    device_account_keys::published_key(storage, &request.subject)
+        .await
+        .map_err(registry_failure)?
+        .ok_or(refuse_json(404, "device_account_key_not_found"))
 }
 
 /// How long a backend-vouched link stays open between its request and its
@@ -680,11 +1096,13 @@ pub fn assignment_of(result: AccountCommandResult) -> Assignment {
 
 /// `resolve`: read-only administrative lookup; service authority can resolve
 /// an assignment but cannot create or link one.
-pub fn resolve(
-    storage: &Storage,
+pub async fn resolve(
+    storage: &Storage<impl SqlConnection + Send>,
     request: IdentityRequest,
 ) -> Result<AccountResponse, RouteFailure> {
-    let assignment = login(storage, &request.identity).map_err(registry_failure)?;
+    let assignment = login(storage, &request.identity)
+        .await
+        .map_err(registry_failure)?;
     Ok(AccountResponse::new(request.identity, assignment))
 }
 
@@ -694,14 +1112,15 @@ pub fn resolve(
 /// `new_account`), as `login-or-register` would for the user's own
 /// credential. Also answers whether the account was created, for a host
 /// that tells its live sessions.
-pub fn login_or_register_route(
-    storage: &Storage,
+pub async fn login_or_register_route(
+    storage: &Storage<impl SqlConnection + Send>,
     request: IdentityRequest,
     new_account: impl FnOnce() -> AccountId,
 ) -> Result<(AccountResponse, bool), RouteFailure> {
     require_external_identity(&request.identity)?;
-    let result =
-        login_or_register(storage, &request.identity, new_account).map_err(registry_failure)?;
+    let result = login_or_register(storage, &request.identity, new_account)
+        .await
+        .map_err(registry_failure)?;
     Ok((
         AccountResponse::new(request.identity, result.assignment),
         result.created,
@@ -710,8 +1129,8 @@ pub fn login_or_register_route(
 
 /// `found-local-first`, in the app `app_id` unless the request names
 /// another audience.
-pub fn found_device_account(
-    storage: &Storage,
+pub async fn found_device_account(
+    storage: &Storage<impl SqlConnection + Send>,
     request: FoundDeviceAccountRequest,
     app_id: Uuid,
 ) -> Result<AccountResponse, RouteFailure> {
@@ -724,28 +1143,35 @@ pub fn found_device_account(
             app,
         },
     )
+    .await
     .map_err(registry_failure)?;
-    Ok(AccountResponse::new(
-        request.identity,
-        assignment_of(result),
-    ))
+    let stage = device_account_keys::stage_summary(storage)
+        .await
+        .map_err(registry_failure)?;
+    Ok(AccountResponse::new(request.identity, assignment_of(result)).with_stage(stage))
 }
 
 /// `link`: the app's backend vouches for both identities: link `to` to the
 /// account `from` uses. `from` must already have one (a user the backend
 /// signed in, or a local-first guest founded from its own key proof):
 /// linking never creates it.
-pub fn link(
-    storage: &Storage,
+pub async fn link(
+    storage: &Storage<impl SqlConnection + Send>,
     request: LinkRequest,
     now_seconds: u64,
     fresh_nonce: impl FnOnce() -> Uuid,
 ) -> Result<AccountResponse, RouteFailure> {
     require_external_identity(&request.to)?;
-    login(storage, &request.from).map_err(registry_failure)?;
+    login(storage, &request.from)
+        .await
+        .map_err(registry_failure)?;
     let steps = link_steps(&request, now_seconds, fresh_nonce)?;
-    execute(storage, &steps.request).map_err(registry_failure)?;
-    let accepted = execute(storage, &steps.accept).map_err(registry_failure)?;
+    execute(storage, &steps.request)
+        .await
+        .map_err(registry_failure)?;
+    let accepted = execute(storage, &steps.accept)
+        .await
+        .map_err(registry_failure)?;
     Ok(AccountResponse::new(request.to, assignment_of(accepted)))
 }
 
@@ -753,7 +1179,10 @@ pub fn link(
 /// account, and revokes `target`, another of its identities, as the
 /// approver's own credential would. The assignment stays: the target can no
 /// longer sign in, and is never reassigned.
-pub fn revoke(storage: &Storage, request: RevokeRequest) -> Result<(), RouteFailure> {
+pub async fn revoke(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: RevokeRequest,
+) -> Result<(), RouteFailure> {
     execute(
         storage,
         &AccountCommand::Revoke {
@@ -761,6 +1190,7 @@ pub fn revoke(storage: &Storage, request: RevokeRequest) -> Result<(), RouteFail
             target: request.target,
         },
     )
+    .await
     .map(|_| ())
     .map_err(registry_failure)
 }
@@ -770,18 +1200,46 @@ pub fn revoke(storage: &Storage, request: RevokeRequest) -> Result<(), RouteFail
 /// sessions with the mark this answers, and refuses those stated later with
 /// an older `authenticatedAt` ([`session_revoked`]). The assignment is
 /// untouched: the user signs in again as before.
-pub fn revoke_sessions_route(
-    storage: &Storage,
+pub async fn revoke_sessions_route(
+    storage: &Storage<impl SqlConnection + Send>,
     request: RevokeSessionsRequest,
     now_ms: u64,
 ) -> Result<RevokeSessionsResponse, RouteFailure> {
     let revoked_before =
         revoke_sessions(storage, &request.identity, request.revoked_before, now_ms)
+            .await
             .map_err(registry_failure)?;
     Ok(RevokeSessionsResponse {
         identity: request.identity,
         revoked_before,
     })
+}
+
+/// Treat an unreadable encryption status as encrypting so account checks
+/// still require a registry and refuse foreign founding where applicable.
+pub fn encrypts_or_unknown<E>(status: Result<bool, E>) -> bool {
+    status.unwrap_or(true)
+}
+
+/// The rule that an encrypting app serves only device accounts founded
+/// in its own namespace (E2EE protocol R5, R6): the registry keeps no record
+/// of which namespace founded an account, so an account founded for another
+/// audience could not be told from the app's own, and no account record is
+/// accepted for it. Founding one in `founding` (the namespace the founding
+/// names; `own` is the app's) is refused at the first point a host sees it,
+/// and the registry view refuses its records (`founded_for_another_audience`)
+/// for any that exist already. `encrypts` says whether the app has Jazz's
+/// system tables, asked only for a foreign namespace; a host that cannot tell
+/// answers true.
+pub fn refuse_foreign_founding(
+    own: Uuid,
+    founding: Uuid,
+    encrypts: impl FnOnce() -> bool,
+) -> Result<(), &'static str> {
+    if founding == own || !encrypts() {
+        return Ok(());
+    }
+    Err("an app that encrypts columns serves device accounts founded for its own app id only")
 }
 
 /// What a host needs besides the store to [`serve`] an account route.
@@ -794,6 +1252,9 @@ pub struct RouteContext<'a> {
     /// A fresh random id: a new account, or a link nonce the request doesn't
     /// name.
     pub fresh_id: &'a mut dyn FnMut() -> Uuid,
+    /// Whether the app has Jazz's system tables ([`refuse_foreign_founding`]):
+    /// true when the host cannot tell.
+    pub encrypts: &'a dyn Fn() -> bool,
 }
 
 /// An account route's answer.
@@ -828,20 +1289,38 @@ pub struct RouteEffects {
 /// native server answers them, and what changed. A body that is not JSON is
 /// refused with 400, one that is not the route's request with 422 (as
 /// native's request extraction does; the message text is this module's).
-pub fn serve(
-    storage: &Storage,
+pub async fn serve(
+    storage: &Storage<impl SqlConnection + Send>,
     route: AccountRoute,
     body: &[u8],
     context: RouteContext<'_>,
 ) -> (RouteReply, RouteEffects) {
+    serve_with_core(storage, route, body, context, &WithoutCore).await
+}
+
+/// [`serve`] for a host whose store `core` serves: the encryption routes
+/// read and tell it.
+pub async fn serve_with_core(
+    storage: &Storage<impl SqlConnection + Send>,
+    route: AccountRoute,
+    body: &[u8],
+    context: RouteContext<'_>,
+    core: &dyn EncryptionCore,
+) -> (RouteReply, RouteEffects) {
     let mut effects = RouteEffects::default();
-    let reply = (|| -> Result<RouteReply, RouteReply> {
+    let reply = async {
         Ok(match route {
-            AccountRoute::Resolve => json(resolve(storage, parse(body)?)),
+            AccountRoute::Resolve => {
+                let request: IdentityRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
+                json(resolve(storage, request).await)
+            }
             AccountRoute::LoginOrRegister => {
-                let result = login_or_register_route(storage, parse(body)?, || {
-                    AccountId((context.fresh_id)())
-                });
+                let request: IdentityRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
+                let result =
+                    login_or_register_route(storage, request, || AccountId((context.fresh_id)()))
+                        .await;
                 effects.assignments_changed = match &result {
                     Ok((_, created)) => *created,
                     Err(failure) => failure.status == 503,
@@ -849,19 +1328,31 @@ pub fn serve(
                 json(result.map(|(response, _)| response))
             }
             AccountRoute::Link => {
-                let result = link(storage, parse(body)?, context.now_ms / 1000, || {
+                let request: LinkRequest = parse(body)?;
+                staged(storage, &request.from, &request.proof_mechanism).await?;
+                let result = link(storage, request, context.now_ms / 1000, || {
                     (context.fresh_id)()
-                });
+                })
+                .await;
                 effects.assignments_changed = changed(&result);
                 json(result)
             }
             AccountRoute::FoundDeviceAccount => {
-                let result = found_device_account(storage, parse(body)?, context.app_id);
+                let request: FoundDeviceAccountRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
+                let result = match founding_app(request.audience.as_deref(), context.app_id)
+                    .and_then(|app| {
+                        refuse_foreign_founding(context.app_id, app, context.encrypts)
+                            .map_err(|body| refuse(400, body))
+                    }) {
+                    Ok(()) => found_device_account(storage, request, context.app_id).await,
+                    Err(failure) => Err(failure),
+                };
                 effects.assignments_changed = changed(&result);
                 json(result)
             }
             AccountRoute::Revoke => {
-                let result = revoke(storage, parse(body)?);
+                let result = revoke(storage, parse(body)?).await;
                 effects.assignments_changed = changed(&result);
                 match result {
                     Ok(()) => RouteReply {
@@ -874,7 +1365,7 @@ pub fn serve(
             AccountRoute::RevokeSessions => {
                 let request: RevokeSessionsRequest = parse(body)?;
                 let (identity, before) = (request.identity.clone(), request.revoked_before);
-                let result = revoke_sessions_route(storage, request, context.now_ms);
+                let result = revoke_sessions_route(storage, request, context.now_ms).await;
                 // A failed write may still have committed: end the sessions
                 // on the mark asked for.
                 effects.sessions_revoked = Some(match &result {
@@ -883,9 +1374,40 @@ pub fn serve(
                 });
                 json(result)
             }
+            AccountRoute::PublishDeviceAccountKey => {
+                let result = publish_device_account_key_route(
+                    storage,
+                    parse(body)?,
+                    context.app_id,
+                    context.now_ms / 1000,
+                )
+                .await;
+                json(result)
+            }
+            AccountRoute::DeviceAccountKey => {
+                json(device_account_key_route(storage, parse(body)?).await)
+            }
+            AccountRoute::DeviceAccountKeys => {
+                let DeviceAccountKeysRequest {} = parse(body)?;
+                json(
+                    device_account_keys::counts(storage)
+                        .await
+                        .map_err(registry_failure),
+                )
+            }
+            AccountRoute::DeviceAccountSettings => {
+                json(device_account_settings_route(storage, parse(body)?).await)
+            }
+            AccountRoute::EncryptionSettings => {
+                json(encryption_settings_route(storage, parse(body)?, core).await)
+            }
+            AccountRoute::EncryptionKeyCounts => {
+                json(encryption_key_counts_route(storage, parse(body)?, core).await)
+            }
         })
-    })()
-    .unwrap_or_else(|refused| refused);
+    }
+    .await
+    .unwrap_or_else(|refused: RouteReply| refused);
     (reply, effects)
 }
 
@@ -931,7 +1453,129 @@ fn json<T: Serialize>(result: Result<T, RouteFailure>) -> RouteReply {
 fn failed(failure: RouteFailure) -> RouteReply {
     RouteReply {
         status: failure.status,
-        body: RouteBody::Text(failure.body.to_owned()),
+        body: if failure.json {
+            RouteBody::Json(failure.body_text())
+        } else {
+            RouteBody::Text(failure.body.to_owned())
+        },
+    }
+}
+
+/// The stage, applied to a forwarded proof of `principal`
+/// ([`device_account_keys::admits`]).
+async fn staged(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    named: &Option<String>,
+) -> Result<(), RouteReply> {
+    let mechanism = proof_mechanism(named.as_deref()).map_err(failed)?;
+    match device_account_keys::stage_admits(storage, principal, mechanism).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(failed(POST_QUANTUM_REFUSAL)),
+        Err(error) => Err(failed(registry_failure(error))),
+    }
+}
+
+/// The registry as core's checks beside the account tables' policies read
+/// it (E2EE protocol R5, R6). Core reads it on the store's own connection,
+/// inside the write's transaction: a second connection to a shared
+/// in-memory database, which has no write-ahead log, is locked out while
+/// the store's connection holds a write, and a Durable Object has one
+/// connection only. Every host installs this one view.
+pub struct RegistryFounders {
+    app: Uuid,
+}
+
+/// The identities of `account` in the registry's tables on `conn`, or none
+/// for a store whose registry never opened.
+async fn identities_of(
+    conn: &Storage<impl SqlConnection + Send>,
+    account: AccountId,
+) -> Result<Vec<(String, String)>, jazz::db::Error> {
+    let mut statement = conn
+        .prepare(
+            "SELECT issuer, subject FROM _jazz_host_account_identities WHERE account = ?1",
+            true,
+        )
+        .map_err(storage_error)?;
+    statement
+        .query_map([account.0.as_bytes()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .await
+        .map_err(storage_error)?
+        .collect::<Vec<_>>()
+        .await
+        .map_err(storage_error)
+}
+
+impl RegistryFounders {
+    pub fn new(app: Uuid) -> Self {
+        Self { app }
+    }
+
+    /// An account was founded by a device-account identity when one of its
+    /// device-account identities derives its id: linking a device-account
+    /// identity into another account keeps that account's id.
+    fn founded(
+        &self,
+        account: AccountId,
+        identities: Result<Vec<(String, String)>, jazz::db::Error>,
+    ) -> Result<Option<bool>, String> {
+        // A registry that cannot be read, a missing table included, is an
+        // error that refuses the write: never "an account nobody founded",
+        // which would let the session's issuer decide.
+        let identities =
+            identities.map_err(|error| format!("the account registry cannot be read: {error}"))?;
+        if identities.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(identities.iter().any(|(issuer, subject)| {
+            issuer == jazz::identity::DEVICE_ACCOUNT_ISSUER
+                && jazz::account_registry::device_account_id(self.app, subject) == account
+        })))
+    }
+}
+
+impl<C: jazz::storage::SqlConnection + Send> jazz::db::AccountRegistryView<C> for RegistryFounders {
+    fn founded_by_device_account<'a>(
+        &'a self,
+        store: &'a Storage<C>,
+        account: AccountId,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Option<bool>, String>> {
+        Box::pin(async move { self.founded(account, identities_of(store, account).await) })
+    }
+
+    /// An account whose identities are all device-account identities and
+    /// none of which derives its id in this app's namespace was founded for
+    /// another audience (`found-local-first` and a guest's first admission
+    /// may name one). An encrypting app does not serve such accounts: this rule is
+    /// the documented one (E2EE protocol R5, R6), and the founding routes
+    /// refuse to create them. An account with an external identity is not
+    /// told apart from one the app founded, so it reads as the app's.
+    fn founded_for_another_audience<'a>(
+        &'a self,
+        store: &'a Storage<C>,
+        account: AccountId,
+    ) -> futures::future::LocalBoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let identities = identities_of(store, account)
+                .await
+                .map_err(|error| format!("the account registry cannot be read: {error}"))?;
+            if identities.is_empty() {
+                return Ok(false);
+            }
+            let founded = identities.iter().any(|(issuer, subject)| {
+                issuer == jazz::identity::DEVICE_ACCOUNT_ISSUER
+                    && jazz::account_registry::device_account_id(self.app, subject) == account
+            });
+            if founded {
+                return Ok(false);
+            }
+            Ok(!identities
+                .iter()
+                .any(|(issuer, _)| issuer != jazz::identity::DEVICE_ACCOUNT_ISSUER))
+        })
     }
 }
 
@@ -944,6 +1588,20 @@ mod tests {
 
     use super::*;
 
+    /// A host that cannot read its encryption status refuses Mallory's
+    /// foreign founding. Inject the error here to exercise the shared policy.
+    #[test]
+    fn unreadable_encryption_status_refuses_foreign_founding() {
+        let own = Uuid::from_u128(1);
+        let foreign = Uuid::from_u128(2);
+
+        assert!(refuse_foreign_founding(own, foreign, || encrypts_or_unknown(Err(()))).is_err());
+        assert!(
+            refuse_foreign_founding(own, foreign, || encrypts_or_unknown(Ok::<_, ()>(false)))
+                .is_ok()
+        );
+    }
+
     fn principal(subject: &str) -> Principal {
         Principal {
             issuer: "jazz:app:test".into(),
@@ -952,20 +1610,20 @@ mod tests {
     }
 
     /// Each test runs on both store owners, its registry freshly opened.
-    fn stores() -> [(&'static str, Storage); 2] {
-        let stores = [
-            ("native", Storage::open_in_memory().unwrap()),
-            (
-                "durable object emulation",
-                Storage::managed_emulation_in_memory().unwrap(),
-            ),
-        ];
-        for (_, storage) in &stores {
-            open(storage).unwrap();
-            // Opening again finds the tables and keeps them.
-            open(storage).unwrap();
-        }
-        stores
+    fn open_registry<C: SqlConnection + Send>(storage: Storage<C>) -> Storage<C> {
+        jazz::db::block_on(open(&storage)).unwrap();
+        // Opening again finds the tables and keeps them.
+        jazz::db::block_on(open(&storage)).unwrap();
+        // These tests sign device accounts in with Ed25519 alone, which a new
+        // app's first founding would answer with "refuse": keep "accept", as
+        // an app keeping older clients sets it.
+        jazz::db::block_on(crate::portable::device_account_keys::set_classical_keys(
+            &storage,
+            crate::portable::device_account_keys::ClassicalKeys::Accept,
+            true,
+        ))
+        .unwrap();
+        storage
     }
 
     fn ids() -> impl FnMut() -> Uuid {
@@ -977,13 +1635,13 @@ mod tests {
     }
 
     fn post(
-        storage: &Storage,
+        storage: &Storage<impl SqlConnection + Send>,
         route: &str,
         body: serde_json::Value,
         fresh_id: &mut dyn FnMut() -> Uuid,
         now_ms: u64,
     ) -> (RouteReply, RouteEffects) {
-        serve(
+        jazz::db::block_on(serve(
             storage,
             AccountRoute::from_path(route).unwrap(),
             body.to_string().as_bytes(),
@@ -991,12 +1649,13 @@ mod tests {
                 app_id: Uuid::from_u128(0xa11),
                 now_ms,
                 fresh_id,
+                encrypts: &|| false,
             },
-        )
+        ))
     }
 
     fn post_raw(
-        storage: &Storage,
+        storage: &Storage<impl SqlConnection + Send>,
         body: &[u8],
         fresh_id: &mut dyn FnMut() -> Uuid,
     ) -> (RouteReply, RouteEffects) {
@@ -1004,8 +1663,9 @@ mod tests {
             app_id: Uuid::nil(),
             now_ms: 0,
             fresh_id,
+            encrypts: &|| false,
         };
-        serve(storage, AccountRoute::Resolve, body, context)
+        jazz::db::block_on(serve(storage, AccountRoute::Resolve, body, context))
     }
 
     fn account_of(reply: &RouteReply) -> Uuid {
@@ -1036,7 +1696,7 @@ mod tests {
     /// ```
     #[test]
     fn register_then_login_finds_the_same_account() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let alice = serde_json::json!({ "identity": principal("alice") });
             let (created, effects) = post(
@@ -1075,7 +1735,9 @@ mod tests {
             let (resolved, _) = post(&storage, "resolve", alice, &mut fresh_id, 0);
             assert_eq!(resolved, created, "{store}");
             assert_eq!(
-                login(&storage, &principal("alice")).unwrap().account,
+                jazz::db::block_on(login(&storage, &principal("alice")))
+                    .unwrap()
+                    .account,
                 AccountId(Uuid::from_u128(1)),
                 "{store}"
             );
@@ -1089,6 +1751,11 @@ mod tests {
             );
             assert_eq!(bob, text(404, "identity_not_assigned"), "{store}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// The backend links bob to alice's account with a nonce: bob resolves
@@ -1102,7 +1769,7 @@ mod tests {
     /// ```
     #[test]
     fn a_link_shares_one_account_and_its_nonce_is_single_use() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let (alice, _) = post(
                 &storage,
@@ -1127,7 +1794,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    login(&storage, &principal("mallory")),
+                    jazz::db::block_on(login(&storage, &principal("mallory"))),
                     Err(RegistryError::Decision(AccountError::NotAssigned))
                 ),
                 "{store}"
@@ -1150,6 +1817,11 @@ mod tests {
             );
             assert_eq!(merge, text(409, "identity_already_assigned"), "{store}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// alice revokes bob, another identity of her account: bob no longer
@@ -1158,7 +1830,7 @@ mod tests {
     /// app or the audience named.
     #[test]
     fn revoking_an_identity_is_permanent_and_founding_is_deterministic() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             post(
                 &storage,
@@ -1204,7 +1876,10 @@ mod tests {
                     "{store}: {route}"
                 );
             }
-            assert!(login(&storage, &principal("alice")).is_ok(), "{store}");
+            assert!(
+                jazz::db::block_on(login(&storage, &principal("alice"))).is_ok(),
+                "{store}"
+            );
 
             let guest = Principal {
                 issuer: jazz::tools::identity::DEVICE_ACCOUNT_ISSUER.into(),
@@ -1238,6 +1913,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// `jazz.revokeUser` for alice records a mark that refuses her sessions
@@ -1251,7 +1931,7 @@ mod tests {
     /// ```
     #[test]
     fn a_revocation_mark_refuses_an_older_admission() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let now = 10 * REVOCATION_MARK_RETENTION_MS;
             let (alice, bob) = (principal("alice"), principal("bob"));
@@ -1275,7 +1955,7 @@ mod tests {
                 "{store}"
             );
 
-            let mark = sessions_revoked_before(&storage, &alice).unwrap();
+            let mark = jazz::db::block_on(sessions_revoked_before(&storage, &alice)).unwrap();
             assert!(
                 session_revoked(mark, now - 1),
                 "{store}: older admission refused"
@@ -1284,30 +1964,35 @@ mod tests {
                 !session_revoked(mark, now),
                 "{store}: a later one is admitted"
             );
-            let bob_mark = sessions_revoked_before(&storage, &bob).unwrap();
+            let bob_mark = jazz::db::block_on(sessions_revoked_before(&storage, &bob)).unwrap();
             assert!(!session_revoked(bob_mark, 0), "{store}: bob has no mark");
 
             // An earlier mark keeps the one in force.
             assert_eq!(
-                revoke_sessions(&storage, &alice, now - 5, now).unwrap(),
+                jazz::db::block_on(revoke_sessions(&storage, &alice, now - 5, now)).unwrap(),
                 now,
                 "{store}"
             );
             // A mark past its retention is forgotten when the next is recorded.
             let long_ago = now - REVOCATION_MARK_RETENTION_MS - 1;
-            revoke_sessions(&storage, &bob, long_ago, now).unwrap();
-            revoke_sessions(&storage, &alice, now, now).unwrap();
+            jazz::db::block_on(revoke_sessions(&storage, &bob, long_ago, now)).unwrap();
+            jazz::db::block_on(revoke_sessions(&storage, &alice, now, now)).unwrap();
             assert_eq!(
-                sessions_revoked_before(&storage, &bob).unwrap(),
+                jazz::db::block_on(sessions_revoked_before(&storage, &bob)).unwrap(),
                 None,
                 "{store}"
             );
             assert_eq!(
-                sessions_revoked_before(&storage, &alice).unwrap(),
+                jazz::db::block_on(sessions_revoked_before(&storage, &alice)).unwrap(),
                 Some(now),
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A refused command writes nothing, also where the only transactions
@@ -1315,9 +2000,12 @@ mod tests {
     /// intent as it was, and the candidate unassigned.
     #[test]
     fn a_refused_command_writes_nothing() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let alice = principal("alice");
-            login_or_register(&storage, &alice, || AccountId(Uuid::from_u128(1))).unwrap();
+            jazz::db::block_on(login_or_register(&storage, &alice, || {
+                AccountId(Uuid::from_u128(1))
+            }))
+            .unwrap();
             let request = |candidate: &str, now: u64| AccountCommand::RequestLink {
                 approver: alice.clone(),
                 candidate: principal(candidate),
@@ -1325,22 +2013,22 @@ mod tests {
                 now,
                 expires_at: now + 10,
             };
-            execute(&storage, &request("bob", 0)).unwrap();
+            jazz::db::block_on(execute(&storage, &request("bob", 0))).unwrap();
             assert!(
                 matches!(
-                    execute(&storage, &request("mallory", 1)),
+                    jazz::db::block_on(execute(&storage, &request("mallory", 1))),
                     Err(RegistryError::Decision(AccountError::IdentifierCollision))
                 ),
                 "{store}"
             );
-            let accepted = execute(
+            let accepted = jazz::db::block_on(execute(
                 &storage,
                 &AccountCommand::AcceptLink {
                     candidate: principal("bob"),
                     nonce: Uuid::from_u128(9),
                     now: 2,
                 },
-            )
+            ))
             .unwrap();
             assert_eq!(
                 assignment_of(accepted).account,
@@ -1348,6 +2036,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A body that isn't JSON is refused 400, one that isn't the route's
@@ -1357,7 +2050,7 @@ mod tests {
     #[test]
     fn bad_bodies_are_refused_and_routes_name_their_authority() {
         let storage = Storage::managed_emulation_in_memory().unwrap();
-        open(&storage).unwrap();
+        jazz::db::block_on(open(&storage)).unwrap();
         let mut fresh_id = ids();
         let (syntax, _) = post_raw(&storage, b"{", &mut fresh_id);
         assert_eq!(syntax.status, 400);
@@ -1388,5 +2081,51 @@ mod tests {
             AccountRoute::RevokeSessions.authority(),
             RouteAuthority::Admin
         );
+    }
+
+    /// `found-local-first` for another audience is refused by an encrypting
+    /// app (E2EE protocol R5, R6), whether the audience is named or is
+    /// another namespace's app id; the app's own namespace, and any
+    /// namespace of an app that does not encrypt, are founded.
+    #[test]
+    fn found_device_account_in_another_namespace_is_refused_by_an_encrypting_app() {
+        let storage = open_registry(Storage::open_in_memory().unwrap());
+        let identity = |byte: u8| serde_json::json!({ "issuer": jazz::identity::DEVICE_ACCOUNT_ISSUER, "subject": Uuid::from_bytes([byte; 16]).to_string() });
+        let found = |body: serde_json::Value, encrypts: bool| {
+            let mut ids = Uuid::new_v4;
+            let (reply, _) = jazz::db::block_on(serve(
+                &storage,
+                AccountRoute::FoundDeviceAccount,
+                body.to_string().as_bytes(),
+                RouteContext {
+                    app_id: Uuid::from_u128(0xa11),
+                    now_ms: 0,
+                    fresh_id: &mut ids,
+                    encrypts: &|| encrypts,
+                },
+            ));
+            reply
+        };
+        let foreign =
+            serde_json::json!({ "identity": identity(1), "audience": "https://other.example" });
+        let refused = found(foreign.clone(), true);
+        assert_eq!(refused.status, 400, "{refused:?}");
+        assert!(
+            matches!(&refused.body, RouteBody::Text(text) if text.contains("its own app id only")),
+            "{refused:?}"
+        );
+        jazz::db::block_on(login(
+            &storage,
+            &serde_json::from_value(identity(1)).unwrap(),
+        ))
+        .expect_err("nothing was founded");
+
+        assert_eq!(
+            found(foreign, false).status,
+            200,
+            "an app without encryption"
+        );
+        let own = serde_json::json!({ "identity": identity(2) });
+        assert_eq!(found(own, true).status, 200, "the app's own namespace");
     }
 }

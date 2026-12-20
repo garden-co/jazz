@@ -7,4 +7,5 @@ declare module "*native-artifact-fingerprint-napi.js" {
 }
 declare module "*native-artifact-fingerprint-wasm.js" {
   export const EXPECTED_WASM_ARTIFACT_FINGERPRINT: string;
+  export const EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT: string;
 }

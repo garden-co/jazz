@@ -6,6 +6,7 @@
 //! the result's row ids, so the client drops cached rows that left.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -26,7 +27,14 @@ use common::{
 
 const ME: [&str; 2] = ["identity", "subject"];
 
+thread_local! {
+    /// The history rule `messages` declares in this thread's tests.
+    static MESSAGES_HISTORY: RefCell<jazz::tools::HistoryPolicy> =
+        const { RefCell::new(jazz::tools::HistoryPolicy::Omitted) };
+}
+
 fn schema() -> JazzSchema {
+    let history = MESSAGES_HISTORY.with(|history| history.borrow().clone());
     compile_schema(
         &SchemaBuilder::new()
             .table(
@@ -44,10 +52,13 @@ fn schema() -> JazzSchema {
                 TableSchemaBuilder::new("messages")
                     .fk_column("room", "rooms")
                     .column("body", ColumnType::Text)
-                    .policies(read_and_allow_all_writes(exists(
-                        "memberships",
-                        vec![outer_eq("room", "room"), session_eq("member", &ME)],
-                    ))),
+                    .policies(
+                        read_and_allow_all_writes(exists(
+                            "memberships",
+                            vec![outer_eq("room", "room"), session_eq("member", &ME)],
+                        ))
+                        .with_history(history),
+                    ),
             )
             .table(
                 TableSchemaBuilder::new("notes")
@@ -123,7 +134,10 @@ impl Transport for Pipe {
     }
 }
 
-fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<usize>>) {
+/// Client side, server side, and the count of messages shipped.
+type PipeEnds = (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<usize>>);
+
+fn pipe() -> PipeEnds {
     let (client, server, shipped, _) = watched_pipe();
     (client, server, shipped)
 }
@@ -131,14 +145,17 @@ fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<usize>>) {
 /// Whether each read a client sent resumed, in order.
 type Resumes = Rc<RefCell<Vec<bool>>>;
 
-/// A pipe that also records, for each read the client sends, whether it
-/// resumes.
-fn watched_pipe() -> (
+/// [`PipeEnds`], and the resumes its client sent.
+type WatchedPipe = (
     Box<dyn Transport>,
     Box<dyn Transport>,
     Rc<RefCell<usize>>,
     Resumes,
-) {
+);
+
+/// A pipe that also records, for each read the client sends, whether it
+/// resumes.
+fn watched_pipe() -> WatchedPipe {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let shipped = Rc::new(RefCell::new(0));
@@ -1368,7 +1385,7 @@ fn relay_background_checkpoints_end_with_their_connection() {
     use std::task::{Context, Poll, Waker};
     let relay = open(2, alice());
     let tab = open(1, alice());
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     let (up, _down, _) = pipe();
     let mut upstream = block_on(relay.connect_upstream(up));
     let (up, down, _) = pipe();
@@ -2173,8 +2190,8 @@ fn reconnect_shipped(server: &Db, client: &Db, upstream: &jazz::db::Upstream) ->
     let _upstream = block_on(client.connect_upstream(client_side));
     server.accept_subscriber(server_side, alice()).unwrap();
     pump(server, client);
-    let shipped = *shipped.borrow();
-    shipped
+
+    *shipped.borrow()
 }
 
 /// Losing access to rows one open subscription holds forgets that
@@ -2532,6 +2549,23 @@ fn a_resumed_window_ships_only_rows_that_entered_it() {
 /// when nothing changed), and in all they ship less than half as much.
 #[test]
 fn resumed_windows_match_fresh_ones_through_random_churn() {
+    random_churn();
+}
+
+/// The same, with `messages` declaring a history rule: a resumed read's
+/// prior result is the one served then, which no history rule gated, so a
+/// resume still matches a fresh opening (SPEC 7.6, "Reads of the past").
+#[test]
+fn resumed_windows_match_fresh_ones_under_a_history_rule() {
+    MESSAGES_HISTORY.with(|history| {
+        *history.borrow_mut() = jazz::tools::HistoryPolicy::Rule(
+            jazz::tools::HistoryPolicy::current_and_historical_access(),
+        )
+    });
+    random_churn();
+}
+
+fn random_churn() {
     let mut resumed_total = 0usize;
     let mut fresh_total = 0usize;
     let mut resumed_rounds = 0usize;

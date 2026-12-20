@@ -9,7 +9,14 @@ pub mod admission;
 pub mod backend_signing_key;
 pub mod catalogue;
 pub mod deployment;
+pub mod device_account_keys;
+pub mod encryption_key_counts;
+pub mod encryption_settings;
 pub mod guest;
 pub mod handshake;
+pub mod history;
 pub mod session;
 pub mod websocket_codec;
+
+#[cfg(test)]
+mod core_deploy_tests;

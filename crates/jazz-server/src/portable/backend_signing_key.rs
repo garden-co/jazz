@@ -54,30 +54,48 @@ pub fn derived(secret: &str, app_id: &str) -> Key {
 /// The insert and the read are one scope, and the insert never replaces a
 /// key: concurrent first calls (from this host or another owner of the same
 /// store) all answer the one key that was kept first.
-pub fn stored(storage: &Storage, fresh: impl FnOnce() -> Key) -> Result<Key, RegistryError> {
+pub async fn stored(
+    storage: &Storage<impl jazz::storage::SqlConnection + Send>,
+    fresh: impl FnOnce() -> Key,
+) -> Result<Key, RegistryError> {
     let fresh = fresh();
     storage
-        .scope("jazz_backend_signing_key", |storage| {
-            storage.execute_batch(CREATE).map_err(storage_error)?;
-            storage
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO _jazz_host_backend_signing_key (id, key) VALUES (1, ?1)",
-                )
-                .and_then(|mut statement| statement.execute([fresh.as_slice()]))
-                .map_err(storage_error)?;
-            storage
-                .prepare_cached("SELECT key FROM _jazz_host_backend_signing_key WHERE id = 1")
-                .and_then(|mut statement| {
-                    statement
-                        .query_row([], |row| row.get::<_, Vec<u8>>(0))
-                        .optional()
-                })
-                .map_err(storage_error)
+        .scope("jazz_backend_signing_key", async |storage| {
+            store_key(storage, fresh).await
         })
-        .map_err(unavailable)?
-        .ok_or_else(|| unavailable("the backend signing key was not kept"))?
-        .try_into()
-        .map_err(|_| unavailable("the kept backend signing key is not 32 bytes"))
+        .await
+        .map_err(unavailable)
+}
+
+pub(crate) async fn store_key(
+    storage: &Storage<impl jazz::storage::SqlConnection + Send>,
+    fresh: Key,
+) -> Result<Key, jazz::db::Error> {
+    storage.execute_batch(CREATE).await.map_err(storage_error)?;
+    async {
+        let mut statement = storage.prepare(
+            "INSERT OR IGNORE INTO _jazz_host_backend_signing_key (id, key) VALUES (1, ?1)",
+            true,
+        )?;
+        statement.execute([fresh.as_slice()]).await
+    }
+    .await
+    .map_err(storage_error)?;
+    async {
+        let mut statement = storage.prepare(
+            "SELECT key FROM _jazz_host_backend_signing_key WHERE id = 1",
+            true,
+        )?;
+        statement
+            .query_row([], |row| row.get::<_, Vec<u8>>(0))
+            .await
+            .optional()
+    }
+    .await
+    .map_err(storage_error)?
+    .ok_or_else(|| storage_error("the backend signing key was not kept"))?
+    .try_into()
+    .map_err(|_| storage_error("the kept backend signing key is not 32 bytes"))
 }
 
 /// A fresh random key, from `random` uuids (as the core's internal secrets

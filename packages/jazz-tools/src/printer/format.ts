@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const PRINT_WIDTH = 100;
+const PRINT_WIDTH = 100;
 
 interface Prettier {
   format(source: string, options: Record<string, unknown>): Promise<string> | string;

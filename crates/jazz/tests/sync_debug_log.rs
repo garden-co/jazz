@@ -3,8 +3,8 @@
 //! delivery, so a host's log shows why a first callback waited. Nothing is
 //! computed when debug logging is off.
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -198,8 +198,8 @@ fn logged_subscription(level: Level) -> Vec<BTreeMap<String, String>> {
         block_on(client.tick()).unwrap();
         assert!(stream.try_next_event().is_some());
     });
-    let events = events.lock().unwrap().clone();
-    events
+
+    events.lock().unwrap().clone()
 }
 
 fn has(events: &[BTreeMap<String, String>], pairs: &[(&str, &str)]) -> bool {

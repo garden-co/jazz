@@ -9,6 +9,7 @@
 //! are refused on latest-only tables), so the tests that pin it count the
 //! stored history rows in the SQLite file, as the storage tests do.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -73,7 +74,7 @@ fn open_with(node: u8, path: &Path, schema: JazzSchema) -> Db {
 
 fn authority_at(path: &Path) -> Db {
     let db = open_at(0, path);
-    db.set_authority();
+    jazz::db::block_on(db.set_authority()).unwrap();
     db
 }
 
@@ -231,7 +232,7 @@ fn each_write_prunes_by_the_version_its_writer_runs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority.sqlite");
     let server = open_with(0, &path, schema_with(false));
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     block_on(server.admit_schema_with_lenses(schema(), &[])).unwrap();
     let lena = open_with(1, &dir.path().join("lena.sqlite"), schema());
     let fran = open_with(2, &dir.path().join("fran.sqlite"), schema_with(false));
@@ -274,7 +275,7 @@ fn each_write_prunes_by_the_version_its_writer_runs() {
     );
     drop(server);
     let server = open_with(0, &path, schema_with(false));
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     update(&server, "presence", row(1), "a", "9");
     drop(server);
     assert_eq!(history_rows(&path, "presence"), 6);
@@ -810,7 +811,7 @@ fn a_late_cross_shard_part_is_applied_not_taken_for_a_dropped_resend() {
         FileOptions::default(),
     ))
     .unwrap();
-    shard.set_authority();
+    jazz::db::block_on(shard.set_authority()).unwrap();
     assert!(shard.shard().is_shard());
     let alice = open_at(1, &dir.path().join("alice.sqlite"));
     let up = Rc::new(RefCell::new(VecDeque::new()));
@@ -844,7 +845,10 @@ fn a_late_cross_shard_part_is_applied_not_taken_for_a_dropped_resend() {
         unreachable!()
     };
     let part = jazz::db::shard::CommitRef::from(id);
-    let held = shard.shard().hold(part, &[]).unwrap();
+    let jazz::db::shard::Held::At(held) = shard.shard().hold(part, &[], b"presence part").unwrap()
+    else {
+        panic!("the shard should hold the part");
+    };
     shard.shard().fix(part, held).unwrap();
 
     for step in 1..3 {
@@ -922,4 +926,56 @@ fn a_write_after_a_lost_tail_is_not_taken_for_a_dropped_resend() {
         [("a".into(), "after".into())]
     );
     assert_eq!(alice.pending_upload_count(), 0);
+}
+
+/// Alice's presence commit is fixed by a shard. Later cursor updates may
+/// prune ordinary dedupe entries, but recovery must retain the fixed decision.
+/// Alice --hold/fix--> shard --accept--> decision --later write--> same decision
+#[test]
+fn latest_only_pruning_preserves_a_cross_shard_decision() {
+    use jazz::db::shard::{CommitRef, Held, Resolution};
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    let alice = open_at(1, &dir.path().join("alice.sqlite"));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let _link = block_on(alice.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down,
+                inbound: up.clone(),
+            }),
+            AuthorSubject::SYSTEM,
+        )
+        .unwrap();
+    pump(&server, &[&alice]);
+    insert(&alice, "presence", row(1), "a", "0");
+    block_on(alice.tick()).unwrap();
+    let part = up
+        .borrow()
+        .iter()
+        .find_map(|message| match message {
+            SyncMessage::Commit { id, .. } => Some(CommitRef::from(id)),
+            _ => None,
+        })
+        .expect("Alice uploaded her presence commit");
+    let Held::At(held) = server.shard().hold(part, &[], b"presence part").unwrap() else {
+        panic!("the shard should hold the part");
+    };
+    server.shard().fix(part, held).unwrap();
+    pump(&server, &[&alice]);
+    assert_eq!(
+        server.shard().resolution(part).unwrap(),
+        Some(Resolution::Committed(held))
+    );
+    update(&alice, "presence", row(1), "a", "1");
+    pump(&server, &[&alice]);
+    assert_eq!(
+        server.shard().resolution(part).unwrap(),
+        Some(Resolution::Committed(held))
+    );
 }

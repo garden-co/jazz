@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::runtime::{AppStore, NodeRole, StorageConfig};
+use crate::runtime::{AppStore, NodeRole, StorageBackend, StorageConfig};
 use axum::Router;
 use jazz::schema::JazzSchema;
 use tracing::info;
@@ -56,32 +56,21 @@ enum ServerSchemaMode {
     Fixed(Schema),
 }
 
-/// Storage backend selection for [`ServerBuilder::with_storage`].
-///
-/// `Persistent` keeps the runtime's rows, the catalogue and the account
-/// registry in one SQLite file, `jazz.sqlite`, in the data directory.
-#[derive(Debug, Clone)]
-pub enum StorageBackend {
-    InMemory,
-    Persistent { path: PathBuf },
-}
-
 /// Where a persistent store keeps the bytes of large values once they
 /// settle (see [`jazz::chunk_store`]). The rows and the chunk metadata
-/// always stay in `jazz.sqlite`.
+/// always stay in the store's SQLite database.
 #[derive(Debug, Clone)]
 pub enum BlobStore {
-    /// In `jazz.sqlite` itself. Simplest, but the file grows with every
-    /// large value.
+    /// In the same SQLite database as the rows.
     Sqlite,
     /// As files under `dir`; `None` is `blobs/` in the data directory.
     Files { dir: Option<PathBuf> },
     /// As objects in an S3-compatible bucket ([`crate::s3`]). The bucket
-    /// and prefix belong to this data directory alone: a store deletes the
+    /// and prefix belong to this store alone because it deletes the
     /// values it reclaims.
     S3(crate::s3::S3Options),
     /// As private blobs in a Vercel Blob store ([`crate::vercel_blob`]),
-    /// under a prefix that belongs to this data directory alone.
+    /// under a prefix that belongs to this store alone.
     VercelBlob(crate::vercel_blob::VercelBlobOptions),
 }
 
@@ -99,6 +88,11 @@ pub struct ServerBuilder {
     heap_profiler: Option<HeapProfileDump>,
     max_websocket_connections: usize,
     max_websocket_connections_per_user: usize,
+    store_stack: Option<usize>,
+    read_workers: Option<crate::runtime::ReadWorkers>,
+    governed: bool,
+    classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
+    encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
 
 impl ServerBuilder {
@@ -117,7 +111,39 @@ impl ServerBuilder {
             max_websocket_connections: crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS,
             max_websocket_connections_per_user:
                 crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS_PER_IDENTITY,
+            store_stack: None,
+            read_workers: None,
+            governed: false,
+            classical_keys: None,
+            encryption_classical_keys: None,
         }
+    }
+
+    /// The device-account stage the app's backend configured, for a core it
+    /// opens itself: stored when the store holds none yet, before the runtime
+    /// opens (so before any device-account founding could store the new
+    /// app's stage). A store that holds a stage
+    /// keeps it (a backend's setting then only raises it).
+    pub fn with_classical_keys(
+        mut self,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
+    ) -> Self {
+        self.classical_keys = Some(stage);
+        self
+    }
+
+    /// The `encryption.classicalKeys` the app's backend configured, for a
+    /// core it opens itself: stored, with the core's accepted position as a
+    /// stricter stage's cut, when the runtime opens on a store that holds
+    /// none yet, in place of the one the core would decide (E2EE §2.13
+    /// "Default stage"). A store that holds a stage keeps it (a backend's
+    /// setting then only raises it).
+    pub fn with_encryption_classical_keys(
+        mut self,
+        stage: crate::portable::encryption_settings::ClassicalKeys,
+    ) -> Self {
+        self.encryption_classical_keys = Some(stage);
+        self
     }
 
     pub fn with_auth_config(mut self, auth_config: AuthConfig) -> Self {
@@ -150,6 +176,47 @@ impl ServerBuilder {
         self
     }
 
+    /// Give the store thread, which polls the `Db`, a stack of `bytes`
+    /// instead of Rust's default for spawned threads. For a
+    /// [`StorageBackend::Managed`] backend whose own futures deepen the
+    /// `Db`'s (see [`StorageConfig::with_store_stack`]).
+    pub fn with_store_stack(mut self, bytes: usize) -> Self {
+        self.store_stack = Some(bytes);
+        self
+    }
+
+    /// Serve thin clients' one-shot queries on `workers` read workers beside
+    /// the store thread, so a slow query holds up neither writes nor other
+    /// sessions' reads (see [`crate::runtime::StorageConfig::with_read_workers`]).
+    /// Only a persistent store runs them. Defaults to `JAZZ_READ_WORKERS`,
+    /// else [`crate::runtime::ReadWorkers::Auto`].
+    pub fn with_read_workers(mut self, workers: crate::runtime::ReadWorkers) -> Self {
+        self.read_workers = Some(workers);
+        self
+    }
+
+    /// A server whose memory governor can shed its read workers
+    /// ([`crate::run_until`]'s): Auto runs as many as suit the machine.
+    /// Others run one on Auto (see
+    /// [`crate::runtime::ReadWorkers::count_without_governor`]).
+    #[cfg(feature = "native")]
+    pub(crate) fn with_memory_governor(mut self) -> Self {
+        self.governed = true;
+        self
+    }
+
+    /// Whether [`ServerBuilder::with_memory_governor`] was set.
+    #[cfg(test)]
+    pub(crate) fn is_governed(&self) -> bool {
+        self.governed
+    }
+
+    /// The read workers set with [`ServerBuilder::with_read_workers`].
+    #[cfg(test)]
+    pub(crate) fn read_workers_setting(&self) -> Option<crate::runtime::ReadWorkers> {
+        self.read_workers
+    }
+
     /// Where a persistent store keeps settled large-value bytes. Defaults to
     /// [`BlobStore::Sqlite`]. A data directory keeps the blob store it was
     /// started with, except that one whose blobs are in SQLite may move
@@ -179,8 +246,54 @@ impl ServerBuilder {
     }
 
     pub async fn build(self) -> Result<BuiltServer, String> {
+        self.prepare_storage().await?.build()
+    }
+
+    /// Validate the row and blob destinations without opening the runtime.
+    /// A managed host can now durably pin its choice before the first chunk moves.
+    pub async fn prepare_storage(self) -> Result<PreparedServer, String> {
+        validate_server_config(&self.auth_config)?;
+        crate::runtime::purge_horizon_ms()?;
+        if self.max_websocket_connections == 0 {
+            return Err("max websocket connections must be at least 1".to_owned());
+        }
+        if self.max_websocket_connections_per_user == 0 {
+            return Err("max websocket connections per user must be at least 1".to_owned());
+        }
+        let identity = match &self.storage_backend {
+            StorageBackend::Persistent { path } => {
+                refuse_pre_sqlite_data_dir(path)?;
+                Some(super::identity::open_store_identity(
+                    path,
+                    super::identity::IdentityOpen::Server {
+                        app_id: &self.app_id.to_string(),
+                    },
+                )?)
+            }
+            StorageBackend::InMemory | StorageBackend::Managed(_) => None,
+        };
+
+        // One store per app: the catalogue and the account registry are host
+        // tables in the file the runtime's rows live in, all on its thread.
+        let storage = self.build_core_server_shell_storage_config(identity.as_ref())?;
+        if let Some(s3) = &storage.s3 {
+            s3.check_at_startup()
+                .await
+                .map_err(|error| format!("app {}: {error}", self.app_id))?;
+        }
+        Ok(PreparedServer {
+            builder: self,
+            storage,
+            identity,
+        })
+    }
+
+    fn build_prepared(
+        self,
+        storage: ShellStorage,
+        identity: Option<super::identity::StoreIdentity>,
+    ) -> Result<BuiltServer, String> {
         let mut auth_config = self.auth_config.clone();
-        validate_server_config(&auth_config)?;
         // A trusted workload replaces shared secrets: the server holds random
         // ones only internally, and a verified token stands in for them.
         // Otherwise the admin secret doubles as a backend credential, so a
@@ -221,38 +334,12 @@ impl ServerBuilder {
             }
             (None, None) => (None, None),
         };
-        if self.max_websocket_connections == 0 {
-            return Err("max websocket connections must be at least 1".to_owned());
-        }
-        if self.max_websocket_connections_per_user == 0 {
-            return Err("max websocket connections per user must be at least 1".to_owned());
-        }
-        let identity = match &self.storage_backend {
-            StorageBackend::Persistent { path } => {
-                refuse_pre_sqlite_data_dir(path)?;
-                Some(super::identity::open_store_identity(
-                    path,
-                    super::identity::IdentityOpen::Server {
-                        app_id: &self.app_id.to_string(),
-                    },
-                )?)
-            }
-            StorageBackend::InMemory => None,
-        };
         log_auth_config(&auth_config);
-
-        // One store per app: the catalogue and the account registry are host
-        // tables in the file the runtime's rows live in, all on its thread.
         let ShellStorage {
             config: storage_config,
             record: blob_store_record,
-            s3,
-        } = self.build_core_server_shell_storage_config(identity.as_ref())?;
-        if let Some(s3) = s3 {
-            s3.check_at_startup()
-                .await
-                .map_err(|error| format!("app {}: {error}", self.app_id))?;
-        }
+            ..
+        } = storage;
         let store = AppStore::open(&storage_config)?;
         // Only a store that opened is recorded as having moved its blobs.
         if let Some(record) = blob_store_record {
@@ -274,6 +361,15 @@ impl ServerBuilder {
             }
         }
         store.set_app(self.app_id.to_string());
+        if let Some(stage) = self.encryption_classical_keys {
+            store.configure_encryption(stage);
+        }
+        if let Some(stage) = self.classical_keys {
+            store
+                .sql()?
+                .request(|reply| crate::runtime::HostJob::ConfigureClassicalKeys(stage, reply))
+                .map_err(|error| format!("store deviceAccounts.classicalKeys: {error}"))?;
+        }
         let (catalogue_store, latest_catalogue_schema) = self.build_catalogue_store(&store)?;
         let core_server_shell = self.build_core_server_shell(latest_catalogue_schema, &store)?;
 
@@ -299,6 +395,8 @@ impl ServerBuilder {
             runtime_catalogue_publication: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             panic_during_shutdown_for_test: Default::default(),
+            #[cfg(any(test, feature = "test"))]
+            deploy_hooks: Default::default(),
             shutdown: crate::server::ShutdownController::new(self.shutdown_timeout),
         });
 
@@ -374,76 +472,120 @@ impl ServerBuilder {
         &self,
         identity: Option<&super::identity::StoreIdentity>,
     ) -> Result<ShellStorage, String> {
-        match &self.storage_backend {
-            StorageBackend::InMemory => Ok(ShellStorage {
-                config: StorageConfig::InMemory,
-                record: None,
-                s3: None,
-            }),
+        let base = StorageConfig::new(self.storage_backend.clone());
+        let (owner, directory) = match &self.storage_backend {
+            StorageBackend::InMemory => {
+                return Ok(ShellStorage {
+                    config: base,
+                    record: None,
+                    s3: None,
+                });
+            }
+            StorageBackend::Managed(store) => {
+                store.0.validate_server(self.app_id, &self.blobs)?;
+                (self.app_id.to_string(), None)
+            }
             StorageBackend::Persistent { path } => {
                 let identity = identity.ok_or("a persistent store opens with its identity")?;
-                let store_id = identity.store_id.clone();
-                let blobs = match &self.blobs {
-                    // A bucket's default prefix is this store's own.
-                    BlobStore::S3(options) if options.prefix.is_empty() => {
-                        let mut options = options.clone();
-                        options.prefix = format!("jazz/{store_id}/");
-                        BlobStore::S3(options)
-                    }
-                    BlobStore::VercelBlob(options) if options.prefix.is_empty() => {
-                        let mut options = options.clone();
-                        options.prefix = format!("jazz/{store_id}/");
-                        BlobStore::VercelBlob(options)
-                    }
-                    blobs => blobs.clone(),
-                };
-                let plan = plan_blob_store(path, identity.blob_store.as_deref(), &blobs)?;
-                let mut s3 = None;
-                let config = match (&plan.blob_dir, &blobs) {
-                    (Some(dir), _) => {
-                        claim_blob_dir(&store_id, dir)?;
-                        StorageConfig::data_dir(path).with_blob_dir(dir.clone())
-                    }
-                    (None, BlobStore::S3(options)) => {
-                        warn_on_distant_bucket(options);
-                        let store = Arc::new(crate::s3::S3ChunkStore::new(
-                            options.clone(),
-                            store_id.clone(),
-                        )?);
-                        s3 = Some(Arc::clone(&store));
-                        StorageConfig::data_dir(path).with_blobs(crate::runtime::Blobs::Network(
-                            crate::runtime::NetworkChunkStore {
-                                store,
-                                name: options.describe(),
-                            },
-                        ))
-                    }
-                    (None, BlobStore::VercelBlob(options)) => {
-                        let store = crate::vercel_blob::VercelBlobChunkStore::new(
-                            options.clone(),
-                            store_id.clone(),
-                        )?;
-                        StorageConfig::data_dir(path).with_blobs(crate::runtime::Blobs::Network(
-                            crate::runtime::NetworkChunkStore {
-                                store: Arc::new(store),
-                                name: options.describe(),
-                            },
-                        ))
-                    }
-                    (None, _) => StorageConfig::data_dir(path),
-                };
-                Ok(ShellStorage {
-                    config,
-                    record: plan.record,
-                    s3,
-                })
+                (
+                    identity.store_id.clone(),
+                    Some((path, identity.blob_store.as_deref())),
+                )
             }
-        }
+        };
+        let mut blobs = self.blobs.clone();
+        blobs.default_prefix(&owner);
+        let plan = match directory {
+            Some((path, recorded)) => plan_blob_store(path, recorded, &blobs)?,
+            None => BlobStorePlan {
+                blob_dir: None,
+                record: None,
+            },
+        };
+        let base = match self.store_stack {
+            Some(bytes) => base.with_store_stack(bytes),
+            None => base,
+        };
+        let base = match self.read_workers {
+            Some(workers) => base.with_read_workers(workers),
+            None => base,
+        };
+        let base = if self.governed { base.governed() } else { base };
+        blobs.open_on(base, &owner, plan)
     }
 
     #[cfg(test)]
     fn local_durability_tier(&self) -> DurabilityTier {
         DurabilityTier::Global
+    }
+}
+
+impl BlobStore {
+    fn default_prefix(&mut self, owner: &str) {
+        let prefix = match self {
+            Self::S3(options) => Some(&mut options.prefix),
+            Self::VercelBlob(options) => Some(&mut options.prefix),
+            _ => None,
+        };
+        if let Some(prefix) = prefix
+            && prefix.is_empty()
+        {
+            *prefix = format!("jazz/{owner}/");
+        }
+    }
+
+    fn open_on(
+        self,
+        base: StorageConfig,
+        owner: &str,
+        plan: BlobStorePlan,
+    ) -> Result<ShellStorage, String> {
+        use crate::runtime::{Blobs, NetworkChunkStore};
+
+        let mut s3 = None;
+        let config = match self {
+            Self::Sqlite => base,
+            Self::Files { .. } => {
+                let dir = plan
+                    .blob_dir
+                    .ok_or("Managed storage does not support file blobs")?;
+                claim_blob_dir(owner, &dir)?;
+                base.with_blob_dir(dir)
+            }
+            Self::S3(options) => {
+                warn_on_distant_bucket(&options);
+                let name = options.describe();
+                let store = Arc::new(crate::s3::S3ChunkStore::new(options, owner.into())?);
+                s3 = Some(store.clone());
+                base.with_blobs(Blobs::Network(NetworkChunkStore { store, name }))
+            }
+            Self::VercelBlob(options) => {
+                let name = options.describe();
+                let store = Arc::new(crate::vercel_blob::VercelBlobChunkStore::new(
+                    options,
+                    owner.into(),
+                )?);
+                base.with_blobs(Blobs::Network(NetworkChunkStore { store, name }))
+            }
+        };
+        Ok(ShellStorage {
+            config,
+            record: plan.record,
+            s3,
+        })
+    }
+}
+
+/// A server whose storage destinations have passed startup checks.
+pub struct PreparedServer {
+    builder: ServerBuilder,
+    storage: ShellStorage,
+    identity: Option<super::identity::StoreIdentity>,
+}
+
+impl PreparedServer {
+    pub fn build(self) -> Result<BuiltServer, String> {
+        self.builder.build_prepared(self.storage, self.identity)
     }
 }
 
@@ -827,6 +969,39 @@ mod tests {
                     .column("body", jazz::tools::public_schema::ColumnType::Text),
             )
             .build()
+    }
+
+    /// The stage a new in-process core starts at: the one its backend
+    /// configured, or else none stored (read as `accept`) until its first
+    /// device-account founding stores the new app's stage.
+    #[tokio::test]
+    async fn a_configured_stage_is_stored_in_place_of_the_decided_one() {
+        use crate::portable::device_account_keys::ClassicalKeys;
+        for (configured, expected) in [
+            (None, ClassicalKeys::Accept),
+            (Some(ClassicalKeys::Accept), ClassicalKeys::Accept),
+            (
+                Some(ClassicalKeys::UnpublishedOnly),
+                ClassicalKeys::UnpublishedOnly,
+            ),
+        ] {
+            let mut builder = ServerBuilder::new(AppId::random())
+                .with_storage(StorageBackend::InMemory)
+                .with_schema(dynamic_bootstrap_schema());
+            if let Some(stage) = configured {
+                builder = builder.with_classical_keys(stage);
+            }
+            let built = builder.build().await.expect("build");
+            let stage = built
+                .state
+                .accounts
+                .as_ref()
+                .unwrap()
+                .classical_keys()
+                .await
+                .unwrap();
+            assert_eq!(stage, expected, "configured {configured:?}");
+        }
     }
 
     #[tokio::test]

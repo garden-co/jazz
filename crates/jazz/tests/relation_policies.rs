@@ -14,6 +14,7 @@ use jazz::tools::public_schema::{
     TablePolicies,
 };
 use jazz::tools::{ColumnType, PolicyExpr, Schema, SchemaBuilder, TableSchema, Value};
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 fn policy_graph_policy_schema() -> Schema {
     schema_with_resource_policy(resource_access_policy())
@@ -433,8 +434,7 @@ fn a_row_id_key_under_an_or_is_refused() {
 /// Why a schema with this `resources` read policy does not compile.
 fn refusal(select: PolicyExpr) -> String {
     let refused = jazz::schema::JazzSchema::new(&schema_with_resource_policy(select))
-        .err()
-        .expect("the policy is refused");
+        .expect_err("the policy is refused");
     format!("{refused:?}")
 }
 

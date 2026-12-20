@@ -93,6 +93,21 @@ pub enum Error {
     )]
     BundleMismatch { own: String, served: String },
 
+    /// Opening an app with end-to-end encryption through [`crate::JazzSession`].
+    #[error(
+        "opening an app with end-to-end encryption is not supported in JazzSession yet. \
+         Use Jazz::open with Config::encryption and a private store."
+    )]
+    EncryptedSessionUnsupported,
+
+    /// An end-to-end encryption call failed. `code` is the runtime's
+    /// (`approval-answered`, `no-challenge`, `approval-code-mismatch`,
+    /// `device-no-longer-active`, `unsupported`, `store`, `closed`,
+    /// `database`, ...), or `keyless` / `not-declared` for an app or
+    /// backend that has no keys to use.
+    #[error("encryption ({code}): {message}")]
+    Encryption { code: String, message: String },
+
     /// Something this crate does not support yet.
     #[error("not supported yet: {0}")]
     Unsupported(String),
@@ -106,13 +121,27 @@ pub enum Error {
     Panicked(String),
 
     /// The local store is in use by another open app (in this process or
-    /// another), so it can't be deleted (TS's `StoreHeldByAnotherTabError`).
+    /// another): one at a time can have it open, so it can't be opened, or
+    /// deleted (TS's `StoreHeldByAnotherTabError`).
     #[error("the local store is held: {0}")]
     StoreHeld(String),
 
     /// The client's worker thread stopped.
     #[error("the Jazz client stopped")]
     Stopped,
+
+    /// A call made through [`crate::Jazz::controlled`] was cut short by its
+    /// [`crate::CallControl`]: cancelled or timed out before it started (it
+    /// did nothing), or while it waited with nothing written.
+    #[error("the call was interrupted ({reason})")]
+    Interrupted { reason: crate::Interruption },
+
+    /// A call made through [`crate::Jazz::controlled`] was cut short by its
+    /// [`crate::CallControl`] after it committed a write locally: the write
+    /// is queued, and may still apply. A refusal of it is reported as a
+    /// mutation error and by the next `wait_for_sync`.
+    #[error("the call was interrupted ({reason}); its write is queued and may still apply")]
+    StillQueued { reason: crate::Interruption },
 
     /// The client reported an error.
     #[error(transparent)]
@@ -121,7 +150,7 @@ pub enum Error {
 
 impl From<JazzError> for Error {
     fn from(error: JazzError) -> Self {
-        match error {
+        match error.into_original() {
             JazzError::WriteRejected { code, reason, .. } => Error::WriteRejected { code, reason },
             error => Error::Jazz(error),
         }

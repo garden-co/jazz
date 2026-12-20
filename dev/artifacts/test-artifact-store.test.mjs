@@ -64,10 +64,24 @@ test("Linux process identity parsing ignores spaces and parentheses in comm", ()
   for (const input of malformed) assert.equal(processStartIdentityFromStat(input), undefined);
 });
 
+const plainFingerprint = "c".repeat(64);
 function fixture(label, wasmFingerprint, napiFingerprint) {
   const root = mkdtempSync(join(tmpdir(), `jazz-artifact-store-${label}-`));
   execFileSync("git", ["init", "--quiet"], { cwd: root });
   const wasm = join(root, "crates", "jazz-wasm", "pkg");
+  // The plain build (no end-to-end encryption) is sealed beside the full one.
+  const wasmPlain = join(root, "crates", "jazz-wasm", "plain", "pkg");
+  const wasmPlainJs = `export const label = ${JSON.stringify(`${label}:plain`)};`;
+  const wasmPlainBytes = `wasm-plain-bytes:${label}`;
+  const wasmPlainManifest = {
+    kind: "wasm-plain",
+    profile: "fast",
+    nativeArtifactFingerprint: plainFingerprint,
+    artifacts: [
+      { file: "jazz_wasm_plain.js", sha256: hash(wasmPlainJs) },
+      { file: "jazz_wasm_plain_bg.wasm", sha256: hash(wasmPlainBytes) },
+    ],
+  };
   const napi = join(root, "crates", "jazz-napi", ".native-artifacts", "generation-test");
   const wasmJs = `export const label = ${JSON.stringify(label)};`;
   const wasmBytes = `wasm-bytes:${label}`;
@@ -94,6 +108,9 @@ function fixture(label, wasmFingerprint, napiFingerprint) {
     [join(wasm, "package.json"), '{"type":"module"}'],
     [join(wasm, "jazz_wasm_bg.wasm"), wasmBytes],
     [join(wasm, ".jazz-artifact-manifest.json"), JSON.stringify(wasmManifest)],
+    [join(wasmPlain, "jazz_wasm_plain.js"), wasmPlainJs],
+    [join(wasmPlain, "jazz_wasm_plain_bg.wasm"), wasmPlainBytes],
+    [join(wasmPlain, ".jazz-artifact-manifest.json"), JSON.stringify(wasmPlainManifest)],
     [join(napi, "index.js"), napiJs],
     [join(napi, "binding.node"), napiBytes],
     [join(napi, ".jazz-artifact-manifest.json"), JSON.stringify(napiManifest)],
@@ -110,7 +127,8 @@ function fixture(label, wasmFingerprint, napiFingerprint) {
     ],
     [
       join(root, "packages", "jazz-tools", "src", "runtime", "native-artifact-fingerprint-wasm.ts"),
-      nativeExpectation("EXPECTED_WASM_ARTIFACT_FINGERPRINT", wasmFingerprint),
+      nativeExpectation("EXPECTED_WASM_ARTIFACT_FINGERPRINT", wasmFingerprint) +
+        nativeExpectation("EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT", plainFingerprint),
     ],
     [
       join(root, "packages", "jazz-tools", "src", "runtime", "native-artifact-fingerprint-napi.ts"),
@@ -269,7 +287,8 @@ test("producer manifest binds sealed artifacts to every relevant source input", 
     // surfacing as a confusing WASM ABI mismatch inside a browser test.
     writeFileSync(
       join(root, "packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"),
-      nativeExpectation("EXPECTED_WASM_ARTIFACT_FINGERPRINT", "f".repeat(64)),
+      nativeExpectation("EXPECTED_WASM_ARTIFACT_FINGERPRINT", "f".repeat(64)) +
+        nativeExpectation("EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT", plainFingerprint),
     );
     assert.throws(
       () => correctnessArtifactConsumerEnvironment(root),
@@ -281,7 +300,8 @@ test("producer manifest binds sealed artifacts to every relevant source input", 
     );
     writeFileSync(
       join(root, "packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"),
-      nativeExpectation("EXPECTED_WASM_ARTIFACT_FINGERPRINT", "a".repeat(64)),
+      nativeExpectation("EXPECTED_WASM_ARTIFACT_FINGERPRINT", "a".repeat(64)) +
+        nativeExpectation("EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT", plainFingerprint),
     );
     assert.doesNotThrow(() => correctnessArtifactConsumerEnvironment(root));
     assert.doesNotThrow(() =>
@@ -731,6 +751,89 @@ test("consumer rejects an RN bridge feature-mode mismatch", () => {
   } finally {
     if (previous === undefined) delete process.env.JAZZ_RN_TEST_BRIDGE;
     else process.env.JAZZ_RN_TEST_BRIDGE = previous;
+    removeFixture(root);
+  }
+});
+
+test("the snapshot seals the plain WASM build beside the full one and hands it to consumers", () => {
+  const root = fixture("plain", "d".repeat(64), "e".repeat(64));
+  try {
+    execFileSync("git", ["add", "."], { cwd: root });
+    execFileSync(
+      "git",
+      ["-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-qm", "fixture"],
+      { cwd: root },
+    );
+    const snapshot = snapshotCorrectnessArtifacts(root);
+    assert.equal(snapshot.wasmPlainFingerprint, plainFingerprint);
+    assert.equal(snapshot.wasmPlainPackage, join(snapshot.wasmPackage, "..", "wasm-plain"));
+    assert.equal(
+      readFileSync(join(snapshot.wasmPlainPackage, "jazz_wasm_plain.js"), "utf8"),
+      'export const label = "plain:plain";',
+    );
+    writeCorrectnessArtifactProducerManifest(root, snapshot);
+    const environment = correctnessArtifactConsumerEnvironment(root);
+    assert.equal(environment.JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE, snapshot.wasmPlainPackage);
+    assert.throws(
+      () =>
+        verifyCorrectnessArtifactConsumerEnvironment(root, {
+          ...environment,
+          JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: join(root, "crates", "jazz-wasm", "plain", "pkg"),
+        }),
+      /JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE does not match producer manifest/,
+    );
+
+    // A stale plain expectation is refused before any consumer starts.
+    const expectations = join(
+      root,
+      "packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts",
+    );
+    writeFileSync(
+      expectations,
+      nativeExpectation("EXPECTED_WASM_ARTIFACT_FINGERPRINT", "d".repeat(64)) +
+        nativeExpectation("EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT", "f".repeat(64)),
+    );
+    assert.throws(
+      () => correctnessArtifactConsumerEnvironment(root),
+      /generated plain WASM fingerprint expectation differs from sealed snapshot/,
+    );
+
+    // A changed plain binary in the sealed snapshot is refused like a full one.
+    const storedPlain = join(snapshot.wasmPlainPackage, "jazz_wasm_plain_bg.wasm");
+    chmodSync(storedPlain, 0o644);
+    writeFileSync(storedPlain, "tampered");
+    assert.throws(
+      () => readCorrectnessArtifactSnapshot(root),
+      /writable after publication|artifact hash mismatch|inventory or hash differs/,
+    );
+  } finally {
+    removeFixture(root);
+  }
+});
+
+test("a snapshot is refused without a plain WASM build or with a mislabelled one", () => {
+  const root = fixture("plain-missing", "d".repeat(64), "e".repeat(64));
+  try {
+    const plainManifest = join(
+      root,
+      "crates",
+      "jazz-wasm",
+      "plain",
+      "pkg",
+      ".jazz-artifact-manifest.json",
+    );
+    const manifest = readFileSync(plainManifest, "utf8");
+    writeFileSync(plainManifest, manifest.replace('"wasm-plain"', '"wasm"'));
+    assert.throws(
+      () => snapshotCorrectnessArtifacts(root),
+      /wasm-plain manifest has the wrong identity/,
+    );
+    // Refused before anything is copied into the store.
+    const store = join(root, "target", "correctness-test-artifacts");
+    assert.deepEqual(existsSync(store) ? readdirSync(store) : [], []);
+    rmSync(join(root, "crates", "jazz-wasm", "plain"), { recursive: true, force: true });
+    assert.throws(() => snapshotCorrectnessArtifacts(root), /missing plain WASM package/);
+  } finally {
     removeFixture(root);
   }
 });

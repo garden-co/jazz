@@ -8,9 +8,9 @@ use crate::{
 
 pub use middleware::AuthConfig;
 pub use server::{
-    BlobStore, BuiltServer, IdentityOpen, RecordedIdentity, ServerBuilder, ServerState,
-    ShutdownController, ShutdownPhase, StorageBackend, StoreIdentity, detach_store_identity,
-    open_store_identity, read_store_identity, set_store_app_id,
+    BlobStore, BuiltServer, IdentityOpen, PreparedServer, RecordedIdentity, ServerBuilder,
+    ServerState, ShutdownController, ShutdownPhase, StorageBackend, StoreIdentity,
+    detach_store_identity, open_store_identity, read_store_identity, set_store_app_id,
 };
 #[cfg(feature = "embedded-server")]
 pub use server::{
@@ -109,51 +109,127 @@ pub struct BlobOptions {
     pub environment: Option<String>,
 }
 
+/// A native destination before the core resolves its host's defaults.
+/// Embedded callers supply credential values. Launchers can select workload
+/// credentials for their own environment before calling the same resolver.
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum BlobDestination {
+    Sqlite {},
+    Files {
+        dir: Option<std::path::PathBuf>,
+    },
+    S3 {
+        bucket: Option<String>,
+        region: Option<String>,
+        endpoint: Option<String>,
+        prefix: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_keys")]
+        credentials: Option<s3::S3Credentials>,
+    },
+    VercelBlob {
+        store_id: Option<String>,
+        prefix: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_blob_token")]
+        credentials: Option<vercel_blob::VercelBlobCredentials>,
+    },
+}
+
+fn deserialize_keys<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<s3::S3Credentials>, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<s3::Keys>::deserialize(input)?.map(s3::S3Credentials::Static))
+}
+
+fn deserialize_blob_token<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<vercel_blob::VercelBlobCredentials>, D::Error> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct BlobToken {
+        read_write_token: String,
+    }
+    Ok(Option::<BlobToken>::deserialize(input)?
+        .map(|c| vercel_blob::VercelBlobCredentials::ReadWriteToken(c.read_write_token)))
+}
+
+impl BlobDestination {
+    pub fn resolve(self, environment: Option<String>) -> Result<BlobStore, String> {
+        match self {
+            Self::Sqlite {} => Ok(BlobStore::Sqlite),
+            Self::Files { dir } => Ok(BlobStore::Files { dir }),
+            Self::S3 {
+                bucket,
+                region,
+                endpoint,
+                prefix,
+                credentials,
+            } => {
+                let mut options =
+                    s3::S3Options::with_credentials(bucket, region, endpoint, prefix, credentials)?;
+                options.environment = environment;
+                Ok(BlobStore::S3(options))
+            }
+            Self::VercelBlob {
+                store_id,
+                prefix,
+                credentials,
+            } => {
+                let mut options =
+                    vercel_blob::VercelBlobOptions::from_env(store_id, prefix, credentials)?;
+                options.environment = environment;
+                Ok(BlobStore::VercelBlob(options))
+            }
+        }
+    }
+}
+
 impl BlobOptions {
-    /// The store these options name.
     pub fn resolve(self) -> Result<BlobStore, String> {
-        match self.kind.as_str() {
-            "sqlite" => Ok(BlobStore::Sqlite),
-            "files" => Ok(BlobStore::Files {
+        let destination = match self.kind.as_str() {
+            "sqlite" => BlobDestination::Sqlite {},
+            "files" => BlobDestination::Files {
                 dir: self.dir.map(Into::into),
-            }),
-            "s3" => {
-                let mut options = s3::S3Options::from_env(
-                    self.s3_bucket,
-                    self.s3_region,
-                    self.s3_endpoint,
-                    self.s3_prefix,
-                )?;
-                if self.s3_role_from_workload {
-                    // The workload's role wins over any keys also set, as
-                    // it did before the default chain put keys first.
+            },
+            "s3" => BlobDestination::S3 {
+                bucket: self.s3_bucket,
+                region: self.s3_region,
+                endpoint: self.s3_endpoint,
+                prefix: self.s3_prefix,
+                credentials: if self.s3_role_from_workload {
                     let role_arn = std::env::var("AWS_ROLE_ARN")
                         .ok()
                         .filter(|arn| !arn.is_empty())
                         .ok_or("s3 role from workload needs AWS_ROLE_ARN")?;
-                    options.credentials = s3::S3Credentials::WebIdentity {
+                    Some(s3::S3Credentials::WebIdentity {
                         role_arn,
                         token: s3::WebIdentityToken::Workload,
-                    };
-                }
-                options.environment = self.environment;
-                Ok(BlobStore::S3(options))
-            }
-            "vercel-blob" => vercel_blob::VercelBlobOptions::from_env(
-                self.vercel_blob_store_id,
-                self.vercel_blob_prefix,
-                self.vercel_blob_token_from_workload.then_some(
+                    })
+                } else {
+                    None
+                },
+            },
+            "vercel-blob" => BlobDestination::VercelBlob {
+                store_id: self.vercel_blob_store_id,
+                prefix: self.vercel_blob_prefix,
+                credentials: self.vercel_blob_token_from_workload.then_some(
                     vercel_blob::VercelBlobCredentials::Oidc(s3::WebIdentityToken::Workload),
                 ),
-            )
-            .map(|mut options| {
-                options.environment = self.environment;
-                BlobStore::VercelBlob(options)
-            }),
-            other => Err(format!(
-                "blobs must be files, s3, vercel-blob or sqlite, not {other:?}"
-            )),
-        }
+            },
+            other => {
+                return Err(format!(
+                    "blobs must be files, s3, vercel-blob or sqlite, not {other:?}"
+                ));
+            }
+        };
+        destination.resolve(self.environment)
     }
 }
 
@@ -191,9 +267,26 @@ pub async fn run(
         shutdown_timeout,
         diagnostics,
         limits,
+        None,
         ShutdownSignal::Process,
     )
     .await
+}
+
+/// The server's connection caps and read workers, from its resource
+/// limits. Its memory governor sheds read workers under a memory limit,
+/// so Auto runs as many as suit the machine; with no limit known nothing
+/// sheds them, as nothing caps the process's memory either (the docs say
+/// so, and how to cap them).
+fn with_limits(builder: ServerBuilder, limits: &resources::ServerResourceLimits) -> ServerBuilder {
+    let builder = builder
+        .with_memory_governor()
+        .with_max_websocket_connections(limits.max_websocket_connections)
+        .with_max_websocket_connections_per_user(limits.max_websocket_connections_per_user);
+    match limits.read_workers {
+        Some(workers) => builder.with_read_workers(workers),
+        None => builder,
+    }
 }
 
 /// [`run`], stopping on `signal`.
@@ -209,6 +302,7 @@ pub async fn run_until(
     shutdown_timeout: Duration,
     diagnostics: DiagnosticsConfig,
     limits: resources::ServerResourceLimits,
+    memory_warning: Option<crate::memory_warning::MemoryWarningOptions>,
     signal: ShutdownSignal,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let app_id = AppId::from_string(app_id_str)?;
@@ -297,9 +391,8 @@ pub async fn run_until(
     };
     let mut builder = ServerBuilder::new(app_id)
         .with_auth_config(auth_config)
-        .with_shutdown_timeout(shutdown_timeout)
-        .with_max_websocket_connections(limits.max_websocket_connections)
-        .with_max_websocket_connections_per_user(limits.max_websocket_connections_per_user);
+        .with_shutdown_timeout(shutdown_timeout);
+    builder = with_limits(builder, &limits);
     if let Some(dump) = diagnostics.heap_profiler {
         builder = builder.with_heap_profiler(dump);
     }
@@ -315,6 +408,20 @@ pub async fn run_until(
             .await
     }
     .map_err(|error| format!("failed to build server: {error}"))?;
+    // Serves until this function returns; its warning stops with it.
+    let _memory_warning = match (memory_warning, built.state.store.clone()) {
+        (Some(options), Some(store)) => {
+            let config = options.config(app_id_string.clone(), limits.memory_limit_bytes);
+            info!("{}", config.armed_line());
+            Some(crate::memory_warning::WatchGuard(tokio::spawn(
+                crate::memory_warning::watch(
+                    crate::memory_warning::MemoryWarning::new(config),
+                    store,
+                ),
+            )))
+        }
+        _ => None,
+    };
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
     let bound_addr = listener.local_addr()?;
     // Serves until this function returns, including while the app drains.
@@ -518,11 +625,37 @@ async fn govern_cache_budget(mut governor: resources::CacheBudgetGovernor) {
     let mib = |bytes: usize| bytes / (1024 * 1024);
     let mut interval = tokio::time::interval(CACHE_BUDGET_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let allowance = storage_cache::read_worker_allowance();
+    let mut shedder = resources::ReadWorkerShedder::default();
     loop {
         interval.tick().await;
         let Some(rss) = resources::process_rss_bytes() else {
             return;
         };
+        // Read workers go first: their schema and caches are memory the
+        // cache budget cannot release.
+        let allowed = shedder.allowance();
+        let hold = shedder.step(
+            rss,
+            governor.target_rss_bytes(),
+            crate::runtime::most_open_read_workers(),
+            governor.budget_bytes() == ceiling,
+        );
+        if shedder.allowance() != allowed {
+            allowance.store(shedder.allowance(), std::sync::atomic::Ordering::Relaxed);
+            let rss_mib = rss / (1024 * 1024);
+            match shedder.allowance() {
+                0 => tracing::warn!(
+                    rss_mib,
+                    "memory pressure: read workers closed, reads run on the store thread"
+                ),
+                1 => tracing::info!(rss_mib, "read workers: one per store while memory is tight"),
+                _ => tracing::info!(rss_mib, "read workers: all back"),
+            }
+        }
+        if hold {
+            continue;
+        }
         let current = governor.budget_bytes();
         let next = governor.step(rss, storage_cache::resident_bytes());
         if next == current {
@@ -583,6 +716,36 @@ mod tests {
 
     use super::{BlobOptions, build_inspector_link, install_signal_before_readiness};
 
+    /// `--read-workers` (the limits' `read_workers`) reaches the server.
+    #[test]
+    fn read_workers_from_the_limits_reach_the_server() {
+        use crate::runtime::ReadWorkers;
+        let builder = |read_workers| {
+            super::with_limits(
+                crate::server::ServerBuilder::new(jazz::tools::AppId::from_name("limits")),
+                &crate::resources::ServerResourceLimits {
+                    read_workers,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(builder(None).read_workers_setting(), None);
+        // `run_until`'s governor can shed them: Auto runs in full.
+        assert!(builder(None).is_governed());
+        assert!(
+            !crate::server::ServerBuilder::new(jazz::tools::AppId::from_name("plain"))
+                .is_governed()
+        );
+        assert_eq!(
+            builder(Some(ReadWorkers::Off)).read_workers_setting(),
+            Some(ReadWorkers::Off)
+        );
+        assert_eq!(
+            builder(Some(ReadWorkers::Count(3))).read_workers_setting(),
+            Some(ReadWorkers::Count(3))
+        );
+    }
+
     #[test]
     fn refuses_a_blob_store_it_does_not_know() {
         let error = BlobOptions {
@@ -590,8 +753,7 @@ mod tests {
             ..Default::default()
         }
         .resolve()
-        .err()
-        .expect("an unknown kind is refused");
+        .expect_err("an unknown kind is refused");
         assert_eq!(
             error,
             "blobs must be files, s3, vercel-blob or sqlite, not \"ftp\""

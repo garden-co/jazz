@@ -8,21 +8,21 @@
  */
 import { PERMISSIONS_SCHEMA_URL } from "../permissions/types.js";
 /** `jazz.app.json`'s `$schema`, which names its format version. */
-export const APP_SCHEMA_URL = "https://jazz.tools/schemas/jazz.app.v1.json" as const;
+const APP_SCHEMA_URL = "https://jazz.tools/schemas/jazz.app.v1.json" as const;
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { loadModule as loadTsModule } from "../schema-loader.js";
 import { readableSchema } from "../schema-dsl/define-schema.js";
 import { readablePermissions } from "../permissions/dsl.js";
-import { APP_FILE, APP_FILES_DOCS, PERMISSIONS_FILE } from "./app-files.js";
+import { APP_FILE, APP_FILES_DOCS } from "./app-files.js";
 
-export const SCHEMA_FILE = "schema.ts";
-export const PERMISSIONS_TS_FILE = "permissions.ts";
+const SCHEMA_FILE = "schema.ts";
+const PERMISSIONS_TS_FILE = "permissions.ts";
 export const MIGRATIONS_DIR = "migrations";
 
 /** Where a project keeps `schema.ts`: the root, ./src, ./src/lib. */
-export const SCHEMA_ROOTS = [".", "src", "src/lib"];
+const SCHEMA_ROOTS = [".", "src", "src/lib"];
 
 export type LoadModule = (file: string) => Promise<Record<string, unknown>>;
 
@@ -34,12 +34,13 @@ export type LoadModule = (file: string) => Promise<Record<string, unknown>>;
  */
 export const JSON_ONLY_APP =
   "TS is the source in alpha.66: this app has jazz.app.json but no schema.ts. " +
-  "Run `npx jazz-tools upgrade` to write schema.ts from it (it keeps the schema hashes and bundle id), " +
+  "Write schema.ts from it with `npx jazz-tools@2.0.0-alpha.70 upgrade` (it keeps the schema hashes and bundle id; " +
+  "see https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0), " +
   "then edit schema.ts beside your app's manifest (package.json, Cargo.toml, go.mod, Package.swift, build.gradle, …) " +
   "and run `npx jazz-tools generate`.";
 
 /** The directory holding `schema.ts` in the project at `cwd`; refuses none or several. */
-export function findSchemaDir(cwd: string): string {
+function findSchemaDir(cwd: string): string {
   const found = SCHEMA_ROOTS.map((root) => join(cwd, root)).filter((dir) =>
     existsSync(join(dir, SCHEMA_FILE)),
   );
@@ -60,12 +61,14 @@ export function findSchemaDir(cwd: string): string {
 }
 
 /** A readable `jazz.app.json` input, before the Rust writer checks and prints it. */
-export interface ReadableAppFile {
+interface ReadableAppFile {
   $schema: typeof APP_SCHEMA_URL;
   tables: Record<string, unknown>;
+  systemTablesVersion?: number;
   history?: Record<string, unknown>;
   migrations?: unknown[];
   transforms?: Record<string, unknown>;
+  encryption?: Record<string, unknown>;
 }
 
 /** What `loadTsApp` read: the readable inputs of both files and where they came from. */
@@ -125,7 +128,7 @@ export async function loadTsApp(
       throw new Error(
         `${shown(permissionsTs)} doesn't export \`permissions\`${"default" in permissionsModule ? " (it has an alpha.64-style default export)" : ""}: ` +
           "write `export const permissions = schema.definePermissions({ … })` with the new permissions DSL, " +
-          "or run `npx jazz-tools upgrade` to convert an alpha.65 app.",
+          "or convert an alpha.65 app with `npx jazz-tools@2.0.0-alpha.70 upgrade` (https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0).",
       );
     {
       if (permissionsFile)
@@ -153,18 +156,24 @@ export async function loadTsApp(
   }
 
   const app: ReadableAppFile = { $schema: APP_SCHEMA_URL, tables: readable.tables };
+  if (readable.encryption !== undefined) app.encryption = readable.encryption;
   const migrationsDir = join(dir, MIGRATIONS_DIR);
   if (existsSync(migrationsDir)) {
     const tooling = await migrationsTooling();
-    const { history, migrations } = await tooling.loadMigrationHistory({
-      migrationsDir,
-      currentTables: readable.tables as Parameters<
-        Awaited<ReturnType<typeof migrationsTooling>>["loadMigrationHistory"]
-      >[0]["currentTables"],
-      loadModule,
-    });
+    const { tables, history, migrations, systemPolicies, systemTablesVersion } =
+      await tooling.loadMigrationHistory({
+        migrationsDir,
+        currentTables: readable.tables as Parameters<
+          Awaited<ReturnType<typeof migrationsTooling>>["loadMigrationHistory"]
+        >[0]["currentTables"],
+        loadModule,
+      });
+    app.tables = tables;
     if (Object.keys(history).length > 0) app.history = history;
     if (migrations.length > 0) app.migrations = migrations;
+    // Left out at the first release's version, so its files stay byte for byte.
+    if (systemPolicies > 1) app.encryption = { ...app.encryption, systemPolicies };
+    if (systemTablesVersion > 1) app.systemTablesVersion = systemTablesVersion;
   }
   if (readable.transforms && Object.keys(readable.transforms).length > 0)
     app.transforms = readable.transforms;
@@ -176,7 +185,7 @@ export async function loadTsApp(
  * that name a JSON path (`tables.chats.update.new…`): found as the table key
  * and then the rule key after it.
  */
-export function locateRule(source: string, table: string, rule: string): number | undefined {
+function locateRule(source: string, table: string, rule: string): number | undefined {
   const tableMatch = new RegExp(`(^|[\\s{,])["']?${escape(table)}["']?\\s*:`, "m").exec(source);
   if (!tableMatch) return undefined;
   const from = tableMatch.index + tableMatch[0].length;
@@ -247,5 +256,3 @@ export async function withTsLocation(error: unknown, app: TsApp): Promise<Error>
   Object.assign(located, { code: (err as { code?: unknown }).code });
   return located;
 }
-
-export { PERMISSIONS_FILE };

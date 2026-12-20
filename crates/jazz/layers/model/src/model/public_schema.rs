@@ -3,10 +3,14 @@
 pub use crate::model::public_api::policy::{CmpOp, Operation, PolicyExpr, PolicyValue};
 pub use crate::model::public_api::session::{AuthMode, Session, WriteContext};
 pub use crate::model::public_api::types::{
-    ColumnDescriptor, ColumnMergeStrategy, ColumnName, ColumnType, HistoryRetention,
+    ColumnDescriptor, ColumnMergeStrategy, ColumnName, ColumnType, E2eeDeclarations,
+    EncryptedColumn, EncryptionEntry, EncryptionSettings, HistoryPolicy, HistoryRetention,
     LegacyEnumCase, OperationPolicy, OrderedRowDelta, QueryResult, QueryResultField, Row, RowDelta,
     RowDescriptor, Schema, SchemaBuilder, SchemaHash, TableName, TablePolicies, TableSchema,
     TableSchemaBuilder, Value, permissions, policy_expr,
+};
+pub use crate::model::public_api::types::{
+    DEFAULT_MERGE_FN, PlainType, TextMerge, check_supported_merge_fn, normalized_merge_fn,
 };
 pub use crate::model::transaction::{OpenTransactionId, TransactionId};
 /// Relation-backed policies (`PolicyExpr::ExistsRel`) use the query relation IR.
@@ -68,7 +72,10 @@ pub fn json_schema_failure(error: JsonSchemaError, path: &str) -> String {
 /// Refuse declared JSON Schemas using a feature not every Jazz runtime
 /// evaluates (see [`json_schema_support`]). Deployments run it; admitting a
 /// schema does not, so a store whose schema already uses one still opens.
-pub fn check_supported_json_schemas(column_type: &ColumnType, path: &str) -> Result<(), String> {
+pub(crate) fn check_supported_json_schemas(
+    column_type: &ColumnType,
+    path: &str,
+) -> Result<(), String> {
     match column_type {
         ColumnType::Json {
             schema: Some(schema),
@@ -91,7 +98,7 @@ pub fn check_supported_json_schemas(column_type: &ColumnType, path: &str) -> Res
 ///
 /// Instance validation stays at writes, but a bad declaration is a schema
 /// error even when a nullable column has no value or default yet.
-pub fn validate_json_schemas(column_type: &ColumnType, path: &str) -> Result<(), String> {
+pub(crate) fn validate_json_schemas(column_type: &ColumnType, path: &str) -> Result<(), String> {
     match column_type {
         ColumnType::Json {
             schema: Some(schema),

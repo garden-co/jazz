@@ -1,5 +1,8 @@
 import { EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS } from "./native-artifact-fingerprints.js";
-import { NativeArtifactMismatchError } from "./native-artifact-mismatch-error.js";
+import {
+  NativeArtifactMismatchError,
+  type NativeArtifactKind,
+} from "./native-artifact-mismatch-error.js";
 
 export {
   NATIVE_ARTIFACT_MISMATCH,
@@ -10,6 +13,12 @@ type NativeArtifactModule = {
   nativeArtifactFingerprint?: unknown;
 };
 
+const fingerprintKey = {
+  NAPI: "napi",
+  WASM: "wasm",
+  "plain WASM": "wasmPlain",
+} as const satisfies Record<NativeArtifactKind, keyof typeof EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS>;
+
 /**
  * Fail before a generated native artifact can expose a partial runtime API.
  *
@@ -18,10 +27,10 @@ type NativeArtifactModule = {
  */
 export function assertNativeArtifactCompatibility(
   artifact: NativeArtifactModule,
-  kind: "NAPI" | "WASM",
+  kind: NativeArtifactKind,
   requiredExports: readonly string[] = [],
 ): void {
-  const expected = EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS[kind.toLowerCase() as "napi" | "wasm"];
+  const expected = EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS[fingerprintKey[kind]];
   if (typeof artifact.nativeArtifactFingerprint !== "function") {
     throw new NativeArtifactMismatchError(
       `Jazz ${kind} artifact is stale or incompatible: missing nativeArtifactFingerprint (expected ${expected}). ` +

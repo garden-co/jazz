@@ -18,7 +18,10 @@ import {
   commandEnvironment,
   exactCiEnvironment,
   planFor,
+  runCommand,
   runPlan,
+  SHADOW_TALLY,
+  shadowChecks,
 } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -137,7 +140,15 @@ function assertCiSuiteUsesOnlySharedCorrectnessPartitions(model) {
         'test "${JAZZ_FFI_BINDINGS_RESULT}" = success\n' +
         'test "${CRATES_PACKAGE_RESULT}" = success\n' +
         'test "${KOTLIN_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_RESULT}" = success',
+        'test "${KOTLIN_ANDROID_RESULT}" = success\n' +
+        'test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success\n' +
+        '# The corpus jobs pass, or skip only on a detected "unchanged".\n' +
+        'for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do\n' +
+        '  if [ "${corpus}" = success ]; then continue; fi\n' +
+        '  if [ "${corpus}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${TEXT_MERGE_CHANGED}" = false ]; then continue; fi\n' +
+        '  echo "text merge corpus: ${corpus}" >&2\n' +
+        "  exit 1\n" +
+        "done",
     ],
     "the Rust aggregate may check partition statuses, but must not add a correctness command",
   );
@@ -296,6 +307,20 @@ test("CI-equivalent workspace check compiles every target class with the require
       : item,
   );
   assert.throws(() => assertFullWorkspaceCoverage(missingFeature), /required CI feature selection/);
+
+  // Test, bench and example targets are linted, not only compiled (#5590).
+  const warningsAllowed = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: item.args.filter((arg) => arg !== "-D" && arg !== "warnings") }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(warningsAllowed), /deny every Clippy warning/);
+  const checkOnly = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: ["check", ...item.args.slice(1)] }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(checkOnly), /omits the workspace target-class/);
 });
 
 test("CI-equivalent partitions cannot silently substitute their Rust or TypeScript runners", () => {
@@ -320,6 +345,78 @@ test("CI-equivalent partitions cannot silently substitute their Rust or TypeScri
     { JAZZ_REQUIRE_CI_TEST_COMMANDS: "1" },
     "a missing guard would permit inherited suite overrides",
   );
+});
+
+test("Rust partition runs the NAPI and wasm encryption tests", () => {
+  const rust = planFor({ partition: "rust-workspace" });
+  const napi = rust.find(({ label }) => label === "jazz-napi encryption tests");
+  assert.ok(napi);
+  assert.equal(napi.executable, "bash");
+  assert.match(
+    napi.args.join(" "),
+    /unset RUSTC_WRAPPER;.*cargo test -p jazz-napi --lib --features rn-test-bridge/,
+  );
+
+  const wasm = rust.find(({ label }) => label === "jazz-wasm encryption tests");
+  assert.ok(wasm);
+  assert.equal(wasm.executable, "bash");
+  assert.match(
+    wasm.args.join(" "),
+    /unset RUSTC_WRAPPER;.*dev\/ci\/wasm-pack-test.sh --node crates\/jazz-wasm/,
+  );
+});
+
+test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
+  const rust = planFor({ partition: "rust-workspace" });
+  const vectors = rust.find(({ label }) => label === "jazz-e2ee SLH-DSA vectors on wasm32");
+  assert.ok(vectors, "the partition must run the SLH-DSA vectors on wasm32");
+  assert.equal(vectors.executable, "bash");
+  assert.match(
+    vectors.args.join(" "),
+    /unset RUSTC_WRAPPER;.*dev\/ci\/wasm-cargo-test.sh -p jazz-e2ee --lib --test slh_dsa$/,
+  );
+  // The runner only runs #[wasm_bindgen_test] functions: each vector must
+  // carry it on wasm32, or the command above passes without running it.
+  for (const file of [
+    "crates/jazz-e2ee/src/primitives/slh_dsa.rs",
+    "crates/jazz-e2ee/tests/slh_dsa.rs",
+  ]) {
+    const source = fs.readFileSync(path.join(root, file), "utf8");
+    const tests = source.match(/#\[cfg_attr\(not\(target_arch = "wasm32"\), test\)\]/g) ?? [];
+    const wasm =
+      source.match(
+        /#\[cfg_attr\(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test\)\]/g,
+      ) ?? [];
+    assert.ok(tests.length > 0, `${file} has SLH-DSA vectors`);
+    assert.equal(wasm.length, tests.length, `every vector in ${file} runs on wasm32`);
+    assert.doesNotMatch(source, /^\s*#\[test\]/m, `${file} has no native-only test`);
+  }
+});
+
+test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
+  const rust = planFor({ partition: "rust-workspace" });
+  for (const [label, target] of [
+    ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
+    ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],
+  ]) {
+    const vectors = rust.find((item) => item.label === label);
+    assert.ok(vectors, `the partition must run ${label}`);
+    assert.equal(vectors.executable, "bash");
+    assert.match(
+      vectors.args.join(" "),
+      new RegExp(`unset RUSTC_WRAPPER;.*dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test ${target}$`),
+    );
+    // The runner only runs #[wasm_bindgen_test] functions.
+    const source = fs.readFileSync(path.join(root, `crates/jazz-e2ee/tests/${target}.rs`), "utf8");
+    const tests = source.match(/#\[cfg_attr\(not\(target_arch = "wasm32"\), test\)\]/g) ?? [];
+    const wasm =
+      source.match(
+        /#\[cfg_attr\(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test\)\]/g,
+      ) ?? [];
+    assert.ok(tests.length > 0, `${target} has vectors`);
+    assert.equal(wasm.length, tests.length, `every test in ${target} runs on wasm32`);
+    assert.doesNotMatch(source, /^\s*#\[test\]/m, `${target} has no native-only test`);
+  }
 });
 
 test("the shared TypeScript runner rejects inherited suite overrides under the CI guard", () => {
@@ -584,5 +681,39 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
   await assert.rejects(
     runPlan(lint, executeValidator),
     /unresolved question lacks a GitHub issue link/,
+  );
+});
+
+test("the workspace Rust tests check read workers against the store thread", () => {
+  const rust = planFor({ partition: "rust-workspace" }).find(
+    ({ label }) => label === "workspace Rust tests",
+  );
+  assert.ok(rust);
+  // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
+  assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS_SHADOW: "1",
+    JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+  });
+  assert.equal(rust.shadowTally, SHADOW_TALLY);
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  assert.equal(shadowChecks(tally), 0, "no tally yet");
+  fs.writeFileSync(tally, "3\n12\n");
+  assert.equal(shadowChecks(tally), 15);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+});
+
+test("a shadow-mode run that checked nothing fails the gate", async () => {
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  const writes = (count) => ({
+    label: "shadow run",
+    executable: "sh",
+    args: ["-c", count === null ? "true" : `echo ${count} >> "$JAZZ_READ_WORKERS_SHADOW_TALLY"`],
+    env: { JAZZ_READ_WORKERS_SHADOW_TALLY: tally },
+    shadowTally: tally,
+  });
+  await runCommand(writes(4), { PATH: process.env.PATH });
+  await assert.rejects(
+    runCommand(writes(null), { PATH: process.env.PATH }),
+    /checked no pooled answers/,
   );
 });

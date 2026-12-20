@@ -2,8 +2,21 @@ export type { JazzClient } from "../web/create-jazz-client.js";
 export type { QueryBuilder, QueryOptions } from "../runtime/db.js";
 export { getSubscriptionStore } from "../subscription-store-internal.js";
 export type { CacheEntryHandle, UseAllState } from "../subscription-store-internal.js";
+export {
+  unreadableRows,
+  type UnreadableCode,
+  type UnreadableRow,
+} from "../encryption/unreadable.js";
+export {
+  KeyDeliveryPendingError,
+  type PendingKeyDelivery,
+} from "../encryption/key-delivery-pending.js";
 
 export * from "../accounts/exports.js";
+export {
+  EncryptionNeedsLocalFirstError,
+  type EncryptionNeedsLocalFirstReason,
+} from "../runtime/encryption-needs-local-first.js";
 
 export { accountRegistryUrl } from "../accounts/context.js";
 
@@ -19,12 +32,3 @@ export type {
   JazzSessionOperation,
   JazzUser,
 } from "../session/jazz-session.js";
-
-// Removed in alpha.61: stubs that throw, naming the replacement (one release).
-export {
-  AccountManager,
-  BrowserAuthSecretStore,
-  createAccountManager,
-  createJazzApp,
-  exportLocalFirstSecret,
-} from "../removed-api.js";

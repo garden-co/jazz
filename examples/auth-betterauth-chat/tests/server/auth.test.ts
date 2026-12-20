@@ -62,6 +62,7 @@ it("signs up, signs in to Jazz through the backend with the Better Auth cookie, 
     try {
       await globalThis.__authBetterAuthChatJazz?.then((jazz) => jazz.close());
     } finally {
+      globalThis.__authBetterAuthChatJazzClient = undefined;
       globalThis.__authBetterAuthChatJazz = undefined;
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];

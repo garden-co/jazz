@@ -122,7 +122,7 @@ fn canonical_policy_branch_key_for_schema(
 }
 
 #[doc(hidden)]
-pub fn canonical_aggregate_key(aggregate: &Aggregate) -> Vec<u8> {
+fn canonical_aggregate_key(aggregate: &Aggregate) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.push(match aggregate.function {
         AggregateFunction::Count => b'c',
@@ -380,6 +380,10 @@ fn canonical_operand_key(operand: &Operand) -> Vec<u8> {
             bytes.push(b'l');
             put_value(&mut bytes, value);
         }
+        Operand::TableIdentity(table) => {
+            bytes.push(b't');
+            put_str(&mut bytes, table);
+        }
     }
     bytes
 }
@@ -455,6 +459,10 @@ fn canonical_query_bytes_for_schema(
         put_keys(&mut bytes, &aggregate.aggregates, canonical_aggregate_key);
         put_opt_str(&mut bytes, aggregate.group_by.as_deref());
     }
+    if let Some(cursor) = &query.after {
+        bytes.push(b'C');
+        put_named_values(&mut bytes, cursor)?;
+    }
     if query.limit.is_some() || query.offset != 0 {
         bytes.push(b'p');
         match query.limit {
@@ -506,7 +514,7 @@ fn canonical_relation_query_key(
                 out.push(b'{');
                 put_len(out, values.len());
                 let mut entries = values.iter().collect::<Vec<_>>();
-                entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                entries.sort_unstable_by_key(|(left, _)| *left);
                 for (key, value) in entries {
                     put_str(out, key);
                     write(value, out);
@@ -525,13 +533,18 @@ fn canonical_binding_bytes(
 ) -> Result<Vec<u8>, QueryError> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"jazz-binding-v0");
-    put_len(&mut bytes, values.len());
-    for (name, value) in values {
-        put_str(&mut bytes, name);
-        validate_binding_value(value)?;
-        put_value(&mut bytes, value);
-    }
+    put_named_values(&mut bytes, values)?;
     Ok(bytes)
+}
+
+fn put_named_values(bytes: &mut Vec<u8>, values: &BTreeMap<String, Value>) -> Result<(), QueryError> {
+    put_len(bytes, values.len());
+    for (name, value) in values {
+        put_str(bytes, name);
+        validate_binding_value(value)?;
+        put_value(bytes, value);
+    }
+    Ok(())
 }
 
 /// Binding identities encode with the same tags as query literals, but only
@@ -913,4 +926,46 @@ fn put_opt_str(bytes: &mut Vec<u8>, value: Option<&str>) {
 
 fn put_len(bytes: &mut Vec<u8>, len: usize) {
     bytes.extend_from_slice(&(len as u64).to_be_bytes());
+}
+
+#[cfg(test)]
+mod canonical_request_tests {
+    use super::*;
+
+    /// A lowered policy's table identity keys apart from every other operand
+    /// that names the same text. White-box because no request can carry the
+    /// operand (the query compiler refuses it), so no public read reaches
+    /// its key; the key still decides shape identity should one ever do so.
+    #[test]
+    fn a_table_identity_operand_has_its_own_canonical_key() {
+        let identity = canonical_operand_key(&Operand::TableIdentity("projects".to_owned()));
+        let mut expected = vec![b't'];
+        expected.extend_from_slice(&8u64.to_be_bytes());
+        expected.extend_from_slice(b"projects");
+        assert_eq!(identity, expected);
+        for other in [
+            Operand::Column("projects".to_owned()),
+            Operand::Param("projects".to_owned()),
+            Operand::Claim("projects".to_owned()),
+            Operand::Literal(Value::String("projects".to_owned())),
+        ] {
+            assert_ne!(canonical_operand_key(&other), identity, "{other:?}");
+        }
+    }
+
+    /// Postcard appends `TableIdentity` as variant index 4 of `Operand`,
+    /// after `Literal`; the earlier variants keep their indexes
+    /// (`dev/ADDRESS_POLICY_NODES_COMPATIBILITY.md` §2).
+    #[test]
+    fn operand_postcard_variant_indexes_are_pinned() {
+        let index = |operand: &Operand| postcard::to_allocvec(operand).unwrap()[0];
+        assert_eq!(index(&Operand::Column("p".to_owned())), 0);
+        assert_eq!(index(&Operand::Param("p".to_owned())), 1);
+        assert_eq!(index(&Operand::Claim("p".to_owned())), 2);
+        assert_eq!(index(&Operand::Literal(Value::String("p".to_owned()))), 3);
+        assert_eq!(
+            postcard::to_allocvec(&Operand::TableIdentity("projects".to_owned())).unwrap(),
+            [&[4u8, 8][..], b"projects"].concat()
+        );
+    }
 }

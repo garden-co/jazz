@@ -6,9 +6,9 @@
 //! timestamped too far ahead of its clock.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 
@@ -148,10 +148,10 @@ fn text(s: &str) -> Value {
 /// A user whose `claims.sub` is `sub`, as `db` knows them.
 fn user(db: &Db, n: u8, sub: &str) -> AuthorSubject {
     let author = AuthorSubject::for_test_bytes([0x60 + n; 16]);
-    db.set_identity_claims(
+    jazz::db::block_on(db.set_identity_claims(
         author,
         BTreeMap::from([(jazz::query::provider_claim_key("sub"), text(sub))]),
-    );
+    ));
     author
 }
 
@@ -198,8 +198,7 @@ fn with_check_compares_the_new_row_with_the_old_one() {
         BTreeMap::from([("is_public".to_owned(), Value::Bool(true))]),
         as_session(alice),
     ))
-    .err()
-    .expect("visibility may not change");
+    .expect_err("visibility may not change");
     assert!(error.message.contains("WITH CHECK"), "{}", error.message);
 }
 
@@ -238,8 +237,7 @@ fn with_check_compares_with_the_row_as_the_transaction_left_it() {
         BTreeMap::from([("is_public".to_owned(), Value::Bool(true))]),
         as_session(alice),
     ))
-    .err()
-    .expect("visibility may not change, staged or not");
+    .expect_err("visibility may not change, staged or not");
     assert!(error.message.contains("WITH CHECK"), "{}", error.message);
     block_on(db.commit_mergeable_handle(open)).expect("the allowed writes commit");
     assert_eq!(cell(&db, "chats", "name"), text("launch"));
@@ -262,8 +260,7 @@ fn an_operation_without_a_policy_denies_session_writes() {
             ..Default::default()
         },
     ))
-    .err()
-    .expect("no insert policy");
+    .expect_err("no insert policy");
     assert!(insert.is_authorization_denied(), "{}", insert.message);
     let update = block_on(db.update(
         "drafts",
@@ -271,8 +268,7 @@ fn an_operation_without_a_policy_denies_session_writes() {
         BTreeMap::from([("body".to_owned(), text("edited"))]),
         as_session(alice),
     ))
-    .err()
-    .expect("no update policy");
+    .expect_err("no update policy");
     assert!(update.is_authorization_denied(), "{}", update.message);
     let delete = block_on(db.delete(
         "drafts",
@@ -282,8 +278,7 @@ fn an_operation_without_a_policy_denies_session_writes() {
             ..Default::default()
         },
     ))
-    .err()
-    .expect("no delete policy");
+    .expect_err("no delete policy");
     assert!(delete.is_authorization_denied(), "{}", delete.message);
     assert_eq!(cell(&db, "drafts", "body"), text("first"));
 
@@ -314,8 +309,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
             ..Default::default()
         },
     ))
-    .err()
-    .expect("anonymous insert");
+    .expect_err("anonymous insert");
     assert!(insert.is_authorization_denied(), "{}", insert.message);
     let update = block_on(db.update(
         "board",
@@ -323,8 +317,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
         BTreeMap::from([("body".to_owned(), text("edited"))]),
         as_session(anonymous),
     ))
-    .err()
-    .expect("anonymous update");
+    .expect_err("anonymous update");
     assert!(update.is_authorization_denied(), "{}", update.message);
     let delete = block_on(db.delete(
         "board",
@@ -334,8 +327,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
             ..Default::default()
         },
     ))
-    .err()
-    .expect("anonymous delete");
+    .expect_err("anonymous delete");
     assert!(delete.is_authorization_denied(), "{}", delete.message);
     assert_eq!(cell(&db, "board", "body"), text("first"));
 
@@ -373,8 +365,7 @@ fn a_session_write_timestamped_too_far_ahead_is_rejected() {
         BTreeMap::from([("body".to_owned(), text("future"))]),
         at(ahead),
     ))
-    .err()
-    .expect("too far ahead");
+    .expect_err("too far ahead");
     assert_eq!(
         refused.reason,
         Some(jazz::db::Reason::ClientClockTooFarAhead),
@@ -511,8 +502,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
     pump();
     let refusal =
         block_on(backend.wait_for_transaction(update.mergeable_tx_id(), DurabilityTier::Global))
-            .err()
-            .expect("the authority refuses the update, and its wait says so");
+            .expect_err("the authority refuses the update, and its wait says so");
     assert!(
         format!("{refusal:?}").contains("read policy denied UPDATE"),
         "{refusal:?}"
@@ -532,8 +522,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
     .expect("the replica stages the session upsert");
     pump();
     block_on(backend.wait_for_transaction(upsert.mergeable_tx_id(), DurabilityTier::Global))
-        .err()
-        .expect("the authority refuses the upsert, and its wait says so");
+        .expect_err("the authority refuses the upsert, and its wait says so");
     assert_eq!(cell(&server, "notes", "data"), text("alice"));
     assert_eq!(cell(&backend, "notes", "data"), text("alice"));
 }
@@ -582,8 +571,7 @@ fn a_replica_leaves_a_row_local_read_for_write_to_the_authority() {
     pump();
     let refusal =
         block_on(backend.wait_for_transaction(update.mergeable_tx_id(), DurabilityTier::Global))
-            .err()
-            .expect("the authority refuses the update, and its wait says so");
+            .expect_err("the authority refuses the update, and its wait says so");
     assert!(refusal.is_authorization_denied(), "{refusal:?}");
     assert!(
         format!("{refusal:?}").contains("read policy denied UPDATE"),
@@ -683,8 +671,7 @@ fn a_write_to_a_hidden_row_reads_as_one_to_a_missing_row() {
             BTreeMap::from([("data".to_owned(), text("bob"))]),
             as_session(bob),
         ))
-        .err()
-        .expect("bob may not read notes")
+        .expect_err("bob may not read notes")
     };
     let (hidden, missing) = (update(id(4, 1)), update(id(4, 9)));
     assert!(hidden.is_authorization_denied(), "{}", hidden.message);
@@ -700,8 +687,7 @@ fn a_write_to_a_hidden_row_reads_as_one_to_a_missing_row() {
                 ..Default::default()
             },
         ))
-        .err()
-        .expect("notes declares no delete policy")
+        .expect_err("notes declares no delete policy")
     };
     let (hidden, missing) = (delete(id(4, 1)), delete(id(4, 9)));
     assert!(hidden.is_authorization_denied(), "{}", hidden.message);

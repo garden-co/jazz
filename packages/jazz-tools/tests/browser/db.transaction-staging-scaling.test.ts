@@ -1,8 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import { commands } from "vitest/browser";
+import type { Db } from "../../src/runtime/db.js";
 import { loadWasmModule } from "../../src/runtime/wasm-loader.js";
+import { wasmVariantFor } from "../../src/runtime/wasm-variant.js";
 import { createBrowserTestDb } from "./account-fixtures.js";
 import { app } from "./apps/todos-title-done/jazz.generated.js";
+
+/**
+ * The WASM build `db` runs on: an app declaring no encryption loads the plain
+ * build, whose WasmDb is another class than the full build's, so a spy on the
+ * full build's prototype would never see its calls.
+ */
+function wasmModuleOf(db: Db) {
+  const config = db.getConfig();
+  return loadWasmModule(config.runtimeSources, wasmVariantFor(config));
+}
 
 describe("exact local transaction write merging", () => {
   it("keeps large content through a transactional update and a caught staging failure", async () => {
@@ -32,7 +44,7 @@ describe("exact local transaction write merging", () => {
         done: true,
       });
       const tx = db.beginTransaction();
-      const { WasmDb } = await loadWasmModule();
+      const { WasmDb } = await wasmModuleOf(db);
       const exact = vi.spyOn(WasmDb.prototype, "updateInTransaction");
       exact.mockImplementationOnce(() => {
         throw new Error("synthetic staging failure");
@@ -66,7 +78,7 @@ describe("exact local transaction write merging", () => {
       const inserted = db.insert(app.todos, { title: "original", done: false });
       await inserted.wait({ tier: "local" });
       const tx = db.beginTransaction();
-      const { WasmDb } = await loadWasmModule();
+      const { WasmDb } = await wasmModuleOf(db);
       const exact = vi.spyOn(WasmDb.prototype, "localCurrentRow");
       const nativeUpdate = vi.spyOn(WasmDb.prototype, "updateInTransaction");
       nativeUpdate.mockImplementationOnce(() => {
@@ -114,7 +126,7 @@ describe("exact local transaction write merging", () => {
         const rows = await db.all(app.todos);
         const readMs = performance.now() - readStart;
         const updates = rows.slice(0, Math.floor(count * 0.9));
-        const { WasmDb } = await loadWasmModule();
+        const { WasmDb } = await wasmModuleOf(db);
         const all = vi.spyOn(WasmDb.prototype, "all");
         const exact = vi.spyOn(WasmDb.prototype, "localCurrentRow");
         const tx = db.beginTransaction();

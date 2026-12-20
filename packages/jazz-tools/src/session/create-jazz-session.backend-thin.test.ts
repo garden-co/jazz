@@ -1,3 +1,4 @@
+import { clientRegistryUrl } from "../accounts/account-manager-core.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -34,6 +35,13 @@ afterEach(async () => {
 function authenticate(request: Request) {
   const userId = request.headers.get("x-test-user");
   return userId ? { userId, expiresAt: Math.floor(Date.now() / 1000) + 3600 } : null;
+}
+
+/** The backend's own database: a client of `jazz`, closed before it. */
+async function backendDb(jazz: Jazz) {
+  const client = await jazz.createClient();
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client.db;
 }
 
 async function serve(jazz: Jazz, port = 0): Promise<string> {
@@ -317,9 +325,9 @@ describe("browser session against the app's backend", () => {
     const row = await after.db
       .insert(app.todos, { title: "after", owner: after.session!.user! })
       .wait({ tier: "global" });
-    expect((await second.db.all(app.todos.where({ id: row.id }))).map((t) => t.title)).toEqual([
-      "after",
-    ]);
+    expect(
+      (await (await backendDb(second)).all(app.todos.where({ id: row.id }))).map((t) => t.title),
+    ).toEqual(["after"]);
     // Its sockets close before the server does.
     await session.close();
   }, 60_000);
@@ -403,10 +411,9 @@ describe("browser session against the app's backend", () => {
     await client.db.insert(app.todos, { title: "after", owner }).wait({ tier: "global" });
     stop();
     expect(seen.filter((link) => (link as { state: string }).state !== "connected")).toEqual([]);
-    expect((await jazz.db.all(app.todos)).map((todo) => todo.title).sort()).toEqual([
-      "after",
-      "before",
-    ]);
+    expect((await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title).sort()).toEqual(
+      ["after", "before"],
+    );
     await session.close();
   }, 60_000);
 
@@ -456,9 +463,9 @@ describe("browser session against the app's backend", () => {
     const row = await pending.wait({ tier: "global" });
     expect(session.getSnapshot().client).toBe(client);
     expect(client.db.getSyncStatus().link).toEqual({ state: "connected" });
-    expect((await jazz.db.all(app.todos.where({ id: row.id }))).map((t) => t.title)).toEqual([
-      "while expired",
-    ]);
+    expect(
+      (await (await backendDb(jazz)).all(app.todos.where({ id: row.id }))).map((t) => t.title),
+    ).toEqual(["while expired"]);
     await session.close();
   }, 60_000);
 
@@ -533,7 +540,9 @@ describe("browser session against the app's backend", () => {
       .poll(() => client.db.getSyncStatus().link, { timeout: 15_000 })
       .toEqual({ state: "connected" });
     expect(
-      (await jazz.db.all(app.todos)).filter((todo) => todo.title === "as it expired"),
+      (await (await backendDb(jazz)).all(app.todos)).filter(
+        (todo) => todo.title === "as it expired",
+      ),
     ).toHaveLength(1);
     await session.close();
   }, 60_000);
@@ -891,7 +900,9 @@ describe("browser session against the app's backend", () => {
             : /dropped 1 write\(s\) the server refused/,
         ),
       );
-      expect((await jazz.db.all(app.todos)).map((todo) => todo.title)).toEqual(["before"]);
+      expect((await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title)).toEqual([
+        "before",
+      ]);
     }, 60_000);
 
   // #5261: `revokeUser` ended only sessions already admitted. A socket
@@ -955,7 +966,9 @@ describe("browser session against the app's backend", () => {
     await expect
       .poll(() => session.getSnapshot().status, { timeout: 15_000, interval: 50 })
       .toBe("signed-out");
-    expect((await jazz.db.all(app.todos)).map((todo) => todo.title)).toEqual(["before"]);
+    expect((await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title)).toEqual([
+      "before",
+    ]);
   }, 60_000);
 
   // Another user signs in on a tab whose user was revoked and that holds a
@@ -1014,7 +1027,9 @@ describe("browser session against the app's backend", () => {
     expect(warned.mock.calls.map((call) => String(call[0]))).toContainEqual(
       expect.stringMatching(/dropped 1 write\(s\) the server refused/),
     );
-    expect((await jazz.db.all(app.todos)).map((todo) => todo.title)).toEqual(["before"]);
+    expect((await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title)).toEqual([
+      "before",
+    ]);
   }, 60_000);
 
   // Node, Deno, a CLI: no cookie carries the backend's session on the sync
@@ -1036,8 +1051,13 @@ describe("browser session against the app's backend", () => {
     await expect(session.loginWithBackend()).rejects.toThrow(refusal);
     // The sign-in made no request. (The session's own "who is signed in"
     // check goes through the app's fetch too, so it isn't counted here.)
-    const signIns = () => requests.filter((url) => !url.includes("backend-user"));
+    // Nor is the startup lookup of the app's id to found device accounts under.
+    const founding = `${clientRegistryUrl({ serverUrl: "http://127.0.0.1:9/jazz" })}/founding`;
+    const signIns = () =>
+      requests.filter((url) => !url.includes("backend-user") && url !== founding);
     expect(signIns()).toEqual([]);
+    // Only the startup lookup: the refused sign-in asked nothing first.
+    expect(requests.filter((url) => url === founding)).toHaveLength(1);
     expect(session.getSnapshot().status).not.toBe("ready");
 
     // A guest can't sign up through the backend here either.

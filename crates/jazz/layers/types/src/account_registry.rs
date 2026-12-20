@@ -7,7 +7,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Exact authenticated provider identity; spelling is never normalized.
@@ -58,12 +57,6 @@ pub fn device_account_id(app: Uuid, subject: &str) -> AccountId {
     let mut name = b"jazz-account-founder-v1\0".to_vec();
     name.extend_from_slice(subject.as_bytes());
     AccountId(Uuid::new_v5(&app, &name))
-}
-
-/// Deprecated alias of [`device_account_id`].
-#[deprecated(note = "renamed to device_account_id")]
-pub fn local_first_account_id(app: Uuid, subject: &str) -> AccountId {
-    device_account_id(app, subject)
 }
 
 /// Permanent assignment with independently revocable admission.
@@ -194,26 +187,29 @@ pub trait AccountState {
     /// Storage failures, and the registry's own refusals.
     type Error: From<AccountError>;
     /// The principal's assignment.
-    fn assignment(&mut self, principal: &Principal) -> Result<Option<Assignment>, Self::Error>;
+    async fn assignment(
+        &mut self,
+        principal: &Principal,
+    ) -> Result<Option<Assignment>, Self::Error>;
     /// Whether any principal is assigned to `account`.
-    fn account_assigned(&mut self, account: AccountId) -> Result<bool, Self::Error>;
+    async fn account_assigned(&mut self, account: AccountId) -> Result<bool, Self::Error>;
     /// The approval with `nonce`.
-    fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, Self::Error>;
+    async fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, Self::Error>;
     /// Set the principal's assignment.
-    fn put_assignment(
+    async fn put_assignment(
         &mut self,
         principal: &Principal,
         assignment: &Assignment,
     ) -> Result<(), Self::Error>;
     /// Set the approval with `nonce`.
-    fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), Self::Error>;
+    async fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), Self::Error>;
     /// Forget approvals that expired at or before `now` without being
     /// accepted; accepting one afterwards finds no intent.
-    fn prune_links(&mut self, now: u64) -> Result<(), Self::Error>;
+    async fn prune_links(&mut self, now: u64) -> Result<(), Self::Error>;
 }
 
 /// Apply one authenticated command to `state`.
-pub fn apply<S: AccountState>(
+pub async fn apply<S: AccountState>(
     state: &mut S,
     command: &AccountCommand,
 ) -> Result<AccountCommandResult, S::Error> {
@@ -224,17 +220,23 @@ pub fn apply<S: AccountState>(
                 return Err(AccountError::InvalidPrincipal.into());
             }
             let account = device_account_id(*app, &principal.subject);
-            if let Some(existing) = state.assignment(principal)? {
+            if let Some(existing) = state.assignment(principal).await? {
                 if existing.account != account {
                     return Err(AccountError::AlreadyAssigned.into());
                 }
-                return login(state, principal).map(AccountCommandResult::Assignment);
+                return login(state, principal)
+                    .await
+                    .map(AccountCommandResult::Assignment);
             }
-            register_inner(state, principal, account).map(AccountCommandResult::Assignment)
+            register_inner(state, principal, account)
+                .await
+                .map(AccountCommandResult::Assignment)
         }
         AccountCommand::Register { principal, account } => {
             principal.validate(false)?;
-            register_inner(state, principal, *account).map(AccountCommandResult::Assignment)
+            register_inner(state, principal, *account)
+                .await
+                .map(AccountCommandResult::Assignment)
         }
         AccountCommand::RequestLink {
             approver,
@@ -243,28 +245,31 @@ pub fn apply<S: AccountState>(
             now,
             expires_at,
         } => {
-            request_link(state, approver, candidate, *nonce, *now, *expires_at)?;
+            request_link(state, approver, candidate, *nonce, *now, *expires_at).await?;
             Ok(AccountCommandResult::Recorded)
         }
         AccountCommand::AcceptLink {
             candidate,
             nonce,
             now,
-        } => accept_link(state, candidate, *nonce, *now).map(AccountCommandResult::Assignment),
+        } => accept_link(state, candidate, *nonce, *now)
+            .await
+            .map(AccountCommandResult::Assignment),
         AccountCommand::Revoke { approver, target } => {
-            revoke(state, approver, target)?;
+            revoke(state, approver, target).await?;
             Ok(AccountCommandResult::Recorded)
         }
     }
 }
 
 /// Resolve an admitted identity without enrolling it.
-pub fn login<S: AccountState>(
+pub async fn login<S: AccountState>(
     state: &mut S,
     principal: &Principal,
 ) -> Result<Assignment, S::Error> {
     let assignment = state
-        .assignment(principal)?
+        .assignment(principal)
+        .await?
         .ok_or(AccountError::NotAssigned)?;
     if !assignment.active {
         return Err(AccountError::NotAuthorized.into());
@@ -272,7 +277,7 @@ pub fn login<S: AccountState>(
     Ok(assignment)
 }
 
-fn register_inner<S: AccountState>(
+async fn register_inner<S: AccountState>(
     state: &mut S,
     principal: &Principal,
     account: AccountId,
@@ -280,10 +285,10 @@ fn register_inner<S: AccountState>(
     if account.is_system() {
         return Err(AccountError::ReservedAccount.into());
     }
-    if state.assignment(principal)?.is_some() {
+    if state.assignment(principal).await?.is_some() {
         return Err(AccountError::AlreadyAssigned.into());
     }
-    if state.account_assigned(account)? {
+    if state.account_assigned(account).await? {
         return Err(AccountError::IdentifierCollision.into());
     }
     let assignment = Assignment {
@@ -292,12 +297,12 @@ fn register_inner<S: AccountState>(
         manage_identities: true,
         generation: 0,
     };
-    state.put_assignment(principal, &assignment)?;
+    state.put_assignment(principal, &assignment).await?;
     Ok(assignment)
 }
 
 /// Record a targeted approval. The authority generates nonce and expiry.
-fn request_link<S: AccountState>(
+async fn request_link<S: AccountState>(
     state: &mut S,
     approver: &Principal,
     candidate: &Principal,
@@ -308,59 +313,64 @@ fn request_link<S: AccountState>(
     candidate.validate(false)?;
     // A used nonce is refused before anything else is decided, so a replayed
     // intent never reads as a link that merely already exists.
-    if state.link(nonce)?.is_some() {
+    if state.link(nonce).await?.is_some() {
         return Err(AccountError::IdentifierCollision.into());
     }
-    let assignment = login(state, approver)?;
+    let assignment = login(state, approver).await?;
     if !assignment.manage_identities {
         return Err(AccountError::NotAuthorized.into());
     }
     if expires_at <= now {
         return Err(AccountError::Expired.into());
     }
-    if state.assignment(candidate)?.is_some() {
+    if state.assignment(candidate).await?.is_some() {
         return Err(AccountError::AlreadyAssigned.into());
     }
-    state.prune_links(now)?;
-    state.put_link(
-        nonce,
-        &LinkIntent {
-            account: assignment.account,
-            approver: approver.clone(),
-            approver_generation: assignment.generation,
-            candidate: candidate.clone(),
-            expires_at,
-            completed: false,
-        },
-    )
+    state.prune_links(now).await?;
+    state
+        .put_link(
+            nonce,
+            &LinkIntent {
+                account: assignment.account,
+                approver: approver.clone(),
+                approver_generation: assignment.generation,
+                candidate: candidate.clone(),
+                expires_at,
+                completed: false,
+            },
+        )
+        .await
 }
 
 /// Accept as exactly the candidate principal and atomically reserve its
 /// assignment. Repeats never reactivate a revoked assignment.
-fn accept_link<S: AccountState>(
+async fn accept_link<S: AccountState>(
     state: &mut S,
     candidate: &Principal,
     nonce: Uuid,
     now: u64,
 ) -> Result<Assignment, S::Error> {
-    let mut intent = state.link(nonce)?.ok_or(AccountError::InvalidIntent)?;
+    let mut intent = state
+        .link(nonce)
+        .await?
+        .ok_or(AccountError::InvalidIntent)?;
     if &intent.candidate != candidate {
         return Err(AccountError::InvalidIntent.into());
     }
     if intent.completed {
-        return login(state, candidate);
+        return login(state, candidate).await;
     }
     if now >= intent.expires_at {
         return Err(AccountError::Expired.into());
     }
-    let approver = login(state, &intent.approver)?;
+    let approver = login(state, &intent.approver).await?;
     if !approver.manage_identities
         || approver.account != intent.account
         || approver.generation != intent.approver_generation
     {
         return Err(AccountError::NotAuthorized.into());
     }
-    if state.assignment(candidate)?.is_some() {
+    if state.assignment(candidate).await?.is_some() {
         return Err(AccountError::AlreadyAssigned.into());
     }
     let assignment = Assignment {
@@ -369,20 +379,23 @@ fn accept_link<S: AccountState>(
         manage_identities: true,
         generation: 0,
     };
-    state.put_assignment(candidate, &assignment)?;
+    state.put_assignment(candidate, &assignment).await?;
     intent.completed = true;
-    state.put_link(nonce, &intent)?;
+    state.put_link(nonce, &intent).await?;
     Ok(assignment)
 }
 
 /// Revoke admission while retaining the permanent assignment.
-fn revoke<S: AccountState>(
+async fn revoke<S: AccountState>(
     state: &mut S,
     approver: &Principal,
     target: &Principal,
 ) -> Result<(), S::Error> {
-    let approval = login(state, approver)?;
-    let mut target_binding = state.assignment(target)?.ok_or(AccountError::NotAssigned)?;
+    let approval = login(state, approver).await?;
+    let mut target_binding = state
+        .assignment(target)
+        .await?
+        .ok_or(AccountError::NotAssigned)?;
     if !approval.manage_identities || approval.account != target_binding.account {
         return Err(AccountError::NotAuthorized.into());
     }
@@ -392,108 +405,123 @@ fn revoke<S: AccountState>(
             .generation
             .checked_add(1)
             .expect("admission generation exhausted");
-        state.put_assignment(target, &target_binding)?;
+        state.put_assignment(target, &target_binding).await?;
     }
     Ok(())
 }
 
-/// The registry state in memory, for tests and simulations.
-#[derive(Clone, Debug, Default)]
-pub struct AccountRegistry {
-    assignments: BTreeMap<Principal, Assignment>,
-    intents: BTreeMap<Uuid, LinkIntent>,
-}
+#[cfg(test)]
+mod memory {
+    use super::*;
+    use std::collections::BTreeMap;
 
-impl AccountState for AccountRegistry {
-    type Error = AccountError;
-
-    fn assignment(&mut self, principal: &Principal) -> Result<Option<Assignment>, AccountError> {
-        Ok(self.assignments.get(principal).cloned())
+    /// The registry state in memory, for tests and simulations.
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct AccountRegistry {
+        assignments: BTreeMap<Principal, Assignment>,
+        intents: BTreeMap<Uuid, LinkIntent>,
     }
 
-    fn account_assigned(&mut self, account: AccountId) -> Result<bool, AccountError> {
-        Ok(self
-            .assignments
-            .values()
-            .any(|binding| binding.account == account))
+    impl AccountState for AccountRegistry {
+        type Error = AccountError;
+
+        async fn assignment(
+            &mut self,
+            principal: &Principal,
+        ) -> Result<Option<Assignment>, AccountError> {
+            Ok(self.assignments.get(principal).cloned())
+        }
+
+        async fn account_assigned(&mut self, account: AccountId) -> Result<bool, AccountError> {
+            Ok(self
+                .assignments
+                .values()
+                .any(|binding| binding.account == account))
+        }
+
+        async fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, AccountError> {
+            Ok(self.intents.get(&nonce).cloned())
+        }
+
+        async fn put_assignment(
+            &mut self,
+            principal: &Principal,
+            assignment: &Assignment,
+        ) -> Result<(), AccountError> {
+            self.assignments
+                .insert(principal.clone(), assignment.clone());
+            Ok(())
+        }
+
+        async fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), AccountError> {
+            self.intents.insert(nonce, link.clone());
+            Ok(())
+        }
+
+        async fn prune_links(&mut self, now: u64) -> Result<(), AccountError> {
+            self.intents
+                .retain(|_, link| link.completed || link.expires_at > now);
+            Ok(())
+        }
     }
 
-    fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, AccountError> {
-        Ok(self.intents.get(&nonce).cloned())
-    }
+    impl AccountRegistry {
+        /// Apply one ordered authenticated command.
+        pub(super) fn apply(
+            &mut self,
+            command: &AccountCommand,
+        ) -> Result<AccountCommandResult, AccountError> {
+            crate::local_executor::block_on(apply(self, command))
+        }
 
-    fn put_assignment(
-        &mut self,
-        principal: &Principal,
-        assignment: &Assignment,
-    ) -> Result<(), AccountError> {
-        self.assignments
-            .insert(principal.clone(), assignment.clone());
-        Ok(())
-    }
+        /// Resolve an admitted identity without enrolling it.
+        pub(super) fn login(&mut self, principal: &Principal) -> Result<Assignment, AccountError> {
+            crate::local_executor::block_on(login(self, principal))
+        }
 
-    fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), AccountError> {
-        self.intents.insert(nonce, link.clone());
-        Ok(())
-    }
+        /// Explicitly register a fresh principal and account.
+        /// Account IDs are generated by the authority, not accepted from a client.
+        pub(super) fn register(
+            &mut self,
+            principal: Principal,
+            account: AccountId,
+        ) -> Result<Assignment, AccountError> {
+            principal.validate(false)?;
+            crate::local_executor::block_on(register_inner(self, &principal, account))
+        }
 
-    fn prune_links(&mut self, now: u64) -> Result<(), AccountError> {
-        self.intents
-            .retain(|_, link| link.completed || link.expires_at > now);
-        Ok(())
-    }
-}
+        /// Record a targeted approval. The authority generates nonce and expiry.
+        pub(super) fn request_link(
+            &mut self,
+            approver: &Principal,
+            candidate: Principal,
+            nonce: Uuid,
+            now: u64,
+            expires_at: u64,
+        ) -> Result<(), AccountError> {
+            crate::local_executor::block_on(request_link(
+                self, approver, &candidate, nonce, now, expires_at,
+            ))
+        }
 
-impl AccountRegistry {
-    /// Apply one ordered authenticated command.
-    pub fn apply(
-        &mut self,
-        command: &AccountCommand,
-    ) -> Result<AccountCommandResult, AccountError> {
-        apply(self, command)
-    }
+        /// Accept as exactly the candidate principal.
+        pub(super) fn accept_link(
+            &mut self,
+            candidate: &Principal,
+            nonce: Uuid,
+            now: u64,
+        ) -> Result<Assignment, AccountError> {
+            crate::local_executor::block_on(accept_link(self, candidate, nonce, now))
+        }
 
-    /// Resolve an admitted identity without enrolling it.
-    pub fn login(&mut self, principal: &Principal) -> Result<Assignment, AccountError> {
-        login(self, principal)
-    }
-
-    /// Explicitly register a fresh principal and account.
-    /// Account IDs are generated by the authority, not accepted from a client.
-    pub fn register(
-        &mut self,
-        principal: Principal,
-        account: AccountId,
-    ) -> Result<Assignment, AccountError> {
-        principal.validate(false)?;
-        register_inner(self, &principal, account)
-    }
-
-    /// Record a targeted approval. The authority generates nonce and expiry.
-    pub fn request_link(
-        &mut self,
-        approver: &Principal,
-        candidate: Principal,
-        nonce: Uuid,
-        now: u64,
-        expires_at: u64,
-    ) -> Result<(), AccountError> {
-        request_link(self, approver, &candidate, nonce, now, expires_at)
-    }
-
-    /// Accept as exactly the candidate principal.
-    pub fn accept_link(
-        &mut self,
-        candidate: &Principal,
-        nonce: Uuid,
-        now: u64,
-    ) -> Result<Assignment, AccountError> {
-        accept_link(self, candidate, nonce, now)
-    }
-
-    /// Revoke admission while retaining the permanent assignment.
-    pub fn revoke(&mut self, approver: &Principal, target: &Principal) -> Result<(), AccountError> {
-        revoke(self, approver, target)
+        /// Revoke admission while retaining the permanent assignment.
+        pub(super) fn revoke(
+            &mut self,
+            approver: &Principal,
+            target: &Principal,
+        ) -> Result<(), AccountError> {
+            crate::local_executor::block_on(revoke(self, approver, target))
+        }
     }
 }
 
@@ -502,6 +530,7 @@ impl AccountRegistry {
 // these tests deliberately do not claim to verify those boundaries.
 #[cfg(test)]
 mod tests {
+    use super::memory::AccountRegistry;
     use super::*;
 
     fn principal(subject: &str) -> Principal {
@@ -637,6 +666,7 @@ mod tests {
 
 #[cfg(test)]
 mod founding_tests {
+    use super::memory::AccountRegistry;
     use super::*;
     #[test]
     fn founding_identity_matches_portable_handle_fixture_and_cannot_reregister() {

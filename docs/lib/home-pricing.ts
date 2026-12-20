@@ -204,9 +204,9 @@ type PlatformId = "vercel" | "cloudflare" | "server" | "aws";
 
 /** One instance size a platform offers. */
 /** `ramGb` is what the platform provisions; `memoryGb` what Jazz can use of it. */
-export type Size = { label: string; vcpus: number; ramGb: number; memoryGb: number };
+type Size = { label: string; vcpus: number; ramGb: number; memoryGb: number };
 
-export type Platform = {
+type Platform = {
   id: PlatformId;
   name: string;
   /** Label for the platform cost in the breakdown, e.g. "Est. Vercel bill". */
@@ -240,7 +240,7 @@ export const traitRows = [
   { key: "operations", label: "You operate", more: true },
 ] as const;
 
-export type TraitKey = (typeof traitRows)[number]["key"];
+type TraitKey = (typeof traitRows)[number]["key"];
 
 const engineParams = (id: PlatformId, writeMs: number, recipientUs: number, sessionUs: number) => [
   param(`${id}.writeMs`, "CPU per write (ms)", writeMs, 0.1, 50, 0.1),
@@ -298,7 +298,7 @@ function vercelBill(d: Demand, a: Assumptions, size: Size, shards: number, cpu: 
   return { plan: "Pro" as const, cost: Math.max(a["vercel.plan"], usage) };
 }
 
-export const platforms: Platform[] = [
+const platforms: Platform[] = [
   {
     id: "cloudflare",
     name: "Cloudflare Durable Objects",
@@ -555,7 +555,7 @@ function nonNegative(value: number) {
 }
 
 /** What an app at this usage asks of its backend, independent of platform. */
-export function estimateDemand(usage: Usage, a: Assumptions) {
+function estimateDemand(usage: Usage, a: Assumptions) {
   const f = (name: string) => a[`freq.${usage.frequency}.${name}`];
   const r = (name: string) => a[`rt.${usage.realtime}.${name}`];
   const users = nonNegative(usage.mau);
@@ -596,7 +596,7 @@ export function estimateDemand(usage: Usage, a: Assumptions) {
   };
 }
 
-export type Demand = ReturnType<typeof estimateDemand>;
+type Demand = ReturnType<typeof estimateDemand>;
 
 /**
  * The busiest share of one shard's capacity with `shards` shards of `size`.
@@ -684,13 +684,13 @@ export const jazzTiers: Record<
 };
 
 /** One instance is OSS; shards with little RAM in total are Pro; the rest is Scale. */
-export function licenseTier(size: Size, shards: number, a: Assumptions): TierId {
+function licenseTier(size: Size, shards: number, a: Assumptions): TierId {
   if (shards <= 1) return "oss";
   if (shards * size.ramGb <= a["global.proRamGb"]) return "pro";
   return "scale";
 }
 
-export function licenseCost(d: Demand, usage: Usage, tier: TierId) {
+function licenseCost(d: Demand, usage: Usage, tier: TierId) {
   if (tier === "oss") return 0;
   if (tier === "pro") return usage.licensePro;
   // The base price includes the first 1,000 peak active sessions.
