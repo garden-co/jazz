@@ -1049,7 +1049,23 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         let scope = thin.claims.clone().map(|claims| (thin.identity, claims));
         let stages = self.db.encryption_stages();
         let defer = waits_for_chunks(&request.op);
-        let (query, options) = (query.clone(), options.clone());
+        // A snapshot close can advance the authority's in-memory position
+        // without a commit. Workers only see the persisted commit sequence.
+        let opts = query_options(options).ok()?;
+        use jazz::protocol::ReadViewSourceSpec;
+        if opts.as_of.is_some()
+            || matches!(
+                opts.read_view.source,
+                ReadViewSourceSpec::Snapshot { .. }
+                    | ReadViewSourceSpec::BranchView {
+                        base: Some(BranchViewBase::Snapshot { .. }),
+                        ..
+                    }
+            )
+        {
+            return None;
+        }
+        let query = query.clone();
         Some(reads.pool.submit(move |db: &Db| {
             if let Some(stages) = stages {
                 db.set_encryption_stages(stages);
@@ -1065,7 +1081,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 view
             };
             let mut missing = false;
-            let body = thin_query(&view, scope, &query, &options, None, &mut missing)
+            let body = thin_query(&view, scope, &query, opts, None, &mut missing)
                 .unwrap_or_else(|body| body);
             (body, missing)
         }))
@@ -1228,6 +1244,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     }
 }
 
+fn query_options(options: &[u8]) -> Result<jazz::db::ReadOpts, ThinBody> {
+    read_opts(&options_json(options)?).map_err(host_error)
+}
+
 /// Run a thin one-shot query (inside `open` if given) on `db` for `scope`'s
 /// session, noting in `missing` that it waited for offloaded nodes. On the
 /// store thread or on a read worker.
@@ -1235,11 +1255,10 @@ fn thin_query<C: jazz::storage::SqlConnection + Send>(
     db: &Db<C>,
     scope: Option<(AuthorSubject, BTreeMap<String, Value>)>,
     query: &[u8],
-    options: &[u8],
+    opts: jazz::db::ReadOpts,
     open: Option<OpenTransactionId>,
     missing: &mut bool,
 ) -> Result<ThinBody, ThinBody> {
-    let opts = read_opts(&options_json(options)?).map_err(host_error)?;
     // The authority holds everything a read can ask for: it never
     // waits.
     let read = block_on(db.all_serialized_query_answered(query, opts, open, scope, None));
@@ -1301,7 +1320,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                 Some(transaction) => Some(session_transaction(thin, transaction)?.0),
                 None => None,
             };
-            thin_query(db, scope, query, options, open, missing)?
+            thin_query(db, scope, query, query_options(options)?, open, missing)?
         }
         ThinOp::Insert {
             table,
