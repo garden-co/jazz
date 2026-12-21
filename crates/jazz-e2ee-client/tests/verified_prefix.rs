@@ -1764,16 +1764,14 @@ fn a_full_replay_that_withholds_a_recorded_version_is_stale() {
             })));
         let stale = bob.acquire(&server, space);
         assert!(
-            matches!(stale, Err(ClientError::Protocol(ProtocolError::StaleState))),
+            matches!(stale, Err(ClientError::ChainWithheld)),
             "{stale:?}"
         );
+        assert!(stale.unwrap_err().describe().starts_with("stale-state:"));
         assert!(forks(&seen.borrow()).is_empty(), "no fork");
         assert_eq!(bob.held_depths(space), held, "nothing used");
         assert_eq!(bob.record().2, record, "the record is kept");
         bob.client.set_server_view_for_test(None);
-        // Stale evidence makes the runtime verify its account again, as
-        // any `stale-state` refusal does.
-        bob.activate(&server);
 
         alice.rotate(&server, space);
         pump(&server, &bob.db);
@@ -1797,6 +1795,74 @@ fn a_full_replay_that_withholds_a_recorded_version_is_stale() {
         bob.client.set_server_view_for_test(None);
         assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
         assert_eq!(bob.held_depths(space).last(), Some(&4));
+    });
+}
+
+/// Contract: a refusal of a withheld version refuses only its own space.
+/// Bob's account stays verified: after alice's space withholds a version
+/// bob recorded, he acquires another, untouched space without verifying
+/// his account again, and the first space is refused again while the
+/// version stays withheld.
+///
+/// ```text
+/// bob verified space A to s1; server withholds s1 from A ──► stale-state
+/// bob: acquire space B ──► held (no re-verification); A ──► refused again
+/// ```
+#[test]
+fn a_withheld_version_refuses_only_its_own_space() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, withheld) = shared_space(&server);
+        alice.rotate(&server, withheld);
+        assert_eq!(bob.acquire(&server, withheld).unwrap(), SpaceKeyState::Held);
+        let tip = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, withheld))[0].successors()[0]
+                .id
+                .clone()
+        });
+
+        let untouched = project(&alice.db, "notes");
+        pump(&server, &alice.db);
+        add_member(&server, &alice, untouched, &alice.id());
+        add_member(&server, &alice, untouched, &bob.id());
+        drive(
+            &server,
+            &[&alice.db],
+            host_write(&alice.client, &alice.db, async || {
+                alice
+                    .db
+                    .insert("notes", note(untouched, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        deliver(&server, &alice, &[&bob], untouched);
+
+        bob.client
+            .set_server_view_for_test(Some(Rc::new(move |_, successors| {
+                successors.retain(|row| row.row.id != tip)
+            })));
+        let refused = bob.acquire(&server, withheld);
+        assert!(
+            matches!(refused, Err(ClientError::ChainWithheld)),
+            "{refused:?}"
+        );
+        assert!(
+            bob.client.with_account(|_| ()).is_some(),
+            "the account stays verified"
+        );
+        assert_eq!(
+            bob.acquire(&server, untouched).unwrap(),
+            SpaceKeyState::Held,
+            "another space is unaffected"
+        );
+        let again = bob.acquire(&server, withheld);
+        assert!(
+            matches!(again, Err(ClientError::ChainWithheld)),
+            "{again:?}"
+        );
     });
 }
 

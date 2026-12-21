@@ -2553,7 +2553,8 @@ chain, and is not a fork. A full replay over the recorded root whose read
 lacks a recorded successor accepted at or before the read's cut is
 different: that read shows every row accepted by then, so the server
 withheld it. The device refuses that read as `stale-state` (§7), with
-nothing of it used and the held keys and the record kept, as for a fork.
+nothing of it used and the held keys and the record kept, as for a fork:
+its account stays verified and its other spaces are unaffected.
 A successor that the read shows but that is no longer valid (another
 stage, a mechanism this client lacks) still only shows less.
 

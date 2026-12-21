@@ -2071,7 +2071,8 @@ impl Drop for Settling<'_> {
     }
 }
 
-/// Refuses as `stale-state` (§3.3, "Forks") a chain replayed in full over
+/// Refuses as `stale-state` ([`ClientError::ChainWithheld`], which leaves
+/// the account verified; §3.3, "Forks") a chain replayed in full over
 /// the recorded root whose read lacks a recorded successor accepted at or
 /// before the read's cut: a read at that cut shows every row accepted by
 /// then, so the server withheld it. A successor accepted after the cut is
@@ -2095,7 +2096,7 @@ fn refuse_withheld(
         recorded.position <= ledger.through && !shown.contains(recorded.row.id.as_str())
     });
     if withheld {
-        return Err(ProtocolError::StaleState.into());
+        return Err(ClientError::ChainWithheld);
     }
     Ok(())
 }

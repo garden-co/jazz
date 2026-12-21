@@ -29,6 +29,12 @@ pub enum ClientError {
         "the server shows a key history of this space that does not start with the one this device verified"
     )]
     ChainFork,
+    /// A full replay of a space left out a version this device recorded,
+    /// accepted at or before the read's cut (§3.3, "Forks"): reported as
+    /// `stale-state`, and that space's read is refused. Only that space:
+    /// the device's account stays verified.
+    #[error("the server left out a version of this space's key history that this device verified")]
+    ChainWithheld,
     /// The application's encryption settings are malformed.
     #[error("invalid encryption settings: {0}")]
     Settings(String),
@@ -148,6 +154,7 @@ impl ClientError {
             ClientError::NoAccount => "no-account",
             ClientError::RotationTimedOut => "rotation-timed-out",
             ClientError::ChainFork => "chain-fork",
+            ClientError::ChainWithheld => "stale-state",
             ClientError::Unsupported(_) => "unsupported",
             ClientError::Database(_) => "database",
             // The protocol's own code when it has one (`recovery-root-mismatch`,
