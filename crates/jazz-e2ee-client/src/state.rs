@@ -1083,6 +1083,10 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: the bound of a host write's fallback read of the device
+    /// document, instead of [`CURRENT_KEY_CHECK`](crate::host::runtime).
+    #[cfg(any(test, feature = "testing"))]
+    pub current_key_check: Option<std::time::Duration>,
     /// Tests: rewrites what the server shows of space roots and successors.
     #[cfg(any(test, feature = "testing"))]
     pub server_view: Option<std::rc::Rc<ServerView>>,

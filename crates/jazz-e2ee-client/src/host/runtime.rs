@@ -986,19 +986,27 @@ impl Encryption {
             + Unpin,
     {
         let remaining = || deadline.saturating_duration_since(self.client.shared.now());
-        // A wiped store fails the write closed; one that does not answer
-        // in time is granted as before the check (a wipe is noticed at the
-        // next read or save).
+        // A wiped store fails the write closed, and so does one that does
+        // not answer in time: the fallback grants nothing it has not
+        // checked, and the write stops with nothing sealed (§6.4).
         let fallback = async |reason: &str| {
+            #[cfg(any(test, feature = "testing"))]
+            let limit = self
+                .client
+                .shared
+                .member_watch
+                .borrow()
+                .current_key_check
+                .unwrap_or(CURRENT_KEY_CHECK);
+            #[cfg(not(any(test, feature = "testing")))]
+            let limit = CURRENT_KEY_CHECK;
             let checked = self
                 .within(
                     Box::pin(self.client.retry_with_checked_key(space, reason)),
-                    CURRENT_KEY_CHECK,
+                    limit,
                 )
                 .await;
-            checked
-                .unwrap_or_else(|| self.client.grant_current_key(space, reason))
-                .map_err(describe)
+            checked.unwrap_or(Ok(false)).map_err(describe)
         };
         loop {
             if repeated {
@@ -2952,8 +2960,8 @@ const APPROVAL_RECHECK_FIRST: Duration = Duration::from_secs(2);
 /// for approval with nothing changing.
 const APPROVAL_RECHECK_LAST: Duration = Duration::from_secs(30);
 
-/// How long a write's fallback waits for its read of the device document
-/// before it is granted the current key without the answer.
+/// How long a write's fallback waits for its read of the device document;
+/// a store that has not answered by then grants nothing.
 const CURRENT_KEY_CHECK: Duration = Duration::from_secs(2);
 
 /// How long a new device's first verification waits for the core's

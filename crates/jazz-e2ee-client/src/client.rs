@@ -1605,6 +1605,15 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().hide_pass_writes = hide;
     }
 
+    /// Bounds a host write's fallback read of the device document by
+    /// `limit` instead of two seconds: zero gives a read that has not
+    /// answered at once no time at all.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_current_key_check_for_test(&self, limit: std::time::Duration) {
+        self.shared.member_watch.borrow_mut().current_key_check = Some(limit);
+    }
+
     /// Makes the next `count` full acquisitions of a space fail, as a
     /// failed read of the space would.
     #[doc(hidden)]

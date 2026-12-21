@@ -4336,8 +4336,8 @@ before it, the device has nothing to compare with (§8).
   document. Gone, or holding another device, the runtime closes and drops
   its secrets, as a save into the wiped store would. A host write's
   fallback, which runs at its deadline, gives the read two seconds; a
-  store that does not answer by then gets the grant, and a wipe is
-  noticed at the next read or save.
+  store that does not answer by then grants nothing, and the write stops
+  with nothing sealed.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local
