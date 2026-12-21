@@ -27,6 +27,7 @@ pub(super) enum Job {
     ),
     OpenThin(
         ServerSession,
+        jazz::wire::WireFeatures,
         AuthorSubject,
         BTreeMap<String, Value>,
         Option<jazz::catalogue::BundleId>,
@@ -89,10 +90,13 @@ impl Job {
                     Ok(())
                 })));
             }
-            Self::OpenThin(session, served_as, claims, bundle, output, egress, reply) => {
-                let _ = reply.send(Ok(
-                    owner.open_thin_session(session, served_as, claims, bundle, output, egress)
-                ));
+            Self::OpenThin(session, features, served_as, claims, bundle, output, egress, reply) => {
+                let opened =
+                    owner.open_thin_session(session, served_as, claims, bundle, output, egress);
+                if opened.is_ok() {
+                    owner.set_session_features(session, features);
+                }
+                let _ = reply.send(Ok(opened));
             }
             Self::PublishLens(schema, lens, reply) => {
                 let _ = reply.send((|| {
@@ -2293,6 +2297,18 @@ impl ServerRuntimeHandle {
         bundle: Option<jazz::catalogue::BundleId>,
         trust: CommitUnitTrust,
     ) -> Result<ServerSession, SessionOpenError> {
+        self.open_thin_session_with_features(identity, claims, bundle, trust, 0)
+            .await
+    }
+
+    pub(crate) async fn open_thin_session_with_features(
+        &self,
+        identity: AuthorSubject,
+        claims: BTreeMap<String, Value>,
+        bundle: Option<jazz::catalogue::BundleId>,
+        trust: CommitUnitTrust,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<ServerSession, SessionOpenError> {
         let served_as = trust.served_as(identity);
         let session = ServerSession(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
         let (output, receiver) = tokio_mpsc::unbounded_channel();
@@ -2300,7 +2316,9 @@ impl ServerRuntimeHandle {
         self.insert_edge(session, receiver, Arc::clone(&egress))?;
         let opened = self
             .request(|reply| {
-                Job::OpenThin(session, served_as, claims, bundle, output, egress, reply)
+                Job::OpenThin(
+                    session, features, served_as, claims, bundle, output, egress, reply,
+                )
             })
             .await;
         self.settle_open(

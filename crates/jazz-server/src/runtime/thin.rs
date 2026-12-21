@@ -117,6 +117,7 @@ pub(super) struct ThinSession<
     #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
 > {
     pub(super) observer: Option<ThinRegistrationObserver>,
+    pub(super) features: jazz::wire::WireFeatures,
     identity: AuthorSubject,
     /// The identity's claims, bound to every read; `None` for SYSTEM.
     claims: Option<BTreeMap<String, Value>>,
@@ -161,6 +162,7 @@ impl<C: jazz::storage::SqlConnection + Send> ThinSession<C> {
     ) -> Self {
         Self {
             observer: None,
+            features: 0,
             identity,
             claims,
             bundle,
@@ -1561,6 +1563,11 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                     table, row, patch, mutations, options,
                 )))),
             }
+        }
+        ThinOp::CloseSnapshot { .. }
+            if thin.features & jazz::wire::FEATURE_EXACT_SNAPSHOTS == 0 =>
+        {
+            return Err(argument("exact snapshots were not negotiated"));
         }
         ThinOp::CloseSnapshot {
             at,

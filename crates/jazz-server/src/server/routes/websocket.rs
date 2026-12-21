@@ -1115,11 +1115,12 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         early
             .reporting(
                 &mut socket,
-                core_server_shell.open_thin_session(
+                core_server_shell.open_thin_session_with_features(
                     admission.identity,
                     admission.claims,
                     admission.bundle,
                     admission.trust,
+                    hello.features,
                 ),
             )
             .await
@@ -9408,6 +9409,19 @@ mod tests {
                 panic!("expected server hello");
             };
             assert_eq!(hello.features, expected);
+            if expected == (THIN | EXACT) {
+                bind_thin_schema(&mut ws, &schema).await;
+                send_thin(
+                    &mut ws,
+                    1,
+                    jazz::thin::ThinOp::CloseSnapshot {
+                        at: 1,
+                        transaction: Some("0190f3e4000070008000000000000077".into()),
+                    },
+                )
+                .await;
+                assert_eq!(thin_answer(&mut ws, 1).await, jazz::thin::ThinBody::Ok);
+            }
             if expected == THIN {
                 send_thin(
                     &mut ws,
