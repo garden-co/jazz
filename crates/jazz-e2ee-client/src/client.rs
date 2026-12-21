@@ -2509,8 +2509,12 @@ impl E2eeClient {
     /// document. A device document this runtime cannot read (a newer
     /// runtime's format) is this device's only while the scope is still
     /// the incarnation this runtime opened: a wipe and a new enrolment
-    /// by a newer runtime make a new one. That read finds the scope just
-    /// shown to hold a document, so it creates none.
+    /// by a newer runtime make a new one. That costs a second store call,
+    /// `open_scope` (a host's `openScope`), each time such a document is
+    /// read. The two calls are not atomic: a wipe between them makes
+    /// `open_scope` create an empty scope with a new incarnation, which
+    /// holds no keys and differs from this runtime's, so the runtime
+    /// closes.
     pub(crate) async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
         let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
         self.ensure_open()?;
