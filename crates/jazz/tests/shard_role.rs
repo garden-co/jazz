@@ -256,6 +256,7 @@ fn a_hold_keeps_what_is_served_as_settled_below_it() {
         held - 1,
         "a commit accepted past the hold is not yet settled"
     );
+    assert!(db.shard().close_snapshot(held).is_err());
     let error = db.shard().fix(part, held - 1).unwrap_err();
     assert!(
         error.to_string().contains("below the part's hold"),
@@ -269,6 +270,7 @@ fn a_hold_keeps_what_is_served_as_settled_below_it() {
     db.shard().release(part).unwrap();
     assert_eq!(db.shard().lowest_hold(), None);
     assert_eq!(db.shard().served_through(), held + 1);
+    db.shard().close_snapshot(held).unwrap();
 }
 
 struct Pipe {
@@ -985,6 +987,41 @@ fn a_part_is_checked_as_its_session_without_writing() {
         .check_part(session, None, Acting::Own, ([6; 16], 1), update)
         .expect_err("a session may not update a note it cannot read");
     assert!(error.to_string().contains("read"), "{error}");
+}
+
+/// Alice requests a snapshot beyond a follower's last entry. Even with
+/// its clock ahead, the follower must leave room for the next log entry.
+/// After a restart the host restores the role before accepting requests.
+#[test]
+fn exact_close_on_a_follower_must_not_outrun_its_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.sqlite");
+    let now = Rc::new(Cell::new(NOW + 100));
+    let replica = shard_at(&path, &now);
+    let first = hlc(NOW);
+    let cut = hlc(NOW + 10);
+    replica.shard().number_at(first).unwrap();
+    insert(&replica, "first");
+    replica.shard().close_snapshot(first).unwrap();
+    assert!(replica.shard().close_snapshot(cut).is_err());
+    assert_eq!(newest(&replica), first);
+    drop(replica);
+
+    let replica = shard_at(&path, &now);
+    replica.shard().follow(first).unwrap();
+    assert!(replica.shard().close_snapshot(cut).is_err());
+    replica.shard().number_at(first + 1).unwrap();
+    insert(&replica, "next");
+    assert_eq!(newest(&replica), first + 1);
+    replica.shard().follow(cut).unwrap();
+    replica.shard().close_snapshot(cut).unwrap();
+
+    replica.shard().lead().unwrap();
+    now.set(NOW + 100 + HLC_MAX_OFFSET_MS);
+    let tick = hlc(now.get());
+    assert!(replica.shard().close_snapshot(tick).is_err());
+    replica.shard().close_snapshot(tick - 1).unwrap();
+    assert_eq!(newest(&replica), tick - 1);
 }
 
 /// A replica applies its leader's log at the leader's positions: a local
