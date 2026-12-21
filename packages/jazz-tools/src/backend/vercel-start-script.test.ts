@@ -76,7 +76,7 @@ describe("vercel() store warm-up", () => {
     const options = (script: string) =>
       JSON.parse(/"\$app_id" '(.*)'$/m.exec(script)![1]!) as Record<string, unknown>;
     const script = (warm?: boolean) =>
-      startScript("2.0.0", "https://example.invalid/core.tgz", trust, undefined, "", "c", warm);
+      startScript("2.0.0", "https://example.invalid/core.tgz", trust, undefined, "", "c", { warm });
     expect(options(script()).warmStore).toBeUndefined();
     expect(options(script(true)).warmStore).toBeUndefined();
     expect(options(script(false)).warmStore).toBe(false);
