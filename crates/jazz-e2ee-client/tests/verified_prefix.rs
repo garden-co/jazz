@@ -589,14 +589,13 @@ fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
             })));
         let stale = bob.acquire(&server, space);
         assert!(
-            matches!(stale, Err(ClientError::Protocol(ProtocolError::StaleState))),
+            matches!(stale, Err(ClientError::ChainWithheld)),
             "a hidden tip is stale: {stale:?}"
         );
         assert!(forks(&seen.borrow()).is_empty(), "a hidden tip is no fork");
         assert_eq!(bob.held_depths(space), held);
         assert_eq!(bob.record().2, record);
         bob.client.set_server_view_for_test(None);
-        bob.activate(&server);
 
         // Seventeen versions on, bob replays in full: a version inside
         // what he verified that moved is a fork.
