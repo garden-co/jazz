@@ -1799,3 +1799,76 @@ fn a_full_replay_that_withholds_a_recorded_version_is_stale() {
         assert_eq!(bob.held_depths(space).last(), Some(&4));
     });
 }
+
+/// Contract: the held-chain record only spares later reads work, so a
+/// record that cannot be stored fails no acquisition: bob holds the new
+/// key, and the next acquisition, with the store working again, records
+/// the deeper prefix.
+///
+/// ```text
+/// bob verified to K1; alice ──rotate──► K2
+/// bob ──acquire, the record's save fails──► held K2, no record written
+/// bob ──acquire──► record written
+/// ```
+#[test]
+fn a_record_that_cannot_be_stored_fails_no_acquisition() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let failing = Rc::new(std::cell::Cell::new(false));
+        let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
+            let failing = failing.clone();
+            move |_, doc, _, _| {
+                let fail = failing.get() && doc.starts_with("chain-");
+                Box::pin(async move {
+                    if fail {
+                        return Err(jazz_e2ee_client::StoreError::Failed(
+                            "the disk is full".to_owned(),
+                        ));
+                    }
+                    Ok(())
+                })
+            }
+        });
+        let settings = EncryptionSettings::default();
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: Rc::new(hooked),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(bob.who),
+            registry: Registry::builtin(),
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, &server, bob.who, &settings, 3, None);
+        let reopened = Device {
+            who: bob.who,
+            client,
+            db,
+            store: bob.store.clone(),
+            _link: link,
+        };
+        reopened.activate(&server);
+
+        alice.rotate(&server, space);
+        failing.set(true);
+        counts(&reopened);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(reopened.held_depths(space).last(), Some(&2));
+        assert_eq!(counts(&reopened).records_written, 0);
+        assert_eq!(recorded_depth(&reopened), 1);
+
+        failing.set(false);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(counts(&reopened).records_written, 1);
+        assert_eq!(recorded_depth(&reopened), 2);
+    });
+}
