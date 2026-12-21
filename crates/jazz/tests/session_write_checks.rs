@@ -13,7 +13,6 @@ use crate::common::duplex_transport;
 use std::collections::BTreeMap;
 
 use duplex_transport::duplex;
-use jazz::db::WriteIdentity;
 use jazz::db::{
     Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, ReadTier, UpdateOptions,
     UpsertOptions, block_on,
