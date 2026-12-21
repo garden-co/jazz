@@ -8225,6 +8225,50 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)
     }
 
+    /// Which of `rows` of stored table `table` have a version after
+    /// authority seq `since`, on any branch: their current version is
+    /// newer then.
+    async fn rows_with_versions_after(
+        &self,
+        table: &str,
+        rows: &HashSet<RowUuid>,
+        since: u64,
+    ) -> Result<HashSet<RowUuid>, Error> {
+        let rows: Vec<&RowUuid> = rows.iter().collect();
+        let mut newer = HashSet::new();
+        for chunk in rows.chunks(500) {
+            let placeholders: Vec<String> =
+                (0..chunk.len()).map(|n| format!("?{}", n + 2)).collect();
+            let sql = format!(
+                "SELECT DISTINCT id FROM {} WHERE _clock > ?1 AND id IN ({})",
+                quote(table),
+                placeholders.join(", ")
+            );
+            let params: Vec<crate::values::Sql> =
+                std::iter::once(crate::values::Sql::Integer(since as i64))
+                    .chain(
+                        chunk
+                            .iter()
+                            .map(|row| crate::values::Sql::Blob(row.0.as_bytes().to_vec())),
+                    )
+                    .collect();
+            let mut statement = self.conn.prepare(&sql, false).map_err(storage)?;
+            let found: Vec<Vec<u8>> = statement
+                .query_map(params_from_iter(params.iter()), |r| r.get(0))
+                .await
+                .map_err(storage)?
+                .collect()
+                .await
+                .map_err(storage)?;
+            newer.extend(
+                found
+                    .into_iter()
+                    .filter_map(|id| Some(RowUuid::from_bytes(id.try_into().ok()?))),
+            );
+        }
+        Ok(newer)
+    }
+
     /// Whether stored table `table` holds a version of `row` on any branch.
     async fn holds_id(&self, table: &str, row: RowUuid) -> Result<bool, Error> {
         self.conn
@@ -20650,6 +20694,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     })
                     .map(|row| row.id)
                     .collect();
+                // At a cut, the history rule judges a superseded version by
+                // its row's current version, and the history of its row,
+                // as they are when the read is answered: a row with a
+                // version after `since` may have been left out of the
+                // result the replica holds from then, though its version
+                // at this cut is the one it had. It counts as changed.
+                let unchanged = match (&pinned, &resume) {
+                    (Some(_), Some(resume)) if !unchanged.is_empty() => {
+                        let newer = inner
+                            .rows_with_versions_after(&table, &unchanged, resume.since)
+                            .await?;
+                        unchanged
+                            .into_iter()
+                            .filter(|row| !newer.contains(row))
+                            .collect()
+                    }
+                    _ => unchanged,
+                };
                 let mut images = Vec::new();
                 let reader = Reader::new(&policies, policy);
                 // Seqs of shipped history versions, for their tx ids.
@@ -20769,15 +20831,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .follow_support(&support, image, floor, &mut follow)
                         .await?;
                 }
-                // A row unchanged since `since` ships only its versions after
-                // it: a pinned answer's current image of a row changed past
-                // its cut is one the replica does not hold.
-                images.retain(|image| {
-                    !unchanged.contains(&RowUuid::from_bytes(image.id))
-                        || resume
-                            .as_ref()
-                            .is_some_and(|resume| image.at > Pos::at(resume.since))
-                });
+                images.retain(|image| !unchanged.contains(&RowUuid::from_bytes(image.id)));
                 // A pinned answer's support walk may already have shipped
                 // a current image the follow walk reaches again.
                 let mut shipped: HashSet<(String, [u8; 16], Vec<u8>, Pos)> = images

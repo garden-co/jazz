@@ -3471,9 +3471,10 @@ fn a_resumed_snapshot_read_ships_rows_that_entered_or_changed_before_its_snapsho
         "the replica holds every message as it is now"
     );
     assert_eq!(
-        second.shipped, 4,
-        "m0', m6 and m2's current version, with the membership that makes \
-         them readable; m2 as of the snapshot and m4 are held"
+        second.shipped, 5,
+        "m0', m6, and both m2 as of the snapshot and its current version, \
+         with the membership that makes them readable: m2 has a version \
+         after the earlier read, so it counts as changed; m4 is held"
     );
 }
 
@@ -3682,5 +3683,85 @@ fn a_present_read_never_resumes_from_where_a_snapshot_read_settled() {
     assert!(
         !*resumes.borrow().last().unwrap(),
         "the present read opens fresh"
+    );
+}
+
+/// A row moved out of a snapshot read's result and back after the earlier
+/// read's resume point, its version at the snapshot unchanged, reaches the
+/// replica: the earlier answer left it out, so it is not held.
+///
+/// ```text
+/// tx A reads rooms (S) ── tx B reads rooms (C = S)
+/// m0 moved to room 1 ──► tx A reads messages at S: m2, m4
+/// m0 moved back to room 0 ──► tx B reads messages at C: m0, m2, m4
+/// ```
+#[test]
+fn a_resumed_snapshot_read_ships_a_row_that_left_and_returned_after_its_resume_point() {
+    let server = seeded(3);
+    let (client, _upstream, _shipped, resumes) = alice_on(&server);
+    let rooms = client.prepare_query(&Query::from("rooms")).unwrap();
+    let first_tx = jazz::tools::OpenTransactionId::new();
+    let second_tx = jazz::tools::OpenTransactionId::new();
+    block_on(client.begin_serializable(first_tx)).unwrap();
+    drive_with(
+        &server,
+        &client,
+        client.tx_ref(first_tx).all_prepared(&rooms),
+    )
+    .unwrap();
+    block_on(client.begin_serializable(second_tx)).unwrap();
+    drive_with(
+        &server,
+        &client,
+        client.tx_ref(second_tx).all_prepared(&rooms),
+    )
+    .unwrap();
+
+    let move_m0 = |room: u32| {
+        block_on(server.update(
+            "messages",
+            id(3, 0),
+            cells(&[("room", Value::Uuid(id(1, room).0))]),
+            Default::default(),
+        ))
+        .unwrap();
+    };
+    move_m0(1);
+    let messages_query = client.prepare_query(&Query::from("messages")).unwrap();
+    let first = drive_with(
+        &server,
+        &client,
+        client.tx_ref(first_tx).all_prepared(&messages_query),
+    )
+    .unwrap();
+    client.abandon_transaction_handle(first_tx).unwrap();
+    assert_eq!(
+        bodies(&first),
+        [(id(3, 2), "m2".to_owned()), (id(3, 4), "m4".to_owned())],
+        "m0's current version is in room 1"
+    );
+
+    move_m0(0);
+    let asked = resumes.borrow().len();
+    let second = drive_with(
+        &server,
+        &client,
+        client.tx_ref(second_tx).all_prepared(&messages_query),
+    )
+    .unwrap();
+    client.abandon_transaction_handle(second_tx).unwrap();
+    assert_eq!(
+        resumes.borrow()[asked..],
+        [true],
+        "the snapshot read resumes"
+    );
+    assert_eq!(
+        bodies(&second),
+        [
+            (id(3, 0), "m0".to_owned()),
+            (id(3, 2), "m2".to_owned()),
+            (id(3, 4), "m4".to_owned())
+        ],
+        "the result a fresh snapshot read returns"
     );
 }
