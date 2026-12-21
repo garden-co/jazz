@@ -8984,7 +8984,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 } else {
                     Pos::UNSETTLED
                 };
-                self.drop_row(&image.table, row, &image.key, floor).await?;
+                // Replaced by the newer version written below, the older one
+                // kept as history: no removal, unless the newer one is
+                // purged and keeps none.
+                self.replacing.set(!image.purged);
+                let dropped = self.drop_row(&image.table, row, &image.key, floor).await;
+                self.replacing.set(false);
+                dropped?;
                 // An accepted version that replaces a relay's unsettled one
                 // may be one this replica already held as history (the one
                 // the relay's was over): it is current now, not both.
@@ -16113,6 +16119,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Note a removal from stored `table`'s current rows that writes no
     /// newer version (see [`Removals`]).
     fn note_removal(&self, table: &str) {
+        if self.replacing.get() {
+            return;
+        }
         let seq = self.removal_seq.get() + 1;
         self.removal_seq.set(seq);
         self.removals
@@ -21080,21 +21089,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // or out of the result. Otherwise it settles at this
                 // store's position, as its own.
                 let (through, global) = match fetched_answer {
+                    // A session of another identity (at a system relay) is
+                    // served under its read policies, evaluated here over
+                    // the rows this store holds for itself: the rows they
+                    // read need not be here, so the result is this store's,
+                    // never the authority's.
+                    _ if !authority && policy.is_some() => {
+                        (at.unwrap_or_else(|| inner.served_through()), false)
+                    }
                     Some(answer) if !authority => {
-                        // A session of another identity (at a system relay)
-                        // is served under its read policies: the tables
-                        // they read, its relations' too, bear on the
-                        // result. Its own identity's reads run without
-                        // them, over the tables the serve read.
-                        let read_tables = match policy {
-                            Some(_) => {
-                                let mut tables =
-                                    inner.answer_dependencies(&run, policy, &read).await?;
-                                tables.extend(read_tables);
-                                tables
-                            }
-                            None => read_tables,
-                        };
                         let backed = !inner.removed_since(&read_tables, answer.mark)
                             && (at.is_some()
                                 || !inner.newer_than(&read_tables, answer.through).await?);

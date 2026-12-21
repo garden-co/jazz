@@ -2572,6 +2572,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 removals: RefCell::default(),
                 removal_seq: Cell::new(0),
                 removal_source: Cell::new(None),
+                replacing: Cell::new(false),
                 #[cfg(feature = "testing")]
                 unnameable_merge_images: Cell::new(false),
                 #[cfg(any(test, feature = "testing"))]
@@ -12853,6 +12854,9 @@ struct Store<
     /// The upstream read whose answer's listing the removals now made
     /// carry out, if any (see [`sync::Removals`]).
     removal_source: Cell<Option<u64>>,
+    /// A row's versions are being dropped for a newer one written next,
+    /// the older kept as history: not a removal (see [`sync::Removals`]).
+    replacing: Cell<bool>,
     /// Testing: no settled image matches a local unsettled version's cell
     /// ([`Db::unnameable_merge_images_for_test`]).
     #[cfg(feature = "testing")]

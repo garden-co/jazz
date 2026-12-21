@@ -211,11 +211,12 @@ fn a_row_another_answer_dropped_after_the_answer_is_not_the_authoritys() {
     }
 }
 
-/// Contract: the same where the core renames the note out of the filter
-/// (2), and alice's other read brings her that version: her read at 1
-/// still lists the note, as the answer does, or is not the authority's.
+/// Contract: a newer version is no removal. The core renames the note out
+/// of the filter (2), and alice's other read brings her that version, the
+/// one she held kept as history. Her read at 1 lists the note, as the
+/// answer does, and is the authority's.
 #[test]
-fn a_row_a_newer_version_moved_after_the_answer_is_listed_or_not_the_authoritys() {
+fn a_newer_version_after_the_answer_leaves_the_read_at_its_cut_the_authoritys() {
     for strict in [false, true] {
         let net = Net::new(strict);
         let all = postcard::to_allocvec(&Query::from("notes")).unwrap();
@@ -237,17 +238,15 @@ fn a_row_a_newer_version_moved_after_the_answer_is_listed_or_not_the_authoritys(
             block_on(net.alice.tick()).unwrap();
             block_on(net.core.tick()).unwrap();
         });
-        assert!(
-            !answer.authority || answer.rows.len() == 1,
-            "strict={strict}: authority={} rows={}",
-            answer.authority,
-            answer.rows.len()
-        );
+        assert!(answer.authority, "strict={strict}");
+        assert_eq!(answer.rows.len(), 1, "strict={strict}");
     }
 }
 
-/// Contract: the same where alice renames the note herself, outside the
-/// transaction, after the answer: accepted by the core, or still pending.
+/// Contract: a row alice moved out of the filter after the answer stays in
+/// her read at its cut, or the read is not the authority's. She renames the
+/// note herself, outside the transaction: accepted by the core, or still
+/// pending.
 #[test]
 fn a_row_alice_moved_after_the_answer_is_listed_or_not_the_authoritys() {
     for strict in [false, true] {

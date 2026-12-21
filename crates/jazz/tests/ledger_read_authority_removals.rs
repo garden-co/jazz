@@ -745,17 +745,17 @@ fn pump_until<F: Future>(net: &Net, mut future: std::pin::Pin<&mut F>) -> F::Out
     panic!("not done within 30 rounds")
 }
 
-/// Contract: a table only a relation's read policy reads counts. A system
-/// worker serves alice's tab under her read policies: she reads tasks with
-/// their open project, readable through her grant. After the core's answer,
-/// the worker deletes her grant and the core accepts it. The task stays in
-/// what the worker serves, without the project she may no longer read; her
-/// read is not the authority's.
+/// Contract: a system worker serves alice's tab under her read policies,
+/// evaluated over the rows the worker holds for itself; the rows those
+/// policies read need not be among them. Its answers to her are its own,
+/// never the authority's, before and after a row her policies read
+/// changes. Here she reads tasks with their open project, readable through
+/// her grant, and the worker deletes the grant after the core's answer.
 ///
 /// ```text
 /// alice's tab ──ledger read──► system worker ──Read──► core: Settled{n, [task]} (held)
 /// worker deletes alice's grant, accepted (held)
-/// worker serves under alice's policies: no project ──Settled{!global}──► tab
+/// worker serves under alice's policies ──Settled{!global}──► tab
 /// ```
 #[test]
 fn a_relations_policy_row_changed_after_the_answer_is_not_the_authoritys() {
@@ -766,6 +766,7 @@ fn a_relations_policy_row_changed_after_the_answer_is_not_the_authoritys() {
         let query = tasks_with_open_project();
         let first = tab_read(&net, &query, strict);
         assert_eq!(first.rows.len(), 1, "strict={strict}");
+        assert!(!first.authority, "strict={strict}");
         net.settle();
         let (answer, settled) = served_after(&net, &query, strict, |_| {
             block_on(net.worker.delete("grants", grant, Default::default())).unwrap();
@@ -773,5 +774,178 @@ fn a_relations_policy_row_changed_after_the_answer_is_not_the_authoritys() {
             block_on(net.core.tick()).unwrap();
         });
         assert_not_global(&answer, &settled, &format!("strict={strict}"));
+    }
+}
+
+fn table(name: &str) -> TableSchemaBuilder {
+    TableSchemaBuilder::new(name)
+}
+
+/// Read by whoever `select` admits; anyone writes.
+fn select_only(select: PolicyExpr) -> TablePolicies {
+    TablePolicies::new()
+        .with_select(select)
+        .with_insert(PolicyExpr::True)
+        .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+        .with_delete(PolicyExpr::True)
+}
+
+/// `table` holds a row whose `column` is the reader.
+fn exists_mine(table: &str, column: &str) -> PolicyExpr {
+    PolicyExpr::Exists {
+        table: table.to_owned(),
+        condition: Box::new(is_me(column)),
+    }
+}
+
+/// Chained policies: projects are read through a grant, and grants only
+/// through a membership.
+fn chained_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                table("other")
+                    .column("body", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                table("members")
+                    .column("who", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                table("grants")
+                    .column("grantee", ColumnType::Text)
+                    .policies(select_only(exists_mine("members", "who"))),
+            )
+            .table(
+                table("projects")
+                    .column("status", ColumnType::Text)
+                    .policies(select_only(exists_mine("grants", "grantee"))),
+            )
+            .table(
+                table("tasks")
+                    .column("title", ColumnType::Text)
+                    .fk_column("project", "projects")
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
+/// Contract: the same with chained policies. Alice reads tasks that
+/// require their open project; the project is hers through a grant, the
+/// grant through a membership. After the core's answer, the worker deletes
+/// her membership. Her reads through the system worker are not the
+/// authority's, before or after.
+#[test]
+fn a_chained_policy_row_removed_after_the_answer_is_not_the_authoritys() {
+    for strict in [false, true] {
+        let net = Net::with(chained_schema, AuthorSubject::SYSTEM, author(ALICE));
+        let member = insert(&net.core, "members", text("who", &subject(ALICE)));
+        insert(&net.core, "grants", text("grantee", &subject(ALICE)));
+        project_with_a_task(&net);
+        let query = Query::from("tasks").array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .filter(eq(col("status"), lit(Value::from("open"))))
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        );
+        let first = tab_read(&net, &query, strict);
+        assert!(!first.authority, "strict={strict}: first read");
+        net.settle();
+        let (answer, settled) = served_after(&net, &query, strict, |_| {
+            block_on(net.worker.delete("members", member, Default::default())).unwrap();
+            block_on(net.worker.tick()).unwrap();
+            block_on(net.core.tick()).unwrap();
+        });
+        assert_not_global(&answer, &settled, &format!("strict={strict}"));
+    }
+}
+
+/// Tasks of a project, projects of an org, and orgs read through a grant.
+fn nested_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                table("other")
+                    .column("body", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                table("grants")
+                    .column("grantee", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                table("orgs")
+                    .column("name", ColumnType::Text)
+                    .policies(select_only(exists_mine("grants", "grantee"))),
+            )
+            .table(
+                table("projects")
+                    .column("status", ColumnType::Text)
+                    .fk_column("org", "orgs")
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                table("tasks")
+                    .column("title", ColumnType::Text)
+                    .fk_column("project", "projects")
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
+/// Contract: the same with a policy two relations down. Alice reads tasks
+/// with their project and the project's org, both optional or both
+/// required; the org is hers through a grant, which the worker deletes
+/// after the core's answer. Her reads through the system worker are not
+/// the authority's, before or after.
+#[test]
+fn a_nested_relations_policy_row_removed_after_the_answer_is_not_the_authoritys() {
+    for required in [false, true] {
+        let requirement = if required {
+            ArraySubqueryRequirement::AtLeastOne
+        } else {
+            ArraySubqueryRequirement::Optional
+        };
+        let query = Query::from("tasks").array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .requirement(requirement)
+                .nested(ArraySubquery::new("org", "orgs", "id", "org").requirement(requirement)),
+        );
+        for strict in [false, true] {
+            let case = format!("required={required} strict={strict}");
+            let net = Net::with(nested_schema, AuthorSubject::SYSTEM, author(ALICE));
+            let grant = insert(&net.core, "grants", text("grantee", &subject(ALICE)));
+            let org = insert(&net.core, "orgs", text("name", "o"));
+            let project = insert(
+                &net.core,
+                "projects",
+                BTreeMap::from([
+                    ("status".into(), Value::from("open")),
+                    ("org".into(), Value::Uuid(org.0)),
+                ]),
+            );
+            insert(
+                &net.core,
+                "tasks",
+                BTreeMap::from([
+                    ("title".into(), Value::from("t")),
+                    ("project".into(), Value::Uuid(project.0)),
+                ]),
+            );
+            net.settle();
+            let first = tab_read(&net, &query, strict);
+            assert!(!first.authority, "{case}: first read");
+            net.settle();
+            let (answer, settled) = served_after(&net, &query, strict, |_| {
+                block_on(net.worker.delete("grants", grant, Default::default())).unwrap();
+                block_on(net.worker.tick()).unwrap();
+                block_on(net.core.tick()).unwrap();
+            });
+            assert_not_global(&answer, &settled, &case);
+        }
     }
 }
