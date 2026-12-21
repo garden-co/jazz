@@ -306,8 +306,8 @@ fn forks(reports: &[Report]) -> Vec<Report> {
 /// a later acquisition reads every root, the last successor it verified
 /// and what follows it, and nothing of the 99 successors before: one
 /// rotation later it reads two successor rows where a full replay reads
-/// 101, holds the new key, and records the deeper prefix. A device more
-/// than 16 versions behind replays in full instead.
+/// 101, holds the new key, and records the deeper prefix. A device 16 or
+/// more versions behind (17 predecessor reads) replays in full instead.
 ///
 /// ```text
 /// alice ──rotate ×100──► server ──acquire (full replay, record 100)──► bob
