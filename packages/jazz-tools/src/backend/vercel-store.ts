@@ -141,6 +141,14 @@ export interface VercelStoreOptions {
    */
   rotateAfterMs?: number;
   /**
+   * Read the core's store into memory right after it starts, in parallel
+   * and while it already serves, up to 70% of its memory. A Drive reads a
+   * cold store slowly, page by page, so without it queries can be slow, and
+   * time out, for minutes after a start of a large store. Defaults to
+   * `true`; `false` turns it off.
+   */
+  warm?: boolean;
+  /**
    * Where the core comes from: an npm tarball of
    * `@garden-co/jazz-napi-linux-x64-gnu`, the Node addon the Sandbox runs
    * it with. Defaults to the registry's tarball of the installed version
@@ -818,6 +826,8 @@ export function environmentOf(trust: TrustedWorkload): string | undefined {
 export interface CoreStartOptions {
   /** `vercel({ readWorkers })`. */
   readWorkers?: ReadWorkers;
+  /** `vercel({ warm })`: `false` starts the core without warming its store. */
+  warm?: boolean;
 }
 
 /** The core's options, but its app id, which the Drive keeps. */
@@ -866,6 +876,8 @@ function coreOptions(
     ...(core === undefined ? {} : { memoryWarning: { core } }),
     // Unset, the core runs Auto (or JAZZ_READ_WORKERS, if its Sandbox sets it).
     ...(start.readWorkers === undefined ? {} : { readWorkers: start.readWorkers }),
+    // The core warms its store unless told not to (`vercel({ warm: false })`).
+    ...(start.warm === false ? { warmStore: false } : {}),
   };
 }
 
@@ -1489,6 +1501,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
   const script = Buffer.from(
     startScript(version, tarballUrl, trust, blobs, "", name, {
       readWorkers: options.readWorkers,
+      warm: options.warm,
     }),
   );
 
