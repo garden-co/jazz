@@ -4,8 +4,9 @@
 //! authority serves only through the position below it), so a ledger read
 //! that pins its transaction's snapshot waits for that commit to settle,
 //! and then answers with it. The wait ends when the link can no longer
-//! answer, and a snapshot an earlier read already pinned below the commit
-//! still refuses with `NotObserved`.
+//! answer or after a bound on the store's clock (5 s), and a snapshot an
+//! earlier read already pinned below the commit still refuses with
+//! `NotObserved`: as before the wait, for a hold that stands that long.
 
 use crate::common::duplex_transport::duplex;
 use crate::common::{allow_all_policies, compile_schema};
@@ -126,11 +127,12 @@ impl Net {
 
     /// Releases the hold, then lets alice's replica ask again for the
     /// authority's position: it asks at once when its own commit is
-    /// accepted above what it knows, and again after a wait (well under
-    /// ten seconds) while that ask is answered below it.
+    /// accepted above what it knows, and again 100 ms after an ask answered
+    /// below it. One second is well inside a ledger read's 5 s bound, so a
+    /// read that answers here learned the position; it did not give up.
     fn release(&self, part: CommitRef) {
         block_on(self.core.shard().release(part)).unwrap();
-        self.now.set(self.now.get() + 10_000);
+        self.now.set(self.now.get() + 1_000);
         self.pump();
     }
 
@@ -280,5 +282,54 @@ fn a_ledger_read_at_a_snapshot_pinned_below_its_own_commit_still_refuses() {
         bodies(&answer.expect("a fresh transaction answers")),
         ["alice's own", "before"]
     );
+    net.alice.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a hold that outlasts the wait's bound (5 s on alice's clock)
+/// leaves the read where it was before it waited: refused with
+/// `NotObserved`, for its caller to retry. Just short of the bound it is
+/// still waiting.
+///
+/// ```text
+/// alice ──ledger read──► waits ··· +4.999 s: waiting ··· +5 s: NotObserved
+/// core: hold still standing throughout
+/// ```
+#[test]
+fn a_ledger_read_stops_waiting_for_its_own_commit_after_its_bound() {
+    let (net, _part) = Net::alices_note_above_a_hold();
+    let start = net.now.get();
+    let open = OpenTransactionId::new();
+    block_on(net.alice.begin_serializable(open)).unwrap();
+    let prepared = net.alice.prepare_query(&Query::from("notes")).unwrap();
+    let tx = net.alice.tx_ref(open);
+    let mut read = pin!(tx.ledger_read(&prepared));
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..ROUNDS {
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        net.pump();
+    }
+
+    net.now.set(start + 4_999);
+    for _ in 0..ROUNDS {
+        assert!(
+            read.as_mut().poll(&mut context).is_pending(),
+            "still waiting just short of the bound"
+        );
+        net.pump();
+    }
+
+    net.now.set(start + 5_000);
+    let mut answer = None;
+    for _ in 0..ROUNDS {
+        if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            answer = Some(result);
+            break;
+        }
+        net.pump();
+    }
+    let error = answer
+        .expect("answers once the bound passes")
+        .expect_err("refused below alice's note");
+    assert_eq!(error.code, ErrorCode::NotObserved, "{error}");
     net.alice.abandon_transaction_handle(open).unwrap();
 }
