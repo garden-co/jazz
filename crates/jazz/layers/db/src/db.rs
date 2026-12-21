@@ -15440,9 +15440,12 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     ) -> Result<Vec<CurrentRow>, Error> {
         self.all_prepared_admitted(Ok(prepared), identity, opts, coverage, false)
             .await
-            .map(|(rows, _)| rows)
+            .map(|(rows, ..)| rows)
     }
 
+    /// The rows, the snapshot they were read at (in a serializable
+    /// transaction), and whether the global authority answered the read
+    /// (see [`Self::read_admitted`]).
     async fn all_prepared_admitted(
         &self,
         prepared: Result<&PreparedQuery, Error>,
@@ -15450,7 +15453,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         opts: &ReadOpts,
         coverage: Option<&dyn Fn() -> bool>,
         ledger: bool,
-    ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
+    ) -> Result<(Vec<CurrentRow>, Option<Pos>, bool), Error> {
         let source = &opts.read_view.source;
         if opts.as_of.is_some() {
             return Err(Error::new(
@@ -15723,6 +15726,10 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             .await
     }
 
+    /// Also says whether the global authority answered the read: every
+    /// fetch it made upstream was answered, and answered globally
+    /// (`Db::fetch`). A read that fell back to the replica, or asked
+    /// nothing upstream, was not.
     async fn read_admitted(
         &self,
         prepared: &PreparedQuery,
@@ -15731,7 +15738,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         coverage: Option<&dyn Fn() -> bool>,
         prefix: BatchPrefix,
         admission: &TransactionRead,
-    ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
+    ) -> Result<(Vec<CurrentRow>, Option<Pos>, bool), Error> {
         let tier = opts.tier;
         let include_deleted = opts.read_view.include_deleted;
         let source = &opts.read_view.source;
@@ -15828,7 +15835,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             if pinned {
                 snapshot
             } else {
-                answer.as_ref().map_or(snapshot, |(at, _)| *at)
+                answer.as_ref().map_or(snapshot, |(at, ..)| *at)
             }
         });
         let non_durable = self.db.inner.non_durable.get();
@@ -15867,6 +15874,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 )
                 .await?;
         }
+        let mut authority = answer.as_ref().is_some_and(|(.., global)| *global);
         // A frozen base resolves its snapshot only now: a cold foreground
         // learns the state it was captured at from the fetch above.
         let view = match view.take() {
@@ -15894,13 +15902,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     prefix,
                     snapshot,
                     &base,
-                    answer.as_ref().map(|(_, listed)| listed.as_slice()),
+                    answer.as_ref().map(|(_, listed, _)| listed.as_slice()),
                 )
                 .await?
             }
             None => Vec::new(),
         };
-        if let Some((at, listed)) = &mut answer {
+        if let Some((at, listed, _)) = &mut answer {
             for continuation in &continuations {
                 self.db.remote_shape(&continuation.query)?;
                 let more = self
@@ -15920,8 +15928,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                         source,
                     )
                     .await?;
-                if let Some((_, more)) = more {
-                    listed.extend(more);
+                match more {
+                    Some((_, more, global)) => {
+                        listed.extend(more);
+                        authority &= global;
+                    }
+                    // Its rows are the replica's.
+                    None => authority = false,
                 }
             }
         }
@@ -15971,7 +15984,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             .await?;
         // Only the rows the answer lists are the server's result
         // (INV-SYNC-48), for a read that admits them by other rows.
-        if let Some((at, listed)) = &answer {
+        if let Some((at, listed, _)) = &answer {
             sync::listed_only(&prepared.query, &mut rows, at.seq, listed);
         }
         if let Some(snapshot) = snapshot {
@@ -16014,7 +16027,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 )
                 .await?;
         }
-        Ok((rows, snapshot))
+        Ok((rows, snapshot, authority))
     }
 
     /// A point read is a one-row query, so it validates like any other read.

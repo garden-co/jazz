@@ -3134,7 +3134,11 @@ pub(crate) struct Client {
     /// A live read's position, the connection's, or an own commit past
     /// them moved since results last ran.
     visibility_moved: bool,
-    answers: HashMap<u64, Option<Result<(Pos, Vec<[u8; 16]>), Error>>>,
+    /// One-shot reads asked upstream, by id: `None` until answered. An
+    /// answer is the position it is complete through, the rows it listed,
+    /// and whether the global authority answered it
+    /// ([`SyncMessage::Settled`]'s `global`).
+    answers: HashMap<u64, Option<Result<(Pos, Vec<[u8; 16]>, bool), Error>>>,
     /// Permission preflights asked for; `None` until answered.
     advice: HashMap<u64, Option<PermissionAdvice>>,
     /// Preflights waiting to be sealed before they are sent, by id: their
@@ -3841,8 +3845,11 @@ pub(crate) struct Session {
     /// session's when it declares none.
     bundle: Option<crate::catalogue::BundleId>,
     /// Fetches whose upstream answer arrived, or that this relay already
-    /// asked its upstream to refresh: served from this store.
-    fetched_upstream: BTreeSet<u64>,
+    /// asked its upstream to refresh: served from this store. Each with
+    /// whether its upstream's answer was the global authority's and every
+    /// row it asked for whole arrived: the session's answer is then the
+    /// global authority's too ([`SyncMessage::Settled`]'s `global`).
+    fetched_upstream: BTreeMap<u64, bool>,
     /// Of those, the ones that admit their rows by other rows: the rows
     /// their upstream's answer listed, and the seq it is complete through.
     /// The session is served only those ([`listed_only`]).
@@ -3973,7 +3980,7 @@ impl Session {
             backlog_reads: (None, HashMap::new()),
             version: None,
             bundle: None,
-            fetched_upstream: BTreeSet::new(),
+            fetched_upstream: BTreeMap::new(),
             fetched_listed: HashMap::new(),
             parked_pulls: Vec::new(),
             deferred_masks: BTreeSet::new(),
@@ -13196,8 +13203,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Ask the server for one read and wait for its answer, unless the
     /// link cannot answer or `deadline` passes. Returns the server seq the
-    /// answer is complete through and the rows it listed, if it answered,
-    /// or why it refused.
+    /// answer is complete through, the rows it listed, and whether the
+    /// global authority answered it (directly, or through relays that
+    /// settle by their upstream: [`SyncMessage::Settled`]'s `global`), if
+    /// it answered, or why it refused. An answer whose left-out rows,
+    /// asked for whole, had not arrived when the read stopped waiting for
+    /// them is not the authority's: the replica may hold them as it last
+    /// had them.
     /// `strict` (a Remote read): the read waits for an answer while the
     /// link is down or there is no server, asking again on each new
     /// connection, since an answer the last one owed is lost with it.
@@ -13219,7 +13231,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         coverage: Option<&dyn Fn() -> bool>,
         strict: bool,
         view: &ReadViewSourceSpec,
-    ) -> Result<Option<(Pos, Vec<[u8; 16]>)>, Error> {
+    ) -> Result<Option<(Pos, Vec<[u8; 16]>, bool)>, Error> {
         let tier = reach.tier;
         let lease = self.write_operation().await;
         // Held on a live link: leaving it (even for a new attempt) releases
@@ -13272,7 +13284,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             db: self,
             asked: None,
         };
-        let answer = loop {
+        let mut answer = loop {
             let step = self
                 .poll_operation(|| {
                     let inner = self.inner.without_overlay();
@@ -13388,7 +13400,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     let inner = self.inner.without_overlay();
                     let client = inner.client().expect("client");
                     if !client.owes(id) {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(true));
                     }
                     // As for its answer: a link this store refused answers
                     // nothing, and a Remote read fails with why.
@@ -13400,7 +13412,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if (!strict && (replaced || !answerable(inner)))
                         || deadline.is_some_and(|d| Instant::now() >= d)
                     {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(false));
                     }
                     Poll::Pending
                 })
@@ -13408,7 +13420,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Some(mut client) = self.inner.without_overlay().client_mut() {
                 client.owed.remove(&id);
             }
-            waited?;
+            // Stopped waiting before the rows arrived: the result is
+            // partly the replica's.
+            if !waited? && let Some((_, _, global)) = &mut answer {
+                *global = false;
+            }
         }
         // An answer lists its result's rows (as of `at`, for a pinned
         // read): cached rows the replica's settled view of it holds and the
@@ -14690,7 +14706,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.owed.insert(id, None);
                             }
                             if let Some(slot) = client.answers.get_mut(&id) {
-                                *slot = Some(Ok((at, members.unwrap_or_default())));
+                                *slot = Some(Ok((at, members.unwrap_or_default(), global)));
                                 client.relay_ready |=
                                     client.relayed_fetches.iter().any(|f| f.upstream == id);
                             }
@@ -16002,6 +16018,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             let answer = client.answers.remove(&fetch.upstream).flatten();
+            // Given up before the rows its answer left out arrived whole:
+            // this store may hold them as it last had them.
+            let owed = client.owes(fetch.upstream);
             client.owed.remove(&fetch.upstream);
             let SyncMessage::Read { id, .. } = fetch.message else {
                 continue;
@@ -16013,7 +16032,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     code: error.code,
                     message: error.message,
                 }),
-                Some(Ok((through, listed))) => {
+                Some(Ok((through, listed, global))) => {
                     // A read pinned past what the upstream had settled was
                     // answered as of what it had: so is the session's.
                     let mut message = fetch.message;
@@ -16049,9 +16068,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             ));
                         }
                     }
-                    ready.push((*id, message));
+                    ready.push((*id, message, global && !owed));
                 }
-                None => ready.push((*id, fetch.message)),
+                None => ready.push((*id, fetch.message, false)),
             }
         }
         if kept.iter().any(|fetch| !fetch.strict) {
@@ -16073,8 +16092,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let ready = ready
             .into_iter()
-            .map(|(id, message)| {
-                session.fetched_upstream.insert(id);
+            .map(|(id, message, global)| {
+                session.fetched_upstream.insert(id, global);
                 message
             })
             .collect();
@@ -17408,6 +17427,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             )
             .then(|| message.clone());
+            // Whether its upstream's answer, if it had one, was the global
+            // authority's: kept should it be served again below.
+            let fetched_globally = read.is_some_and(|id| {
+                self.inner.without_overlay().sessions.borrow()[index]
+                    .fetched_upstream
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(false)
+            });
             // A message served while the chunk store fetches the nodes it
             // needs is served again once they arrive.
             let again = (fetch.is_none() && self.inner.without_overlay().chunks.store().is_some())
@@ -17448,7 +17476,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     self.inner.without_overlay().sessions.borrow_mut()[index]
                         .fetched_upstream
-                        .insert(id);
+                        .insert(id, fetched_globally);
                     let fetch = fetch.expect("a fetch");
                     self.note_held(&mut barrier, &fetch);
                     held.push_back(fetch);
@@ -20282,13 +20310,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // the next. A read as of a snapshot reference is this
                 // store's: the reference names commits it settled.
                 let snapshot = frozen_at(&view).cloned();
+                // Served after its upstream's answer, which was the global
+                // authority's (see `Session::fetched_upstream`).
+                let mut fetched_globally = false;
                 let (relay, refresh) = if matches!(*view, ReadViewSourceSpec::Snapshot { .. }) {
                     (None, false)
                 } else {
                     let inner = self.inner.without_overlay();
-                    let answered = inner.sessions.borrow_mut()[index]
+                    let fetched = inner.sessions.borrow_mut()[index]
                         .fetched_upstream
                         .remove(&id);
+                    let answered = fetched.is_some();
+                    fetched_globally = fetched == Some(true);
                     let client = inner.client();
                     let upstream = client
                         .as_ref()
@@ -20819,8 +20852,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     through,
                     members: Some(rows.iter().map(|r| *r.id.0.as_bytes()).collect()),
                     // A strict read at a relay is served once its upstream
-                    // answered, from the settled rows alone.
-                    global: authority || strict,
+                    // answered, from the settled rows alone. Any other read
+                    // a relay served once its upstream answered it globally
+                    // (and every row that answer asked for whole arrived)
+                    // is that answer, read from the store it reconciled:
+                    // what its upstream settled, with this store's own
+                    // pending versions shown unaccepted, as a replica shows
+                    // its own. One served from this store alone is not.
+                    global: authority || strict || fetched_globally,
                 });
             }
             SyncMessage::Commit {
@@ -23114,7 +23153,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 };
                 {
                     // It reads as far as the answer it fetched settled.
-                    if let Some((at, _)) = &fetched
+                    if let Some((at, ..)) = &fetched
                         && spec.position == Position::Known
                     {
                         spec.position = Position::At(*at);
@@ -23128,10 +23167,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .run_for_reader_reporting(&run, identity, &spec, false)
                         .await?;
                     match &fetched {
-                        Some((_, listed)) if as_of.is_some() => {
+                        Some((_, listed, _)) if as_of.is_some() => {
                             listed_as_of(&prepared.query, &mut roots, listed);
                         }
-                        Some((at, listed)) => {
+                        Some((at, listed, _)) => {
                             listed_only(&prepared.query, &mut roots, at.seq, listed);
                         }
                         None => {}
