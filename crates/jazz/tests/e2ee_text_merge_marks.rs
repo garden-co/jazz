@@ -112,6 +112,7 @@ impl Body {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: allow_all_policies(),
+                sharding: None,
                 branch_by: vec!["branch_id".into()],
                 history: Default::default(),
             },

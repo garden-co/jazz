@@ -11203,7 +11203,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// served to the reading session, or (one it wasn't, as after a restart)
     /// from the cut's own time, which is no later. A retry pins a fresh
     /// snapshot.
-    async fn require_complete(
+    pub(super) async fn require_complete(
         &self,
         prepared: &PreparedQuery,
         author: AuthorSubject,
@@ -11656,12 +11656,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 "snapshot references with a local base (captured before SQLite)",
             ));
         }
-        // A replica reads snapshots from its own store: it must already hold
-        // the authority state the reference was captured at.
-        let horizon = match self.client() {
-            Some(client) => client.known,
-            None => self.seq.get(),
-        };
+        // A replica needs the base locally. On an authority a pending
+        // shard hold can keep already numbered writes unsettled.
+        let horizon = self.served_through();
         if snapshot.global_base.0 > horizon {
             return Err(snapshot_unavailable(
                 "it was captured past the authority state this store has synced",
@@ -11676,6 +11673,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let tx = dot.time.0;
             match self.settled(node, tx).await? {
                 Some(Some(seq)) => {
+                    if self.client().is_none() && seq.seq > horizon {
+                        return Err(snapshot_unavailable("a snapshot commit is still unsettled"));
+                    }
                     cut.extra.push(versioned(seq, node, tx));
                     continue;
                 }
@@ -13459,7 +13459,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if !self.is_client() {
                 return Ok(SnapshotRef {
                     owner: node,
-                    global_base: GlobalTime(self.inner.without_overlay().seq.get()),
+                    global_base: GlobalTime(self.inner.without_overlay().served_through()),
                     local_base: TxTime(0),
                     dots: Vec::new(),
                 });
@@ -19911,6 +19911,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // schema version does; commits by stored names (see below).
         let db = self.session_db(index).await;
         let active_schema = db.operation_schema();
+        if let SyncMessage::Read { view, span, .. } = &message
+            && self.session_features(index) & crate::wire::FEATURE_EXACT_SNAPSHOTS != 0
+        {
+            let pinned = match span {
+                ReadSpan::Once { at, .. } => *at,
+                ReadSpan::Live => None,
+            };
+            let frozen = frozen_at(view).map(|s| s.global_base.0);
+            if let Some(at) = pinned.max(frozen) {
+                self.shard().close_snapshot_locked(at).await?;
+            }
+        }
         match message {
             SyncMessage::Read {
                 id,

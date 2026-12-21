@@ -2067,6 +2067,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     ) {
         if let Some(owner_session) = self.sessions.get(&session) {
             owner_session.queues.features.set(features);
+        } else if let Some(thin) = self.thin.get_mut(&session) {
+            thin.features = features;
         }
     }
 

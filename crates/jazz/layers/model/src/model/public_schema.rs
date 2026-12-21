@@ -6,8 +6,8 @@ pub use crate::model::public_api::types::{
     ColumnDescriptor, ColumnMergeStrategy, ColumnName, ColumnType, E2eeDeclarations,
     EncryptedColumn, EncryptionEntry, EncryptionSettings, HistoryPolicy, HistoryRetention,
     LegacyEnumCase, OperationPolicy, OrderedRowDelta, QueryResult, QueryResultField, Row, RowDelta,
-    RowDescriptor, Schema, SchemaBuilder, SchemaHash, TableName, TablePolicies, TableSchema,
-    TableSchemaBuilder, Value, permissions, policy_expr,
+    RowDescriptor, Schema, SchemaBuilder, SchemaHash, ShardingRule, TableName, TablePolicies,
+    TableSchema, TableSchemaBuilder, Value, permissions, policy_expr,
 };
 pub use crate::model::public_api::types::{
     DEFAULT_MERGE_FN, PlainType, TextMerge, check_supported_merge_fn, normalized_merge_fn,

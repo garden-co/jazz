@@ -191,7 +191,11 @@ the shard ownership above are outside this repository and stay exploratory
   its leader's entries at the leader's positions (`number_at`), takes the
   leader's fixed and observed positions uncapped by its own clock
   (`follow`), and stamps the leader's writes with the leader's time
-  (`stamp_of` / `stamp`). A follower that takes over (`lead`) waits until
+  (`stamp_of` / `stamp`). Before serving requests on a new or reopened
+  follower, the host calls `follow` with the last applied position (zero
+  for an empty log). A follower refuses exact snapshots beyond its
+  applied position, even when its local clock is ahead.
+  A follower that takes over (`lead`) waits until
   its clock passes the highest position it applied plus
   `HLC_MAX_OFFSET_MS` before it numbers, and a restart during that wait
   waits again (`INV-SHARD-21`), so it never numbers below a position its

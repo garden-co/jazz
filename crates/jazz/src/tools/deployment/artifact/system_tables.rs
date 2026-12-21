@@ -132,6 +132,7 @@ fn table(columns: &[Col], single: &[&str], composite: &[&[&str]]) -> TableSchema
             .map(|index| index.iter().map(|c| (*c).into()).collect())
             .collect(),
         policies: TablePolicies::default(),
+        sharding: None,
         branch_by: Vec::new(),
         history: HistoryRetention::Full,
     }
