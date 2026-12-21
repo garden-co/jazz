@@ -1047,10 +1047,28 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         }
     };
 
+    // Only this native authority host opts in. A backend-stated user
+    // session may carry an ordinary browser's Hello. A gateway authenticates
+    // the upgrade separately, without changing the session's RLS identity.
+    let mut host_features = jazz::wire::FEATURE_HEARTBEAT;
+    if admission.requested_link == RequestedWebSocketLink::OrdinarySession
+        && (matches!(
+            admission.trust,
+            CommitUnitTrust::TrustedBackend | CommitUnitTrust::TrustedAuthority
+        ) || crate::middleware::auth::validate_admin_secret(
+            request_headers
+                .get(crate::middleware::workload::ADMIN_SECRET_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            &state.auth_config,
+        )
+        .is_ok())
+    {
+        host_features |= jazz::wire::FEATURE_EXACT_SNAPSHOTS;
+    }
     let hello = match crate::portable::handshake::negotiate_hello(
         &first,
         bootstrap_catalogue,
-        jazz::wire::FEATURE_HEARTBEAT,
+        host_features,
     ) {
         Ok(hello) => hello,
         Err(error) => {
@@ -9347,6 +9365,65 @@ mod tests {
             thin_answer(&mut other, 1).await,
             ThinBody::Error { code, .. } if code == "Argument"
         ));
+    }
+
+    /// A backend-stated session still speaks for Alice. Only the authority's
+    /// trusted peer may request exact snapshots on her behalf. Exercise the wire
+    /// directly because ordinary clients never offer this extension.
+    #[tokio::test]
+    async fn exact_snapshots_require_a_trusted_peer() {
+        use jazz::wire::{FEATURE_EXACT_SNAPSHOTS as EXACT, FEATURE_THIN_RESULTS as THIN};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (state, schema) = private_docs_state().await;
+        let bundle = publish_source_bundle(&state, &schema).await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+        for (secret, offered, expected) in [
+            (None, EXACT, 0),
+            (Some("wrong"), THIN | EXACT, THIN),
+            (Some("admin-secret"), THIN, THIN),
+            (Some("admin-secret"), THIN | EXACT, THIN | EXACT),
+            (Some("admin-secret"), EXACT, EXACT),
+        ] {
+            let mut request = ws_url(addr, state.app_id).into_client_request().unwrap();
+            if let Some(secret) = secret {
+                request
+                    .headers_mut()
+                    .insert("x-jazz-admin-secret", secret.parse().unwrap());
+            }
+            let (mut ws, _) = connect_async(request).await.unwrap();
+            ws.send(WsMessage::Binary(
+                ws_pinned_session_prelude(alice, &bundle).into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMessage::Binary(
+                ws_client_hello_batch_with_features(offered).into(),
+            ))
+            .await
+            .unwrap();
+            let response = receive_required_ws_encoded_frames(&mut ws).await;
+            let WireFrame::Hello(hello) = decode_frame(&response[0]).unwrap() else {
+                panic!("expected server hello");
+            };
+            assert_eq!(hello.features, expected);
+            if expected == THIN {
+                send_thin(
+                    &mut ws,
+                    1,
+                    jazz::thin::ThinOp::CloseSnapshot {
+                        at: 1,
+                        transaction: None,
+                    },
+                )
+                .await;
+                let response = receive_required_ws_encoded_frames(&mut ws).await;
+                assert!(
+                    matches!(decode_frame(&response[0]).unwrap(), WireFrame::Error(error) if error.code == WireErrorCode::MalformedFrame)
+                );
+            }
+        }
     }
 
     /// Alice's two connections have different grants. Opening the second

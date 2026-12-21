@@ -1429,6 +1429,11 @@ those bytes are refused with it at once until the fetch backoff ends.
   bindings hand to JavaScript, until `Unsubscribe` (answered `Closed` on the
   live query's id, then `Ok`) or an error that ends it.
 - Exact snapshots v1 is an opt-in authority extension on wire v6.
+  Only trusted backend and admin links to a native authority may negotiate
+  it. A gateway forwarding a user session authenticates the WebSocket
+  upgrade with `X-Jazz-Admin-Secret` for this capability alone. The prelude
+  still determines the session's identity and permissions. A backend-stated
+  user session alone cannot opt in. Client relay links cannot opt in.
   `FEATURE_EXACT_SNAPSHOTS` (bit 23) enables `CloseSnapshot` (appended thin
   op tag 19, postcard fields `at: u64`, `transaction: Option<String>` in
   order). The authority closes through the requested position and, if an

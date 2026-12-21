@@ -58,7 +58,6 @@ pub fn negotiate_hello(
         current_wire_features()
             | jazz::wire::FEATURE_THIN_RESULTS
             | jazz::wire::FEATURE_THIN_VIEW_PARTIAL_UPDATES
-            | jazz::wire::FEATURE_EXACT_SNAPSHOTS
             | host_features,
     )?;
     // A downstream browser may be authority-unbound while still accepting the
