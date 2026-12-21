@@ -119,7 +119,7 @@ fn mallory(db: &Db) -> WriteIdentity {
             Value::String("mallory".to_owned()),
         )]),
     ));
-    WriteIdentity::Session(author)
+    db.session_as_bound(author)
 }
 
 /// The denial's message, checked to be one and to keep within what the
@@ -157,7 +157,7 @@ fn every_denial_names_the_table_and_the_operation_and_nothing_more() {
         "cards",
         code(SECRET),
         InsertOptions {
-            identity: mallory,
+            identity: mallory.clone(),
             ..Default::default()
         },
     )));
@@ -171,7 +171,7 @@ fn every_denial_names_the_table_and_the_operation_and_nothing_more() {
         id(1),
         code(SECRET),
         UpdateOptions {
-            identity: mallory,
+            identity: mallory.clone(),
             ..Default::default()
         },
     )));
@@ -185,7 +185,7 @@ fn every_denial_names_the_table_and_the_operation_and_nothing_more() {
         id(2),
         code("other"),
         UpdateOptions {
-            identity: mallory,
+            identity: mallory.clone(),
             ..Default::default()
         },
     )));
@@ -199,7 +199,7 @@ fn every_denial_names_the_table_and_the_operation_and_nothing_more() {
         id(2),
         code("other"),
         UpsertOptions {
-            identity: mallory,
+            identity: mallory.clone(),
             ..Default::default()
         },
     )));
@@ -212,7 +212,7 @@ fn every_denial_names_the_table_and_the_operation_and_nothing_more() {
         "cards",
         id(1),
         DeleteOptions {
-            identity: mallory,
+            identity: mallory.clone(),
             ..Default::default()
         },
     )));
@@ -234,7 +234,7 @@ fn a_refused_delete_reads_like_one_of_a_missing_row() {
             "cards",
             row,
             DeleteOptions {
-                identity: mallory,
+                identity: mallory.clone(),
                 ..Default::default()
             },
         )))

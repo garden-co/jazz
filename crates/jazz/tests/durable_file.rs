@@ -1573,3 +1573,89 @@ fn a_process_killed_mid_commit_leaves_the_row_matching_the_data() {
         .mergeable_tx_id();
     assert!(next > committed, "numbers above every committed seq");
 }
+
+/// A replica's pending session commit, resent after a restart over its
+/// trusted link, goes up as the session that wrote it, with the claims it
+/// was written with: not the claims bound to the account by then, and not
+/// as an unchecked attribution. The replica checks nothing here (its
+/// schema allows all), so the authority alone decides by those claims.
+#[test]
+fn a_resent_session_commit_keeps_the_claims_it_was_written_with() {
+    use jazz::db::WriteIdentity;
+    let org = || jazz::query::provider_claim_key("orgId");
+    let in_org = |name: &str| BTreeMap::from([(org(), Value::String(name.to_owned()))]);
+    let own = || common::session_eq("label", &["claims", "orgId"]);
+    let guarded = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("items")
+                    .column("label", ColumnType::Text)
+                    .column("n", ColumnType::BigInt)
+                    .policies(
+                        jazz::tools::TablePolicies::new()
+                            .with_select(jazz::tools::PolicyExpr::True)
+                            .with_insert(own()),
+                    ),
+            )
+            .build(),
+    );
+    let server = block_on(Db::open_history_complete(DbConfig::new(
+        guarded,
+        DbIdentity {
+            node: NodeUuid::from_bytes([0xe1; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    let alice = AuthorSubject::for_test_bytes([0x61; 16]);
+    let labelled = |n: u64, label: &str| {
+        BTreeMap::from([
+            ("label".to_owned(), Value::String(label.to_owned())),
+            ("n".to_owned(), Value::I64(n as i64)),
+        ])
+    };
+    let path = scratch("resent-session");
+    {
+        let replica = open_file(&path, 0x0a);
+        block_on(replica.set_remote_link_hint(jazz::db::RemoteLinkHint::Failed));
+        // Session a writes its own org's row, then one of org b's (which
+        // the authority must refuse); neither reaches it before the quit.
+        for (n, label) in [(1, "a"), (2, "b")] {
+            block_on(replica.insert(
+                "items",
+                labelled(n, label),
+                InsertOptions {
+                    row_id: Some(row(n)),
+                    identity: WriteIdentity::session(alice, in_org("a")),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+    }
+    let replica = open_file(&path, 0x0a);
+    // Another session of alice's, in org b, is bound by the time of the
+    // resend.
+    block_on(replica.set_identity_claims(alice, in_org("b")));
+    let (client_side, server_side) = duplex();
+    block_on(replica.connect_upstream(client_side));
+    block_on(replica.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    server
+        .accept_subscriber(server_side, AuthorSubject::SYSTEM)
+        .unwrap();
+    let _ = drive(
+        &[&replica, &server, &replica],
+        replica.wait_for_pending_writes(DurabilityTier::Global),
+    );
+    let prepared = server.prepare_query(&Query::from("items")).unwrap();
+    let labels: Vec<Value> = block_on(server.all(&prepared, ReadOpts::default()))
+        .unwrap()
+        .into_iter()
+        .map(|row| row.cell("label").unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![Value::String("a".to_owned())],
+        "session a's own row lands; its org b row is refused"
+    );
+}

@@ -419,7 +419,7 @@ fn a_grant_and_a_negated_block_compose_with_all_of() {
 
 fn as_session(author: AuthorSubject) -> InsertOptions {
     InsertOptions {
-        identity: WriteIdentity::Session(author),
+        identity: WriteIdentity::session(author, Default::default()),
         ..Default::default()
     }
 }

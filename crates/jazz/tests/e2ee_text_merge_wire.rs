@@ -1291,7 +1291,7 @@ fn insert_resolution(core: &Db, mut cells: BTreeMap<String, Value>) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))
@@ -2095,7 +2095,7 @@ fn resolve_on_main(core: &Db, at: u64) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))

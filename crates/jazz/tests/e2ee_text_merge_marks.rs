@@ -688,7 +688,10 @@ impl Net {
                 ("value".to_owned(), some(framed(&seal(merged.as_deref())))),
             ]),
             InsertOptions {
-                identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([0x50; 16])),
+                identity: WriteIdentity::session(
+                    AuthorSubject::for_test_bytes([0x50; 16]),
+                    Default::default(),
+                ),
                 ..Default::default()
             },
         ))

@@ -821,7 +821,7 @@ impl DeepRoom {
             ]),
             InsertOptions {
                 row_id: Some(id),
-                identity: WriteIdentity::Session(user(member)),
+                identity: WriteIdentity::session(user(member), Default::default()),
                 // Newer than all seeded history.
                 updated_at_ms: Some(BASE_MS + SPAN_MS + k as u64),
                 ..Default::default()

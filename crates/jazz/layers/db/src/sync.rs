@@ -11778,8 +11778,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let author = author.map_err(|e| {
                     crate::format::unsupported(format_args!("a pending commit's author: {e}"))
                 })?;
-                let session = matches!(acting, Acting::Session { .. });
-                ops.iter_mut().for_each(|op| op.attribute(author, session));
+                let session = match &acting {
+                    Acting::Session { claims, .. } => Some(Arc::new(claims.clone())),
+                    _ => None,
+                };
+                ops.iter_mut()
+                    .for_each(|op| op.attribute(author, session.clone()));
             }
             // Its rows as this store holds them, each at the commit's local
             // seq (the current version, or history under a later pending
@@ -12642,8 +12646,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     /// [`Db::record_upload`] of ops already named by stored names.
     /// `claims`: the claims its session writes were staged with, when they
-    /// were staged before now (a transaction); otherwise its author's
-    /// registered claims are read now.
+    /// were staged before now (a transaction); otherwise those its session
+    /// writes carry.
     pub(crate) async fn record_stored_upload(
         &self,
         ops: Vec<StagedOp>,
@@ -12674,14 +12678,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             None => Acting::Own,
             Some(author) if session => Acting::Session {
                 author: author.canonical().to_owned(),
-                claims: claims.unwrap_or_else(|| {
-                    inner
-                        .claims
-                        .borrow()
-                        .get(&author)
-                        .cloned()
-                        .unwrap_or_default()
-                }),
+                claims: claims
+                    .or_else(|| {
+                        ops.iter()
+                            .find_map(StagedOp::session_claims)
+                            .map(|claims| (*claims).clone())
+                    })
+                    .unwrap_or_default(),
             },
             Some(author) => Acting::Attributed {
                 author: author.canonical().to_owned(),
@@ -14125,7 +14128,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return PermissionAdvice::Unknown;
         }
         let who = match identity {
-            Some(author) => Who::Session(author),
+            Some(author) => Who::Session(Principal::registered(author)),
             None => Who::Local,
         };
         let op = match action {
@@ -20225,7 +20228,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     {
                         self.inner
                             .without_overlay()
-                            .check_acts_pinned(index, policy, who)
+                            .check_acts_pinned(index, policy, who.clone())
                             .await
                             .map(|()| who)
                     }
@@ -20233,8 +20236,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .await
                 {
                     Ok(who) => {
-                        let identity = match who {
-                            Who::Session(author) => Some(author),
+                        let identity = match &who {
+                            Who::Session(principal) => Some(principal.author),
                             _ => policy,
                         };
                         let vouched = vouched(policy, who, acting);
@@ -20974,7 +20977,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             {
                                 self.inner
                                     .without_overlay()
-                                    .check_acts_pinned(index, policy, who)
+                                    .check_acts_pinned(index, policy, who.clone())
                                     .await
                                     .map_err(|error| (error, Vec::new()))?;
                                 let (ops, mut roots) = db
@@ -20992,10 +20995,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     roots,
                                     settle: Default::default(),
                                 };
-                                let vouched = vouched(policy, who, acting);
+                                let vouched = vouched(policy, who.clone(), acting);
                                 self.with_claims(vouched, async || {
                                     db.authorize_commit(
-                                        who,
+                                        who.clone(),
                                         policy,
                                         kind,
                                         ops,
@@ -22051,7 +22054,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
                     for op in &prepared {
-                        let applied = inner.apply_as(op, who, seq, None, Some(retention)).await;
+                        let applied = inner
+                            .apply_as(op, who.clone(), seq, None, Some(retention))
+                            .await;
                         // What the write's text merges derived (a spliced
                         // value, a consolidation's new nodes) is bound by
                         // the write itself. Kept, a later write of a value
@@ -22431,8 +22436,8 @@ fn vouched(
     acting: Acting,
 ) -> Option<(AuthorSubject, BTreeMap<String, Value>)> {
     match (who, acting) {
-        (Who::Session(author), Acting::Session { claims, .. }) if policy.is_none() => {
-            Some((author, claims))
+        (Who::Session(principal), Acting::Session { claims, .. }) if policy.is_none() => {
+            Some((principal.author, claims))
         }
         _ => None,
     }
@@ -22494,17 +22499,19 @@ fn commit_who(policy: Option<AuthorSubject>, acting: &Acting) -> Result<Who, Err
     match (policy, author) {
         // A node's own writes (it names itself as the system at that node)
         // over a session link are that session's: the link decides.
-        (Some(session), Some(AuthorSubject::SystemAt(_))) => Ok(Who::Session(session)),
+        (Some(session), Some(AuthorSubject::SystemAt(_))) => {
+            Ok(Who::Session(Principal::registered(session)))
+        }
         // A session link cannot vouch for the sessions it writes as: their
         // writes are checked as the link's own.
-        (Some(link), Some(_)) if session => Ok(Who::Session(link)),
+        (Some(link), Some(_)) if session => Ok(Who::Session(Principal::registered(link))),
         (Some(session), Some(author)) if author != session => Err(Error::new(
             ErrorCode::WriteRejected,
             "attribution requires a trusted serving node",
         )),
-        (Some(session), _) => Ok(Who::Session(session)),
+        (Some(session), _) => Ok(Who::Session(Principal::registered(session))),
         (None, Some(author)) if session && author != AuthorSubject::SYSTEM => {
-            Ok(Who::Session(author))
+            Ok(Who::Session(Principal::registered(author)))
         }
         (None, Some(author)) if author != AuthorSubject::SYSTEM => Ok(Who::Attributed(author)),
         (None, _) => Ok(Who::Local),
@@ -22540,7 +22547,7 @@ async fn readable_version<Driver: SqlConnection + Send>(
             row,
             key,
             (at, None),
-            author,
+            &Principal::registered(author),
             Operation::Select,
         )
         .await
@@ -22780,7 +22787,14 @@ async fn readable<Driver: SqlConnection + Send>(
     };
     let table = owned_table(policies, table)?;
     inner
-        .check_in(policies, table, row, key, author, Operation::Select)
+        .check_in(
+            policies,
+            table,
+            row,
+            key,
+            &Principal::registered(author),
+            Operation::Select,
+        )
         .await
 }
 
@@ -22838,7 +22852,14 @@ async fn readable_existing<Driver: SqlConnection + Send>(
     };
     let table = owned_table(policies, table)?;
     inner
-        .check_in_existing(policies, table, row, key, author, Operation::Select)
+        .check_in_existing(
+            policies,
+            table,
+            row,
+            key,
+            &Principal::registered(author),
+            Operation::Select,
+        )
         .await
 }
 

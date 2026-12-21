@@ -660,7 +660,10 @@ mod executing_policy_context {
         let governed = db.governed_view(db.current_schema().version_id()).unwrap();
         let pinned = pinned(&db, &bundle);
         let opts = InsertOptions {
-            identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([1; 16])),
+            identity: WriteIdentity::session(
+                AuthorSubject::for_test_bytes([1; 16]),
+                Default::default(),
+            ),
             ..Default::default()
         };
         let cells = [("body".into(), Value::String("new note".into()))].into();

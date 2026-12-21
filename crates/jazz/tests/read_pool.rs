@@ -513,7 +513,7 @@ fn origin_writes_do_not_reopen_a_worker() {
                         "items",
                         BTreeMap::from([("label".to_owned(), Value::String(format!("i{n:02}")))]),
                         InsertOptions {
-                            identity: WriteIdentity::Session(user),
+                            identity: WriteIdentity::session(user, Default::default()),
                             ..Default::default()
                         },
                     )

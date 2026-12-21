@@ -382,7 +382,7 @@ fn commit_as(
             cells,
             InsertOptions {
                 row_id: Some(row),
-                identity: WriteIdentity::Session(who),
+                identity: WriteIdentity::session(who, Default::default()),
                 ..Default::default()
             },
         ));
