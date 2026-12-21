@@ -4341,6 +4341,16 @@ before it, the device has nothing to compare with (§8).
   host write's fallback, which runs at its deadline, gives the read two
   seconds; a store that does not answer by then grants nothing, and the
   write stops with nothing sealed.
+- Since a keep that changes nothing writes nothing, a runtime no longer
+  takes another runtime's changes to a held-key document (records of a
+  newer format it carries, the removal counter, keys it stored) at every
+  acquisition; it takes them at its next save of that document, which
+  meets the other runtime's revision, reads the document again and keeps
+  both (§6.2). Nothing is lost: the store holds both runtimes' changes,
+  and until then this runtime only holds less of them in memory. A
+  `refused` mark is set only on a refused or lost creation's key, under
+  that creation's own root, by the runtime that settles it; an
+  acquisition keeps the chain's root, never that one.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local

@@ -1648,3 +1648,73 @@ fn a_newer_runtime_s_device_document_is_ours_only_in_our_incarnation() {
         drop(fresh);
     });
 }
+
+/// The held-key document of `store`'s only space root: its name and the
+/// removal counter it stores.
+fn held_document(store: &MemoryStore) -> (String, String, u64) {
+    let scope = store.scopes().pop().unwrap();
+    let name = block_on(store.list(&scope))
+        .unwrap()
+        .into_iter()
+        .find(|name| name.starts_with("held-"))
+        .unwrap();
+    let bytes = block_on(store.load(&scope, &name)).unwrap().unwrap().bytes;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let removals = value["revision"].as_u64().unwrap();
+    (scope, name, removals)
+}
+
+/// Contract: a keep that changes nothing writes nothing, so it no longer
+/// takes in another runtime's change to the held-key document; nothing of
+/// that change is lost. Here another runtime of bob's device stores the
+/// document with a higher removal counter. Bob's next acquisition, which
+/// brings nothing new, saves nothing; the one after, which brings a key,
+/// meets that runtime's revision, reads the document again and stores
+/// both: the counter and every key, which a restart holds (§6.4).
+///
+/// ```text
+/// bob holds K0..K2 ── another runtime: document saved, counter 7
+/// bob ──acquire (nothing new)──► no save
+/// alice ──rotate──► bob ──acquire (K3)──► conflict, read again, save
+///   ──► stored: counter 7, K0..K3 ──reopen──► K0..K3 held
+/// ```
+#[test]
+fn another_runtime_s_held_document_change_survives_a_keep_that_writes_nothing() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space), [0, 1, 2]);
+
+        let (scope, name, removals) = held_document(&bob.store);
+        let stored = block_on(bob.store.load(&scope, &name)).unwrap().unwrap();
+        let text = String::from_utf8(stored.bytes).unwrap();
+        let from = format!(r#""revision":{removals}"#);
+        assert_eq!(text.matches(&from).count(), 1);
+        let changed = text.replacen(&from, r#""revision":7"#, 1);
+        let incarnation = block_on(bob.store.open_scope(&scope)).unwrap();
+        block_on(bob.store.save(
+            &scope,
+            incarnation,
+            &name,
+            changed.as_bytes(),
+            Some(stored.revision),
+        ))
+        .unwrap();
+
+        let before = revisions(&bob.store);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(saves_since(&before, &bob.store), saves(&[]), "nothing new");
+        assert_eq!(held_document(&bob.store).2, 7);
+
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space), [0, 1, 2, 3]);
+        assert_eq!(held_document(&bob.store).2, 7, "the counter is kept");
+
+        let reopened = Device::open(&server, bob.who, bob.store.clone(), 3);
+        assert_eq!(reopened.held_depths(space), [0, 1, 2, 3]);
+    });
+}
