@@ -2609,6 +2609,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 deferred: RefCell::new(None),
                 trusted_rows: RefCell::new(BTreeMap::new()),
                 inherited_heads: RefCell::new(HashMap::new()),
+                unit_deletes: RefCell::new(Vec::new()),
                 column_codes: RefCell::default(),
                 gone: RefCell::new(Vec::new()),
                 #[cfg(any(test, feature = "testing"))]
@@ -4834,7 +4835,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .db_scope("w", async || {
                     // Boxed: applying a write is a large future, and every
                     // scope above would otherwise carry and move its state.
+                    inner.unit_deletes.borrow_mut().clear();
                     let handle = Box::pin(apply(inner, seq, origin, ops)).await?;
+                    inner.prune_unit_deletes().await?;
                     // The authority records the fate of a commit made under a
                     // client's id in the commit itself.
                     {
@@ -8652,6 +8655,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
+        self.unit_deletes.borrow_mut().clear();
     }
 
     /// Note a unit's fresh insert of `row` on branch `key` (see
@@ -8691,6 +8695,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
+        self.unit_deletes.borrow_mut().clear();
     }
 
     /// End a unit written at `seq`: ground its writes (SPEC 7). The first
@@ -10760,6 +10765,58 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// For a latest-only table whose row's current version is an accepted
+    /// tombstone that authored no content ([`STATE_NO_CONTENT`]), drop
+    /// every accepted version in its history too (`INV-HIST-26`). Such a
+    /// tombstone holds the cells of the version it deleted, so keyed fanout
+    /// reads the row's keys from it and the superseded image is a second
+    /// copy of the row; no later write is built over a deleted row (a
+    /// restore supersedes the tombstone). A tombstone whose commit also
+    /// wrote the row (an update and a delete in one transaction, or an edit
+    /// merged over a delete) holds other cells than the version it
+    /// superseded, which keyed fanout still reads to find the subscriptions
+    /// the row leaves: that one stays, as for any write. Pending versions
+    /// stay, and a tombstone that is still pending (a replica's own delete)
+    /// keeps the settled image under it, which a rejection restores.
+    pub(crate) async fn prune_deleted_history(
+        &self,
+        prune: bool,
+        stored: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        if !prune {
+            return Ok(());
+        }
+        let pending = Pos::UNSETTLED.t();
+        self.exec(
+            &format!(
+                "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
+                 AND _clock BETWEEN 0 AND ?3 - 1 AND EXISTS (SELECT 1 FROM {current} \
+                 WHERE id = ?1 AND _branch = ?2 AND _writer = X'' AND _clock BETWEEN 0 AND ?3 - 1 \
+                 AND (_state & {STATE_DELETED}) <> 0 AND (_state & {STATE_NO_CONTENT}) <> 0)",
+                history = quote(&format!("{stored}__h")),
+                current = quote(stored),
+            ),
+            crate::storage::params![row.0.as_bytes().to_vec(), key, pending],
+        )
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    /// Prune the history of the latest-only rows the unit deleted
+    /// ([`Self::prune_deleted_history`]). Run once the unit has passed its
+    /// checks: a serializable upload's stale-base check reads the versions
+    /// a delete superseded to find those its writer missed.
+    pub(crate) async fn prune_unit_deletes(&self) -> Result<(), Error> {
+        let deleted = std::mem::take(&mut *self.unit_deletes.borrow_mut());
+        for (stored, row, key) in deleted {
+            self.prune_deleted_history(true, &stored, row, &key).await?;
+        }
+        Ok(())
+    }
+
     /// Copy-on-write: materialize an inherited base row into the head.
     #[allow(clippy::too_many_arguments)]
     async fn copy_on_write(
@@ -11686,6 +11743,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     false,
                 )
                 .await?;
+                if prune {
+                    self.unit_deletes
+                        .borrow_mut()
+                        .push((table.stored.clone(), row, key.clone()));
+                }
             }
             // Deleting an inherited row is a head register: a head tombstone
             // that masks the base row.
@@ -12994,6 +13056,12 @@ struct Store<
     /// base row (SPEC 7). Cleared at every unit and overlay boundary
     /// ([`Store::start_unit_heads`]), never left to another unit.
     inherited_heads: RefCell<InheritedHeads>,
+    /// Rows of latest-only tables the current unit deleted: (stored table,
+    /// row, branch key). Their history is pruned once the unit has passed
+    /// its checks ([`Store::prune_unit_deletes`]), which read the versions
+    /// the deletes superseded; cleared when a unit or a standalone write
+    /// starts, and when a unit rolls back.
+    unit_deletes: RefCell<Vec<(String, RowUuid, Vec<u8>)>>,
     /// Each stored table's column positions, the codes authored-column
     /// bitmasks use (SPEC 4 §4.6), read on first use.
     column_codes: RefCell<HashMap<String, HashMap<String, u32>>>,
@@ -14645,7 +14713,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner.defer_checks();
                     let applied = (async {
                         let () = inner.apply_with_edits(ops, &batch.edits, 0, seq).await?;
-                        inner.finish_checks(seq).await.map_err(refused_at_commit)
+                        inner.finish_checks(seq).await.map_err(refused_at_commit)?;
+                        inner.prune_unit_deletes().await
                     })
                     .await;
                     if applied.is_err() {
