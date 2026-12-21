@@ -11656,12 +11656,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 "snapshot references with a local base (captured before SQLite)",
             ));
         }
-        // A replica reads snapshots from its own store: it must already hold
-        // the authority state the reference was captured at.
-        let horizon = match self.client() {
-            Some(client) => client.known,
-            None => self.seq.get(),
-        };
+        // A replica needs the base locally. On an authority a pending
+        // shard hold can keep already numbered writes unsettled.
+        let horizon = self.served_through();
         if snapshot.global_base.0 > horizon {
             return Err(snapshot_unavailable(
                 "it was captured past the authority state this store has synced",
@@ -11676,6 +11673,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let tx = dot.time.0;
             match self.settled(node, tx).await? {
                 Some(Some(seq)) => {
+                    if self.client().is_none() && seq.seq > horizon {
+                        return Err(snapshot_unavailable("a snapshot commit is still unsettled"));
+                    }
                     cut.extra.push(versioned(seq, node, tx));
                     continue;
                 }
@@ -13459,7 +13459,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if !self.is_client() {
                 return Ok(SnapshotRef {
                     owner: node,
-                    global_base: GlobalTime(self.inner.without_overlay().seq.get()),
+                    global_base: GlobalTime(self.inner.without_overlay().served_through()),
                     local_base: TxTime(0),
                     dots: Vec::new(),
                 });

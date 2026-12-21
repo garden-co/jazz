@@ -257,6 +257,25 @@ fn a_hold_keeps_what_is_served_as_settled_below_it() {
         "a commit accepted past the hold is not yet settled"
     );
     assert!(db.shard().close_snapshot(held).is_err());
+    let mut snapshot = db.capture_snapshot().unwrap();
+    snapshot.global_base = jazz::time::GlobalTime(held + 1);
+    let query = db.prepare_query(&jazz::query::Query::from("docs")).unwrap();
+    let frozen = || {
+        block_on(db.all(
+            &query,
+            jazz::db::ReadOpts {
+                read_view: jazz::protocol::ReadViewSpec {
+                    source: jazz::protocol::ReadViewSourceSpec::Snapshot {
+                        snapshot: snapshot.clone(),
+                    },
+                    include_deleted: false,
+                },
+                ..Default::default()
+            },
+        ))
+    };
+    assert!(frozen().is_err());
+    assert_eq!(db.capture_snapshot().unwrap().global_base.0, held - 1);
     let error = db.shard().fix(part, held - 1).unwrap_err();
     assert!(
         error.to_string().contains("below the part's hold"),
@@ -271,6 +290,7 @@ fn a_hold_keeps_what_is_served_as_settled_below_it() {
     assert_eq!(db.shard().lowest_hold(), None);
     assert_eq!(db.shard().served_through(), held + 1);
     db.shard().close_snapshot(held).unwrap();
+    assert_eq!(frozen().unwrap().len(), 2);
 }
 
 struct Pipe {
