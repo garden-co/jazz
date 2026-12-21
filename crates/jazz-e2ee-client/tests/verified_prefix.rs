@@ -1524,3 +1524,39 @@ fn a_chain_record_that_is_not_json_is_skipped_and_written_again() {
         }
     });
 }
+
+/// Contract: the walk cap at its boundary. A resume reads, one read per
+/// version, the successors that follow the recorded tip, and one more read
+/// that finds nothing after the last: 15 versions behind takes 16 reads
+/// and resumes; 16 behind needs a 17th and replays in full (§3.3).
+///
+/// ```text
+/// alice ──rotate ×15──► server ──acquire (16 reads)──► bob: resumed
+/// alice ──rotate ×16──► server ──acquire (17th read needed)──► bob: replayed
+/// ```
+#[test]
+fn the_suffix_cap_at_its_boundary() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        counts(&bob);
+
+        for _ in 0..15 {
+            alice.rotate(&server, space);
+        }
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let behind = counts(&bob);
+        assert_eq!((behind.resumed, behind.replayed), (1, 0), "15 behind");
+        assert_eq!(bob.held_depths(space).last(), Some(&16));
+
+        for _ in 0..16 {
+            alice.rotate(&server, space);
+        }
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let behind = counts(&bob);
+        assert_eq!((behind.resumed, behind.replayed), (0, 1), "16 behind");
+        assert_eq!(bob.held_depths(space).last(), Some(&32));
+    });
+}

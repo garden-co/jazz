@@ -2535,7 +2535,9 @@ chain rule then runs from the last recorded version. The result is the
 chain a full replay of the same rows gives, except for rows the resume does
 not read (§8, "A device checks only what follows the chain it verified").
 A device that needs more than 16 predecessor reads, or whose read fails
-these checks, replays the chain in full. Rotations and delivery passes
+these checks, replays the chain in full. The last read is the one that
+finds nothing after the last version, so a device 15 versions behind
+resumes and one 16 or more behind replays. Rotations and delivery passes
 always replay in full.
 
 **Forks.** When a device acquiring a space's keys with a record replays
