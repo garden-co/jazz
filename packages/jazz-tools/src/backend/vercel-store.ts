@@ -131,6 +131,14 @@ export interface VercelStoreOptions {
    */
   rotateAfterMs?: number;
   /**
+   * Read the core's store into memory right after it starts, in parallel
+   * and while it already serves, up to 70% of its memory. A Drive reads a
+   * cold store slowly, page by page, so without it queries can be slow, and
+   * time out, for minutes after a start of a large store. Defaults to
+   * `true`; `false` turns it off.
+   */
+  warm?: boolean;
+  /**
    * Where the core comes from: an npm tarball of
    * `@garden-co/jazz-napi-linux-x64-gnu`, the Node addon the Sandbox runs
    * it with. Defaults to the registry's tarball of the installed version
@@ -581,6 +589,8 @@ export function startScript(
   root = "",
   /** The core's Sandbox name, for its memory warning. */
   core?: string,
+  /** `vercel({ warm })`: `false` starts the core without warming its store. */
+  warm?: boolean,
 ): string {
   const trustLine = `${trust.issuer} ${trust.audience} ${trust.subject}`;
   return `#!/bin/bash
@@ -674,7 +684,7 @@ date +%s > "$run/jazz.launched"
 exec 9>&-
 # The core admits only the deploying function's own workload.${blobsSetup(blobs)}
 exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
-    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, core)),
+    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, core, warm)),
   )}
 `;
 }
@@ -809,6 +819,7 @@ function coreOptions(
   trust: TrustedWorkload,
   blobs: SandboxBlobs | undefined,
   core: string | undefined,
+  warm?: boolean,
 ): Record<string, unknown> {
   // A bucket or Blob store is claimed for the core's environment: one
   // environment's OIDC token reaches the whole store, so preview and
@@ -846,6 +857,8 @@ function coreOptions(
     // store and its live subscriptions hold nears its memory: its cgroup
     // limit, else 2 GiB per vCPU.
     ...(core === undefined ? {} : { memoryWarning: { core } }),
+    // The core warms its store unless told not to (`vercel({ warm: false })`).
+    ...(warm === false ? { warmStore: false } : {}),
   };
 }
 
@@ -1466,7 +1479,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
         )
       : undefined;
   void storeChecked?.catch(() => {});
-  const script = Buffer.from(startScript(version, tarballUrl, trust, blobs, "", name));
+  const script = Buffer.from(
+    startScript(version, tarballUrl, trust, blobs, "", name, options.warm),
+  );
 
   /** This instance's recent starts, by id (its script's file name). */
   const starts: string[] = [];

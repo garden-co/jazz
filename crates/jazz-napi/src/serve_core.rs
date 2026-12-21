@@ -24,6 +24,9 @@ struct ServeCoreOptions {
     memory_limit_bytes: Option<u64>,
     /// Warn when the core's memory runs low ([`jazz_server::memory_warning`]).
     memory_warning: Option<ServeCoreMemoryWarning>,
+    /// Read the store into the page cache right after it opens
+    /// ([`jazz_server::store_warmup`]). Defaults to on.
+    warm_store: Option<bool>,
     /// Read workers beside the store thread: `"auto"` (the default), `"off"`
     /// or a count.
     read_workers: Option<ReadWorkersOption>,
@@ -210,7 +213,7 @@ impl ServedCore {
 /// budget, so a second call fails until the first core has stopped.
 #[napi(
     js_name = "serveCore",
-    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number }; readWorkers?: \"auto\" | \"off\" | number }"
+    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number }; warmStore?: boolean; readWorkers?: \"auto\" | \"off\" | number }"
 )]
 pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     let options: ServeCoreOptions = serde_json::from_value(options)
@@ -302,6 +305,7 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
                 slow_reader_timeout_secs: None,
                 egress_stall_grace_secs: None,
                 slow_reader_min_bytes_per_sec: None,
+                warm_store: options.warm_store.unwrap_or(true),
                 read_workers: options.read_workers.map(ReadWorkersOption::into_workers),
             },
             options
