@@ -3107,6 +3107,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// Bind `claims` to `identity`; returns whether they changed.
+    ///
+    /// The bound claims are one set per account, not per session: binding
+    /// replaces whatever another session of the same account bound before.
+    /// Reads that name no claims of their own, live subscriptions and
+    /// served links use them. Writes never do: a session write carries its
+    /// own claims ([`WriteIdentity::session`]), and a host that serves one
+    /// set of claims per account takes the bound ones once, when it makes
+    /// the write ([`Self::session_as_bound`]). A host serving one account's
+    /// sessions with different claims at once binds each session's claims
+    /// right before that session's read, and passes them explicitly where
+    /// an API takes them.
     pub async fn set_identity_claims(
         &self,
         identity: AuthorSubject,
