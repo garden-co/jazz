@@ -266,6 +266,19 @@ enum Commands {
         )]
         stored_arrangements: bool,
 
+        /// Read the store into the page cache right after it opens, in
+        /// parallel and beside serving, up to 70% of the memory limit, so a
+        /// store on a network disk isn't slow for minutes after a start.
+        /// `0` turns it off.
+        #[arg(
+            long,
+            env = "JAZZ_WARM_STORE",
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            value_parser = clap::builder::BoolishValueParser::new(),
+        )]
+        warm_store: bool,
+
         /// Bytes the query cache may keep while memory is plentiful.
         /// Defaults to a quarter of the memory limit; it is lowered under
         /// memory pressure either way. `0` keeps nothing resident, so every
@@ -567,6 +580,7 @@ async fn run() {
             max_connections_per_user,
             memory_limit_bytes,
             stored_arrangements,
+            warm_store,
             query_cache_budget_bytes,
             session_backlog_bytes,
             session_backlog_max_bytes,
@@ -642,6 +656,7 @@ async fn run() {
                     slow_reader_timeout_secs,
                     egress_stall_grace_secs,
                     slow_reader_min_bytes_per_sec,
+                    warm_store,
                     read_workers,
                 },
             )
@@ -971,6 +986,33 @@ mod tests {
             }
             _ => panic!("expected server command"),
         }
+    }
+
+    #[test]
+    fn server_command_warms_the_store_unless_turned_off() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let parse = |args: &[&str]| {
+            let mut argv = vec![
+                "jazz-tools",
+                "server",
+                "7c5fd0da-4bd1-4ba9-9203-41e1f0da142c",
+            ];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(argv)
+                .expect("server command should parse")
+                .command
+            {
+                Commands::Server { warm_store, .. } => warm_store,
+                _ => panic!("expected server command"),
+            }
+        };
+        {
+            let _guard = EnvVarGuard::remove("JAZZ_WARM_STORE");
+            assert!(parse(&[]), "on by default");
+            assert!(!parse(&["--warm-store", "false"]));
+        }
+        let _guard = EnvVarGuard::set("JAZZ_WARM_STORE", "0");
+        assert!(!parse(&[]));
     }
 
     #[test]

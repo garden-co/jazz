@@ -208,12 +208,21 @@ A backend that runs Jazz in its own process (with `createJazz`, the `jazz-tools`
 Rust app built on `ServerBuilder`) doesn't do this yet, so there `auto` runs a single read thread;
 set a count to run more.
 
-To cap what they cost, set `JAZZ_READ_WORKERS` to a count (`1` keeps a single read thread), to
-`off` (or `0`) to answer every read on the store thread, or to `auto`. The `jazz-tools` server
-also takes `--read-workers`, and the native core's `serveCore` and `JazzCore.open` options take
-`readWorkers` (a count, `"auto"` or `"off"`). The `jazz-tools` server and these options refuse a
-value they don't recognize; a backend that only reads `JAZZ_READ_WORKERS` turns them off instead,
-with a warning in the log.
+To cap what they cost, give the store a `readWorkers` option: a count (`1` keeps a single read
+thread), `"off"` (or `0`) to answer every read on the store thread, or `"auto"`:
+
+```ts
+sqlite({ path: "./data/jazz", blobs: files(), readWorkers: 2 });
+vercel({ blobs: "sqlite", namespace, region: "iad1", readWorkers: 2 }); // the deployed core, and the local store in dev
+```
+
+Without the option, the `JAZZ_READ_WORKERS` environment variable takes the same values, and an
+option you set wins over it. The `jazz-tools` server also takes `--read-workers`, and the native
+core's `serveCore` and `JazzCore.open` options take `readWorkers`. The options and the
+`jazz-tools` server refuse a value they don't recognize; a backend that only reads
+`JAZZ_READ_WORKERS` turns them off instead, with a warning in the log. A changed `readWorkers`
+needs a restart: a store open in the process keeps its read threads, and a `vercel()` core takes
+the new value when it next starts.
 
 If the read threads can't start or can't open the store, reads run on the store thread instead. The
 server logs why and stays up. `/health` shows the read threads under `readWorkers`: how many run,

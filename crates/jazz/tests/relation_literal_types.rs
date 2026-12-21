@@ -169,7 +169,7 @@ fn a_relation_literal_compares_as_its_columns_type() {
             &table,
             doc(),
             InsertOptions {
-                identity: WriteIdentity::Session(bob),
+                identity: WriteIdentity::session(bob, Default::default()),
                 ..Default::default()
             },
         )) {

@@ -569,7 +569,7 @@ fn an_insert_check_keyed_by_the_row_id_admits_the_rows_it_names() {
             BTreeMap::from([("label".to_owned(), CoreValue::String("new".to_owned()))]),
             InsertOptions {
                 row_id: Some(row),
-                identity: WriteIdentity::Session(alice),
+                identity: WriteIdentity::session(alice, Default::default()),
                 ..Default::default()
             },
         ))

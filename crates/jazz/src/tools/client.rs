@@ -1349,7 +1349,11 @@ impl JazzClient {
 
     /// The explicit session writes run as, with its claims registered for
     /// policy evaluation (and so carried to the core with its writes).
-    fn session_identity(&self) -> Result<Option<AuthorSubject>> {
+    ///
+    /// Handles of one account can carry different claims over the same
+    /// database, so the write names its own claims rather than relying on
+    /// whichever were registered for the account last.
+    fn session_identity(&self) -> Result<Option<WriteIdentity>> {
         let Some(session) = self
             .write_context
             .as_ref()
@@ -1358,12 +1362,9 @@ impl JazzClient {
             return Ok(None);
         };
         let author = session.author_subject()?;
-        crate::db::block_on(
-            self.shared
-                .db
-                .set_identity_claims(author, session_claims_to_core_claims(session)?),
-        );
-        Ok(Some(author))
+        let claims = session_claims_to_core_claims(session)?;
+        crate::db::block_on(self.shared.db.set_identity_claims(author, claims.clone()));
+        Ok(Some(WriteIdentity::session(author, claims)))
     }
 
     fn write_identity(&self) -> Result<WriteIdentity> {
@@ -1389,10 +1390,7 @@ impl JazzClient {
             }
             return Ok(WriteIdentity::Attribution(author));
         }
-        Ok(match self.session_identity()? {
-            Some(author) => WriteIdentity::Session(author),
-            None => WriteIdentity::Database,
-        })
+        Ok(self.session_identity()?.unwrap_or(WriteIdentity::Database))
     }
 
     /// Validate a public write-context physical-millisecond timestamp.
@@ -2502,7 +2500,7 @@ impl JazzClient {
         // This handle's writes only: its session's, or the database's own.
         // A refusal that settled before the call counts (jazz#5728).
         let writer = match self.write_identity()? {
-            WriteIdentity::Session(author) => Some(author),
+            WriteIdentity::Session(author, _) => Some(author),
             _ => None,
         };
         self.unless_waits_end(

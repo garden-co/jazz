@@ -73,6 +73,13 @@ function tableSchemasEqual(
   if (!indexedColumnsEqual(left.branchBy, right.branchBy)) {
     return false;
   }
+  if (left.sharding?.kind !== right.sharding?.kind) return false;
+  if (
+    left.sharding?.kind === "routed" &&
+    right.sharding?.kind === "routed" &&
+    (left.sharding.column !== right.sharding.column || left.sharding.root !== right.sharding.root)
+  )
+    return false;
   if (left.history !== right.history) {
     return false;
   }

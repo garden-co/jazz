@@ -11,7 +11,7 @@ import {
   isComputedColumn,
 } from "../dsl.js";
 import type { Column, SqlType } from "../schema.js";
-import type { DefinedTable } from "./table.js";
+import { TABLE_SHARDING, type DefinedTable } from "./table.js";
 
 /** The merge strategies an encrypted string column may take (E2EE §1.5). */
 const TEXT_STRATEGIES: ReadonlySet<string> = new Set(["text", "markdown", "html"]);
@@ -23,6 +23,17 @@ export type ReadableJson =
   | null
   | ReadableJson[]
   | { [key: string]: ReadableJson };
+
+/** Resolve the same per-table declaration in an app and in a migration witness. */
+export function readableSharding(table: DefinedTable): ReadableJson | undefined {
+  const rule = table[TABLE_SHARDING];
+  if (rule?.kind !== "routed") return rule;
+  const relation = Object.values(table.relations).find(
+    (candidate) => candidate.kind === "forward" && candidate.column === rule.column,
+  );
+  if (!relation) throw new Error(`Missing relation for routing column ${rule.column}`);
+  return { ...rule, root: relation.table };
+}
 
 /** A readable Table: `{columns, relations?, indexes?, branchBy?, history?, computed?}`. */
 export type ReadableTable = { [key: string]: ReadableJson };
@@ -246,6 +257,8 @@ export function readableApp(tables: Record<string, DefinedTable>): ReadableApp {
       ...(table.compositeIndexes ?? []).map((index) => [...index]),
     ];
     if (indexes.length > 0) entry.indexes = indexes;
+    const sharding = readableSharding(table);
+    if (sharding) entry.sharding = sharding;
     if (table.branchColumns?.length) entry.branchBy = [...table.branchColumns];
     if (table.historyRetention) entry.history = table.historyRetention;
     if (Object.keys(computed).length > 0) entry.computed = computed;

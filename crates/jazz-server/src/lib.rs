@@ -36,6 +36,8 @@ pub mod server;
 #[cfg(feature = "native")]
 pub mod storage_cache;
 #[cfg(feature = "native")]
+pub mod store_warmup;
+#[cfg(feature = "native")]
 mod tcp;
 #[cfg(feature = "native")]
 pub mod vercel_blob;

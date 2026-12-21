@@ -292,6 +292,8 @@ mod server_store_reset;
 mod session_policy_values;
 #[path = "../session_write_checks.rs"]
 mod session_write_checks;
+#[path = "../session_write_claims.rs"]
+mod session_write_claims;
 #[path = "../shard_role.rs"]
 mod shard_role;
 #[path = "../shared_sqlite.rs"]
