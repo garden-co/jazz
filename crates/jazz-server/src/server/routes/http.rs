@@ -304,6 +304,10 @@ pub(super) async fn health_handler(State(state): State<Arc<ServerState>>) -> imp
                 shown.extend(usage);
             }
         }
+        // Healthy while it warms: it serves, only some reads are still cold.
+        if let Some((read, of)) = state.warmup.get() {
+            health["warming"] = serde_json::json!({ "readBytes": read, "ofBytes": of });
+        }
         return Json(health).into_response();
     }
     if phase.is_running() {
@@ -543,6 +547,65 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json, serde_json::json!({ "status": "healthy" }));
+    }
+
+    /// A core warming its store is healthy and says how far it has come;
+    /// once warm, `/health` is plain healthy again.
+    #[tokio::test]
+    async fn a_warming_core_is_healthy_and_reports_progress() {
+        let state = ServerBuilder::new(AppId::from_name("health-warming"))
+            .with_storage(StorageBackend::InMemory)
+            .build()
+            .await
+            .expect("build core")
+            .state;
+        state.warmup.set_for_test(10, 40);
+
+        let (status, json) = health(state).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "status": "healthy",
+                "warming": { "readBytes": 10, "ofBytes": 40 }
+            })
+        );
+    }
+
+    /// A file store with read workers that is still warming shows both in
+    /// `/health`: its read workers, and how far the warm-up has come.
+    #[tokio::test]
+    async fn a_warming_core_shows_its_read_workers_and_its_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = ServerBuilder::new(AppId::from_name("health-warming-workers"))
+            .with_schema(
+                jazz::tools::SchemaBuilder::new()
+                    .table(
+                        jazz::tools::TableSchema::builder("items")
+                            .column("title", jazz::tools::ColumnType::Text),
+                    )
+                    .build(),
+            )
+            .with_storage(StorageBackend::Persistent {
+                path: dir.path().to_path_buf(),
+            })
+            .with_read_workers(crate::runtime::ReadWorkers::Count(2))
+            .build()
+            .await
+            .expect("build a file store");
+        built.state.warmup.set_for_test(10, 40);
+
+        let (status, json) = health(built.state.clone()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["status"], "healthy");
+        assert_eq!(json["readWorkers"]["workers"], 2);
+        assert_eq!(
+            json["warming"],
+            serde_json::json!({ "readBytes": 10, "ofBytes": 40 })
+        );
+        drop(built);
     }
 
     /// A runtime that panics is restarted and the server stays healthy. One
