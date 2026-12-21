@@ -2362,6 +2362,9 @@ mod tests {
     #[path = "read_workers.rs"]
     mod read_workers_tests;
 
+    #[path = "session_claims.rs"]
+    mod session_claims_tests;
+
     /// After `ended` sessions end, a batch opens per window for as long as
     /// they take at that pace, and on while a window still turns someone
     /// away; then nothing is paced.
