@@ -159,6 +159,9 @@ mod latest_only_tables;
 #[path = "../ledger_read_authority.rs"]
 mod ledger_read_authority;
 #[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_client_removals.rs"]
+mod ledger_read_authority_client_removals;
+#[cfg(feature = "e2ee-client")]
 #[path = "../ledger_read_authority_downgrades.rs"]
 mod ledger_read_authority_downgrades;
 #[cfg(feature = "e2ee-client")]

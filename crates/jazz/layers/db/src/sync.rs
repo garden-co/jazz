@@ -3487,22 +3487,29 @@ impl Removals {
     }
 }
 
+/// An upstream answer to a one-shot read this store asked for, as
+/// [`Removals`] judge it: the read's id, whose own listing's removals are
+/// the answer's doing, and the count of this store's removals when the
+/// answer arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnswerMark {
+    pub(crate) id: u64,
+    pub(crate) removals: u64,
+}
+
 /// The upstream's answer to a session's one-shot read a relay asked for:
 /// the position it is complete through, and whether it was the global
 /// authority's with every row it asked for whole arrived. The relay
 /// settles the session's read at that position, not at its own later
 /// one: a position it learned since (another read's, its own commit's)
 /// is not this answer's ([`SyncMessage::Settled`]'s `global`).
-/// `upstream` is the relay's read upstream, and `removals` the count of
-/// this store's removals when the answer arrived ([`Removals`]): one since
-/// in a table the read depends on, other than by the answer's own listing,
-/// may have taken a row of the answer's result out of this store.
+/// `mark` names the relay's read upstream and what this store had removed
+/// when the answer arrived ([`AnswerMark`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FetchedAnswer {
     through: u64,
     global: bool,
-    upstream: u64,
-    removals: u64,
+    mark: AnswerMark,
 }
 
 /// A session's one-shot `Read` a relay asked its upstream for.
@@ -9025,6 +9032,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await
             .map_err(storage)?;
         if deleted != 0 {
+            // Versions below the floor are gone: a read at a position
+            // before it may lack the row, with nothing newer written for it.
+            self.note_removal(table);
             self.forget_current(table, row, key);
             self.changed
                 .borrow_mut()
@@ -13297,6 +13307,37 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         strict: bool,
         view: &ReadViewSourceSpec,
     ) -> Result<Option<(Pos, Vec<[u8; 16]>, bool)>, Error> {
+        Ok(self
+            .fetch_marked(
+                prepared,
+                pinned,
+                include_deleted,
+                reach,
+                deadline,
+                coverage,
+                strict,
+                view,
+            )
+            .await?
+            .map(|(answer, _)| answer))
+    }
+
+    /// [`Self::fetch`], with what this store had removed when the answer
+    /// arrived ([`AnswerMark`]): a read of this store at the answer's
+    /// position is the answer's result only while nothing it depends on
+    /// was removed since.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_marked(
+        &self,
+        prepared: &PreparedQuery,
+        pinned: Option<(Pos, PinnedRead)>,
+        include_deleted: bool,
+        reach: RemoteReach,
+        deadline: Option<Instant>,
+        coverage: Option<&dyn Fn() -> bool>,
+        strict: bool,
+        view: &ReadViewSourceSpec,
+    ) -> Result<Option<((Pos, Vec<[u8; 16]>, bool), AnswerMark)>, Error> {
         let tier = reach.tier;
         let lease = self.write_operation().await;
         // Held on a live link: leaving it (even for a new attempt) releases
@@ -13359,7 +13400,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         && let Some(Some(_)) = client.answers.get(&id)
                     {
                         let answer = client.answers.remove(&id).flatten().expect("answered");
-                        return Poll::Ready(answer.map(|a| std::ops::ControlFlow::Break(Some(a))));
+                        let mark = AnswerMark {
+                            id,
+                            removals: client.answered_removals.remove(&id).unwrap_or(0),
+                        };
+                        return Poll::Ready(
+                            answer.map(|a| std::ops::ControlFlow::Break(Some((a, mark)))),
+                        );
                     }
                     // A non-strict read falls back to local data if its request
                     // belonged to a replaced link, even if it missed the disconnect.
@@ -13487,7 +13534,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             // Stopped waiting before the rows arrived: the result is
             // partly the replica's.
-            if !waited? && let Some((_, _, global)) = &mut answer {
+            if !waited? && let Some(((_, _, global), _)) = &mut answer {
                 *global = false;
             }
         }
@@ -14773,12 +14820,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             }
                             if let Some(slot) = client.answers.get_mut(&id) {
                                 *slot = Some(Ok((at, members.unwrap_or_default(), global)));
-                                if client.relayed_fetches.iter().any(|f| f.upstream == id) {
-                                    client.relay_ready = true;
-                                    // What this store removed by now is
-                                    // before the answer.
-                                    client.answered_removals.insert(id, inner.removal_seq.get());
-                                }
+                                // What this store removed by now is before
+                                // the answer ([`AnswerMark`]).
+                                client.answered_removals.insert(id, inner.removal_seq.get());
+                                client.relay_ready |=
+                                    client.relayed_fetches.iter().any(|f| f.upstream == id);
                             }
                             live_watermark
                         };
@@ -15237,7 +15283,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             answered_remotes
         {
             // Carries out answer `id`: it removes nothing the answer lists.
+            // `removal_source` is store-wide and held across the await
+            // below: safe under the write lease, which this tick holds, so
+            // no other removal runs meanwhile.
+            debug_assert!(self.holds_write_operation());
             let inner = self.inner.without_overlay();
+            debug_assert_eq!(inner.removal_source.get(), None);
             inner.removal_source.set(Some(id));
             let asked = self
                 .evict_unanswered(
@@ -16071,25 +16122,34 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .note(seq, self.removal_source.get());
     }
 
-    /// Whether this store changed, since upstream answer `answer`, a table
-    /// a read depends on: a version past the answer's position in it
-    /// (accepted after it, or not accepted yet), or a removal since the
-    /// answer arrived that wrote no version (an eviction, a row hidden)
-    /// other than by the answer's own listing. Its rows as this
-    /// store holds them may then differ from its result as of the answer:
-    /// a row may have entered or left it since, by a change to the row
-    /// itself or to a row its filters, relations or policies read.
-    ///
-    /// The tables are those the read's compiled SQL read (`read`: its
-    /// root, joins, includes, gathers and policy subqueries, and its array
-    /// relations, nested ones too). A relay serves only its own identity,
-    /// whose reads it runs without read policies: no other table bears on
-    /// what it serves. A history table counts as its current table, whose
-    /// newest versions are newer. One indexed lookup (`_clock`) per table.
-    async fn read_moved_past(
+    /// Whether this store removed, since upstream answer `answer` arrived,
+    /// a row of a stored table in `read` without writing a newer version
+    /// (an eviction, a row hidden), other than by the answer's own listing
+    /// ([`Removals`]). A read of this store, at the answer's position or
+    /// now, may then lack a row of the answer's result. A history table
+    /// counts as its current table.
+    pub(crate) fn removed_since(&self, read: &BTreeSet<String>, answer: AnswerMark) -> bool {
+        let removals = self.removals.borrow();
+        read.iter()
+            .map(|table| table.strip_suffix("__h").unwrap_or(table))
+            .any(|table| {
+                removals
+                    .get(table)
+                    .is_some_and(|removals| removals.since_except(answer.removals, answer.id))
+            })
+    }
+
+    /// Whether a stored table in `read` holds a version past authority seq
+    /// `through`: accepted after it, or not accepted yet. A read of this
+    /// store as it is now may then differ from its result as of `through`:
+    /// a row may have entered or left it, by a change to the row itself or
+    /// to a row its filters or relations read. A history table counts as
+    /// its current table, whose newest versions are newer. One indexed
+    /// lookup (`_clock`) per table.
+    pub(crate) async fn newer_than(
         &self,
         read: &BTreeSet<String>,
-        answer: FetchedAnswer,
+        through: u64,
     ) -> Result<bool, Error> {
         let physical = self.physical();
         let stored: BTreeSet<&str> = read
@@ -16097,16 +16157,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map(|table| table.strip_suffix("__h").unwrap_or(table))
             .filter(|table| physical.tables.contains_key(*table))
             .collect();
-        {
-            let removals = self.removals.borrow();
-            if stored.iter().any(|table| {
-                removals
-                    .get(*table)
-                    .is_some_and(|removals| removals.since_except(answer.removals, answer.upstream))
-            }) {
-                return Ok(true);
-            }
-        }
         for table in stored {
             let newer: i64 = self
                 .conn
@@ -16115,7 +16165,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         "SELECT EXISTS (SELECT 1 FROM {} WHERE _clock > ?1)",
                         quote(table)
                     ),
-                    [answer.through as i64],
+                    [through as i64],
                     |r| r.get(0),
                 )
                 .await
@@ -16224,10 +16274,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         Some(FetchedAnswer {
                             through: through.seq,
                             global: global && !owed,
-                            upstream: fetch.upstream,
-                            // Counted when it arrived; without that count
-                            // nothing says what was removed before it.
-                            removals: removals.unwrap_or(0),
+                            mark: AnswerMark {
+                                id: fetch.upstream,
+                                // Counted when it arrived; without that
+                                // count nothing says what was removed
+                                // before it.
+                                removals: removals.unwrap_or(0),
+                            },
                         }),
                     ));
                 }
@@ -20993,18 +21046,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // answer's position, not at its own: the connection's
                 // position may have moved past the answer since (another
                 // read's settle, a fate of its own commit), and the answer
-                // backs nothing past it. A pinned read is already as of a
+                // backs nothing past it. It is the answer's result only while
+                // this store has removed nothing the read depends on since
+                // the answer arrived (an eviction, a row hidden, older
+                // versions dropped below a history floor), other than by
+                // the answer's own listing. A pinned read is as of a
                 // position no later than the answer's, and reads accepted
-                // versions alone. An unpinned one reads this store as it is
-                // now: it is the answer's result only while no table the
-                // read depends on has a version past the answer (accepted
-                // since, or pending), since such a version may have moved a
-                // row into or out of the result. Otherwise it settles at
-                // this store's position, as its own.
+                // versions alone: later versions leave it as it was. An
+                // unpinned one reads this store as it is now: it is the
+                // answer's result only while no table the read depends on
+                // has a version past the answer (accepted since, or
+                // pending), since such a version may have moved a row into
+                // or out of the result. Otherwise it settles at this
+                // store's position, as its own.
                 let (through, global) = match fetched_answer {
                     Some(answer) if !authority => {
-                        let backed =
-                            at.is_some() || !inner.read_moved_past(&read_tables, answer).await?;
+                        // A relay serves only its own identity, and runs
+                        // its reads without read policies: no table their
+                        // policies read bears on what it serves.
+                        debug_assert!(policy.is_none(), "a relay serving another identity");
+                        let backed = !inner.removed_since(&read_tables, answer.mark)
+                            && (at.is_some()
+                                || !inner.newer_than(&read_tables, answer.through).await?);
                         if answer.global && backed {
                             (at.unwrap_or(answer.through), true)
                         } else {

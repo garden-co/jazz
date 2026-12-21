@@ -50,12 +50,18 @@ fn is_me(column: &str) -> PolicyExpr {
     PolicyExpr::eq_session(column, vec!["identity".into(), "subject".into()])
 }
 
-/// Notes, and tasks of a project; everyone reads and writes them.
+/// Notes, other rows, and tasks of a project; everyone reads and writes
+/// them.
 fn open_schema() -> JazzSchema {
     compile_schema(
         &SchemaBuilder::new()
             .table(
                 TableSchemaBuilder::new("notes")
+                    .column("body", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("other")
                     .column("body", ColumnType::Text)
                     .policies(allow_all_policies()),
             )
@@ -289,11 +295,28 @@ fn served_after(
     strict: bool,
     meanwhile: impl FnOnce(&mut Context<'_>),
 ) -> (LedgerRead, Vec<bool>) {
-    net.settled.borrow_mut().clear();
+    served_after_in(net, query, strict, false, meanwhile)
+}
+
+/// [`served_after`]; `pinned`, in a transaction whose snapshot a read of
+/// `other` pinned first, so the read is answered and served as of it.
+fn served_after_in(
+    net: &Net,
+    query: &Query,
+    strict: bool,
+    pinned: bool,
+    meanwhile: impl FnOnce(&mut Context<'_>),
+) -> (LedgerRead, Vec<bool>) {
     let open = OpenTransactionId::new();
     block_on(net.tab.begin_serializable(open)).unwrap();
-    let prepared = net.tab.prepare_query(query).unwrap();
     let tx = net.tab.tx_ref(open);
+    if pinned {
+        let other = net.tab.prepare_query(&Query::from("other")).unwrap();
+        pump_until(net, pin!(tx.all_prepared(&other))).unwrap();
+        net.settle();
+    }
+    net.settled.borrow_mut().clear();
+    let prepared = net.tab.prepare_query(query).unwrap();
     let mut read = pin!(async {
         if strict {
             tx.ledger_read_from_authority(&prepared).await
@@ -336,7 +359,9 @@ fn assert_not_global(answer: &LedgerRead, settled: &[bool], case: &str) {
 /// one-shot of its own, answered at 2 without the note, which drops the
 /// note from its store: no version of it past the answer is left. The
 /// worker takes both answers in one tick; what it serves the tab lacks the
-/// note the answer at 1 lists, and the tab's read is not the authority's.
+/// note the answer at 1 lists, and the tab's read is not the authority's;
+/// also for a read pinned at a snapshot taken before the deletion, which
+/// the worker serves as of it.
 ///
 /// ```text
 /// tab ──ledger read──► worker ──Read──► core: Settled{1, [note]} (held)
@@ -345,7 +370,7 @@ fn assert_not_global(answer: &LedgerRead, settled: &[bool], case: &str) {
 /// ```
 #[test]
 fn a_row_another_answer_dropped_after_the_answer_is_not_the_authoritys() {
-    for strict in [false, true] {
+    for (strict, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
         let net = Net::new(open_schema);
         let id = insert(&net.core, "notes", text("body", "x"));
         net.pump();
@@ -360,7 +385,7 @@ fn a_row_another_answer_dropped_after_the_answer_is_not_the_authoritys() {
             None,
             None,
         ));
-        let (answer, settled) = served_after(&net, &query, strict, |cx| {
+        let (answer, settled) = served_after_in(&net, &query, strict, pinned, |cx| {
             block_on(net.core.delete("notes", id, Default::default())).unwrap();
             block_on(net.core.tick()).unwrap();
             // The worker's own read of every note, answered at 2.
@@ -368,7 +393,11 @@ fn a_row_another_answer_dropped_after_the_answer_is_not_the_authoritys() {
             block_on(net.worker.tick()).unwrap();
             block_on(net.core.tick()).unwrap();
         });
-        assert_not_global(&answer, &settled, &format!("strict={strict}"));
+        assert_not_global(
+            &answer,
+            &settled,
+            &format!("strict={strict} pinned={pinned}"),
+        );
     }
 }
 
@@ -568,4 +597,103 @@ fn an_optional_related_row_changed_after_the_answer_is_not_the_authoritys() {
         });
         assert_not_global(&answer, &settled, &format!("strict={strict}"));
     }
+}
+
+/// How the note leaves `body = "x"` after the tab's transaction pinned
+/// its snapshot.
+#[derive(Clone, Copy, Debug)]
+enum Left {
+    /// The worker renames it, and the core accepts that.
+    MovedOut,
+    /// The worker deletes it, and the core accepts that.
+    Deleted,
+    /// The core deletes it; the worker learns that from another one-shot
+    /// of its own, whose listing drops it.
+    Evicted,
+}
+
+/// Contract: the tab pins its transaction's snapshot S (a read of
+/// `other`), the note then leaves `body = "x"` past S (`left`), and the tab
+/// ledger-reads `body = "x"` at S. At S the note is in the result: the
+/// tab's read lists it, or is not the authority's.
+///
+/// ```text
+/// tab pins S; the note leaves the result past S
+/// tab ──ledger read at S──► worker ──Read{at S}──► core: Settled{S, [note]}
+/// worker serves from its store as of S ──Settled──► tab: note, or not authority
+/// ```
+#[test]
+fn a_pinned_read_after_the_row_left_the_result_lists_it_or_is_not_the_authoritys() {
+    for strict in [false, true] {
+        for left in [Left::MovedOut, Left::Deleted, Left::Evicted] {
+            let net = Net::new(open_schema);
+            let id = insert(&net.core, "notes", text("body", "x"));
+            net.pump();
+            let query = Query::from("notes").filter(eq(col("body"), lit("x")));
+            assert_eq!(tab_read(&net, &query, strict).rows.len(), 1);
+            net.settle();
+            let open = OpenTransactionId::new();
+            block_on(net.tab.begin_serializable(open)).unwrap();
+            let tx = net.tab.tx_ref(open);
+            let other = net.tab.prepare_query(&Query::from("other")).unwrap();
+            {
+                let pin_read = pin!(tx.all_prepared(&other));
+                pump_until(&net, pin_read).unwrap();
+            }
+            let all = postcard::to_allocvec(&Query::from("notes")).unwrap();
+            match left {
+                Left::MovedOut => {
+                    block_on(
+                        net.worker
+                            .update("notes", id, text("body", "y"), Default::default()),
+                    )
+                    .unwrap();
+                }
+                Left::Deleted => {
+                    block_on(net.worker.delete("notes", id, Default::default())).unwrap();
+                }
+                Left::Evicted => {
+                    block_on(net.core.delete("notes", id, Default::default())).unwrap();
+                    let mut own = pin!(net.worker.all_serialized_query(
+                        &all,
+                        ReadOpts::for_read_tier(ReadTier::Remote),
+                        None,
+                        None,
+                        None,
+                    ));
+                    pump_until(&net, own.as_mut()).unwrap();
+                }
+            }
+            net.settle();
+            let prepared = net.tab.prepare_query(&query).unwrap();
+            let mut read = pin!(async {
+                if strict {
+                    tx.ledger_read_from_authority(&prepared).await
+                } else {
+                    tx.ledger_read(&prepared).await
+                }
+            });
+            let answer = pump_until(&net, read.as_mut()).unwrap();
+            net.tab.abandon_transaction_handle(open).unwrap();
+            assert!(
+                !answer.authority || answer.rows.len() == 1,
+                "strict={strict} {left:?}: authority={} rows={}",
+                answer.authority,
+                answer.rows.len()
+            );
+        }
+    }
+}
+
+/// `future`, polled with every hop pumped between polls until it completes
+/// (a bounded number of rounds: every hop answers within a few ticks).
+fn pump_until<F: Future>(net: &Net, mut future: std::pin::Pin<&mut F>) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..30 {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        net.pump();
+    }
+    panic!("not done within 30 rounds")
 }

@@ -15807,6 +15807,8 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             Some(_) => Some(self.read_view(source, include_deleted).await?),
             None => None,
         };
+        // What this store had removed when the answer arrived.
+        let mut mark = None;
         let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
@@ -15821,7 +15823,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             let hydrated = widened.as_ref().unwrap_or(prepared);
             self.db.remote_shape(&hydrated.query)?;
             self.db
-                .fetch(
+                .fetch_marked(
                     hydrated,
                     at,
                     include_deleted,
@@ -15836,6 +15838,10 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     source,
                 )
                 .await?
+                .map(|(answer, answered)| {
+                    mark = Some(answered);
+                    answer
+                })
         } else {
             None
         };
@@ -15873,7 +15879,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             self.db.remote_shape(&prepared.query)?;
             answer = self
                 .db
-                .fetch(
+                .fetch_marked(
                     prepared,
                     None,
                     include_deleted,
@@ -15883,7 +15889,11 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     tier == ReadTier::Remote,
                     source,
                 )
-                .await?;
+                .await?
+                .map(|(answer, answered)| {
+                    mark = Some(answered);
+                    answer
+                });
         }
         let mut authority = answer.as_ref().is_some_and(|(.., global)| *global);
         // A frozen base resolves its snapshot only now: a cold foreground
@@ -15997,6 +16007,32 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         // (INV-SYNC-48), for a read that admits them by other rows.
         if let Some((at, listed, _)) = &answer {
             sync::listed_only(&prepared.query, &mut rows, at.seq, listed);
+        }
+        // Read from this store, the rows are the answer's result only while
+        // the store has removed nothing the read depends on since the answer
+        // arrived (an eviction, a row hidden, versions dropped below a
+        // history floor), other than by the answer's own listing: a row it
+        // lists may be gone. A read at the answer's position (any
+        // serializable read) reads accepted versions as of it, which later
+        // ones leave as they were; one without a snapshot reads the store as
+        // it is now, which a version past the answer may have changed.
+        if authority && let (Some(mark), Some((at, ..))) = (mark, &answer) {
+            let inner = self.db.inner.without_overlay();
+            let spec = ReadSpec {
+                include_deleted,
+                view: through.view.clone(),
+                ..ReadSpec::default()
+            };
+            let namespace = inner.read_namespace(&prepared).await?;
+            let tables = inner.with_relation_tables(
+                &prepared,
+                &inner.read_dependencies_in(&prepared, identity, &spec, namespace)?,
+            )?;
+            if inner.removed_since(&tables, mark)
+                || (snapshot.is_none() && inner.newer_than(&tables, at.seq).await?)
+            {
+                authority = false;
+            }
         }
         if let Some(snapshot) = snapshot {
             if admission.ledger
