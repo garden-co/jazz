@@ -3447,6 +3447,18 @@ type RelayedAnswer = (
     u64,
 );
 
+/// The upstream's answer to a session's one-shot read a relay asked for:
+/// the position it is complete through, and whether it was the global
+/// authority's with every row it asked for whole arrived. The relay
+/// settles the session's read at that position, not at its own later
+/// one: a position it learned since (another read's, its own commit's)
+/// is not this answer's ([`SyncMessage::Settled`]'s `global`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FetchedAnswer {
+    through: u64,
+    global: bool,
+}
+
 /// A session's one-shot `Read` a relay asked its upstream for.
 struct RelayedFetch {
     /// The relay's own fetch id upstream.
@@ -3846,10 +3858,9 @@ pub(crate) struct Session {
     bundle: Option<crate::catalogue::BundleId>,
     /// Fetches whose upstream answer arrived, or that this relay already
     /// asked its upstream to refresh: served from this store. Each with
-    /// whether its upstream's answer was the global authority's and every
-    /// row it asked for whole arrived: the session's answer is then the
-    /// global authority's too ([`SyncMessage::Settled`]'s `global`).
-    fetched_upstream: BTreeMap<u64, bool>,
+    /// that answer, if its upstream gave one this relay waited for (see
+    /// [`FetchedAnswer`]); `None`: served from this store alone.
+    fetched_upstream: BTreeMap<u64, Option<FetchedAnswer>>,
     /// Of those, the ones that admit their rows by other rows: the rows
     /// their upstream's answer listed, and the seq it is complete through.
     /// The session is served only those ([`listed_only`]).
@@ -15186,8 +15197,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             *slot = Some(rows.clone());
                         }
                     }
+                    // Its left-out rows were never asked for whole: what
+                    // the replica holds of them is not the answer's.
                     Err(_) => {
                         client.owed.remove(&id);
+                        if let Some(Some(Ok((_, _, global)))) = client.answers.get_mut(&id) {
+                            *global = false;
+                        }
                     }
                 }
             }
@@ -16068,9 +16084,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             ));
                         }
                     }
-                    ready.push((*id, message, global && !owed));
+                    ready.push((
+                        *id,
+                        message,
+                        Some(FetchedAnswer {
+                            through: through.seq,
+                            global: global && !owed,
+                        }),
+                    ));
                 }
-                None => ready.push((*id, fetch.message, false)),
+                None => ready.push((*id, fetch.message, None)),
             }
         }
         if kept.iter().any(|fetch| !fetch.strict) {
@@ -16092,8 +16115,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let ready = ready
             .into_iter()
-            .map(|(id, message, global)| {
-                session.fetched_upstream.insert(id, global);
+            .map(|(id, message, answer)| {
+                session.fetched_upstream.insert(id, answer);
                 message
             })
             .collect();
@@ -17427,14 +17450,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             )
             .then(|| message.clone());
-            // Whether its upstream's answer, if it had one, was the global
-            // authority's: kept should it be served again below.
-            let fetched_globally = read.is_some_and(|id| {
+            // Its upstream's answer, if it had one: kept should it be
+            // served again below.
+            let fetched_answer = read.and_then(|id| {
                 self.inner.without_overlay().sessions.borrow()[index]
                     .fetched_upstream
                     .get(&id)
                     .copied()
-                    .unwrap_or(false)
+                    .flatten()
             });
             // A message served while the chunk store fetches the nodes it
             // needs is served again once they arrive.
@@ -17476,7 +17499,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     self.inner.without_overlay().sessions.borrow_mut()[index]
                         .fetched_upstream
-                        .insert(id, fetched_globally);
+                        .insert(id, fetched_answer);
                     let fetch = fetch.expect("a fetch");
                     self.note_held(&mut barrier, &fetch);
                     held.push_back(fetch);
@@ -20310,9 +20333,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // the next. A read as of a snapshot reference is this
                 // store's: the reference names commits it settled.
                 let snapshot = frozen_at(&view).cloned();
-                // Served after its upstream's answer, which was the global
-                // authority's (see `Session::fetched_upstream`).
-                let mut fetched_globally = false;
+                // Served after its upstream's answer (see
+                // `Session::fetched_upstream`).
+                let mut fetched_answer = None;
                 let (relay, refresh) = if matches!(*view, ReadViewSourceSpec::Snapshot { .. }) {
                     (None, false)
                 } else {
@@ -20321,7 +20344,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .fetched_upstream
                         .remove(&id);
                     let answered = fetched.is_some();
-                    fetched_globally = fetched == Some(true);
+                    fetched_answer = fetched.flatten();
                     let client = inner.client();
                     let upstream = client
                         .as_ref()
@@ -20822,8 +20845,38 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
                 let mut tx_ids = inner.tx_ids(&seqs).await?;
                 tx_ids.extend(named);
-                let through = at.unwrap_or_else(|| inner.served_through());
                 let authority = inner.client().is_none();
+                // A relay settles a read its upstream answered at that
+                // answer's position, not at its own: the connection's
+                // position may have moved past the answer since (another
+                // read's settle, a fate of its own commit), and the answer
+                // backs nothing past it. A pinned read is already as of a
+                // position no later than the answer's. Global only if the
+                // answer was, and the rows read here are that answer's: an
+                // accepted row past it (one this store learned since) means
+                // the result is this store's later state, which the answer
+                // does not back; it settles at this store's position, as
+                // its own. Its pending versions show unaccepted, as a
+                // replica shows its own.
+                let (through, global) = match fetched_answer {
+                    Some(answer) if !authority => {
+                        let backed = at.is_some()
+                            || rows
+                                .iter()
+                                .all(|row| !row.seq.accepted() || row.seq.seq <= answer.through);
+                        if answer.global && backed {
+                            (at.unwrap_or(answer.through), true)
+                        } else {
+                            (at.unwrap_or_else(|| inner.served_through()), false)
+                        }
+                    }
+                    // A strict read at a relay is served once its upstream
+                    // answered, from the settled rows alone.
+                    _ => (
+                        at.unwrap_or_else(|| inner.served_through()),
+                        authority || strict,
+                    ),
+                };
                 // Name the writers first: a failure leaves the session as it was.
                 inner.mark_written(&mut images).await?;
                 let features = self.session_features(index);
@@ -20851,15 +20904,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     id,
                     through,
                     members: Some(rows.iter().map(|r| *r.id.0.as_bytes()).collect()),
-                    // A strict read at a relay is served once its upstream
-                    // answered, from the settled rows alone. Any other read
-                    // a relay served once its upstream answered it globally
-                    // (and every row that answer asked for whole arrived)
-                    // is that answer, read from the store it reconciled:
-                    // what its upstream settled, with this store's own
-                    // pending versions shown unaccepted, as a replica shows
-                    // its own. One served from this store alone is not.
-                    global: authority || strict || fetched_globally,
+                    global,
                 });
             }
             SyncMessage::Commit {
