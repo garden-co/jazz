@@ -11778,8 +11778,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let author = author.map_err(|e| {
                     crate::format::unsupported(format_args!("a pending commit's author: {e}"))
                 })?;
-                let session = matches!(acting, Acting::Session { .. });
-                ops.iter_mut().for_each(|op| op.attribute(author, session));
+                let session = match &acting {
+                    Acting::Session { claims, .. } => Some(Arc::new(claims.clone())),
+                    _ => None,
+                };
+                ops.iter_mut()
+                    .for_each(|op| op.attribute(author, session.clone()));
             }
             // Its rows as this store holds them, each at the commit's local
             // seq (the current version, or history under a later pending
@@ -12642,8 +12646,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     /// [`Db::record_upload`] of ops already named by stored names.
     /// `claims`: the claims its session writes were staged with, when they
-    /// were staged before now (a transaction); otherwise its author's
-    /// registered claims are read now.
+    /// were staged before now (a transaction); otherwise those its session
+    /// writes carry.
     pub(crate) async fn record_stored_upload(
         &self,
         ops: Vec<StagedOp>,
@@ -12674,14 +12678,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             None => Acting::Own,
             Some(author) if session => Acting::Session {
                 author: author.canonical().to_owned(),
-                claims: claims.unwrap_or_else(|| {
-                    inner
-                        .claims
-                        .borrow()
-                        .get(&author)
-                        .cloned()
-                        .unwrap_or_default()
-                }),
+                claims: claims
+                    .or_else(|| {
+                        ops.iter()
+                            .find_map(StagedOp::session_claims)
+                            .map(|claims| (*claims).clone())
+                    })
+                    .unwrap_or_default(),
             },
             Some(author) => Acting::Attributed {
                 author: author.canonical().to_owned(),

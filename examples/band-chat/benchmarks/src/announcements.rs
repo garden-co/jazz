@@ -237,7 +237,7 @@ impl AnnouncementsFixture {
                 message_cells(ANNOUNCEMENTS_ROOM, index, index as u64),
                 InsertOptions {
                     row_id: Some(message_row(index)),
-                    identity: WriteIdentity::Session(admin()),
+                    identity: WriteIdentity::session(admin(), Default::default()),
                     ..Default::default()
                 },
             ))
@@ -263,7 +263,7 @@ impl AnnouncementsFixture {
             "messages",
             message_cells(ANNOUNCEMENTS_ROOM, usize::MAX, 0),
             InsertOptions {
-                identity: WriteIdentity::Session(member()),
+                identity: WriteIdentity::session(member(), Default::default()),
                 ..Default::default()
             },
         ))

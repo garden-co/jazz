@@ -476,7 +476,12 @@ impl World {
     /// as `who`'s session or uploaded from their replica.
     fn commit(&self, who: AuthorSubject, writes: &[(&str, RowUuid, Cells)]) -> Result<(), String> {
         if !self.uploading.get() {
-            return commit_on(&self.server, WriteIdentity::Session(who), writes).map(drop);
+            return commit_on(
+                &self.server,
+                WriteIdentity::session(who, Default::default()),
+                writes,
+            )
+            .map(drop);
         }
         let replica = self.replica(who);
         let receipt = commit_on(&replica, WriteIdentity::Database, writes)
@@ -865,7 +870,7 @@ fn system_rows_are_immutable_for_every_writer() {
         root,
         BTreeMap::from([("version".to_owned(), Value::I64(2))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(alice()),
+            identity: WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     ))
@@ -1637,7 +1642,7 @@ impl World {
             table,
             row,
             DeleteOptions {
-                identity: WriteIdentity::Session(who),
+                identity: WriteIdentity::session(who, Default::default()),
                 ..Default::default()
             },
         ));
@@ -1881,7 +1886,7 @@ fn commitments_require_the_sessions_own_subject() {
         )
         .expect("a root and its commitment are written together");
 
-    let session = || WriteIdentity::Session(alice());
+    let session = || WriteIdentity::session(alice(), Default::default());
     let row = world
         .insert(alice(), COMMITMENTS, commitment(alice(), "device", device))
         .unwrap();
@@ -3370,7 +3375,7 @@ impl World {
             return self.delete(who, table, row);
         }
         let opts = DeleteOptions {
-            identity: WriteIdentity::Session(who),
+            identity: WriteIdentity::session(who, Default::default()),
             ..Default::default()
         };
         let id = OpenTransactionId::new();
@@ -3463,7 +3468,7 @@ fn only_superseded_deliveries_are_deleted(world: World, unit: Unit) {
         bobs_next,
         BTreeMap::from([("envelope".to_owned(), bytes("x"))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(alice()),
+            identity: WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     ))
@@ -3646,7 +3651,7 @@ fn a_delete_counts_only_what_was_committed_before_it() {
                     cells.clone(),
                     InsertOptions {
                         row_id: Some(*row),
-                        identity: WriteIdentity::Session(alice()),
+                        identity: WriteIdentity::session(alice(), Default::default()),
                         ..Default::default()
                     },
                 ))
@@ -3657,7 +3662,7 @@ fn a_delete_counts_only_what_was_committed_before_it() {
                     SPACE_DELIVERIES,
                     bobs,
                     DeleteOptions {
-                        identity: WriteIdentity::Session(alice()),
+                        identity: WriteIdentity::session(alice(), Default::default()),
                         ..Default::default()
                     },
                 ))

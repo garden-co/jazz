@@ -119,7 +119,7 @@ fn mallory(db: &Db) -> WriteIdentity {
             Value::String("mallory".to_owned()),
         )]),
     ));
-    WriteIdentity::Session(author)
+    WriteIdentity::session(author, Default::default())
 }
 
 /// The denial's message, checked to be one and to keep within what the

@@ -28,7 +28,7 @@ use crate::tx::DurabilityTier;
 pub use crate::options::{
     AsOf, DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
     Migrations, ReadOpts, ReadTier, Reason, RestoreOptions, RowIdSource, SeededRowIdSource,
-    UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
+    SessionClaims, UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
 };
 
 use crate::compile::{
@@ -1031,10 +1031,7 @@ fn first_load_wait(tier: ReadTier, first_load: &FirstLoad) -> Option<u64> {
 
 fn who(identity: WriteIdentity) -> Who {
     match identity {
-        WriteIdentity::Session(author) if author != AuthorSubject::SYSTEM => {
-            Who::Session(Principal::registered(author))
-        }
-        WriteIdentity::SessionWithClaims(author, claims) if author != AuthorSubject::SYSTEM => {
+        WriteIdentity::Session(author, claims) if author != AuthorSubject::SYSTEM => {
             Who::Session(Principal {
                 author,
                 claims: Some(claims),
@@ -3097,6 +3094,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     pub fn table(&self, table: impl Into<String>) -> Query {
         Query::from(table)
+    }
+
+    /// A session write by `author` with the claims bound to it now
+    /// ([`Self::set_identity_claims`]), taken once: the write keeps them
+    /// whatever is bound later. For a host that binds one set of claims per
+    /// account; one serving an account's sessions with different claims at
+    /// once names each write's own with [`WriteIdentity::session`].
+    pub fn session_as_bound(&self, author: AuthorSubject) -> WriteIdentity {
+        let claims = self.inner.claims.borrow().get(&author).cloned();
+        WriteIdentity::session(author, claims.unwrap_or_default())
     }
 
     /// Bind `claims` to `identity`; returns whether they changed.
@@ -13884,9 +13891,7 @@ impl StagedOp {
     /// trusted session's, or an attribution.
     fn author(&self) -> Option<AuthorSubject> {
         match self.identity()? {
-            WriteIdentity::Session(author)
-            | WriteIdentity::SessionWithClaims(author, _)
-            | WriteIdentity::Attribution(author)
+            WriteIdentity::Session(author, _) | WriteIdentity::Attribution(author)
                 if author != AuthorSubject::SYSTEM =>
             {
                 Some(author)
@@ -13912,18 +13917,26 @@ impl StagedOp {
     fn is_session(&self) -> bool {
         matches!(
             self.identity(),
-            Some(WriteIdentity::Session(author) | WriteIdentity::SessionWithClaims(author, _))
+            Some(WriteIdentity::Session(author, _))
                 if author != AuthorSubject::SYSTEM
         )
     }
 
-    /// Attribute the write to `author`: as its session (`session`), whose
-    /// policies apply, or as provenance only.
-    fn attribute(&mut self, author: AuthorSubject, session: bool) {
-        let identity = if session {
-            WriteIdentity::Session(author)
-        } else {
-            WriteIdentity::Attribution(author)
+    /// The claims a session write is checked with.
+    fn session_claims(&self) -> Option<SessionClaims> {
+        match self.identity()? {
+            WriteIdentity::Session(_, claims) => Some(claims),
+            _ => None,
+        }
+    }
+
+    /// Attribute the write to `author`: as its session, with that
+    /// session's claims (`session`), whose policies apply, or as
+    /// provenance only.
+    fn attribute(&mut self, author: AuthorSubject, session: Option<SessionClaims>) {
+        let identity = match session {
+            Some(claims) => WriteIdentity::Session(author, claims),
+            None => WriteIdentity::Attribution(author),
         };
         match self {
             StagedOp::Insert(.., o) => o.identity = identity,
@@ -15112,21 +15125,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             Ok(inserted) => inserted,
             Err(error) => return Err(self.serializable_write_conflict(id, &op, error).await),
         };
-        let inner = self.inner.as_ref();
         let stored = match op.op.row() {
             Some(row) => Some((op.op.table().to_owned(), row)),
             None => None,
         };
         let staged_claims = match op.op.identity() {
-            Some(WriteIdentity::Session(author)) if op.op.is_session() => Some(
-                inner
-                    .claims
-                    .borrow()
-                    .get(&author)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
-            Some(WriteIdentity::SessionWithClaims(_, claims)) if op.op.is_session() => {
+            Some(WriteIdentity::Session(_, claims)) if op.op.is_session() => {
                 Some((*claims).clone())
             }
             _ => None,

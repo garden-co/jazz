@@ -614,7 +614,7 @@ fn writes_complete_in_one_poll_while_another_operation_waits() {
             Poll::Pending => panic!("a write waited on a suspended operation"),
         }
     }
-    let as_alice = jazz::db::WriteIdentity::Session(alice());
+    let as_alice = jazz::db::WriteIdentity::session(alice(), Default::default());
     once(client.insert(
         "notes",
         cells(vec![("title", text("second"))]),

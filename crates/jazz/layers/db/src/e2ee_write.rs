@@ -223,7 +223,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let author = match &options.identity {
             WriteIdentity::Database => self.stamp_author(),
-            WriteIdentity::Session(author) | WriteIdentity::SessionWithClaims(author, _) => *author,
+            WriteIdentity::Session(author, _) => *author,
             WriteIdentity::Attribution(_) => return Ok(None),
         };
         let Some(account) = author.account_id() else {

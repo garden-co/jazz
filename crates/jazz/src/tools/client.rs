@@ -1364,10 +1364,7 @@ impl JazzClient {
         let author = session.author_subject()?;
         let claims = session_claims_to_core_claims(session)?;
         crate::db::block_on(self.shared.db.set_identity_claims(author, claims.clone()));
-        Ok(Some(WriteIdentity::SessionWithClaims(
-            author,
-            Arc::new(claims),
-        )))
+        Ok(Some(WriteIdentity::session(author, claims)))
     }
 
     fn write_identity(&self) -> Result<WriteIdentity> {
@@ -2503,9 +2500,7 @@ impl JazzClient {
         // This handle's writes only: its session's, or the database's own.
         // A refusal that settled before the call counts (jazz#5728).
         let writer = match self.write_identity()? {
-            WriteIdentity::Session(author) | WriteIdentity::SessionWithClaims(author, _) => {
-                Some(author)
-            }
+            WriteIdentity::Session(author, _) => Some(author),
             _ => None,
         };
         self.unless_waits_end(

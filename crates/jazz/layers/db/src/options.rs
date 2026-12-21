@@ -385,6 +385,9 @@ impl RemoteLinkHint {
     }
 }
 
+/// The claims a session write is checked with.
+pub type SessionClaims = std::sync::Arc<std::collections::BTreeMap<String, crate::records::Value>>;
+
 /// Identity used to author and authorize a standalone write.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum WriteIdentity {
@@ -392,22 +395,33 @@ pub enum WriteIdentity {
     #[default]
     Database,
     /// Author and authorize the write as this trusted session identity,
-    /// with the claims last bound to the account (`Db::set_identity_claims`).
-    /// Those are one per account: a host serving one account's sessions
-    /// with different claims at once (one per organisation, say) must name
-    /// each write's own with [`WriteIdentity::SessionWithClaims`], or every
-    /// session's writes are checked with whichever claims were bound last.
-    Session(AuthorSubject),
-    /// Author and authorize the write as this trusted session identity,
-    /// with these claims: those of the session the write is made in. A host
-    /// serving one account's sessions with different claims at once names
-    /// each write's own, as reads do.
-    SessionWithClaims(
-        AuthorSubject,
-        std::sync::Arc<std::collections::BTreeMap<String, crate::records::Value>>,
-    ),
+    /// with these claims: those of the session the write is made in.
+    ///
+    /// The claims travel with the write; nothing falls back to the claims
+    /// registered for the account (`Db::set_identity_claims`), which are one
+    /// per account. Two sessions of one account with different claims (one
+    /// per organisation, say) so each write under their own.
+    Session(AuthorSubject, SessionClaims),
     /// Attribute provenance while retaining the database identity as policy subject.
     Attribution(AuthorSubject),
+}
+
+impl WriteIdentity {
+    /// A session write by `author`, checked with `claims`.
+    pub fn session(
+        author: AuthorSubject,
+        claims: std::collections::BTreeMap<String, crate::records::Value>,
+    ) -> Self {
+        WriteIdentity::Session(author, std::sync::Arc::new(claims))
+    }
+
+    /// The session author, for a session write.
+    pub fn session_author(&self) -> Option<AuthorSubject> {
+        match self {
+            WriteIdentity::Session(author, _) => Some(*author),
+            _ => None,
+        }
+    }
 }
 
 /// Exact branch selected by an insert or restore.

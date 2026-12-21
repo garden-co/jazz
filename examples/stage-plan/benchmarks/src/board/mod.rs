@@ -358,7 +358,7 @@ impl Fixture {
             comments,
             activity_events,
             open_memory_node(schema(true), 0x71, true),
-            WriteIdentity::Session(policy_bench_identity()),
+            WriteIdentity::session(policy_bench_identity(), Default::default()),
         )
     }
 

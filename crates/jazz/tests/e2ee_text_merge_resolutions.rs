@@ -67,7 +67,7 @@ fn account(who: u8) -> Value {
 }
 
 fn session(who: u8) -> WriteIdentity {
-    WriteIdentity::Session(author(who))
+    WriteIdentity::session(author(who), Default::default())
 }
 
 // ---- the app ----

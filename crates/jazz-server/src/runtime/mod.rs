@@ -4265,7 +4265,7 @@ mod tests {
                         cells,
                         InsertOptions {
                             row_id: Some(row),
-                            identity: WriteIdentity::Session(session),
+                            identity: WriteIdentity::session(session, BTreeMap::new()),
                             ..Default::default()
                         },
                     ));

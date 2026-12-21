@@ -322,12 +322,10 @@ fn as_session(identity: &mut WriteIdentity, session: &WriteIdentity) -> Result<(
 
 /// What a thin session's writes run as: its identity with its own claims,
 /// which another session of the same account may hold differently, so
-/// they are named with each write rather than read from the identity.
+/// they are named with each write rather than read from the identity. A
+/// SYSTEM session holds none: its writes are unchecked.
 fn writer(identity: AuthorSubject, claims: Option<&BTreeMap<String, Value>>) -> WriteIdentity {
-    match claims {
-        Some(claims) => WriteIdentity::SessionWithClaims(identity, Arc::new(claims.clone())),
-        None => WriteIdentity::Session(identity),
-    }
+    WriteIdentity::session(identity, claims.cloned().unwrap_or_default())
 }
 
 /// A standalone write's `writeKey` option: the thin client's own id for

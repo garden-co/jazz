@@ -285,7 +285,7 @@ fn insert_as(
         cells(values),
         InsertOptions {
             row_id: Some(id),
-            identity: WriteIdentity::Session(by),
+            identity: WriteIdentity::session(by, Default::default()),
             updated_at_ms: at(n),
             ..Default::default()
         },
@@ -306,7 +306,7 @@ fn update_as(
         id,
         cells(values),
         UpdateOptions {
-            identity: WriteIdentity::Session(by),
+            identity: WriteIdentity::session(by, Default::default()),
             updated_at_ms: at(n),
             ..Default::default()
         },
@@ -570,7 +570,7 @@ fn produce_sqlite_storage_corpus_v1() {
             cells(&[("name", string("From the future"))]),
             InsertOptions {
                 row_id: Some(project(7)),
-                identity: WriteIdentity::Session(user(3)),
+                identity: WriteIdentity::session(user(3), Default::default()),
                 updated_at_ms: Some(FAR_FUTURE_MS),
                 ..Default::default()
             },

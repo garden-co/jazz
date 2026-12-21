@@ -155,9 +155,9 @@ fn user(db: &Db, n: u8, sub: &str) -> AuthorSubject {
     author
 }
 
-fn as_session(author: AuthorSubject) -> UpdateOptions {
+fn as_session(db: &Db, author: AuthorSubject) -> UpdateOptions {
     UpdateOptions {
-        identity: WriteIdentity::Session(author),
+        identity: db.session_as_bound(author),
         ..Default::default()
     }
 }
@@ -189,14 +189,14 @@ fn with_check_compares_the_new_row_with_the_old_one() {
         "chats",
         id(1, 1),
         BTreeMap::from([("name".to_owned(), text("project"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect("the name may change");
     let error = block_on(db.update(
         "chats",
         id(1, 1),
         BTreeMap::from([("is_public".to_owned(), Value::Bool(true))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect_err("visibility may not change");
     assert!(error.message.contains("WITH CHECK"), "{}", error.message);
@@ -221,21 +221,21 @@ fn with_check_compares_with_the_row_as_the_transaction_left_it() {
         "chats",
         id(1, 2),
         BTreeMap::from([("name".to_owned(), text("project"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect("the name may change");
     block_on(db.tx_ref(open).update(
         "chats",
         id(1, 2),
         BTreeMap::from([("name".to_owned(), text("launch"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect("the staged row keeps its visibility, so the name may change again");
     let error = block_on(db.tx_ref(open).update(
         "chats",
         id(1, 2),
         BTreeMap::from([("is_public".to_owned(), Value::Bool(true))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect_err("visibility may not change, staged or not");
     assert!(error.message.contains("WITH CHECK"), "{}", error.message);
@@ -251,7 +251,7 @@ fn an_operation_without_a_policy_denies_session_writes() {
     let db = open(0);
     seed(&db, "drafts", id(4, 1), &[("body", text("first"))]);
     let alice = user(&db, 1, "alice");
-    let session = WriteIdentity::Session(alice);
+    let session = db.session_as_bound(alice);
     let insert = block_on(db.insert(
         "drafts",
         BTreeMap::from([("body".to_owned(), text("second"))]),
@@ -266,7 +266,7 @@ fn an_operation_without_a_policy_denies_session_writes() {
         "drafts",
         id(4, 1),
         BTreeMap::from([("body".to_owned(), text("edited"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect_err("no update policy");
     assert!(update.is_authorization_denied(), "{}", update.message);
@@ -300,7 +300,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
     let db = open(0);
     seed(&db, "board", id(5, 1), &[("body", text("first"))]);
     let anonymous = AuthorSubject::reserved(AuthorSubject::ANONYMOUS_ISSUER, "visitor").unwrap();
-    let session = WriteIdentity::Session(anonymous);
+    let session = db.session_as_bound(anonymous);
     let insert = block_on(db.insert(
         "board",
         BTreeMap::from([("body".to_owned(), text("second"))]),
@@ -315,7 +315,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
         "board",
         id(5, 1),
         BTreeMap::from([("body".to_owned(), text("edited"))]),
-        as_session(anonymous),
+        as_session(&db, anonymous),
     ))
     .expect_err("anonymous update");
     assert!(update.is_authorization_denied(), "{}", update.message);
@@ -336,7 +336,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
         "board",
         id(5, 1),
         BTreeMap::from([("body".to_owned(), text("edited"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect("the policy allows a signed-in session");
     assert_eq!(cell(&db, "board", "body"), text("edited"));
@@ -356,7 +356,7 @@ fn a_session_write_timestamped_too_far_ahead_is_rejected() {
         .as_millis() as u64;
     let at = |ms: u64| UpdateOptions {
         updated_at_ms: Some(ms),
-        ..as_session(alice)
+        ..as_session(&db, alice)
     };
     let ahead = now + jazz::db::SKEW_TOLERANCE_MS as u64 + 60_000;
     let refused = block_on(db.update(
@@ -426,7 +426,7 @@ fn a_trusted_links_session_write_is_checked_as_that_session_at_the_authority() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
-        as_session(bob),
+        as_session(&backend, bob),
     ))
     .expect("the replica stages the session write");
     pump();
@@ -438,7 +438,7 @@ fn a_trusted_links_session_write_is_checked_as_that_session_at_the_authority() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("alice"))]),
-        as_session(alice),
+        as_session(&backend, alice),
     ))
     .unwrap();
     pump();
@@ -480,7 +480,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
         "notes",
         id(4, 1),
         BTreeMap::from([("data".to_owned(), text("alice"))]),
-        as_session(alice),
+        as_session(&backend, alice),
     ))
     .expect("the replica stages an update it cannot decide");
     pump();
@@ -493,7 +493,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
         "notes",
         id(4, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
-        as_session(bob),
+        as_session(&backend, bob),
     ))
     .expect("the replica stages the session update");
     // Until the authority answers, the replica shows the staged value, as it
@@ -515,7 +515,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
         id(4, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
         UpsertOptions {
-            identity: WriteIdentity::Session(bob),
+            identity: backend.session_as_bound(bob),
             ..Default::default()
         },
     ))
@@ -564,7 +564,7 @@ fn a_replica_leaves_a_row_local_read_for_write_to_the_authority() {
         "owned",
         id(7, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
-        as_session(bob),
+        as_session(&backend, bob),
     ))
     .expect("the replica stages the session update");
     assert_eq!(cell(&backend, "owned", "data"), text("bob"));
@@ -586,7 +586,7 @@ fn a_replica_leaves_a_row_local_read_for_write_to_the_authority() {
         "owned",
         id(7, 1),
         BTreeMap::from([("data".to_owned(), text("alice"))]),
-        as_session(alice),
+        as_session(&backend, alice),
     ))
     .expect("the replica stages the owner's update");
     pump();
@@ -636,7 +636,7 @@ fn a_session_links_session_write_is_checked_as_the_link() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("bob as alice"))]),
-        as_session(alice_on_bobs),
+        as_session(&bob_client, alice_on_bobs),
     ))
     .expect("the replica stages the session write");
     pump(&bob_client);
@@ -649,7 +649,7 @@ fn a_session_links_session_write_is_checked_as_the_link() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("alice as bob"))]),
-        as_session(bob_on_alices),
+        as_session(&alice_client, bob_on_alices),
     ))
     .unwrap();
     pump(&alice_client);
@@ -669,7 +669,7 @@ fn a_write_to_a_hidden_row_reads_as_one_to_a_missing_row() {
             "notes",
             row,
             BTreeMap::from([("data".to_owned(), text("bob"))]),
-            as_session(bob),
+            as_session(&db, bob),
         ))
         .expect_err("bob may not read notes")
     };
@@ -683,7 +683,7 @@ fn a_write_to_a_hidden_row_reads_as_one_to_a_missing_row() {
             "notes",
             row,
             DeleteOptions {
-                identity: WriteIdentity::Session(bob),
+                identity: db.session_as_bound(bob),
                 ..Default::default()
             },
         ))

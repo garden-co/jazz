@@ -267,7 +267,7 @@ fn writes(db: &Db, form: Form, column: Column, who: AuthorSubject) -> bool {
         &table(form, column),
         owner_cells(alice_uuid()),
         InsertOptions {
-            identity: WriteIdentity::Session(who),
+            identity: db.session_as_bound(who),
             ..Default::default()
         },
     )) {
