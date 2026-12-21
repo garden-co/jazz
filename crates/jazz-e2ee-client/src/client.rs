@@ -2479,15 +2479,22 @@ impl E2eeClient {
     /// Fails closed, as a save into a wiped store does, when the store no
     /// longer holds this runtime's device: another runtime wiped it, and
     /// perhaps opened a new device since. One read of the small device
-    /// document, which never creates a scope; a device document this
-    /// runtime cannot read is left to the next save.
+    /// document. A device document this runtime cannot read (a newer
+    /// runtime's format) is this device's only while the scope is still
+    /// the incarnation this runtime opened: a wipe and a new enrolment
+    /// by a newer runtime make a new one. That read finds the scope just
+    /// shown to hold a document, so it creates none.
     pub(crate) async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
         let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
         self.ensure_open()?;
         let ours = match stored.map(|stored| decode_device_document(&stored.bytes)) {
             None | Some(Ok(None)) => false,
             Some(Ok(Some(device))) => device.id == self.shared.device()?.id,
-            Some(Err(_)) => true,
+            Some(Err(_)) => {
+                let incarnation = self.store.open_scope(&self.scope).await?;
+                self.ensure_open()?;
+                incarnation == self.incarnation.get()
+            }
         };
         if ours { Ok(()) } else { Err(self.close()) }
     }

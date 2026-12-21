@@ -1560,3 +1560,91 @@ fn the_suffix_cap_at_its_boundary() {
         assert_eq!(bob.held_depths(space).last(), Some(&32));
     });
 }
+
+/// A device document of a format this runtime does not read, as a newer
+/// runtime would store it.
+const NEWER_DEVICE_DOCUMENT: &[u8] = br#"{"devices":[],"format":"jazz-e2ee-local-devices-v99"}"#;
+
+/// Contract: a device document this runtime cannot read (a newer
+/// runtime's format) is its own device's only in the scope's incarnation
+/// it opened. A newer runtime of the same device rewriting the document
+/// changes nothing; one that wiped the store and enrolled again made a
+/// new incarnation, and bob's next acquisition fails closed and drops his
+/// secrets, leaving the new store alone.
+///
+/// ```text
+/// bob open ── newer runtime rewrites the device document ──► acquire: held
+/// bob open ── newer runtime: wipe, enrol (new incarnation, newer document)
+///   ──► acquire: closed, secrets dropped, the new document untouched
+/// ```
+#[test]
+fn a_newer_runtime_s_device_document_is_ours_only_in_our_incarnation() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+
+        let scope = bob.store.scopes().pop().unwrap();
+        let incarnation = block_on(bob.store.open_scope(&scope)).unwrap();
+        let stored = block_on(bob.store.load(&scope, "device")).unwrap().unwrap();
+        block_on(bob.store.save(
+            &scope,
+            incarnation,
+            "device",
+            NEWER_DEVICE_DOCUMENT,
+            Some(stored.revision),
+        ))
+        .unwrap();
+        assert_eq!(
+            bob.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held,
+            "the same incarnation"
+        );
+        assert!(bob.client.device().is_ok());
+        let newer = block_on(bob.store.load(&scope, "device")).unwrap().unwrap();
+        block_on(bob.store.save(
+            &scope,
+            incarnation,
+            "device",
+            &stored.bytes,
+            Some(newer.revision),
+        ))
+        .unwrap();
+
+        let other = open_account(
+            Rc::new(bob.store.clone()),
+            bob.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        drop(other);
+        let fresh = open_account(
+            Rc::new(bob.store.clone()),
+            bob.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        let renewed = block_on(bob.store.open_scope(&scope)).unwrap();
+        assert_ne!(renewed, incarnation, "a new incarnation");
+        bob.store
+            .overwrite(&scope, "device", NEWER_DEVICE_DOCUMENT.to_vec());
+        let closed = bob.acquire(&server, space);
+        assert!(matches!(closed, Err(ClientError::Closed)), "{closed:?}");
+        assert!(matches!(bob.client.device(), Err(ClientError::Closed)));
+        assert_eq!(
+            block_on(bob.store.open_scope(&scope)).unwrap(),
+            renewed,
+            "the new scope is kept"
+        );
+        assert_eq!(
+            block_on(bob.store.load(&scope, "device"))
+                .unwrap()
+                .unwrap()
+                .bytes,
+            NEWER_DEVICE_DOCUMENT
+        );
+        drop(fresh);
+    });
+}

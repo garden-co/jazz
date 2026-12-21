@@ -4334,10 +4334,13 @@ before it, the device has nothing to compare with (§8).
   held or current key to a write without one (a write retry, a host
   write's fallback, `retryWithCurrentKey`) first reads the device
   document. Gone, or holding another device, the runtime closes and drops
-  its secrets, as a save into the wiped store would. A host write's
-  fallback, which runs at its deadline, gives the read two seconds; a
-  store that does not answer by then grants nothing, and the write stops
-  with nothing sealed.
+  its secrets, as a save into the wiped store would. A device document of
+  a format this runtime does not read (a newer runtime's) is its device's
+  only while the scope is the incarnation the runtime opened (§6.1): a
+  newer runtime that wiped the store and enrolled again made a new one. A
+  host write's fallback, which runs at its deadline, gives the read two
+  seconds; a store that does not answer by then grants nothing, and the
+  write stops with nothing sealed.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local
