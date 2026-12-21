@@ -256,7 +256,7 @@ fn an_operation_without_a_policy_denies_session_writes() {
         "drafts",
         BTreeMap::from([("body".to_owned(), text("second"))]),
         InsertOptions {
-            identity: session,
+            identity: session.clone(),
             ..Default::default()
         },
     ))
@@ -305,7 +305,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
         "board",
         BTreeMap::from([("body".to_owned(), text("second"))]),
         InsertOptions {
-            identity: session,
+            identity: session.clone(),
             ..Default::default()
         },
     ))

@@ -675,7 +675,7 @@ fn commit_on(
             cells.clone(),
             InsertOptions {
                 row_id: Some(*row),
-                identity,
+                identity: identity.clone(),
                 ..Default::default()
             },
         ));

@@ -386,13 +386,26 @@ impl RemoteLinkHint {
 }
 
 /// Identity used to author and authorize a standalone write.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum WriteIdentity {
     /// Use the identity that opened the database.
     #[default]
     Database,
-    /// Author and authorize the write as this trusted session identity.
+    /// Author and authorize the write as this trusted session identity,
+    /// with the claims last bound to the account (`Db::set_identity_claims`).
+    /// Those are one per account: a host serving one account's sessions
+    /// with different claims at once (one per organisation, say) must name
+    /// each write's own with [`WriteIdentity::SessionWithClaims`], or every
+    /// session's writes are checked with whichever claims were bound last.
     Session(AuthorSubject),
+    /// Author and authorize the write as this trusted session identity,
+    /// with these claims: those of the session the write is made in. A host
+    /// serving one account's sessions with different claims at once names
+    /// each write's own, as reads do.
+    SessionWithClaims(
+        AuthorSubject,
+        std::sync::Arc<std::collections::BTreeMap<String, crate::records::Value>>,
+    ),
     /// Attribute provenance while retaining the database identity as policy subject.
     Attribution(AuthorSubject),
 }
@@ -423,7 +436,7 @@ pub enum WriteTarget {
 }
 
 /// Options for inserts.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InsertOptions {
     /// Caller-supplied row id, or a generated UUIDv7 row id when omitted.
     pub row_id: Option<RowUuid>,
@@ -438,7 +451,7 @@ pub struct InsertOptions {
 }
 
 /// Options for updates.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpdateOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,
@@ -449,7 +462,7 @@ pub struct UpdateOptions {
 }
 
 /// Options for upserts.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpsertOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,
@@ -460,7 +473,7 @@ pub struct UpsertOptions {
 }
 
 /// Options for deletes.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeleteOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,
@@ -471,7 +484,7 @@ pub struct DeleteOptions {
 }
 
 /// Options for restores.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RestoreOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,

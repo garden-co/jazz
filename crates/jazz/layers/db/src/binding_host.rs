@@ -1740,7 +1740,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let identity = self.checked(identity)?;
         match self.bound.borrow().get(&id) {
             None => Ok(identity),
-            Some(bound) if identity == WriteIdentity::Database || identity == *bound => Ok(*bound),
+            Some(bound) if identity == WriteIdentity::Database || identity == *bound => {
+                Ok(bound.clone())
+            }
             Some(_) => Err(HostError::Argument(
                 "a staged write's identity must match its open transaction's bound identity".into(),
             )),

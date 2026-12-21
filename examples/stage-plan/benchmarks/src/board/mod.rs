@@ -712,7 +712,7 @@ impl Fixture {
             self.activity_transition_row,
             BTreeMap::from([("kind".to_owned(), Value::String(next_kind.to_owned()))]),
             UpdateOptions {
-                identity: self.activity_update_identity,
+                identity: self.activity_update_identity.clone(),
                 ..Default::default()
             },
         ))

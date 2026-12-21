@@ -636,7 +636,7 @@ fn writes_complete_in_one_poll_while_another_operation_waits() {
         row(1, 3),
         cells(vec![("title", text("served"))]),
         jazz::db::UpsertOptions {
-            identity: as_alice,
+            identity: as_alice.clone(),
             ..Default::default()
         },
     ))

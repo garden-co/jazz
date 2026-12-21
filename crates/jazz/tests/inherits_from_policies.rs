@@ -412,7 +412,7 @@ impl World {
                 }
                 let identity = WriteIdentity::Session(who);
                 for write in writes {
-                    let staged = stage(&self.server, id, write, identity);
+                    let staged = stage(&self.server, id, write, identity.clone());
                     if let Err(error) = staged {
                         let _ = self.server.abandon_transaction_handle(id);
                         return Err(error);
