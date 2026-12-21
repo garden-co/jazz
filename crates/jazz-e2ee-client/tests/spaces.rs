@@ -4592,20 +4592,21 @@ impl PrivateStore for HangingLoadStore {
 }
 
 /// Contract: a host write that falls back to the current key at its
-/// deadline is granted it when its read of the device document does not
-/// answer within that read's own bound, as without the read: the write is
-/// tried once more and sealed under the current key. (A store that answers
-/// that it was wiped fails the write closed: see
+/// deadline is granted nothing when its read of the device document does
+/// not answer within that read's own bound: the write stops, nothing is
+/// sealed, and the runtime stays open. (A store that answers that it was
+/// wiped fails the write closed too: see
 /// `a_write_past_its_deadline_notices_a_wipe_before_the_current_key`.)
+/// The read's bound is zero here, so the test waits for no clock.
 ///
 /// ```text
 /// alice observes bob's removal (rotation pending)
 /// alice's write: preparation undecided at the deadline
-///   ──► the device document read hangs ──► after its bound, last retry
-///   ──► the note is sealed under the current key
+///   ──► the device document read hangs past its bound ──► stop
+///   ──► nothing sealed, the runtime open
 /// ```
 #[test]
-fn a_write_past_its_deadline_whose_device_read_hangs_uses_the_current_key() {
+fn a_write_past_its_deadline_whose_device_read_hangs_stops_with_nothing_sealed() {
     within(|| {
         use jazz_e2ee_client::host::bridge::JsStore;
         use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
@@ -4643,34 +4644,22 @@ fn a_write_past_its_deadline_whose_device_read_hangs_uses_the_current_key() {
             Rc::new(JsStore::default()),
             db.clone(),
         );
+        client.set_current_key_check_for_test(std::time::Duration::ZERO);
         store.hang.set(true);
-        let started = web_time::Instant::now();
-        let deadline = started + std::time::Duration::from_millis(50);
+        // Already past: the write's preparation gets no time either.
+        let deadline = web_time::Instant::now();
         let parked = RefCell::new(Vec::new());
         let answer = block_on(
             runtime.retry_write_with(&address, deadline, false, |preparation| {
                 parked.borrow_mut().push(preparation)
             }),
         );
-        assert_eq!(answer, Ok(WriteRetry::Last));
-        assert!(
-            started.elapsed() >= std::time::Duration::from_secs(2),
-            "the read had its bound"
-        );
+        assert_eq!(answer, Ok(WriteRetry::Stop));
         store.hang.set(false);
         let written = block_on(db.insert("notes", note(space, "unchecked"), Default::default()));
-        assert!(written.is_ok(), "the last retry is refused: {written:?}");
+        assert!(written.is_err(), "no key was granted: {written:?}");
         pump(&server, &db);
-        assert_eq!(
-            count(&server, "notes"),
-            notes + 1,
-            "sealed under the current key"
-        );
-        assert_eq!(
-            count(&server, "__e2ee_space_successors"),
-            0,
-            "no rotation before it"
-        );
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
         assert!(client.device().is_ok(), "the runtime stays open");
         runtime.stop();
         drop(parked);
