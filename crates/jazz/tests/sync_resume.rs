@@ -3765,3 +3765,118 @@ fn a_resumed_snapshot_read_ships_a_row_that_left_and_returned_after_its_resume_p
         "the result a fresh snapshot read returns"
     );
 }
+
+/// An offset window at a snapshot, whose earlier answer slid because a
+/// row's current version had left the result, returns what a fresh one
+/// would once the row is back, its version at the snapshot unchanged.
+///
+/// ```text
+/// tx A reads rooms (S) ── tx B reads rooms (C = S)
+/// m0 moved to room 1 ──► tx A reads `offset 1 limit 1` at S: m4
+/// m0 moved back to room 0 ──► tx B reads it at C: m2
+/// ```
+#[test]
+fn a_resumed_snapshot_window_slid_by_a_row_that_left_and_returned_matches_a_fresh_one() {
+    let server = seeded(3);
+    let (client, _upstream, _shipped, resumes) = alice_on(&server);
+    let rooms = client.prepare_query(&Query::from("rooms")).unwrap();
+    let first_tx = jazz::tools::OpenTransactionId::new();
+    let second_tx = jazz::tools::OpenTransactionId::new();
+    block_on(client.begin_serializable(first_tx)).unwrap();
+    drive_with(
+        &server,
+        &client,
+        client.tx_ref(first_tx).all_prepared(&rooms),
+    )
+    .unwrap();
+    block_on(client.begin_serializable(second_tx)).unwrap();
+    drive_with(
+        &server,
+        &client,
+        client.tx_ref(second_tx).all_prepared(&rooms),
+    )
+    .unwrap();
+    let move_m0 = |room: u32| {
+        block_on(server.update(
+            "messages",
+            id(3, 0),
+            cells(&[("room", Value::Uuid(id(1, room).0))]),
+            Default::default(),
+        ))
+        .unwrap();
+    };
+
+    move_m0(1);
+    let query = client.prepare_query(&window(1, 1)).unwrap();
+    let first = drive_with(
+        &server,
+        &client,
+        client.tx_ref(first_tx).all_prepared(&query),
+    )
+    .unwrap();
+    client.abandon_transaction_handle(first_tx).unwrap();
+    assert_eq!(bodies(&first), [(id(3, 4), "m4".to_owned())]);
+
+    move_m0(0);
+    let asked = resumes.borrow().len();
+    let second = drive_with(
+        &server,
+        &client,
+        client.tx_ref(second_tx).all_prepared(&query),
+    )
+    .unwrap();
+    client.abandon_transaction_handle(second_tx).unwrap();
+    assert_eq!(resumes.borrow()[asked..], [true], "the window resumes");
+    assert_eq!(
+        bodies(&second),
+        [(id(3, 2), "m2".to_owned())],
+        "the window a fresh snapshot read returns"
+    );
+}
+
+/// A resumed snapshot read of `rows` messages, every one edited after the
+/// snapshot, on an authority whose statements bind at most 100 values:
+/// the check for newer versions binds no more, covers every row, and the
+/// replica ends with every message as it is now.
+fn every_row_checked_at_a_limit_of_100(rows: u32) -> Vec<usize> {
+    let server = seeded(rows);
+    server.cap_parameters_for_test(Some(100));
+    let (client, _upstream, shipped, resumes) = alice_on(&server);
+    let first = snapshot_read(&server, &client, &shipped, &resumes, || {});
+    assert_eq!(first.rows.len(), rows as usize);
+    let at_snapshot = first.rows.clone();
+    let second = snapshot_read(&server, &client, &shipped, &resumes, || {
+        for n in 0..rows {
+            block_on(server.update(
+                "messages",
+                id(3, 2 * n),
+                cells(&[("body", Value::String(format!("m{} edited", 2 * n)))]),
+                Default::default(),
+            ))
+            .unwrap();
+        }
+    });
+    assert!(second.resumed, "the snapshot read resumes");
+    assert_eq!(second.rows, at_snapshot, "the result as of its snapshot");
+    assert_eq!(
+        messages(&client, None),
+        messages(&server, Some(alice())),
+        "every edited message reaches the replica"
+    );
+    server.newer_version_checks_for_test()
+}
+
+#[test]
+fn a_resumed_snapshot_read_checks_99_rows_in_one_statement_at_a_limit_of_100() {
+    assert_eq!(every_row_checked_at_a_limit_of_100(99), [100]);
+}
+
+#[test]
+fn a_resumed_snapshot_read_checks_100_rows_in_two_statements_at_a_limit_of_100() {
+    assert_eq!(every_row_checked_at_a_limit_of_100(100), [100, 2]);
+}
+
+#[test]
+fn a_resumed_snapshot_read_checks_101_rows_in_two_statements_at_a_limit_of_100() {
+    assert_eq!(every_row_checked_at_a_limit_of_100(101), [100, 9]);
+}
