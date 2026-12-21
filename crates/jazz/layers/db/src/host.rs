@@ -100,6 +100,7 @@ pub struct StoreFile<
     #[cfg(feature = "sqlite")] C = DefaultConnection,
     #[cfg(not(feature = "sqlite"))] C,
 > {
+    pub(crate) authority_namespace: Option<uuid::Uuid>,
     operation: futures::lock::Mutex<()>,
     pub(crate) conn: Storage<C>,
     pub(crate) open_reader: Option<Box<dyn Fn() -> crate::storage::SqlResult<Storage<C>>>>,
@@ -116,6 +117,14 @@ impl<C: SqlConnection> StoreFile<C> {
 }
 #[cfg(feature = "sqlite")]
 impl StoreFile {
+    /// Provision an authority with the namespace of its logical database.
+    /// Checked inside database initialization, before any initial deployment
+    /// commits. Never reuse a namespace for an unrelated database history.
+    pub fn with_authority_namespace(mut self, namespace: uuid::Uuid) -> Self {
+        self.authority_namespace = Some(namespace);
+        self
+    }
+
     /// Open (creating) the file at `path` with `options`, and admit its
     /// storage format (see [`crate::format`]); a refused file is left as it
     /// was. New stores are stamped transactionally with their first write,
@@ -177,6 +186,7 @@ impl StoreFile {
         .await
         .map_err(storage)?;
         Ok(Self {
+            authority_namespace: None,
             operation: futures::lock::Mutex::new(()),
             conn,
             open_reader: Some(Box::new({
@@ -214,6 +224,7 @@ impl StoreFile {
             .await
             .map_err(storage)?;
         Ok(Self {
+            authority_namespace: None,
             operation: futures::lock::Mutex::new(()),
             conn,
             open_reader: Some(Box::new({
@@ -231,6 +242,7 @@ impl StoreFile {
         Ok(Self {
             conn,
             open_reader: None,
+            authority_namespace: None,
             operation: futures::lock::Mutex::new(()),
         })
     }
@@ -246,6 +258,7 @@ impl StoreFile {
         Ok(Self {
             conn,
             open_reader: None,
+            authority_namespace: None,
             operation: futures::lock::Mutex::new(()),
         })
     }
@@ -358,6 +371,7 @@ impl<C: SqlConnection> StoreFile<C> {
         crate::format::check(&storage).await?;
         Ok(Self {
             operation: futures::lock::Mutex::new(()),
+            authority_namespace: None,
             conn: storage,
             open_reader: None,
         })

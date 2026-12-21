@@ -2133,7 +2133,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// no file: chunks live in the store itself.
     pub async fn open_storage(config: DbConfig, storage: Storage<Driver>) -> Result<Self, Error> {
         let chunk_reader = storage.shared_reader();
-        Self::open_on(config, storage, chunk_reader, false).await
+        Self::open_on(config, storage, chunk_reader, false, None).await
     }
 
     /// Open on a file [`crate::host::StoreFile::open`] admitted, whose host
@@ -2143,7 +2143,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         file: crate::host::StoreFile<Driver>,
     ) -> Result<Self, Error> {
         let chunk_reader = file.chunk_reader()?;
-        Self::open_on(config, file.conn, chunk_reader, file.open_reader.is_some()).await
+        Self::open_on(
+            config,
+            file.conn,
+            chunk_reader,
+            file.open_reader.is_some(),
+            file.authority_namespace,
+        )
+        .await
     }
 
     /// Initialize the real store and publish its first catalogue atomically.
@@ -2172,6 +2179,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
             let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            db.provision_namespace(file.authority_namespace).await?;
             db.apply_catalogue_checked(change, kept, check).await?;
             Ok(db)
         })
@@ -2189,16 +2197,37 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         f(&conn).await
     }
 
+    async fn provision_namespace(&self, namespace: Option<uuid::Uuid>) -> Result<(), Error> {
+        if let Some(namespace) = namespace {
+            let inner = self.inner.without_overlay();
+            // Before set_authority, namespace() only reads and cannot mint.
+            match inner.namespace().await? {
+                Some(stored) if stored != *namespace.as_bytes() => {
+                    return Err(Error::new(
+                        ErrorCode::AuthorityChanged,
+                        "configured authority namespace differs from the stored namespace",
+                    ));
+                }
+                Some(_) => {}
+                None => inner.persist_namespace(*namespace.as_bytes()).await?,
+            }
+        }
+        Ok(())
+    }
+
     async fn open_on(
         config: DbConfig,
         conn: crate::storage::Storage<Driver>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
+        namespace: Option<uuid::Uuid>,
     ) -> Result<Self, Error> {
         let conn = Rc::new(conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await
+            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            db.provision_namespace(namespace).await?;
+            Ok(db)
         })
         .await
     }
@@ -11983,6 +12012,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 };
                 cells.insert(column.name.clone(), value);
             }
+            // A replacement can satisfy the new row's policy even when the
+            // tombstone belongs to another tenant on this same authority.
+            // Branch columns stay in the exact target and are omitted from
+            // the update. Check them too if explicitly supplied.
+            if let Some(name) = &table.partition_key
+                && let Some(proposed) = cells.get(name).or_else(|| content.get(name))
+            {
+                let column = table
+                    .column(name)
+                    .ok_or_else(|| rejected("Unknown partition column"))?;
+                let original = self.stored_cell(table, row, &key, column).await?;
+                if !matches!((original, proposed),
+                    (Some(Sql::Blob(bytes)), Value::Uuid(id)) if bytes == id.as_bytes()
+                ) {
+                    return Err(rejected("RESTORE cannot change the partition key"));
+                }
+            }
         }
         self.set_cells(
             stamp,
@@ -13708,6 +13754,8 @@ enum BatchKind {
         snapshot: Pos,
         reads: Vec<ReadRecord>,
         pinned: bool,
+        /// A supplied cut predates admission and requires history permission checks.
+        supplied: bool,
         /// On a client, its own commits still unsettled at begin: the
         /// snapshot includes them (reads see what this client wrote).
         own: Rc<[u64]>,
@@ -14464,6 +14512,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 reads: Vec::new(),
                 pinned: !self.is_client(),
                 own: own.into(),
+                supplied: false,
+            },
+        )
+    }
+
+    /// Begin on an authority at an exact, externally captured position.
+    /// Never substitute the current frontier for an unavailable snapshot.
+    pub async fn begin_serializable_at(&self, id: OpenTransactionId, at: u64) -> Result<(), Error> {
+        let _operation = self.write_operation().await;
+        self.shard().close_snapshot_locked(at).await?;
+        self.begin(
+            id,
+            BatchKind::Serializable {
+                snapshot: Pos::at(at),
+                pinned: true,
+                reads: Vec::new(),
+                own: Rc::default(),
+                supplied: true,
             },
         )
     }
@@ -15925,15 +15991,18 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         // Except for LocalOnly, a client hydrates a serializable read from
         // the authority at the snapshot first. LocalFirst may answer from
         // the replica when the link cannot answer.
-        let snapshot = match self.db.inner.batches.borrow().get(&self.id) {
+        let (snapshot, supplied) = match self.db.inner.batches.borrow().get(&self.id) {
             Some(Batch {
                 kind:
                     BatchKind::Serializable {
-                        snapshot, pinned, ..
+                        snapshot,
+                        pinned,
+                        supplied,
+                        ..
                     },
                 ..
-            }) => Some((*snapshot, *pinned)),
-            _ => None,
+            }) => (Some((*snapshot, *pinned)), *supplied),
+            _ => (None, false),
         };
         if let (Some(_), Some(flat_join)) = (snapshot, &prepared.query.flat_join) {
             // Its read set would need each occurrence's joined rows.
@@ -15976,6 +16045,24 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             Some(_) => Some(self.read_view(source, include_deleted).await?),
             None => None,
         };
+        // A caller-supplied position predates admission. Apply the same
+        // completeness check as a replica hydrating a serializable read.
+        if supplied && let (Some((at, _)), Some(author)) = (snapshot, identity) {
+            let inner = self.db.inner.without_overlay();
+            let owner = inner.owner();
+            let namespace = inner
+                .identity_namespace(prepared.source_schema(&owner))
+                .await?;
+            let read = ReadSpec {
+                include_deleted,
+                view: view.clone().flatten(),
+                cut: Some(Cut::at(at)),
+                ..ReadSpec::default()
+            };
+            inner
+                .require_complete(prepared, author, &read, None, namespace)
+                .await?;
+        }
         let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly

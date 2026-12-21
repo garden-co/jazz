@@ -1047,10 +1047,28 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         }
     };
 
+    // Only this native authority host opts in. A backend-stated user
+    // session may carry an ordinary browser's Hello. A gateway authenticates
+    // the upgrade separately, without changing the session's RLS identity.
+    let mut host_features = jazz::wire::FEATURE_HEARTBEAT;
+    if admission.requested_link == RequestedWebSocketLink::OrdinarySession
+        && (matches!(
+            admission.trust,
+            CommitUnitTrust::TrustedBackend | CommitUnitTrust::TrustedAuthority
+        ) || crate::middleware::auth::validate_admin_secret(
+            request_headers
+                .get(crate::middleware::workload::ADMIN_SECRET_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            &state.auth_config,
+        )
+        .is_ok())
+    {
+        host_features |= jazz::wire::FEATURE_EXACT_SNAPSHOTS;
+    }
     let hello = match crate::portable::handshake::negotiate_hello(
         &first,
         bootstrap_catalogue,
-        jazz::wire::FEATURE_HEARTBEAT,
+        host_features,
     ) {
         Ok(hello) => hello,
         Err(error) => {
@@ -1089,16 +1107,20 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         }
     };
     let thin = link.thin;
-    let mut thin_reader = ThinReader::default();
+    let mut thin_reader = ThinReader {
+        exact_snapshots: hello.features & jazz::wire::FEATURE_EXACT_SNAPSHOTS != 0,
+        ..Default::default()
+    };
     let opened = if thin {
         early
             .reporting(
                 &mut socket,
-                core_server_shell.open_thin_session(
+                core_server_shell.open_thin_session_with_features(
                     admission.identity,
                     admission.claims,
                     admission.bundle,
                     admission.trust,
+                    hello.features,
                 ),
             )
             .await
@@ -1478,6 +1500,7 @@ type ThinAdmission = std::pin::Pin<
 /// the wait is a future the connection loop polls beside its other work.
 #[derive(Default)]
 struct ThinReader {
+    exact_snapshots: bool,
     /// Frames read and not yet handed on, oldest first, with their length.
     queue: VecDeque<(WireFrame, usize)>,
     assembler: jazz::thin::ThinAssembler,
@@ -1597,6 +1620,12 @@ impl ThinReader {
                 ),
             };
             match frame {
+                WireFrame::ThinRequest(request)
+                    if !self.exact_snapshots
+                        && matches!(request.op, jazz::thin::ThinOp::CloseSnapshot { .. }) =>
+                {
+                    return Err(thin_malformed("exact snapshots were not negotiated"));
+                }
                 WireFrame::ThinRequest(request) => runtime
                     .receive_thin_request(session, request, room)
                     .map_err(thin_stopped)?,
@@ -8554,6 +8583,7 @@ mod tests {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: public_table_policies(),
+                sharding: None,
                 branch_by: Vec::new(),
                 history: Default::default(),
             },
@@ -8732,6 +8762,7 @@ mod tests {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: public_table_policies(),
+                sharding: None,
                 branch_by: vec!["branch_id".into()],
                 history: Default::default(),
             },
@@ -9334,6 +9365,130 @@ mod tests {
         assert!(matches!(
             thin_answer(&mut other, 1).await,
             ThinBody::Error { code, .. } if code == "Argument"
+        ));
+    }
+
+    /// A backend-stated session still speaks for Alice. Only the authority's
+    /// trusted peer may request exact snapshots on her behalf. Exercise the wire
+    /// directly because ordinary clients never offer this extension.
+    #[tokio::test]
+    async fn exact_snapshots_require_a_trusted_peer() {
+        use jazz::wire::{FEATURE_EXACT_SNAPSHOTS as EXACT, FEATURE_THIN_RESULTS as THIN};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (state, schema) = private_docs_state().await;
+        let bundle = publish_source_bundle(&state, &schema).await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+        for (secret, offered, expected) in [
+            (None, EXACT, 0),
+            (Some("wrong"), THIN | EXACT, THIN),
+            (Some("admin-secret"), THIN, THIN),
+            (Some("admin-secret"), THIN | EXACT, THIN | EXACT),
+            (Some("admin-secret"), EXACT, EXACT),
+        ] {
+            let mut request = ws_url(addr, state.app_id).into_client_request().unwrap();
+            if let Some(secret) = secret {
+                request
+                    .headers_mut()
+                    .insert("x-jazz-admin-secret", secret.parse().unwrap());
+            }
+            let (mut ws, _) = connect_async(request).await.unwrap();
+            ws.send(WsMessage::Binary(
+                ws_pinned_session_prelude(alice, &bundle).into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMessage::Binary(
+                ws_client_hello_batch_with_features(offered).into(),
+            ))
+            .await
+            .unwrap();
+            let response = receive_required_ws_encoded_frames(&mut ws).await;
+            let WireFrame::Hello(hello) = decode_frame(&response[0]).unwrap() else {
+                panic!("expected server hello");
+            };
+            assert_eq!(hello.features, expected);
+            if expected == (THIN | EXACT) {
+                bind_thin_schema(&mut ws, &schema).await;
+                send_thin(
+                    &mut ws,
+                    1,
+                    jazz::thin::ThinOp::CloseSnapshot {
+                        at: 1,
+                        transaction: Some("0190f3e4000070008000000000000077".into()),
+                    },
+                )
+                .await;
+                assert_eq!(thin_answer(&mut ws, 1).await, jazz::thin::ThinBody::Ok);
+            }
+            if expected == THIN {
+                send_thin(
+                    &mut ws,
+                    1,
+                    jazz::thin::ThinOp::CloseSnapshot {
+                        at: 1,
+                        transaction: None,
+                    },
+                )
+                .await;
+                let response = receive_required_ws_encoded_frames(&mut ws).await;
+                assert!(
+                    matches!(decode_frame(&response[0]).unwrap(), WireFrame::Error(error) if error.code == WireErrorCode::MalformedFrame)
+                );
+            }
+        }
+    }
+
+    /// Alice's two connections have different grants. Opening the second
+    /// must neither revoke nor confer a grant on the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thin_writes_use_the_requesting_sessions_claims() {
+        use jazz::thin::{ThinBody, ThinOp};
+        let (state, mut schema) = private_docs_state().await;
+        schema.get_mut(&"docs".into()).unwrap().policies = public_table_policies().with_insert(
+            PolicyExpr::eq_session("title", vec!["claims".into(), "allowed_title".into()]),
+        );
+        let bundle = publish_source_bundle(&state, &schema).await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+        let open = async |title: &str| {
+            let mut prelude: serde_json::Value =
+                serde_json::from_slice(&ws_pinned_session_prelude(alice, &bundle)).unwrap();
+            prelude["auth"]["backend_session"]["claims"] =
+                serde_json::json!({"allowed_title": title});
+            let mut ws = open_negotiated_ws_with_prelude_and_features(
+                addr,
+                &state,
+                prelude.to_string().into_bytes(),
+                jazz::wire::FEATURE_THIN_RESULTS,
+            )
+            .await;
+            bind_thin_schema(&mut ws, &schema).await;
+            ws
+        };
+        let mut first = open("first").await;
+        let mut second = open("second").await;
+        let insert = |title| ThinOp::Insert {
+            table: "docs".into(),
+            cells: doc_cells(title, alice),
+            options: Vec::new(),
+            transaction: None,
+        };
+        send_thin(&mut first, 1, insert("second")).await;
+        assert!(matches!(
+            thin_answer(&mut first, 1).await,
+            ThinBody::Error { .. }
+        ));
+        send_thin(&mut first, 2, insert("first")).await;
+        assert!(matches!(
+            thin_answer(&mut first, 2).await,
+            ThinBody::Written { .. }
+        ));
+        send_thin(&mut second, 1, insert("second")).await;
+        assert!(matches!(
+            thin_answer(&mut second, 1).await,
+            ThinBody::Written { .. }
         ));
     }
 

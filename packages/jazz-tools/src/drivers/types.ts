@@ -182,6 +182,8 @@ export interface TablePolicies {
   delete?: OperationPolicy;
 }
 
+export type ShardingRule = { kind: "root" } | { kind: "routed"; column: string; root: string };
+
 export interface TableSchema {
   /** Authoring metadata; excluded from storage schema identity. */
   relations?: import("../relationships.js").Relationships;
@@ -191,6 +193,7 @@ export interface TableSchema {
   policies?: TablePolicies;
   /** Ordinary immutable columns that form this table's branch key. */
   branchBy?: string[];
+  sharding?: ShardingRule;
   /** `"latest"` keeps only each row's latest version; absent keeps full history. */
   history?: "latest";
 }

@@ -123,6 +123,11 @@ pub const FEATURE_HIDDEN_CURRENT: WireFeatures = 1 << 22;
 /// frame, and a server that predates it never sends one.
 pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 20;
 
+/// Exact snapshot positions v1. Authorities close before answering pinned
+/// sync reads and understand thin CloseSnapshot (postcard tag 19).
+/// Opt in explicitly. Ordinary reads retain their existing clamping rules.
+pub const FEATURE_EXACT_SNAPSHOTS: WireFeatures = 1 << 23;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 

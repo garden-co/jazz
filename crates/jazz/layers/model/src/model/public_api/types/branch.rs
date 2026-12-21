@@ -56,6 +56,10 @@ impl SchemaHash {
     pub fn compute(schema: &Schema) -> Self {
         let mut hasher = jazz_types::sha256::Hasher::new();
 
+        hasher.update(&crate::schema::sharding_prefix(schema.iter().filter_map(
+            |(name, table)| Some((name.as_str(), table.sharding.as_ref()?)),
+        )));
+
         // Sort tables by name for deterministic ordering
         let mut table_names: Vec<_> = schema.keys().collect();
         table_names.sort_by_key(|t| t.as_str());

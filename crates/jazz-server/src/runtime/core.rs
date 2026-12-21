@@ -1357,6 +1357,43 @@ mod tests {
         assert!(opened.is_ok(), "{opened:?}");
     }
 
+    #[test]
+    fn portable_sessions_refuse_unnegotiated_snapshot_transactions() {
+        let mut core = core();
+        let pinned = bundle(&deploy(&mut core, deploy_request(&source())));
+        let session = core
+            .open_thin_session(
+                alice(),
+                BTreeMap::new(),
+                Some(pinned),
+                CommitUnitTrust::Session,
+            )
+            .unwrap();
+        send_thin(
+            &mut core,
+            session,
+            0,
+            jazz::thin::ThinOp::Schema {
+                schema: serde_json::to_vec(&source()).unwrap(),
+            },
+        );
+        assert_eq!(answers(&mut core, session), [(0, jazz::thin::ThinBody::Ok)]);
+        send_thin(
+            &mut core,
+            session,
+            1,
+            jazz::thin::ThinOp::CloseSnapshot {
+                at: 1,
+                transaction: Some("0190f3e4000070008000000000000077".to_owned()),
+            },
+        );
+        let got = answers(&mut core, session);
+        assert!(
+            matches!(got.as_slice(), [(1, jazz::thin::ThinBody::Error { .. })]),
+            "an unnegotiated user session opened an exact-snapshot transaction: {got:?}"
+        );
+    }
+
     /// Deploying a second bundle ends the sessions pinned to the first,
     /// told to reconnect later; an unpinned trusted backend stays.
     ///

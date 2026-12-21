@@ -161,3 +161,7 @@ required-features = ["native"]
 [[example]]
 name = "read_worker_memory"
 required-features = ["native"]
+
+[[test]]
+name = "authority_namespace"
+required-features = ["test"]
