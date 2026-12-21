@@ -28,7 +28,7 @@ use crate::tx::DurabilityTier;
 pub use crate::options::{
     AsOf, DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
     Migrations, ReadOpts, ReadTier, Reason, RestoreOptions, RowIdSource, SeededRowIdSource,
-    UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
+    SessionClaims, UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
 };
 
 use crate::compile::{
@@ -983,13 +983,35 @@ pub struct Db<
     origin: Option<OriginWriteContext>,
 }
 
-#[derive(Clone, Copy)]
+/// A session a write is checked as: its author and the claims it was
+/// admitted with, when its host passed them with the write
+/// ([`WriteIdentity::SessionWithClaims`]). Without, the claims last bound to
+/// the author apply ([`Db::set_identity_claims`]), which one account's
+/// concurrent sessions with different claims share: a host serving such
+/// sessions passes each one's own.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Principal {
+    pub(crate) author: AuthorSubject,
+    pub(crate) claims: Option<Arc<BTreeMap<String, Value>>>,
+}
+
+impl Principal {
+    /// `author`, with the claims bound to it.
+    pub(crate) fn registered(author: AuthorSubject) -> Self {
+        Principal {
+            author,
+            claims: None,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum Who {
     /// Client-local optimistic staging: no local policy check (the
     /// authority decides on upload).
     Local,
     /// A trusted session identity: policies apply now.
-    Session(AuthorSubject),
+    Session(Principal),
     /// Unchecked like `Local` (the database identity stays the policy
     /// subject), with this author as the write's provenance.
     Attributed(AuthorSubject),
@@ -1009,7 +1031,12 @@ fn first_load_wait(tier: ReadTier, first_load: &FirstLoad) -> Option<u64> {
 
 fn who(identity: WriteIdentity) -> Who {
     match identity {
-        WriteIdentity::Session(author) if author != AuthorSubject::SYSTEM => Who::Session(author),
+        WriteIdentity::Session(author, claims) if author != AuthorSubject::SYSTEM => {
+            Who::Session(Principal {
+                author,
+                claims: Some(claims),
+            })
+        }
         WriteIdentity::Attribution(author) if author != AuthorSubject::SYSTEM => {
             Who::Attributed(author)
         }
@@ -3069,6 +3096,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Query::from(table)
     }
 
+    /// A session write by `author` with the claims bound to it now
+    /// ([`Self::set_identity_claims`]), taken once: the write keeps them
+    /// whatever is bound later. For a host that binds one set of claims per
+    /// account; one serving an account's sessions with different claims at
+    /// once names each write's own with [`WriteIdentity::session`].
+    pub fn session_as_bound(&self, author: AuthorSubject) -> WriteIdentity {
+        let claims = self.inner.claims.borrow().get(&author).cloned();
+        WriteIdentity::session(author, claims.unwrap_or_default())
+    }
+
     /// Bind `claims` to `identity`; returns whether they changed.
     pub async fn set_identity_claims(
         &self,
@@ -4040,7 +4077,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let stored = active_schema.table(table)?.stored.clone();
         let overlay = CutOverlay::Grounded(Arc::new(BTreeMap::from([(stored, ids)])));
         inner
-            .explain_write_check(&active_schema, table, row, author, overlay)
+            .explain_write_check(
+                &active_schema,
+                table,
+                row,
+                &Principal::registered(author),
+                overlay,
+            )
             .await
     }
 
@@ -4064,7 +4107,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             key: Vec::new(),
         };
         inner
-            .explain_write_check(&active_schema, table, row, author, overlay)
+            .explain_write_check(
+                &active_schema,
+                table,
+                row,
+                &Principal::registered(author),
+                overlay,
+            )
             .await
     }
 
@@ -4567,7 +4616,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if opts.row_id.is_none() {
             opts.row_id = Some(self.inner.ids.borrow_mut().next_row_id());
         }
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Insert(table.to_owned(), cells, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4579,7 +4628,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         cells: BTreeMap<String, Value>,
         opts: UpdateOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Update(table.to_owned(), row, cells, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4591,7 +4640,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         cells: BTreeMap<String, Value>,
         opts: UpsertOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Upsert(table.to_owned(), row, cells, BTreeMap::new(), opts);
         self.write_with_fetch(op, who).await
     }
@@ -4602,7 +4651,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         row: RowUuid,
         opts: DeleteOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Delete(table.to_owned(), row, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4614,7 +4663,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         content: Option<BTreeMap<String, Value>>,
         opts: RestoreOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Restore(table.to_owned(), row, content, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4638,7 +4687,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // which a client thread keeps small.
         if self.inner.e2ee_hooks().is_some() {
             return Box::pin(self.fetching_with(row.as_slice(), op, async |op| {
-                self.write_sealed(op, who, streamed).await
+                self.write_sealed(op, who.clone(), streamed).await
             }))
             .await;
         }
@@ -4649,7 +4698,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Boxed, as a sealed write is: a write's state is large, and every
         // caller's future (and `block_on`) would otherwise carry and move it.
         Box::pin(self.fetching_with(row.as_slice(), op, async |op| {
-            self.write_prepared(op, who).await
+            self.write_prepared(op, who.clone()).await
         }))
         .await
     }
@@ -4756,18 +4805,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 for companion in staged {
                     let mut companion = inner.prepare_write(schema.clone(), companion)?;
                     inner
-                        .apply_authored(&mut companion, who, seq, origin)
+                        .apply_authored(&mut companion, who.clone(), seq, origin)
                         .await?;
                     ops.push(companion);
                 }
                 inner.derived.borrow_mut().extend(given.0);
                 inner.pending_nodes.borrow_mut().extend(given.1);
                 let mut op = inner.prepare_write(schema.clone(), op)?;
-                let handle = inner.apply_authored(&mut op, who, seq, origin).await?;
+                let handle = inner
+                    .apply_authored(&mut op, who.clone(), seq, origin)
+                    .await?;
                 ops.push(op);
                 if let Some(member) = member {
                     let mut member = inner.creator_member_write(schema, member).await?;
-                    inner.apply_authored(&mut member, who, seq, origin).await?;
+                    inner
+                        .apply_authored(&mut member, who.clone(), seq, origin)
+                        .await?;
                     ops.push(member);
                 }
                 Ok(handle)
@@ -6573,6 +6626,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )
     }
 
+    /// The session `principal` is checked as: with its own claims, or
+    /// those bound to its author.
+    fn session_of(&self, principal: &Principal) -> Session {
+        match &principal.claims {
+            Some(claims) => Session::for_author(principal.author, (**claims).clone()),
+            None => self.session(principal.author),
+        }
+    }
+
+    /// The claims `principal` is checked with ([`Self::session_of`]).
+    fn claims_of(&self, principal: &Principal) -> Option<BTreeMap<String, Value>> {
+        match &principal.claims {
+            Some(claims) => Some((**claims).clone()),
+            None => self.claims.borrow().get(&principal.author).cloned(),
+        }
+    }
+
     /// Sessions for a read: (policy subject, claim source).
     fn read_sessions(
         &self,
@@ -8303,7 +8373,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         active_schema: &Rc<Schema>,
         table: &str,
         row: RowUuid,
-        author: AuthorSubject,
+        author: &Principal,
         overlay: CutOverlay,
     ) -> Result<String, Error> {
         let table = active_schema.table(table)?;
@@ -8317,7 +8387,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             overlay: Some(overlay),
             inserted: Arc::default(),
         };
-        let session = self.session(author);
+        let session = self.session_of(author);
         let (sql, params, _) = self
             .policy_check_in(active_schema, table, row, &[], Some(cut), |ctx| {
                 ctx.operation_policy(table, Operation::Insert, "a", &session)
@@ -8426,10 +8496,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         key: &[u8],
         at: sync::Rank,
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
-        let session = self.session(author);
+        let session = self.session_of(author);
         // A pending version by its writer: another writer's can share its
         // position.
         let cut = match at.1.filter(|_| !at.0.accepted()) {
@@ -8452,7 +8522,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
         self.check_in(active_schema, table, row, key, author, operation)
@@ -8471,7 +8541,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
         self.check_in_planned(schema, table, row, key, author, operation, false)
@@ -8489,7 +8559,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
         self.check_in_planned(schema, table, row, key, author, operation, true)
@@ -8503,24 +8573,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
         existing: bool,
     ) -> Result<bool, Error> {
         let namespace = self.identity_namespace(schema.policy_schema()).await?;
-        let plan_key = self
-            .check_plans
-            .borrow()
-            .key(schema, table, operation, author, namespace);
+        let plan_key =
+            self.check_plans
+                .borrow()
+                .key(schema, table, operation, author.author, namespace);
         let plan = {
-            let claims_by_author = self.claims.borrow();
-            let claims = claims_by_author.get(&author);
+            let claims = self.claims_of(author);
+            let claims = claims.as_ref();
             let epoch = crate::values::tag_epoch();
             let kept = self.check_plans.borrow().get(&plan_key, claims, epoch);
             match kept {
                 Some(plan) => plan,
                 None => {
-                    let session = self.session(author);
+                    let session = self.session_of(author);
                     let (condition, params, _) =
                         self.policy_condition_in(schema, namespace, None, |ctx| {
                             ctx.operation_policy(table, operation, "a", &session)
@@ -8594,10 +8664,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
-        let session = self.session(author);
+        let session = self.session_of(author);
         let (sql, params, _) = self
             .policy_check_in(schema, table, row, key, None, |ctx| {
                 ctx.operation_policy(table, operation, "a", &session)
@@ -8622,7 +8692,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         check: WriteCheck,
         seq: u64,
     ) -> Result<(), Error> {
@@ -8631,7 +8701,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             table: table.name.clone(),
             row,
             key: key.to_vec(),
-            author,
+            author: author.clone(),
             check,
             replaces: false,
         };
@@ -8861,7 +8931,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         evidence: &mut EvidenceBudget,
     ) -> Result<(bool, BTreeSet<String>), Error> {
         let table = schema.table(&check.table)?;
-        let session = self.session(check.author);
+        let session = self.session_of(&check.author);
         let (holds, read) = self
             .holds_counting(
                 schema,
@@ -8920,7 +8990,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if !identities && logical != ACCOUNT_ROOTS_TABLE {
             return Ok(true);
         }
-        let Some(account) = check.author.account_id() else {
+        let Some(account) = check.author.author.account_id() else {
             return Ok(false);
         };
         let registry = self.account_registry.borrow().clone();
@@ -8933,7 +9003,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(false);
         }
         let device_account_session =
-            check.author.principal_parts().0 == jazz_types::identity::DEVICE_ACCOUNT_ISSUER;
+            check.author.author.principal_parts().0 == jazz_types::identity::DEVICE_ACCOUNT_ISSUER;
         // A store without the account, or without a registry, has no
         // links: the session's own login founded its account.
         let founded_by_device_account = async || -> Result<bool, Error> {
@@ -8986,7 +9056,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 },
             ])),
         };
-        let session = self.session(check.author);
+        let session = self.session_of(&check.author);
         self.holds_at(schema, table, check.row, &check.key, Some(cut), |ctx| {
             ctx.policy_clause(Some(&previous), table, "a", &session)
         })
@@ -9498,10 +9568,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         clause: Option<&crate::tools::PolicyExpr>,
     ) -> Result<bool, Error> {
-        let session = self.session(author);
+        let session = self.session_of(author);
         self.holds(active_schema, table, row, key, |ctx| {
             ctx.policy_clause(clause, table, "a", &session)
         })
@@ -9979,11 +10049,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             StagedOp::Insert(_, c, _) => (None, c, None),
             StagedOp::Update(_, r, c, o) => {
                 let root = matches!(o.target, crate::options::WriteTarget::Root);
-                (root.then_some((*r, o.identity)), c, None)
+                (root.then_some((*r, o.identity.clone())), c, None)
             }
             StagedOp::Upsert(_, r, c, created, o) => {
                 let root = matches!(o.target, crate::options::WriteTarget::Root);
-                (root.then_some((*r, o.identity)), c, Some(created))
+                (root.then_some((*r, o.identity.clone())), c, Some(created))
             }
             StagedOp::Restore(_, _, Some(c), _) => (None, c, None),
             _ => return Ok(edits),
@@ -10028,7 +10098,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         .name,
                 );
                 if let Ok(read) = read
-                    && let Some(edited) = self.whole_write_as_edit(&read, logical, *identity).await
+                    && let Some(edited) = self
+                        .whole_write_as_edit(&read, logical, identity.clone())
+                        .await
                 {
                     // The write carries what the edit made, as any edit's does.
                     edits
@@ -11005,7 +11077,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // `__e2ee_merge_resolutions` takes Core's rows and sessions'
         // resolutions under R20, never under an application policy.
         let merge = self
-            .admit_merge_insert(write, &cells, stamp, who, seq)
+            .admit_merge_insert(write, &cells, stamp, who.clone(), seq)
             .await?;
         if let Target::Exact(selector) | Target::View { head: selector, .. } = target
             && !table.branch_by.is_empty()
@@ -11163,13 +11235,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if merge == text_resolutions::MergeInsert::Resolution {
             #[cfg(debug_assertions)]
             self.assert_one_resolution(&cells).await?;
-        } else if let Some(author) = self.checked(who) {
+        } else if let Some(author) = self.checked(&who) {
             self.write_check(
                 &write.policies,
                 &write.source,
                 row,
                 &key,
-                author,
+                &author,
                 WriteCheck::Insert,
                 seq,
             )
@@ -11200,9 +11272,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.start_unit_heads();
     }
 
-    fn checked(&self, who: Who) -> Option<AuthorSubject> {
+    fn checked(&self, who: &Who) -> Option<Principal> {
         match who {
-            Who::Session(author) if self.client().is_none() => Some(author),
+            Who::Session(principal) if self.client().is_none() => Some(principal.clone()),
             _ => None,
         }
     }
@@ -11222,7 +11294,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         verb: &str,
     ) -> Result<Error, Error> {
         let Tombstone { key, erased } = tombstone;
-        if let Who::Session(author) = *who
+        if let Who::Session(author) = who
             && (self.client().is_some()
                 || !self
                     .check(active_schema, table, row, key, author, Operation::Select)
@@ -11267,18 +11339,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<(), Error> {
         let active_schema = &write.policies;
         let table = &write.source;
-        let Some(author) = self.checked(*who) else {
+        let Some(author) = self.checked(who) else {
             return Ok(());
         };
         let readable = self
             .holds_on_acted_row(active_schema, table, row, key, seq, |ctx| {
-                ctx.operation_policy(table, Operation::Select, "a", &self.session(author))
+                ctx.operation_policy(table, Operation::Select, "a", &self.session_of(&author))
             })
             .await?;
         if !match readable {
             Some(allowed) => allowed,
             None => {
-                self.check(active_schema, table, row, key, author, Operation::Select)
+                self.check(active_schema, table, row, key, &author, Operation::Select)
                     .await?
             }
         } {
@@ -11287,13 +11359,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let using = table.policies.update.using.as_ref();
         let usable = self
             .holds_on_acted_row(active_schema, table, row, key, seq, |ctx| {
-                ctx.policy_clause(using, table, "a", &self.session(author))
+                ctx.policy_clause(using, table, "a", &self.session_of(&author))
             })
             .await?;
         if !match usable {
             Some(allowed) => allowed,
             None => {
-                self.check_clause(active_schema, table, row, key, author, using)
+                self.check_clause(active_schema, table, row, key, &author, using)
                     .await?
             }
         } {
@@ -11396,7 +11468,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             // A session is told what it is told for a row it may not read,
             // so a write doesn't reveal whether a hidden row exists.
-            Located::Absent { .. } if !upsert && self.checked(who).is_some() => {
+            Located::Absent { .. } if !upsert && self.checked(&who).is_some() => {
                 return Err(unreadable_target(verb, table_name));
             }
             Located::Absent { .. } if !upsert => {
@@ -11535,13 +11607,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // The new row is checked on the evidence SPEC 7 gives a WITH CHECK
         // ([`Store::write_check`]): a same-table EXISTS compares the new row
         // with the old one, not with itself.
-        if let Some(author) = self.checked(who) {
+        if let Some(author) = self.checked(&who) {
             self.write_check(
                 &write.policies,
                 &write.source,
                 row,
                 &key,
-                author,
+                &author,
                 if reinserted {
                     WriteCheck::Insert
                 } else {
@@ -11651,14 +11723,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // A delete by row id reads no user data (SPEC 7): its DELETE policy
         // alone decides, so a write-only principal may delete.
         let check = async |inner: &Self, key: &[u8]| -> Result<(), Error> {
-            if let Some(author) = inner.checked(who) {
+            if let Some(author) = inner.checked(&who) {
                 let allowed = inner
                     .holds_on_acted_row(&write.policies, &write.source, row, key, seq, |ctx| {
                         ctx.operation_policy(
                             &write.source,
                             Operation::Delete,
                             "a",
-                            &inner.session(author),
+                            &inner.session_of(&author),
                         )
                     })
                     .await?;
@@ -11671,7 +11743,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                                 &write.source,
                                 row,
                                 key,
-                                author,
+                                &author,
                                 Operation::Delete,
                             )
                             .await?
@@ -11806,7 +11878,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             // As for an update: a session can't tell a missing row from one
             // its DELETE policy refuses.
-            _ if self.checked(who).is_some() => return Err(delete_denied(table_name)),
+            _ if self.checked(&who).is_some() => return Err(delete_denied(table_name)),
             _ => {
                 return Err(rejected(format!(
                     "DELETE target {} does not exist in `{table_name}`",
@@ -11915,13 +11987,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )
         .await?;
         // A restore writes an existing row back: the UPDATE policy decides.
-        if let Some(author) = self.checked(who) {
+        if let Some(author) = self.checked(&who) {
             self.write_check(
                 &write.policies,
                 &write.source,
                 row,
                 &key,
-                author,
+                &author,
                 WriteCheck::Restore,
                 seq,
             )
@@ -11958,7 +12030,7 @@ struct DeferredCheck {
     table: String,
     row: RowUuid,
     key: Vec<u8>,
-    author: AuthorSubject,
+    author: Principal,
     check: WriteCheck,
     /// Whether the write replaces content its row had before the unit: an
     /// update, or an insert or restore over a row the unit deleted first.
@@ -12386,7 +12458,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 table,
                 cells,
                 InsertOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -12405,7 +12477,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 row,
                 cells,
                 UpdateOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -12425,7 +12497,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 row,
                 cells,
                 UpsertOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -12443,7 +12515,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 table,
                 row,
                 DeleteOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -12463,7 +12535,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 row,
                 content,
                 RestoreOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -13475,6 +13547,9 @@ struct Batch {
     /// (another handle acting for the same user may have registered
     /// others meanwhile).
     claims: Option<BTreeMap<String, Value>>,
+    /// The session its session writes run as: every one names it, with
+    /// `claims` (a batch is one session's, so its upload acts as one).
+    session: Option<AuthorSubject>,
     /// The companion rows its sealed writes staged, told to the encryption
     /// hooks if the batch goes without committing them.
     companions: e2ee_write::StagedCompanions,
@@ -13806,11 +13881,11 @@ impl WriteTable {
 impl StagedOp {
     fn identity(&self) -> Option<WriteIdentity> {
         match self {
-            StagedOp::Insert(.., o) => Some(o.identity),
-            StagedOp::Update(.., o) => Some(o.identity),
-            StagedOp::Upsert(.., o) => Some(o.identity),
-            StagedOp::Delete(.., o) => Some(o.identity),
-            StagedOp::Restore(.., o) => Some(o.identity),
+            StagedOp::Insert(.., o) => Some(o.identity.clone()),
+            StagedOp::Update(.., o) => Some(o.identity.clone()),
+            StagedOp::Upsert(.., o) => Some(o.identity.clone()),
+            StagedOp::Delete(.., o) => Some(o.identity.clone()),
+            StagedOp::Restore(.., o) => Some(o.identity.clone()),
             StagedOp::Move(..) => None,
         }
     }
@@ -13819,7 +13894,7 @@ impl StagedOp {
     /// trusted session's, or an attribution.
     fn author(&self) -> Option<AuthorSubject> {
         match self.identity()? {
-            WriteIdentity::Session(author) | WriteIdentity::Attribution(author)
+            WriteIdentity::Session(author, _) | WriteIdentity::Attribution(author)
                 if author != AuthorSubject::SYSTEM =>
             {
                 Some(author)
@@ -13843,16 +13918,28 @@ impl StagedOp {
     /// Whether the write is a trusted session's: its policies are checked
     /// as that session at the authority.
     fn is_session(&self) -> bool {
-        matches!(self.identity(), Some(WriteIdentity::Session(author)) if author != AuthorSubject::SYSTEM)
+        matches!(
+            self.identity(),
+            Some(WriteIdentity::Session(author, _))
+                if author != AuthorSubject::SYSTEM
+        )
     }
 
-    /// Attribute the write to `author`: as its session (`session`), whose
-    /// policies apply, or as provenance only.
-    fn attribute(&mut self, author: AuthorSubject, session: bool) {
-        let identity = if session {
-            WriteIdentity::Session(author)
-        } else {
-            WriteIdentity::Attribution(author)
+    /// The claims a session write is checked with.
+    fn session_claims(&self) -> Option<SessionClaims> {
+        match self.identity()? {
+            WriteIdentity::Session(_, claims) => Some(claims),
+            _ => None,
+        }
+    }
+
+    /// Attribute the write to `author`: as its session, with that
+    /// session's claims (`session`), whose policies apply, or as
+    /// provenance only.
+    fn attribute(&mut self, author: AuthorSubject, session: Option<SessionClaims>) {
+        let identity = match session {
+            Some(claims) => WriteIdentity::Session(author, claims),
+            None => WriteIdentity::Attribution(author),
         };
         match self {
             StagedOp::Insert(.., o) => o.identity = identity,
@@ -14049,13 +14136,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let (writes, resolution) = self.unit_shape.get();
             self.unit_shape.set((writes + 1, resolution));
         }
-        let author = match who {
-            Who::Session(author) | Who::Attributed(author) => author,
+        let author = match &who {
+            Who::Session(principal) => principal.author,
+            Who::Attributed(author) => *author,
             Who::Local => self.stamp_author(),
         };
         let now = self.now_ms();
-        if let Some(session) = self.checked(who) {
-            Self::admit_session_write(op, session, now)?;
+        if let Some(session) = self.checked(&who) {
+            Self::admit_session_write(op, session.author, now)?;
         }
         let (last_seq, last_at) = self.last_stamp.get();
         let at = if seq == last_seq {
@@ -14387,6 +14475,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 edits: LargeEdits::default(),
                 uploads: Vec::new(),
                 claims: None,
+                session: None,
                 companions: Default::default(),
             },
         );
@@ -15023,11 +15112,34 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         result
     }
 
+    /// Refuse a session write into a batch staged as another session, or
+    /// with other claims: the batch commits, and goes up, as one session.
+    fn same_session(&self, id: OpenTransactionId, op: &StagedOp) -> Result<(), Error> {
+        let Some(WriteIdentity::Session(author, claims)) =
+            op.identity().filter(|_| op.is_session())
+        else {
+            return Ok(());
+        };
+        let batches = self.inner.batches.borrow();
+        let Some(batch) = batches.get(&id) else {
+            return Ok(());
+        };
+        match (batch.session, &batch.claims) {
+            (Some(held), Some(held_claims)) if held != author || *held_claims != *claims => {
+                Err(rejected(
+                    "a transaction's session writes run as one session, with one set of claims",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn stage(&self, id: OpenTransactionId, op: StagedOp) -> Result<(), Error> {
         self.stage_with_edits(id, op, LargeEdits::default()).await
     }
 
     async fn stage_op(&self, id: OpenTransactionId, mut op: PreparedWrite) -> Result<(), Error> {
+        self.same_session(id, &op.op)?;
         // Validate against the overlay now, so errors surface at the call;
         // a counter write's change is from what the transaction sees.
         // The write's fresh inserts, for the batch's later writes' checks.
@@ -15040,28 +15152,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             Ok(inserted) => inserted,
             Err(error) => return Err(self.serializable_write_conflict(id, &op, error).await),
         };
-        let inner = self.inner.as_ref();
         let stored = match op.op.row() {
             Some(row) => Some((op.op.table().to_owned(), row)),
             None => None,
         };
         let staged_claims = match op.op.identity() {
-            Some(WriteIdentity::Session(author)) if op.op.is_session() => Some(
-                inner
-                    .claims
-                    .borrow()
-                    .get(&author)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+            Some(WriteIdentity::Session(_, claims)) if op.op.is_session() => {
+                Some((*claims).clone())
+            }
             _ => None,
         };
         let mut batches = self.inner.batches.borrow_mut();
         let batch = batches
             .get_mut(&id)
             .ok_or_else(|| rejected("transaction is no longer open"))?;
-        if batch.claims.is_none() {
+        if batch.claims.is_none() && staged_claims.is_some() {
             batch.claims = staged_claims;
+            batch.session = op.op.author();
         }
         if let Some((table, row)) = stored {
             Arc::make_mut(&mut batch.rows)
@@ -16534,15 +16641,36 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         for key in &keys {
             let kept = if existing {
                 inner
-                    .check_in_existing(&schema, table, row, key, author, operation)
+                    .check_in_existing(
+                        &schema,
+                        table,
+                        row,
+                        key,
+                        &Principal::registered(author),
+                        operation,
+                    )
                     .await?
             } else {
                 inner
-                    .check_in(&schema, table, row, key, author, operation)
+                    .check_in(
+                        &schema,
+                        table,
+                        row,
+                        key,
+                        &Principal::registered(author),
+                        operation,
+                    )
                     .await?
             };
             let fresh = inner
-                .check_in_fresh(&schema, table, row, key, author, operation)
+                .check_in_fresh(
+                    &schema,
+                    table,
+                    row,
+                    key,
+                    &Principal::registered(author),
+                    operation,
+                )
                 .await?;
             checks.push((kept, fresh));
         }
@@ -16576,11 +16704,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         assert!(!inner.row_at(table, row, &key).await?, "{row:?} is stored");
         Ok((
             inner
-                .check_in(&schema, table, row, &key, author, operation)
+                .check_in(
+                    &schema,
+                    table,
+                    row,
+                    &key,
+                    &Principal::registered(author),
+                    operation,
+                )
                 .await
                 .ok(),
             inner
-                .check_in_fresh(&schema, table, row, &key, author, operation)
+                .check_in_fresh(
+                    &schema,
+                    table,
+                    row,
+                    &key,
+                    &Principal::registered(author),
+                    operation,
+                )
                 .await
                 .ok(),
         ))

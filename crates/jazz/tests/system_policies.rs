@@ -449,7 +449,7 @@ fn delete(db: &Db, table: &str, row: RowUuid, who: AuthorSubject) -> Result<(), 
         table,
         row,
         DeleteOptions {
-            identity: WriteIdentity::Session(who),
+            identity: WriteIdentity::session(who, Default::default()),
             ..Default::default()
         },
     ))

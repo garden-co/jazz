@@ -608,8 +608,9 @@ impl Net {
             MERGE_RESOLUTIONS,
             cells,
             jazz::db::InsertOptions {
-                identity: jazz::db::WriteIdentity::Session(
+                identity: jazz::db::WriteIdentity::session(
                     jazz::ids::AuthorSubject::for_test_bytes([0x5e; 16]),
+                    Default::default(),
                 ),
                 ..Default::default()
             },

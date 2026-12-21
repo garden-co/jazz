@@ -111,7 +111,7 @@ fn thin_update(core: &Db, seq: u64) {
                 row(1),
                 body(&format!("v{seq}")),
                 UpdateOptions {
-                    identity: WriteIdentity::Session(alice()),
+                    identity: WriteIdentity::session(alice(), Default::default()),
                     ..Default::default()
                 },
             )

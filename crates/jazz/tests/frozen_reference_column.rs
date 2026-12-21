@@ -119,7 +119,7 @@ fn may_update(db: &Db, table: &str, n: u8, cells: &[(&str, Value)]) -> bool {
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect(),
             UpdateOptions {
-                identity: WriteIdentity::Session(alice()),
+                identity: WriteIdentity::session(alice(), Default::default()),
                 ..Default::default()
             },
         ),
@@ -136,7 +136,7 @@ fn may_insert(db: &Db, table: &str, task: Value) -> bool {
             ("taskId".to_owned(), task),
         ]),
         InsertOptions {
-            identity: WriteIdentity::Session(alice()),
+            identity: WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     ))
