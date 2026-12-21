@@ -25,7 +25,7 @@ use jazz_e2ee::protocol::domain::AppDomain;
 use jazz_e2ee::protocol::records::space::{SpaceRoot, SpaceSuccessor};
 use jazz_e2ee::protocol::space::AccountDirectory;
 use jazz_e2ee::protocol::space::build::{Author, SpaceWriter, space_root};
-use jazz_e2ee::protocol::{Accepted, Position};
+use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 use jazz_e2ee::registry::Registry;
 use jazz_e2ee_client::{
     ChainReadCounts, ClientError, E2eeClient, MemoryStore, PrivateStore, Report, SpaceKeyState,
@@ -1716,5 +1716,80 @@ fn another_runtime_s_held_document_change_survives_a_keep_that_writes_nothing() 
 
         let reopened = Device::open(&server, bob.who, bob.store.clone(), 3);
         assert_eq!(reopened.held_depths(space), [0, 1, 2, 3]);
+    });
+}
+
+/// Contract: once bob verified alice's space to version 3, a full replay
+/// at a cut past version 3 that leaves version 3 out is stale: the read
+/// shows every row accepted by then, so the server withheld it. The
+/// acquisition fails `stale-state`; his held keys and record stay, and it
+/// is no fork. A version after the recorded ones that a read leaves out
+/// is only less shown.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 ── s3; later write (cut past s3)
+/// server shows R ── s1 ── s2          (s3 withheld) ──► stale-state
+/// alice ──rotate──► s4; server hides s4 ──► held through s3
+/// ```
+#[test]
+fn a_full_replay_that_withholds_a_recorded_version_is_stale() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        for _ in 0..3 {
+            alice.rotate(&server, space);
+        }
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let seen = observe_reports(&bob.client);
+        let tip = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, space))[0].successors()[2]
+                .id
+                .clone()
+        });
+        // A later write, so a read's cut is past the last successor.
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        let held = bob.held_depths(space);
+        let (_, _, record) = bob.record();
+
+        bob.client
+            .set_server_view_for_test(Some(Rc::new(move |_, successors| {
+                successors.retain(|row| row.row.id != tip)
+            })));
+        let stale = bob.acquire(&server, space);
+        assert!(
+            matches!(stale, Err(ClientError::Protocol(ProtocolError::StaleState))),
+            "{stale:?}"
+        );
+        assert!(forks(&seen.borrow()).is_empty(), "no fork");
+        assert_eq!(bob.held_depths(space), held, "nothing used");
+        assert_eq!(bob.record().2, record, "the record is kept");
+        bob.client.set_server_view_for_test(None);
+        // Stale evidence makes the runtime verify its account again, as
+        // any `stale-state` refusal does.
+        bob.activate(&server);
+
+        alice.rotate(&server, space);
+        pump(&server, &bob.db);
+        let newest: Vec<String> = all(&server, Query::from("__e2ee_space_successors"))
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row.cell("epochId") {
+                Some(Value::Uuid(epoch)) => Some(epoch.to_string()),
+                _ => None,
+            })
+            .filter(|epoch| (1..=3).all(|depth| *epoch != bob.epoch_at(space, depth)))
+            .collect();
+        assert_eq!(newest.len(), 1);
+        let newest = newest[0].clone();
+        bob.client
+            .set_server_view_for_test(Some(Rc::new(move |_, successors| {
+                successors.retain(|row| row.row.epoch_id != newest)
+            })));
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space), held, "less shown, nothing refused");
+        bob.client.set_server_view_for_test(None);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space).last(), Some(&4));
     });
 }

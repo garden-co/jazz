@@ -2547,9 +2547,15 @@ version (row or position) at a depth both have, the device emits a
 once per space, depth and shown version, and refuses that read: nothing of
 it is used, the held keys and the record stay, and its other spaces are
 unaffected. Only wiping its E2EE state (§6.4) lets it adopt another chain.
-A chain that stops sooner (a read at an earlier cut, a server withholding
-versions, a reader that is no longer a member or cannot resolve a
-successor) shows less, not another chain, and is not a fork.
+A chain that stops sooner (a read at an earlier cut, a reader that is no
+longer a member or cannot resolve a successor) shows less, not another
+chain, and is not a fork. A full replay over the recorded root whose read
+lacks a recorded successor accepted at or before the read's cut is
+different: that read shows every row accepted by then, so the server
+withheld it. The device refuses that read as `stale-state` (§7), with
+nothing of it used and the held keys and the record kept, as for a fork.
+A successor that the read shows but that is no longer valid (another
+stage, a mechanism this client lacks) still only shows less.
 
 ### 3.4 Members and deliveries
 
@@ -4728,7 +4734,8 @@ Limits:
   invalid until a read shows it; can switch the device to another valid
   root of the address, or another branch of a fork, except inside the
   versions the device recorded (an acquisition reports and refuses a fork
-  there, §3.3); and, where the device
+  there, §3.3, and refuses as `stale-state` a full replay at a cut past a
+  recorded version that leaves it out); and, where the device
   holds keys of two roots of one address, so choose which of them it
   writes under. Before its first read in a session, such a device reads
   the chain before it writes (§5.2), so it never writes under a root no

@@ -470,6 +470,7 @@ impl E2eeClient {
                 drop(directory);
                 if let Some(prefix) = &prefix {
                     self.refuse_fork(address, prefix, chain.as_deref())?;
+                    refuse_withheld(prefix, &ledger, chain.as_deref())?;
                 }
                 (ledger, named, accounts, chain)
             }
@@ -2063,4 +2064,33 @@ impl Drop for Settling<'_> {
             }
         }
     }
+}
+
+/// Refuses as `stale-state` (§3.3, "Forks") a chain replayed in full over
+/// the recorded root whose read lacks a recorded successor accepted at or
+/// before the read's cut: a read at that cut shows every row accepted by
+/// then, so the server withheld it. A successor accepted after the cut is
+/// one an earlier cut does not show yet; one that is shown but no longer
+/// valid (another stage, an unsupported mechanism) shows less, as does a
+/// read with no chain (a reader that is no longer a member reads no root).
+fn refuse_withheld(
+    prefix: &VerifiedPrefix,
+    ledger: &SpaceLedger,
+    chain: Option<&SpaceChain>,
+) -> Result<(), ClientError> {
+    if chain.is_none_or(|chain| chain.root != *prefix.root()) {
+        return Ok(());
+    }
+    let shown: BTreeSet<&str> = ledger
+        .successors
+        .iter()
+        .map(|successor| successor.row.id.as_str())
+        .collect();
+    let withheld = prefix.successors().iter().any(|recorded| {
+        recorded.position <= ledger.through && !shown.contains(recorded.row.id.as_str())
+    });
+    if withheld {
+        return Err(ProtocolError::StaleState.into());
+    }
+    Ok(())
 }
