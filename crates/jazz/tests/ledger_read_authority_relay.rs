@@ -454,3 +454,280 @@ fn a_relays_answer_whose_owed_rows_never_arrived_is_not_global() {
         assert!(answer.rows.is_empty(), "fail={fail}");
     }
 }
+
+fn cells(text: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([("body".to_owned(), Value::String(text.to_owned()))])
+}
+
+/// What the worker does to the note it holds while the core's answer waits
+/// in its inbox.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    /// Renamed out of the read's filter, accepted by the core.
+    MoveOut,
+    /// Deleted, accepted by the core.
+    Delete,
+    /// Renamed out of the filter, still pending when the worker serves.
+    PendingMoveOut,
+}
+
+/// The tab ledger-reads `notes where body = "x"` through the worker, which
+/// already holds the matching note. The core answers at 1, with the note.
+/// While the answer waits in the worker's inbox, the worker changes the
+/// note (`change`); the worker then takes the answer (and the change's
+/// fate, when accepted) in one tick and serves the tab. Returns the tab's
+/// answer and the `global` of each `Settled` the worker sent it.
+///
+/// ```text
+/// tab ──ledger read──► worker ──Read──► core: Settled{through 1, [note]} (held)
+/// worker renames/deletes the note (accepted at 2, or still pending)
+/// worker takes the answer ──Settled──► tab
+/// ```
+fn note_changed_past_the_answer(strict: bool, change: Change) -> (LedgerRead, Vec<bool>) {
+    let net = Net::new();
+    let id = block_on(net.core.insert("notes", cells("x"), Default::default()))
+        .unwrap()
+        .row_uuid();
+    net.pump();
+    let query = Query::from("notes").filter(eq(col("body"), lit("x")));
+    // A first read through the worker: it holds the note.
+    let first = tab_read(&net, &query, strict);
+    assert_eq!(first.rows.len(), 1);
+    for _ in 0..3 {
+        net.pump();
+    }
+    net.settled.borrow_mut().clear();
+
+    let open = OpenTransactionId::new();
+    block_on(net.tab.begin_serializable(open)).unwrap();
+    let prepared = net.tab.prepare_query(&query).unwrap();
+    let tx = net.tab.tx_ref(open);
+    let mut read = pin!(async {
+        if strict {
+            tx.ledger_read_from_authority(&prepared).await
+        } else {
+            tx.ledger_read(&prepared).await
+        }
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    block_on(net.tab.tick()).unwrap();
+    block_on(net.worker.tick()).unwrap();
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    net.held.set(true);
+    block_on(net.core.tick()).unwrap();
+    match change {
+        Change::MoveOut | Change::PendingMoveOut => {
+            block_on(
+                net.worker
+                    .update("notes", id, cells("y"), Default::default()),
+            )
+            .unwrap();
+        }
+        Change::Delete => {
+            block_on(net.worker.delete("notes", id, Default::default())).unwrap();
+        }
+    }
+    if !matches!(change, Change::PendingMoveOut) {
+        block_on(net.worker.tick()).unwrap();
+        block_on(net.core.tick()).unwrap();
+    }
+    net.held.set(false);
+    let mut answer = None;
+    for _ in 0..20 {
+        block_on(net.worker.tick()).unwrap();
+        block_on(net.tab.tick()).unwrap();
+        if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+            answer = Some(result.unwrap());
+            break;
+        }
+    }
+    net.tab.abandon_transaction_handle(open).unwrap();
+    let settled = net.settled.borrow().clone();
+    (answer.expect("the worker serves the tab"), settled)
+}
+
+/// Contract: a row that left the result after the upstream's answer (the
+/// worker renamed it out of the filter, or deleted it, and the core
+/// accepted that) is missing from what the worker serves, though the
+/// answer at 1 lists it. Nothing the worker serves is past the answer,
+/// but its store is: the worker settles as its own, and the tab's read is
+/// not the authority's.
+#[test]
+fn a_row_that_left_the_result_after_the_answer_is_not_the_authoritys() {
+    for strict in [false, true] {
+        for change in [Change::MoveOut, Change::Delete] {
+            let (answer, settled) = note_changed_past_the_answer(strict, change);
+            assert!(!answer.authority, "strict={strict} {change:?}");
+            assert!(
+                settled.iter().all(|global| !global),
+                "strict={strict} {change:?}: {settled:?}"
+            );
+        }
+    }
+}
+
+/// Contract: the same while the worker's rename is still pending: its own
+/// pending version takes the row out of what it serves, and the tab's read
+/// is not the authority's.
+#[test]
+fn a_pending_move_out_at_the_relay_is_not_the_authoritys() {
+    for strict in [false, true] {
+        let (answer, settled) = note_changed_past_the_answer(strict, Change::PendingMoveOut);
+        assert!(!answer.authority, "strict={strict}");
+        assert!(
+            settled.iter().all(|global| !global),
+            "strict={strict}: {settled:?}"
+        );
+    }
+}
+
+/// Contract: a related row's change after the answer counts too. The tab
+/// reads tasks of an open project; the core answers with the task. While
+/// the answer waits, the worker closes the project and the core accepts it.
+/// The worker serves no task, but the answer listed it: the tab's read is
+/// not the authority's.
+#[test]
+fn a_related_row_changed_after_the_answer_is_not_the_authoritys() {
+    for strict in [false, true] {
+        let net = Net::new();
+        let project = block_on(net.core.insert(
+            "projects",
+            BTreeMap::from([("status".into(), Value::from("open"))]),
+            Default::default(),
+        ))
+        .unwrap()
+        .row_uuid();
+        block_on(net.core.insert(
+            "tasks",
+            BTreeMap::from([
+                ("title".into(), Value::from("t")),
+                ("project".into(), Value::Uuid(project.0)),
+            ]),
+            Default::default(),
+        ))
+        .unwrap();
+        net.pump();
+        let query = Query::from("tasks").array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .filter(eq(col("status"), lit(Value::from("open"))))
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        );
+        let first = tab_read(&net, &query, strict);
+        assert_eq!(first.rows.len(), 1, "strict={strict}");
+        for _ in 0..3 {
+            net.pump();
+        }
+        net.settled.borrow_mut().clear();
+        let open = OpenTransactionId::new();
+        block_on(net.tab.begin_serializable(open)).unwrap();
+        let prepared = net.tab.prepare_query(&query).unwrap();
+        let tx = net.tab.tx_ref(open);
+        let mut read = pin!(async {
+            if strict {
+                tx.ledger_read_from_authority(&prepared).await
+            } else {
+                tx.ledger_read(&prepared).await
+            }
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        block_on(net.tab.tick()).unwrap();
+        block_on(net.worker.tick()).unwrap();
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        net.held.set(true);
+        block_on(net.core.tick()).unwrap();
+        block_on(net.worker.update(
+            "projects",
+            project,
+            BTreeMap::from([("status".into(), Value::from("closed"))]),
+            Default::default(),
+        ))
+        .unwrap();
+        block_on(net.worker.tick()).unwrap();
+        block_on(net.core.tick()).unwrap();
+        net.held.set(false);
+        let mut answer = None;
+        for _ in 0..20 {
+            block_on(net.worker.tick()).unwrap();
+            block_on(net.tab.tick()).unwrap();
+            if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+                answer = Some(result.unwrap());
+                break;
+            }
+        }
+        net.tab.abandon_transaction_handle(open).unwrap();
+        let answer = answer.expect("the worker serves the tab");
+        assert!(!answer.authority, "strict={strict}");
+        let settled = net.settled.borrow().clone();
+        assert!(
+            settled.iter().all(|global| !global),
+            "strict={strict}: {settled:?}"
+        );
+    }
+}
+
+/// Contract: after the worker settled the tab's read at its upstream's
+/// answer (1, while the worker moved on to 3), the tab's next reads (a
+/// present read, and a read at a snapshot another read pinned first),
+/// each twice so the second resumes from what the first stored, see both
+/// notes, and resume from no later than what an answer backed.
+#[test]
+fn reads_after_a_relayed_answer_resume_without_skipping_rows() {
+    for strict in [false, true] {
+        for pinned in [false, true] {
+            let net = Net::new();
+            let answer =
+                answer_after_the_worker_moved_past_it(&net, strict, WorkerWrite::Unrelated);
+            assert_eq!(answer.through, 1);
+            for _ in 0..3 {
+                net.pump();
+            }
+            for round in 0..2 {
+                net.since.borrow_mut().clear();
+                let open = OpenTransactionId::new();
+                block_on(net.tab.begin_serializable(open)).unwrap();
+                let tx = net.tab.tx_ref(open);
+                let mut cx = Context::from_waker(Waker::noop());
+                if pinned {
+                    let other = net.tab.prepare_query(&Query::from("other")).unwrap();
+                    let mut pin_read = pin!(tx.all_prepared(&other));
+                    let mut done = false;
+                    for _ in 0..20 {
+                        if let Poll::Ready(result) = pin_read.as_mut().poll(&mut cx) {
+                            result.unwrap();
+                            done = true;
+                            break;
+                        }
+                        net.pump();
+                    }
+                    assert!(done, "the pinning read answers");
+                }
+                let prepared = net.tab.prepare_query(&Query::from("notes")).unwrap();
+                let mut read = pin!(async {
+                    if strict {
+                        tx.ledger_read_from_authority(&prepared).await
+                    } else {
+                        tx.ledger_read(&prepared).await
+                    }
+                });
+                let mut next = None;
+                for _ in 0..20 {
+                    if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+                        next = Some(result.unwrap());
+                        break;
+                    }
+                    net.pump();
+                }
+                let next = next.expect("answered");
+                net.tab.abandon_transaction_handle(open).unwrap();
+                let case = format!("strict={strict} pinned={pinned} round={round}");
+                assert_eq!(next.rows.len(), 2, "{case}: both notes");
+                assert!(
+                    !next.authority || next.rows.iter().all(|(_, at)| *at <= next.through),
+                    "{case}"
+                );
+            }
+        }
+    }
+}

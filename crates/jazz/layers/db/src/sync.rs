@@ -15994,6 +15994,78 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok((!ready.is_empty()).then_some(ready))
     }
 
+    /// Whether a table a read of `prepared` as `policy` depends on holds a
+    /// version past authority seq `through`: one accepted after it, or one
+    /// not accepted yet. Its rows as this store holds them may then differ
+    /// from its result as of `through`: a row may have entered or left it
+    /// since, by a change to the row itself or to a row its filters,
+    /// relations or policies read.
+    ///
+    /// The tables are those its compiled SQL reads (its root, joins,
+    /// gathers and policy subqueries), its array relations', and those its
+    /// `support` walks (includes, relations and gather edges). A history
+    /// table counts as its current table, whose newest versions are newer.
+    /// One indexed lookup (`_clock`) per table.
+    pub(super) async fn read_moved_past(
+        &self,
+        prepared: &PreparedQuery,
+        policy: Option<AuthorSubject>,
+        read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
+        support: &[Support],
+        through: u64,
+    ) -> Result<bool, Error> {
+        fn walk(
+            support: &[Support],
+            out: &mut BTreeSet<String>,
+            seen: &mut HashSet<*const Vec<Support>>,
+        ) {
+            for item in support {
+                match item {
+                    Support::Include { target, .. } => {
+                        out.insert(target.clone());
+                    }
+                    Support::Array { table, nested, .. } => {
+                        out.insert(table.clone());
+                        if seen.insert(Rc::as_ptr(nested)) {
+                            walk(nested, out, seen);
+                        }
+                    }
+                    Support::Reach { edges, .. } => {
+                        out.insert(edges.clone());
+                    }
+                }
+            }
+        }
+        let compiled = self.compile(prepared, policy, read, namespace)?;
+        let mut tables = self.with_relation_tables(prepared, &compiled.tables)?;
+        walk(support, &mut tables, &mut HashSet::new());
+        let physical = self.physical();
+        let stored: BTreeSet<&str> = tables
+            .iter()
+            .map(|table| table.strip_suffix("__h").unwrap_or(table))
+            .filter(|table| physical.tables.contains_key(*table))
+            .collect();
+        for table in stored {
+            let newer: i64 = self
+                .conn
+                .cached_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM {} WHERE _clock > ?1)",
+                        quote(table)
+                    ),
+                    [through as i64],
+                    |r| r.get(0),
+                )
+                .await
+                .map_err(storage)?;
+            if newer != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn relayed_fetches_ready(&self, index: usize) -> (Vec<SyncMessage>, Vec<RelayedAnswer>) {
         let Some(mut client) = self.client_mut() else {
             return (Vec::new(), Vec::new());
@@ -20851,19 +20923,26 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // position may have moved past the answer since (another
                 // read's settle, a fate of its own commit), and the answer
                 // backs nothing past it. A pinned read is already as of a
-                // position no later than the answer's. Global only if the
-                // answer was, and the rows read here are that answer's: an
-                // accepted row past it (one this store learned since) means
-                // the result is this store's later state, which the answer
-                // does not back; it settles at this store's position, as
-                // its own. Its pending versions show unaccepted, as a
-                // replica shows its own.
+                // position no later than the answer's, and reads accepted
+                // versions alone. An unpinned one reads this store as it is
+                // now: it is the answer's result only while no table the
+                // read depends on has a version past the answer (accepted
+                // since, or pending), since such a version may have moved a
+                // row into or out of the result. Otherwise it settles at
+                // this store's position, as its own.
                 let (through, global) = match fetched_answer {
                     Some(answer) if !authority => {
                         let backed = at.is_some()
-                            || rows
-                                .iter()
-                                .all(|row| !row.seq.accepted() || row.seq.seq <= answer.through);
+                            || !inner
+                                .read_moved_past(
+                                    &prepared,
+                                    policy,
+                                    &read,
+                                    namespace,
+                                    &support,
+                                    answer.through,
+                                )
+                                .await?;
                         if answer.global && backed {
                             (at.unwrap_or(answer.through), true)
                         } else {
