@@ -10,7 +10,8 @@ export default defineConfig({
     proxy: {
       "/auth": backend,
       "/api/auth": backend,
-      "/jazz": { ...backend, ws: true },
+      // Anchored: a bare "/jazz" prefix would also proxy /jazz.generated.ts.
+      "^/jazz(?:/|\\?|$)": { ...backend, ws: true },
     },
   },
   // jazz-wasm is wasm-bindgen output, which Vite's dependency pre-bundler cannot handle.
