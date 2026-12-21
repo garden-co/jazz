@@ -949,3 +949,200 @@ fn a_nested_relations_policy_row_removed_after_the_answer_is_not_the_authoritys(
         }
     }
 }
+
+/// The worker's end of its upstream link: sends no commit while `held`.
+struct NoCommits {
+    inner: Box<dyn Transport>,
+    held: Rc<Cell<bool>>,
+}
+
+impl Transport for NoCommits {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if self.held.get() && matches!(message, SyncMessage::Commit { .. }) {
+            return Ok(());
+        }
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inner.try_recv()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.inner.features()
+    }
+
+    fn features_known(&self) -> bool {
+        self.inner.features_known()
+    }
+}
+
+/// Contract: a row whose upstream's unsettled version a replica drops for
+/// the accepted one under it is no removal. The tab pins a read's snapshot,
+/// then holds the worker's unsettled edit of a second note (its commit not
+/// sent on). The tab takes the worker's answer to its read at the
+/// snapshot, then connects to the worker anew before the read completes:
+/// it drops the unsettled version and shows the accepted one under it. Its
+/// read lists the note the answer lists, and is the authority's.
+///
+/// ```text
+/// worker edits the second note (unsettled, kept from the core) ──► tab
+/// tab ──ledger read──► worker ──Read──► core ──Settled{1, [note]}──► tab
+/// tab connects anew: the second note goes back to its accepted version
+/// ```
+#[test]
+fn an_unsettled_version_dropped_after_the_answer_leaves_it_the_authoritys() {
+    for strict in [false, true] {
+        let core = open(open_schema(), CORE, AuthorSubject::SYSTEM);
+        let worker = open(open_schema(), WORKER, author(WORKER));
+        let held = Rc::new(Cell::new(false));
+        let (client_side, server_side) = duplex();
+        let _up = block_on(worker.connect_upstream(Box::new(NoCommits {
+            inner: client_side,
+            held: Rc::clone(&held),
+        })));
+        block_on(core.accept_subscriber(server_side, author(WORKER))).unwrap();
+        block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+        let tab = open(open_schema(), WORKER + 1, author(WORKER));
+        block_on(tab.set_non_durable_client());
+        let attach = || {
+            let (client_side, server_side) = duplex();
+            let up = block_on(tab.connect_upstream(client_side));
+            block_on(worker.accept_subscriber(server_side, author(WORKER))).unwrap();
+            up
+        };
+        let tab_up = attach();
+        block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+        let pump = || {
+            for _ in 0..3 {
+                block_on(tab.tick()).unwrap();
+                block_on(worker.tick()).unwrap();
+                block_on(core.tick()).unwrap();
+                block_on(worker.tick()).unwrap();
+                block_on(tab.tick()).unwrap();
+            }
+        };
+        insert(&core, "notes", text("body", "x"));
+        let second = insert(&core, "notes", text("body", "z"));
+        let all = tab.prepare_query(&Query::from("notes")).unwrap();
+        let _live =
+            block_on(tab.subscribe(&all, ReadOpts::for_read_tier(ReadTier::Remote))).unwrap();
+        pump();
+        // The read's snapshot, pinned before the worker's edit.
+        let open = OpenTransactionId::new();
+        block_on(tab.begin_serializable(open)).unwrap();
+        let tx = tab.tx_ref(open);
+        let other = tab.prepare_query(&Query::from("other")).unwrap();
+        {
+            let mut pinning = pin!(tx.all_prepared(&other));
+            let mut cx = Context::from_waker(Waker::noop());
+            while pinning.as_mut().poll(&mut cx).is_pending() {
+                pump();
+            }
+        }
+        held.set(true);
+        block_on(worker.update("notes", second, text("body", "w"), Default::default())).unwrap();
+        pump();
+        let bodies = |db: &Db| -> Vec<String> {
+            let mut bodies: Vec<String> =
+                block_on(db.all(&all, ReadOpts::for_read_tier(ReadTier::LocalOnly)))
+                    .unwrap()
+                    .iter()
+                    .filter_map(|row| match row.cells().find(|(name, _)| *name == "body") {
+                        Some((_, Some(Value::String(text)))) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+            bodies.sort();
+            bodies
+        };
+        assert_eq!(
+            bodies(&tab),
+            ["w", "x"],
+            "strict={strict}: the tab shows the worker's edit"
+        );
+
+        let query = Query::from("notes").filter(eq(col("body"), lit("x")));
+        let prepared = tab.prepare_query(&query).unwrap();
+        let mut read = pin!(async {
+            if strict {
+                tx.ledger_read_from_authority(&prepared).await
+            } else {
+                tx.ledger_read(&prepared).await
+            }
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        // The tab asks; the worker asks the core, takes its answer and
+        // serves the tab, which takes it.
+        block_on(tab.tick()).unwrap();
+        block_on(worker.tick()).unwrap();
+        block_on(core.tick()).unwrap();
+        block_on(worker.tick()).unwrap();
+        block_on(tab.tick()).unwrap();
+        // A new link: the tab drops the worker's unsettled version.
+        assert!(tab.detach_connection(&tab_up));
+        let _tab_up = attach();
+        block_on(tab.tick()).unwrap();
+        assert_eq!(
+            bodies(&tab),
+            ["x", "z"],
+            "strict={strict}: back to the accepted version"
+        );
+        let answer = match read.as_mut().poll(&mut cx) {
+            Poll::Ready(answer) => answer.unwrap(),
+            Poll::Pending => panic!("strict={strict}: the read had its answer"),
+        };
+        tab.abandon_transaction_handle(open).unwrap();
+        assert!(answer.authority, "strict={strict}");
+        assert_eq!(answer.rows.len(), 1, "strict={strict}");
+    }
+}
+
+/// Contract: a system worker settles alice's tab's subscription globally
+/// only with the rows the authority lists for her. Alice's project is hers
+/// through a grant, the grant through a membership; her tab subscribes to
+/// tasks that require their open project, and the core moves on after.
+#[test]
+fn a_system_relays_subscription_for_another_identity_settles_globally_only_complete() {
+    let net = Net::with(chained_schema, AuthorSubject::SYSTEM, author(ALICE));
+    insert(&net.core, "members", text("who", &subject(ALICE)));
+    insert(&net.core, "grants", text("grantee", &subject(ALICE)));
+    project_with_a_task(&net);
+    let query = Query::from("tasks").array_subquery(
+        ArraySubquery::new("project", "projects", "id", "project")
+            .filter(eq(col("status"), lit(Value::from("open"))))
+            .requirement(ArraySubqueryRequirement::AtLeastOne),
+    );
+    let at_core = block_on(net.core.all_nested(
+        &net.core.prepare_query(&query).unwrap(),
+        ReadOpts::default(),
+        Some(author(ALICE)),
+    ))
+    .unwrap()
+    .len();
+    let prepared = net.tab.prepare_query(&query).unwrap();
+    net.settled.borrow_mut().clear();
+    let _live = block_on(
+        net.tab
+            .subscribe(&prepared, ReadOpts::for_read_tier(ReadTier::Remote)),
+    )
+    .unwrap();
+    net.settle();
+    // A later write upstream settles the subscription again.
+    insert(&net.core, "other", text("body", "z"));
+    net.settle();
+    let rows = block_on(net.tab.all_nested(
+        &prepared,
+        ReadOpts::for_read_tier(ReadTier::LocalOnly),
+        None,
+    ))
+    .unwrap()
+    .len();
+    let settled = net.settled.borrow().clone();
+    assert!(!settled.is_empty(), "the worker settled the subscription");
+    assert!(
+        rows == at_core || settled.iter().all(|global| !global),
+        "settled globally with {rows} of {at_core} rows: {settled:?}"
+    );
+}

@@ -19,7 +19,7 @@ use jazz::db::{
 };
 use jazz::e2ee::LedgerRead;
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{Query, col, eq, lit};
+use jazz::query::{ArraySubquery, ArraySubqueryRequirement, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 use jazz::wire::TransportError;
@@ -326,6 +326,272 @@ fn a_version_a_history_floor_dropped_after_the_answer_is_not_the_authoritys() {
             "strict={strict}: authority={} rows={}",
             answer.authority,
             answer.rows.len()
+        );
+    }
+}
+
+/// Contract: a row alice's pending write goes back to its upstream version
+/// for is no removal. She holds a second note and edits it; the core
+/// accepts the edit after answering her read at 1, and alice, taking the
+/// acceptance, puts the note back to its baseline and replays her edit
+/// over it. Her read lists the note the answer lists, and is the
+/// authority's.
+#[test]
+fn a_pending_write_rebased_after_the_answer_leaves_it_the_authoritys() {
+    for strict in [false, true] {
+        let net = Net::new(strict);
+        let second = block_on(net.core.insert("notes", body("z"), Default::default()))
+            .unwrap()
+            .row_uuid();
+        let all = net.alice.prepare_query(&Query::from("notes")).unwrap();
+        let _live = block_on(
+            net.alice
+                .subscribe(&all, ReadOpts::for_read_tier(ReadTier::Remote)),
+        )
+        .unwrap();
+        net.pump();
+        let (answer, _) = net.read_after(strict, |_| {
+            block_on(
+                net.alice
+                    .update("notes", second, body("w"), Default::default()),
+            )
+            .unwrap();
+            block_on(net.alice.tick()).unwrap();
+            block_on(net.core.tick()).unwrap();
+        });
+        assert!(answer.authority, "strict={strict}");
+        assert_eq!(answer.rows.len(), 1, "strict={strict}");
+    }
+}
+
+/// Notes, and tasks of a project, for [`pinned_read_after_a_change`].
+fn open_tasks(node: u8, author: AuthorSubject) -> Db {
+    let table = |name: &str| TableSchemaBuilder::new(name).policies(allow_all_policies());
+    block_on(Db::open(
+        DbConfig::new(
+            compile_schema(
+                &SchemaBuilder::new()
+                    .table(table("notes").column("body", ColumnType::Text))
+                    .table(table("other").column("body", ColumnType::Text))
+                    .table(table("projects").column("status", ColumnType::Text))
+                    .table(
+                        table("tasks")
+                            .column("title", ColumnType::Text)
+                            .fk_column("project", "projects"),
+                    )
+                    .build(),
+            ),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        )
+        .with_clock(|| jazz::db::shard::HLC_EPOCH_MS),
+    ))
+    .unwrap()
+}
+
+/// `future`, ticking alice and the core until it completes.
+fn drive<T>(alice: &Db, core: &Db, future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..40 {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        block_on(alice.tick()).unwrap();
+        block_on(core.tick()).unwrap();
+    }
+    panic!("not done within 40 rounds")
+}
+
+/// What changes after the snapshot: the note moves out of the filter, or
+/// the task's project closes.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    NoteMovedOut,
+    ProjectClosed,
+}
+
+/// Alice, connected to the core directly, holds a note and a task of an
+/// open project, and pins a transaction's snapshot. The core then makes
+/// `change`, and alice learns of it through another read. Her ledger read
+/// in the transaction, of the note or of tasks with their open project,
+/// is answered as of the snapshot.
+fn pinned_read_after_a_change(strict: bool, change: Change) -> LedgerRead {
+    let core = open_tasks(CORE, AuthorSubject::SYSTEM);
+    block_on(core.set_authority()).unwrap();
+    let alice_db = open_tasks(ALICE, alice());
+    let (client_side, server_side) = duplex();
+    let _link = block_on(alice_db.connect_upstream(client_side));
+    block_on(core.accept_subscriber(server_side, alice())).unwrap();
+    block_on(alice_db.set_remote_link_hint(RemoteLinkHint::Live));
+    let note = block_on(core.insert("notes", body("x"), Default::default()))
+        .unwrap()
+        .row_uuid();
+    let status = |status: &str| BTreeMap::from([("status".to_owned(), Value::from(status))]);
+    let project = block_on(core.insert("projects", status("open"), Default::default()))
+        .unwrap()
+        .row_uuid();
+    block_on(core.insert(
+        "tasks",
+        BTreeMap::from([
+            ("title".to_owned(), Value::from("t")),
+            ("project".to_owned(), Value::Uuid(project.0)),
+        ]),
+        Default::default(),
+    ))
+    .unwrap();
+    let remote_all = |table: &str| {
+        let query = postcard::to_allocvec(&Query::from(table)).unwrap();
+        drive(
+            &alice_db,
+            &core,
+            alice_db.all_serialized_query(
+                &query,
+                ReadOpts::for_read_tier(ReadTier::Remote),
+                None,
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+    };
+    for table in ["notes", "projects", "tasks"] {
+        remote_all(table);
+    }
+    let query = match change {
+        Change::NoteMovedOut => Query::from("notes").filter(eq(col("body"), lit("x"))),
+        Change::ProjectClosed => Query::from("tasks").array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .filter(eq(col("status"), lit(Value::from("open"))))
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        ),
+    };
+    let open = OpenTransactionId::new();
+    block_on(alice_db.begin_serializable(open)).unwrap();
+    let tx = alice_db.tx_ref(open);
+    let other = alice_db.prepare_query(&Query::from("other")).unwrap();
+    drive(&alice_db, &core, tx.all_prepared(&other)).unwrap();
+    match change {
+        Change::NoteMovedOut => {
+            block_on(core.update("notes", note, body("y"), Default::default())).unwrap();
+            remote_all("notes");
+        }
+        Change::ProjectClosed => {
+            block_on(core.update("projects", project, status("closed"), Default::default()))
+                .unwrap();
+            remote_all("projects");
+        }
+    }
+    let prepared = alice_db.prepare_query(&query).unwrap();
+    let answer = drive(&alice_db, &core, async {
+        if strict {
+            tx.ledger_read_from_authority(&prepared).await
+        } else {
+            tx.ledger_read(&prepared).await
+        }
+    })
+    .unwrap();
+    alice_db.abandon_transaction_handle(open).unwrap();
+    answer
+}
+
+/// Contract: a read pinned at a snapshot is the authority's as of it,
+/// whatever changed past it. After the snapshot the core moves the note
+/// out of the filter, or closes the task's project, and alice learns of it;
+/// her read at the snapshot lists the row, and is the authority's.
+#[test]
+fn a_pinned_read_after_a_change_past_its_snapshot_is_the_authoritys() {
+    for strict in [false, true] {
+        for change in [Change::NoteMovedOut, Change::ProjectClosed] {
+            let answer = pinned_read_after_a_change(strict, change);
+            assert!(answer.authority, "strict={strict} {change:?}");
+            assert_eq!(answer.rows.len(), 1, "strict={strict} {change:?}");
+        }
+    }
+}
+
+/// Contract: a ledger read that reaches a latest-only table, here only
+/// through a relation, is refused: a replica keeps no history of such a
+/// table to read it at the answer's position.
+#[test]
+fn a_ledger_read_through_a_latest_only_relation_is_refused() {
+    let projects = TableSchemaBuilder::new("projects")
+        .column("status", ColumnType::Text)
+        .policies(allow_all_policies())
+        .latest_only();
+    let tasks = TableSchemaBuilder::new("tasks")
+        .column("title", ColumnType::Text)
+        .fk_column("project", "projects")
+        .policies(allow_all_policies());
+    let schema = || {
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(projects.clone())
+                .table(tasks.clone())
+                .build(),
+        )
+    };
+    let open_db = |node: u8, author: AuthorSubject| {
+        block_on(Db::open(
+            DbConfig::new(
+                schema(),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([node; 16]),
+                    author,
+                },
+            )
+            .with_clock(|| jazz::db::shard::HLC_EPOCH_MS),
+        ))
+        .unwrap()
+    };
+    for strict in [false, true] {
+        let core = open_db(CORE, AuthorSubject::SYSTEM);
+        block_on(core.set_authority()).unwrap();
+        let alice_db = open_db(ALICE, alice());
+        let (client_side, server_side) = duplex();
+        let _link = block_on(alice_db.connect_upstream(client_side));
+        block_on(core.accept_subscriber(server_side, alice())).unwrap();
+        block_on(alice_db.set_remote_link_hint(RemoteLinkHint::Live));
+        let project = block_on(core.insert(
+            "projects",
+            BTreeMap::from([("status".to_owned(), Value::from("open"))]),
+            Default::default(),
+        ))
+        .unwrap()
+        .row_uuid();
+        block_on(core.insert(
+            "tasks",
+            BTreeMap::from([
+                ("title".to_owned(), Value::from("t")),
+                ("project".to_owned(), Value::Uuid(project.0)),
+            ]),
+            Default::default(),
+        ))
+        .unwrap();
+        let query = Query::from("tasks").array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .filter(eq(col("status"), lit(Value::from("open"))))
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        );
+        let open = OpenTransactionId::new();
+        block_on(alice_db.begin_serializable(open)).unwrap();
+        let tx = alice_db.tx_ref(open);
+        let prepared = alice_db.prepare_query(&query).unwrap();
+        let answer = drive(&alice_db, &core, async {
+            if strict {
+                tx.ledger_read_from_authority(&prepared).await
+            } else {
+                tx.ledger_read(&prepared).await
+            }
+        });
+        alice_db.abandon_transaction_handle(open).unwrap();
+        let refusal = answer.expect_err("refused");
+        assert!(
+            refusal.message.contains("latest-only"),
+            "strict={strict}: {}",
+            refusal.message
         );
     }
 }
