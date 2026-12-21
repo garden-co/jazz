@@ -49,6 +49,7 @@ export {
   type EncryptionKeyCounts,
 } from "./create-jazz.js";
 export { memory, sqlite } from "./native-provider.js";
+export type { ReadWorkers } from "./read-workers.js";
 export { remote, type BackendCredential } from "./remote-provider.js";
 export { files, s3, type BlobStore, type S3BlobStore } from "./blobs.js";
 export type {
