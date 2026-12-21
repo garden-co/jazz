@@ -4347,8 +4347,12 @@ before it, the device has nothing to compare with (§8).
   only while the scope is the incarnation the runtime opened (§6.1): a
   newer runtime that wiped the store and enrolled again made a new one. A
   host write's fallback, which runs at its deadline, gives the read two
-  seconds; a store that does not answer by then grants nothing, and the
-  write stops with nothing sealed.
+  seconds; a store that does not answer by then gets the grant, and a wipe
+  is noticed at the next read or save. The read waits behind the
+  runtime's other store operations, so a store busy past the deadline
+  (a slow save) would otherwise fail the write; the grant keeps it going.
+  A wipe by another runtime while this one's store does not answer can
+  therefore let that one write be sealed under the wiped device's key.
 - Since a keep that changes nothing writes nothing, a runtime no longer
   takes another runtime's changes to a held-key document (records of a
   newer format it carries, the removal counter, keys it stored) at every

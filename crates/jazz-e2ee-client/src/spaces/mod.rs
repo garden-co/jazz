@@ -1744,9 +1744,9 @@ impl E2eeClient {
         self.grant_current_key(space, failure)
     }
 
-    /// The grant of [`Self::retry_with_checked_key`], once the store is
-    /// checked.
-    fn grant_current_key(
+    /// The grant of [`Self::retry_with_checked_key`]; the host's fallback
+    /// takes it unchecked when the device read does not answer in time.
+    pub(crate) fn grant_current_key(
         &self,
         space: &DbSpaceAddress,
         failure: &str,
