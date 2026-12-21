@@ -2460,6 +2460,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 mask_queries: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                parameter_cap: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                newer_version_checks: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 opening_mask_deferrals: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
@@ -13114,6 +13118,14 @@ struct Store<
     /// `Db::mask_queries_for_test`).
     #[cfg(any(test, feature = "testing"))]
     mask_queries: Cell<usize>,
+    /// A cap on the bound-variable limit the newer-version check of
+    /// resumed snapshot reads sizes to (see `Db::cap_parameters_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    parameter_cap: Cell<Option<usize>>,
+    /// Bound-variable counts of the newer-version check's statements (see
+    /// `Db::newer_version_checks_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    newer_version_checks: RefCell<Vec<usize>>,
     /// Head rows a branch view's opening left to judge once their base
     /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
     #[cfg(any(test, feature = "testing"))]

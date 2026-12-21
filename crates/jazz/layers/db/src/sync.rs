@@ -8227,39 +8227,58 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Which of `rows` of stored table `table` have a version after
     /// authority seq `since`, on any branch: their current version is
-    /// newer then.
+    /// newer then. A chunk binds its rows to the smallest of a few
+    /// statement sizes that fits, the rest repeating its last row, so every
+    /// size stays prepared; the largest fits the connection's bound-variable
+    /// limit with `since`. An id read back that is not a row id counts its
+    /// whole chunk as newer.
     async fn rows_with_versions_after(
         &self,
         table: &str,
         rows: &HashSet<RowUuid>,
         since: u64,
     ) -> Result<HashSet<RowUuid>, Error> {
+        const SIZES: [usize; 4] = [1, 8, 64, 512];
         let rows: Vec<&RowUuid> = rows.iter().collect();
         let mut newer = HashSet::new();
+        #[allow(unused_mut)]
+        let mut variables = self.conn.max_parameters().map_err(storage)?;
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(cap) = self.parameter_cap.get() {
+            variables = variables.min(cap);
+        }
         // One parameter is `since`.
-        let largest = self
-            .conn
-            .max_parameters()
-            .map_err(storage)?
-            .saturating_sub(1)
-            .clamp(1, 500);
+        let largest = variables.saturating_sub(1).clamp(1, SIZES[3]);
+        let sizes: Vec<usize> = SIZES
+            .into_iter()
+            .filter(|size| *size < largest)
+            .chain([largest])
+            .collect();
         for chunk in rows.chunks(largest) {
-            let placeholders: Vec<String> =
-                (0..chunk.len()).map(|n| format!("?{}", n + 2)).collect();
+            let size = *sizes
+                .iter()
+                .find(|size| **size >= chunk.len())
+                .expect("a chunk fits the largest size");
+            let placeholders: Vec<String> = (2..=size + 1).map(|n| format!("?{n}")).collect();
             let sql = format!(
-                "SELECT DISTINCT id FROM {} WHERE _clock > ?1 AND id IN ({})",
+                "SELECT id FROM {} WHERE _clock > ?1 AND id IN ({})",
                 quote(table),
                 placeholders.join(", ")
             );
+            let last = chunk.last().expect("a chunk is never empty");
             let params: Vec<crate::values::Sql> =
                 std::iter::once(crate::values::Sql::Integer(since as i64))
                     .chain(
                         chunk
                             .iter()
+                            .chain(std::iter::repeat(last))
+                            .take(size)
                             .map(|row| crate::values::Sql::Blob(row.0.as_bytes().to_vec())),
                     )
                     .collect();
-            let mut statement = self.conn.prepare(&sql, false).map_err(storage)?;
+            #[cfg(any(test, feature = "testing"))]
+            self.newer_version_checks.borrow_mut().push(params.len());
+            let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
             let found: Vec<Vec<u8>> = statement
                 .query_map(params_from_iter(params.iter()), |r| r.get(0))
                 .await
@@ -8267,11 +8286,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .collect()
                 .await
                 .map_err(storage)?;
-            newer.extend(
-                found
-                    .into_iter()
-                    .filter_map(|id| Some(RowUuid::from_bytes(id.try_into().ok()?))),
-            );
+            for id in found {
+                match <[u8; 16]>::try_from(id) {
+                    Ok(id) => {
+                        newer.insert(RowUuid::from_bytes(id));
+                    }
+                    Err(_) => newer.extend(chunk.iter().copied().copied()),
+                }
+            }
         }
         Ok(newer)
     }
@@ -13874,6 +13896,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     #[doc(hidden)]
     pub fn mask_queries_for_test(&self) -> usize {
         self.inner.mask_queries.get()
+    }
+
+    /// Caps the bound-variable limit the newer-version check of resumed
+    /// snapshot reads sizes its statements to (`None`: the connection's).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn cap_parameters_for_test(&self, cap: Option<usize>) {
+        self.inner.parameter_cap.set(cap);
+    }
+
+    /// The bound-variable count of each statement the newer-version check
+    /// of resumed snapshot reads ran, in order.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn newer_version_checks_for_test(&self) -> Vec<usize> {
+        self.inner.newer_version_checks.borrow().clone()
     }
 
     /// How many head rows branch views' openings left to judge once their
