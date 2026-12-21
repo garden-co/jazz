@@ -16067,6 +16067,25 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
         {
+            // A ledger read that pins the snapshot lists every row at one
+            // accepted cut, the transaction's own writes included. Own
+            // commits accepted past the position this replica knows (above
+            // a cross-shard hold) have no such cut yet: wait for them to
+            // settle, so the answer pins a cut that covers them. A snapshot
+            // already pinned below them refuses below instead.
+            if !pinned && admission.ledger {
+                let own = self
+                    .db
+                    .inner
+                    .batches
+                    .borrow()
+                    .get(&self.id)
+                    .and_then(Batch::snapshot)
+                    .map(|(_, own)| own);
+                if let Some(own) = own {
+                    self.db.settle_own_accepted(&own).await;
+                }
+            }
             let at = pinned.then_some((snapshot, PinnedRead::Complete));
             // Hydrate what the read will record, not just what it returns:
             // a widened window's extra rows are what the overlay promotes.
