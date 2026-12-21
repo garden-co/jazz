@@ -1311,12 +1311,10 @@ impl E2eeClient {
         if let Some(held) = held {
             self.keep(held).await?;
         }
-        // The record only spares a later read work: one that is not stored
-        // fails nothing, and the next acquisition replays in full. A wipe
-        // it notices still closes the runtime.
-        if let Err(ClientError::Closed) = self.record_verified(db, &chain).await {
-            return Err(ClientError::Closed);
-        }
+        // The record only spares a later read work: one the store does not
+        // take is reported and fails nothing, and the next acquisition
+        // replays in full.
+        self.record_verified_best_effort(db, &chain).await?;
         self.settle_creations(db, space, Some(&chain.root.row.id))
             .await?;
         let state = match chain.current() {

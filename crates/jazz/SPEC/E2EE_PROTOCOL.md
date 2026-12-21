@@ -4260,9 +4260,12 @@ record kept, or as deep when that record names other signing mechanisms
 or stages: a record is never replaced by a shallower one. It writes none
 while the core has not sent its stage (the client then reads under
 `accept`, provisionally), nor when the stages the read checked the chain
-under are not the core's when the record is written. A record that cannot
-be stored fails nothing: the acquisition keeps what it read, and the next
-one replays in full. A record that names another format is a newer runtime's and is
+under are not the core's when the record is written. A record the store
+does not take (a failed save, or saves that keep meeting another
+writer's) fails nothing: it is reported as a `skipped-record` of its
+`chain-<rootId>` document, the acquisition keeps what it read, and the
+next one replays in full. Any other failure to make the record (signing,
+encoding) fails the acquisition, as other local failures do. A record that names another format is a newer runtime's and is
 never overwritten (§6.1); one that is not JSON or names no format is
 damaged, skipped and written over like one that fails its checks. A byte fixture pins the encoding
 (`content/fixtures/held-chain-v1.json`). The held-key document is

@@ -1920,6 +1920,7 @@ fn a_record_that_cannot_be_stored_fails_no_acquisition() {
         alice.rotate(&server, space);
         failing.set(true);
         counts(&reopened);
+        reopened.client.take_reports();
         assert_eq!(
             reopened.acquire(&server, space).unwrap(),
             SpaceKeyState::Held
@@ -1927,6 +1928,16 @@ fn a_record_that_cannot_be_stored_fails_no_acquisition() {
         assert_eq!(reopened.held_depths(space).last(), Some(&2));
         assert_eq!(counts(&reopened).records_written, 0);
         assert_eq!(recorded_depth(&reopened), 1);
+        let (_, name, _) = reopened.record();
+        let skipped: Vec<_> = reopened
+            .client
+            .take_reports()
+            .into_iter()
+            .filter(|report| {
+                matches!(report, Report::SkippedRecord { document, .. } if *document == name)
+            })
+            .collect();
+        assert_eq!(skipped.len(), 1, "the record not stored is reported");
 
         failing.set(false);
         assert_eq!(
@@ -1935,5 +1946,43 @@ fn a_record_that_cannot_be_stored_fails_no_acquisition() {
         );
         assert_eq!(counts(&reopened).records_written, 1);
         assert_eq!(recorded_depth(&reopened), 2);
+    });
+}
+
+/// Contract: only storing the held-chain record is best effort. A record
+/// that fails before it reaches the store (here its signing, as a failed
+/// provider would) fails the acquisition, as any other local failure
+/// does; once it seals again, the next acquisition records it.
+///
+/// ```text
+/// bob verified to K1; alice ──rotate──► K2
+/// bob ──acquire, the record cannot be sealed──► error, no record
+/// bob ──acquire──► held K2, record written
+/// ```
+#[test]
+fn a_record_that_cannot_be_sealed_fails_the_acquisition() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        alice.rotate(&server, space);
+        bob.client.fail_record_seals_for_test(true);
+        counts(&bob);
+        let failed = bob.acquire(&server, space);
+        assert!(
+            matches!(
+                failed,
+                Err(ClientError::Protocol(ProtocolError::InvalidRecord(_)))
+            ),
+            "{failed:?}"
+        );
+        assert_eq!(counts(&bob).records_written, 0);
+        assert_eq!(recorded_depth(&bob), 1);
+
+        bob.client.fail_record_seals_for_test(false);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(counts(&bob).records_written, 1);
+        assert_eq!(recorded_depth(&bob), 2);
     });
 }
