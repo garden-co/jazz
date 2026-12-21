@@ -80,6 +80,45 @@ fn open_schema() -> JazzSchema {
     )
 }
 
+/// Tasks of a project, and projects read by whoever holds a grant.
+fn granted_schema() -> JazzSchema {
+    let granted = PolicyExpr::Exists {
+        table: "grants".to_owned(),
+        condition: Box::new(is_me("grantee")),
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("other")
+                    .column("body", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("grants")
+                    .column("grantee", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("projects")
+                    .column("status", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(granted)
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_delete(PolicyExpr::True),
+                    ),
+            )
+            .table(
+                TableSchemaBuilder::new("tasks")
+                    .column("title", ColumnType::Text)
+                    .fk_column("project", "projects")
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
 /// Notes with an owner and a reviewer, read by either; the reviewer also
 /// reads the history of alice's notes they reviewed.
 fn reviewed_schema() -> JazzSchema {
@@ -199,17 +238,25 @@ struct Net {
 
 impl Net {
     fn new(schema: fn() -> JazzSchema) -> Self {
+        Self::with(schema, author(WORKER), author(WORKER))
+    }
+
+    /// The worker runs as `relay`, and the tab connects to it as `tab`: a
+    /// worker serves its own identity, and a system one (a server relaying
+    /// to its upstream) serves any, under each one's read policies.
+    fn with(schema: fn() -> JazzSchema, relay: AuthorSubject, tab: AuthorSubject) -> Self {
         let core = open(schema(), CORE, AuthorSubject::SYSTEM);
-        let worker = open(schema(), WORKER, author(WORKER));
+        let worker = open(schema(), WORKER, relay);
         let held = Rc::new(Cell::new(false));
         let (client_side, server_side) = duplex();
         let up = block_on(worker.connect_upstream(Box::new(Hold {
             inner: client_side,
             held: Rc::clone(&held),
         })));
-        block_on(core.accept_subscriber(server_side, author(WORKER))).unwrap();
+        block_on(core.accept_subscriber(server_side, relay)).unwrap();
         block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
-        let tab = open(schema(), WORKER + 1, author(WORKER));
+        let tab_identity = tab;
+        let tab = open(schema(), WORKER + 1, tab_identity);
         block_on(tab.set_non_durable_client());
         let (client_side, server_side) = duplex();
         let tab_up = block_on(tab.connect_upstream(client_side));
@@ -220,7 +267,7 @@ impl Net {
                 inner: server_side,
                 settled: Rc::clone(&settled),
             }),
-            author(WORKER),
+            tab_identity,
         ))
         .unwrap();
         let net = Self {
@@ -696,4 +743,35 @@ fn pump_until<F: Future>(net: &Net, mut future: std::pin::Pin<&mut F>) -> F::Out
         net.pump();
     }
     panic!("not done within 30 rounds")
+}
+
+/// Contract: a table only a relation's read policy reads counts. A system
+/// worker serves alice's tab under her read policies: she reads tasks with
+/// their open project, readable through her grant. After the core's answer,
+/// the worker deletes her grant and the core accepts it. The task stays in
+/// what the worker serves, without the project she may no longer read; her
+/// read is not the authority's.
+///
+/// ```text
+/// alice's tab ──ledger read──► system worker ──Read──► core: Settled{n, [task]} (held)
+/// worker deletes alice's grant, accepted (held)
+/// worker serves under alice's policies: no project ──Settled{!global}──► tab
+/// ```
+#[test]
+fn a_relations_policy_row_changed_after_the_answer_is_not_the_authoritys() {
+    for strict in [false, true] {
+        let net = Net::with(granted_schema, AuthorSubject::SYSTEM, author(ALICE));
+        let grant = insert(&net.core, "grants", text("grantee", &subject(ALICE)));
+        project_with_a_task(&net);
+        let query = tasks_with_open_project();
+        let first = tab_read(&net, &query, strict);
+        assert_eq!(first.rows.len(), 1, "strict={strict}");
+        net.settle();
+        let (answer, settled) = served_after(&net, &query, strict, |_| {
+            block_on(net.worker.delete("grants", grant, Default::default())).unwrap();
+            block_on(net.worker.tick()).unwrap();
+            block_on(net.core.tick()).unwrap();
+        });
+        assert_not_global(&answer, &settled, &format!("strict={strict}"));
+    }
 }

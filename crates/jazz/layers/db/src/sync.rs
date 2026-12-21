@@ -16122,9 +16122,29 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .note(seq, self.removal_source.get());
     }
 
+    /// The stored tables a read of `prepared` as `identity`, in `read`'s
+    /// view, depends on: those its compiled SQL and its watches read and
+    /// those their read policies read ([`Self::read_dependencies_in`]), and
+    /// its array relations' (nested ones too). What [`Self::removed_since`] and
+    /// [`Self::newer_than`] judge an answer's result by, for a read run
+    /// without its tables at hand.
+    pub(crate) async fn answer_dependencies(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+    ) -> Result<BTreeSet<String>, Error> {
+        let namespace = self.read_namespace(prepared).await?;
+        self.with_relation_tables(
+            prepared,
+            &self.read_dependencies_in(prepared, identity, read, namespace)?,
+        )
+    }
+
     /// Whether this store removed, since upstream answer `answer` arrived,
     /// a row of a stored table in `read` without writing a newer version
-    /// (an eviction, a row hidden), other than by the answer's own listing
+    /// (an eviction, a row hidden, versions dropped below a history
+    /// floor), other than by the answer's own listing
     /// ([`Removals`]). A read of this store, at the answer's position or
     /// now, may then lack a row of the answer's result. A history table
     /// counts as its current table.
@@ -21061,10 +21081,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // store's position, as its own.
                 let (through, global) = match fetched_answer {
                     Some(answer) if !authority => {
-                        // A relay serves only its own identity, and runs
-                        // its reads without read policies: no table their
-                        // policies read bears on what it serves.
-                        debug_assert!(policy.is_none(), "a relay serving another identity");
+                        // A session of another identity (at a system relay)
+                        // is served under its read policies: the tables
+                        // they read, its relations' too, bear on the
+                        // result. Its own identity's reads run without
+                        // them, over the tables the serve read.
+                        let read_tables = match policy {
+                            Some(_) => {
+                                let mut tables =
+                                    inner.answer_dependencies(&run, policy, &read).await?;
+                                tables.extend(read_tables);
+                                tables
+                            }
+                            None => read_tables,
+                        };
                         let backed = !inner.removed_since(&read_tables, answer.mark)
                             && (at.is_some()
                                 || !inner.newer_than(&read_tables, answer.through).await?);

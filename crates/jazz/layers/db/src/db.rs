@@ -16023,11 +16023,9 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 view: through.view.clone(),
                 ..ReadSpec::default()
             };
-            let namespace = inner.read_namespace(&prepared).await?;
-            let tables = inner.with_relation_tables(
-                &prepared,
-                &inner.read_dependencies_in(&prepared, identity, &spec, namespace)?,
-            )?;
+            let tables = inner
+                .answer_dependencies(&prepared, identity, &spec)
+                .await?;
             if inner.removed_since(&tables, mark)
                 || (snapshot.is_none() && inner.newer_than(&tables, at.seq).await?)
             {
