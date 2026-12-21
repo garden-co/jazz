@@ -8236,7 +8236,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<HashSet<RowUuid>, Error> {
         let rows: Vec<&RowUuid> = rows.iter().collect();
         let mut newer = HashSet::new();
-        for chunk in rows.chunks(500) {
+        // One parameter is `since`.
+        let largest = self
+            .conn
+            .max_parameters()
+            .map_err(storage)?
+            .saturating_sub(1)
+            .clamp(1, 500);
+        for chunk in rows.chunks(largest) {
             let placeholders: Vec<String> =
                 (0..chunk.len()).map(|n| format!("?{}", n + 2)).collect();
             let sql = format!(
