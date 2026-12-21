@@ -906,3 +906,88 @@ fn shed_workers_close_and_their_reads_run_on_the_store_thread() {
     });
     store.close().unwrap();
 }
+
+#[test]
+fn frozen_thin_reads_see_the_authoritys_close_and_hold() {
+    use jazz::db::shard::CommitRef;
+    use jazz::protocol::{ReadViewSourceSpec, ReadViewSpec};
+    let (_dir, store, runtime) = pooled(1);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (session, mut stream) = thin_docs_session(&runtime).await;
+        runtime
+            .run(move |owner| {
+                owner.set_session_features(session, jazz::wire::FEATURE_EXACT_SNAPSHOTS);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // No commit persists this position for the worker.
+        send_thin(
+            &runtime,
+            session,
+            1,
+            ThinOp::CloseSnapshot {
+                at: 1,
+                transaction: None,
+            },
+        )
+        .await;
+        assert_eq!(answer(&mut stream, 1).await, ThinBody::Ok);
+        let base = runtime
+            .run(|owner| Ok(jazz::db::block_on(owner.db.capture_snapshot()).unwrap()))
+            .await
+            .unwrap();
+        let frozen = |at| {
+            let mut snapshot = base.clone();
+            snapshot.global_base = jazz::time::GlobalTime(at);
+            let view = ReadViewSpec {
+                source: ReadViewSourceSpec::Snapshot { snapshot },
+                include_deleted: false,
+            };
+            let mut op = thin_query(None);
+            let ThinOp::Query { options, .. } = &mut op else {
+                unreachable!()
+            };
+            *options = serde_json::to_vec(&serde_json::json!({"read_view": view})).unwrap();
+            op
+        };
+        send_thin(&runtime, session, 2, frozen(1)).await;
+        assert!(bodies(answer(&mut stream, 2).await).is_empty());
+
+        // The worker sees the next commit on disk, but only the owner knows the hold.
+        let part = CommitRef {
+            node: [9; 16],
+            tx: 1,
+        };
+        runtime
+            .run(move |owner| {
+                jazz::db::block_on(owner.db.shard().hold(part, &[], b"part")).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        send_thin(&runtime, session, 3, insert_doc("later")).await;
+        let ThinBody::Written { seq, .. } = answer(&mut stream, 3).await else {
+            panic!("expected a write")
+        };
+        send_thin(&runtime, session, 4, frozen(seq)).await;
+        assert!(matches!(
+            next_thin(&mut stream, Duration::from_secs(5)).await,
+            Some((4, ThinBody::Error { .. }))
+        ));
+        runtime
+            .run(move |owner| {
+                jazz::db::block_on(owner.db.shard().release(part)).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        send_thin(&runtime, session, 5, frozen(seq)).await;
+        assert_eq!(bodies(answer(&mut stream, 5).await), ["later"]);
+        assert_eq!(
+            on_reads(&runtime, |reads| reads.pool.stats().submitted).await,
+            0
+        );
+    });
+    store.close().unwrap();
+}
