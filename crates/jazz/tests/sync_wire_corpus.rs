@@ -828,7 +828,7 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
     ));
     for identity in [
         WriteIdentity::Attribution(user(1)),
-        WriteIdentity::session(user(1), Default::default()),
+        backend.session_as_bound(user(1)),
     ] {
         block_on(backend.insert(
             "notes",

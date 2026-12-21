@@ -13547,6 +13547,9 @@ struct Batch {
     /// (another handle acting for the same user may have registered
     /// others meanwhile).
     claims: Option<BTreeMap<String, Value>>,
+    /// The session its session writes run as: every one names it, with
+    /// `claims` (a batch is one session's, so its upload acts as one).
+    session: Option<AuthorSubject>,
     /// The companion rows its sealed writes staged, told to the encryption
     /// hooks if the batch goes without committing them.
     companions: e2ee_write::StagedCompanions,
@@ -14472,6 +14475,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 edits: LargeEdits::default(),
                 uploads: Vec::new(),
                 claims: None,
+                session: None,
                 companions: Default::default(),
             },
         );
@@ -15108,11 +15112,34 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         result
     }
 
+    /// Refuse a session write into a batch staged as another session, or
+    /// with other claims: the batch commits, and goes up, as one session.
+    fn same_session(&self, id: OpenTransactionId, op: &StagedOp) -> Result<(), Error> {
+        let Some(WriteIdentity::Session(author, claims)) =
+            op.identity().filter(|_| op.is_session())
+        else {
+            return Ok(());
+        };
+        let batches = self.inner.batches.borrow();
+        let Some(batch) = batches.get(&id) else {
+            return Ok(());
+        };
+        match (batch.session, &batch.claims) {
+            (Some(held), Some(held_claims)) if held != author || *held_claims != *claims => {
+                Err(rejected(
+                    "a transaction's session writes run as one session, with one set of claims",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn stage(&self, id: OpenTransactionId, op: StagedOp) -> Result<(), Error> {
         self.stage_with_edits(id, op, LargeEdits::default()).await
     }
 
     async fn stage_op(&self, id: OpenTransactionId, mut op: PreparedWrite) -> Result<(), Error> {
+        self.same_session(id, &op.op)?;
         // Validate against the overlay now, so errors surface at the call;
         // a counter write's change is from what the transaction sees.
         // The write's fresh inserts, for the batch's later writes' checks.
@@ -15139,8 +15166,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let batch = batches
             .get_mut(&id)
             .ok_or_else(|| rejected("transaction is no longer open"))?;
-        if batch.claims.is_none() {
+        if batch.claims.is_none() && staged_claims.is_some() {
             batch.claims = staged_claims;
+            batch.session = op.op.author();
         }
         if let Some((table, row)) = stored {
             Arc::make_mut(&mut batch.rows)

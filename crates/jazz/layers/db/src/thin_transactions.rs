@@ -54,6 +54,9 @@ struct Open {
     /// The first staged write refused for its row's state: the commit
     /// reports it instead of committing.
     refused: Option<Error>,
+    /// What its writes run as: the session, with the claims its client
+    /// database held for it when the transaction began, for every write.
+    session: WriteIdentity,
 }
 
 /// A large value the session is uploading in chunks into an open
@@ -154,6 +157,17 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
         }
     }
 
+    /// What transaction `transaction`'s writes run as.
+    fn session_in(&self, transaction: &str) -> Result<WriteIdentity, ThinBody> {
+        let id = open_transaction(transaction).map_err(host_error)?;
+        match self.open.get(&id) {
+            Some(open) => Ok(open.session.clone()),
+            None => Err(argument(format!(
+                "transaction {transaction} is not open in this session"
+            ))),
+        }
+    }
+
     fn transaction(
         &mut self,
         transaction: &str,
@@ -203,7 +217,6 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
         id: u64,
         op: &ThinOp,
     ) -> Result<ThinBody, ThinBody> {
-        let session = written_as(db, self.identity);
         Ok(match op {
             ThinOp::Begin { transaction, kind } => {
                 let open = open_transaction(transaction).map_err(host_error)?;
@@ -228,6 +241,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                             Open {
                                 serializable,
                                 refused: None,
+                                session: written_as(db, self.identity),
                             },
                         );
                         ThinBody::Ok
@@ -328,7 +342,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                 let cells = decode_cells(cells).map_err(host_error)?;
                 let json = staged_options(options)?;
                 let mut options = insert_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, &session)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let row = *options.row_id.get_or_insert_with(|| db.next_row_id());
                 let (open, state) = self.transaction(transaction)?;
                 staged(
@@ -348,7 +362,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                 let patch = decode_cells(patch).map_err(host_error)?;
                 let json = staged_options(options)?;
                 let mut options = update_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, &session)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -369,7 +383,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                 let json = staged_options(options)?;
                 let mut options = upsert_options(&json).map_err(host_error)?;
                 let cells = decode_cells(cells).map_err(host_error)?;
-                as_session(&mut options.identity, &session)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -388,7 +402,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                 let row = RowUuid::from_bytes(*row);
                 let json = staged_options(options)?;
                 let mut options = delete_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, &session)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -413,7 +427,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                     .map_err(host_error)?;
                 let json = staged_options(options)?;
                 let mut options = restore_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, &session)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -439,7 +453,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                     })?;
                 let json = staged_options(options)?;
                 let mut options = update_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, &session)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -466,7 +480,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                         argument(format!("invalid partial-value update descriptor: {error}"))
                     })?;
                 let options = UpdateOptions {
-                    identity: session.clone(),
+                    identity: self.session_in(transaction)?,
                     updated_at_ms: *updated_at_ms,
                     ..UpdateOptions::default()
                 };
@@ -554,6 +568,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                         .await?;
                 }
                 let state = self.open.get_mut(&open.transaction).expect("checked above");
+                let session = state.session.clone();
                 let write = db
                     .tx_ref(open.transaction)
                     .finish_streaming_value_upload(
@@ -563,7 +578,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
                         open.row,
                         open.cells,
                         &open.column,
-                        session.clone(),
+                        session,
                         open.updated_at_ms,
                         open.head,
                         open.base,
