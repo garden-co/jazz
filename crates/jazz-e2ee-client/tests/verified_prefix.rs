@@ -495,15 +495,16 @@ type View = dyn Fn(&mut Vec<Accepted<SpaceRoot>>, &mut Vec<Accepted<SpaceSuccess
 /// a server that shows the verified chain again is read as before. The
 /// server here moves version 3, shows a valid root ordered before the
 /// space's, or (to a device 17 versions behind, which replays in full)
-/// moves version 2. A server that hides version 3 shows less, not another
-/// chain: that is no fork.
+/// moves version 2. A server that hides version 3 from a read whose cut
+/// is past it shows no other chain, so no fork, but withholds a version
+/// it accepted: the read is refused as `stale-state`.
 ///
 /// ```text
 /// bob verified R ── s1 ── s2 ── s3
 /// server shows     R ── s1 ── s2 ── s3'   (s3 moved)       ──► fork at 3
 ///             R' < R                      (earlier root)   ──► fork at 0
 ///                  R ── s1 ── s2' …       (s2 moved)       ──► fork at 2
-///                  R ── s1 ── s2          (s3 hidden)      ──► no fork
+///                  R ── s1 ── s2          (s3 hidden)      ──► stale, no fork
 /// ```
 #[test]
 fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
@@ -586,11 +587,16 @@ fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
             .set_server_view_for_test(Some(Rc::new(move |_, successors| {
                 successors.retain(|row| row.row.id != tip)
             })));
-        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let stale = bob.acquire(&server, space);
+        assert!(
+            matches!(stale, Err(ClientError::Protocol(ProtocolError::StaleState))),
+            "a hidden tip is stale: {stale:?}"
+        );
         assert!(forks(&seen.borrow()).is_empty(), "a hidden tip is no fork");
         assert_eq!(bob.held_depths(space), held);
         assert_eq!(bob.record().2, record);
         bob.client.set_server_view_for_test(None);
+        bob.activate(&server);
 
         // Seventeen versions on, bob replays in full: a version inside
         // what he verified that moved is a fork.
