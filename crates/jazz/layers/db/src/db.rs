@@ -2569,6 +2569,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 origins: RefCell::default(),
                 merge_fetches: RefCell::default(),
                 merge_answers: Cell::new(0),
+                removals: RefCell::default(),
+                removal_seq: Cell::new(0),
+                removal_source: Cell::new(None),
                 #[cfg(feature = "testing")]
                 unnameable_merge_images: Cell::new(false),
                 #[cfg(any(test, feature = "testing"))]
@@ -12842,6 +12845,14 @@ struct Store<
     /// How many times merge answers (inputs, merge rows, annotations)
     /// arrived from the upstream: what a waiting read watches for.
     merge_answers: Cell<u64>,
+    /// Removals from each stored table's current rows that wrote no newer
+    /// version (see [`sync::Removals`]), and the count of all of them so
+    /// far: a relay judges an upstream answer by them.
+    removals: RefCell<HashMap<String, sync::Removals>>,
+    removal_seq: Cell<u64>,
+    /// The upstream read whose answer's listing the removals now made
+    /// carry out, if any (see [`sync::Removals`]).
+    removal_source: Cell<Option<u64>>,
     /// Testing: no settled image matches a local unsettled version's cell
     /// ([`Db::unnameable_merge_images_for_test`]).
     #[cfg(feature = "testing")]

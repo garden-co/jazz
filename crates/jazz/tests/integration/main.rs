@@ -164,6 +164,9 @@ mod ledger_read_authority_downgrades;
 #[cfg(feature = "e2ee-client")]
 #[path = "../ledger_read_authority_relay.rs"]
 mod ledger_read_authority_relay;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_removals.rs"]
+mod ledger_read_authority_removals;
 #[path = "../link_identities.rs"]
 mod link_identities;
 #[path = "../local_first_first_load_gate.rs"]
