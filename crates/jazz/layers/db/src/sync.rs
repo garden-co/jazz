@@ -3269,6 +3269,19 @@ const POSITION_PROBE_LAST_MS: u64 = 5_000;
 const POSITION_PROBE_SLOW_AFTER_MS: u64 = 60_000;
 const POSITION_PROBE_SLOW_MS: u64 = 60_000;
 
+/// The longest (ms, on the store's clock) a ledger read waits for its
+/// transaction's own accepted commits to settle (see
+/// [`Db::settle_own_accepted`]) before it reads below them and is refused
+/// with `NotObserved`, as it was before it waited. A healthy cross-shard
+/// hold lasts a few round trips, far below this; a hold has no timeout of
+/// its own, and several E2EE callers (account steps, the host runtime's
+/// turns) hold a gate with no time bound around their reads, so the wait
+/// must end by itself. 5 s covers a slow hold while leaving most of the
+/// E2EE background step's 15 s for its retry. It equals
+/// [`POSITION_PROBE_LAST_MS`], so the probe asks at least once more within
+/// it.
+const OWN_SETTLE_WAIT_MS: u64 = 5_000;
+
 /// What ships with a held fate, gathered before the fate is made.
 #[derive(Default)]
 struct HeldShipping {
@@ -13453,22 +13466,31 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// cross-shard hold below them delays until it lands. While they wait,
     /// the replica asks for that position ([`Db::ask_position_for_held_fates`]),
     /// since a link that delivers nothing tells it none. Ends at once on a
-    /// store that is not a replica, and as soon as the link cannot answer
-    /// (the caller then reads at the cut it knows). Dropping the future
-    /// ends the wait.
+    /// store that is not a replica, as soon as the link cannot answer, and
+    /// after [`OWN_SETTLE_WAIT_MS`] on the store's clock: the caller then
+    /// reads at the cut it knows, below them, and is refused as before (a
+    /// hold that stands that long is not a few round trips, and its callers
+    /// retry). Dropping the future ends the wait.
     pub(crate) async fn settle_own_accepted(&self, own: &[u64]) {
         if own.is_empty() || !self.is_client() {
             return;
         }
+        let until = self.inner.hlc_clock_ms().saturating_add(OWN_SETTLE_WAIT_MS);
         self.poll_operation(|| {
             let inner = self.inner.without_overlay();
             let Some(client) = inner.client() else {
                 return Poll::Ready(());
             };
-            let waiting = client.port.connected()
+            let now = inner.hlc_clock_ms();
+            let waiting = now < until
+                && client.port.connected()
                 && may_wait(client.hint.get())
                 && client.own_accepted.iter().any(|(_, tx)| own.contains(tx));
             if waiting {
+                inner.wakes.wake_at(
+                    Instant::now()
+                        + std::time::Duration::from_millis((until - now).min(OWN_SETTLE_WAIT_MS)),
+                );
                 Poll::Pending
             } else {
                 Poll::Ready(())
