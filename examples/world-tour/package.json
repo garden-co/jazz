@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "node ../../packages/jazz-tools/dist/cli.js generate && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --runExternalCode --noEmit",
+    "typecheck": "tsrs --runExternalCode --noEmit",
     "test": "pnpm run test:unit",
     "test:unit": "vitest run --config vitest.config.ts",
     "test:browser": "vitest run --config vitest.config.browser.ts",
