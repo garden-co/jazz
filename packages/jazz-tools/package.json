@@ -201,7 +201,7 @@
     "build": "pnpm build:runtime && pnpm run \"/^(build:test|build:solid)$/\" && pnpm build:svelte",
     "build:react-native": "tsc --project tsconfig.json",
     "build:runtime": "node scripts/clean-dist.mjs && node scripts/ensure-native-inputs.mjs && tsc && node scripts/bundle-handover-driver.mjs && node scripts/bundle-broker-worker.mjs && node scripts/verify-runtime-sourcemaps.mjs",
-    "build:svelte": "pnpm typecheck:svelte && node scripts/clean-dist.mjs --svelte && svelte-package -i src/svelte -o dist --preserve-output --tsconfig tsconfig.svelte.json && node scripts/cleanup-generated-src-types.mjs",
+    "build:svelte": "pnpm typecheck:svelte && node scripts/clean-dist.mjs --svelte && svelte-package -i src/svelte -o dist --preserve-output --tsconfig tsconfig.svelte.json && node scripts/cleanup-svelte-test-output.mjs",
     "build:solid": "vite build --config vite.config.solid.ts --mode solid-dom && vite build --config vite.config.solid.ts --mode solid-ssr && tsc --project tsconfig.solid.json --emitDeclarationOnly",
     "check": "tsrs --noEmit && pnpm typecheck:svelte && tsrs --project tests/browser/tsconfig.transport-control.json",
     "test": "pnpm test:without-node || status=1; pnpm test:node || status=1; exit ${status:-0}",
