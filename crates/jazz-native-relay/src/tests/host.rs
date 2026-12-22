@@ -1445,7 +1445,11 @@ fn text_affix_predicates_are_served_or_refused_through_the_relay() {
                     transaction: None,
                 },
             );
-            for _ in 0..200 {
+            // Bounded by time, not turns: the relay answers a read it refuses
+            // itself only at its next poll (`NATIVE_RELAY_POLL_INTERVAL`),
+            // however often it is pumped until then.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
                 let ForegroundDbCommandResponse::Pending { operation } = response else {
                     return response;
                 };
@@ -1463,8 +1467,11 @@ fn text_affix_predicates_are_served_or_refused_through_the_relay() {
             response => panic!("{server_is}: {response:?}"),
         };
 
-        // Alice holds the row before any affix read, so what those answer
-        // is the predicate's doing alone.
+        // Alice reads the row before any affix read, so her replica or the
+        // relay knows the server through the row's position. Positions never
+        // go back and nothing else is written, so every later read is as of
+        // a position that holds the row: what an affix read answers is the
+        // predicate's doing alone.
         let mut rounds = 0;
         while found(todos_query()) != ["from the server"] {
             rounds += 1;
