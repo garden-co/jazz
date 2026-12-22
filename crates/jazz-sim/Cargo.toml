@@ -36,7 +36,6 @@ jazz = { package = "jazz-core", path = "../jazz", default-features = false, feat
   "e2ee-client",
 ] }
 
-
 [[bench]]
 name = "micro"
 harness = false

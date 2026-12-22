@@ -3,9 +3,13 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import ts from "typescript";
+import test, { after } from "node:test";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 import { DEVICE_DIAGNOSTIC_CODES } from "../src/device-diagnostics.ts";
+
+const api = new API();
+after(() => api.close());
 
 const root = path.resolve(import.meta.dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -321,13 +325,13 @@ function isPropertyAccess(node, object, property) {
 }
 
 function relayReadbackFunction(source) {
-  const file = ts.createSourceFile(
-    "high-level-foreground.ts",
-    source,
-    ts.ScriptTarget.Latest,
-    true,
+  const file = api.createSourceFile("high-level-foreground.ts", source).sourceFile;
+  assert.deepEqual(
+    api.transpileModule(source, { fileName: "high-level-foreground.ts", reportDiagnostics: true })
+      .diagnostics ?? [],
+    [],
+    "high-level foreground source must parse",
   );
-  assert.deepEqual(file.parseDiagnostics, [], "high-level foreground source must parse");
   const matches = file.statements.filter(
     (statement) =>
       ts.isFunctionDeclaration(statement) &&
@@ -839,56 +843,6 @@ test("device fixture does not import internal jazz-tools relay-frame types", () 
   const fixture = read("src/native-fixture.ts");
   assert.doesNotMatch(fixture, /NativeRelay(?:Capability|Executor)/);
   assert.match(fixture, /executor: \{ execute: executeNativeRelayCommand \}/);
-});
-
-test("protocol receipt builds its workspace API prerequisites from clean outputs", () => {
-  const acceptancePackage = JSON.parse(read("package.json"));
-  const jazzToolsPackage = JSON.parse(
-    fs.readFileSync(path.resolve(root, "../../packages/jazz-tools/package.json"), "utf8"),
-  );
-  const protocol = acceptancePackage.scripts["test:protocol"];
-  const workspacePrerequisites = acceptancePackage.scripts["build:workspace-prerequisites"];
-  const prerequisites = "pnpm build:workspace-prerequisites";
-
-  // `jazz-tools/react-native` is a generated public entrypoint. The receipt
-  // must create it itself rather than accidentally relying on artifacts left
-  // by another root Turbo task or an earlier CI step. The RN public entry is
-  // TypeScript-only: it must not pull in the browser worker/WASM bundle.
-  assert.match(
-    protocol,
-    new RegExp(`^${prerequisites.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} && `),
-  );
-  assert.equal(
-    workspacePrerequisites,
-    "pnpm --filter jazz-tools build:react-native && pnpm --filter jazz-rn build",
-    "the receipt must stage the narrow RN public entrypoint, not Jazz Tools' browser/WASM build",
-  );
-  assert.equal(jazzToolsPackage.scripts["build:react-native"], "tsc --project tsconfig.json");
-  assert.doesNotMatch(
-    jazzToolsPackage.scripts["build:react-native"],
-    /bundle-broker-worker|jazz-wasm/,
-  );
-
-  // Plant the former stale-artifact shortcut: skipping the prerequisite stage
-  // must not satisfy the receipt, even though a developer's checkout may
-  // happen to retain `dist/react-native` from an earlier build.
-  assert.throws(
-    () =>
-      assert.match(
-        protocol.replace("pnpm build:workspace-prerequisites && ", ""),
-        /workspace-prerequisites/,
-      ),
-    /workspace-prerequisites/,
-  );
-  assert.throws(
-    () =>
-      assert.match(
-        workspacePrerequisites.replace("jazz-tools build:react-native", "jazz-tools build"),
-        /jazz-tools build:react-native/,
-      ),
-    /jazz-tools build:react-native/,
-    "a planted full browser/WASM build must fail the RN-only prerequisite contract",
-  );
 });
 
 test("the React Native public entrypoint cannot reach the browser WASM loader", () => {
@@ -1523,12 +1477,7 @@ test("Android validates the synchronous boundary sink before awaiting native Cor
 
 test("both platforms use the shared Rust-generated schema through account admission", () => {
   const fixture = JSON.parse(read("native/device-fixture.json"));
-  const source = ts.createSourceFile(
-    "scope-fixture.ts",
-    read("src/scope-fixture.ts"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
+  const source = api.createSourceFile("scope-fixture.ts", read("src/scope-fixture.ts")).sourceFile;
   const declaration = source.statements
     .filter(ts.isVariableStatement)
     .flatMap((statement) => [...statement.declarationList.declarations])

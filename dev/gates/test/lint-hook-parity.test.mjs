@@ -31,7 +31,7 @@ test("oxlint skips explicitly passed files covered by the root config", () => {
   // autofixing a file CI never lints.
   const dir = mkdtempSync(path.join(root, "examples", "lint-hook-"));
   try {
-    const source = "export const isMissing = (x: unknown) => typeof x === undefined;\n";
+    const source = "export const value = 1 as 1;\n";
     mkdirSync(path.join(dir, "schema"));
     writeFileSync(path.join(dir, "schema/app.ts"), source);
     writeFileSync(path.join(dir, "linted.ts"), source);
