@@ -3578,10 +3578,19 @@ pub(crate) fn may_wait(link: Link) -> bool {
 /// reads that ask to wait consult the latter, so telling it to a store
 /// delays no other read.
 pub(crate) fn first_load_may_wait(link: Link) -> bool {
-    may_wait(link)
-        || link
-            .connecting
-            .is_some_and(|since| since.elapsed() < crate::options::REMOTE_LINK_ATTEMPT_WINDOW)
+    may_wait(link) || connecting(link)
+}
+
+/// Whether the host connects the own upstream, within an attempt's window.
+fn connecting(link: Link) -> bool {
+    link.connecting
+        .is_some_and(|since| since.elapsed() < crate::options::REMOTE_LINK_ATTEMPT_WINDOW)
+}
+
+/// Whether the host connects a new upstream while the last one, now lost,
+/// is still attached: what is asked on that link is lost with it.
+fn being_replaced(link: Link) -> bool {
+    connecting(link) && link.hint == RemoteLinkHint::Live && !link.detached
 }
 
 /// Whether the own upstream is up: a wait armed on it ends once it no
@@ -3712,11 +3721,13 @@ impl Wakes {
         if link.hint == RemoteLinkHint::Attempting {
             self.wake_at(link.since + crate::options::REMOTE_LINK_ATTEMPT_WINDOW);
         }
-        // A wait another path to the server holds outlasts this window.
-        if let Some(since) = link.connecting
-            && !may_wait(link)
-        {
-            self.wake_at(since + crate::options::REMOTE_LINK_ATTEMPT_WINDOW);
+        if let Some(since) = link.connecting {
+            let ends = since + crate::options::REMOTE_LINK_ATTEMPT_WINDOW;
+            // Once it ended, a wait the link itself holds asks no more. Until
+            // then it does: that link may be lost before the window ends.
+            if ends > Instant::now() || !may_wait(link) {
+                self.wake_at(ends);
+            }
         }
     }
 
@@ -13366,7 +13377,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 .asked
                                 .is_none_or(|(_, connection)| connection != client.connection)
                     } else {
+                        // A first load told to wait asks the next link instead.
                         request.asked.is_none()
+                            && !(deadline.is_some() && being_replaced(client.hint.get()))
                     };
                     if ask {
                         if let Some((id, _)) = request.asked {

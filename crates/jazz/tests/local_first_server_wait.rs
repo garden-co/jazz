@@ -762,3 +762,42 @@ fn a_backends_waits_on_a_lost_link_end_though_it_connects_again() {
     }
     panic!("one-shot read did not complete within {MAX_TURNS} owner turns");
 }
+
+/// A first load made while the host connects a new link, before the last
+/// one is detached, asks the new link: its request would be lost with the
+/// last one, and the read would open on local data.
+///
+/// ```text
+/// alice ══ old ─ connecting ─ one-shot ─ detach ─ connect ══ server ─► a..j
+/// ```
+#[test]
+fn a_backends_first_load_made_before_the_old_link_detaches_asks_the_new_one() {
+    let server = seeded_server();
+    let alice = fresh_client(0x7e);
+    block_on(alice.become_replica());
+    let (transport, _unanswered) = duplex();
+    let upstream = block_on(alice.connect_upstream(transport));
+    alice.set_upstream_connecting(true);
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read = alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut read = pin!(read);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    turn(&alice, None);
+
+    assert!(alice.detach_connection(&upstream));
+    turn(&alice, None);
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    connect(&alice, &server);
+    for _ in 0..MAX_TURNS {
+        if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            let SerializedReadResult::Rows(rows) = result.expect("one-shot read") else {
+                panic!("items is a row query");
+            };
+            assert_eq!(rows.len(), LABELS.len());
+            return;
+        }
+        turn(&alice, Some(&server));
+    }
+    panic!("one-shot read did not complete within {MAX_TURNS} owner turns");
+}

@@ -2571,7 +2571,10 @@ struct WaitingBackend {
 }
 
 fn waiting_backend(node: u8) -> WaitingBackend {
-    let backend = open(node);
+    waiting(open(node))
+}
+
+fn waiting(backend: Binding) -> WaitingBackend {
     let asked = Rc::new(Cell::new(false));
     let later = Rc::new(RefCell::new(Vec::new()));
     let flag = Rc::clone(&asked);
@@ -2645,4 +2648,20 @@ fn an_attempts_ended_window_does_not_spin_the_host_of_a_live_link() {
         assert!(stream.try_next_event().is_none(), "the live link holds it");
     }
     assert!(!asked.get(), "still asking for ticks: it spins");
+}
+
+/// The same for a subscription made while the last link, about to be
+/// replaced, is still attached: its detach asks for no tick.
+#[test]
+fn a_subscription_made_before_the_old_link_detaches_asks_for_that_tick_too() {
+    let backend = open(0xb4);
+    let _old = backend.connect_upstream();
+    let waiting = waiting(backend);
+    let window = jazz::db::REMOTE_LINK_ATTEMPT_WINDOW.as_millis() as u64;
+    let soonest = waiting.later.borrow().iter().copied().min();
+    assert!(
+        soonest.is_some_and(|ms| ms <= window),
+        "asked back after {:?} ms",
+        waiting.later
+    );
 }
