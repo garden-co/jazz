@@ -74,8 +74,8 @@ pointing here:
   typecheck), changesets and the root lockfile. `dev/app-comparisons/harness` matches no workspace
   glob either.
 - **Lint and format** (`vite.config.ts`, `sharedIgnores`, used by `vp lint`, `vp fmt` and the
-  pre-commit hook): `examples/*/apps/*-{zero,convex,instantdb,postgres,neon}/**`,
-  `examples/**/comparison/**`, `dev/app-comparisons/**`.
+  pre-commit hook): the 20 ports and the four `comparison/` directories by path, and
+  `dev/app-comparisons/**`.
 - **Typecheck of the Jazz heroes**: `comparison/` is excluded in the BandChat and Wequencer
   `tsconfig.json`s (they include `**/*.ts`). The StagePlan and BigLabel tsconfigs only include `src/`.
 - **examples-e2e** (`dev/examples-e2e/run.mjs`): its variant list is explicit, so no port is a variant.
@@ -120,10 +120,9 @@ BigLabel ships thin-only upstream, so its harness variant `thin` is BigLabel as 
 - **Permissions.** The copies' policies are what `jazz-tools upgrade` wrote for alpha.66 (helpers like
   `rule1`, `isCreatedByAccount`). Upstream's are hand-written with named helpers and comments. They are
   meant to be equivalent, but that hasn't been re-verified rule by rule.
-- **BandChat.** The copy declares a `(roomId, $createdAt)` composite index for a room's newest page;
-  upstream doesn't, and it's left out here. Adding it upstream is a follow-up that waits on
-  [jazz#5632](https://github.com/garden-co/jazz/pull/5632). Upstream also gained a Cloudflare Worker
-  deployment (`server/worker.ts`, `wrangler.jsonc`), which the harness doesn't use.
+- **BandChat.** Both declare the `(roomId, $createdAt)` composite index for a room's newest page
+  (upstream since 2026-12-22). Upstream also gained a Cloudflare Worker deployment
+  (`server/worker.ts`, `wrangler.jsonc`), which the harness doesn't use.
 - **BigLabel.** The copy put the local-first client in by default; upstream gets it only through the
   env switch above. Upstream's README and e2e test have moved on; the measured UI paths are the same.
 - **StagePlan, Wequencer.** Comments and README wording only; the schema hashes match.
