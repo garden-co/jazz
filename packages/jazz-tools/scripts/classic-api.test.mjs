@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -6,11 +6,13 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import ts from "typescript";
+import * as ts from "typescript/sync";
 import { compile, compileModule } from "svelte/compiler";
 
 const packageDir =
   process.env.JAZZ_CLASSIC_CONSUMER_DIR ?? fileURLToPath(new URL("..", import.meta.url));
+const api = new ts.API({ cwd: packageDir });
+after(() => api.close());
 
 // A session configuration: providers own the session and sign in themselves.
 // Nothing here starts one during SSR, so no request is made.
@@ -81,14 +83,11 @@ async function runFrameworkConsumer(source, { browser = false, controlledFactory
           // Race tests control only the existing client-factory dependency. The
           // public provider, renderer and scheduler still execute their real code.
           if (controlledFactory) {
-            build.onLoad(
-              { filter: /[\\/]dist[\\/](svelte|vue)[\\/]create-jazz-client\.js$/ },
-              () => ({
-                contents:
-                  "export const openJazzClient = (...args) => globalThis.__classicClientFactory(...args);",
-                loader: "js",
-              }),
-            );
+            build.onLoad({ filter: /[\\/]dist[\\/](src|vue)[\\/]create-jazz-client\.js$/ }, () => ({
+              contents:
+                "export const openJazzClient = (...args) => globalThis.__classicClientFactory(...args);",
+              loader: "js",
+            }));
           }
           build.onLoad({ filter: /\.svelte(\.js)?$/ }, ({ path }) => ({
             contents: (path.endsWith(".svelte") ? compile : compileModule)(
@@ -272,7 +271,7 @@ for (const [file, bundler] of [
     const fixture = join(fixtureDir, "consumer.tsx");
     try {
       copyFileSync(new URL("../tests/public-api/" + file, import.meta.url), fixture);
-      const program = ts.createProgram([fixture], {
+      const program = api.createProgram([fixture], {
         noEmit: true,
         strict: true,
         skipLibCheck: true,
@@ -285,7 +284,13 @@ for (const [file, bundler] of [
         esModuleInterop: true,
         types: ["node", "react"],
       });
-      const diagnostics = ts.getPreEmitDiagnostics(program);
+      const diagnostics = ts.sortAndDeduplicateDiagnostics([
+        ...program.getConfigFileParsingDiagnostics(),
+        ...program.getProgramDiagnostics(),
+        ...program.getSyntacticDiagnostics(),
+        ...program.getGlobalDiagnostics(),
+        ...program.getSemanticDiagnostics(),
+      ]);
       assert.equal(
         diagnostics.length,
         0,

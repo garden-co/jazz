@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "check": "vue-tsc --noEmit",
+    "check": "tsrs --runExternalCode --noEmit",
     "build": "node ../../../packages/jazz-tools/dist/cli.js generate && pnpm run check && vite build",
     "preview": "vite preview",
     "typecheck": "pnpm run check"
@@ -16,8 +16,8 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "catalog:default",
+    "@vue/content-mapper": "catalog:default",
     "typescript": "catalog:default",
-    "vite": "catalog:default",
-    "vue-tsc": "catalog:default"
+    "vite": "catalog:default"
   }
 }

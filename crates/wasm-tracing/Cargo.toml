@@ -14,7 +14,6 @@ repository = "https://github.com/dsgallups/wasm-tracing"
 [lib]
 name = "wasm_tracing"
 
-
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 tracing = { version = "0.1", features = ["attributes"], default-features = false }
