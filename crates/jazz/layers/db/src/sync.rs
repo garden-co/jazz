@@ -3640,6 +3640,20 @@ impl Gate {
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Asks the host to wake this store at `until` (store-clock ms; `now`
+    /// is the store's clock now), the bound of a ledger read waiting for
+    /// its own accepted commits ([`Db::settle_own_accepted`]).
+    fn wake_for_own_settle(&self, until: u64, now: u64) {
+        #[cfg(any(test, feature = "testing"))]
+        self.own_settle_wakes.borrow_mut().push(until);
+        self.wakes.wake_at(
+            Instant::now()
+                + std::time::Duration::from_millis(
+                    until.saturating_sub(now).min(OWN_SETTLE_WAIT_MS),
+                ),
+        );
+    }
+
     /// [`Db::may_keep_waiting`].
     pub(crate) fn may_keep_waiting(&self, deadline: Option<Instant>) -> bool {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -13471,26 +13485,46 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// reads at the cut it knows, below them, and is refused as before (a
     /// hold that stands that long is not a few round trips, and its callers
     /// retry). Dropping the future ends the wait.
+    ///
+    /// Only commits already accepted are waited for: one still pending or
+    /// in flight when the transaction began (not yet in `own_accepted`)
+    /// ends the wait at once, and the read refuses its row as before
+    /// (`NotObserved`). So a write followed at once by a ledger read still
+    /// costs its caller one retry under a hold; waiting for those too would
+    /// change the documented contract that a pending own write fails a
+    /// ledger read.
     pub(crate) async fn settle_own_accepted(&self, own: &[u64]) {
         if own.is_empty() || !self.is_client() {
             return;
         }
-        let until = self.inner.hlc_clock_ms().saturating_add(OWN_SETTLE_WAIT_MS);
+        let until = StdCell::new(self.inner.hlc_clock_ms().saturating_add(OWN_SETTLE_WAIT_MS));
         self.poll_operation(|| {
             let inner = self.inner.without_overlay();
             let Some(client) = inner.client() else {
                 return Poll::Ready(());
             };
             let now = inner.hlc_clock_ms();
+            // Never further off than the bound: a clock stepped back (a
+            // device's time changed) would otherwise stretch the wait by
+            // the step.
+            until.set(until.get().min(now.saturating_add(OWN_SETTLE_WAIT_MS)));
+            let until = until.get();
+            // `may_wait` alone says whether the link can answer: a link
+            // whose transport is gone is `detached` by now (losing it, or
+            // detaching it, which applies before this runs under the
+            // operation lock), and during a reported attempt the read's
+            // fetch waits for the attempt anyway, so waiting on through it
+            // lets a link that comes up still settle these commits.
             let waiting = now < until
-                && client.port.connected()
                 && may_wait(client.hint.get())
                 && client.own_accepted.iter().any(|(_, tx)| own.contains(tx));
             if waiting {
-                inner.wakes.wake_at(
-                    Instant::now()
-                        + std::time::Duration::from_millis((until - now).min(OWN_SETTLE_WAIT_MS)),
-                );
+                // Wakes the host at the bound. `Wakes` keeps only the
+                // earliest wake still ahead of the real clock, so while the
+                // position probe (which runs whenever this waits) has an
+                // earlier one armed, the host sees this one only once that
+                // fires; the probe's wakes come at least as often.
+                inner.wake_for_own_settle(until, now);
                 Poll::Pending
             } else {
                 Poll::Ready(())
