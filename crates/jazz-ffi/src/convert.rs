@@ -6,7 +6,9 @@
 //! any JSON; bytes → base64 string; array → JSON array; optional → null.
 
 use base64::Engine as _;
-use jazz_app_support::jazz::query::where_condition::{WhereValueRole, decode_where_condition};
+use jazz_app_support::jazz::query::where_condition::{
+    WhereEntry, WhereValueRole, decode_where_entry,
+};
 use jazz_app_support::jazz::query::{self as q, OrderDirection, Predicate};
 use jazz_app_support::jazz::records::Value as CoreValue;
 use jazz_app_support::jazz::tools::deployment::artifact::load_query_metadata;
@@ -854,6 +856,8 @@ fn author_predicate(
         WhereTest::In { negated: false, .. } => "in",
         WhereTest::In { negated: true, .. } => "notIn",
         WhereTest::Contains(_) => "contains",
+        WhereTest::StartsWith(_) => "startsWith",
+        WhereTest::EndsWith(_) => "endsWith",
         WhereTest::Null(_) => "isNull",
     };
     match part {
@@ -926,7 +930,31 @@ pub(crate) fn predicate(
     path: &str,
 ) -> Result<Predicate> {
     let decoded =
-        decode_where_condition(condition).map_err(|error| refused(format!("{path}: {error}")))?;
+        match decode_where_entry(condition).map_err(|error| refused(format!("{path}: {error}")))? {
+            WhereEntry::Condition(decoded) => decoded,
+            WhereEntry::AnyOf(alternatives) => {
+                return alternatives
+                    .iter()
+                    .enumerate()
+                    .map(|(alternative, entries)| {
+                        entries
+                            .iter()
+                            .enumerate()
+                            .map(|(at, entry)| {
+                                predicate(
+                                    table,
+                                    table_name,
+                                    entry,
+                                    &format!("{path}.or[{alternative}][{at}]"),
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                            .map(Predicate::All)
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(Predicate::Any);
+            }
+        };
     if let Some((author, part)) = author_part(decoded.column) {
         return author_predicate(&decoded, author, part, path);
     }

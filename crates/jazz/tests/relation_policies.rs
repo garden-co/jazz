@@ -597,3 +597,83 @@ fn resource_access_policy_rel() -> RelationExpr {
     };
     rel
 }
+
+/// A user filter that is an OR group, one of
+/// whose alternatives holds for every row (`{ "or": [[]] }`, an always-true
+/// affix, or a test naming a row the policy hides), is ANDed with the read
+/// policy as a whole, never ORed into it by precedence: the reader still
+/// sees only the granted resource.
+#[test]
+fn an_or_group_filter_cannot_widen_the_read_policy() {
+    let s = |v: &str| CoreValue::String(v.to_owned());
+    let u = |r: RowUuid| CoreValue::Uuid(r.0);
+    let db = open(&schema_with_resource_policy(granted_policy()));
+    seed(&db, "resources", id(3, 1), &[("label", s("granted"))]);
+    seed(&db, "resources", id(3, 2), &[("label", s("open"))]);
+    seed(&db, "resources", id(3, 3), &[("label", s("other"))]);
+    seed(&db, "teams", id(1, 1), &[("identity_key", s("member"))]);
+    seed(
+        &db,
+        "resource_access_edges",
+        id(4, 1),
+        &[
+            ("resource", u(id(3, 1))),
+            ("team", u(id(1, 1))),
+            ("grant_role", s("viewer")),
+        ],
+    );
+    let label = || Operand::Column("label".to_owned());
+    let lit = |v: &str| Operand::Literal(CoreValue::String(v.to_owned()));
+    let filters = [
+        Predicate::Any(vec![Predicate::All(vec![])]),
+        Predicate::Any(vec![
+            Predicate::Eq(label(), lit("open")),
+            Predicate::StartsWith(label(), lit("")),
+        ]),
+        Predicate::Any(vec![
+            Predicate::All(vec![
+                Predicate::Eq(label(), lit("other")),
+                Predicate::Any(vec![Predicate::All(vec![])]),
+            ]),
+            Predicate::EndsWith(label(), lit("n")),
+        ]),
+        Predicate::Not(Box::new(Predicate::Any(vec![]))),
+    ];
+    for filter in filters {
+        let author = AuthorSubject::for_test_bytes([6; 16]);
+        let prepared = db
+            .prepare_query(&Query::from("resources").filter(filter.clone()))
+            .unwrap()
+            .with_identity_claims(
+                author,
+                BTreeMap::from([(
+                    jazz::query::provider_claim_key("sub"),
+                    CoreValue::String("member".to_owned()),
+                )]),
+            );
+        let rows = block_on(db.all_for_identity(&prepared, ReadOpts::default(), author)).unwrap();
+        assert!(
+            rows.len() <= 1,
+            "{filter:?} widened the policy: {} rows",
+            rows.len()
+        );
+    }
+    // And the empty group still means "no row".
+    let author = AuthorSubject::for_test_bytes([6; 16]);
+    let prepared = db
+        .prepare_query(&Query::from("resources").filter(Predicate::Any(vec![])))
+        .unwrap()
+        .with_identity_claims(
+            author,
+            BTreeMap::from([(
+                jazz::query::provider_claim_key("sub"),
+                CoreValue::String("member".to_owned()),
+            )]),
+        );
+    assert_eq!(
+        block_on(db.all_for_identity(&prepared, ReadOpts::default(), author))
+            .unwrap()
+            .len(),
+        0
+    );
+}
