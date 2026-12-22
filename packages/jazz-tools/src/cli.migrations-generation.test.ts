@@ -3,7 +3,7 @@
  * snapshots in migrations/snapshots, `m.defineMigration` stubs beside them
  * (the .64 model, restored for alpha.66).
  */
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createCliFixtures } from "../tests/cli/fixtures.js";
@@ -119,9 +119,8 @@ describe("migrations create", () => {
     expect(await stubs(root)).toEqual([]);
   });
 
-  // Whether a stub is needed is Rust's `schemasAreCompatible`: the rule a
-  // deployment connects versions by. Rows of an enum gaining variants pass
-  // unchanged, but the deployment needs the (empty) migration to reach them.
+  // Rows of an enum gaining variants pass unchanged, but a deployment needs
+  // the (empty) migration to reach them.
   it("writes an empty stub to add enum variants, and refuses dropping one", async () => {
     const root = await baseline({
       todos: 's.table({ title: s.string(), status: s.enum("todo", "done") }, {})',
@@ -142,7 +141,7 @@ describe("migrations create", () => {
     await expect(createAppMigration({ cwd: root, name: "drop-done" })).rejects.toThrow(/status/);
   });
 
-  it("writes a stub when a table gains branchBy, not for a default outside it", async () => {
+  it("writes an empty stub for a changed default, and one when a table gains branchBy", async () => {
     const notes = (options: { branchBy: boolean; titleDefault: string }) =>
       `s.table({ title: s.string().default(${JSON.stringify(options.titleDefault)}), ` +
       `branch: s.string().default("main") }, {})` +
@@ -151,13 +150,137 @@ describe("migrations create", () => {
 
     await writeSchema(root, { notes: notes({ branchBy: false, titleDefault: "y" }) });
     const titleDefault = await createAppMigration({ cwd: root, name: "title-default" });
-    expect(titleDefault.file).toBeUndefined();
+    expect(titleDefault.file).toMatch(/title-default/);
     expect(titleDefault.snapshot).toBeDefined();
+    expect(titleDefault.todos).toEqual([]);
+    expect(await stubText(root, titleDefault.file)).toContain(
+      "// Rows pass unchanged: only defaults changed.",
+    );
+    await generateApp({ cwd: root });
 
     await writeSchema(root, { notes: notes({ branchBy: true, titleDefault: "y" }) });
     const branched = await createAppMigration({ cwd: root, name: "branch-by" });
     expect(branched.file).toMatch(/branch-by/);
-    expect(await stubs(root)).toHaveLength(1);
+    expect(await stubs(root)).toHaveLength(2);
+  });
+
+  // #6773: these keep every row and still change the schema version, so
+  // `generate` refuses them until `migrations create` has written a migration.
+  describe("a change that keeps every row but changes the version", () => {
+    const table = (columns: string, options = "") => `s.table({ ${columns} }, {})${options}`;
+    const plain = table('title: s.string().default("x"), done: s.boolean()');
+    const edits: [name: string, edited: string, changed: string][] = [
+      [
+        "a composite index",
+        table(
+          'title: s.string().default("x"), done: s.boolean()',
+          '.compositeIndex(["done", "title"])',
+        ),
+        "indexes",
+      ],
+      [
+        'history("latest")',
+        table('title: s.string().default("x"), done: s.boolean()', '.history("latest")'),
+        "history retention",
+      ],
+      [
+        "a text merge",
+        table('title: s.string().default("x").merge("text"), done: s.boolean()'),
+        "merge strategies",
+      ],
+      [
+        "reordered columns",
+        table('done: s.boolean(), title: s.string().default("x")'),
+        "the column order",
+      ],
+      ["a default", table('title: s.string().default("y"), done: s.boolean()'), "defaults"],
+    ];
+    const refusal = /the schema changed since the last version/;
+
+    /** The versions in the app file, and its migrations. */
+    async function shipped(root: string) {
+      const app = JSON.parse(await readFile(join(root, "jazz.app.json"), "utf8"));
+      return { history: Object.keys(app.history ?? {}), migrations: app.migrations ?? [] };
+    }
+
+    it.each(edits)("goes from %s to generated bindings", async (_, edited, changed) => {
+      const root = await baseline({ todos: plain });
+      await writeSchema(root, { todos: edited });
+      await expect(generateApp({ cwd: root })).rejects.toThrow(refusal);
+
+      const created = await createAppMigration({ cwd: root, name: "edit" });
+      expect(created.todos).toEqual([]);
+      expect(await stubText(root, created.file)).toContain(
+        `// Rows pass unchanged: only ${changed} changed.`,
+      );
+      await generateApp({ cwd: root });
+      const app = await shipped(root);
+      expect(app.history).toHaveLength(1);
+      expect(app.migrations).toHaveLength(1);
+
+      // A later column builds on it.
+      await writeSchema(root, {
+        todos: edited.replace("}, {})", ", note: s.string().optional() }, {})"),
+      });
+      await createAppMigration({ cwd: root, name: "add-note" });
+      await generateApp({ cwd: root });
+      expect((await shipped(root)).migrations).toHaveLength(2);
+    });
+
+    it.each(edits)("asks for no file for %s when history has the version", async (_, edited) => {
+      const root = await baseline({ todos: "s.table({ done: s.boolean() }, {})" });
+      // Its migration names the version the edit starts from.
+      await writeSchema(root, { todos: plain });
+      await createAppMigration({ cwd: root, name: "add-title" });
+      await generateApp({ cwd: root });
+
+      await writeSchema(root, { todos: edited });
+      await generateApp({ cwd: root });
+      const created = await createAppMigration({ cwd: root, name: "edit" });
+      expect(created.file).toBeUndefined();
+      expect(created.snapshot).toBeDefined();
+      expect(await stubs(root)).toHaveLength(1);
+      await generateApp({ cwd: root });
+
+      // The next such change starts from a version no migration names.
+      await writeSchema(root, { todos: `${edited}.compositeIndex(["title", "done"])` });
+      await expect(generateApp({ cwd: root })).rejects.toThrow(refusal);
+      const second = await createAppMigration({ cwd: root, name: "second-edit" });
+      expect(second.file).toMatch(/second-edit/);
+      expect(second.todos).toEqual([]);
+      await generateApp({ cwd: root });
+      expect(await stubs(root)).toHaveLength(2);
+    });
+
+    it("writes the migration an earlier `migrations create` left out", async () => {
+      const root = await baseline({ todos: plain });
+      await writeSchema(root, { todos: edits[0]![1] });
+      const created = await createAppMigration({ cwd: root, name: "edit" });
+      // As beta.11 left it: the snapshot alone.
+      await rm(created.file!);
+      await expect(generateApp({ cwd: root })).rejects.toThrow(refusal);
+
+      const again = await createAppMigration({ cwd: root, name: "edit" });
+      expect(again.file).toMatch(/edit/);
+      // The same migration: the file name ends with the versions it connects.
+      const versions = (file: string | undefined) =>
+        /-[0-9a-f]{12}-[0-9a-f]{12}\.ts$/.exec(file!)![0];
+      expect(versions(again.file)).toBe(versions(created.file));
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "edit" })).changed).toBe(false);
+    });
+
+    it("needs no migration for a single-column index", async () => {
+      const root = await baseline({ todos: plain });
+      await writeSchema(root, { todos: `${plain}.indexOnly(["title"])` });
+      await generateApp({ cwd: root });
+      const created = await createAppMigration({ cwd: root, name: "index" });
+      expect(created.file).toBeUndefined();
+      expect(created.snapshot).toBeDefined();
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "index" })).changed).toBe(false);
+      expect(await stubs(root)).toEqual([]);
+    });
   });
 
   // Rust's diff (jazz-napi `migrationDiff`) decides the steps; TS only renders them.
