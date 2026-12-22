@@ -82,6 +82,15 @@ describe("the thin client's encrypted-column guard", () => {
         ),
     ],
     [
+      "a prefix test on an encrypted column",
+      () =>
+        runtimeQuery(
+          (app.tasks as never as { select(c: string): { where(w: object): unknown } })
+            .select("note")
+            .where({ title: { startsWith: "sec" } }),
+        ),
+    ],
+    [
       "a cursor carrying an encrypted column",
       () =>
         JSON.stringify({
@@ -175,6 +184,15 @@ describe("the thin client's encrypted-column guard", () => {
             .select("projectId", "note")
             .where({ projectId: project, note: { contains: "x" } })
             .orderBy("note"),
+        ),
+    ],
+    [
+      "prefix and suffix tests on a plain column of the encrypted table",
+      () =>
+        runtimeQuery(
+          (app.tasks as never as { select(c: string): { where(w: object): unknown } })
+            .select("note")
+            .where({ note: { startsWith: "a", endsWith: "z" } }),
         ),
     ],
   ];

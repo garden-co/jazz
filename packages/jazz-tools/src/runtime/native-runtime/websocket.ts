@@ -358,7 +358,7 @@ export const FEATURE_SERIALIZABLE_BRANCH_READS = 1 << 12;
  * core refuses a read or commit using them rather than send what an older
  * server cannot decode (and would drop the link over).
  */
-const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
+export const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
 /**
  * `FEATURE_ENCRYPTION_STAGE` in `crates/jazz/layers/protocol/src/wire.rs`:
  * the server tells the client its encryption stage (`encryption.classicalKeys`)
