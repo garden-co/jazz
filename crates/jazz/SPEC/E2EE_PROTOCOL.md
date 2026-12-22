@@ -2561,6 +2561,13 @@ answer: a read reported at an earlier cut than the recorded version's
 position only shows less, as without the check.
 A successor that the read shows but that is no longer valid (another
 stage, a mechanism this client lacks) still only shows less.
+Both checks need an authority-answered read: they apply only when the
+global authority answered every read the replay stands on (the roots, the
+successors, the members and the accounts they name), so that each shows
+every row accepted by its cut. A read that the device's replica answered,
+or a relay from what it holds, may leave some out: it shows less, so it is
+neither refused nor reported, and the device neither retries nor waits for
+another answer because of it.
 
 ### 3.4 Members and deliveries
 

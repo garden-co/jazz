@@ -12,7 +12,6 @@ mod delivery;
 mod repair;
 mod watch;
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{Db, Error, ErrorCode};
@@ -30,8 +29,8 @@ use jazz_e2ee::protocol::space::{
 };
 use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 
-use crate::account::has_removed_devices;
 use crate::account::rows::{self, account_id_cell, uuid_cell};
+use crate::account::{ReadTally, has_removed_devices};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
 use crate::hooks::code;
@@ -261,7 +260,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         mut purpose: SpaceReadPurpose<'_, 'registry>,
     ) -> Result<SpaceRead, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         let own = self.shared.account_id.clone();
         uuid_cell(&address.scope_id).ok_or(ProtocolError::InvalidRecord(
             "the space's scope is not a UUID",
@@ -311,7 +310,7 @@ impl E2eeClient {
                 .collect()
         };
         let early_ids: Vec<_> = early.into_iter().collect();
-        let account_skipped = Cell::new(0);
+        let account_skipped = ReadTally::default();
         let (successors, members, early_accounts) = futures::join!(
             async {
                 match &prefix {
@@ -468,7 +467,13 @@ impl E2eeClient {
                     ReplayedSpaceChain::replay(&ledger, &directory)?
                 };
                 drop(directory);
-                if let Some(prefix) = &prefix {
+                // The replay stands on these reads: one the authority did
+                // not answer may leave out rows accepted by its cut, so the
+                // chain shows less and neither check applies (§3.3, "Forks").
+                let answered = !skipped.unanswered.get() && !account_skipped.unanswered.get();
+                if let Some(prefix) = &prefix
+                    && answered
+                {
                     self.refuse_fork(address, prefix, chain.as_deref())?;
                     refuse_withheld(prefix, &ledger, chain.as_deref())?;
                 }
@@ -625,7 +630,7 @@ impl E2eeClient {
             acquisition,
             ledger,
             accounts,
-            skipped: skipped.get(),
+            skipped: skipped.rows.get(),
         })
     }
 
@@ -636,7 +641,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         named: &BTreeSet<String>,
         read: &mut BTreeMap<String, PublicAccountLedger>,
     ) -> Result<Vec<PublicAccountLedger>, ClientError> {
@@ -660,7 +665,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         address: &SpaceAddress,
     ) -> Result<Vec<Accepted<SpaceSuccessor>>, ClientError> {
         self.read_successor_rows(
@@ -680,7 +685,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         address: &SpaceAddress,
         prefix: &VerifiedPrefix,
     ) -> Result<Option<Vec<Accepted<SpaceSuccessor>>>, ClientError> {
@@ -728,7 +733,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         query: Query,
     ) -> Result<Vec<Accepted<SpaceSuccessor>>, ClientError> {
         let (mut successors, _) = self.read_rows(db, tx, skipped, query).await?;
@@ -838,7 +843,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         version: &CurrentVersion,
     ) -> Result<bool, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         let (roots, _) = self
             .read_rows(
                 db,
@@ -919,7 +924,7 @@ impl E2eeClient {
                     CurrentVersion::from_chain(&chain)?
                 }
             };
-            let skipped = Cell::new(0);
+            let skipped = ReadTally::default();
             let (members, through) = self
                 .read_rows::<jazz_e2ee::protocol::records::space::SpaceMember>(
                     db,
@@ -951,7 +956,7 @@ impl E2eeClient {
             named.insert(version.root().row.creator_account_id.clone());
             let named: Vec<_> = named.into_iter().collect();
             let accounts = self.read_public_many(db, tx, &skipped, &named).await?;
-            if skipped.get() != 0 {
+            if skipped.rows.get() != 0 {
                 return Err(ProtocolError::InconsistentEvidence.into());
             }
             #[cfg(any(test, feature = "testing"))]

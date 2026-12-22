@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use common::*;
-use jazz::db::{Db, block_on};
+use jazz::db::{Db, DbConfig, DbIdentity, RemoteLinkHint, block_on};
 use jazz::e2ee::EncryptionSettings;
-use jazz::ids::AuthorSubject;
+use jazz::ids::{AuthorSubject, NodeUuid};
 use jazz::query::Query;
 use jazz::records::Value;
 use jazz_e2ee::OsRandom;
@@ -28,7 +28,8 @@ use jazz_e2ee::protocol::space::build::{Author, SpaceWriter, space_root};
 use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 use jazz_e2ee::registry::Registry;
 use jazz_e2ee_client::{
-    ChainReadCounts, ClientError, E2eeClient, MemoryStore, PrivateStore, Report, SpaceKeyState,
+    ChainReadCounts, ClientError, E2eeClient, KeylessHooks, MemoryStore, PrivateStore, Report,
+    SpaceKeyState,
 };
 
 const MEMBERS: &str = "__e2ee_members";
@@ -679,6 +680,358 @@ fn a_fork_refuses_only_its_own_space() {
         let again = bob.acquire(&server, forked);
         assert!(matches!(again, Err(ClientError::ChainFork)), "{again:?}");
         assert_eq!(forks(&seen.borrow()).len(), 1, "reported once");
+    });
+}
+
+/// Contract: the fork and withheld checks judge only a read the authority
+/// answered. With bob's link failed, his replica answers the chain read at
+/// the cut it knows, and may leave out what the authority accepted by
+/// then: a read that shows another root, a moved version or no recorded
+/// tip is then neither refused nor reported, and nothing is retried. The
+/// same rows, answered by the authority over a live link, are refused, and
+/// a fork is reported.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 ── s3
+/// link failed: earlier root / moved s3 / hidden s3 ──► not refused, no report
+/// link live:   earlier root / moved s3               ──► chain-fork, refused
+///              hidden s3                             ──► stale, refused
+/// ```
+#[test]
+fn a_chain_read_the_authority_did_not_answer_is_neither_refused_nor_reported() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        for _ in 0..3 {
+            alice.rotate(&server, space);
+        }
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let seen = observe_reports(&bob.client);
+        let tip = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, space))[0].successors()[2]
+                .id
+                .clone()
+        });
+        let (_, _, record) = bob.record();
+        let root_at = HeldChainRecord::decode(&record).unwrap().positions[0];
+        let earlier = another_valid_root(&alice, space, Position(root_at.0 - 1));
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        let held = bob.held_depths(space);
+
+        let moved_tip = tip.clone();
+        let hidden_tip = tip;
+        let cases: [(&str, Rc<View>, SpaceKeyState, Option<usize>); 3] = [
+            (
+                "earlier root",
+                Rc::new(move |roots, _| roots.push(earlier.clone())),
+                SpaceKeyState::KeyPending,
+                Some(0),
+            ),
+            (
+                "moved tip",
+                Rc::new(move |_, successors| {
+                    for row in successors.iter_mut().filter(|row| row.row.id == moved_tip) {
+                        row.position = Position(row.position.0 + 1);
+                    }
+                }),
+                SpaceKeyState::Held,
+                Some(3),
+            ),
+            (
+                "hidden tip",
+                Rc::new(move |_, successors| successors.retain(|row| row.row.id != hidden_tip)),
+                SpaceKeyState::Held,
+                None,
+            ),
+        ];
+        for (case, view, offline, fork) in cases {
+            seen.borrow_mut().clear();
+            bob.client.set_server_view_for_test(Some(view));
+            block_on(bob.db.set_remote_link_hint(RemoteLinkHint::Failed));
+            counts(&bob);
+            assert_eq!(
+                bob.acquire(&server, space).unwrap(),
+                offline,
+                "{case}: the replica's read shows less, so it is not refused"
+            );
+            let read = counts(&bob);
+            assert_eq!(
+                (read.resumed, read.replayed),
+                (0, 1),
+                "{case}: one read, no retry"
+            );
+            assert!(seen.borrow().is_empty(), "{case}: nothing reported");
+            assert_eq!(bob.held_depths(space), held, "{case}");
+            assert_eq!(bob.record().2, record, "{case}: the record is kept");
+
+            block_on(bob.db.set_remote_link_hint(RemoteLinkHint::Live));
+            let refused = bob.acquire(&server, space);
+            match fork {
+                Some(depth) => {
+                    assert!(
+                        matches!(refused, Err(ClientError::ChainFork)),
+                        "{case}: {refused:?}"
+                    );
+                    let reported = forks(&seen.borrow());
+                    assert_eq!(reported.len(), 1, "{case}");
+                    assert!(
+                        matches!(&reported[0], Report::ChainFork { depth: shown, .. } if *shown == depth),
+                        "{case}: {reported:?}"
+                    );
+                }
+                None => {
+                    assert!(
+                        matches!(refused, Err(ClientError::ChainWithheld)),
+                        "{case}: {refused:?}"
+                    );
+                    assert!(forks(&seen.borrow()).is_empty(), "{case}");
+                }
+            }
+            assert_eq!(bob.held_depths(space), held, "{case}");
+            assert_eq!(bob.record().2, record, "{case}");
+            bob.client.set_server_view_for_test(None);
+            assert_eq!(
+                bob.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "{case}"
+            );
+        }
+    });
+}
+
+/// Contract: every read the full replay stands on has to be answered by the
+/// authority. Bob's link fails for one of them only: the root read, or the
+/// read of carol's account, who wrote version 1 and is named only by the
+/// full read of the versions. Either way an earlier root is neither refused
+/// nor reported; with every read answered it is a fork.
+///
+/// ```text
+/// bob verified R ── s1 (carol) ── s2 (alice); shown R' < R
+/// roots ✗  successors ✓  carol's account ✓ ──► not refused
+/// roots ✓  successors ✓  carol's account ✗ ──► not refused
+/// roots ✓  successors ✓  carol's account ✓ ──► chain-fork
+/// ```
+#[test]
+fn one_read_the_authority_did_not_answer_leaves_a_replay_unjudged() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        let carol = Device::open(&server, account(0xc0), MemoryStore::new(), 3);
+        add_member(&server, &alice, space, &carol.id());
+        deliver(&server, &alice, &[&carol], space);
+        assert_eq!(carol.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        carol.rotate(&server, space);
+        assert_eq!(alice.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, record) = bob.record();
+        let record = HeldChainRecord::decode(&record).unwrap();
+        assert_eq!(record.depth, 2);
+        let earlier = another_valid_root(&alice, space, Position(record.positions[0].0 - 1));
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        let address = bob.address(space);
+        let Device {
+            client, db, _link, ..
+        } = bob;
+        let db = Rc::new(db);
+        let seen = observe_reports(&client);
+        let acquire = || drive(&server, &[&db], client.acquire(&db, &address));
+
+        // The view runs after each root or successor read: it switches the
+        // link between that read and the next.
+        let show = |after_roots: Option<RemoteLinkHint>, after_all: Option<RemoteLinkHint>| {
+            let (db, earlier) = (Rc::clone(&db), earlier.clone());
+            let view: Rc<View> = Rc::new(move |roots, successors| {
+                if !roots.is_empty() {
+                    roots.push(earlier.clone());
+                    if let Some(hint) = after_roots {
+                        block_on(db.set_remote_link_hint(hint));
+                    }
+                }
+                // Only the full read shows both versions.
+                if successors.len() == 2
+                    && let Some(hint) = after_all
+                {
+                    block_on(db.set_remote_link_hint(hint));
+                }
+            });
+            client.set_server_view_for_test(Some(view));
+        };
+        let (live, failed) = (RemoteLinkHint::Live, RemoteLinkHint::Failed);
+        for (case, first, after_roots, after_all) in [
+            ("roots", failed, Some(live), None),
+            ("carol's account", live, None, Some(failed)),
+        ] {
+            pump(&server, &db);
+            show(after_roots, after_all);
+            block_on(db.set_remote_link_hint(first));
+            let unjudged = acquire();
+            assert!(unjudged.is_ok(), "{case}: {unjudged:?}");
+            assert!(seen.borrow().is_empty(), "{case}: nothing reported");
+            block_on(db.set_remote_link_hint(live));
+        }
+        show(None, None);
+        let refused = acquire();
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        assert_eq!(forks(&seen.borrow()).len(), 1);
+    });
+}
+
+/// Contract: while a cross-shard hold stands on the authority and alice's
+/// next version is accepted above it, bob's tab acquires through his
+/// worker on one chain read at the settled cut, below the hold: it waits
+/// for nothing, refuses nothing and reports nothing, and holds what it
+/// held. Once the hold goes, the next acquisition takes in the new version.
+///
+/// ```text
+/// bob's tab ── worker ── authority (hold at h; alice's version 4 above h)
+/// tab: acquire ──one read at the settled cut──► held 0..3, nothing reported
+/// hold released: acquire ──► held 0..4
+/// ```
+#[test]
+fn a_chain_read_under_a_hold_reads_once_at_the_settled_cut() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = Device::open(&server, account(0xa1), MemoryStore::new(), 1);
+        let who = account(0xb0);
+        let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+        let worker = block_on(Db::open(
+            DbConfig::new(
+                secure_schema_with(&settings),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([7; 16]),
+                    author: who,
+                },
+            )
+            .with_e2ee(KeylessHooks::hooks(declarations_with(settings.clone()))),
+        ))
+        .unwrap();
+        worker.defer_durability_acks();
+        block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+        let _worker_link = link_as(&worker, &server, who);
+        let tab = block_on(Db::open(
+            DbConfig::new(
+                secure_schema_with(&settings),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([8; 16]),
+                    author: who,
+                },
+            )
+            .with_e2ee(client.hooks()),
+        ))
+        .unwrap();
+        block_on(tab.set_non_durable_client());
+        block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+        let _tab_link = link_as(&tab, &worker, who);
+        let bob = [&tab, &worker];
+        let run = |dbs: &[&Db]| {
+            for _ in 0..10 {
+                for db in dbs {
+                    block_on(db.tick()).unwrap();
+                }
+                block_on(server.tick()).unwrap();
+            }
+        };
+        run(&bob);
+        assert!(block_on(client.prepare(&tab)).unwrap());
+        let status = drive(&server, &bob, client.ensure_account(&tab)).unwrap();
+        assert_eq!(status, jazz_e2ee_client::AccountStatus::Active);
+
+        let space = project(&alice.db, "plans");
+        pump(&server, &alice.db);
+        add_member(&server, &alice, space, &alice.id());
+        add_member(&server, &alice, space, &account_id(who));
+        drive(
+            &server,
+            &[&alice.db],
+            host_write(&alice.client, &alice.db, async || {
+                alice
+                    .db
+                    .insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        for _ in 0..3 {
+            alice.rotate(&server, space);
+        }
+        let deliver = || {
+            pump(&server, &alice.db);
+            drive(
+                &server,
+                &[&alice.db, &tab, &worker],
+                deliver_for(&alice.client, &alice.db, &alice.address(space)),
+            )
+            .unwrap();
+        };
+        deliver();
+        let address = alice.address(space);
+        let acquire = || {
+            run(&bob);
+            drive(&server, &bob, client.acquire(&tab, &address))
+        };
+        assert_eq!(acquire().unwrap(), SpaceKeyState::Held);
+        let depths = || {
+            client.with_held(|held| {
+                held.roots_of(&self::address(&tab, space))[0]
+                    .held()
+                    .map(|(depth, _)| depth)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(depths(), [0, 1, 2, 3]);
+        let seen = observe_reports(&client);
+        let part = jazz::db::shard::CommitRef {
+            node: [9; 16],
+            tx: 1,
+        };
+        let held_at = match block_on(server.shard().hold(part, &[], b"part")).unwrap() {
+            jazz::db::shard::Held::At(at) => at,
+            other => panic!("not held: {other:?}"),
+        };
+        // Alice's rotation is accepted above the hold; her own read after
+        // it cannot run until the hold lands.
+        pump(&server, &alice.db);
+        let rotated = drive(
+            &server,
+            &[&alice.db],
+            alice.client.rotate(&alice.db, &address),
+        );
+        assert!(
+            matches!(&rotated, Err(ClientError::Database(error)) if error.code == jazz::db::ErrorCode::NotObserved),
+            "{rotated:?}"
+        );
+        pump(&server, &alice.db);
+        assert_eq!(
+            all(&server, Query::from("__e2ee_space_successors"))
+                .unwrap()
+                .len(),
+            4,
+            "the fourth version is accepted above the hold"
+        );
+        assert_eq!(server.shard().served_through(), held_at - 1);
+
+        client.take_chain_read_counts();
+        assert_eq!(acquire().unwrap(), SpaceKeyState::Held);
+        let read = client.take_chain_read_counts();
+        assert_eq!(read.resumed + read.replayed, 1, "one chain read: {read:?}");
+        assert!(seen.borrow().is_empty(), "nothing reported");
+        assert_eq!(depths(), [0, 1, 2, 3], "the read's cut is below the hold");
+
+        block_on(server.shard().release(part)).unwrap();
+        pump(&server, &alice.db);
+        deliver();
+        assert_eq!(acquire().unwrap(), SpaceKeyState::Held);
+        assert!(seen.borrow().is_empty());
+        assert_eq!(depths(), [0, 1, 2, 3, 4]);
     });
 }
 
