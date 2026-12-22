@@ -8,9 +8,25 @@ export interface BuiltCondition {
   value: unknown;
 }
 
+/**
+ * An OR group in a condition list: holds when any alternative holds, each
+ * alternative being a condition list of its own (all must hold). `{ or: [] }`
+ * holds for no row; an empty alternative holds for every row.
+ */
+export interface BuiltOrGroup {
+  or: BuiltWhereEntry[][];
+}
+
+/** One entry of a condition list: a condition or an OR group. */
+export type BuiltWhereEntry = BuiltCondition | BuiltOrGroup;
+
+export function isBuiltOrGroup(entry: BuiltWhereEntry): entry is BuiltOrGroup {
+  return "or" in entry;
+}
+
 export interface BuiltRelation {
   table?: string;
-  conditions?: BuiltCondition[];
+  conditions?: BuiltWhereEntry[];
   hops?: string[];
   orderBy?: Array<[string, "asc" | "desc"]>;
   limit?: number;
@@ -31,13 +47,13 @@ export interface BuiltGather {
   max_depth: number;
   step_table: string;
   step_current_column: string;
-  step_conditions: BuiltCondition[];
+  step_conditions: BuiltWhereEntry[];
   step_hops: string[];
 }
 
 export interface NormalizedIncludeEntry {
   table?: string;
-  conditions: BuiltCondition[];
+  conditions: BuiltWhereEntry[];
   includes: NormalizedIncludeSpec;
   requireIncludes: boolean;
   select: string[];
@@ -57,7 +73,7 @@ export interface NormalizedIncludeSpec {
 export interface NormalizedBuiltQuery {
   after?: Record<string, unknown>;
   table: string;
-  conditions: BuiltCondition[];
+  conditions: BuiltWhereEntry[];
   includes: NormalizedIncludeSpec;
   requireIncludes: boolean;
   select: string[];
@@ -93,17 +109,44 @@ type BuiltQueryShape = {
   union?: unknown;
 };
 
-function normalizeConditions(value: unknown): BuiltCondition[] {
+/**
+ * The well-formed entries of a condition list. `strict` (inside an OR group,
+ * where dropping an entry would widen what the group matches) throws on a
+ * malformed one instead of dropping it.
+ */
+function normalizeConditions(value: unknown, strict = false): BuiltWhereEntry[] {
   if (!Array.isArray(value)) {
     return [];
   }
 
-  return value.filter(
-    (condition): condition is BuiltCondition =>
-      isRecord(condition) &&
-      typeof condition.column === "string" &&
-      typeof condition.op === "string",
-  );
+  const entries: BuiltWhereEntry[] = [];
+  for (const condition of value) {
+    if (!isRecord(condition)) {
+      if (strict) throw new TypeError('A condition in an "or" group must be an object.');
+      continue;
+    }
+    if ("or" in condition) {
+      // Dropping a malformed group would widen what the list matches.
+      if (Object.keys(condition).length !== 1 || !Array.isArray(condition.or)) {
+        throw new TypeError('An "or" group must be { or: [[conditions], …] } and nothing else.');
+      }
+      entries.push({
+        or: condition.or.map((alternative: unknown) => {
+          if (!Array.isArray(alternative)) {
+            throw new TypeError('Each alternative of an "or" group must be a list of conditions.');
+          }
+          return normalizeConditions(alternative, true);
+        }),
+      });
+      continue;
+    }
+    if (typeof condition.column === "string" && typeof condition.op === "string") {
+      entries.push(condition as unknown as BuiltCondition);
+    } else if (strict) {
+      throw new TypeError('A condition in an "or" group needs a "column" and an "op".');
+    }
+  }
+  return entries;
 }
 
 function normalizeOrderBy(value: unknown): Array<[string, "asc" | "desc"]> {

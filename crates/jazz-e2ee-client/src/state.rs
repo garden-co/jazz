@@ -148,6 +148,17 @@ pub enum Report {
         key_epoch_id: String,
         author: String,
     },
+    /// The server showed a chain of `space` that does not start with the
+    /// prefix this device verified (protocol §3.3, "Forks"): at `depth` the
+    /// device verified `held_epoch_id`, and the server shows
+    /// `shown_epoch_id`. The read is refused; once per space, depth and
+    /// shown version.
+    ChainFork {
+        space: DbSpaceAddress,
+        depth: usize,
+        held_epoch_id: String,
+        shown_epoch_id: String,
+    },
     /// A member account whose current generation is above 0: its encryption
     /// was reset (protocol §2.11), once per space, account and generation.
     AccountReset {
@@ -584,6 +595,15 @@ pub(crate) struct KeyState {
     /// Whether the client is online: offline, equality queries compute no
     /// tokens (protocol §4.5).
     pub(crate) online: bool,
+    /// Whether the host has told the client the link's state
+    /// ([`crate::E2eeClient::set_online`]) at least once, or noted that it
+    /// reports it from here ([`crate::E2eeClient::note_link_reported`], a
+    /// host whose first live link is not told): only then does
+    /// going offline end a wait for the authority, so only then do the
+    /// delivery pass's reads wait for it (see `Shared::authority_reads`).
+    /// A host that never says keeps them answering from the replica once
+    /// the link is gone.
+    pub(crate) link_reported: bool,
     /// Spaces whose creation by this device was refused while the client
     /// runs (protocol §3.2).
     pub(crate) creation_refused: BTreeSet<SpaceAddress>,
@@ -977,6 +997,11 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
+    /// Tests: held-key documents are saved as clients before attestation
+    /// at save time stored them, without their verification
+    /// authenticator.
+    #[cfg(any(test, feature = "testing"))]
+    pub saves_unattested: bool,
     /// Tests: a delivery pass waits after its last read, before it settles
     /// the queue, while this is set.
     #[cfg(any(test, feature = "testing"))]
@@ -1058,6 +1083,12 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: rewrites what the server shows of space roots and successors.
+    #[cfg(any(test, feature = "testing"))]
+    pub server_view: Option<std::rc::Rc<ServerView>>,
+    /// Tests: how chains were read.
+    #[cfg(any(test, feature = "testing"))]
+    pub chain_read_counts: ChainReadCounts,
     /// Tests: how many of the next batches of a rotation's rest fail, after
     /// their read.
     #[cfg(any(test, feature = "testing"))]
@@ -1095,6 +1126,27 @@ impl WatchedMembers {
     pub(crate) fn accounts(&self) -> [&BTreeSet<String>; 3] {
         [&self.members, &self.holders, &self.waiting]
     }
+}
+
+/// Tests: rewrites the roots and successors a read returns.
+#[cfg(any(test, feature = "testing"))]
+pub type ServerView = dyn Fn(
+    &mut Vec<jazz_e2ee::protocol::Accepted<jazz_e2ee::protocol::records::space::SpaceRoot>>,
+    &mut Vec<jazz_e2ee::protocol::Accepted<jazz_e2ee::protocol::records::space::SpaceSuccessor>>,
+);
+
+/// Tests: how a runtime read space chains.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChainReadCounts {
+    /// Chains resumed from a verified prefix.
+    pub resumed: usize,
+    /// Chains replayed from every successor.
+    pub replayed: usize,
+    /// Successor rows read.
+    pub successor_rows: usize,
+    /// Held-chain records written.
+    pub records_written: usize,
 }
 
 /// The rest of a rotation this device made: the members it still delivers
@@ -1257,6 +1309,12 @@ pub(crate) struct Shared {
     /// ([`crate::waiting`]): the session's background pass yields to them
     /// as it does to the reads the runtime settles.
     pub(crate) waiting_reads: std::cell::Cell<usize>,
+    /// The serializable transactions whose ledger reads only the authority
+    /// answers (a delivery pass's batches): what such a read answers is a
+    /// claim about the authority's state, which the replica cannot make
+    /// once the link is gone. Going offline ends their wait instead (see
+    /// [`crate::E2eeClient::while_online`]).
+    pub(crate) authority_reads: RefCell<BTreeSet<jazz::tools::OpenTransactionId>>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1343,6 +1401,7 @@ impl Shared {
             device: Some(device).into(),
             keys: KeyState {
                 online: true,
+                link_reported: false,
                 ..KeyState::default()
             }
             .into(),
@@ -1356,6 +1415,7 @@ impl Shared {
             missing: Default::default(),
             settling: Default::default(),
             waiting_reads: Default::default(),
+            authority_reads: Default::default(),
             settle_backoff: Default::default(),
             offline_waiters: Default::default(),
             next_offline_waiter: Default::default(),

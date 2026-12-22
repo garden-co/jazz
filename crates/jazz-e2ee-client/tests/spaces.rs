@@ -1816,8 +1816,11 @@ fn rotation_batches_its_initial_account_history_queries() {
         .map(|query| query.runs)
         .sum();
     // Selection and acquisition read roots. The authority also checks
-    // the account-root read set when it commits the rotation.
-    assert_eq!(root_queries, 3);
+    // the account-root read set when it commits the rotation. Acquisition
+    // resumes from where Alice last read her own roots: the table gained
+    // the members' roots since, so the authority reads her result as of
+    // then once more, instead of shipping her roots again.
+    assert_eq!(root_queries, 4);
     assert_eq!(alice.client.take_public_account_reads(), 9 + 1);
 }
 
@@ -4277,6 +4280,403 @@ fn an_offline_write_after_an_observed_removal_uses_the_current_key() {
         pump(&server, &alice.db);
         assert_eq!(count(&server, "__e2ee_space_successors"), 1);
         assert_ne!(note_epoch(&server, &online), root);
+    });
+}
+
+/// Contract: a write granted the key it holds without an acquisition, as
+/// when the rotation its space needs fails first, notices that another
+/// runtime wiped the store before the grant: it fails closed, drops the
+/// device's secrets, seals nothing and recreates nothing.
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// another runtime of alice's device: wipe
+/// alice writes; the rotation is cut off ──► Closed, no note sealed
+/// ```
+#[test]
+fn a_write_granted_the_held_key_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        alice.client.expire_next_rotation_for_test();
+        let written = write_note(&server, &alice, space, "after the wipe");
+        assert!(matches!(written, Err(ClientError::Closed)), "{written:?}");
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(matches!(alice.client.device(), Err(ClientError::Closed)));
+        assert!(store.scopes().is_empty(), "recreated");
+    });
+}
+
+/// Contract: a write whose check of the space finds the version current,
+/// with no rotation pending, is granted the key the device holds without
+/// an acquisition, and notices that another runtime wiped the store
+/// before the grant: it fails closed, drops the device's secrets, seals
+/// nothing and recreates nothing. The space is watched, so the check
+/// confirms the version it cached instead of reading the chain again.
+///
+/// ```text
+/// alice watches her space (version cached); bob is added as a member
+/// another runtime of alice's device: wipe
+/// alice writes; the check finds the version current ──► Closed, no note
+/// ```
+#[test]
+fn a_write_whose_check_finds_the_version_current_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        watch.use_space(&address);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        // A member change: the next write checks the space again.
+        add_member(&server, &alice, space, &bob.id());
+        assert!(!alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+        let checks = Rc::new(RefCell::new(0));
+        alice.client.on_report({
+            let checks = checks.clone();
+            move |report| {
+                if matches!(report, Report::RotationCheckFailed { .. }) {
+                    *checks.borrow_mut() += 1;
+                }
+            }
+        });
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        let written = write_note(&server, &alice, space, "after the wipe");
+        assert!(matches!(written, Err(ClientError::Closed)), "{written:?}");
+        assert_eq!(*checks.borrow(), 0, "the check ran and passed");
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert!(matches!(alice.client.device(), Err(ClientError::Closed)));
+        assert!(store.scopes().is_empty(), "recreated");
+    });
+}
+
+/// How a host write falls back to the current key when its preparation
+/// does not grant a retry.
+#[derive(Debug, Clone, Copy)]
+enum Fallback {
+    /// The preparation is still running at the write's deadline.
+    Deadline,
+    /// The host asks for the current key itself (`retryWithCurrentKey`).
+    HostEntry,
+}
+
+/// Alice observes bob's removal (rotation pending), another runtime of her
+/// device wipes the store, and her host write falls back to the current
+/// key by `fallback`: the write fails closed, her secrets are dropped,
+/// nothing is sealed and nothing is recreated.
+fn a_write_falling_back_to_the_current_key_notices_a_wipe(fallback: Fallback) {
+    within(move || {
+        use jazz_e2ee_client::host::bridge::JsStore;
+        use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
+
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+
+        let Device {
+            client, db, _link, ..
+        } = alice;
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        let deadline = web_time::Instant::now() + std::time::Duration::from_millis(50);
+        let parked = RefCell::new(Vec::new());
+        let answer = match fallback {
+            Fallback::Deadline => block_on(runtime.retry_write_with(
+                &address,
+                deadline,
+                false,
+                |preparation| parked.borrow_mut().push(preparation),
+            ))
+            .map(|retry| serde_json::json!(retry == WriteRetry::Last)),
+            Fallback::HostEntry => block_on(runtime.call(
+                "retryWithCurrentKey".to_owned(),
+                serde_json::json!({
+                    "scopeId": address.scope_id,
+                    "identifier": address.identifier,
+                    "failure": "write timed out",
+                }),
+            )),
+        };
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|error| error.starts_with("closed")),
+            "{fallback:?}: {answer:?}"
+        );
+        let written =
+            block_on(db.insert("notes", note(space, "after the wipe"), Default::default()));
+        assert!(written.is_err(), "{fallback:?}: sealed after the wipe");
+        pump(&server, &db);
+        assert_eq!(
+            count(&server, "notes"),
+            notes,
+            "{fallback:?}: nothing sealed"
+        );
+        assert!(
+            matches!(client.device(), Err(ClientError::Closed)),
+            "{fallback:?}"
+        );
+        assert!(store.scopes().is_empty(), "{fallback:?}: recreated");
+        runtime.stop();
+        drop(parked);
+    });
+}
+
+/// Contract: every path that grants a host's write retry the current key
+/// without an acquisition reads the device document first. Here the
+/// preparation is still running at the write's deadline.
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// another runtime of alice's device: wipe
+/// alice's write: preparation undecided at the deadline ──► closed, no note
+/// ```
+#[test]
+fn a_write_past_its_deadline_notices_a_wipe_before_the_current_key() {
+    a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::Deadline);
+}
+
+/// Contract: as above, when the host asks for the current key itself.
+///
+/// ```text
+/// alice's host: retryWithCurrentKey ──► closed, no note
+/// ```
+#[test]
+fn a_host_asking_for_the_current_key_notices_a_wipe() {
+    a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::HostEntry);
+}
+
+/// A memory store whose loads never answer while `hang` is set.
+#[derive(Clone, Default)]
+struct HangingLoadStore {
+    inner: MemoryStore,
+    hang: Rc<std::cell::Cell<bool>>,
+}
+
+impl PrivateStore for HangingLoadStore {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        if self.hang.get() {
+            return Box::pin(futures::future::pending());
+        }
+        self.inner.load(scope, doc)
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+/// Contract: a host write that falls back to the current key at its
+/// deadline is granted it when its read of the device document does not
+/// answer within that read's own bound, as without the read: the write is
+/// tried once more and sealed under the current key. (A store that answers
+/// that it was wiped fails the write closed: see
+/// `a_write_past_its_deadline_notices_a_wipe_before_the_current_key`.)
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// alice's write: preparation undecided at the deadline
+///   ──► the device document read hangs ──► after its bound, last retry
+///   ──► the note is sealed under the current key
+/// ```
+#[test]
+fn a_write_past_its_deadline_whose_device_read_hangs_uses_the_current_key() {
+    within(|| {
+        use jazz_e2ee_client::host::bridge::JsStore;
+        use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
+
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = HangingLoadStore::default();
+        let alice = device_on(&server, account(0xa1), Rc::new(store.clone()), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let Device {
+            client, db, _link, ..
+        } = alice;
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        store.hang.set(true);
+        let started = web_time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(50);
+        let parked = RefCell::new(Vec::new());
+        let answer = block_on(
+            runtime.retry_write_with(&address, deadline, false, |preparation| {
+                parked.borrow_mut().push(preparation)
+            }),
+        );
+        assert_eq!(answer, Ok(WriteRetry::Last));
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(2),
+            "the read had its bound"
+        );
+        store.hang.set(false);
+        let written = block_on(db.insert("notes", note(space, "unchecked"), Default::default()));
+        assert!(written.is_ok(), "the last retry is refused: {written:?}");
+        pump(&server, &db);
+        assert_eq!(
+            count(&server, "notes"),
+            notes + 1,
+            "sealed under the current key"
+        );
+        assert_eq!(
+            count(&server, "__e2ee_space_successors"),
+            0,
+            "no rotation before it"
+        );
+        assert!(client.device().is_ok(), "the runtime stays open");
+        runtime.stop();
+        drop(parked);
     });
 }
 
@@ -8514,7 +8914,8 @@ fn device_on(
 /// Contract: a restart after a removal does not lose its rotation. Alice
 /// removes Bob and her runtime restarts before any pass: the queued
 /// removal and any mark lived only in memory. Her first write's check of
-/// the space fails (her store fails once), which marks the space for
+/// the space fails (the server hides the space's root from that read),
+/// which marks the space for
 /// rotation all the same, and the write rotates first (protocol §3.5).
 ///
 /// ```text
@@ -8551,17 +8952,27 @@ fn after_a_restart_a_failed_check_still_rotates_before_the_write() {
         let alice = device_on(&server, account(0xa1), store.store(), 3);
         alice.activate(&server);
         let checks = Rc::new(RefCell::new(0));
+        // The check's read is shown the root twice, which fails it, until
+        // the check has failed. (A failing store no longer fails it: the
+        // check saves nothing when the held keys are unchanged.)
+        let hidden = Rc::new(std::cell::Cell::new(true));
+        alice.client.set_server_view_for_test(Some(Rc::new({
+            let hidden = hidden.clone();
+            move |roots: &mut Vec<_>, _: &mut Vec<_>| {
+                if hidden.get() {
+                    roots.extend(roots.clone());
+                }
+            }
+        })));
         alice.client.on_report({
             let checks = checks.clone();
-            let failing = store.failing.clone();
             move |report| {
                 if matches!(report, Report::RotationCheckFailed { .. }) {
                     *checks.borrow_mut() += 1;
-                    failing.set(false);
+                    hidden.set(false);
                 }
             }
         });
-        store.failing.set(true);
         let note = write_note(&server, &alice, space, "after").unwrap();
         pump(&server, &alice.db);
         assert_eq!(*checks.borrow(), 1, "the check failed once");
@@ -10206,5 +10617,195 @@ fn a_wait_that_timed_out_leaves_its_rows_and_a_later_wait_is_answered() {
         let later = members_delivered(&server, &db, &runtime, &rows);
         assert_eq!(statuses(&later), ["delivered"], "{later}");
         runtime.stop();
+    });
+}
+
+/// Which part of Alice's client hears of the cut first, in
+/// [`deliver_after_a_cut`].
+#[derive(Clone, Copy, Debug)]
+enum CutOrder {
+    /// The runtime is told offline (the store still linked, the server
+    /// silent), then the app calls `keysDeliver`.
+    RuntimeFirst,
+    /// The store drops its link while the runtime still counts as online,
+    /// then the app calls `keysDeliver`.
+    StoreFirst,
+    /// The app calls `keysDeliver` online and its pass waits for the silent
+    /// server; then the store drops its link, the runtime still online.
+    StoreFirstDuringTheCall,
+}
+
+/// How Alice's host told her runtime about the link before the cut, in
+/// [`deliver_after_a_cut`].
+#[derive(Clone, Copy, Debug)]
+enum HostStart {
+    /// Told online (`set_online(true)`), as the browser and Node hosts do.
+    ToldOnline,
+    /// Told nothing, the first live link only noted (`note_link_live`): a
+    /// Rust-client host, whose runtime takes the connection for up and is
+    /// told only when it goes down.
+    FirstLiveNoted,
+}
+
+/// Alice's owner-only space "plans", every delivery done, with her runtime
+/// online and idle, its host started as `start`; then the link is lost,
+/// heard of in `order`, and the app calls `keysDeliver`. Its answer, once
+/// the runtime and the store both know if it did not answer before.
+fn deliver_after_a_cut(start: HostStart, order: CutOrder) -> serde_json::Value {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let mut alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    pump(&server, &alice.db);
+    let link = alice._link.take().unwrap();
+    let client = Rc::new(alice.client);
+    let db = Rc::new(alice.db);
+    let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+        jazz_e2ee_client::host::runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+        Rc::clone(&db),
+    );
+    match start {
+        HostStart::ToldOnline => runtime.set_online(true),
+        HostStart::FirstLiveNoted => runtime.note_link_live(),
+    }
+    let mut idle = 0;
+    drive(&server, &[&db], async {
+        while idle <= 50 {
+            runtime.drive();
+            let state = runtime.state();
+            if state["status"] == "active" && state["stage"] == "idle" {
+                idle += 1;
+            }
+            futures::pending!();
+        }
+    });
+
+    // From here the server never runs again.
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut store_linked = true;
+    let mut runtime_online = true;
+    let mut call = match order {
+        CutOrder::RuntimeFirst => {
+            runtime.set_online(false);
+            runtime_online = false;
+            runtime.call("keysDeliver".to_owned(), serde_json::Value::Null)
+        }
+        CutOrder::StoreFirst => {
+            assert!(db.detach_connection(&link));
+            store_linked = false;
+            runtime.call("keysDeliver".to_owned(), serde_json::Value::Null)
+        }
+        CutOrder::StoreFirstDuringTheCall => {
+            let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+            for _ in 0..200 {
+                runtime.drive();
+                assert!(
+                    call.as_mut().poll(&mut context).is_pending(),
+                    "the pass needs the authority's read"
+                );
+                block_on(db.tick()).unwrap();
+            }
+            assert!(db.detach_connection(&link));
+            store_linked = false;
+            call
+        }
+    };
+    for _ in 0..200 {
+        runtime.drive();
+        if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+            runtime.stop();
+            return answer.unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    }
+    // Still waiting: the other side hears of the cut too, as it does soon
+    // after in an app.
+    if runtime_online {
+        runtime.set_online(false);
+    }
+    if store_linked {
+        assert!(db.detach_connection(&link));
+    }
+    runtime.drive();
+    let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+        panic!("the call still waits once both know: {}", runtime.state());
+    };
+    runtime.stop();
+    answer.unwrap()
+}
+
+/// Contract: an explicit delivery made offline over a space whose
+/// deliveries are all done answers the same whichever part of the client
+/// hears of the cut first: the store dropping its link (before the call,
+/// or while the call's pass waits for the server), or the runtime being
+/// told it is offline. In an app the two arrive by separate paths (in the
+/// browser, the worker relays its link), so either may come first. The
+/// answer is the offline failure: what the space lacks is the authority's
+/// to say, and the replica the store keeps offline may not show a member
+/// added on another device.
+///
+/// ```text
+/// alice: "plans", nothing lacking ── link lost ──► keysDeliver
+///   runtime told offline first              ──► { failed: 1, reason: "…offline" }
+///   store's link dropped first              ──► the same
+///   store's link dropped during the call    ──► the same
+/// ```
+#[test]
+fn an_offline_delivery_answers_the_same_whichever_side_hears_of_the_cut_first() {
+    within(|| {
+        for order in [
+            CutOrder::RuntimeFirst,
+            CutOrder::StoreFirst,
+            CutOrder::StoreFirstDuringTheCall,
+        ] {
+            let answer = deliver_after_a_cut(HostStart::ToldOnline, order);
+            assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
+            assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
+            let reason = answer["failures"][0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("this client is offline"),
+                "{order:?}: {reason}"
+            );
+        }
+    });
+}
+
+/// Contract: a host that never tells its runtime the link is up (a
+/// Rust-client host: the runtime takes the connection for up, the first
+/// live link is only noted) gets the same offline answer on the session's
+/// first drop, whichever side hears of it first: once noted, the delivery
+/// pass's reads wait for the server, and the host's offline notice ends
+/// them.
+///
+/// ```text
+/// alice: never told online, first live link noted ── link lost ──► keysDeliver
+///   runtime told offline first              ──► { failed: 1, reason: "…offline" }
+///   store's link dropped first              ──► the same
+///   store's link dropped during the call    ──► the same
+/// ```
+#[test]
+fn an_offline_delivery_on_the_first_drop_after_a_noted_live_link_fails_offline() {
+    within(|| {
+        for order in [
+            CutOrder::RuntimeFirst,
+            CutOrder::StoreFirst,
+            CutOrder::StoreFirstDuringTheCall,
+        ] {
+            let answer = deliver_after_a_cut(HostStart::FirstLiveNoted, order);
+            assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
+            assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
+            let reason = answer["failures"][0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("this client is offline"),
+                "{order:?}: {reason}"
+            );
+        }
     });
 }

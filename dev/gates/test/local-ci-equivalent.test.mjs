@@ -18,7 +18,10 @@ import {
   commandEnvironment,
   exactCiEnvironment,
   planFor,
+  runCommand,
   runPlan,
+  SHADOW_TALLY,
+  shadowChecks,
 } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -678,5 +681,39 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
   await assert.rejects(
     runPlan(lint, executeValidator),
     /unresolved question lacks a GitHub issue link/,
+  );
+});
+
+test("the workspace Rust tests check read workers against the store thread", () => {
+  const rust = planFor({ partition: "rust-workspace" }).find(
+    ({ label }) => label === "workspace Rust tests",
+  );
+  assert.ok(rust);
+  // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
+  assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS_SHADOW: "1",
+    JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+  });
+  assert.equal(rust.shadowTally, SHADOW_TALLY);
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  assert.equal(shadowChecks(tally), 0, "no tally yet");
+  fs.writeFileSync(tally, "3\n12\n");
+  assert.equal(shadowChecks(tally), 15);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+});
+
+test("a shadow-mode run that checked nothing fails the gate", async () => {
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  const writes = (count) => ({
+    label: "shadow run",
+    executable: "sh",
+    args: ["-c", count === null ? "true" : `echo ${count} >> "$JAZZ_READ_WORKERS_SHADOW_TALLY"`],
+    env: { JAZZ_READ_WORKERS_SHADOW_TALLY: tally },
+    shadowTally: tally,
+  });
+  await runCommand(writes(4), { PATH: process.env.PATH });
+  await assert.rejects(
+    runCommand(writes(null), { PATH: process.env.PATH }),
+    /checked no pooled answers/,
   );
 });

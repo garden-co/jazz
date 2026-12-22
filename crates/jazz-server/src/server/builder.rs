@@ -89,6 +89,8 @@ pub struct ServerBuilder {
     max_websocket_connections: usize,
     max_websocket_connections_per_user: usize,
     store_stack: Option<usize>,
+    read_workers: Option<crate::runtime::ReadWorkers>,
+    governed: bool,
     classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
     encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
@@ -110,6 +112,8 @@ impl ServerBuilder {
             max_websocket_connections_per_user:
                 crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS_PER_IDENTITY,
             store_stack: None,
+            read_workers: None,
+            governed: false,
             classical_keys: None,
             encryption_classical_keys: None,
         }
@@ -179,6 +183,38 @@ impl ServerBuilder {
     pub fn with_store_stack(mut self, bytes: usize) -> Self {
         self.store_stack = Some(bytes);
         self
+    }
+
+    /// Serve thin clients' one-shot queries on `workers` read workers beside
+    /// the store thread, so a slow query holds up neither writes nor other
+    /// sessions' reads (see [`crate::runtime::StorageConfig::with_read_workers`]).
+    /// Only a persistent store runs them. Defaults to `JAZZ_READ_WORKERS`,
+    /// else [`crate::runtime::ReadWorkers::Auto`].
+    pub fn with_read_workers(mut self, workers: crate::runtime::ReadWorkers) -> Self {
+        self.read_workers = Some(workers);
+        self
+    }
+
+    /// A server whose memory governor can shed its read workers
+    /// ([`crate::run_until`]'s): Auto runs as many as suit the machine.
+    /// Others run one on Auto (see
+    /// [`crate::runtime::ReadWorkers::count_without_governor`]).
+    #[cfg(feature = "native")]
+    pub(crate) fn with_memory_governor(mut self) -> Self {
+        self.governed = true;
+        self
+    }
+
+    /// Whether [`ServerBuilder::with_memory_governor`] was set.
+    #[cfg(test)]
+    pub(crate) fn is_governed(&self) -> bool {
+        self.governed
+    }
+
+    /// The read workers set with [`ServerBuilder::with_read_workers`].
+    #[cfg(test)]
+    pub(crate) fn read_workers_setting(&self) -> Option<crate::runtime::ReadWorkers> {
+        self.read_workers
     }
 
     /// Where a persistent store keeps settled large-value bytes. Defaults to
@@ -362,6 +398,7 @@ impl ServerBuilder {
             #[cfg(any(test, feature = "test"))]
             deploy_hooks: Default::default(),
             shutdown: crate::server::ShutdownController::new(self.shutdown_timeout),
+            warmup: Default::default(),
         });
 
         let app = routes::create_router(state.clone()).merge(profiling::admin_router(
@@ -470,6 +507,11 @@ impl ServerBuilder {
             Some(bytes) => base.with_store_stack(bytes),
             None => base,
         };
+        let base = match self.read_workers {
+            Some(workers) => base.with_read_workers(workers),
+            None => base,
+        };
+        let base = if self.governed { base.governed() } else { base };
         blobs.open_on(base, &owner, plan)
     }
 

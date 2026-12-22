@@ -548,6 +548,75 @@ describe("thin client", () => {
     });
   }, 60_000);
 
+  // A server that answers without FEATURE_TEXT_AFFIX_PREDICATES can't decode
+  // a starts/ends-with read: it is refused here, unsent; other reads go on.
+  it("refuses a starts/ends-with read when the server did not negotiate it", async () => {
+    const server = await startServer();
+    const current = await thinDb(server);
+    await current.insert(app.notes, { text: "Hello world", done: false }).wait({ tier: "global" });
+    expect(
+      (await current.all(app.notes.where({ text: { startsWith: "Hello" } }))).map(
+        (row) => row.text,
+      ),
+    ).toEqual(["Hello world"]);
+
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const older = await thinDb(server);
+    await older.insert(app.notes, { text: "Hi world", done: false }).wait({ tier: "global" });
+    await expect(older.all(app.notes.where({ text: { endsWith: "world" } }))).rejects.toThrow(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    expect(
+      (await older.all(app.notes.where({ text: { contains: "world" } }))).map((row) => row.text),
+    ).toEqual(["Hi world"]);
+    // A live query is refused the same way.
+    const errors: unknown[] = [];
+    const unsubscribe = older.subscribe(app.notes.where({ text: { startsWith: "Hi" } }), {
+      onUpdate: () => {},
+      onError: (error) => errors.push(error),
+    });
+    await expect.poll(() => errors.length, { timeout: 10_000 }).toBe(1);
+    expect(String(errors[0])).toContain(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    unsubscribe();
+  }, 60_000);
+
+  // An OR group in a hand-built query reaches the
+  // server, which ANDs it with the read policy: an alternative that holds
+  // for every row does not show another user's notes; `{ or: [] }` holds
+  // for none.
+  it("an OR group in a thin read cannot widen the read policy", async () => {
+    const server = await startServer();
+    const alice = await thinDb(server);
+    const bob = await thinDb(server);
+    await alice.insert(app.notes, { text: "alice secret", done: false }).wait({ tier: "global" });
+    await bob.insert(app.notes, { text: "bob note", done: false }).wait({ tier: "global" });
+    const withConditions = (conditions: unknown[]) => {
+      const query = app.notes.where({});
+      const built = JSON.parse(query._build());
+      built.conditions = conditions;
+      return Object.assign(Object.create(Object.getPrototypeOf(query)), query, {
+        _build: () => JSON.stringify(built),
+      }) as typeof query;
+    };
+    const texts = async (conditions: unknown[]) =>
+      (await bob.all(withConditions(conditions))).map((row) => row.text).sort();
+    expect(await texts([{ or: [[]] }])).toEqual(["bob note"]);
+    expect(
+      await texts([
+        {
+          or: [
+            [{ column: "text", op: "startsWith", value: "alice" }],
+            [{ column: "text", op: "endsWith", value: "" }],
+          ],
+        },
+      ]),
+    ).toEqual(["bob note"]);
+    expect(await texts([{ or: [] }])).toEqual([]);
+    expect(await texts([{ or: [[{ column: "text", op: "startsWith", value: "%" }]] }])).toEqual([]);
+  }, 60_000);
+
   // As for an encrypted refusal: once a transaction's branch-view edit is
   // refused, the transaction can only roll back, even if the caller caught
   // the throw, so nothing of it is applied.

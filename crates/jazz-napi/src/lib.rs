@@ -267,8 +267,8 @@ pub fn schema_hash(engine_schema_json: String) -> js::Result<String> {
 }
 
 /// Whether rows pass unchanged between two schemas in the engine's JSON form
-/// (`{ "tables": … }`), so a deployment connects them without a migration:
-/// the rule `migrations create` follows to decide whether to write one.
+/// (`{ "tables": … }`), so a deployment connects them without a migration.
+/// They may still be two versions: see `schemaNeedsNewVersion`.
 /// Indexes, history retention, merge strategies, column order and defaults
 /// of columns outside `branchBy` don't count; everything else does.
 #[napi(js_name = "schemasAreCompatible")]
@@ -278,6 +278,16 @@ pub fn schemas_are_compatible(left_json: String, right_json: String) -> js::Resu
         right_json.as_bytes(),
     )
     .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
+}
+
+/// Whether an app going between two schemas in the engine's JSON form
+/// (`{ "tables": … }`) needs a new schema version: the rule `generate`
+/// refuses an edit by and `migrations create` writes a migration by. Only
+/// single-column indexes don't count.
+#[napi(js_name = "schemaNeedsNewVersion")]
+pub fn schema_needs_new_version(from_json: String, to_json: String) -> js::Result<bool> {
+    jazz_codegen::bindings::needs_new_version_json(from_json.as_bytes(), to_json.as_bytes())
+        .map_err(codegen_error)
 }
 
 /// The newest version of the policies Jazz derives for its system tables
@@ -3492,6 +3502,17 @@ impl NapiDb {
     #[napi(js_name = "setRemoteLinkHint")]
     pub fn set_remote_link_hint(&self, state: String) -> js::Result<()> {
         block_on(self.binding()?.set_remote_link_hint(&state)).map_err(host_error)?;
+        settle_promises();
+        Ok(())
+    }
+
+    /// Tell the store that this host is connecting its server link, or no
+    /// longer is, for a host that reports no remote link hint (a backend).
+    /// Only local-first reads that wait for the server on first load wait
+    /// for the connection.
+    #[napi(js_name = "setUpstreamConnecting")]
+    pub fn set_upstream_connecting(&self, connecting: bool) -> js::Result<()> {
+        self.binding()?.set_upstream_connecting(connecting);
         settle_promises();
         Ok(())
     }

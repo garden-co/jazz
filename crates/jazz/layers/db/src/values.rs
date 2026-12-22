@@ -27,6 +27,13 @@ pub(crate) fn query_error(what: impl std::fmt::Display) -> Error {
 
 pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
     let error = error.into();
+    #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+    if let crate::storage::SqlError::Backend {
+        code: Some(code), ..
+    } = &error
+    {
+        crate::db::read_pool::note_refused_write(*code);
+    }
     // Only the large-value collation and functions interrupt a statement,
     // when a chunk it needs is not local (see `crate::large`).
     if matches!(error, crate::storage::SqlError::Backend { code: Some(code), .. } if code & 0xff == crate::storage::SQLITE_INTERRUPT)
@@ -963,6 +970,8 @@ pub struct Table {
     /// Whether this schema keeps only each row's latest version (SPEC 4
     /// §4.9). Only the owner's schema decides what a store prunes.
     pub(crate) latest_only: bool,
+    /// Routing column in this view's names. Roots route by immutable row ID.
+    pub(crate) partition_key: Option<String>,
 }
 
 /// Provenance as read. Timestamps are Unix ms (u64, as in Jazz). Authors
@@ -1306,6 +1315,10 @@ impl Table {
     pub(crate) fn physical(&self) -> Table {
         let mut table = self.clone();
         table.name = table.stored.clone();
+        table.partition_key = self
+            .partition_key
+            .as_deref()
+            .map(|name| self.stored_name(name).to_owned());
         table.indexes = self
             .indexes
             .iter()
@@ -1464,6 +1477,12 @@ impl Schema {
                     branch_key_names: Vec::new(),
                     provenance: provenance_columns(),
                     stored_provenance: stored_provenance_columns(),
+                    partition_key: match &table.sharding {
+                        Some(jazz_model::schema::ShardingRule::Routed { column, .. }) => {
+                            Some(column.clone())
+                        }
+                        _ => None,
+                    },
                     latest_only: table.history == jazz_model::schema::HistoryRetention::Latest,
                 },
             );
@@ -1938,6 +1957,7 @@ impl Table {
             provenance: provenance_columns(),
             stored_provenance: stored_provenance_columns(),
             latest_only: false,
+            partition_key: None,
         }
     }
 

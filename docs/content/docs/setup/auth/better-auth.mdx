@@ -323,6 +323,15 @@ The adapter catches the most common mistakes: it throws when it starts if your s
 
 See the [Better Auth 1.7 upgrade guide](https://www.better-auth.com/docs/guides/1-7-upgrade-guide) for changes outside the adapter.
 
+#### How the adapter filters
+
+Jazz filters, sorts and pages every Better Auth query itself. A few filters behave differently from Better Auth's SQL adapters:
+
+- **`OR` clauses** mean what they do in the Kysely, Drizzle and Prisma adapters: every `AND` clause holds, and at least one `OR` clause does, wherever the clauses stand.
+- **`starts_with` and `ends_with`** compare bytes. They are case-sensitive, and `%`, `_` and `\` are ordinary characters. SQL `LIKE` treats them as wildcards, and on SQLite and MySQL ignores case.
+- **`ne`** also matches rows where the column is `null`. SQL's `<>` doesn't.
+- **Case-insensitive filters** (`mode: "insensitive"`) are refused with `UnsupportedBetterAuthQueryError`; check its `code`, `"unsupported_better_auth_query"`.
+
 | Plugin/Feature        | Compatibility |
 | --------------------- | :-----------: |
 | Email & Password auth |      ✅       |

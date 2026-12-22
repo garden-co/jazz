@@ -2892,6 +2892,7 @@ dependencies = [
  "jazz-e2ee",
  "jazz-otel",
  "jsonwebtoken",
+ "libc",
  "opentelemetry 0.31.0",
  "postcard",
  "reqwest 0.13.5",

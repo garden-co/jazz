@@ -166,6 +166,26 @@
             ]
           }
         },
+        "sharding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": { "kind": { "const": "root" } }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "column", "root"],
+              "properties": {
+                "kind": { "const": "routed" },
+                "column": { "type": "string" },
+                "root": { "type": "string" }
+              }
+            }
+          ]
+        },
         "branchBy": {
           "type": "array",
           "items": {

@@ -185,6 +185,65 @@ process.on("SIGTERM", () => {
 });
 ```
 
+### Read workers
+
+A server with a `sqlite()` store answers [thin clients](/docs/setup/web-client/thin-client)'
+one-shot queries on a few read threads beside its store thread, so a slow query doesn't hold up
+writes or other users' reads. Each read thread opens the store file read-only and answers from the
+latest committed state. By default, the standalone `jazz-tools` server (and the native core's
+`serveCore`, which `vercel()` runs) starts one per CPU core, at least 2 and at most 4. With a single
+read thread, one slow query would hold up the reads queued behind it: on one vCPU, with eight users
+doing point reads while another scans a large table, one read thread served 15 reads/s (p50 516 ms),
+and two served 8,736 reads/s (p50 0.45 ms). Without read threads it was 9 reads/s (p50 624 ms).
+
+Each open read thread holds its own copy of the schema and caches: from about 0.3 MiB for an app
+with a few tables to about 70 MiB for one with 150 tables of 17 columns. A read thread closes its
+connection after a minute with nothing to read, and opens it again for its next read. The
+standalone `jazz-tools` server (and the native core's `serveCore`) also watches its memory limit
+(`--memory-limit-bytes` or `memoryLimitBytes`, else the container's): under pressure it closes read threads first, down to one and then none, before it
+shrinks its storage cache, and brings them back once memory has stayed below the limit for a while.
+With no limit set and none from its container, it has nothing to keep under and closes none: set
+`--memory-limit-bytes`, or cap the read threads as below.
+A backend that runs Jazz in its own process (with `createJazz`, the `jazz-tools` dev server, or a
+Rust app built on `ServerBuilder`) doesn't do this yet, so there `auto` runs a single read thread;
+set a count to run more.
+
+To cap what they cost, give the store a `readWorkers` option: a count (`1` keeps a single read
+thread), `"off"` (or `0`) to answer every read on the store thread, or `"auto"`:
+
+```ts
+sqlite({ path: "./data/jazz", blobs: files(), readWorkers: 2 });
+vercel({ blobs: "sqlite", namespace, region: "iad1", readWorkers: 2 }); // the deployed core, and the local store in dev
+```
+
+Without the option, the `JAZZ_READ_WORKERS` environment variable takes the same values, and an
+option you set wins over it. The `jazz-tools` server also takes `--read-workers`, and the native
+core's `serveCore` and `JazzCore.open` options take `readWorkers`. The options and the
+`jazz-tools` server refuse a value they don't recognize; a backend that only reads
+`JAZZ_READ_WORKERS` turns them off instead, with a warning in the log. A changed `readWorkers`
+needs a restart: a store open in the process keeps its read threads, and a `vercel()` core takes
+the new value when it next starts.
+
+If the read threads can't start or can't open the store, reads run on the store thread instead. The
+server logs why and stays up. `/health` shows the read threads under `readWorkers`: how many run,
+how many hold a connection (`open`) and may (`allowed`), the memory each one's SQLite connection
+holds (`cacheBytes`), reads run on the store thread while none was allowed (`shedReads`), and,
+while they can't serve, why (`fault`, with `fallbacks` counting the reads that fell back):
+
+```json
+{
+  "status": "healthy",
+  "readWorkers": {
+    "workers": 4,
+    "fallbacks": 0,
+    "open": 1,
+    "allowed": 4,
+    "cacheBytes": [2654208, 0, 0, 0],
+    "shedReads": 0
+  }
+}
+```
+
 ### Proxies, paths and origins
 
 These `createJazz` options cover a backend behind a proxy or on a non-default path:

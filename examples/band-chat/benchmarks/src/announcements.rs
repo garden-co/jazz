@@ -16,7 +16,7 @@ use std::time::Instant;
 use jazz::account_registry::AccountId;
 use jazz::db::{
     Db, DbConfig, DbIdentity, InsertOptions, PreparedQuery, ReadOpts, ReadTier, SubscriptionEvent,
-    SubscriptionStream, WriteIdentity, block_on,
+    SubscriptionStream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{OrderDirection, Query, col, eq, lit};
@@ -237,7 +237,7 @@ impl AnnouncementsFixture {
                 message_cells(ANNOUNCEMENTS_ROOM, index, index as u64),
                 InsertOptions {
                     row_id: Some(message_row(index)),
-                    identity: WriteIdentity::Session(admin()),
+                    identity: self.db.session_as_bound(admin()),
                     ..Default::default()
                 },
             ))
@@ -263,7 +263,7 @@ impl AnnouncementsFixture {
             "messages",
             message_cells(ANNOUNCEMENTS_ROOM, usize::MAX, 0),
             InsertOptions {
-                identity: WriteIdentity::Session(member()),
+                identity: self.db.session_as_bound(member()),
                 ..Default::default()
             },
         ))

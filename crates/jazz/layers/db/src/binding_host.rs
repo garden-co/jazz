@@ -198,12 +198,24 @@ pub fn claims(author: AuthorSubject, claims: serde_json::Value) -> HostResult<Ce
 /// Resolves author bytes to the subject a write or read runs as.
 type AuthorOf<'a> = &'a dyn Fn(&[u8]) -> HostResult<AuthorSubject>;
 
-fn write_identity<O: HostObject>(options: &O, author: AuthorOf<'_>) -> HostResult<WriteIdentity> {
+/// Resolves author bytes to the session a write runs as, with its claims.
+type SessionOf<'a> = &'a dyn Fn(&[u8]) -> HostResult<WriteIdentity>;
+
+/// A session with no claims of its own: the options alone carry none.
+fn unclaimed_session(bytes: &[u8]) -> HostResult<WriteIdentity> {
+    Ok(WriteIdentity::session(author(bytes)?, BTreeMap::new()))
+}
+
+fn write_identity<O: HostObject>(
+    options: &O,
+    author: AuthorOf<'_>,
+    session: SessionOf<'_>,
+) -> HostResult<WriteIdentity> {
     match (options.get("author")?, options.get("attribution")?) {
         (Some(_), Some(_)) => {
             Err("write identity cannot contain both author and attribution".into())
         }
-        (Some(value), None) => Ok(WriteIdentity::Session(author(&O::bytes(&value)?)?)),
+        (Some(value), None) => session(&O::bytes(&value)?),
         (None, Some(value)) => Ok(WriteIdentity::Attribution(author(&O::bytes(&value)?)?)),
         (None, None) => Ok(WriteIdentity::Database),
     }
@@ -240,19 +252,20 @@ fn branch_view_target<O: HostObject>(options: &O) -> HostResult<crate::db::Write
 
 /// `{ rowId?, author?, attribution?, branch?, updatedAtMs? }`.
 pub fn insert_options<O: HostObject>(options: &O) -> HostResult<InsertOptions> {
-    insert_options_as(options, &author)
+    insert_options_as(options, &author, &unclaimed_session)
 }
 
 fn insert_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<InsertOptions> {
     Ok(InsertOptions {
         row_id: options
             .get("rowId")?
             .map(|row| row_uuid(&O::bytes(&row)?))
             .transpose()?,
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: exact_target(options)?,
         updated_at_ms: write_timestamp(options)?,
         add_creator_as_member: options
@@ -268,15 +281,16 @@ fn insert_options_as<O: HostObject>(
 
 /// `{ author?, attribution?, head?, base?, updatedAtMs? }`.
 pub fn update_options<O: HostObject>(options: &O) -> HostResult<UpdateOptions> {
-    update_options_as(options, &author)
+    update_options_as(options, &author, &unclaimed_session)
 }
 
 fn update_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<UpdateOptions> {
     Ok(UpdateOptions {
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: branch_view_target(options)?,
         updated_at_ms: write_timestamp(options)?,
     })
@@ -302,12 +316,13 @@ fn large_value_update_options<O: HostObject>(options: &O) -> HostResult<UpdateOp
 /// As [`update_options`]; the removed `branch` field is rejected even when
 /// `undefined`, so untyped callers cannot write to the root by accident.
 pub fn upsert_options<O: HostObject>(options: &O) -> HostResult<UpsertOptions> {
-    upsert_options_as(options, &author)
+    upsert_options_as(options, &author, &unclaimed_session)
 }
 
 fn upsert_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<UpsertOptions> {
     if options.has("branch")? {
         return Err(
@@ -316,7 +331,7 @@ fn upsert_options_as<O: HostObject>(
         );
     }
     Ok(UpsertOptions {
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: branch_view_target(options)?,
         updated_at_ms: write_timestamp(options)?,
     })
@@ -324,14 +339,15 @@ fn upsert_options_as<O: HostObject>(
 
 /// As [`update_options`].
 pub fn delete_options<O: HostObject>(options: &O) -> HostResult<DeleteOptions> {
-    delete_options_as(options, &author)
+    delete_options_as(options, &author, &unclaimed_session)
 }
 
 fn delete_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<DeleteOptions> {
-    let options = update_options_as(options, author)?;
+    let options = update_options_as(options, author, session)?;
     Ok(DeleteOptions {
         identity: options.identity,
         target: options.target,
@@ -341,15 +357,16 @@ fn delete_options_as<O: HostObject>(
 
 /// As [`insert_options`] without a row id.
 pub fn restore_options<O: HostObject>(options: &O) -> HostResult<RestoreOptions> {
-    restore_options_as(options, &author)
+    restore_options_as(options, &author, &unclaimed_session)
 }
 
 fn restore_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<RestoreOptions> {
     Ok(RestoreOptions {
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: exact_target(options)?,
         updated_at_ms: write_timestamp(options)?,
     })
@@ -1433,6 +1450,12 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
 
     /// The subject `bytes` (canonical author JSON) names: an ordinary
     /// author, or a device account this backend admitted.
+    /// The session `bytes` names, with the claims bound to it now: a
+    /// binding serves one set of claims per account.
+    fn session_of(&self, bytes: &[u8]) -> HostResult<WriteIdentity> {
+        Ok(self.db.session_as_bound(self.author_of(bytes)?))
+    }
+
     fn author_of(&self, bytes: &[u8]) -> HostResult<AuthorSubject> {
         match author(bytes) {
             Ok(author) => Ok(author),
@@ -1559,7 +1582,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         options: &O,
     ) -> HostResult<Write> {
         let cells = decode_cells(cells)?;
-        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.insert(table, cells, options)))
     }
@@ -1574,7 +1599,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<Write> {
         let row = row_uuid(row)?;
         let patch = decode_cells(patch)?;
-        let mut options = update_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = update_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.update(table, row, patch, options)))
     }
@@ -1631,7 +1658,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<Write> {
         // The removed `branch` option is refused before any payload is read,
         // so a malformed row cannot mask it.
-        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         let row = row_uuid(row)?;
         let cells = decode_cells(cells)?;
         options.identity = self.checked(options.identity)?;
@@ -1641,7 +1670,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     /// Delete `row`.
     pub fn delete<O: HostObject>(&self, table: &str, row: &[u8], options: &O) -> HostResult<Write> {
         let row = row_uuid(row)?;
-        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.delete(table, row, options)))
     }
@@ -1656,7 +1687,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<Write> {
         let row = row_uuid(row)?;
         let cells = cells.map(decode_cells).transpose()?;
-        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.restore(table, row, cells, options)))
     }
@@ -1678,7 +1711,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             return Err("transaction identity cannot contain both author and attribution".into());
         }
         let identity = match (author, attribution) {
-            (Some(author), _) => WriteIdentity::Session(self.author_of(author)?),
+            (Some(author), _) => self.db.session_as_bound(self.author_of(author)?),
             (_, Some(attribution)) => {
                 self.checked(WriteIdentity::Attribution(self.author_of(attribution)?))?
             }
@@ -1740,7 +1773,19 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let identity = self.checked(identity)?;
         match self.bound.borrow().get(&id) {
             None => Ok(identity),
-            Some(bound) if identity == WriteIdentity::Database || identity == *bound => Ok(*bound),
+            // A session names its author; the transaction keeps the claims
+            // it was bound with.
+            Some(bound)
+                if identity == WriteIdentity::Database
+                    || identity == *bound
+                    || matches!(
+                        (&identity, bound),
+                        (WriteIdentity::Session(named, _), WriteIdentity::Session(held, _))
+                            if named == held
+                    ) =>
+            {
+                Ok(bound.clone())
+            }
             Some(_) => Err(HostError::Argument(
                 "a staged write's identity must match its open transaction's bound identity".into(),
             )),
@@ -1755,7 +1800,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         author: Option<&[u8]>,
     ) -> HostResult<Option<AuthorSubject>> {
         let bound = match self.bound.borrow().get(&id) {
-            Some(WriteIdentity::Session(bound)) => *bound,
+            Some(WriteIdentity::Session(bound, _)) => *bound,
             _ => return Ok(None),
         };
         match author.map(|bytes| self.author_of(bytes)).transpose()? {
@@ -1795,7 +1840,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<RowUuid> {
         let id = open_transaction(id)?;
         let cells = decode_cells(cells)?;
-        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let row = *options.row_id.get_or_insert_with(|| self.db.next_row_id());
         let staged = block_on(self.db.tx_ref(id).insert(table, cells, options));
@@ -1815,7 +1862,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let id = open_transaction(id)?;
         let row = row_uuid(row)?;
         let patch = decode_cells(patch)?;
-        let mut options = update_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = update_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let staged = block_on(self.db.tx_ref(id).update(table, row, patch, options));
         self.staged(id, staged)
@@ -1830,7 +1879,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         cells: &[u8],
         options: &O,
     ) -> HostResult<()> {
-        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         let id = open_transaction(id)?;
         options.identity = self.staged_identity(id, options.identity)?;
         let row = row_uuid(row)?;
@@ -1849,7 +1900,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<()> {
         let id = open_transaction(id)?;
         let row = row_uuid(row)?;
-        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let staged = block_on(self.db.tx_ref(id).delete(table, row, options));
         self.staged(id, staged)
@@ -1924,7 +1977,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let id = open_transaction(id)?;
         let row = row_uuid(row)?;
         let cells = cells.map(decode_cells).transpose()?;
-        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let staged = block_on(self.db.tx_ref(id).restore(table, row, cells, options));
         self.staged(id, staged)
@@ -2420,6 +2475,15 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         Ok(())
     }
 
+    /// Tell the store that the host is connecting its server link, or no
+    /// longer is ([`Db::set_upstream_connecting`]).
+    pub fn set_upstream_connecting(&self, connecting: bool) {
+        self.db.set_upstream_connecting(connecting);
+        self.hooks.progress.wake_all();
+        // A subscription's held opening is released by a tick.
+        self.hooks.schedule_tick();
+    }
+
     // ---- large values ----
 
     /// Configure upload ingress and unpublished-tree expiry.
@@ -2470,7 +2534,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     "streaming mutation identity cannot contain both author and attribution".into(),
                 );
             }
-            (Some(bytes), None) => WriteIdentity::Session(self.author_of(bytes)?),
+            (Some(bytes), None) => self.db.session_as_bound(self.author_of(bytes)?),
             (None, Some(bytes)) => {
                 self.require_trusted_backend()?;
                 WriteIdentity::Attribution(self.author_of(bytes)?)
