@@ -54,7 +54,7 @@ pub struct ServerResourceLimits {
     /// ([`crate::store_warmup`]).
     pub warm_store: bool,
     /// Read workers beside a persistent store's thread (`None`:
-    /// `JAZZ_READ_WORKERS`, else [`crate::runtime::ReadWorkers::Auto`]).
+    /// `JAZZ_READ_WORKERS`, else [`crate::runtime::ReadWorkers::Off`]).
     pub read_workers: Option<crate::runtime::ReadWorkers>,
 }
 
