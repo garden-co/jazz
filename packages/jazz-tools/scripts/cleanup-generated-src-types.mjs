@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const srcDir = join(packageRoot, "src");
-const svelteDistDir = join(packageRoot, "dist", "svelte");
 
 async function fileExists(path) {
   try {
@@ -52,7 +51,7 @@ async function cleanupGeneratedSourceTypes() {
   }
 }
 
-async function cleanupGeneratedSvelteTestOutput() {
+async function cleanupGeneratedSvelteTestOutput(svelteDistDir) {
   if (!(await fileExists(svelteDistDir))) {
     return;
   }
@@ -73,4 +72,6 @@ async function cleanupGeneratedSvelteTestOutput() {
 }
 
 await cleanupGeneratedSourceTypes();
-await cleanupGeneratedSvelteTestOutput();
+for (const dir of ["src", "types"]) {
+  await cleanupGeneratedSvelteTestOutput(join(packageRoot, "dist", dir));
+}

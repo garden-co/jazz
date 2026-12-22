@@ -29,7 +29,9 @@ function shippedSources(dir = srcRoot): string[] {
 }
 
 function distPath(path: string): string {
-  return `./dist/${relative(srcRoot, path).replace(/\.tsx?$/, ".js")}`;
+  // svelte-package emits src/svelte into dist/src.
+  const output = relative(srcRoot, path).replace(/^svelte[\\/]/, "src/");
+  return `./dist/${output.replace(/\.tsx?$/, ".js")}`;
 }
 
 /**

@@ -21,6 +21,7 @@
     "node_modules",
     "dist",
     "src/solid/**/*",
+    "src/svelte/index.ts",
     "src/**/*.svelte.test.ts",
     "src/svelte/test-helpers.svelte.ts",
     "tests/typed-app/frameworks/**/*"

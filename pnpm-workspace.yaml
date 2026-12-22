@@ -56,7 +56,7 @@ catalogs:
     "@vitejs/plugin-vue": 6.0.11
     next: 16.5.3
     svelte-check: 4.8.1
-    "@sveltejs/ts-content-mapper": 0.2.1
+    "@sveltejs/ts-content-mapper": 0.2.2
     typescript: 7.1.2
     vite: 8.3.8
     vite-plus: 1.7.0

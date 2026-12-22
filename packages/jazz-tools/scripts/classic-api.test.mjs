@@ -83,14 +83,11 @@ async function runFrameworkConsumer(source, { browser = false, controlledFactory
           // Race tests control only the existing client-factory dependency. The
           // public provider, renderer and scheduler still execute their real code.
           if (controlledFactory) {
-            build.onLoad(
-              { filter: /[\\/]dist[\\/](svelte|vue)[\\/]create-jazz-client\.js$/ },
-              () => ({
-                contents:
-                  "export const openJazzClient = (...args) => globalThis.__classicClientFactory(...args);",
-                loader: "js",
-              }),
-            );
+            build.onLoad({ filter: /[\\/]dist[\\/](src|vue)[\\/]create-jazz-client\.js$/ }, () => ({
+              contents:
+                "export const openJazzClient = (...args) => globalThis.__classicClientFactory(...args);",
+              loader: "js",
+            }));
           }
           build.onLoad({ filter: /\.svelte(\.js)?$/ }, ({ path }) => ({
             contents: (path.endsWith(".svelte") ? compile : compileModule)(
