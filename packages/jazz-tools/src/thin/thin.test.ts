@@ -569,6 +569,52 @@ describe("thin client", () => {
     expect(
       (await older.all(app.notes.where({ text: { contains: "world" } }))).map((row) => row.text),
     ).toEqual(["Hi world"]);
+    // A live query is refused the same way.
+    const errors: unknown[] = [];
+    const unsubscribe = older.subscribe(app.notes.where({ text: { startsWith: "Hi" } }), {
+      onUpdate: () => {},
+      onError: (error) => errors.push(error),
+    });
+    await expect.poll(() => errors.length, { timeout: 10_000 }).toBe(1);
+    expect(String(errors[0])).toContain(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    unsubscribe();
+  }, 60_000);
+
+  // An OR group in a hand-built query reaches the
+  // server, which ANDs it with the read policy: an alternative that holds
+  // for every row does not show another user's notes; `{ or: [] }` holds
+  // for none.
+  it("an OR group in a thin read cannot widen the read policy", async () => {
+    const server = await startServer();
+    const alice = await thinDb(server);
+    const bob = await thinDb(server);
+    await alice.insert(app.notes, { text: "alice secret", done: false }).wait({ tier: "global" });
+    await bob.insert(app.notes, { text: "bob note", done: false }).wait({ tier: "global" });
+    const withConditions = (conditions: unknown[]) => {
+      const query = app.notes.where({});
+      const built = JSON.parse(query._build());
+      built.conditions = conditions;
+      return Object.assign(Object.create(Object.getPrototypeOf(query)), query, {
+        _build: () => JSON.stringify(built),
+      }) as typeof query;
+    };
+    const texts = async (conditions: unknown[]) =>
+      (await bob.all(withConditions(conditions))).map((row) => row.text).sort();
+    expect(await texts([{ or: [[]] }])).toEqual(["bob note"]);
+    expect(
+      await texts([
+        {
+          or: [
+            [{ column: "text", op: "startsWith", value: "alice" }],
+            [{ column: "text", op: "endsWith", value: "" }],
+          ],
+        },
+      ]),
+    ).toEqual(["bob note"]);
+    expect(await texts([{ or: [] }])).toEqual([]);
+    expect(await texts([{ or: [[{ column: "text", op: "startsWith", value: "%" }]] }])).toEqual([]);
   }, 60_000);
 
   // As for an encrypted refusal: once a transaction's branch-view edit is

@@ -721,6 +721,109 @@ describe("jazzAdapter", () => {
       expect(either.map((row) => row.name)).toEqual(["ann-5x", "joann-4"]);
     });
 
+    it("starts_with/ends_with take LIKE wildcards and backslashes literally", async () => {
+      for (const name of ["%admin", "_x", "a_b", "back\\slash", "plain"]) {
+        await adapter.create<any>({
+          model: "user",
+          data: {
+            name,
+            email: `${name.length}-${Math.random()}@wild.example`,
+            emailVerified: false,
+            image: null,
+          },
+        });
+      }
+      const names = async (operator: "starts_with" | "ends_with", value: string) =>
+        (
+          await adapter.findMany<any>({
+            model: "user",
+            where: [{ field: "name", operator, value, connector: "AND" }],
+            sortBy: { field: "name", direction: "asc" },
+          })
+        ).map((row) => row.name);
+      expect(await names("starts_with", "%")).toEqual(["%admin"]);
+      expect(await names("starts_with", "_")).toEqual(["_x"]);
+      expect(await names("ends_with", "_b")).toEqual(["a_b"]);
+      expect(await names("starts_with", "back\\")).toEqual(["back\\slash"]);
+      expect(await names("starts_with", "PLAIN")).toEqual([]);
+      // The empty needle matches every row (as LIKE '%' does for non-null text).
+      expect((await names("starts_with", "")).length).toBe(5);
+    });
+
+    it("OR clauses with ne and a NULL column, and OR-only deleteMany/updateMany", async () => {
+      const withImage = await adapter.create<any>({
+        model: "user",
+        data: { name: "or-img", email: "or-img@or.example", emailVerified: false, image: "x" },
+      });
+      const noImage = await adapter.create<any>({
+        model: "user",
+        data: { name: "or-null", email: "or-null@or.example", emailVerified: false, image: null },
+      });
+      // SQL adapters: image <> 'y' is NULL (false) for the NULL row. Jazz's
+      // ne is NULL-safe (IS NOT), so the NULL row matches too. Pinned as
+      // today's behaviour; diverges from Kysely/Drizzle/Prisma.
+      const ne = await adapter.findMany<any>({
+        model: "user",
+        where: [
+          { field: "email", operator: "ends_with", value: "@or.example", connector: "AND" },
+          { field: "image", operator: "ne", value: "y", connector: "OR" },
+          { field: "name", operator: "eq", value: "nobody", connector: "OR" },
+        ],
+        sortBy: { field: "name", direction: "asc" },
+      });
+      expect(ne.map((row) => row.id)).toEqual([withImage.id, noImage.id]);
+
+      // A single OR clause alone means that clause.
+      await expect(
+        adapter.count({
+          model: "user",
+          where: [{ field: "name", operator: "eq", value: "or-null", connector: "OR" }],
+        }),
+      ).resolves.toBe(1);
+
+      // updateMany with AND + OR only touches rows matching both parts.
+      await expect(
+        adapter.updateMany({
+          model: "user",
+          where: [
+            { field: "email", operator: "ends_with", value: "@or.example", connector: "AND" },
+            { field: "name", operator: "eq", value: "or-null", connector: "OR" },
+            { field: "name", operator: "eq", value: "absent", connector: "OR" },
+          ],
+          update: { emailVerified: true },
+        }),
+      ).resolves.toBe(1);
+      const after = await adapter.findMany<any>({
+        model: "user",
+        where: [{ field: "email", operator: "ends_with", value: "@or.example", connector: "AND" }],
+        sortBy: { field: "name", direction: "asc" },
+      });
+      expect(after.map((row) => [row.name, row.emailVerified])).toEqual([
+        ["or-img", false],
+        ["or-null", true],
+      ]);
+
+      // deleteMany: OR clauses that match nothing delete nothing, even with no AND clause.
+      await expect(
+        adapter.deleteMany({
+          model: "user",
+          where: [
+            { field: "name", operator: "eq", value: "absent-1", connector: "OR" },
+            { field: "name", operator: "eq", value: "absent-2", connector: "OR" },
+          ],
+        }),
+      ).resolves.toBe(0);
+      await expect(
+        adapter.count({
+          model: "user",
+          where: [
+            { field: "email", operator: "ends_with", value: "@or.example", connector: "AND" },
+          ],
+        }),
+      ).resolves.toBe(2);
+      void noImage;
+    });
+
     it("refuses where shapes the engine cannot answer with a typed error", async () => {
       await expect(
         adapter.findMany<any>({

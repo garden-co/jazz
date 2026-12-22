@@ -82,3 +82,78 @@ fn affix_conditions_and_or_groups_filter_rows() {
         );
     }
 }
+
+/// Empty and nested groups, LIKE wildcards,
+/// typing of affix values, and affixes off text columns.
+#[test]
+fn or_group_edges_and_affix_typing() {
+    let jazz = JazzHandle::open(client_config()).unwrap();
+    let show = parse(&jazz.insert("shows".into(), show(nil_uuid())).unwrap())["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (title, rank) in [("%off", 1.0), ("_x", 2.0), ("Rig", 3.0), ("Émile", 4.0)] {
+        jazz.insert("tasks".into(), task(&show, title, rank))
+            .unwrap();
+    }
+    let all = ["%off", "Rig", "_x", "Émile"];
+    // One empty alternative holds for every row.
+    assert_eq!(titles_where(&jazz, &show, json!([{ "or": [[]] }])), all);
+    // An empty alternative next to a narrow one still holds for every row.
+    assert_eq!(
+        titles_where(
+            &jazz,
+            &show,
+            json!([{ "or": [[], [{ "column": "title", "op": "eq", "value": "Rig" }]] }])
+        ),
+        all
+    );
+    // Nested groups.
+    assert_eq!(
+        titles_where(
+            &jazz,
+            &show,
+            json!([{ "or": [[{ "or": [
+                [{ "column": "title", "op": "startsWith", "value": "%" }],
+                [{ "column": "title", "op": "endsWith", "value": "x" }],
+            ] }]] }])
+        ),
+        ["%off", "_x"]
+    );
+    // LIKE wildcards are literal.
+    assert_eq!(
+        titles_where(
+            &jazz,
+            &show,
+            json!([{ "column": "title", "op": "startsWith", "value": "_" }])
+        ),
+        ["_x"]
+    );
+    // Byte-wise: "E" is not a prefix of "É".
+    assert!(
+        titles_where(
+            &jazz,
+            &show,
+            json!([{ "column": "title", "op": "startsWith", "value": "E" }])
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        titles_where(
+            &jazz,
+            &show,
+            json!([{ "column": "title", "op": "startsWith", "value": "É" }])
+        ),
+        ["Émile"]
+    );
+    // Typing: a number value, an array value and a non-text column are refused.
+    for bad in [
+        json!([{ "column": "title", "op": "startsWith", "value": 1 }]),
+        json!([{ "column": "title", "op": "endsWith", "value": ["a"] }]),
+        json!([{ "column": "rank", "op": "startsWith", "value": "1" }]),
+        json!([{ "or": [[{ "column": "rank", "op": "endsWith", "value": 1.0 }]] }]),
+    ] {
+        let query = json!({ "table": "tasks", "where": bad });
+        assert!(jazz.all(query.to_string()).is_err(), "accepted {query}");
+    }
+}

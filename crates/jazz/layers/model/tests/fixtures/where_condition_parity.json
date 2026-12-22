@@ -191,5 +191,74 @@
     "description": "a refused condition inside an or group refuses the group",
     "condition": { "or": [[{ "column": "title", "op": "like", "value": "a" }]] },
     "means": "refused"
+  },
+  {
+    "description": "an or group with one empty alternative holds for every row",
+    "condition": { "or": [[]] },
+    "means": { "or": [0] }
+  },
+  {
+    "description": "an or group nests inside an alternative",
+    "condition": {
+      "or": [
+        [
+          {
+            "or": [
+              [{ "column": "title", "op": "eq", "value": "a" }],
+              [{ "column": "title", "op": "eq", "value": "b" }]
+            ]
+          }
+        ],
+        [{ "column": "priority", "op": "gt", "value": 1 }]
+      ]
+    },
+    "means": { "or": [1, 1] }
+  },
+  {
+    "description": "an or group that is not a list is refused",
+    "condition": { "or": null },
+    "means": "refused"
+  },
+  {
+    "description": "an or group that is an object is refused",
+    "condition": { "or": { "0": [] } },
+    "means": "refused"
+  },
+  {
+    "description": "a non-object inside an or alternative is refused",
+    "condition": { "or": [["title"]] },
+    "means": "refused"
+  },
+  {
+    "description": "a condition without op inside an or alternative is refused",
+    "condition": { "or": [[{ "column": "title", "value": "a" }]] },
+    "means": "refused"
+  },
+  {
+    "description": "a malformed nested or group refuses the outer group",
+    "condition": { "or": [[{ "or": [[]], "column": "title" }]] },
+    "means": "refused"
+  },
+  {
+    "description": "startsWith the empty string is a prefix test",
+    "condition": { "column": "title", "op": "startsWith", "value": "" },
+    "means": { "startsWith": true }
+  },
+  {
+    "description": "startsWith a LIKE wildcard is a prefix test",
+    "condition": { "column": "title", "op": "startsWith", "value": "%" },
+    "means": { "startsWith": true }
+  },
+  {
+    "description": "startsWith a number decodes (typing is the lowering's job)",
+    "condition": { "column": "title", "op": "startsWith", "value": 1 },
+    "means": { "startsWith": true },
+    "tsToday": "refused"
+  },
+  {
+    "description": "endsWith an array value decodes (typing is the lowering's job)",
+    "condition": { "column": "title", "op": "endsWith", "value": ["a"] },
+    "means": { "endsWith": true },
+    "tsToday": "refused"
   }
 ]
