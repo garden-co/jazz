@@ -7,8 +7,8 @@
     "dev": "vite dev",
     "build": "jazz-tools generate && vite build",
     "start": "node server.js",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "typecheck": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "check": "svelte-kit sync && tsrs --runExternalCode --noEmit",
+    "typecheck": "pnpm run check",
     "test:e2e": "playwright test"
   },
   "dependencies": {
@@ -25,7 +25,6 @@
     "@sveltejs/ts-content-mapper": "catalog:default",
     "@sveltejs/vite-plugin-svelte": "catalog:default",
     "@types/node": "catalog:default",
-    "svelte-check": "catalog:default",
     "typescript": "catalog:default",
     "vite": "catalog:default"
   }
