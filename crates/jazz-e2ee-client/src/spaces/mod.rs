@@ -277,6 +277,7 @@ impl E2eeClient {
                 space_query(rows::SPACE_ROOTS, address)?,
             )
             .await?;
+        let roots_answered = !skipped.unanswered.get();
         self.server_view(&mut roots, &mut Vec::new());
         let mut members_query = space_query(rows::SPACE_MEMBERS, address)?;
         let rotating = matches!(
@@ -311,11 +312,17 @@ impl E2eeClient {
         };
         let early_ids: Vec<_> = early.into_iter().collect();
         let account_skipped = ReadTally::default();
+        // The full read of the successors, which the withheld check judges:
+        // apart from the reads that do not decide it.
+        let versions_skipped = ReadTally::default();
         let (successors, members, early_accounts) = futures::join!(
             async {
                 match &prefix {
                     Some(prefix) => self.read_suffix(db, tx, &skipped, address, prefix).await,
-                    None => Ok(Some(self.read_successors(db, tx, &skipped, address).await?)),
+                    None => Ok(Some(
+                        self.read_successors(db, tx, &versions_skipped, address)
+                            .await?,
+                    )),
                 }
             },
             self.read_rows(db, tx, &skipped, members_query),
@@ -399,7 +406,10 @@ impl E2eeClient {
             None => {
                 ledger.successors = match successors {
                     Some(successors) => successors,
-                    None => self.read_successors(db, tx, &skipped, address).await?,
+                    None => {
+                        self.read_successors(db, tx, &versions_skipped, address)
+                            .await?
+                    }
                 };
                 let mut named = BTreeSet::from([own.clone()]);
                 named.extend(
@@ -467,15 +477,18 @@ impl E2eeClient {
                     ReplayedSpaceChain::replay(&ledger, &directory)?
                 };
                 drop(directory);
-                // The replay stands on these reads: one the authority did
-                // not answer may leave out rows accepted by its cut, so the
-                // chain shows less and neither check applies (§3.3, "Forks").
-                let answered = !skipped.unanswered.get() && !account_skipped.unanswered.get();
-                if let Some(prefix) = &prefix
-                    && answered
-                {
-                    self.refuse_fork(address, prefix, chain.as_deref())?;
-                    refuse_withheld(prefix, &ledger, chain.as_deref())?;
+                if let Some(prefix) = &prefix {
+                    // Refused either way. Reported as a fork only when the
+                    // authority answered the reads that decide the chain:
+                    // without a row they leave out, another root or version
+                    // can seem to come first (§3.3, "Forks").
+                    let versions_answered = !versions_skipped.unanswered.get();
+                    let answered =
+                        roots_answered && versions_answered && !account_skipped.unanswered.get();
+                    self.refuse_fork(address, prefix, chain.as_deref(), answered)?;
+                    if versions_answered {
+                        refuse_withheld(prefix, &ledger, chain.as_deref())?;
+                    }
                 }
                 (ledger, named, accounts, chain)
             }
@@ -630,7 +643,7 @@ impl E2eeClient {
             acquisition,
             ledger,
             accounts,
-            skipped: skipped.rows.get(),
+            skipped: skipped.rows.get() + versions_skipped.rows.get(),
         })
     }
 
@@ -770,12 +783,16 @@ impl E2eeClient {
 
     /// Refuses a chain replayed in full that does not start with `prefix`
     /// (§3.3, "Forks"): another root, or another version at a depth both
-    /// have. A chain that stops sooner shows less, not another chain.
+    /// have. A chain that stops sooner shows less, not another chain. With
+    /// `answered` (the authority answered every read that decides the
+    /// chain) it is reported and fails as [`ClientError::ChainFork`], else
+    /// it fails as [`ClientError::ChainUnconfirmed`], unreported.
     fn refuse_fork(
         &self,
         address: &SpaceAddress,
         prefix: &VerifiedPrefix,
         chain: Option<&SpaceChain>,
+        answered: bool,
     ) -> Result<(), ClientError> {
         let Some(chain) = chain else {
             return Ok(());
@@ -799,6 +816,9 @@ impl E2eeClient {
         let Some((depth, held, shown)) = fork else {
             return Ok(());
         };
+        if !answered {
+            return Err(ClientError::ChainUnconfirmed);
+        }
         self.shared.event(
             format!(
                 "chain-fork:{}:{}:{depth}:{shown}",

@@ -2561,13 +2561,17 @@ answer: a read reported at an earlier cut than the recorded version's
 position only shows less, as without the check.
 A successor that the read shows but that is no longer valid (another
 stage, a mechanism this client lacks) still only shows less.
-Both checks need an authority-answered read: they apply only when the
-global authority answered every read the replay stands on (the roots, the
-successors, the members and the accounts they name), so that each shows
-every row accepted by its cut. A read that the device's replica answered,
-or a relay from what it holds, may leave some out: it shows less, so it is
-neither refused nor reported, and the device neither retries nor waits for
-another answer because of it.
+A chain with another root or version is refused however the read was
+answered; `chain-fork` is emitted only when the global authority answered
+every read that decides the chain (the roots, the successors and the
+accounts they name). Otherwise a row those reads leave out may explain the
+difference, so the device refuses the read as `stale-state` without an
+event: nothing of it is used, the held keys, the record and the verified
+account stay, and the next acquisition reads again. The check for a
+withheld successor applies only when the authority answered the read of the
+successors: another answer may leave rows out, so a successor missing from
+it only shows less. The device neither retries nor waits because a read was
+not answered by the authority.
 
 ### 3.4 Members and deliveries
 
@@ -4754,9 +4758,9 @@ Limits:
   can still withhold a later version, so that the device reports it as
   invalid until a read shows it; can switch the device to another valid
   root of the address, or another branch of a fork, except inside the
-  versions the device recorded (an acquisition reports and refuses a fork
-  there, §3.3, and refuses as `stale-state` a full replay at a cut past a
-  recorded version that leaves it out); and, where the device
+  versions the device recorded (an acquisition always refuses a fork there
+  and reports it as §3.3 says; it refuses as `stale-state` a full replay
+  at a cut past a recorded version that the authority's answer leaves out); and, where the device
   holds keys of two roots of one address, so choose which of them it
   writes under. Before its first read in a session, such a device reads
   the chain before it writes (§5.2), so it never writes under a root no
