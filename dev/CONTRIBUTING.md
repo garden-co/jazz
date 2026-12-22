@@ -96,7 +96,8 @@ in adapter setup.
 node dev/gates/local-ci-equivalent.mjs --ci-partition typescript
 # or one shard, as one test-ts matrix job runs it:
 node dev/gates/local-ci-equivalent.mjs --ci-partition typescript-browser-1
-pnpm --filter jazz-tools typecheck:react-native
+# Type-check the shared fixtures, including public API, React Native and Expo.
+pnpm --filter jazz-tools build:test
 ```
 
 The partition prepares and verifies sealed native artifacts before building
