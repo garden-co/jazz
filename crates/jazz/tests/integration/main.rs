@@ -156,6 +156,21 @@ mod late_enum_tags;
 #[path = "../latest_only_tables.rs"]
 mod latest_only_tables;
 #[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority.rs"]
+mod ledger_read_authority;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_client_removals.rs"]
+mod ledger_read_authority_client_removals;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_downgrades.rs"]
+mod ledger_read_authority_downgrades;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_relay.rs"]
+mod ledger_read_authority_relay;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_removals.rs"]
+mod ledger_read_authority_removals;
+#[cfg(feature = "e2ee-client")]
 #[path = "../ledger_read_own_writes_under_hold.rs"]
 mod ledger_read_own_writes_under_hold;
 #[path = "../link_identities.rs"]

@@ -302,6 +302,13 @@ export declare class NapiDb {
    */
   setRemoteLinkHint(state: string): void
   /**
+   * Tell the store that this host is connecting its server link, or no
+   * longer is, for a host that reports no remote link hint (a backend).
+   * Only local-first reads that wait for the server on first load wait
+   * for the connection.
+   */
+  setUpstreamConnecting(connecting: boolean): void
+  /**
    * A fresh upstream link machine for this runtime's server connection;
    * `seed` drives its retry jitter.
    */
@@ -849,9 +856,17 @@ export interface RestoreOptions {
 export declare function schemaHash(engineSchemaJson: string): string
 
 /**
+ * Whether an app going between two schemas in the engine's JSON form
+ * (`{ "tables": … }`) needs a new schema version: the rule `generate`
+ * refuses an edit by and `migrations create` writes a migration by. Only
+ * single-column indexes don't count.
+ */
+export declare function schemaNeedsNewVersion(fromJson: string, toJson: string): boolean
+
+/**
  * Whether rows pass unchanged between two schemas in the engine's JSON form
- * (`{ "tables": … }`), so a deployment connects them without a migration:
- * the rule `migrations create` follows to decide whether to write one.
+ * (`{ "tables": … }`), so a deployment connects them without a migration.
+ * They may still be two versions: see `schemaNeedsNewVersion`.
  * Indexes, history retention, merge strategies, column order and defaults
  * of columns outside `branchBy` don't count; everything else does.
  */

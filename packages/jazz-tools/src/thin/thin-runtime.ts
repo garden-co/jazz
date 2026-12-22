@@ -79,6 +79,7 @@ import {
   WebSocketCarrier,
   peerIdentityForWebSocketAuth,
   classifyWireLinkFailure,
+  FEATURE_TEXT_AFFIX_PREDICATES,
   isReauthenticateWireError,
   wireAuthFailureReason,
   type WebSocketConstructor,
@@ -514,7 +515,10 @@ export class ThinRuntime implements Runtime {
         this.authJson,
         this.author === undefined ? runtimeRandomBytes(16) : new TextEncoder().encode(this.author),
       ),
-      features: FEATURE_THIN_RESULTS | FEATURE_THIN_VIEW_PARTIAL_UPDATES,
+      // Offered so the server's answer says whether it decodes the text
+      // prefix/suffix predicates (`refuseUnservedAffix`).
+      features:
+        FEATURE_THIN_RESULTS | FEATURE_THIN_VIEW_PARTIAL_UPDATES | FEATURE_TEXT_AFFIX_PREDICATES,
       authJson: this.authJson,
       WebSocket: this.WebSocketImpl,
       onFrame: (frame) => this.receive(carrier, frame),
@@ -859,6 +863,20 @@ export class ThinRuntime implements Runtime {
     return refusal;
   }
 
+  /** Refuses, unsent, a read using a text prefix/suffix predicate when this
+   * connection's server answered without `FEATURE_TEXT_AFFIX_PREDICATES`:
+   * it could not decode it. Before the server's answer is known, the read
+   * goes out, and a server that can't decode it refuses that request alone. */
+  private refuseUnservedAffix(queryJson: string): void {
+    const features = this.carrier?.features;
+    if (features === undefined || (features & FEATURE_TEXT_AFFIX_PREDICATES) !== 0) return;
+    if (!queryUsesTextAffix(JSON.parse(queryJson))) return;
+    throw new ThinRemoteError(
+      "Query",
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+  }
+
   /** Whether this connection's server serves branch-view partial-value
    * updates (`FEATURE_THIN_VIEW_PARTIAL_UPDATES`). */
   private servesViewPartialUpdates(): boolean {
@@ -1005,6 +1023,7 @@ export class ThinRuntime implements Runtime {
     this.refuseOtherSession(sessionJson, "Query");
     assertSupportedReadOptions(tier, optionsJson);
     assertNoUnsupportedPermissionIntrospection(queryJson);
+    this.refuseUnservedAffix(queryJson);
     const coreQueryJson = addNestedOuterColumns(queryJson);
     const transaction = openTransactionIdFromOptions(optionsJson);
     if (transaction) this.openTransaction(transaction, "Query setup");
@@ -1042,6 +1061,7 @@ export class ThinRuntime implements Runtime {
     this.refuseOtherSession(sessionJson, "Subscription");
     assertSupportedReadOptions(tier, optionsJson);
     assertNoUnsupportedPermissionIntrospection(queryJson);
+    this.refuseUnservedAffix(queryJson);
     const subscribe = this.admit({
       type: "subscribe",
       queryJson,
@@ -2006,6 +2026,19 @@ function uuidv7(): Uint8Array {
 function transactionOf(op: ThinOp): OpenTransactionId | undefined {
   const transaction = (op as { transaction?: unknown }).transaction;
   return typeof transaction === "string" ? (transaction as OpenTransactionId) : undefined;
+}
+
+/** Whether runtime query JSON uses a `StartsWith`/`EndsWith` predicate
+ * anywhere outside a literal value. */
+function queryUsesTextAffix(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(queryUsesTextAffix);
+  if (typeof value !== "object" || value === null) return false;
+  return Object.entries(value).some(
+    ([key, child]) =>
+      key === "StartsWith" ||
+      key === "EndsWith" ||
+      (key !== "Literal" && queryUsesTextAffix(child)),
+  );
 }
 
 /** The local refusal of a request past what one takes. */

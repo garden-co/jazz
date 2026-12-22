@@ -279,9 +279,13 @@ columns (`merge: "text"`) take plain string writes.
 - **Query:** `{ "table", "where": [{ "column", "op", "value"? }], "orderBy":
   [{ "column", "direction" }], "limit", "offset", "cursor"? }`. The `where` entries are
   ANDed. Ops: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains` (string or
-  array column), `in`, `notIn`, `isNull` (`"value": false` means "is not
-  null"), `isNotNull`; `eq`/`ne` with `null` test for null. They mean what
-  TS's `where` means (`jazz::query::where_condition`). Columns also include
+  array column), `startsWith`, `endsWith` (string column; byte-wise and
+  case-sensitive; a server too old for them refuses the read), `in`,
+  `notIn`, `isNull` (`"value": false` means "is not null"), `isNotNull`;
+  `eq`/`ne` with `null` test for null. An entry may also be an OR group,
+  `{ "or": [[…], […]] }`: each alternative is a `where` list of its own, and
+  the group holds when any alternative does. They mean what TS's `where`
+  means (`jazz::query::where_condition`). Columns also include
   `id`, `$createdAt` and `$updatedAt`.
 - **Authors:** `$createdBy.account` and `$updatedBy.account` (and
   `$deletedBy.account` with `includeDeleted`) are the author's account id,

@@ -2516,6 +2516,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 mask_queries: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                parameter_cap: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                newer_version_checks: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 opening_mask_deferrals: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
@@ -2627,6 +2631,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 origins: RefCell::default(),
                 merge_fetches: RefCell::default(),
                 merge_answers: Cell::new(0),
+                removals: RefCell::default(),
+                removal_seq: Cell::new(0),
+                removal_source: Cell::new(None),
                 #[cfg(feature = "testing")]
                 unnameable_merge_images: Cell::new(false),
                 #[cfg(any(test, feature = "testing"))]
@@ -4448,9 +4455,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         };
         let gate = match (&remote, self.link_hint()) {
             (Some(signal), Some(hint)) => {
-                let deadline =
-                    sync::remote_deadline(&opts, non_durable, sync::may_wait(hint.get()));
-                let live = hint.get().hint == RemoteLinkHint::Live;
+                let deadline = sync::remote_deadline(
+                    &opts,
+                    non_durable,
+                    sync::first_load_may_wait(hint.get()),
+                );
+                let live = sync::is_live(hint.get());
                 if let Some(Some(at)) = deadline {
                     self.inner.wakes.wake_at(at);
                     self.inner.wakes.note_link(hint.get());
@@ -13035,6 +13045,14 @@ struct Store<
     /// How many times merge answers (inputs, merge rows, annotations)
     /// arrived from the upstream: what a waiting read watches for.
     merge_answers: Cell<u64>,
+    /// Removals from each stored table's current rows that wrote no newer
+    /// version (see [`sync::Removals`]), and the count of all of them so
+    /// far: a relay judges an upstream answer by them.
+    removals: RefCell<HashMap<String, sync::Removals>>,
+    removal_seq: Cell<u64>,
+    /// The upstream read whose answer's listing the removals now made
+    /// carry out, if any (see [`sync::Removals`]).
+    removal_source: Cell<Option<u64>>,
     /// Testing: no settled image matches a local unsettled version's cell
     /// ([`Db::unnameable_merge_images_for_test`]).
     #[cfg(feature = "testing")]
@@ -13313,6 +13331,14 @@ struct Store<
     /// `Db::mask_queries_for_test`).
     #[cfg(any(test, feature = "testing"))]
     mask_queries: Cell<usize>,
+    /// A cap on the bound-variable limit the newer-version check of
+    /// resumed snapshot reads sizes to (see `Db::cap_parameters_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    parameter_cap: Cell<Option<usize>>,
+    /// Bound-variable counts of the newer-version check's statements (see
+    /// `Db::newer_version_checks_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    newer_version_checks: RefCell<Vec<usize>>,
     /// Head rows a branch view's opening left to judge once their base
     /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -15711,9 +15737,12 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     ) -> Result<Vec<CurrentRow>, Error> {
         self.all_prepared_admitted(Ok(prepared), identity, opts, coverage, false)
             .await
-            .map(|(rows, _)| rows)
+            .map(|(rows, ..)| rows)
     }
 
+    /// The rows, the snapshot they were read at (in a serializable
+    /// transaction), and whether the global authority answered the read
+    /// (see [`Self::read_admitted`]).
     async fn all_prepared_admitted(
         &self,
         prepared: Result<&PreparedQuery, Error>,
@@ -15721,7 +15750,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         opts: &ReadOpts,
         coverage: Option<&dyn Fn() -> bool>,
         ledger: bool,
-    ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
+    ) -> Result<(Vec<CurrentRow>, Option<Pos>, bool), Error> {
         let source = &opts.read_view.source;
         if opts.as_of.is_some() {
             return Err(Error::new(
@@ -15994,6 +16023,10 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             .await
     }
 
+    /// Also says whether the global authority answered the read: every
+    /// fetch it made upstream was answered, and answered globally
+    /// (`Db::fetch`). A read that fell back to the replica, or asked
+    /// nothing upstream, was not.
     async fn read_admitted(
         &self,
         prepared: &PreparedQuery,
@@ -16002,7 +16035,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         coverage: Option<&dyn Fn() -> bool>,
         prefix: BatchPrefix,
         admission: &TransactionRead,
-    ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
+    ) -> Result<(Vec<CurrentRow>, Option<Pos>, bool), Error> {
         let tier = opts.tier;
         let include_deleted = opts.read_view.include_deleted;
         let source = &opts.read_view.source;
@@ -16081,6 +16114,8 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .require_complete(prepared, author, &read, None, namespace)
                 .await?;
         }
+        // What this store had removed when the answer arrived.
+        let mut mark = None;
         let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
@@ -16115,7 +16150,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             let hydrated = widened.as_ref().unwrap_or(prepared);
             self.db.remote_shape(&hydrated.query)?;
             self.db
-                .fetch(
+                .fetch_marked(
                     hydrated,
                     at,
                     include_deleted,
@@ -16130,6 +16165,10 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     source,
                 )
                 .await?
+                .map(|(answer, answered)| {
+                    mark = Some(answered);
+                    answer
+                })
         } else {
             None
         };
@@ -16140,7 +16179,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             if pinned {
                 snapshot
             } else {
-                answer.as_ref().map_or(snapshot, |(at, _)| *at)
+                answer.as_ref().map_or(snapshot, |(at, ..)| *at)
             }
         });
         let non_durable = self.db.inner.non_durable.get();
@@ -16167,7 +16206,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             self.db.remote_shape(&prepared.query)?;
             answer = self
                 .db
-                .fetch(
+                .fetch_marked(
                     prepared,
                     None,
                     include_deleted,
@@ -16177,8 +16216,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     tier == ReadTier::Remote,
                     source,
                 )
-                .await?;
+                .await?
+                .map(|(answer, answered)| {
+                    mark = Some(answered);
+                    answer
+                });
         }
+        let mut authority = answer.as_ref().is_some_and(|(.., global)| *global);
         // A frozen base resolves its snapshot only now: a cold foreground
         // learns the state it was captured at from the fetch above.
         let view = match view.take() {
@@ -16206,13 +16250,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     prefix,
                     snapshot,
                     &base,
-                    answer.as_ref().map(|(_, listed)| listed.as_slice()),
+                    answer.as_ref().map(|(_, listed, _)| listed.as_slice()),
                 )
                 .await?
             }
             None => Vec::new(),
         };
-        if let Some((at, listed)) = &mut answer {
+        if let Some((at, listed, _)) = &mut answer {
             for continuation in &continuations {
                 self.db.remote_shape(&continuation.query)?;
                 let more = self
@@ -16232,8 +16276,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                         source,
                     )
                     .await?;
-                if let Some((_, more)) = more {
-                    listed.extend(more);
+                match more {
+                    Some((_, more, global)) => {
+                        listed.extend(more);
+                        authority &= global;
+                    }
+                    // Its rows are the replica's.
+                    None => authority = false,
                 }
             }
         }
@@ -16283,8 +16332,32 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             .await?;
         // Only the rows the answer lists are the server's result
         // (INV-SYNC-48), for a read that admits them by other rows.
-        if let Some((at, listed)) = &answer {
+        if let Some((at, listed, _)) = &answer {
             sync::listed_only(&prepared.query, &mut rows, at.seq, listed);
+        }
+        // Read from this store, the rows are the answer's result only while
+        // the store has removed nothing the read depends on since the answer
+        // arrived (an eviction, a row hidden, versions dropped below a
+        // history floor), other than by the answer's own listing: a row it
+        // lists may be gone. A read at the answer's position (any
+        // serializable read) reads accepted versions as of it, which later
+        // ones leave as they were; one without a snapshot reads the store as
+        // it is now, which a version past the answer may have changed.
+        if authority && let (Some(mark), Some((at, ..))) = (mark, &answer) {
+            let inner = self.db.inner.without_overlay();
+            let spec = ReadSpec {
+                include_deleted,
+                view: through.view.clone(),
+                ..ReadSpec::default()
+            };
+            let tables = inner
+                .answer_dependencies(&prepared, identity, &spec)
+                .await?;
+            if inner.removed_since(&tables, mark)
+                || (snapshot.is_none() && inner.newer_than(&tables, at.seq).await?)
+            {
+                authority = false;
+            }
         }
         if let Some(snapshot) = snapshot {
             if admission.ledger
@@ -16326,7 +16399,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 )
                 .await?;
         }
-        Ok((rows, snapshot))
+        Ok((rows, snapshot, authority))
     }
 
     /// A point read is a one-row query, so it validates like any other read.

@@ -613,6 +613,8 @@ function predicateTouches(
       return isRecord(body) && Object.keys(body).length === 1 ? ref(body.column) : { table };
     case "Cmp":
     case "Contains":
+    case "StartsWith":
+    case "EndsWith":
       if (!isRecord(body) || !only(body, ["left", "op", "right"])) return { table };
       return ref(body.left) ?? operand(body.right);
     case "In": {
