@@ -1386,6 +1386,126 @@ fn a_foreground_reads_a_server_with_schema_history() {
     panic!("the server's row never reached the foreground");
 }
 
+/// `startsWith` and `endsWith` reach the server through the native relay when
+/// that server takes them, and are refused with a typed error when it does
+/// not say it does: a foreground never hangs on them, and never takes a
+/// refusal for an empty result. A server that takes them says so with
+/// `FEATURE_TEXT_AFFIX_PREDICATES`; an older one lacks the bit, and a host
+/// that has reported no features yet counts as lacking it. Other reads work
+/// on all three.
+///
+/// ```text
+/// alice's foreground ──startsWith("from")──► relay ──► server with the bit
+///                    ◄──"from the server"───
+/// alice's foreground ──startsWith("from")──► relay ──✗  server without it
+///                    ◄──refused (query)─────
+/// ```
+#[test]
+fn text_affix_predicates_are_served_or_refused_through_the_relay() {
+    use jazz::query::{col, ends_with, lit, starts_with};
+    use jazz::wire::{FEATURE_TEXT_AFFIX_PREDICATES, current_wire_features};
+
+    let read = |predicate| postcard::to_allocvec(&Query::from("todos").filter(predicate)).unwrap();
+    let starts = |prefix: &str| read(starts_with(col("title"), lit(prefix)));
+    let ends = |suffix: &str| read(ends_with(col("title"), lit(suffix)));
+    let current = current_wire_features();
+    for (server_is, features, served) in [
+        ("current", Some(current), true),
+        (
+            "older",
+            Some(current & !FEATURE_TEXT_AFFIX_PREDICATES),
+            false,
+        ),
+        ("unreported", None, false),
+    ] {
+        let (server, head) = server_with_history(&renamed_label_bundle());
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new();
+        let capability = fixture.admit_app(
+            &directory.path().join("alice.sqlite"),
+            "alice",
+            0x47,
+            &head,
+            Some(&renamed_label_bundle()),
+        );
+        let relay = fixture.open_relay(&capability);
+        let upstream =
+            block_on(server.accept_subscriber(Fixture::author(0x47), Default::default())).unwrap();
+        let alice = fixture.open(&capability);
+        fixture.carry(relay, &upstream);
+        if let Some(features) = features {
+            fixture.relay_command(RelayCommandRequest::SetRelayFeatures { relay, features });
+        }
+        let ask = |query: Vec<u8>| {
+            let mut response = fixture.execute(
+                alice,
+                ForegroundDbCommandRequest::All {
+                    query,
+                    options_json: r#"{"tier":"remote"}"#.into(),
+                    transaction: None,
+                },
+            );
+            // Bounded by time, not turns: the relay answers a read it refuses
+            // itself only at its next poll (`NATIVE_RELAY_POLL_INTERVAL`),
+            // however often it is pumped until then.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                let ForegroundDbCommandResponse::Pending { operation } = response else {
+                    return response;
+                };
+                fixture.carry(relay, &upstream);
+                fixture.tick(alice);
+                response = fixture.execute(alice, ForegroundDbCommandRequest::Poll { operation });
+            }
+            panic!("{server_is}: the read never ended");
+        };
+        let found = |query| match ask(query) {
+            ForegroundDbCommandResponse::Rows { rows } => titles(&rows)
+                .into_iter()
+                .map(|(_, title)| title)
+                .collect::<Vec<_>>(),
+            response => panic!("{server_is}: {response:?}"),
+        };
+
+        // Alice reads the row before any affix read, so her replica or the
+        // relay knows the server through the row's position. Positions never
+        // go back and nothing else is written, so every later read is as of
+        // a position that holds the row: what an affix read answers is the
+        // predicate's doing alone.
+        let mut rounds = 0;
+        while found(todos_query()) != ["from the server"] {
+            rounds += 1;
+            assert!(rounds < 200, "{server_is}: the row never arrived");
+        }
+
+        if served {
+            for query in [starts("from"), ends("server")] {
+                assert_eq!(found(query), ["from the server"], "{server_is}");
+            }
+            // The same words at the other end match nothing.
+            for query in [starts("server"), ends("from")] {
+                assert!(found(query).is_empty(), "{server_is}");
+            }
+        } else {
+            for query in [starts("from"), ends("server")] {
+                match ask(query) {
+                    ForegroundDbCommandResponse::CodedOperationError { code, reason, .. } => {
+                        assert_eq!(code, "query", "{server_is}: {reason}");
+                        assert!(
+                            reason.contains("starts/ends-with predicate"),
+                            "{server_is}: {reason}"
+                        );
+                    }
+                    response => panic!("{server_is}: {response:?}"),
+                }
+            }
+            // The refusal ends that read alone.
+            assert_eq!(found(todos_query()), ["from the server"], "{server_is}");
+        }
+        fixture.close(alice);
+    }
+}
+
 /// A scope's schema history is part of its configuration: admitting the
 /// same scope again with another history fails, as another schema does.
 #[test]
