@@ -262,8 +262,10 @@ describe("migrations create", () => {
 
       const again = await createAppMigration({ cwd: root, name: "edit" });
       expect(again.file).toMatch(/edit/);
-      expect(again.fromHash).toBe(created.fromHash);
-      expect(again.toHash).toBe(created.toHash);
+      // The same migration: the file name ends with the versions it connects.
+      const versions = (file: string | undefined) =>
+        /-[0-9a-f]{12}-[0-9a-f]{12}\.ts$/.exec(file!)![0];
+      expect(versions(again.file)).toBe(versions(created.file));
       await generateApp({ cwd: root });
       expect((await createAppMigration({ cwd: root, name: "edit" })).changed).toBe(false);
     });
