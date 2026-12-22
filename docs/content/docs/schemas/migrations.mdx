@@ -118,10 +118,10 @@ only adds, removes or changes them needs no migration: `generate` writes new bin
 `migrations create` anyway, it writes nothing and says "only single-column indexes changed: no
 migration needed; run `jazz-tools generate`".
 
-Composite indexes (`.compositeIndex([...])`), `.history("latest")`, a column's `.merge(...)` and
-the column order are part of the schema version, so `generate` asks for a migration. Run
-`migrations create` as usual: it writes an empty step, with nothing to decide, for example for a
-composite index:
+Composite indexes (`.compositeIndex([...])`), `.history("latest")`, a column's `.merge(...)`, its
+default and the column order are part of the schema version. When `generate` asks for a migration
+for one of them, run `migrations create` as usual: it writes an empty step, with nothing to decide,
+for example for a composite index:
 
 ```ts
 migrate: {

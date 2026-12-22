@@ -22,6 +22,7 @@ import { publishMigrationFiles } from "./migration-publication.js";
 /** The jazz-napi functions this module calls, on schemas in the engine's JSON form (`{ "tables": … }`). */
 async function jazzNapi(): Promise<{
   schemaHash(engineSchemaJson: string): string;
+  schemaNeedsNewVersion(fromJson: string, toJson: string): boolean;
   schemasAreCompatible(leftJson: string, rightJson: string): boolean;
   migrationDiff(fromJson: string, toJson: string): string;
   versionTables(engineSchemaJson: string): string;
@@ -1338,13 +1339,48 @@ function normalizeMigrationName(name: string): string {
   return normalized;
 }
 
+/** The versions `migrations/*.ts` name, by short hash: with the current one, those `generate` knows. */
+async function versionsWithMigrations(
+  migrationsDir: string,
+  loadModule: ModuleLoader,
+): Promise<ReadonlySet<string>> {
+  const versions = new Set<string>();
+  // A file with unresolved TODOs isn't loaded, but its name gives its versions.
+  for (const name of await listDir(migrationsDir))
+    for (const hash of MIGRATION_FILE.exec(name)?.slice(1) ?? []) versions.add(hash.toLowerCase());
+  for (const file of await loadMigrationFiles(migrationsDir, loadModule, true))
+    versions.add(file.fromHash).add(file.toHash);
+  return versions;
+}
+
 /**
- * Whether `to` needs a migration from `from`: Rust's `schemasAreCompatible`
- * (jazz-napi), the rule a deployment uses to connect versions without one.
+ * Whether `to` needs a migration from the version `from`, as `generate`
+ * decides it. Rust's `schemaNeedsNewVersion` is the rule both follow. A
+ * version whose rows pass unchanged needs no file when `generate` finds
+ * `from` in the app's history already: its loader connects the two.
  */
-async function requiresMigration(from: WasmSchema, to: WasmSchema): Promise<boolean> {
+async function requiresMigration(
+  from: SnapshotEntry,
+  to: { schema: WasmSchema },
+  known: () => Promise<ReadonlySet<string>>,
+): Promise<boolean> {
   const napi = await jazzNapi();
-  return !napi.schemasAreCompatible(
+  if (
+    !napi.schemaNeedsNewVersion(
+      JSON.stringify({ tables: from.schema }),
+      JSON.stringify({ tables: to.schema }),
+    )
+  )
+    return false;
+  return (
+    !(await rowsPassUnchanged(from.schema, to.schema)) ||
+    !(await known()).has(shortSchemaHash(from.hash))
+  );
+}
+
+/** Rust's `schemasAreCompatible`: the rule a deployment connects versions without a migration by. */
+async function rowsPassUnchanged(from: WasmSchema, to: WasmSchema): Promise<boolean> {
+  return (await jazzNapi()).schemasAreCompatible(
     JSON.stringify({ tables: from }),
     JSON.stringify({ tables: to }),
   );
@@ -1359,7 +1395,7 @@ export interface CreateMigrationResult {
   changed: boolean;
   /** The first snapshot of a project without one: nothing to diff against yet. */
   initial?: boolean;
-  /** Rows of the previous version read as the new one unchanged: only a snapshot was written. */
+  /** False when `generate` takes the new schema without a migration: only a snapshot was written. */
   migrationRequired?: boolean;
   fromHash?: string;
   toHash?: string;
@@ -1375,8 +1411,8 @@ export interface CreateMigrationResult {
 
 /**
  * `jazz-tools migrations create`: diff the current schema against the
- * latest snapshot and, when rows need a step, write the snapshot of the
- * current schema and a migration stub (.64's shape) to fill in.
+ * latest snapshot and, when `generate` needs a migration, write the snapshot
+ * of the current schema and a migration stub (.64's shape) to fill in.
  */
 export async function createMigration(options: {
   migrationsDir: string;
@@ -1427,6 +1463,20 @@ export async function createMigration(options: {
     options.currentTables,
     baseline ? await systemTablesVersionOf(baseline.schema) : 1,
   );
+  let knownVersions: Promise<ReadonlySet<string>> | undefined;
+  const known = () => (knownVersions ??= versionsWithMigrations(migrationsDir, options.loadModule));
+  // Up to beta.11, `migrations create` left only a snapshot for a change
+  // `generate` then refused (#6773). Migrate from the version before it.
+  const previous = timestamped.at(-2);
+  if (
+    previous &&
+    baseline?.hash === current.hash &&
+    !timestamped.slice(0, -1).some((entry) => entry.hash === current.hash) &&
+    !(await known()).has(shortSchemaHash(current.hash)) &&
+    (await rowsPassUnchanged(previous.schema, current.schema)) &&
+    (await requiresMigration(previous, current, known))
+  )
+    baseline = previous;
   const latestTimestamp = timestamped.at(-1)?.timestamp;
   let timestamp = createTimestamp(options.now);
   if (latestTimestamp && timestamp <= latestTimestamp)
@@ -1516,10 +1566,7 @@ export async function createMigration(options: {
       return note ? { changed: true, note } : { changed: false };
     }
   }
-  if (
-    !movingTables &&
-    !(await requiresMigration(authoredTables(baseline.schema), authoredTables(current.schema)))
-  ) {
+  if (!movingTables && !(await requiresMigration(baseline, current, known))) {
     const note = await policiesNote(await systemTablesVersionOf(current.schema));
     return {
       changed: true,
