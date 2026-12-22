@@ -1272,6 +1272,109 @@ fn a_one_shot_read_whose_claims_changed_opens_fresh() {
     assert_eq!(rows.len(), 20);
 }
 
+/// Every user `db` reads at a transaction's snapshot: the transaction's
+/// first read (users named "nobody") pins it, then every user is read
+/// there. The rows it returns.
+fn snapshot_read_users(server: &Db, db: &Db) -> Vec<RowUuid> {
+    use jazz::query::{col, eq, lit};
+    let open = jazz::tools::OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    let nobody = db
+        .prepare_query(
+            &Query::from("users").filter(eq(col("name"), lit(Value::String("nobody".into())))),
+        )
+        .unwrap();
+    drive(server, &[db], db.tx_ref(open).all_prepared(&nobody)).unwrap();
+    let every = db.prepare_query(&Query::from("users")).unwrap();
+    let rows = drive(server, &[db], db.tx_ref(open).all_prepared(&every)).unwrap();
+    db.abandon_transaction_handle(open).unwrap();
+    let mut rows: Vec<_> = rows.iter().map(|row| row.row_uuid()).collect();
+    rows.sort();
+    rows
+}
+
+/// Reconnects `db` as `author` with `claims`, pinned to `bundle`, then
+/// reads every user at a transaction's snapshot: the rows that read
+/// shipped, the rows it returned and the new upstream.
+fn reconnect_and_snapshot_read(
+    server: &Db,
+    db: &Db,
+    author: AuthorSubject,
+    claims: Option<BTreeMap<String, Value>>,
+    bundle: BundleId,
+    upstream: &jazz::db::Upstream,
+) -> (usize, Vec<RowUuid>, jazz::db::Upstream) {
+    assert!(db.detach_connection(upstream));
+    let (client_side, server_side, shipped) = counting_pipe();
+    let upstream = block_on(db.connect_upstream(client_side));
+    server
+        .accept_pinned_subscriber(server_side, author, claims, Some(bundle))
+        .unwrap();
+    pump(server, &[db]);
+    let before = shipped.get();
+    let rows = snapshot_read_users(server, db);
+    (shipped.get() - before, rows, upstream)
+}
+
+/// A read at a transaction's snapshot resumes only in the read context it
+/// last settled in, as any other read does: the same identity, claims
+/// and bundle resume; other claims, another bundle naming other claims,
+/// or another identity open fresh.
+///
+/// ```text
+/// alice {a: 1} pinned to B1 reads 20 users at a snapshot
+/// ──► reconnects {a: 1} pinned to B1: 0 ship (resumes)
+/// ──► reconnects {a: 2} pinned to B1: 20 ship (fresh)
+/// ──► reconnects {a: 3} pinned to B2 (same permissions, new schema): 20 ship (fresh)
+/// ──► reconnects {a: 3} pinned to B1: resumes across bundles, 0 ship
+/// ──► the same replica reconnects as bob {a: 3} pinned to B1: 20 ship (fresh)
+/// ```
+#[test]
+fn a_snapshot_read_resumes_only_in_the_read_context_it_settled_in() {
+    let (server, open, _) = server_with_users(20);
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let bob = AuthorSubject::for_test_bytes([0x66; 16]);
+    let db = client(1, alice);
+    let (client_side, server_side, shipped) = counting_pipe();
+    let upstream = block_on(db.connect_upstream(client_side));
+    server
+        .accept_pinned_subscriber(server_side, alice, claim_a(1), Some(open))
+        .unwrap();
+    pump(&server, &[&db]);
+    assert_eq!(snapshot_read_users(&server, &db).len(), 20);
+    assert_eq!(shipped.get(), 20, "the first read ships every row");
+
+    let (shipped, rows, upstream) =
+        reconnect_and_snapshot_read(&server, &db, alice, claim_a(1), open, &upstream);
+    assert_eq!(shipped, 0, "the same context resumes: nothing ships again");
+    assert_eq!(rows.len(), 20);
+
+    let (shipped, rows, upstream) =
+        reconnect_and_snapshot_read(&server, &db, alice, claim_a(2), open, &upstream);
+    assert_eq!(shipped, 20, "other claims under the same bundle open fresh");
+    assert_eq!(rows.len(), 20);
+
+    block_on(
+        server.admit_schema_with_lenses(compile_schema(&users_and_notes(PolicyExpr::True)), &[]),
+    )
+    .unwrap();
+    let next = block_on(server.publish_bundle(&users_and_notes(PolicyExpr::True))).unwrap();
+    let (shipped, rows, upstream) =
+        reconnect_and_snapshot_read(&server, &db, alice, claim_a(3), next, &upstream);
+    assert_eq!(shipped, 20, "other claims under another bundle open fresh");
+    assert_eq!(rows.len(), 20);
+
+    let (shipped, rows, upstream) =
+        reconnect_and_snapshot_read(&server, &db, alice, claim_a(3), open, &upstream);
+    assert_eq!(shipped, 0, "the same claims resume across bundles");
+    assert_eq!(rows.len(), 20);
+
+    let (shipped, rows, _upstream) =
+        reconnect_and_snapshot_read(&server, &db, bob, claim_a(3), open, &upstream);
+    assert_eq!(shipped, 20, "another identity opens fresh");
+    assert_eq!(rows.len(), 20);
+}
+
 /// Under a bundle whose policy reads a claim, a one-shot read whose claim
 /// changed since it last read, re-pinned to another bundle with the same
 /// policy, returns exactly the rows the new claim reads, and the rows the

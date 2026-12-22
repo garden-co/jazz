@@ -670,7 +670,12 @@ fn only_core_inserts_a_mark() {
     // nobody else inserts one, not even the system through its API
     // (R20). Updates and deletes, refused for every writer, are covered
     // with real rows by the resolution tests.
-    let session = || WriteIdentity::Session(AuthorSubject::for_test_bytes([0xa1; 16]));
+    let session = || {
+        WriteIdentity::session(
+            AuthorSubject::for_test_bytes([0xa1; 16]),
+            Default::default(),
+        )
+    };
     for identity in [WriteIdentity::default(), session()] {
         let error = block_on(server.insert(
             MERGE_RESOLUTIONS,

@@ -90,6 +90,7 @@ fn schema_source(sealed: bool, branched: bool) -> Schema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: read_and_allow_all_writes(session_eq("team", &["claims", "team"])),
+            sharding: None,
             branch_by: if branched {
                 vec!["branch_id".into()]
             } else {
@@ -1291,7 +1292,7 @@ fn insert_resolution(core: &Db, mut cells: BTreeMap<String, Value>) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))
@@ -2095,7 +2096,7 @@ fn resolve_on_main(core: &Db, at: u64) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))

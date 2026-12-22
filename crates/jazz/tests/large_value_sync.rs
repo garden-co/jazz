@@ -1915,7 +1915,7 @@ fn a_backends_streamed_upload_for_a_session_reaches_the_server() {
             row(1),
             cells,
             "blob",
-            jazz::db::WriteIdentity::Session(user(5)),
+            jazz::db::WriteIdentity::session(user(5), Default::default()),
             None,
             None,
             None,

@@ -1,0 +1,618 @@
+//! Warms a core's store into the page cache right after it opens.
+//!
+//! A store on a network disk (a Vercel Drive, a cloud volume) starts with an
+//! empty page cache. SQLite then reads it one page at a time, each read
+//! paying the disk's latency (about 9 ms on a Drive: about 1 MB/s), so for
+//! minutes after a start queries crawl and time out. Reading the same file
+//! in large blocks from several readers at once runs at the disk's
+//! bandwidth instead, and fills the page cache in seconds.
+//!
+//! The warm-up runs beside the core: connections are served while it reads,
+//! and every page it has read is a page a query no longer waits for. It
+//! reads the WAL first, then the store from its start (where SQLite keeps
+//! its schema and the first pages of its tables and indexes), and stops at
+//! the smaller of the store's size and [`DEFAULT_SHARE_PERCENT`] of the
+//! core's memory, the share past which the memory warning
+//! ([`crate::memory_warning`]) fires, so the page cache it fills can't push
+//! the core towards running out of memory.
+//!
+//! **Its file handles are never closed.** POSIX record locks belong to the
+//! process, and closing *any* descriptor of a file drops all of the
+//! process's locks on it, SQLite's included. A warm-up that closed its
+//! handle on `jazz.sqlite` would leave the core without its locks, and
+//! another process (a handover's copy) could then checkpoint and delete the
+//! WAL under the live core. So [`StoreFiles::open`] opens them before the
+//! store opens, and keeps them open for the life of the process.
+//!
+//! `posix_fadvise(WILLNEED)` would be cheaper, but it is only a hint: on a
+//! FUSE disk it loads nothing. Plain parallel reads work on every disk.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tracing::{info, warn};
+
+/// The share of the core's memory the warm-up may fill: the memory
+/// warning's threshold.
+pub const DEFAULT_SHARE_PERCENT: u64 = crate::memory_warning::DEFAULT_THRESHOLD_PERCENT;
+/// Readers reading at once. A network disk serves parallel reads at many
+/// times the rate of one sequential reader.
+pub const DEFAULT_READERS: usize = 16;
+/// Bytes each read asks for.
+pub const DEFAULT_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+
+const MIB: u64 = 1024 * 1024;
+
+/// The store's files, in the order the warm-up reads them.
+const FILES: [&str; 2] = ["jazz.sqlite-wal", "jazz.sqlite"];
+
+/// Every handle a warm-up opened, by `(device, inode)`: kept open until the
+/// process exits (see the module docs), and reused by a later warm-up of the
+/// same file in the same process.
+static KEPT: Mutex<Option<HashMap<FileId, Arc<File>>>> = Mutex::new(None);
+
+/// A file's `(device, inode)`.
+type FileId = (u64, u64);
+
+/// A kept-open handle on `path`, if it exists as a non-empty file. Never
+/// opens a second handle on a file it already holds, and never closes one.
+fn kept_handle(path: &Path) -> Option<Arc<File>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let kept = kept.get_or_insert_with(HashMap::new);
+    if let Some(file) = kept.get(&(meta.dev(), meta.ino())) {
+        return Some(file.clone());
+    }
+    let file = Arc::new(File::open(path).ok()?);
+    // Key by the inode the handle has, which a rename in between may have
+    // changed. The handle is kept either way: dropping it would close it.
+    let key = file
+        .metadata()
+        .map_or((meta.dev(), meta.ino()), |meta| (meta.dev(), meta.ino()));
+    let kept_file = kept.entry(key).or_insert_with(|| file.clone()).clone();
+    if !Arc::ptr_eq(&kept_file, &file) {
+        std::mem::forget(file);
+    }
+    Some(kept_file)
+}
+
+/// The store's files, opened before the store opens (see the module docs).
+#[derive(Clone, Debug, Default)]
+pub struct StoreFiles {
+    files: Vec<(PathBuf, Arc<File>)>,
+}
+
+impl StoreFiles {
+    /// Open the store's files in `data_dir` that exist. Call it before the
+    /// store opens: its handles are never closed.
+    pub fn open(data_dir: &Path) -> Self {
+        Self {
+            files: FILES
+                .iter()
+                .map(|name| data_dir.join(name))
+                .filter_map(|path| kept_handle(&path).map(|file| (path, file)))
+                .collect(),
+        }
+    }
+}
+
+/// One file of a warm-up: its handle, and how many bytes of it to read.
+#[derive(Clone, Debug)]
+pub struct WarmFile {
+    pub path: PathBuf,
+    file: Arc<File>,
+    pub bytes: u64,
+}
+
+/// What one warm-up reads.
+#[derive(Clone, Debug)]
+pub struct WarmupPlan {
+    /// The files and how many bytes of each to read, in order.
+    pub files: Vec<WarmFile>,
+    /// The store's total size.
+    pub store_bytes: u64,
+    /// What the memory budget allows.
+    pub cap_bytes: u64,
+}
+
+impl WarmupPlan {
+    /// The plan for `files` at their sizes now, reading at most
+    /// `share_percent` of `memory_bytes`.
+    pub fn new(files: &StoreFiles, memory_bytes: u64, share_percent: u64) -> Self {
+        let cap_bytes = cap(memory_bytes, share_percent);
+        let sized: Vec<_> = files
+            .files
+            .iter()
+            .map(|(path, file)| (path, file, file.metadata().map_or(0, |meta| meta.len())))
+            .filter(|(_, _, len)| *len > 0)
+            .collect();
+        let store_bytes = sized.iter().map(|(_, _, len)| *len).sum();
+        let mut left = cap_bytes;
+        let files = sized
+            .into_iter()
+            .map_while(|(path, file, len)| {
+                let take = len.min(left);
+                left -= take;
+                (take > 0).then(|| WarmFile {
+                    path: path.clone(),
+                    file: file.clone(),
+                    bytes: take,
+                })
+            })
+            .collect();
+        Self {
+            files,
+            store_bytes,
+            cap_bytes,
+        }
+    }
+
+    /// The bytes the warm-up reads: the smaller of the store and the cap.
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
+    }
+}
+
+/// `share_percent` of `memory_bytes`.
+pub fn cap(memory_bytes: u64, share_percent: u64) -> u64 {
+    memory_bytes / 100 * share_percent.min(100)
+}
+
+/// The memory the warm-up sizes itself against: the core's memory limit,
+/// else, as the memory warning budgets it, `per_vcpu_bytes` for each vCPU
+/// (a Vercel Sandbox has no readable limit), else this machine's memory.
+pub fn memory_budget(limit: Option<u64>, per_vcpu_bytes: Option<u64>) -> Option<u64> {
+    if let Some(limit) = limit {
+        return Some(limit);
+    }
+    if let Some(per_vcpu) = per_vcpu_bytes {
+        let vcpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+        return Some(vcpus.saturating_mul(per_vcpu));
+    }
+    machine_memory_bytes()
+}
+
+fn machine_memory_bytes() -> Option<u64> {
+    parse_mem_total(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn parse_mem_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let kib = line["MemTotal:".len()..]
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kib * 1024)
+}
+
+/// How far one core's warm-up has come, for its `/health`.
+#[derive(Debug, Default)]
+pub struct WarmupProgress {
+    warming: AtomicBool,
+    read_bytes: AtomicU64,
+    of_bytes: AtomicU64,
+}
+
+impl WarmupProgress {
+    /// `(read, of)` bytes while the store is warming, else `None`.
+    pub fn get(&self) -> Option<(u64, u64)> {
+        self.warming.load(Ordering::Acquire).then(|| {
+            (
+                self.read_bytes.load(Ordering::Relaxed),
+                self.of_bytes.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, read: u64, of: u64) {
+        self.read_bytes.store(read, Ordering::Relaxed);
+        self.of_bytes.store(of, Ordering::Relaxed);
+        self.warming.store(true, Ordering::Release);
+    }
+}
+
+/// What a finished warm-up did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmupOutcome {
+    pub bytes: u64,
+    pub elapsed: Duration,
+    /// Whether it stopped early because it was asked to.
+    pub stopped: bool,
+    /// Reads that failed. A failed read ends that reader: the warm-up only
+    /// ever speeds reads up, so it gives up rather than retries.
+    pub errors: u64,
+}
+
+/// Read `plan` with `readers` readers taking `block` bytes at a time, in
+/// file order, until done or `stop` is set, reporting to `progress`.
+pub fn warm(
+    plan: &WarmupPlan,
+    progress: &WarmupProgress,
+    readers: usize,
+    block: usize,
+    stop: &AtomicBool,
+) -> WarmupOutcome {
+    let started = Instant::now();
+    progress.read_bytes.store(0, Ordering::Relaxed);
+    progress.of_bytes.store(plan.bytes(), Ordering::Relaxed);
+    progress.warming.store(true, Ordering::Release);
+    let read_bytes = AtomicU64::new(0);
+    let errors = AtomicU64::new(0);
+    let mut stopped = false;
+    for file in &plan.files {
+        let cursor = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..readers.max(1) {
+                scope.spawn(|| {
+                    let mut buf = vec![0u8; block.max(4096)];
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let offset = cursor.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                        if offset >= file.bytes {
+                            return;
+                        }
+                        let want = (file.bytes - offset).min(buf.len() as u64) as usize;
+                        match file.file.read_at(&mut buf[..want], offset) {
+                            // The file shrank (a checkpoint truncated the WAL).
+                            Ok(0) => return,
+                            Ok(read) => {
+                                read_bytes.fetch_add(read as u64, Ordering::Relaxed);
+                                progress
+                                    .read_bytes
+                                    .fetch_add(read as u64, Ordering::Relaxed);
+                            }
+                            Err(_) => {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if stop.load(Ordering::Relaxed) {
+            stopped = true;
+            break;
+        }
+    }
+    progress.warming.store(false, Ordering::Release);
+    WarmupOutcome {
+        bytes: read_bytes.into_inner(),
+        elapsed: started.elapsed(),
+        stopped,
+        errors: errors.into_inner(),
+    }
+}
+
+/// A warm-up running in the background; dropping it stops it after the
+/// reads in flight.
+pub struct WarmupGuard {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for WarmupGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Start warming `files` on their own threads, logging when it starts and
+/// ends, and reporting to `progress`. `None` when there is nothing to read.
+pub fn spawn(
+    files: &StoreFiles,
+    memory_bytes: Option<u64>,
+    progress: Arc<WarmupProgress>,
+) -> Option<WarmupGuard> {
+    let Some(memory_bytes) = memory_bytes else {
+        info!("Store warm-up: skipped, no memory size to cap it at");
+        return None;
+    };
+    let plan = WarmupPlan::new(files, memory_bytes, DEFAULT_SHARE_PERCENT);
+    if plan.bytes() == 0 {
+        return None;
+    }
+    let capped = if plan.bytes() < plan.store_bytes {
+        format!(
+            " (capped at {DEFAULT_SHARE_PERCENT}% of {} MiB of memory)",
+            memory_bytes / MIB
+        )
+    } else {
+        String::new()
+    };
+    info!(
+        "Store warm-up: reading {} MiB of the {} MiB store{capped} with {DEFAULT_READERS} readers",
+        plan.bytes() / MIB,
+        plan.store_bytes / MIB,
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let guard = WarmupGuard { stop: stop.clone() };
+    let spawned = std::thread::Builder::new()
+        .name("jazz-store-warmup".into())
+        .spawn(move || {
+            let outcome = warm(
+                &plan,
+                &progress,
+                DEFAULT_READERS,
+                DEFAULT_BLOCK_BYTES,
+                &stop,
+            );
+            let secs = outcome.elapsed.as_secs_f64();
+            let line = format!(
+                "Store warm-up: {} {} MiB in {secs:.1}s ({:.0} MiB/s)",
+                if outcome.stopped {
+                    "stopped after"
+                } else {
+                    "read"
+                },
+                outcome.bytes / MIB,
+                outcome.bytes as f64 / MIB as f64 / secs.max(0.001),
+            );
+            if outcome.errors > 0 {
+                warn!(
+                    "{line}; {} read{} failed, so it ended early",
+                    outcome.errors,
+                    if outcome.errors == 1 { "" } else { "s" }
+                );
+            } else {
+                info!("{line}");
+            }
+        });
+    match spawned {
+        Ok(_) => Some(guard),
+        Err(error) => {
+            warn!("Store warm-up: could not start: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Lower-level tests: what the warm-up does is fill the page cache, which
+    //! no client API shows. These check what it reads, in which order, where
+    //! it stops, and that it leaves SQLite's locks alone; the cold-start
+    //! effect on queries is measured in the PR.
+    use super::*;
+
+    const GIB: u64 = 1024 * MIB;
+
+    fn store(dir: &Path, main: usize, wal: usize) -> StoreFiles {
+        std::fs::write(dir.join("jazz.sqlite"), vec![7u8; main]).unwrap();
+        if wal > 0 {
+            std::fs::write(dir.join("jazz.sqlite-wal"), vec![9u8; wal]).unwrap();
+        }
+        StoreFiles::open(dir)
+    }
+
+    fn sizes(plan: &WarmupPlan) -> Vec<(PathBuf, u64)> {
+        plan.files
+            .iter()
+            .map(|file| (file.path.clone(), file.bytes))
+            .collect()
+    }
+
+    fn run(plan: &WarmupPlan, readers: usize, block: usize) -> WarmupOutcome {
+        warm(
+            plan,
+            &WarmupProgress::default(),
+            readers,
+            block,
+            &AtomicBool::new(false),
+        )
+    }
+
+    /// A store smaller than its share of memory is read whole, its WAL
+    /// first (the WAL holds the newest pages).
+    #[test]
+    fn reads_the_whole_store_when_memory_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = store(dir.path(), 300_000, 50_000);
+        let plan = WarmupPlan::new(&files, 100 * MIB, 70);
+        assert_eq!(plan.store_bytes, 350_000);
+        assert_eq!(
+            sizes(&plan),
+            vec![
+                (dir.path().join("jazz.sqlite-wal"), 50_000),
+                (dir.path().join("jazz.sqlite"), 300_000),
+            ]
+        );
+        let outcome = run(&plan, 4, 64 * 1024);
+        assert_eq!(
+            (outcome.bytes, outcome.stopped, outcome.errors),
+            (350_000, false, 0)
+        );
+    }
+
+    /// The cap: 70% of 1 MiB is 734,000 bytes, so the warm-up reads the WAL
+    /// whole and only the store's first 684,000 bytes, and the page cache it
+    /// fills stays under the memory warning's threshold.
+    #[test]
+    fn stops_at_the_share_of_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = store(dir.path(), 2_000_000, 50_000);
+        let plan = WarmupPlan::new(&files, MIB, 70);
+        assert_eq!(plan.cap_bytes, MIB / 100 * 70);
+        assert_eq!(
+            sizes(&plan),
+            vec![
+                (dir.path().join("jazz.sqlite-wal"), 50_000),
+                (dir.path().join("jazz.sqlite"), plan.cap_bytes - 50_000),
+            ]
+        );
+        assert_eq!(run(&plan, 3, 100_000).bytes, plan.cap_bytes);
+    }
+
+    /// A cap under the WAL's size reads only part of the WAL, nothing of
+    /// the store.
+    #[test]
+    fn a_cap_smaller_than_the_wal_reads_only_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = store(dir.path(), 5_000, 1_000);
+        let plan = WarmupPlan::new(&files, 1_000, 70);
+        assert_eq!(
+            sizes(&plan),
+            vec![(dir.path().join("jazz.sqlite-wal"), 700)]
+        );
+    }
+
+    /// A data dir with no store yet (a first start) starts no warm-up.
+    #[test]
+    fn nothing_to_read_without_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = StoreFiles::open(dir.path());
+        assert_eq!(WarmupPlan::new(&files, GIB, 70).bytes(), 0);
+        assert!(spawn(&files, Some(GIB), Default::default()).is_none());
+    }
+
+    /// A core that stops while warming (its guard dropped) reads no more.
+    #[test]
+    fn a_stopped_warm_up_reads_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = store(dir.path(), 1_000_000, 0);
+        let plan = WarmupPlan::new(&files, GIB, 70);
+        let outcome = warm(
+            &plan,
+            &WarmupProgress::default(),
+            2,
+            4096,
+            &AtomicBool::new(true),
+        );
+        assert_eq!((outcome.bytes, outcome.stopped), (0, true));
+    }
+
+    /// Two cores' warm-ups report their own progress: alice's warm-up
+    /// neither shows in bob's `/health` nor clears it.
+    #[test]
+    fn progress_is_per_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = store(dir.path(), 100_000, 0);
+        let plan = WarmupPlan::new(&files, GIB, 70);
+        let (alice, bob) = (WarmupProgress::default(), WarmupProgress::default());
+        bob.set_for_test(0, 5);
+        warm(&plan, &alice, 1, 4096, &AtomicBool::new(false));
+        assert_eq!(alice.get(), None, "alice is done warming");
+        assert_eq!(bob.get(), Some((0, 5)), "bob's progress is his own");
+    }
+
+    /// The memory the cap is a share of: the core's limit, else the memory
+    /// warning's vCPU budget (a Vercel Sandbox), else the machine's.
+    #[test]
+    fn budget_prefers_the_limit_then_vcpus_then_the_machine() {
+        assert_eq!(memory_budget(Some(123), Some(456)), Some(123));
+        let vcpus = std::thread::available_parallelism().unwrap().get() as u64;
+        assert_eq!(memory_budget(None, Some(MIB)), Some(vcpus * MIB));
+        assert_eq!(
+            parse_mem_total("MemTotal:        8291464 kB\nMemFree: 1 kB\n"),
+            Some(8_291_464 * 1024)
+        );
+    }
+
+    /// Whether this process holds a POSIX record lock on the file `probe`
+    /// is open on. It asks the kernel with `F_OFD_GETLK`: an open file
+    /// description lock conflicts with a traditional POSIX lock even when
+    /// this same process holds it, so the kernel reports SQLite's lock with
+    /// this process's pid. (Reading `/proc/locks` instead is racy: it is
+    /// generated in chunks, so a line can be skipped while other tests take
+    /// and release locks.) `probe` must be a handle that is never closed,
+    /// such as a kept warm-up handle, or the check itself would drop the
+    /// locks.
+    #[cfg(target_os = "linux")]
+    fn holds_posix_lock(probe: &File) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a zeroed `flock` is a valid value, and `fcntl` only writes
+        // into it.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        // `l_len` 0: the whole file, whatever byte SQLite locks.
+        // SAFETY: a valid fd and a valid `flock` for `F_OFD_GETLK`.
+        let result = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) };
+        assert_eq!(
+            result,
+            0,
+            "F_OFD_GETLK: {}",
+            std::io::Error::last_os_error()
+        );
+        lock.l_type != libc::F_UNLCK as libc::c_short
+            && lock.l_pid == std::process::id() as libc::pid_t
+    }
+
+    /// The warm-up keeps the core's SQLite locks: alice's connection holds
+    /// its WAL-mode lock on `jazz.sqlite` before, during and after a
+    /// warm-up in the same process. A warm-up that closed its own handle on
+    /// the file would drop that lock, since POSIX locks belong to the
+    /// process (the control at the end shows it), and another process could
+    /// then checkpoint and delete the WAL under the live core.
+    ///
+    /// ```
+    /// StoreFiles::open ──► alice opens the store (lock) ──► warm ──► lock still held
+    /// control: open + close one more handle ─────────────────────► lock gone
+    /// ```
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warming_leaves_the_stores_locks_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jazz.sqlite");
+        {
+            let setup = rusqlite::Connection::open(&path).unwrap();
+            setup
+                .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x BLOB);")
+                .unwrap();
+            for _ in 0..200 {
+                setup
+                    .execute("INSERT INTO t VALUES (randomblob(1000))", [])
+                    .unwrap();
+            }
+        }
+        let files = StoreFiles::open(dir.path());
+        // The warm-up's kept handle on the store: never closed, so asking
+        // through it can't drop any lock.
+        let probe = kept_handle(&path).unwrap();
+        assert!(!holds_posix_lock(&probe), "no lock before alice opens it");
+        let alice = rusqlite::Connection::open(&path).unwrap();
+        let rows: i64 = alice
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 200);
+        assert!(
+            holds_posix_lock(&probe),
+            "a WAL-mode connection holds a lock on the store"
+        );
+
+        assert!(run(&WarmupPlan::new(&files, GIB, 70), 4, 4096).bytes > 0);
+        assert!(
+            holds_posix_lock(&probe),
+            "the warm-up left alice's lock alone"
+        );
+        // A second warm-up in the same process reuses the kept handles.
+        let again = StoreFiles::open(dir.path());
+        run(&WarmupPlan::new(&again, GIB, 70), 2, 4096);
+        drop(again);
+        drop(files);
+        assert!(
+            holds_posix_lock(&probe),
+            "dropping StoreFiles closes nothing"
+        );
+
+        // Control: closing any other handle on the file drops alice's lock.
+        drop(File::open(&path).unwrap());
+        assert!(
+            !holds_posix_lock(&probe),
+            "closing a handle drops the process's locks"
+        );
+        drop(alice);
+    }
+}

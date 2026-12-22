@@ -1268,8 +1268,9 @@ Replay of an account (`replayOrderedAccount`) is over public rows at one cut:
    not a non-recovery approval carrying a `recoverySignature`. A recovery
    approval (§2.9) is accepted regardless of the signer's membership. A
    false verification skips the row; a signer failure propagates. An
-   approval whose recipient has no published keys cannot be verified and is
-   skipped, like a false verification. A keys row other than the one the
+   approval whose recipient has no published keys accepted at or before the
+   approval cannot be verified and is skipped, like a false verification;
+   keys accepted later do not change that. A keys row other than the one the
    signer approved (a substitution) therefore leaves the device inactive:
    only keys some approval or a signed root vouches for are ever used to
    seal to a device or to verify its signature. The one exception is the

@@ -32,6 +32,7 @@ export interface TableJson {
   };
   indexes?: (string | string[])[];
   branchBy?: string[];
+  sharding?: import("../drivers/types.js").ShardingRule;
   history?: "latest";
   computed?: Record<string, { type: string; from: string[] }>;
   $comment?: string;

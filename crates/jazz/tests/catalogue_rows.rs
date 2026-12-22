@@ -357,6 +357,7 @@ fn every_definition_shape_reads_back_equal_after_a_reopen() {
         indexed_columns: Some(vec!["zeta".into(), "owner".into()]),
         composite_indexes: vec![vec!["owner".into(), "at".into()]],
         policies: TablePolicies::default(),
+        sharding: None,
         branch_by: vec!["branch".into()],
         history: Default::default(),
     };

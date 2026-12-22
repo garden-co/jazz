@@ -358,7 +358,7 @@ impl Fixture {
             comments,
             activity_events,
             open_memory_node(schema(true), 0x71, true),
-            WriteIdentity::Session(policy_bench_identity()),
+            WriteIdentity::session(policy_bench_identity(), Default::default()),
         )
     }
 
@@ -712,7 +712,7 @@ impl Fixture {
             self.activity_transition_row,
             BTreeMap::from([("kind".to_owned(), Value::String(next_kind.to_owned()))]),
             UpdateOptions {
-                identity: self.activity_update_identity,
+                identity: self.activity_update_identity.clone(),
                 ..Default::default()
             },
         ))

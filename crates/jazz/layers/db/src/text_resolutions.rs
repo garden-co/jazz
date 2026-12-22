@@ -230,7 +230,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         // 1. The update policy, before anything else.
         if !self
-            .may_resolve(&write.policies, &key, author, stamp, seq)
+            .may_resolve(&write.policies, &key, &author, stamp, seq)
             .await?
         {
             return Err(may_not_resolve());
@@ -306,7 +306,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         policies: &Rc<Schema>,
         (table_id, branch, row, column_id, _): &MarkKey,
-        author: AuthorSubject,
+        author: &Principal,
         stamp: &Stamp,
         seq: u64,
     ) -> Result<bool, Error> {
@@ -317,7 +317,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(false);
         };
         let row = RowUuid(*row);
-        let session = self.session(author);
+        let session = self.session_of(author);
         let update = &table.policies.update;
         let (read, using) = (
             self.holds_on_committed(policies, table, row, branch, seq, None, |ctx| {

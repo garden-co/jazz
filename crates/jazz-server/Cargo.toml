@@ -134,6 +134,9 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
 ] }
 tower = { version = "0.5", features = ["util"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
 [[test]]
 name = "trusted_workload"
 required-features = ["test"]
@@ -161,3 +164,7 @@ required-features = ["native"]
 [[example]]
 name = "read_worker_memory"
 required-features = ["native"]
+
+[[test]]
+name = "authority_namespace"
+required-features = ["test"]

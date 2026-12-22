@@ -250,6 +250,15 @@ pub enum ThinOp {
         /// Open transaction id.
         transaction: Option<String>,
     },
+    /// Exact snapshots v1, tag 19. Only on FEATURE_EXACT_SNAPSHOTS links.
+    /// Close through a position and optionally open a serializable
+    /// transaction there. Answered with Ok or an explicit error.
+    CloseSnapshot {
+        /// Authority HLC position.
+        at: u64,
+        /// Session transaction to begin, if any.
+        transaction: Option<String>,
+    },
 }
 
 /// The server's answer to request `id`.
@@ -371,7 +380,27 @@ mod tests {
         json.as_bytes().to_vec()
     }
 
-    /// Every op, in declaration order, as the TypeScript test builds them.
+    /// The optional authority extension is separate from the browser corpus.
+    #[test]
+    fn exact_snapshot_v1_bytes() {
+        for (transaction, tail) in [
+            (None, &[0][..]),
+            (Some("tx".to_owned()), &[1, 2, b't', b'x'][..]),
+        ] {
+            let frame = WireFrame::ThinRequest(ThinRequest {
+                id: 1,
+                op: ThinOp::CloseSnapshot {
+                    at: 128,
+                    transaction,
+                },
+            });
+            let bytes = [&[4, 1, 19, 128, 1][..], tail].concat();
+            assert_eq!(encode_frame(&frame).unwrap(), bytes);
+            assert_eq!(decode_frame(&bytes).unwrap(), frame);
+        }
+    }
+
+    /// Browser ops, in declaration order, as the TypeScript test builds them.
     fn requests() -> Vec<(&'static str, ThinRequest)> {
         let tx = || Some("tx-1".to_owned());
         let ops = vec![

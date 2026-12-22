@@ -1169,7 +1169,10 @@ fn retry_after_failed_companion_stage_keeps_only_its_own_checks_and_chunks() {
     let tx = alice.tx_ref(id);
     let opts = |row| InsertOptions {
         row_id: Some(row),
-        identity: jazz::db::WriteIdentity::Session(AuthorSubject::for_test_bytes([1; 16])),
+        identity: jazz::db::WriteIdentity::session(
+            AuthorSubject::for_test_bytes([1; 16]),
+            Default::default(),
+        ),
         ..Default::default()
     };
     let original = RowUuid(space);

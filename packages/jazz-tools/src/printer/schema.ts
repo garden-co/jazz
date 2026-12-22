@@ -106,6 +106,9 @@ export function printTable(table: TableJson, options: TablesPrintOptions): strin
   if (table.branchBy?.length) {
     text += `.branchBy(${JSON.stringify(table.branchBy.length === 1 ? table.branchBy[0] : table.branchBy)})`;
   }
+  if (table.sharding?.kind === "root") text += ".root()";
+  if (table.sharding?.kind === "routed")
+    text += `.routedBy(${JSON.stringify(table.sharding.column)})`;
   if (table.history) text += `.history(${JSON.stringify(table.history)})`;
   return text;
 }

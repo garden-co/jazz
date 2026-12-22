@@ -117,6 +117,7 @@ pub(super) struct ThinSession<
     #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
 > {
     pub(super) observer: Option<ThinRegistrationObserver>,
+    pub(super) features: jazz::wire::WireFeatures,
     identity: AuthorSubject,
     /// The identity's claims, bound to every read; `None` for SYSTEM.
     claims: Option<BTreeMap<String, Value>>,
@@ -161,6 +162,7 @@ impl<C: jazz::storage::SqlConnection + Send> ThinSession<C> {
     ) -> Self {
         Self {
             observer: None,
+            features: 0,
             identity,
             claims,
             bundle,
@@ -310,14 +312,22 @@ fn options_json(options: &[u8]) -> Result<serde_json::Value, ThinBody> {
 
 /// Every thin write runs as the session: options may not name an author
 /// or attribution of their own.
-fn as_session(identity: &mut WriteIdentity, session: AuthorSubject) -> Result<(), ThinBody> {
+fn as_session(identity: &mut WriteIdentity, session: &WriteIdentity) -> Result<(), ThinBody> {
     if *identity != WriteIdentity::Database {
         return Err(argument(
             "thin writes run as the session; options name no author or attribution",
         ));
     }
-    *identity = WriteIdentity::Session(session);
+    *identity = session.clone();
     Ok(())
+}
+
+/// What a thin session's writes run as: its identity with its own claims,
+/// which another session of the same account may hold differently, so
+/// they are named with each write rather than read from the identity. A
+/// SYSTEM session holds none: its writes are unchecked.
+fn writer(identity: AuthorSubject, claims: Option<&BTreeMap<String, Value>>) -> WriteIdentity {
+    WriteIdentity::session(identity, claims.cloned().unwrap_or_default())
 }
 
 /// A standalone write's `writeKey` option: the thin client's own id for
@@ -1041,7 +1051,23 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         let scope = thin.claims.clone().map(|claims| (thin.identity, claims));
         let stages = self.db.encryption_stages();
         let defer = waits_for_chunks(&request.op);
-        let (query, options) = (query.clone(), options.clone());
+        // A snapshot close can advance the authority's in-memory position
+        // without a commit. Workers only see the persisted commit sequence.
+        let opts = query_options(options).ok()?;
+        use jazz::protocol::ReadViewSourceSpec;
+        if opts.as_of.is_some()
+            || matches!(
+                opts.read_view.source,
+                ReadViewSourceSpec::Snapshot { .. }
+                    | ReadViewSourceSpec::BranchView {
+                        base: Some(BranchViewBase::Snapshot { .. }),
+                        ..
+                    }
+            )
+        {
+            return None;
+        }
+        let query = query.clone();
         Some(reads.pool.submit(move |db: &Db| {
             if let Some(stages) = stages {
                 db.set_encryption_stages(stages);
@@ -1057,7 +1083,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 view
             };
             let mut missing = false;
-            let body = thin_query(&view, scope, &query, &options, None, &mut missing)
+            let body = thin_query(&view, scope, &query, opts, None, &mut missing)
                 .unwrap_or_else(|body| body);
             (body, missing)
         }))
@@ -1220,6 +1246,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     }
 }
 
+fn query_options(options: &[u8]) -> Result<jazz::db::ReadOpts, ThinBody> {
+    read_opts(&options_json(options)?).map_err(host_error)
+}
+
 /// Run a thin one-shot query (inside `open` if given) on `db` for `scope`'s
 /// session, noting in `missing` that it waited for offloaded nodes. On the
 /// store thread or on a read worker.
@@ -1227,11 +1257,10 @@ fn thin_query<C: jazz::storage::SqlConnection + Send>(
     db: &Db<C>,
     scope: Option<(AuthorSubject, BTreeMap<String, Value>)>,
     query: &[u8],
-    options: &[u8],
+    opts: jazz::db::ReadOpts,
     open: Option<OpenTransactionId>,
     missing: &mut bool,
 ) -> Result<ThinBody, ThinBody> {
-    let opts = read_opts(&options_json(options)?).map_err(host_error)?;
     // The authority holds everything a read can ask for: it never
     // waits.
     let read = block_on(db.all_serialized_query_answered(query, opts, open, scope, None));
@@ -1279,6 +1308,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
     };
     let identity = thin.identity;
     let scope = thin.claims.clone().map(|claims| (identity, claims));
+    let session = writer(identity, thin.claims.as_ref());
     let body = match op {
         ThinOp::Schema { .. } | ThinOp::Unsubscribe { .. } | ThinOp::Subscribe { .. } => {
             unreachable!("served by the owner")
@@ -1292,7 +1322,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                 Some(transaction) => Some(session_transaction(thin, transaction)?.0),
                 None => None,
             };
-            thin_query(db, scope, query, options, open, missing)?
+            thin_query(db, scope, query, query_options(options)?, open, missing)?
         }
         ThinOp::Insert {
             table,
@@ -1304,7 +1334,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
             let json = options_json(options)?;
             let key = write_key(&json)?;
             let mut options = insert_options(&json).map_err(host_error)?;
-            as_session(&mut options.identity, identity)?;
+            as_session(&mut options.identity, &session)?;
             if key.is_some() && transaction.is_some() {
                 return Err(argument(
                     "a writeKey names a standalone write, not a staged one",
@@ -1346,7 +1376,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
             let json = options_json(options)?;
             let key = write_key(&json)?;
             let mut options = update_options(&json).map_err(host_error)?;
-            as_session(&mut options.identity, identity)?;
+            as_session(&mut options.identity, &session)?;
             if key.is_some() && transaction.is_some() {
                 return Err(argument(
                     "a writeKey names a standalone write, not a staged one",
@@ -1378,7 +1408,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
             let key = write_key(&json)?;
             let mut options = upsert_options(&json).map_err(host_error)?;
             let cells = decode_cells(cells).map_err(host_error)?;
-            as_session(&mut options.identity, identity)?;
+            as_session(&mut options.identity, &session)?;
             if key.is_some() && transaction.is_some() {
                 return Err(argument(
                     "a writeKey names a standalone write, not a staged one",
@@ -1408,7 +1438,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
             let json = options_json(options)?;
             let key = write_key(&json)?;
             let mut options = delete_options(&json).map_err(host_error)?;
-            as_session(&mut options.identity, identity)?;
+            as_session(&mut options.identity, &session)?;
             if key.is_some() && transaction.is_some() {
                 return Err(argument(
                     "a writeKey names a standalone write, not a staged one",
@@ -1444,7 +1474,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
             let json = options_json(options)?;
             let key = write_key(&json)?;
             let mut options = restore_options(&json).map_err(host_error)?;
-            as_session(&mut options.identity, identity)?;
+            as_session(&mut options.identity, &session)?;
             if key.is_some() && transaction.is_some() {
                 return Err(argument(
                     "a writeKey names a standalone write, not a staged one",
@@ -1481,7 +1511,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                     argument(format!("invalid partial-value update descriptor: {error}"))
                 })?;
             let options = UpdateOptions {
-                identity: WriteIdentity::Session(identity),
+                identity: session.clone(),
                 updated_at_ms: *updated_at_ms,
                 ..UpdateOptions::default()
             };
@@ -1517,7 +1547,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                 })?;
             let json = options_json(options)?;
             let mut options = update_options(&json).map_err(host_error)?;
-            as_session(&mut options.identity, identity)?;
+            as_session(&mut options.identity, &session)?;
             match transaction {
                 Some(transaction) => {
                     let (open, state) = session_transaction(thin, transaction)?;
@@ -1533,6 +1563,33 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                     table, row, patch, mutations, options,
                 )))),
             }
+        }
+        ThinOp::CloseSnapshot { .. }
+            if thin.features & jazz::wire::FEATURE_EXACT_SNAPSHOTS == 0 =>
+        {
+            return Err(argument("exact snapshots were not negotiated"));
+        }
+        ThinOp::CloseSnapshot {
+            at,
+            transaction: None,
+        } => {
+            block_on(db.shard().close_snapshot(*at)).map_err(|e| error_body(&e))?;
+            ThinBody::Ok
+        }
+        ThinOp::CloseSnapshot {
+            at,
+            transaction: Some(transaction),
+        } => {
+            let open = open_transaction(transaction).map_err(host_error)?;
+            block_on(db.begin_serializable_at(open, *at)).map_err(|e| error_body(&e))?;
+            thin.transactions.insert(
+                open,
+                ThinTransaction {
+                    serializable: true,
+                    refused: None,
+                },
+            );
+            ThinBody::Ok
         }
         ThinOp::Begin { transaction, kind } => {
             let open = open_transaction(transaction).map_err(host_error)?;
@@ -1661,7 +1718,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                     open.row,
                     open.cells,
                     &open.column,
-                    WriteIdentity::Session(identity),
+                    session.clone(),
                     open.updated_at_ms,
                     open.head,
                     open.base,
@@ -1675,7 +1732,7 @@ fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
                 open.row,
                 open.cells,
                 &open.column,
-                WriteIdentity::Session(identity),
+                session.clone(),
                 open.updated_at_ms,
                 open.head,
                 open.base,

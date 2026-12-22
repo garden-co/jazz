@@ -143,7 +143,7 @@ pub fn create(
     let to = &to;
     // Single-column indexes change the hash, not the version or the rows
     // (#5494): there is nothing to migrate, as `bindings::staleness` says.
-    if !moving_tables && bindings::differs_only_in_indexes(from, to) {
+    if !moving_tables && !bindings::needs_new_version(from, to) {
         // No migration will repair an invalid file. Once it loads, check the
         // declarations against the version whose rows it will keep.
         let app = loaded.map_err(CodegenError::from_artifact)?;
@@ -875,6 +875,9 @@ fn unchanged_rows_changes(from: &TableSchema, to: &TableSchema) -> Vec<&'static 
     if from.history != to.history {
         changes.push("history retention");
     }
+    if from.sharding != to.sharding {
+        changes.push("sharding");
+    }
     if from.branch_by != to.branch_by {
         changes.push("branchBy");
     }
@@ -1002,7 +1005,7 @@ pub fn check_encryption_migration(from_json: &[u8], to_json: &[u8]) -> Result<()
     if from.current_hash() == to.current_hash() {
         return encryption::check_redeclaration(old, &before, &after).map_err(refusal);
     }
-    if bindings::differs_only_in_indexes(old, new) {
+    if !bindings::needs_new_version(old, new) {
         return encryption::check_index_transition((old, &before), &after).map_err(refusal);
     }
 

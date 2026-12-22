@@ -2067,6 +2067,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     ) {
         if let Some(owner_session) = self.sessions.get(&session) {
             owner_session.queues.features.set(features);
+        } else if let Some(thin) = self.thin.get_mut(&session) {
+            thin.features = features;
         }
     }
 
@@ -2361,6 +2363,9 @@ mod tests {
 
     #[path = "read_workers.rs"]
     mod read_workers_tests;
+
+    #[path = "session_claims.rs"]
+    mod session_claims_tests;
 
     /// After `ended` sessions end, a batch opens per window for as long as
     /// they take at that pace, and on while a window still turns someone
@@ -4262,7 +4267,7 @@ mod tests {
                         cells,
                         InsertOptions {
                             row_id: Some(row),
-                            identity: WriteIdentity::Session(session),
+                            identity: WriteIdentity::session(session, BTreeMap::new()),
                             ..Default::default()
                         },
                     ));

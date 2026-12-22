@@ -924,6 +924,37 @@ fn approval_without_recipient_keys_is_skipped() {
     assert!(state.is_active(&laptop.id));
 }
 
+/// An approval is decided by the keys accepted at or before it (§2.4 step
+/// 2): keys in its own transaction count, and keys accepted later do not.
+#[test]
+fn only_keys_accepted_by_an_approvals_position_count_for_it() {
+    let env = Env::new(ALICE);
+    let mut rng = TestRandom(15);
+    let laptop = env.device(&mut rng);
+    let mut phone = env.device(&mut rng);
+    let mut ledger = Ledger::new(ALICE);
+    ledger.request(&laptop, &mut rng);
+    ledger.root(&env, &laptop, 0, &mut rng);
+    ledger.request(&phone, &mut rng);
+    let (approved_at, _) = ledger.approve(&env, &laptop, &mut phone, &mut rng);
+    let later = ledger.next();
+    let keys = ledger
+        .public
+        .keys
+        .iter()
+        .position(|row| row.row.device_id == phone.id)
+        .unwrap();
+
+    ledger.public.keys[keys].position = approved_at;
+    assert!(ledger.state(&env).is_active(&phone.id));
+
+    ledger.public.keys[keys].position = later;
+    let state = ledger.state(&env);
+    assert!(!state.is_active(&phone.id));
+    assert!(state.current_approval_ids().is_empty());
+    assert!(state.is_active(&laptop.id));
+}
+
 /// A server that shows a client another keys row for an approved device
 /// (its own keys under the device's ID) gains nothing: the approval signed
 /// the device's real keys, so it no longer verifies and the device is not

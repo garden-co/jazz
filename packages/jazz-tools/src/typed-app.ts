@@ -188,7 +188,11 @@ type UuidWhere<TOptional extends boolean> = WhereEqNe<string, TOptional, Members
 type ArrayElement<T> = T extends readonly (infer E)[] ? E : never;
 
 type WhereInputForColumn<C extends ColumnTypes> = C["kind"] extends "string"
-  ? WhereEqNe<string, C["nullable"], { contains?: string } & Membership<string>>
+  ? WhereEqNe<
+      string,
+      C["nullable"],
+      { contains?: string; startsWith?: string; endsWith?: string } & Membership<string>
+    >
   : C["kind"] extends "boolean"
     ? WhereEqNe<boolean, C["nullable"], Membership<boolean>>
     : C["kind"] extends "int" | "float"

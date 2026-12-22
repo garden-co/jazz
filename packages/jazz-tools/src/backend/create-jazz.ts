@@ -1565,6 +1565,19 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     appId,
     environment,
     serverUrl: core.serverUrl,
+    partitionSocket(id) {
+      if (!("kind" in store) || store.kind !== "remote" || !core.clientTransport)
+        throw new Error("experimental_partition requires remote()");
+      // Bind the destination to this client, including every reconnect.
+      return class extends core.clientTransport.WebSocket {
+        constructor(url: string) {
+          const target = new URL(url);
+          if (!target.pathname.endsWith("/ws")) throw new Error("Expected an app socket");
+          target.pathname = target.pathname.slice(0, -3) + `/partitions/${id}/ws`;
+          super(target.href);
+        }
+      };
+    },
     backendSecret: core.backendSecret,
     bundle: () => pin,
     userSession,
