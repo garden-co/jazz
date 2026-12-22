@@ -96,12 +96,13 @@ describe("readWorkers", () => {
       const store = sqlite({ path: await tempDir(), blobs: files() });
       expect(await readWorkersOf(store)).toMatchObject({ workers: 2 });
     });
-    // "auto" in this process, which has no memory governor: one.
     await withEnv(undefined, async () => {
-      for (const readWorkers of [undefined, "auto"] as const) {
-        const store = sqlite({ path: await tempDir(), blobs: files(), readWorkers });
-        expect(await readWorkersOf(store)).toMatchObject({ workers: 1 });
-      }
+      // Neither set: none.
+      const unset = sqlite({ path: await tempDir(), blobs: files() });
+      expect(await readWorkersOf(unset)).toBeUndefined();
+      // "auto" in this process, which has no memory governor: one.
+      const auto = sqlite({ path: await tempDir(), blobs: files(), readWorkers: "auto" });
+      expect(await readWorkersOf(auto)).toMatchObject({ workers: 1 });
     });
   });
 

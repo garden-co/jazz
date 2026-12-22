@@ -324,8 +324,8 @@ enum Commands {
         egress_stall_grace_secs: Option<u64>,
 
         /// Read workers that serve thin clients' one-shot queries beside the
-        /// store thread: `auto` (one per CPU, at most 4; the default), `off`, or
-        /// a count.
+        /// store thread: `off` (the default), `auto` (one per CPU, at least 2 and
+        /// at most 4), or a count.
         #[arg(long, env = "JAZZ_READ_WORKERS", value_parser = parse_read_workers)]
         read_workers: Option<jazz_server::runtime::ReadWorkers>,
 

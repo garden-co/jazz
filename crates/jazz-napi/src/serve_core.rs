@@ -27,7 +27,7 @@ struct ServeCoreOptions {
     /// Read the store into the page cache right after it opens
     /// ([`jazz_server::store_warmup`]). Defaults to on.
     warm_store: Option<bool>,
-    /// Read workers beside the store thread: `"auto"` (the default), `"off"`
+    /// Read workers beside the store thread: `"auto"`, `"off"` (the default)
     /// or a count.
     read_workers: Option<ReadWorkersOption>,
 }

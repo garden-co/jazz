@@ -29,8 +29,8 @@ struct JazzCoreOpenOptions {
     /// The backend's `encryption.classicalKeys`: stored when the store holds
     /// no stage yet, in place of the one the core would decide.
     encryption_classical_keys: Option<jazz_server::portable::encryption_settings::ClassicalKeys>,
-    /// Read workers beside a SQLite store's thread: `"auto"` (the
-    /// default), `"off"` or a count.
+    /// Read workers beside a SQLite store's thread: `"auto"`, `"off"` (the
+    /// default) or a count.
     read_workers: Option<crate::serve_core::ReadWorkersOption>,
 }
 
