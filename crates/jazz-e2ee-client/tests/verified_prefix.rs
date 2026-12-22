@@ -1132,13 +1132,14 @@ fn verified_chain_against_another_copy(case: &str, rewrite: Option<Rewrite>) {
 
 /// Contract: while a cross-shard hold stands on the authority and alice's
 /// next version is accepted above it, bob's tab acquires through his
-/// worker on one chain read at the settled cut, below the hold: it waits
-/// for nothing, refuses nothing and reports nothing, and holds what it
-/// held. Once the hold goes, the next acquisition takes in the new version.
+/// worker on one chain read at the settled cut, below the hold, without
+/// waiting for the hold, and holds what it held. Once the hold goes, the
+/// next acquisition takes in the new version. (The authority answers these
+/// reads, so this says nothing of reads it did not answer.)
 ///
 /// ```text
 /// bob's tab ── worker ── authority (hold at h; alice's version 4 above h)
-/// tab: acquire ──one read at the settled cut──► held 0..3, nothing reported
+/// tab: acquire ──one read at the settled cut──► held 0..3
 /// hold released: acquire ──► held 0..4
 /// ```
 #[test]
@@ -1245,26 +1246,27 @@ fn a_chain_read_under_a_hold_reads_once_at_the_settled_cut() {
             jazz::db::shard::Held::At(at) => at,
             other => panic!("not held: {other:?}"),
         };
-        // Alice's rotation is accepted above the hold; her own read after
-        // it cannot run until the hold lands.
+        // Alice's rotation is driven only until the authority accepts it:
+        // her own next read would wait for the hold.
         pump(&server, &alice.db);
-        let rotated = drive(
-            &server,
-            &[&alice.db],
-            alice.client.rotate(&alice.db, &address),
-        );
-        assert!(
-            matches!(&rotated, Err(ClientError::Database(error)) if error.code == jazz::db::ErrorCode::NotObserved),
-            "{rotated:?}"
-        );
-        pump(&server, &alice.db);
-        assert_eq!(
+        let versions = || {
             all(&server, Query::from("__e2ee_space_successors"))
                 .unwrap()
-                .len(),
-            4,
-            "the fourth version is accepted above the hold"
-        );
+                .len()
+        };
+        {
+            let mut rotating = std::pin::pin!(alice.client.rotate(&alice.db, &address));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..2_000 {
+                if versions() == 4 {
+                    break;
+                }
+                assert!(rotating.as_mut().poll(&mut cx).is_pending());
+                block_on(alice.db.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+        }
+        assert_eq!(versions(), 4, "version 4 is accepted above the hold");
         assert_eq!(server.shard().served_through(), held_at - 1);
 
         client.take_chain_read_counts();
