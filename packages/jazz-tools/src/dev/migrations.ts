@@ -1515,6 +1515,42 @@ export interface CreateMigrationResult {
   note?: string;
 }
 
+/** The timestamp for a snapshot written now: after every one there is. */
+function nextTimestamp(snapshots: readonly SnapshotEntry[], now?: Date): string {
+  const latest = snapshots
+    .flatMap(({ timestamp }) => timestamp ?? [])
+    .sort()
+    .at(-1);
+  const timestamp = createTimestamp(now);
+  return latest && timestamp <= latest
+    ? createTimestamp(new Date(timestampDate(latest).getTime() + 1000))
+    : timestamp;
+}
+
+/** Writes the snapshot of the `generated` version, unless it has one or is the `current` one. */
+async function writeGeneratedSnapshot(
+  migrationsDir: string,
+  generated: { tables: Record<string, ReadableTable>; systemTablesVersion: number },
+  current: string,
+  snapshots: readonly SnapshotEntry[],
+): Promise<boolean> {
+  const { hash, schema } = await snapshotFromVersion(
+    generated.tables,
+    generated.systemTablesVersion,
+  );
+  if (hash === current || snapshots.some((snapshot) => snapshot.hash === hash)) return false;
+  const file = `${nextTimestamp(snapshots)}-${shortSchemaHash(hash)}.json`;
+  const dir = join(migrationsDir, "snapshots");
+  const entries = encryptionEntries<ReadableJson>(generated.tables);
+  await publishMigrationFiles(
+    Object.keys(entries).length > 0
+      ? [{ path: join(dir, entriesFile(file)), text: encryptionEntriesText(entries) }]
+      : [],
+    { path: join(dir, file), text: snapshotText(schema) },
+  );
+  return true;
+}
+
 /**
  * `jazz-tools migrations create`: diff the current schema against the
  * latest snapshot and, when `generate` needs a migration, write the snapshot
@@ -1532,6 +1568,11 @@ export async function createMigration(options: {
    * create` moves an app to the newest.
    */
   baselineOnly?: boolean;
+  /**
+   * The version `generate` last wrote (`jazz.app.json`). It may have no
+   * snapshot: `generate` takes an index, say, without a migration.
+   */
+  generated?: { tables: Record<string, ReadableTable>; systemTablesVersion: number };
 }): Promise<CreateMigrationResult> {
   const { migrationsDir } = options;
   // A recorded system policies version newer than this Jazz derives is
@@ -1575,6 +1616,14 @@ export async function createMigration(options: {
     await namedMigrations(migrationsDir),
     snapshots,
   );
+  // The bindings are at the generated version, so a migration must start from
+  // it: with no snapshot of it, write one first and start over.
+  if (
+    options.generated &&
+    snapshots.length > 0 &&
+    (await writeGeneratedSnapshot(migrationsDir, options.generated, current.hash, snapshots))
+  )
+    return createMigration({ ...options, generated: undefined });
   let knownVersions: Promise<ReadonlySet<string>> | undefined;
   const known = () => (knownVersions ??= versionsWithMigrations(migrationsDir, options.loadModule));
   // Up to beta.11, `migrations create` left only a snapshot for a change
@@ -1589,10 +1638,7 @@ export async function createMigration(options: {
     (await requiresMigration(previous, current, known))
   )
     baseline = previous;
-  const latestTimestamp = timestamped.at(-1)?.timestamp;
-  let timestamp = createTimestamp(options.now);
-  if (latestTimestamp && timestamp <= latestTimestamp)
-    timestamp = createTimestamp(new Date(timestampDate(latestTimestamp).getTime() + 1000));
+  const timestamp = nextTimestamp(snapshots, options.now);
   const writeSnapshot = async (migration?: { file: string; stub: string }) => {
     const snapshotFile = `${timestamp}-${shortSchemaHash(current.hash)}.json`;
     const snapshotsDir = join(migrationsDir, "snapshots");

@@ -283,6 +283,92 @@ describe("migrations create", () => {
     });
   });
 
+  // `generate` takes these edits without a migration, so nothing has made it
+  // ask for `migrations create`: the next edit must still start from them.
+  describe("the edit after one `generate` took without a migration", () => {
+    const table = (columns = "", options = "") =>
+      `s.table({ title: s.string(), done: s.boolean()${columns} }, {})${options}`;
+    const N = ", n: s.string().optional()";
+    const composite = '.compositeIndex(["done", "title"])';
+    const cases: [name: string, migrated: boolean, first: string, next: string][] = [
+      [
+        "a composite index, then a column",
+        true,
+        composite,
+        table(`${N}, m: s.int().optional()`, composite),
+      ],
+      [
+        "a composite index, then a second one",
+        true,
+        composite,
+        table(N, `${composite}.compositeIndex(["title", "done"])`),
+      ],
+      ["a composite index, then none", true, composite, table(`${N}, m: s.int().optional()`)],
+      [
+        "a single-column index, then a column",
+        true,
+        '.indexOnly(["title"])',
+        table(`${N}, m: s.int().optional()`, '.indexOnly(["title"])'),
+      ],
+      [
+        "a single-column index in an app without migrations, then a column",
+        false,
+        '.indexOnly(["title"])',
+        table(N, '.indexOnly(["title"])'),
+      ],
+    ];
+
+    /** The app after `first`: generated, `migrations create` never run for it. */
+    async function generatedOnly(migrated: boolean, first: string): Promise<string> {
+      const root = await baseline({ todos: table() });
+      if (migrated) {
+        await writeSchema(root, { todos: table(N) });
+        await createAppMigration({ cwd: root, name: "add-n" });
+        await generateApp({ cwd: root });
+      }
+      await writeSchema(root, { todos: table(migrated ? N : "", first) });
+      await generateApp({ cwd: root });
+      return root;
+    }
+
+    it.each(cases)("%s", async (_, migrated, first, next) => {
+      const root = await generatedOnly(migrated, first);
+      await writeSchema(root, { todos: next });
+      const created = await createAppMigration({ cwd: root, name: "next" });
+      expect(created.file).toMatch(/next/);
+      expect(created.todos).toEqual([]);
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+
+    it("frees an app an earlier `migrations create` left stuck", async () => {
+      const root = await generatedOnly(true, composite);
+      const snapshots = async () => (await readdir(join(root, "migrations", "snapshots"))).sort();
+      const before = await snapshots();
+      await writeSchema(root, { todos: table(`${N}, m: s.int().optional()`, composite) });
+      await createAppMigration({ cwd: root, name: "next" });
+      // As beta.12 left it: a migration from the version before the index.
+      const [, from] = before;
+      const fromHash = /-([0-9a-f]{12})\.json$/.exec(from!)![1]!;
+      const [index, last] = (await snapshots()).filter((file) => !before.includes(file));
+      await rm(join(root, "migrations", "snapshots", index!));
+      const indexHash = /-([0-9a-f]{12})\.json$/.exec(index!)![1]!;
+      const file = (await stubs(root)).at(-1)!;
+      const text = await readFile(join(root, "migrations", file), "utf8");
+      await rm(join(root, "migrations", file));
+      await writeFile(
+        join(root, "migrations", file.replace(indexHash, fromHash)),
+        text.replace(indexHash, fromHash).replace(composite, ""),
+      );
+      expect(last).toBeDefined();
+      await expect(generateApp({ cwd: root })).rejects.toThrow(/the schema changed since/);
+
+      expect((await createAppMigration({ cwd: root, name: "repair" })).file).toMatch(/repair/);
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+  });
+
   // #6776: a version is named by its content, so undoing an edit gives the
   // earlier version back, and a migration to it would close a loop.
   describe("undoing an edit that has a migration", () => {

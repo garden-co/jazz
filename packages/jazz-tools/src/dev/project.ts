@@ -272,6 +272,8 @@ async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise
   });
 }
 
+type Tooling = Awaited<ReturnType<typeof migrationsTooling>>;
+
 export interface CreateMigrationOptions {
   cwd: string;
   /** The migration's name, recorded in its file name. */
@@ -297,6 +299,19 @@ export interface CreateMigrationResult {
   note?: string;
 }
 
+/** The version `jazz.app.json` holds: the last one `generate` took. Undefined without a readable file. */
+async function generatedVersion(
+  dir: string,
+): Promise<Parameters<Tooling["createMigration"]>[0]["generated"]> {
+  try {
+    const app = JSON.parse(await readFile(join(dir, APP_FILE), "utf8"));
+    if (!app?.tables) return undefined;
+    return { tables: app.tables, systemTablesVersion: app.systemTablesVersion ?? 1 };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * `jazz-tools migrations create --name <name>`: when the schema differs from
  * the latest snapshot in migrations/snapshots, write its snapshot and a
@@ -319,6 +334,7 @@ export async function createAppMigration(
     currentTables: app.app.tables as Parameters<typeof tooling.createMigration>[0]["currentTables"],
     name: options.name,
     loadModule: options.loadModule ?? loadModule,
+    generated: await generatedVersion(app.dir),
   });
   return {
     dir: app.dir,
