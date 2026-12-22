@@ -14600,9 +14600,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.ids.borrow_mut().next_row_id()
     }
 
-    /// How many staged writes have been replayed into transaction overlays:
-    /// staging a batch write by write replays each write at most once
-    /// unless something else used the store in between.
     /// The deadlines (store-clock ms) a ledger read waiting for its
     /// transaction's own accepted commits asked its host to be woken at, in
     /// order. A white-box record: the host's wakes are deduplicated on the
@@ -14614,6 +14611,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.own_settle_wakes.borrow().clone()
     }
 
+    /// How many staged writes have been replayed into transaction overlays:
+    /// staging a batch write by write replays each write at most once
+    /// unless something else used the store in between.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn overlay_replays_for_test(&self) -> usize {
