@@ -520,26 +520,34 @@ mod tests {
         );
     }
 
-    /// This process's POSIX locks on the file at `path`, from `/proc/locks`.
+    /// Whether this process holds a POSIX record lock on the file `probe`
+    /// is open on. It asks the kernel with `F_OFD_GETLK`: an open file
+    /// description lock conflicts with a traditional POSIX lock even when
+    /// this same process holds it, so the kernel reports SQLite's lock with
+    /// this process's pid. (Reading `/proc/locks` instead is racy: it is
+    /// generated in chunks, so a line can be skipped while other tests take
+    /// and release locks.) `probe` must be a handle that is never closed,
+    /// such as a kept warm-up handle, or the check itself would drop the
+    /// locks.
     #[cfg(target_os = "linux")]
-    fn my_locks(path: &Path) -> usize {
-        let meta = std::fs::metadata(path).unwrap();
-        // `/proc/locks` names a file `MAJOR:MINOR:INODE`, the device in hex.
-        let dev = meta.dev();
-        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-        let file = format!("{major:02x}:{minor:02x}:{}", meta.ino());
-        let pid = std::process::id().to_string();
-        std::fs::read_to_string("/proc/locks")
-            .unwrap()
-            .lines()
-            .filter(|line| {
-                let fields: Vec<_> = line.split_whitespace().collect();
-                fields.contains(&"POSIX")
-                    && fields.contains(&pid.as_str())
-                    && fields.contains(&file.as_str())
-            })
-            .count()
+    fn holds_posix_lock(probe: &File) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a zeroed `flock` is a valid value, and `fcntl` only writes
+        // into it.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        // `l_len` 0: the whole file, whatever byte SQLite locks.
+        // SAFETY: a valid fd and a valid `flock` for `F_OFD_GETLK`.
+        let result = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) };
+        assert_eq!(
+            result,
+            0,
+            "F_OFD_GETLK: {}",
+            std::io::Error::last_os_error()
+        );
+        lock.l_type != libc::F_UNLCK as libc::c_short
+            && lock.l_pid == std::process::id() as libc::pid_t
     }
 
     /// The warm-up keeps the core's SQLite locks: alice's connection holds
@@ -570,28 +578,39 @@ mod tests {
             }
         }
         let files = StoreFiles::open(dir.path());
+        // The warm-up's kept handle on the store: never closed, so asking
+        // through it can't drop any lock.
+        let probe = kept_handle(&path).unwrap();
+        assert!(!holds_posix_lock(&probe), "no lock before alice opens it");
         let alice = rusqlite::Connection::open(&path).unwrap();
         let rows: i64 = alice
             .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 200);
-        let held = my_locks(&path);
-        assert!(held > 0, "a WAL-mode connection holds a lock on the store");
+        assert!(
+            holds_posix_lock(&probe),
+            "a WAL-mode connection holds a lock on the store"
+        );
 
         assert!(run(&WarmupPlan::new(&files, GIB, 70), 4, 4096).bytes > 0);
-        assert_eq!(my_locks(&path), held, "the warm-up left alice's lock alone");
+        assert!(
+            holds_posix_lock(&probe),
+            "the warm-up left alice's lock alone"
+        );
         // A second warm-up in the same process reuses the kept handles.
         let again = StoreFiles::open(dir.path());
         run(&WarmupPlan::new(&again, GIB, 70), 2, 4096);
         drop(again);
         drop(files);
-        assert_eq!(my_locks(&path), held, "dropping StoreFiles closes nothing");
+        assert!(
+            holds_posix_lock(&probe),
+            "dropping StoreFiles closes nothing"
+        );
 
         // Control: closing any other handle on the file drops alice's lock.
         drop(File::open(&path).unwrap());
-        assert_eq!(
-            my_locks(&path),
-            0,
+        assert!(
+            !holds_posix_lock(&probe),
             "closing a handle drops the process's locks"
         );
         drop(alice);
