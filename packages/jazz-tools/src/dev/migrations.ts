@@ -1322,12 +1322,16 @@ async function refuseEarlierVersion(
   const timestamped = snapshots
     .filter((snapshot) => snapshot.timestamp)
     .sort((a, b) => (a.file < b.file ? -1 : 1));
+  const last = timestamped.map((entry) => shortSchemaHash(entry.hash)).lastIndexOf(current);
   for (const [index, snapshot] of timestamped.entries()) {
     const hash = shortSchemaHash(snapshot.hash);
     if (hash === current || reached.has(hash)) continue;
     for (const before of timestamped.slice(0, index).reverse()) {
       if (!(await rowsPassUnchanged(before.schema, snapshot.schema))) continue;
-      steps.push({ fromHash: shortSchemaHash(before.hash), toHash: hash });
+      const fromHash = shortSchemaHash(before.hash);
+      // One older than the current version's last snapshot came before the
+      // undone edit, and may have been deployed.
+      if (fromHash !== current || index > last) steps.push({ fromHash, toHash: hash });
       break;
     }
   }

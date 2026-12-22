@@ -412,6 +412,32 @@ export const permissions = definePermissions({
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
 
+    it("doesn't list a snapshot from before the undone edit", async () => {
+      const root = await baseline({ todos: TODOS });
+      // An index added and removed again: a snapshot each, no migration.
+      for (const [name, table] of [
+        ["index", `${TODOS}.indexOnly(["title"])`],
+        ["no-index", TODOS],
+      ] as const) {
+        await writeSchema(root, { todos: table });
+        await createAppMigration({ cwd: root, name });
+        await generateApp({ cwd: root });
+      }
+      const before = await committed(root);
+      const snapshots = () => readdir(join(root, "migrations", "snapshots"));
+      const earlier = await snapshots();
+      expect(earlier).toHaveLength(3);
+      await writeSchema(root, { todos: EDITED });
+      await createAppMigration({ cwd: root, name: "add-n" });
+      await generateApp({ cwd: root });
+
+      await writeSchema(root, { todos: TODOS });
+      await follow(root, await refusal(generateApp({ cwd: root })), before);
+      expect(await snapshots()).toEqual(earlier);
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+
     it("lists no files to delete when another branch leads to the same versions", async () => {
       const root = await baseline({ todos: TODOS });
       await writeSchema(root, { todos: EDITED });
