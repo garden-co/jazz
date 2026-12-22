@@ -1201,6 +1201,75 @@ fn a_client_detaches_from_an_upstream_whose_frame_does_not_decode() {
     assert_eq!(titles(&tab), ["offline"]);
 }
 
+/// A tab's one-shot read that asks the server returns every row the server
+/// holds, though its worker hears that the read is settled before it hears
+/// the connection's new position (a slow socket delivers them apart). The
+/// worker used to answer as of its old position, and the tab hid the rows it
+/// had just been sent.
+///
+/// ```text
+/// server ──rows, read settled──► worker ──rows, read settled──► tab reads
+///        ──connection settled──► worker        (only now, too late for it)
+/// ```
+#[test]
+fn a_tabs_one_shot_read_misses_no_row_when_messages_arrive_one_by_one() {
+    for options in [
+        json!({ "tier": "remote" }),
+        json!({ "tier": "local-first", "first_load_remote_wait_ms": 60_000 }),
+    ] {
+        let server = authority();
+        let worker = open(0xc0);
+        worker.set_remote_link_hint("live").unwrap();
+        let up = worker.connect_upstream();
+        let down = server
+            .accept_subscriber(worker.author(), Default::default())
+            .unwrap();
+        let (tab, tab_up, tab_down) = tab_over(&worker, open(0xc1));
+        pump(&[(&up, &down), (&tab_up, &tab_down)]);
+
+        let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+        for held in 1..=3 {
+            server
+                .insert("notes", &title(&format!("note {held}")), &none())
+                .unwrap();
+            let mut read = pin!(tab.all(query.clone(), &options, None, None, None).unwrap());
+            let mut context = Context::from_waker(Waker::noop());
+            // Polled once, the read asks.
+            assert!(read.as_mut().poll(&mut context).is_pending());
+            let mut answer = None;
+            for _ in 0..50 {
+                block_on(tab.tick()).unwrap();
+                tab_down.receive(tab_up.take_outbound());
+                block_on(worker.tick()).unwrap();
+                down.receive(up.take_outbound());
+                block_on(server.tick()).unwrap();
+                // The worker serves the tab after each message, and the tab
+                // reads as soon as it is answered.
+                for frame in down.take_outbound() {
+                    up.receive([frame]);
+                    block_on(worker.tick()).unwrap();
+                    tab_up.receive(tab_down.take_outbound());
+                    block_on(tab.tick()).unwrap();
+                    if answer.is_none()
+                        && let Poll::Ready(rows) = read.as_mut().poll(&mut context)
+                    {
+                        answer = Some(rows.unwrap());
+                    }
+                }
+                if answer.is_some() {
+                    break;
+                }
+            }
+            let rows = jazz::binding_codec::decode_rows(&answer.expect("the read answers"))
+                .unwrap()
+                .iter()
+                .map(|batch| batch.rows.len())
+                .sum::<usize>();
+            assert_eq!(rows, held, "{options}");
+        }
+    }
+}
+
 /// The opening's rows of a fresh subscription on `binding`.
 fn opening_rows(links: &[(&Link, &Link)], binding: &Binding) -> usize {
     let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
