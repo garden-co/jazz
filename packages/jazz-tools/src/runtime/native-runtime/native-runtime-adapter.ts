@@ -389,6 +389,8 @@ type NativeDb = {
   reconnectNativeUpstream?(): void;
   /** Tell the core Db what the host knows about its path to the server. */
   setRemoteLinkHint?(state: string): void;
+  /** Tell the core Db whether this runtime is connecting its server link now. */
+  setUpstreamConnecting?(connecting: boolean): void;
   /** A fresh upstream link machine for this runtime's server WebSocket. */
   createUpstreamLink?(seed: number): NativeUpstreamLink;
   /** How many local commits still wait for the server's verdict. */
@@ -1223,6 +1225,8 @@ export class NativeRuntimeAdapter implements Runtime {
   private nativeLinkPoll: ReturnType<typeof setInterval> | null = null;
   private firstLoadWaitSeen = false;
   private readonly remoteLink = new RemoteLinkStatePublisher(() => this.readRemoteLinkState());
+  /** What the core Db was last told by {@link reportBackendConnecting}. */
+  private reportedConnecting = false;
   private readonly linkStatusPublisher = new DerivedStatePublisher<LinkStatus>(
     () => this.upstreamLinkStatus(),
     sameLinkStatus,
@@ -2103,10 +2107,26 @@ export class NativeRuntimeAdapter implements Runtime {
     );
   }
 
+  /**
+   * A backend's runtime has no connection manager to report its link
+   * ({@link setRemoteLinkHint}), and its core Db learns of a link only once
+   * it is up. Tell it while the link connects, so a read with
+   * `firstLoadRemoteWaitMs` waits for the connection, and stops when the
+   * attempt fails. No other read is affected.
+   */
+  private reportBackendConnecting(): void {
+    if (!this.trustedBackend || this.closed) return;
+    const connecting = this.readRemoteLinkState() === "connecting";
+    if (connecting === this.reportedConnecting) return;
+    this.reportedConnecting = connecting;
+    this.db.setUpstreamConnecting?.(connecting);
+  }
+
   private linkChanged(): void {
     if (this === this.ownerRuntime) {
       this.noteNativeAuthRestored();
       this.noteLinkFailure();
+      this.reportBackendConnecting();
     }
     this.signalEncryptionOnline();
     this.remoteLink.changed();

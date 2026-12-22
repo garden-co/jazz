@@ -3022,6 +3022,9 @@ pub(crate) struct Link {
     reported: bool,
     /// The own upstream was detached: a live report cannot hold reads.
     detached: bool,
+    /// When the host began connecting the own upstream, while it still is
+    /// ([`Db::set_upstream_connecting`]).
+    connecting: Option<Instant>,
 }
 
 /// A commit of this store's that the authority refused, kept with its
@@ -3570,6 +3573,17 @@ pub(crate) fn may_wait(link: Link) -> bool {
     }
 }
 
+/// Whether a first load told to wait for the server may: as [`may_wait`], or
+/// while the host connects the own upstream, for an attempt's window. Only
+/// reads that ask to wait consult the latter, so telling it to a store
+/// delays no other read.
+pub(crate) fn first_load_may_wait(link: Link) -> bool {
+    may_wait(link)
+        || link
+            .connecting
+            .is_some_and(|since| since.elapsed() < crate::options::REMOTE_LINK_ATTEMPT_WINDOW)
+}
+
 /// When a gated opening is released.
 pub(crate) struct Gate {
     /// The read it waits for: released once the current connection
@@ -3598,7 +3612,7 @@ impl Gate {
         }
         self.deadline
             .is_none_or(|deadline| Instant::now() < deadline)
-            && may_wait(self.hint.get())
+            && first_load_may_wait(self.hint.get())
     }
 
     pub(crate) fn open(&self) -> bool {
@@ -3613,7 +3627,7 @@ impl Gate {
             None => false,
             Some(deadline) => {
                 let open = Instant::now() >= deadline
-                    || !may_wait(link)
+                    || !first_load_may_wait(link)
                     || (self.live && link.hint != RemoteLinkHint::Live);
                 if !open {
                     self.wakes.wake_at(deadline);
@@ -3690,6 +3704,9 @@ impl Wakes {
     pub(crate) fn note_link(&self, link: Link) {
         if link.hint == RemoteLinkHint::Attempting {
             self.wake_at(link.since + crate::options::REMOTE_LINK_ATTEMPT_WINDOW);
+        }
+        if let Some(since) = link.connecting {
+            self.wake_at(since + crate::options::REMOTE_LINK_ATTEMPT_WINDOW);
         }
     }
 
@@ -12037,6 +12054,7 @@ impl Client {
             since: Instant::now(),
             reported: false,
             detached: false,
+            connecting: None,
         }));
         Client {
             node,
@@ -12182,6 +12200,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             client.forget_upstream = true;
             let mut link = client.hint.get();
             link.detached = false;
+            link.connecting = None;
             if !link.reported {
                 link.hint = RemoteLinkHint::Live;
             }
@@ -12611,6 +12630,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             reported: true,
             ..link
         });
+    }
+
+    /// Tell a replica whose host reports no [`RemoteLinkHint`] (its own
+    /// upstream says when it is live) that the host is connecting that
+    /// upstream, or no longer is: the attempt failed or was called off.
+    /// Until then a first load told to wait for the server
+    /// ([`FirstLoad::WaitForRemote`]) waits for the connection. No other
+    /// read does, unlike under [`RemoteLinkHint::Attempting`]. Connecting
+    /// the upstream ends it; an authority ignores it.
+    pub fn set_upstream_connecting(&self, connecting: bool) {
+        if let Some(client) = self.inner.without_overlay().client() {
+            let link = client.hint.get();
+            client.hint.set(Link {
+                connecting: connecting.then(Instant::now),
+                ..link
+            });
+        }
     }
 
     pub(crate) fn is_client(&self) -> bool {
@@ -13249,7 +13285,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if inner.non_durable.get() && tier != ReadTier::Remote {
                 return client.port.connected();
             }
-            may_wait(link) && !(live && link.hint != RemoteLinkHint::Live)
+            // Only a first load told to wait has a deadline and isn't strict.
+            let may_answer = if deadline.is_some() {
+                first_load_may_wait(link)
+            } else {
+                may_wait(link)
+            };
+            may_answer && !(live && link.hint != RemoteLinkHint::Live)
         };
         {
             let inner = self.inner.without_overlay();

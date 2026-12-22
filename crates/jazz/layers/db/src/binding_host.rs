@@ -2475,6 +2475,13 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         Ok(())
     }
 
+    /// Tell the store that the host is connecting its server link, or no
+    /// longer is ([`Db::set_upstream_connecting`]).
+    pub fn set_upstream_connecting(&self, connecting: bool) {
+        self.db.set_upstream_connecting(connecting);
+        self.hooks.progress.wake_all();
+    }
+
     // ---- large values ----
 
     /// Configure upload ingress and unpublished-tree expiry.

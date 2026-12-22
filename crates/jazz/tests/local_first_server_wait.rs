@@ -28,7 +28,7 @@ use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
 use common::{allow_all_policies, compile_schema};
 
@@ -550,4 +550,112 @@ fn a_read_asked_before_the_first_connection_waits_for_its_answer() {
         turn(&alice, Some(&server));
     }
     panic!("one-shot read did not complete within {MAX_TURNS} owner turns");
+}
+
+/// A backend's replica: its host reports no link hint, only that it is
+/// connecting its upstream.
+fn connecting_backend(node: u8) -> Db {
+    let backend = fresh_client(node);
+    block_on(backend.become_replica());
+    backend.set_upstream_connecting(true);
+    backend
+}
+
+/// A backend's first reads told to wait for the server wait while its
+/// connection is still being made, and open on the server's answer.
+///
+/// ```text
+/// alice (empty, connecting) ─ subscribe, one-shot (wait 60 s) ─ connect ══ server(a..j) ─► a..j
+/// ```
+#[test]
+fn a_connecting_backends_first_loads_wait_for_the_servers_answer() {
+    let server = seeded_server();
+    let alice = connecting_backend(0x78);
+    let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read = alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut read = pin!(read);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..3 {
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_withheld(&mut stream, &alice, None, 1);
+    }
+
+    connect(&alice, &server);
+    let (reset, mut rows, settled) = opening(first_event(&mut stream, &alice, Some(&server)));
+    rows.sort();
+    assert!(reset && settled, "the opening is the server's answer");
+    assert_eq!(rows, all_rows());
+    for _ in 0..MAX_TURNS {
+        if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            let SerializedReadResult::Rows(rows) = result.expect("one-shot read") else {
+                panic!("items is a row query");
+            };
+            let mut rows: Vec<RowUuid> = rows.iter().map(|row| row.row_uuid()).collect();
+            rows.sort();
+            assert_eq!(rows, all_rows());
+            return;
+        }
+        turn(&alice, Some(&server));
+    }
+    panic!("one-shot read did not complete within {MAX_TURNS} owner turns");
+}
+
+/// Reads waiting for a backend's connection answer locally as soon as the
+/// attempt fails, and reads opened after it don't wait at all.
+///
+/// ```text
+/// alice (empty, connecting) ─ subscribe, one-shot (wait 60 s) ─ attempt fails ─► empty, unsettled
+/// ```
+#[test]
+fn a_backends_failed_connection_releases_its_waiting_first_loads() {
+    let alice = connecting_backend(0x79);
+    let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read = alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut read = pin!(read);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    assert_withheld(&mut stream, &alice, None, 3);
+
+    alice.set_upstream_connecting(false);
+    let Poll::Ready(Ok(SerializedReadResult::Rows(rows))) = read.as_mut().poll(&mut context) else {
+        panic!("the one-shot answers locally once the attempt failed");
+    };
+    assert!(rows.is_empty());
+    let (reset, rows, settled) = opening(first_event(&mut stream, &alice, None));
+    assert!(reset && rows.is_empty() && !settled);
+
+    assert!(one_shot(&alice, None, &items(), first_load_remote_wait(LONG), 1).is_empty());
+}
+
+/// Only reads told to wait do: while a backend connects, a plain local-first
+/// one-shot, subscription and serializable transaction read answer at once.
+///
+/// ```text
+/// alice (empty, connecting) ─ one-shot, subscribe, serializable read ─► empty at once
+/// ```
+#[test]
+fn a_connecting_backend_delays_no_read_that_did_not_ask_to_wait() {
+    let alice = connecting_backend(0x7a);
+    let plain = || ReadOpts::for_read_tier(jazz::db::ReadTier::LocalFirst);
+    assert!(one_shot(&alice, None, &items(), plain(), 1).is_empty());
+    let mut stream = subscribe(&alice, &items(), plain());
+    let (_, rows, _) = opening(
+        stream
+            .try_next_event()
+            .expect("the opening is not withheld"),
+    );
+    assert!(rows.is_empty());
+
+    let tx = OpenTransactionId::new();
+    block_on(alice.begin_serializable(tx)).expect("begin");
+    let prepared = alice.prepare_query(&items()).expect("prepare query");
+    let transaction = alice.tx_ref(tx);
+    let mut read = pin!(transaction.all_prepared_with(&prepared, false));
+    let mut context = Context::from_waker(Waker::noop());
+    let Poll::Ready(rows) = read.as_mut().poll(&mut context) else {
+        panic!("a serializable read waited for the connection without asking to");
+    };
+    assert!(rows.expect("serializable read").is_empty());
 }
