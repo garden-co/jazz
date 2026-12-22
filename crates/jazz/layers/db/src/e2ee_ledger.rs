@@ -20,6 +20,12 @@ pub struct LedgerRead {
     pub rows: Vec<(CurrentRow, u64)>,
     /// The cut every row was read at: the transaction's snapshot.
     pub through: u64,
+    /// Whether the global authority answered this read (directly, or
+    /// through relays that settle by their upstream), so its rows are
+    /// complete through `through`. `false` when the replica answered
+    /// instead, at the cut it knows (a `LocalFirst` read whose link could
+    /// not answer): rows accepted by `through` may then be missing.
+    pub authority: bool,
 }
 
 /// Where a provisional read's row stands.
@@ -152,7 +158,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         // Boxed: the read's state stays off the stack of the runtime that
         // polls it, whose own futures are deep already.
         let opts = ReadOpts::for_read_tier(tier);
-        let (rows, snapshot) =
+        let (rows, snapshot, authority) =
             Box::pin(self.all_prepared_admitted(prepared, None, &opts, None, true)).await?;
         // The transaction was serializable when the read was admitted, and
         // closing it fails the read above; refuse rather than panic should
@@ -167,6 +173,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         Ok(LedgerRead {
             rows: rows.collect(),
             through,
+            authority,
         })
     }
 }
