@@ -3137,7 +3137,14 @@ pub(crate) struct Client {
     /// A live read's position, the connection's, or an own commit past
     /// them moved since results last ran.
     visibility_moved: bool,
-    answers: HashMap<u64, Option<Result<(Pos, Vec<[u8; 16]>), Error>>>,
+    /// One-shot reads asked upstream, by id: `None` until answered. An
+    /// answer is the position it is complete through, the rows it listed,
+    /// and whether the global authority answered it
+    /// ([`SyncMessage::Settled`]'s `global`).
+    answers: HashMap<u64, Option<Result<(Pos, Vec<[u8; 16]>, bool), Error>>>,
+    /// A relayed read's upstream answer, by its id: the count of this
+    /// store's removals when it arrived (see [`FetchedAnswer`]).
+    answered_removals: HashMap<u64, u64>,
     /// Permission preflights asked for; `None` until answered.
     advice: HashMap<u64, Option<PermissionAdvice>>,
     /// Preflights waiting to be sealed before they are sent, by id: their
@@ -3445,6 +3452,68 @@ type RelayedAnswer = (
     Vec<[u8; 16]>,
     u64,
 );
+
+/// The removals from one stored table's current rows that wrote no newer
+/// version: an eviction, a version dropped, a current version hidden. Each
+/// is numbered from one count for the whole store
+/// (`Store::removal_seq`), and made by the listing of one upstream answer
+/// (`by`, which carries out what that answer says) or by anything else
+/// (`None`). Kept: the last removal, by whom, and the last one by anything
+/// else, which answers whether a removal since a point was made by
+/// anything but a given answer. In memory: what it judges (a relay's
+/// answers in flight) does not outlive the process either.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Removals {
+    last: u64,
+    by: Option<u64>,
+    /// The last removal by anything but `by`.
+    other: u64,
+}
+
+impl Removals {
+    fn note(&mut self, seq: u64, by: Option<u64>) {
+        if by.is_none() || by != self.by {
+            self.other = self.last;
+            self.by = by;
+        }
+        self.last = seq;
+    }
+
+    /// Whether a removal after `since` was made by anything but the
+    /// listing of upstream answer `answer`.
+    fn since_except(&self, since: u64, answer: u64) -> bool {
+        if self.by == Some(answer) {
+            self.other > since
+        } else {
+            self.last > since
+        }
+    }
+}
+
+/// An upstream answer to a one-shot read this store asked for, as
+/// [`Removals`] judge it: the read's id, whose own listing's removals are
+/// the answer's doing, and the count of this store's removals when the
+/// answer arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnswerMark {
+    pub(crate) id: u64,
+    pub(crate) removals: u64,
+}
+
+/// The upstream's answer to a session's one-shot read a relay asked for:
+/// the position it is complete through, and whether it was the global
+/// authority's with every row it asked for whole arrived. The relay
+/// settles the session's read at that position, not at its own later
+/// one: a position it learned since (another read's, its own commit's)
+/// is not this answer's ([`SyncMessage::Settled`]'s `global`).
+/// `mark` names the relay's read upstream and what this store had removed
+/// when the answer arrived ([`AnswerMark`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FetchedAnswer {
+    through: u64,
+    global: bool,
+    mark: AnswerMark,
+}
 
 /// A session's one-shot `Read` a relay asked its upstream for.
 struct RelayedFetch {
@@ -3879,8 +3948,10 @@ pub(crate) struct Session {
     /// session's when it declares none.
     bundle: Option<crate::catalogue::BundleId>,
     /// Fetches whose upstream answer arrived, or that this relay already
-    /// asked its upstream to refresh: served from this store.
-    fetched_upstream: BTreeSet<u64>,
+    /// asked its upstream to refresh: served from this store. Each with
+    /// that answer, if its upstream gave one this relay waited for (see
+    /// [`FetchedAnswer`]); `None`: served from this store alone.
+    fetched_upstream: BTreeMap<u64, Option<FetchedAnswer>>,
     /// Of those, the ones that admit their rows by other rows: the rows
     /// their upstream's answer listed, and the seq it is complete through.
     /// The session is served only those ([`listed_only`]).
@@ -4011,7 +4082,7 @@ impl Session {
             backlog_reads: (None, HashMap::new()),
             version: None,
             bundle: None,
-            fetched_upstream: BTreeSet::new(),
+            fetched_upstream: BTreeMap::new(),
             fetched_listed: HashMap::new(),
             parked_pulls: Vec::new(),
             deferred_masks: BTreeSet::new(),
@@ -8128,6 +8199,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         key: &[u8],
         at: u64,
     ) -> Result<(), Error> {
+        // Its current version stays, hidden from reads of current rows:
+        // nothing newer is written.
+        self.note_removal(table);
         self.mark_withheld(table, row, key, Some(at)).await
     }
 
@@ -8815,13 +8889,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Drop a row's current version and its history from `from` up.
     /// The dropped image is kept for dispatch: keyed invalidation reads old
-    /// images from history, which this removes.
+    /// images from history, which this removes. `replaced`: the caller
+    /// writes the row's version again right after (a newer one, or the one
+    /// it goes back to), so the row does not leave the current rows and
+    /// this is no removal (see [`Removals`]).
     async fn drop_row(
         &self,
         table: &str,
         row: RowUuid,
         key: &[u8],
         from: Pos,
+        replaced: bool,
     ) -> Result<(), Error> {
         // A whole row leaving (an eviction): a mark or copy row stays while
         // its target row's image does, and goes with it (E2EE §5.7,
@@ -8830,7 +8908,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if whole && self.merge_target_held(table, row).await? {
             return Ok(());
         }
-        self.drop_row_versions(table, row, key, from).await?;
+        self.drop_row_versions(table, row, key, from, replaced)
+            .await?;
         if whole && !self.authority.get() {
             self.drop_target_merge_rows(table, row, key).await?;
         }
@@ -8843,9 +8922,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         key: &[u8],
         from: Pos,
+        replaced: bool,
     ) -> Result<(), Error> {
         if let Some(image) = self.current_image(table, row, key).await? {
             self.gone.borrow_mut().push(image);
+        }
+        // An eviction (`AccessLost`, another answer's listing), or a
+        // version dropped that nothing writes again: the row may be gone
+        // with no newer version.
+        if !replaced {
+            self.note_removal(table);
         }
         self.forget_current(table, row, key);
         let id = row.0.as_bytes().to_vec();
@@ -8891,7 +8977,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<(), Error> {
         for merge in self.merge_row_ids_of_target(table, row, key).await? {
             let merges = self.merge_table()?.stored;
-            self.drop_row_versions(&merges, merge, &[], Pos::default())
+            self.drop_row_versions(&merges, merge, &[], Pos::default(), false)
                 .await?;
         }
         Ok(())
@@ -8954,7 +9040,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 } else {
                     Pos::UNSETTLED
                 };
-                self.drop_row(&image.table, row, &image.key, floor).await?;
+                // Replaced by the newer version written below, the older one
+                // kept as history: no removal, unless the newer one is
+                // purged and keeps none.
+                self.drop_row(&image.table, row, &image.key, floor, !image.purged)
+                    .await?;
                 // An accepted version that replaces a relay's unsettled one
                 // may be one this replica already held as history (the one
                 // the relay's was over): it is current now, not both.
@@ -9002,6 +9092,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await
             .map_err(storage)?;
         if deleted != 0 {
+            // Versions below the floor are gone: a read at a position
+            // before it may lack the row, with nothing newer written for it.
+            self.note_removal(table);
             self.forget_current(table, row, key);
             self.changed
                 .borrow_mut()
@@ -9033,7 +9126,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     async fn evict(&self, table: &str, row: RowUuid, key: &[u8]) -> Result<(), Error> {
-        self.drop_row(table, row, key, Pos::default()).await
+        self.drop_row(table, row, key, Pos::default(), false).await
     }
 
     /// The server evicted a row: this reader cannot read it. A row pending
@@ -11978,6 +12071,7 @@ impl Client {
 
     fn forget_once(&mut self, id: u64) {
         self.answers.remove(&id);
+        self.answered_removals.remove(&id);
         self.owed.remove(&id);
         self.reads.remove(&id);
         self.port.queues.outbox.borrow_mut().retain(|message| {
@@ -12106,6 +12200,7 @@ impl Client {
             newest_foreign: HashMap::new(),
             visibility_moved: false,
             answers: HashMap::new(),
+            answered_removals: HashMap::new(),
             advice: HashMap::new(),
             #[cfg(feature = "e2ee-client")]
             parked_advice: HashMap::new(),
@@ -13267,8 +13362,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Ask the server for one read and wait for its answer, unless the
     /// link cannot answer or `deadline` passes. Returns the server seq the
-    /// answer is complete through and the rows it listed, if it answered,
-    /// or why it refused.
+    /// answer is complete through, the rows it listed, and whether the
+    /// global authority answered it (directly, or through relays that
+    /// settle by their upstream: [`SyncMessage::Settled`]'s `global`), if
+    /// it answered, or why it refused. An answer whose left-out rows,
+    /// asked for whole, had not arrived when the read stopped waiting for
+    /// them is not the authority's: the replica may hold them as it last
+    /// had them.
     /// `strict` (a Remote read): the read waits for an answer while the
     /// link is down or there is no server, asking again on each new
     /// connection, since an answer the last one owed is lost with it.
@@ -13290,7 +13390,38 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         coverage: Option<&dyn Fn() -> bool>,
         strict: bool,
         view: &ReadViewSourceSpec,
-    ) -> Result<Option<(Pos, Vec<[u8; 16]>)>, Error> {
+    ) -> Result<Option<(Pos, Vec<[u8; 16]>, bool)>, Error> {
+        Ok(self
+            .fetch_marked(
+                prepared,
+                pinned,
+                include_deleted,
+                reach,
+                deadline,
+                coverage,
+                strict,
+                view,
+            )
+            .await?
+            .map(|(answer, _)| answer))
+    }
+
+    /// [`Self::fetch`], with what this store had removed when the answer
+    /// arrived ([`AnswerMark`]): a read of this store at the answer's
+    /// position is the answer's result only while nothing it depends on
+    /// was removed since.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_marked(
+        &self,
+        prepared: &PreparedQuery,
+        pinned: Option<(Pos, PinnedRead)>,
+        include_deleted: bool,
+        reach: RemoteReach,
+        deadline: Option<Instant>,
+        coverage: Option<&dyn Fn() -> bool>,
+        strict: bool,
+        view: &ReadViewSourceSpec,
+    ) -> Result<Option<((Pos, Vec<[u8; 16]>, bool), AnswerMark)>, Error> {
         let tier = reach.tier;
         let lease = self.write_operation().await;
         // Held on a live link: leaving it (even for a new attempt) releases
@@ -13350,7 +13481,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             db: self,
             asked: None,
         };
-        let answer = loop {
+        let mut answer = loop {
             let step = self
                 .poll_operation(|| {
                     let inner = self.inner.without_overlay();
@@ -13360,7 +13491,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         && let Some(Some(_)) = client.answers.get(&id)
                     {
                         let answer = client.answers.remove(&id).flatten().expect("answered");
-                        return Poll::Ready(answer.map(|a| std::ops::ControlFlow::Break(Some(a))));
+                        let mark = AnswerMark {
+                            id,
+                            removals: client.answered_removals.remove(&id).unwrap_or(0),
+                        };
+                        return Poll::Ready(
+                            answer.map(|a| std::ops::ControlFlow::Break(Some((a, mark)))),
+                        );
                     }
                     // A non-strict read falls back to local data if its request
                     // belonged to a replaced link, even if it missed the disconnect.
@@ -13468,7 +13605,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     let inner = self.inner.without_overlay();
                     let client = inner.client().expect("client");
                     if !client.owes(id) {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(true));
                     }
                     // As for its answer: a link this store refused answers
                     // nothing, and a Remote read fails with why.
@@ -13480,7 +13617,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if (!strict && (replaced || !answerable(inner)))
                         || deadline.is_some_and(|d| Instant::now() >= d)
                     {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Ok(false));
                     }
                     Poll::Pending
                 })
@@ -13488,7 +13625,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Some(mut client) = self.inner.without_overlay().client_mut() {
                 client.owed.remove(&id);
             }
-            waited?;
+            // Stopped waiting before the rows arrived: the result is
+            // partly the replica's.
+            if !waited? && let Some(((_, _, global), _)) = &mut answer {
+                *global = false;
+            }
         }
         // An answer lists its result's rows (as of `at`, for a pinned
         // read): cached rows the replica's settled view of it holds and the
@@ -14759,6 +14900,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         through,
                                         if save_after { read.watermark } else { None },
                                         asks,
+                                        id,
                                     ));
                                 }
                             }
@@ -14770,7 +14912,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.owed.insert(id, None);
                             }
                             if let Some(slot) = client.answers.get_mut(&id) {
-                                *slot = Some(Ok((at, members.unwrap_or_default())));
+                                *slot = Some(Ok((at, members.unwrap_or_default(), global)));
+                                // What this store removed by now is before
+                                // the answer ([`AnswerMark`]).
+                                client.answered_removals.insert(id, inner.removal_seq.get());
                                 client.relay_ready |=
                                     client.relayed_fetches.iter().any(|f| f.upstream == id);
                             }
@@ -15227,9 +15372,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // replica's view of that result holds and the server's lacks lost
         // their listing (INV-SYNC-14), as rows a commit took away do. A
         // resumed opening lists its result too.
-        for (query, binding, include_deleted, view, listed, through, watermark, asks) in
+        for (query, binding, include_deleted, view, listed, through, watermark, asks, id) in
             answered_remotes
         {
+            // Carries out answer `id`: it removes nothing the answer lists.
+            // `removal_source` is store-wide and held across the await
+            // below: safe under the write lease, which this tick holds, so
+            // no other removal runs meanwhile.
+            debug_assert!(self.holds_write_operation());
+            let inner = self.inner.without_overlay();
+            debug_assert_eq!(inner.removal_source.get(), None);
+            inner.removal_source.set(Some(id));
             let asked = self
                 .evict_unanswered(
                     query,
@@ -15241,6 +15394,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     asks.is_some(),
                 )
                 .await;
+            inner.removal_source.set(None);
             if let Some(id) = asks {
                 let client = &mut *self.inner.without_overlay().client_mut().expect("client");
                 match &asked {
@@ -15250,8 +15404,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             *slot = Some(rows.clone());
                         }
                     }
+                    // Its left-out rows were never asked for whole: what
+                    // the replica holds of them is not the answer's.
                     Err(_) => {
                         client.owed.remove(&id);
+                        if let Some(Some(Ok((_, _, global)))) = client.answers.get_mut(&id) {
+                            *global = false;
+                        }
                     }
                 }
             }
@@ -15714,12 +15873,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .collect();
         for ((table, row, key), image) in &baseline {
             match image {
+                // Back to the baseline: the row keeps a version, no
+                // removal. One with none leaves until a replay writes it.
                 Some(image) => {
                     let at = image.at;
-                    inner.drop_row(table, *row, key, at).await?;
+                    inner.drop_row(table, *row, key, at, true).await?;
                     inner.put_image(image, false).await?;
                 }
-                None => inner.drop_row(table, *row, key, Pos::default()).await?,
+                None => {
+                    inner
+                        .drop_row(table, *row, key, Pos::default(), false)
+                        .await?
+                }
             }
         }
         // Pending ops name tables and columns by stored names, whichever
@@ -15782,7 +15947,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     return Err(error);
                                 };
                                 let at = image.at;
-                                inner.drop_row(table, *row, key, at).await?;
+                                inner.drop_row(table, *row, key, at, false).await?;
                                 inner.apply(&prepared, tx, retention).await.map(drop)
                             }
                             other => other.map(drop),
@@ -15798,7 +15963,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .map(|i| i.at)
                             != Some(image.at)
                         {
-                            inner.drop_row(table, *row, branch, image.at).await?;
+                            inner.drop_row(table, *row, branch, image.at, false).await?;
                             inner.put_image(image, false).await?;
                         }
                     }
@@ -15982,11 +16147,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let client = &mut *client;
         client.held_fates.retain(|held| held.session != index);
         let answers = &mut client.answers;
+        let answered_removals = &mut client.answered_removals;
         let reads = &mut client.reads;
         client.relayed_fetches.retain(|fetch| {
             let keep = fetch.session != index;
             if !keep {
                 answers.remove(&fetch.upstream);
+                answered_removals.remove(&fetch.upstream);
                 reads.remove(&fetch.upstream);
             }
             keep
@@ -16042,6 +16209,93 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok((!ready.is_empty()).then_some(ready))
     }
 
+    /// Note a removal from stored `table`'s current rows that writes no
+    /// newer version (see [`Removals`]).
+    fn note_removal(&self, table: &str) {
+        let seq = self.removal_seq.get() + 1;
+        self.removal_seq.set(seq);
+        self.removals
+            .borrow_mut()
+            .entry(table.to_owned())
+            .or_default()
+            .note(seq, self.removal_source.get());
+    }
+
+    /// The stored tables a read of `prepared` as `identity`, in `read`'s
+    /// view, depends on: those its compiled SQL and its watches read and
+    /// those their read policies read ([`Self::read_dependencies_in`]), and
+    /// its array relations' (nested ones too). What [`Self::removed_since`] and
+    /// [`Self::newer_than`] judge an answer's result by, for a read run
+    /// without its tables at hand.
+    pub(crate) async fn answer_dependencies(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+    ) -> Result<BTreeSet<String>, Error> {
+        let namespace = self.read_namespace(prepared).await?;
+        self.with_relation_tables(
+            prepared,
+            &self.read_dependencies_in(prepared, identity, read, namespace)?,
+        )
+    }
+
+    /// Whether this store removed, since upstream answer `answer` arrived,
+    /// a row of a stored table in `read` without writing a newer version
+    /// (an eviction, a row hidden, versions dropped below a history
+    /// floor), other than by the answer's own listing
+    /// ([`Removals`]). A read of this store, at the answer's position or
+    /// now, may then lack a row of the answer's result. A history table
+    /// counts as its current table.
+    pub(crate) fn removed_since(&self, read: &BTreeSet<String>, answer: AnswerMark) -> bool {
+        let removals = self.removals.borrow();
+        read.iter()
+            .map(|table| table.strip_suffix("__h").unwrap_or(table))
+            .any(|table| {
+                removals
+                    .get(table)
+                    .is_some_and(|removals| removals.since_except(answer.removals, answer.id))
+            })
+    }
+
+    /// Whether a stored table in `read` holds a version past authority seq
+    /// `through`: accepted after it, or not accepted yet. A read of this
+    /// store as it is now may then differ from its result as of `through`:
+    /// a row may have entered or left it, by a change to the row itself or
+    /// to a row its filters or relations read. A history table counts as
+    /// its current table, whose newest versions are newer. One indexed
+    /// lookup (`_clock`) per table.
+    pub(crate) async fn newer_than(
+        &self,
+        read: &BTreeSet<String>,
+        through: u64,
+    ) -> Result<bool, Error> {
+        let physical = self.physical();
+        let stored: BTreeSet<&str> = read
+            .iter()
+            .map(|table| table.strip_suffix("__h").unwrap_or(table))
+            .filter(|table| physical.tables.contains_key(*table))
+            .collect();
+        for table in stored {
+            let newer: i64 = self
+                .conn
+                .cached_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM {} WHERE _clock > ?1)",
+                        quote(table)
+                    ),
+                    [through as i64],
+                    |r| r.get(0),
+                )
+                .await
+                .map_err(storage)?;
+            if newer != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn relayed_fetches_ready(&self, index: usize) -> (Vec<SyncMessage>, Vec<RelayedAnswer>) {
         let Some(mut client) = self.client_mut() else {
             return (Vec::new(), Vec::new());
@@ -16082,6 +16336,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             let answer = client.answers.remove(&fetch.upstream).flatten();
+            let removals = client.answered_removals.remove(&fetch.upstream);
+            // Given up before the rows its answer left out arrived whole:
+            // this store may hold them as it last had them.
+            let owed = client.owes(fetch.upstream);
             client.owed.remove(&fetch.upstream);
             let SyncMessage::Read { id, .. } = fetch.message else {
                 continue;
@@ -16093,7 +16351,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     code: error.code,
                     message: error.message,
                 }),
-                Some(Ok((through, listed))) => {
+                Some(Ok((through, listed, global))) => {
                     // A read pinned past what the upstream had settled was
                     // answered as of what it had: so is the session's.
                     let mut message = fetch.message;
@@ -16129,9 +16387,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             ));
                         }
                     }
-                    ready.push((*id, message));
+                    ready.push((
+                        *id,
+                        message,
+                        Some(FetchedAnswer {
+                            through: through.seq,
+                            global: global && !owed,
+                            mark: AnswerMark {
+                                id: fetch.upstream,
+                                // Counted when it arrived; without that
+                                // count nothing says what was removed
+                                // before it.
+                                removals: removals.unwrap_or(0),
+                            },
+                        }),
+                    ));
                 }
-                None => ready.push((*id, fetch.message)),
+                None => ready.push((*id, fetch.message, None)),
             }
         }
         if kept.iter().any(|fetch| !fetch.strict) {
@@ -16153,8 +16425,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let ready = ready
             .into_iter()
-            .map(|(id, message)| {
-                session.fetched_upstream.insert(id);
+            .map(|(id, message, answer)| {
+                session.fetched_upstream.insert(id, answer);
                 message
             })
             .collect();
@@ -16862,7 +17134,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         &[&image.id.to_vec(), &image.key, &from],
                     ).await?
                     .pop();
-                self.drop_row(table, row, &image.key, Pos::UNSETTLED)
+                // Back to the version under it: no removal, unless there
+                // is none and the row leaves.
+                self.drop_row(table, row, &image.key, Pos::UNSETTLED, under.is_some())
                     .await?;
                 if let Some(under) = under {
                     self.forget_history_version(table, row, &image.key, rank(&under))
@@ -17488,6 +17762,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             )
             .then(|| message.clone());
+            // Its upstream's answer, if it had one: kept should it be
+            // served again below.
+            let fetched_answer = read.and_then(|id| {
+                self.inner.without_overlay().sessions.borrow()[index]
+                    .fetched_upstream
+                    .get(&id)
+                    .copied()
+                    .flatten()
+            });
             // A message served while the chunk store fetches the nodes it
             // needs is served again once they arrive.
             let again = (fetch.is_none() && self.inner.without_overlay().chunks.store().is_some())
@@ -17528,7 +17811,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     self.inner.without_overlay().sessions.borrow_mut()[index]
                         .fetched_upstream
-                        .insert(id);
+                        .insert(id, fetched_answer);
                     let fetch = fetch.expect("a fetch");
                     self.note_held(&mut barrier, &fetch);
                     held.push_back(fetch);
@@ -20374,13 +20657,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // the next. A read as of a snapshot reference is this
                 // store's: the reference names commits it settled.
                 let snapshot = frozen_at(&view).cloned();
+                // Served after its upstream's answer (see
+                // `Session::fetched_upstream`).
+                let mut fetched_answer = None;
                 let (relay, refresh) = if matches!(*view, ReadViewSourceSpec::Snapshot { .. }) {
                     (None, false)
                 } else {
                     let inner = self.inner.without_overlay();
-                    let answered = inner.sessions.borrow_mut()[index]
+                    let fetched = inner.sessions.borrow_mut()[index]
                         .fetched_upstream
                         .remove(&id);
+                    let answered = fetched.is_some();
+                    fetched_answer = fetched.flatten();
                     let client = inner.client();
                     let upstream = client
                         .as_ref()
@@ -20620,10 +20908,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     Some(_) => listed_read(&prepared),
                     None => std::borrow::Cow::Borrowed(&prepared),
                 };
-                let mut rows = if local && !session_read_decodes_cells() {
-                    inner.run_without_cells(&run, policy, &read).await?
+                // The tables it read (its compiled SQL's and its array
+                // relations'): a relay judges its upstream's answer by them.
+                let (mut rows, read_tables) = if local && !session_read_decodes_cells() {
+                    (
+                        inner.run_without_cells(&run, policy, &read).await?,
+                        BTreeSet::new(),
+                    )
                 } else {
-                    inner.run(&run, policy, &read).await?
+                    inner.run_with_deps(&run, policy, &read).await?
                 };
                 inner.sessions.borrow_mut()[index]
                     .fetched_listed
@@ -20881,8 +21174,50 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
                 let mut tx_ids = inner.tx_ids(&seqs).await?;
                 tx_ids.extend(named);
-                let through = at.unwrap_or_else(|| inner.served_through());
                 let authority = inner.client().is_none();
+                // A relay settles a read its upstream answered at that
+                // answer's position, not at its own: the connection's
+                // position may have moved past the answer since (another
+                // read's settle, a fate of its own commit), and the answer
+                // backs nothing past it. It is the answer's result only while
+                // this store has removed nothing the read depends on since
+                // the answer arrived (an eviction, a row hidden, older
+                // versions dropped below a history floor), other than by
+                // the answer's own listing. A pinned read is as of a
+                // position no later than the answer's, and reads accepted
+                // versions alone: later versions leave it as it was. An
+                // unpinned one reads this store as it is now: it is the
+                // answer's result only while no table the read depends on
+                // has a version past the answer (accepted since, or
+                // pending), since such a version may have moved a row into
+                // or out of the result. Otherwise it settles at this
+                // store's position, as its own.
+                let (through, global) = match fetched_answer {
+                    // A session of another identity (at a system relay) is
+                    // served under its read policies, evaluated here over
+                    // the rows this store holds for itself: the rows they
+                    // read need not be here, so the result is this store's,
+                    // never the authority's.
+                    _ if !authority && policy.is_some() => {
+                        (at.unwrap_or_else(|| inner.served_through()), false)
+                    }
+                    Some(answer) if !authority => {
+                        let backed = !inner.removed_since(&read_tables, answer.mark)
+                            && (at.is_some()
+                                || !inner.newer_than(&read_tables, answer.through).await?);
+                        if answer.global && backed {
+                            (at.unwrap_or(answer.through), true)
+                        } else {
+                            (at.unwrap_or_else(|| inner.served_through()), false)
+                        }
+                    }
+                    // A strict read at a relay is served once its upstream
+                    // answered, from the settled rows alone.
+                    _ => (
+                        at.unwrap_or_else(|| inner.served_through()),
+                        authority || strict,
+                    ),
+                };
                 // Name the writers first: a failure leaves the session as it was.
                 inner.mark_written(&mut images).await?;
                 let features = self.session_features(index);
@@ -20910,9 +21245,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     id,
                     through,
                     members: Some(rows.iter().map(|r| *r.id.0.as_bytes()).collect()),
-                    // A strict read at a relay is served once its upstream
-                    // answered, from the settled rows alone.
-                    global: authority || strict,
+                    global,
                 });
             }
             SyncMessage::Commit {
@@ -23225,7 +23558,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 };
                 {
                     // It reads as far as the answer it fetched settled.
-                    if let Some((at, _)) = &fetched
+                    if let Some((at, ..)) = &fetched
                         && spec.position == Position::Known
                     {
                         spec.position = Position::At(*at);
@@ -23239,10 +23572,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .run_for_reader_reporting(&run, identity, &spec, false)
                         .await?;
                     match &fetched {
-                        Some((_, listed)) if as_of.is_some() => {
+                        Some((_, listed, _)) if as_of.is_some() => {
                             listed_as_of(&prepared.query, &mut roots, listed);
                         }
-                        Some((at, listed)) => {
+                        Some((at, listed, _)) => {
                             listed_only(&prepared.query, &mut roots, at.seq, listed);
                         }
                         None => {}
