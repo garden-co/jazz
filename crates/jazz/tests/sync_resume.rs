@@ -3880,3 +3880,66 @@ fn a_resumed_snapshot_read_checks_100_rows_in_two_statements_at_a_limit_of_100()
 fn a_resumed_snapshot_read_checks_101_rows_in_two_statements_at_a_limit_of_100() {
     assert_eq!(every_row_checked_at_a_limit_of_100(101), [100, 9]);
 }
+
+/// Access lost and regained after the snapshot two transactions share,
+/// between their reads: the later read returns what a fresh one would,
+/// though the access changes are past its snapshot. The earlier answer
+/// was judged while access was lost.
+///
+/// ```text
+/// tx A reads rooms (S) ── tx B reads rooms (C = S)
+/// membership moved to room 1 ──► tx A reads messages at S: none
+/// membership moved back to room 0 ──► tx B reads messages at C: m0, m2, m4
+/// ```
+#[test]
+fn access_lost_and_regained_after_a_shared_snapshot_leaves_a_later_read_whole() {
+    let server = seeded(3);
+    let (client, _upstream, _shipped, resumes) = alice_on(&server);
+    let rooms = client.prepare_query(&Query::from("rooms")).unwrap();
+    let first_tx = jazz::tools::OpenTransactionId::new();
+    let second_tx = jazz::tools::OpenTransactionId::new();
+    for tx in [first_tx, second_tx] {
+        block_on(client.begin_serializable(tx)).unwrap();
+        drive_with(&server, &client, client.tx_ref(tx).all_prepared(&rooms)).unwrap();
+    }
+    let move_membership = |room: u32| {
+        block_on(server.update(
+            "memberships",
+            id(2, 0),
+            cells(&[("room", Value::Uuid(id(1, room).0))]),
+            Default::default(),
+        ))
+        .unwrap();
+    };
+    let messages_query = client.prepare_query(&Query::from("messages")).unwrap();
+
+    move_membership(1);
+    let first = drive_with(
+        &server,
+        &client,
+        client.tx_ref(first_tx).all_prepared(&messages_query),
+    )
+    .unwrap();
+    client.abandon_transaction_handle(first_tx).unwrap();
+    assert!(first.is_empty(), "alice cannot read room 0 now");
+
+    move_membership(0);
+    let asked = resumes.borrow().len();
+    let second = drive_with(
+        &server,
+        &client,
+        client.tx_ref(second_tx).all_prepared(&messages_query),
+    )
+    .unwrap();
+    client.abandon_transaction_handle(second_tx).unwrap();
+    assert_eq!(resumes.borrow()[asked..], [true], "it asks to resume");
+    assert_eq!(
+        bodies(&second),
+        [
+            (id(3, 0), "m0".to_owned()),
+            (id(3, 2), "m2".to_owned()),
+            (id(3, 4), "m4".to_owned())
+        ],
+        "the result a fresh snapshot read returns"
+    );
+}
