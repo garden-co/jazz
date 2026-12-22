@@ -3496,6 +3496,17 @@ impl NapiDb {
         Ok(())
     }
 
+    /// Tell the store that this host is connecting its server link, or no
+    /// longer is, for a host that reports no remote link hint (a backend).
+    /// Only local-first reads that wait for the server on first load wait
+    /// for the connection.
+    #[napi(js_name = "setUpstreamConnecting")]
+    pub fn set_upstream_connecting(&self, connecting: bool) -> js::Result<()> {
+        self.binding()?.set_upstream_connecting(connecting);
+        settle_promises();
+        Ok(())
+    }
+
     /// A fresh upstream link machine for this runtime's server connection;
     /// `seed` drives its retry jitter.
     #[napi(js_name = "createUpstreamLink")]

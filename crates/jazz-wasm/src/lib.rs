@@ -2074,6 +2074,16 @@ impl WasmDb {
         block_on(self.binding()?.set_remote_link_hint(&state)).map_err(host_error)
     }
 
+    /// Tell the store that this host is connecting its server link, or no
+    /// longer is, for a host that reports no remote link hint (a backend).
+    /// Only local-first reads that wait for the server on first load wait
+    /// for the connection.
+    #[wasm_bindgen(js_name = setUpstreamConnecting)]
+    pub fn set_upstream_connecting(&self, connecting: bool) -> Result<(), JsValue> {
+        self.binding()?.set_upstream_connecting(connecting);
+        Ok(())
+    }
+
     /// A fresh upstream link machine for this runtime's server connection;
     /// `seed` drives its retry jitter.
     #[wasm_bindgen(js_name = createUpstreamLink)]
