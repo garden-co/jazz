@@ -18,14 +18,17 @@ export async function buildKotlin() {
   await timed("kotlin dependency fetch", () =>
     fetchStep("gradle", [...gradle, "fetchDependencies"], { cwd: dir, env }),
   );
-  // The as-of ops build only on a jazz-kotlin that has historical reads; elsewhere they answer unsupported.
+  // The as-of and session ops build only on a jazz-kotlin that has them; elsewhere they answer unsupported.
   const jars = [];
   const walk = (d) => readdirSync(d, { withFileTypes: true }).forEach((e) => (e.isDirectory() ? walk(join(d, e.name)) : e.name.endsWith(".jar") && !/-(sources|javadoc)\.jar$/.test(e.name) && jars.push(join(d, e.name))));
   walk(join(repo, "tools", "jazz"));
-  const asOf = jars.some((jar) => run("unzip", ["-Z1", jar], { capture: true }).split("\n").includes("tools/jazz/AsOfRows.class"));
+  const classes = new Set(jars.flatMap((jar) => run("unzip", ["-Z1", jar], { capture: true }).split("\n")));
+  const asOf = classes.has("tools/jazz/AsOfRows.class");
+  const session = classes.has("tools/jazz/JazzSession.class");
   console.log(`ASOF_API kotlin ${asOf ? "present" : "absent"}`);
+  console.log(`SESSION_API kotlin ${session ? "present" : "absent"}`);
   await timed("kotlin build", () =>
-    run("gradle", [...gradle, "--offline", ...(asOf ? ["-Pasof=true"] : []), "installDist"], { cwd: dir, env }),
+    run("gradle", [...gradle, "--offline", ...(asOf ? ["-Pasof=true"] : []), ...(session ? ["-Psession=true"] : []), "installDist"], { cwd: dir, env }),
   );
 
   const lib = join(dir, "build", "install", "lifecycle-driver", "lib");

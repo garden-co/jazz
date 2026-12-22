@@ -129,7 +129,6 @@ export default [
     title: "a second JazzSession on a held dir reports storeHeld and keeps the device account",
     basis: "contract", // decided for beta.1: Anselm's option B (relayed 03:05 UTC)
     rounds: 20,
-    notCovered: { kotlin: "jazz-kotlin has no JazzSession" },
     run: sessionSecondOpen,
   },
   {

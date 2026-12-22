@@ -116,7 +116,6 @@ export default [
     title: "JazzSession, device and bearer, with and without a restart: B sees none of A's rows",
     basis: "contract", // decided for beta.1: Anselm's option B (relayed 03:05 UTC)
     rounds: 100,
-    notCovered: { kotlin: "jazz-kotlin has no JazzSession: store.per-account is its sign out, then a new open" },
     run: session,
   },
   {

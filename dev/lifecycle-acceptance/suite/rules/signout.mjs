@@ -84,9 +84,6 @@ async function session(r, { kind, restart }) {
   value(await process.call("sclose", { h: "s" }), "session close");
 }
 
-const NO_SESSION = {
-  kotlin: "jazz-kotlin has no JazzSession: signOut() closes the app and signing in again is a new open (see signout.client.*)",
-};
 const rules = [];
 for (const kind of ["device", "bearer"]) {
   rules.push({
@@ -102,7 +99,6 @@ for (const kind of ["device", "bearer"]) {
       title: `JazzSession (${kind}): sign out${restart ? ", restart" : ""}, sign in: the user has their data`,
       basis: "brief",
       rounds: 100,
-      notCovered: NO_SESSION,
       run: (r) => session(r, { kind, restart }),
     });
 }

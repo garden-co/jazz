@@ -29,7 +29,7 @@ import tools.jazz.WriteTier
 import tools.jazz.jazzJson
 
 internal class Unsupported(op: String) : Exception(op)
-private class Bad(message: String) : Exception(message)
+internal class Bad(message: String) : Exception(message)
 
 private val clients = ConcurrentHashMap<String, Jazz>()
 private val running = ConcurrentHashMap<Long, Job>()
@@ -81,8 +81,7 @@ private suspend fun perform(r: JsonObject): JsonElement {
         "signout" -> client().signOut()
         "hrefresh" -> client().refreshSession()
         "cancel" -> running[r["target"]!!.jsonPrimitive.long]?.cancel()
-        // jazz-kotlin has no JazzSession.
-        else -> throw Unsupported(op)
+        else -> return performSession(op, r) { name, jazz -> clients[name] = jazz }
     }
     return JsonNull
 }

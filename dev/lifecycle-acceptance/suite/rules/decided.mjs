@@ -5,7 +5,6 @@ import { waiting } from "./waits.mjs";
 
 const SLACK_MS = 3_000;
 const DRAIN_MS = 2_000;
-const NO_SESSION = { kotlin: "jazz-kotlin has no JazzSession" };
 const VARIANTS = ["sync", "read", "write"].flatMap((wait) => ["refuse", "hole"].map((outage) => ({ wait, outage })));
 
 /** The pending call ends as `closed` within the slack after the close. */
@@ -141,7 +140,6 @@ export default [
     title: "the client's own renewal finds no token: session signed out with a new clientEpoch, old handles replaced, and it signs in again",
     basis: "contract",
     rounds: 100,
-    notCovered: NO_SESSION,
     run: clientEnds,
   },
   {
@@ -173,7 +171,6 @@ export default [
     rounds: 16,
     jobs: 8,
     idle: true,
-    notCovered: NO_SESSION,
     run: closeSession,
   },
   {
@@ -181,7 +178,6 @@ export default [
     title: "signOut on a session's handle is not supported, and the handle and session stay open",
     basis: "contract",
     rounds: 100,
-    notCovered: NO_SESSION,
     run: derivedSignOut,
   },
   {
@@ -189,7 +185,6 @@ export default [
     title: "the token provider gives none: the session reads signed out and clientEpoch changes",
     basis: "contract",
     rounds: 100,
-    notCovered: NO_SESSION,
     run: follow,
   },
 ];

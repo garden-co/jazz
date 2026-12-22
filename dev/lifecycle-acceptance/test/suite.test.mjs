@@ -261,13 +261,13 @@ test("the verdict fails closed", () => {
   }, ["store.second-open"]);
   assert.match(observedFail.stdout, /CONTROL_OK c go store\.second-open/);
   assert.doesNotMatch(observedFail.stdout, /CONTROL_BROKEN/);
-  // Kotlin declares it has no session: it isn't held to a session rule's control.
-  const sessionIndex = RULES.findIndex((rule) => rule.id === "signout.derived");
+  // Swift and Kotlin declare that close takes no timeout: they aren't held to that rule's control.
+  const drainIndex = RULES.findIndex((rule) => rule.id === "close.drain");
   const declared = verdict((results) => {
-    for (const lang of LANGS) results.get(lang).results[sessionIndex].status = lang === "kotlin" ? "NOT_COVERED" : "FAIL";
-  }, ["signout.derived"]);
+    for (const lang of LANGS) results.get(lang).results[drainIndex].status = ["swift", "kotlin"].includes(lang) ? "NOT_COVERED" : "FAIL";
+  }, ["close.drain"]);
   assert.doesNotMatch(declared.stdout, /CONTROL_BROKEN/);
-  assert.match(declared.stdout, /CONTROL_OK c go signout\.derived/);
+  assert.match(declared.stdout, /CONTROL_OK c go close\.drain/);
 });
 
 test("secrets don't reach a log", () => {

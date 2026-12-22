@@ -21,6 +21,8 @@ kotlin {
 
 // build/kotlin.mjs sets -Pasof=true when the installed jazz-kotlin has historical reads.
 sourceSets.main { kotlin.srcDir(if (project.findProperty("asof") == "true") "src/asof/kotlin" else "src/noasof/kotlin") }
+// And -Psession=true when it has JazzSession.
+sourceSets.main { kotlin.srcDir(if (project.findProperty("session") == "true") "src/session/kotlin" else "src/nosession/kotlin") }
 
 application { mainClass.set("lifecycle.DriverKt") }
 
