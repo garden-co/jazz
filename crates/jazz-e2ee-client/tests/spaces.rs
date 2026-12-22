@@ -1816,8 +1816,11 @@ fn rotation_batches_its_initial_account_history_queries() {
         .map(|query| query.runs)
         .sum();
     // Selection and acquisition read roots. The authority also checks
-    // the account-root read set when it commits the rotation.
-    assert_eq!(root_queries, 3);
+    // the account-root read set when it commits the rotation. Acquisition
+    // resumes from where Alice last read her own roots: the table gained
+    // the members' roots since, so the authority reads her result as of
+    // then once more, instead of shipping her roots again.
+    assert_eq!(root_queries, 4);
     assert_eq!(alice.client.take_public_account_reads(), 9 + 1);
 }
 
