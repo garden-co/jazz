@@ -1,17 +1,19 @@
 Operator support by column type (TypeScript):
 
-| Column kind       | Operators / shape                          |
-| ----------------- | ------------------------------------------ |
-| `id`              | `eq`, `ne`, `in`                           |
-| `string`          | `eq`, `ne`, `contains`, `in`               |
-| `boolean`         | `eq`, `ne`, `in`                           |
-| `int` / `float`   | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in` |
-| `timestamp`       | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in` |
-| `bytes`           | `eq`, `ne`, `in`                           |
-| `uuid` (required) | `eq`, `ne`, `in`                           |
-| `uuid?`           | `eq`, `ne`, `in`, `isNull`                 |
-| `enum`            | `eq`, `ne`, `in`                           |
-| `array`           | `eq`, `contains`, `in`                     |
-| `json`            | `eq`, `ne`, `in`                           |
+| Column kind       | Operators / shape                                      |
+| ----------------- | ------------------------------------------------------ |
+| `id`              | `eq`, `ne`, `in`                                       |
+| `string`          | `eq`, `ne`, `contains`, `startsWith`, `endsWith`, `in` |
+| `boolean`         | `eq`, `ne`, `in`                                       |
+| `int` / `float`   | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`             |
+| `timestamp`       | `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`             |
+| `bytes`           | `eq`, `ne`, `in`                                       |
+| `uuid` (required) | `eq`, `ne`, `in`                                       |
+| `uuid?`           | `eq`, `ne`, `in`, `isNull`                             |
+| `enum`            | `eq`, `ne`, `in`                                       |
+| `array`           | `eq`, `contains`, `in`                                 |
+| `json`            | `eq`, `ne`, `in`                                       |
 
 Nullable columns with ordinary filter operators also support `isNull`. Required columns and `id` do not expose it.
+
+`startsWith` and `endsWith` compare bytes: they are case-sensitive, and a missing value never matches. A server older than the client refuses a read that uses them.

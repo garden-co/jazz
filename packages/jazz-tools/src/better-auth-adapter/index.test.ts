@@ -579,7 +579,8 @@ describe("jazzAdapter", () => {
         }),
       ).resolves.toBeNull();
 
-      // OR is refused rather than answered by loading the whole table.
+      // As Better Auth's SQL adapters read it: every AND clause, and at
+      // least one OR clause. No row has the missing email, so none goes.
       await expect(
         adapter.deleteMany({
           model: "user",
@@ -588,12 +589,16 @@ describe("jazzAdapter", () => {
             { field: "name", operator: "contains", value: "mm", connector: "OR" },
           ],
         }),
-      ).rejects.toThrow(UnsupportedBetterAuthQueryError);
+      ).resolves.toBe(0);
 
+      // OR clauses alone: a row matching any of them goes.
       await expect(
         adapter.deleteMany({
           model: "user",
-          where: [{ field: "name", operator: "contains", value: "mm", connector: "AND" }],
+          where: [
+            { field: "email", operator: "eq", value: "missing@example.com", connector: "OR" },
+            { field: "name", operator: "contains", value: "mm", connector: "OR" },
+          ],
         }),
       ).resolves.toBe(1);
 
@@ -673,7 +678,7 @@ describe("jazzAdapter", () => {
       ).resolves.toMatchObject([{ id: users[2]!.id }]);
     });
 
-    it("checks starts_with and ends_with exactly, then sorts and pages", async () => {
+    it("filters starts_with and ends_with, sorts and pages in the engine", async () => {
       for (const name of ["ann-1", "ann-2", "ann-3", "joann-4", "ann-5x"]) {
         await adapter.create<any>({
           model: "user",
@@ -699,6 +704,21 @@ describe("jazzAdapter", () => {
           where: [{ field: "name", operator: "ends_with", value: "x", connector: "AND" }],
         }),
       ).resolves.toBe(1);
+
+      // OR clauses, with an AND clause, still sorted and paged by the engine.
+      const either = await adapter.findMany<any>({
+        model: "user",
+        where: [
+          { field: "email", operator: "ends_with", value: "@prefix.example", connector: "AND" },
+          { field: "name", operator: "starts_with", value: "jo", connector: "OR" },
+          { field: "name", operator: "ends_with", value: "x", connector: "OR" },
+          { field: "name", operator: "eq", value: "ann-1", connector: "OR" },
+        ],
+        sortBy: { field: "name", direction: "asc" },
+        limit: 2,
+        offset: 1,
+      });
+      expect(either.map((row) => row.name)).toEqual(["ann-5x", "joann-4"]);
     });
 
     it("refuses where shapes the engine cannot answer with a typed error", async () => {
@@ -706,14 +726,13 @@ describe("jazzAdapter", () => {
         adapter.findMany<any>({
           model: "user",
           where: [
-            { field: "name", operator: "eq", value: "a", connector: "AND" },
-            { field: "name", operator: "eq", value: "b", connector: "OR" },
+            { field: "name", operator: "eq", value: "a", connector: "AND", mode: "insensitive" },
           ],
         }),
       ).rejects.toMatchObject({
         code: "unsupported_better_auth_query",
         message:
-          'Reading "better_auth_user" with an OR connector is not supported by the Jazz Better Auth adapter yet',
+          'Reading "better_auth_user" with case-insensitive "eq" on "name" is not supported by the Jazz Better Auth adapter yet',
       });
       await expect(
         adapter.findMany<any>({
@@ -1050,7 +1069,7 @@ describe("jazzAdapter", () => {
       expect(fallbackRows.map((row) => row.id)).toEqual([high.id, low.id]);
     });
 
-    it("supports client-side-only where operators", async () => {
+    it("supports starts_with and ne null", async () => {
       const prefixUser = await adapter.create<any>({
         model: "user",
         data: {

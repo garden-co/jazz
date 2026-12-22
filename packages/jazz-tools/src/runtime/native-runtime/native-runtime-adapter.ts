@@ -6462,7 +6462,9 @@ function predicateIrContainsPermissionIntrospection(value: unknown): boolean {
     readMagicPredicateColumn(record.In) ??
     readMagicPredicateColumn(record.IsNull) ??
     readMagicPredicateColumn(record.IsNotNull) ??
-    readMagicPredicateColumn(record.Contains);
+    readMagicPredicateColumn(record.Contains) ??
+    readMagicPredicateColumn(record.StartsWith) ??
+    readMagicPredicateColumn(record.EndsWith);
   if (canonicalColumn && isPermissionIntrospectionColumn(unqualifiedColumn(canonicalColumn))) {
     return true;
   }
@@ -7118,6 +7120,10 @@ function coerceQueryPredicate(
     };
   }
   if (filter.op === "IsNull" || filter.op === "IsNotNull") return filter;
+  // The engine refuses a non-text column when it prepares the query.
+  if (filter.op === "StartsWith" || filter.op === "EndsWith") {
+    return { ...filter, value: coerceQueryLiteral(table, filter.column, filter.value, schema) };
+  }
   if (isQueryPredicateCmp(filter)) {
     return {
       ...filter,
@@ -7615,6 +7621,15 @@ function predicateToFilters(predicate: unknown): QueryPredicate[] | null {
     const column = readColumnRef(containsRecord.left);
     const value = readLiteral(containsRecord.right);
     return column && value ? [{ column, op: "Contains", value }] : null;
+  }
+  for (const op of ["StartsWith", "EndsWith"] as const) {
+    const affix = record[op];
+    if (affix && typeof affix === "object") {
+      const affixRecord = affix as { left?: unknown; right?: unknown };
+      const column = readColumnRef(affixRecord.left);
+      const value = readLiteral(affixRecord.right);
+      return column && value ? [{ column, op, value }] : null;
+    }
   }
   const inPredicate = record.In;
   if (inPredicate && typeof inPredicate === "object") {

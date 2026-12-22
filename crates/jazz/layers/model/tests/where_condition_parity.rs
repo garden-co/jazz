@@ -8,7 +8,7 @@
 //! same fixture through TS's lowering.
 
 use jazz_model::query::where_condition::{
-    WhereCompare, WhereTest, WhereValueRole, decode_where_condition,
+    WhereCompare, WhereEntry, WhereTest, WhereValueRole, decode_where_condition, decode_where_entry,
 };
 use jazz_model::query::{Operand, Predicate};
 use serde_json::{Value, json};
@@ -26,8 +26,20 @@ fn cases() -> Vec<Case> {
 }
 
 fn meaning(condition: &Value) -> Value {
-    let Ok(decoded) = decode_where_condition(condition) else {
-        return json!("refused");
+    let decoded = match decode_where_entry(condition) {
+        Ok(WhereEntry::Condition(decoded)) => decoded,
+        Ok(WhereEntry::AnyOf(alternatives)) => {
+            // Each alternative's size, once every entry in it decodes.
+            let decodes = |entry: &Value| meaning(entry) != json!("refused");
+            if alternatives
+                .iter()
+                .any(|entries| !entries.iter().all(decodes))
+            {
+                return json!("refused");
+            }
+            return json!({ "or": alternatives.iter().map(|entries| entries.len()).collect::<Vec<_>>() });
+        }
+        Err(_) => return json!("refused"),
     };
     match decoded.test {
         WhereTest::Compare(compare, _) => json!({ "compare": match compare {
@@ -41,6 +53,8 @@ fn meaning(condition: &Value) -> Value {
         WhereTest::Null(is_null) => json!({ "isNull": is_null }),
         WhereTest::In { values, negated } => json!({ "in": values.len(), "negated": negated }),
         WhereTest::Contains(_) => json!({ "contains": true }),
+        WhereTest::StartsWith(_) => json!({ "startsWith": true }),
+        WhereTest::EndsWith(_) => json!({ "endsWith": true }),
     }
 }
 
@@ -91,5 +105,29 @@ fn negative_conditions_lower_to_negated_predicates() {
             column(),
             Operand::Column(format!("{:?}:\"x\"", WhereValueRole::ContainsPart))
         )
+    );
+}
+
+/// `startsWith`/`endsWith` lower to the engine's affix predicates, typing
+/// their value as a whole column value (text).
+#[test]
+fn affix_conditions_lower_to_affix_predicates() {
+    let lower = |condition: Value| {
+        decode_where_condition(&condition)
+            .unwrap()
+            .to_predicate(Operand::Column("title".into()), |value, role| {
+                Ok::<_, ()>(Operand::Column(format!("{role:?}:{value}")))
+            })
+            .unwrap()
+    };
+    let column = || Operand::Column("title".into());
+    let value = || Operand::Column(format!("{:?}:\"a\"", WhereValueRole::Whole));
+    assert_eq!(
+        lower(json!({ "column": "title", "op": "startsWith", "value": "a" })),
+        Predicate::StartsWith(column(), value())
+    );
+    assert_eq!(
+        lower(json!({ "column": "title", "op": "endsWith", "value": "a" })),
+        Predicate::EndsWith(column(), value())
     );
 }

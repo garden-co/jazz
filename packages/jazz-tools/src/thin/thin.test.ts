@@ -548,6 +548,29 @@ describe("thin client", () => {
     });
   }, 60_000);
 
+  // A server that answers without FEATURE_TEXT_AFFIX_PREDICATES can't decode
+  // a starts/ends-with read: it is refused here, unsent; other reads go on.
+  it("refuses a starts/ends-with read when the server did not negotiate it", async () => {
+    const server = await startServer();
+    const current = await thinDb(server);
+    await current.insert(app.notes, { text: "Hello world", done: false }).wait({ tier: "global" });
+    expect(
+      (await current.all(app.notes.where({ text: { startsWith: "Hello" } }))).map(
+        (row) => row.text,
+      ),
+    ).toEqual(["Hello world"]);
+
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const older = await thinDb(server);
+    await older.insert(app.notes, { text: "Hi world", done: false }).wait({ tier: "global" });
+    await expect(older.all(app.notes.where({ text: { endsWith: "world" } }))).rejects.toThrow(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    expect(
+      (await older.all(app.notes.where({ text: { contains: "world" } }))).map((row) => row.text),
+    ).toEqual(["Hi world"]);
+  }, 60_000);
+
   // As for an encrypted refusal: once a transaction's branch-view edit is
   // refused, the transaction can only roll back, even if the caller caught
   // the throw, so nothing of it is applied.

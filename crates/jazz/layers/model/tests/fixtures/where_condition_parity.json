@@ -138,5 +138,58 @@
     "description": "an unknown op is refused",
     "condition": { "column": "title", "op": "like", "value": "a" },
     "means": "refused"
+  },
+  {
+    "description": "startsWith tests a prefix",
+    "condition": { "column": "title", "op": "startsWith", "value": "a" },
+    "means": { "startsWith": true }
+  },
+  {
+    "description": "endsWith tests a suffix",
+    "condition": { "column": "title", "op": "endsWith", "value": "a" },
+    "means": { "endsWith": true }
+  },
+  {
+    "description": "startsWith null is refused",
+    "condition": { "column": "title", "op": "startsWith", "value": null },
+    "means": "refused"
+  },
+  {
+    "description": "endsWith without a value is refused",
+    "condition": { "column": "title", "op": "endsWith" },
+    "means": "refused"
+  },
+  {
+    "description": "an or group holds when any alternative holds",
+    "condition": {
+      "or": [
+        [
+          { "column": "title", "op": "eq", "value": "a" },
+          { "column": "priority", "op": "gt", "value": 1 }
+        ],
+        [{ "column": "title", "op": "startsWith", "value": "b" }]
+      ]
+    },
+    "means": { "or": [2, 1] }
+  },
+  {
+    "description": "an empty or group holds for no row",
+    "condition": { "or": [] },
+    "means": { "or": [] }
+  },
+  {
+    "description": "an or group with other keys is refused",
+    "condition": { "or": [], "column": "title" },
+    "means": "refused"
+  },
+  {
+    "description": "an or alternative that is not a list is refused",
+    "condition": { "or": [{ "column": "title", "op": "eq", "value": "a" }] },
+    "means": "refused"
+  },
+  {
+    "description": "a refused condition inside an or group refuses the group",
+    "condition": { "or": [[{ "column": "title", "op": "like", "value": "a" }]] },
+    "means": "refused"
   }
 ]
