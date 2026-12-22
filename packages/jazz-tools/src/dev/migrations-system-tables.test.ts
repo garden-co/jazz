@@ -67,7 +67,10 @@ async function tempDir(): Promise<string> {
   return dir;
 }
 
-const loadModule = (file: string) => import(/* @vite-ignore */ file);
+// A new path each time: the import cache would hand back the schema.ts of an
+// earlier load, as the real loader never does.
+let loads = 0;
+const loadModule = (file: string) => import(/* @vite-ignore */ `${file}?load=${loads++}`);
 
 it("moves a schema.ts app to newer system tables when migrations create writes a migration", async () => {
   const newest = (
