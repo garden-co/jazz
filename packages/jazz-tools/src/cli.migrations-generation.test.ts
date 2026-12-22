@@ -412,6 +412,23 @@ export const permissions = definePermissions({
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
 
+    it("lists no files to delete when another branch leads to the same versions", async () => {
+      const root = await baseline({ todos: TODOS });
+      await writeSchema(root, { todos: EDITED });
+      const created = await createAppMigration({ cwd: root, name: "add-n" });
+      const to = /-([0-9a-f]{12})\.ts$/.exec(created.file!)![1]!;
+      await writeFile(
+        join(root, "migrations", `20260101T000000-other-branch-aaaaaaaaaaaa-${to}.ts`),
+        'import { migration as m } from "jazz-tools";\n' +
+          `export default m.defineMigration({ migrate: {}, fromHash: "aaaaaaaaaaaa", toHash: "${to}", from: {}, to: {} });\n`,
+      );
+      await writeSchema(root, { todos: TODOS });
+      const message = await refusal(generateApp({ cwd: root }));
+      expect(message).toContain("can't simply be deleted");
+      expect(message).toContain("https://github.com/garden-co/jazz/issues/6776");
+      expect(message).not.toContain("1. Delete");
+    });
+
     it("refuses undoing one together with a column reorder, as the server does", async () => {
       const root = await baseline({ todos: TODOS });
       await writeSchema(root, { todos: EDITED });
