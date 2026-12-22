@@ -283,6 +283,148 @@ describe("migrations create", () => {
     });
   });
 
+  // #6776: a version is named by its content, so undoing an edit gives the
+  // earlier version back, and a migration to it would close a loop.
+  describe("undoing an edit that has a migration", () => {
+    const EDITED =
+      "s.table({ title: s.string(), done: s.boolean(), n: s.string().optional() }, {})";
+    const GENERATED = ["jazz.app.json", "jazz.permissions.json", "jazz.generated.ts"];
+    /** The generated files' texts, as version control keeps them. */
+    const committed = (root: string) =>
+      Promise.all(GENERATED.map((file) => readFile(join(root, file), "utf8")));
+
+    async function refusal(work: Promise<unknown>): Promise<string> {
+      return work.then(
+        () => {
+          throw new Error("expected a refusal");
+        },
+        (error: Error) => error.message,
+      );
+    }
+
+    /** Follows the message's steps: deletes the files it lists and restores the generated ones. */
+    async function follow(root: string, message: string, before: string[]): Promise<void> {
+      const steps = message.slice(message.indexOf("1. Delete"), message.indexOf("2. Restore"));
+      const files = [...steps.matchAll(/^ {2}(migrations\/\S+)$/gm)].map((match) => match[1]!);
+      expect(files.length).toBeGreaterThan(0);
+      for (const file of files) await rm(join(root, file));
+      for (const [index, file] of GENERATED.entries())
+        await writeFile(join(root, file), before[index]!);
+    }
+
+    it("says how to undo one that was never deployed, and the steps work", async () => {
+      const root = await baseline({ todos: TODOS });
+      const before = await committed(root);
+      await writeSchema(root, { todos: EDITED });
+      await createAppMigration({ cwd: root, name: "add-n" });
+      await generateApp({ cwd: root });
+      const files = await stubs(root);
+
+      await writeSchema(root, { todos: TODOS });
+      const message = await refusal(generateApp({ cwd: root }));
+      expect(await refusal(createAppMigration({ cwd: root, name: "undo" }))).toBe(message);
+      expect(await stubs(root)).toEqual(files);
+
+      // The condition comes before any file to delete, and a deployed edit
+      // is never told to delete its migration.
+      const [never, deployed] = [
+        message.indexOf("Only if this edit was never deployed"),
+        message.indexOf("If it was deployed"),
+      ];
+      expect(never).toBeGreaterThan(0);
+      expect(message.indexOf("1. Delete")).toBeGreaterThan(never);
+      expect(deployed).toBeGreaterThan(message.indexOf("3. Run"));
+      expect(message.slice(deployed)).toContain("keep its migration");
+      expect(message.slice(deployed)).toContain("https://github.com/garden-co/jazz/issues/6776");
+
+      await follow(root, message, before);
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+
+    it("says so for a migration whose TODOs were never filled in", async () => {
+      const root = await baseline({ todos: TODOS });
+      const before = await committed(root);
+      await writeSchema(root, {
+        todos: "s.table({ title: s.string(), done: s.boolean(), priority: s.int() }, {})",
+      });
+      expect((await createAppMigration({ cwd: root, name: "add-priority" })).todos).toHaveLength(1);
+      await writeSchema(root, { todos: TODOS });
+      const message = await refusal(generateApp({ cwd: root }));
+      expect(message).toContain("Only if this edit was never deployed");
+      await follow(root, message, before);
+      await generateApp({ cwd: root });
+    });
+
+    it("lists every version made since, also those without a migration", async () => {
+      const root = await baseline({ todos: TODOS });
+      const before = await committed(root);
+      for (const [name, table] of [
+        ["add-n", EDITED],
+        ["index", `${EDITED}.indexOnly(["title"])`],
+        ["add-m", EDITED.replace("n: s", "m: s.int().optional(), n: s")],
+      ] as const) {
+        await writeSchema(root, { todos: table });
+        await createAppMigration({ cwd: root, name });
+        await generateApp({ cwd: root });
+      }
+      await writeSchema(root, { todos: TODOS });
+      const message = await refusal(generateApp({ cwd: root }));
+      await follow(root, message, before);
+      expect(await stubs(root)).toEqual([]);
+      expect(await readdir(join(root, "migrations", "snapshots"))).toHaveLength(1);
+      await generateApp({ cwd: root });
+    });
+
+    it.each([
+      ["added encryption", false],
+      ["changed an encrypted app", true],
+    ])("the steps work for an edit that %s", async (_, encrypted) => {
+      const { root } = await createWorkspace();
+      const write = (fields: string, encrypts: boolean) =>
+        writeFile(
+          join(root, "schema.ts"),
+          `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ ${fields} }, {}${encrypts ? ', { space: "id" }' : ""}),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: ${encrypts ? '(note) => isMember("notes", note.id)' : "true"} },
+});
+`,
+        );
+      const columns = encrypted ? "title: s.string().encrypted()" : "title: s.string()";
+      await write(columns, encrypted);
+      await createAppMigration({ cwd: root, name: "initial" });
+      await generateApp({ cwd: root });
+      const before = await committed(root);
+      await write(`${columns}, secret: s.string().optional().encrypted()`, true);
+      await createAppMigration({ cwd: root, name: "add-secret" });
+      await generateApp({ cwd: root });
+
+      await write(columns, encrypted);
+      const message = await refusal(generateApp({ cwd: root }));
+      expect(message).toContain(".encryption.json");
+      expect(message.includes("migrations/system-policies.ts")).toBe(!encrypted);
+      await follow(root, message, before);
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+
+    it("refuses undoing one together with a column reorder, as the server does", async () => {
+      const root = await baseline({ todos: TODOS });
+      await writeSchema(root, { todos: EDITED });
+      await createAppMigration({ cwd: root, name: "add-n" });
+      await generateApp({ cwd: root });
+      await writeSchema(root, { todos: "s.table({ done: s.boolean(), title: s.string() }, {})" });
+      await createAppMigration({ cwd: root, name: "undo" });
+      const message = await refusal(generateApp({ cwd: root }));
+      expect(message).toContain("refuses such a history as a cycle");
+      expect(message).toContain("https://github.com/garden-co/jazz/issues/6777");
+    });
+  });
+
   // Rust's diff (jazz-napi `migrationDiff`) decides the steps; TS only renders them.
   it("refuses moving a kept column's reference to another table", async () => {
     const tables = (target: string) => ({

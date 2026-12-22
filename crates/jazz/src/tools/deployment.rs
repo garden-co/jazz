@@ -4,7 +4,7 @@
 
 pub mod artifact;
 mod compatible;
-pub use compatible::schemas_are_compatible;
+pub use compatible::{compatible_form, schemas_are_compatible};
 mod migration_validation;
 pub mod published;
 mod runtime;
