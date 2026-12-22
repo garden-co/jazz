@@ -41,6 +41,7 @@ export const {
   resolveTextAnchor,
   resolveTextRange,
   schemaHash,
+  schemaNeedsNewVersion,
   schemasAreCompatible,
   schemaSourceHash,
   systemTablesVersion,
