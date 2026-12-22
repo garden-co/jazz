@@ -127,9 +127,10 @@ page is read straight from the index:
 An array in `indexes` is a composite index. It adds to the per-column indexes; it doesn't drop them.
 
 A composite index takes two or more distinct declared columns, or the provenance timestamps
-`$createdAt` and `$updatedAt`, which every row carries. Adding one doesn't need a migration
-(see [Migrations](/docs/schemas/migrations)), but it does change the schema's hash: run
-`jazz-tools generate` and commit the regenerated `jazz.generated.ts` with the index.
+`$createdAt` and `$updatedAt`, which every row carries. Composite indexes are part of the schema
+version, so adding, changing or removing one needs a migration with an empty step: rows pass
+unchanged. Single-column indexes don't. See
+[Changes that keep every row](/docs/schemas/migrations#changes-that-keep-every-row).
 
 ### Deletion
 
