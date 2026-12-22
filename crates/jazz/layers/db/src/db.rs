@@ -2537,6 +2537,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                own_settle_wakes: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 failing_pulls: Default::default(),
                 #[cfg(all(feature = "e2ee-client", any(test, feature = "testing")))]
                 pausing_advice_seal: Default::default(),
@@ -13379,6 +13381,11 @@ struct Store<
     /// of staging cost count.
     #[cfg(any(test, feature = "testing"))]
     overlay_replays: Cell<usize>,
+    /// The deadlines (store-clock ms) a ledger read waiting for its own
+    /// accepted commits asked its host to be woken at (see
+    /// `Db::own_settle_wakes_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) own_settle_wakes: RefCell<Vec<u64>>,
     /// Pulls a replica sends that fail with a storage error before they
     /// read anything (see `Db::fail_next_pulls_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -14596,6 +14603,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// How many staged writes have been replayed into transaction overlays:
     /// staging a batch write by write replays each write at most once
     /// unless something else used the store in between.
+    /// The deadlines (store-clock ms) a ledger read waiting for its
+    /// transaction's own accepted commits asked its host to be woken at, in
+    /// order. A white-box record: the host's wakes are deduplicated on the
+    /// real clock (`Wakes`), so a test on the store's clock cannot observe
+    /// them through the host.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn own_settle_wakes_for_test(&self) -> Vec<u64> {
+        self.inner.own_settle_wakes.borrow().clone()
+    }
+
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn overlay_replays_for_test(&self) -> usize {
@@ -16102,6 +16120,26 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
         {
+            // A ledger read that pins the snapshot lists every row at one
+            // accepted cut, the transaction's own writes included. Own
+            // commits accepted past the position this replica knows (above
+            // a cross-shard hold) have no such cut yet: wait for them to
+            // settle, so the answer pins a cut that covers them. A snapshot
+            // already pinned below them refuses below instead, as does a
+            // commit still pending when the transaction began.
+            if !pinned && admission.ledger {
+                let own = self
+                    .db
+                    .inner
+                    .batches
+                    .borrow()
+                    .get(&self.id)
+                    .and_then(Batch::snapshot)
+                    .map(|(_, own)| own);
+                if let Some(own) = own {
+                    self.db.settle_own_accepted(&own).await;
+                }
+            }
             let at = pinned.then_some((snapshot, PinnedRead::Complete));
             // Hydrate what the read will record, not just what it returns:
             // a widened window's extra rows are what the overlay promotes.
