@@ -9,7 +9,7 @@ import { WORK, assert, die, run } from "./lib/common.mjs";
 import { candidate, cleanEnv } from "./build/consumer.mjs";
 import { within } from "./suite/process.mjs";
 import { redact } from "./suite/redact.mjs";
-import { ANDROID_RULES, judgeAndroid } from "./suite/android-rules.mjs";
+import { ANDROID_RULES, judgeAndroid, unlistedRules } from "./suite/android-rules.mjs";
 
 const [source, name, out] = process.argv.slice(2);
 try {
@@ -43,6 +43,8 @@ try {
     return "timeout";
   });
 
+  const unlisted = unlistedRules(log);
+  assert(unlisted.length === 0, `the test reports rules the suite doesn't score: ${unlisted.join(", ")} (add them to android-rules.mjs)`);
   // What was tested is the candidate's: the script prints the AAR's sha256 before it uses it.
   const judged = judgeAndroid(log, { aarSha256: listed.sha256, version, code });
   const results = judged.map(({ id, status, observed, why }) => ({

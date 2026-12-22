@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { isJazzName } from "../build/names.mjs";
 import { LANGS } from "../lib/common.mjs";
 import { checkFiles, checkManifest, checkRun } from "../lib/provenance.mjs";
-import { ANDROID_RULES, judgeAndroid } from "../suite/android-rules.mjs";
+import { ANDROID_RULES, judgeAndroid, unlistedRules } from "../suite/android-rules.mjs";
 import { closed, storeHeld } from "../suite/errors.mjs";
 import { Proxy } from "../suite/proxy.mjs";
 import { redact } from "../suite/redact.mjs";
@@ -172,6 +172,9 @@ test("the Android leg", () => {
   const missing = { ...all };
   delete missing["sync.offline-write"];
   assert.equal(by(rules(missing))["android.sync.offline-write"], "FAIL", "a rule not reported");
+  assert.deepEqual(unlistedRules(rules(all)), []);
+  assert.deepEqual(unlistedRules(rules({ ...all, "new.rule": "FAIL" })), ["new.rule"], "a rule nothing scores");
+  assert.equal(by(rules({ ...all, "text-merge.corpus": "FAIL" }))["android.text-merge.corpus"], "FAIL");
   assert.equal(by(`${head}r1 RULE android.memory PASS: x\n`)["android.memory"], "FAIL", "only the summary counts");
   assert.ok(Object.values(by(rules(all), { aarSha256: "other" })).every((s) => s === "FAIL"), "another AAR");
   assert.equal(by(rules({ ...all, "store.second-open": "BLOCKED" }))["android.store.second-open"], "FAIL");

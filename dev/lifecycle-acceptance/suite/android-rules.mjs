@@ -20,6 +20,8 @@ const TEST_RULES = [
   ["offline.bearer-open", "brief"], // a beta.1 rule (Anselm, 23:09 UTC)
   // Its negative cases (an opaque bearer, a user never signed in on the device), from jazz#6694.
   ["offline.bearer-open-needs-sign-in", "brief"],
+  // Two offline text edits merge as the shared corpus says; the pinned test scores it.
+  ["text-merge.corpus", "contract"],
 ];
 const NOT_ON_ANDROID = ["store.no-two-writers", "store.per-account"];
 
@@ -30,6 +32,12 @@ export const ANDROID_RULES = [
   // Not on Android; jazz-kotlin's store code is the JVM leg's, where both are scored.
   ...NOT_ON_ANDROID.map((rule) => ({ id: id(rule), basis: "contract", gap: true, title: `${rule}: no such check on Android` })),
 ];
+
+/** Rules the test reported that nothing here scores: a FAIL among them would go unseen. */
+export const unlistedRules = (log) =>
+  [...new Set([...log.matchAll(/^RULE (\S+) (?:PASS|FAIL|BLOCKED)/gm)].map((m) => m[1]))].filter(
+    (rule) => !ANDROID_RULES.some((known) => known.id === id(rule)),
+  );
 
 export function judgeAndroid(log, { aarSha256, version, code }) {
   const fail = (why) => ({ status: "FAIL", observed: "FAIL", why });
