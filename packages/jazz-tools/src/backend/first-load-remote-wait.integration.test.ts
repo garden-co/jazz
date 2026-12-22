@@ -28,6 +28,7 @@ const contexts: JazzContext[] = [];
 function linkOf(db: Db) {
   const runtime = (db as any).coreSource.currentRuntime;
   return {
+    runtime,
     state: () => runtime.remoteLinkState() as string,
     told: vi.spyOn(runtime.db, "setUpstreamConnecting"),
   };
@@ -119,4 +120,50 @@ it("does not wait once the server is known to be unreachable", async () => {
   await expect.poll(() => link.told.mock.calls.length, { timeout: 20_000 }).toBeGreaterThan(0);
   await expect.poll(link.state, { timeout: 20_000, interval: 5 }).toBe("unavailable");
   expect(await db.all(app.entries, WAIT)).toEqual([]);
+}, 30_000);
+
+it("opens a subscription on its own when the connection fails during the wait", async () => {
+  transport.block();
+  const db = open(transport.url);
+  const link = linkOf(db);
+  const deliveries: unknown[][] = [];
+  db.subscribe(app.entries, (rows) => deliveries.push([...rows]), WAIT);
+  transport.down();
+  await expect.poll(() => link.told.mock.calls.length, { timeout: 20_000 }).toBeGreaterThan(0);
+  // Well inside the 5 s after which the attempt would no longer hold it.
+  await expect.poll(() => deliveries, { timeout: 2_000 }).toEqual([[]]);
+}, 30_000);
+
+it("gives a second connect a wait of its own", async () => {
+  transport.block();
+  const db = open(transport.url);
+  const link = linkOf(db);
+  link.runtime.connect(link.runtime.serverEndpointUrl, link.runtime.serverAuthJson);
+  expect(link.state()).toBe("connecting");
+  expect(link.told.mock.calls).toEqual([[true]]);
+}, 30_000);
+
+it("waits for the new link when the credential changes while the old one is admitted", async () => {
+  const db = open(transport.url);
+  const { runtime, state } = linkOf(db);
+  const connectUpstream = runtime.connectNegotiatedUpstream.bind(runtime);
+  let begun!: () => void;
+  const admission = new Promise<void>((resolve) => (begun = resolve));
+  let proceed!: () => void;
+  const held = new Promise<void>((resolve) => (proceed = resolve));
+  // The store takes the first link only after the credential has changed.
+  vi.spyOn(runtime, "connectNegotiatedUpstream").mockImplementationOnce(async (negotiation) => {
+    begun();
+    await held;
+    return await connectUpstream(negotiation);
+  });
+  await admission;
+  transport.block();
+  await runtime.updateAuth(runtime.serverAuthJson);
+  proceed();
+  await runtime.serverReplacementRetirement;
+  expect(state()).toBe("connecting");
+  const read = db.all(app.entries, WAIT);
+  transport.unblock();
+  expect((await read).map((row) => row.title)).toEqual(["Already on the server"]);
 }, 30_000);

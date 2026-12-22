@@ -2480,6 +2480,8 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     pub fn set_upstream_connecting(&self, connecting: bool) {
         self.db.set_upstream_connecting(connecting);
         self.hooks.progress.wake_all();
+        // A subscription's held opening is released by a tick.
+        self.hooks.schedule_tick();
     }
 
     // ---- large values ----

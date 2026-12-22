@@ -4451,7 +4451,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     non_durable,
                     sync::first_load_may_wait(hint.get()),
                 );
-                let live = hint.get().hint == RemoteLinkHint::Live;
+                let live = sync::is_live(hint.get());
                 if let Some(Some(at)) = deadline {
                     self.inner.wakes.wake_at(at);
                     self.inner.wakes.note_link(hint.get());

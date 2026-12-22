@@ -1225,8 +1225,11 @@ export class NativeRuntimeAdapter implements Runtime {
   private nativeLinkPoll: ReturnType<typeof setInterval> | null = null;
   private firstLoadWaitSeen = false;
   private readonly remoteLink = new RemoteLinkStatePublisher(() => this.readRemoteLinkState());
-  /** What the core Db was last told by {@link reportBackendConnecting}. */
-  private reportedConnecting = false;
+  /**
+   * What the core Db was last told by {@link reportBackendConnecting}; `null`
+   * once that no longer holds, so the next report tells it again.
+   */
+  private reportedConnecting: boolean | null = false;
   private readonly linkStatusPublisher = new DerivedStatePublisher<LinkStatus>(
     () => this.upstreamLinkStatus(),
     sameLinkStatus,
@@ -3556,6 +3559,8 @@ export class NativeRuntimeAdapter implements Runtime {
     this.serverEndpointUrl = url;
     this.serverAuthJson = normalizedAuthJson;
     this.linkCloseReason = "server transport replaced";
+    // A new attempt, with a wait window of its own.
+    this.reportedConnecting = null;
     // An explicit connect replaces any current attempt and tries at once,
     // even after a refused credential or a fatal failure.
     this.stepLink(
@@ -4015,6 +4020,7 @@ export class NativeRuntimeAdapter implements Runtime {
     this.serverAuthJson = normalizedAuthJson;
     // A live link is replaced so the server sees the new credential; a link
     // waiting for one connects with it.
+    this.reportedConnecting = null;
     this.stepLink({ type: "credentialUpdated" });
   }
 
@@ -5666,10 +5672,16 @@ export class NativeRuntimeAdapter implements Runtime {
     if (attempt.admission) {
       const admission = attempt.admission;
       attempt.admission = null;
-      attempt.retirement = admission.then(
-        (transport) => this.retirePeerTransport(transport),
-        () => undefined,
-      );
+      // Admitting this link told the core Db that connecting is over, but the
+      // attempt that replaces this one still connects.
+      const reportAgain = () => {
+        this.reportedConnecting = null;
+        this.reportBackendConnecting();
+      };
+      attempt.retirement = admission.then((transport) => {
+        reportAgain();
+        return this.retirePeerTransport(transport);
+      }, reportAgain);
       attempt.retirement.catch((retirementError) => {
         if (!this.closed) this.handleServerTransportError(retirementError);
       });

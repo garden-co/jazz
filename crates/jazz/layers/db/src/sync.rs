@@ -3584,6 +3584,13 @@ pub(crate) fn first_load_may_wait(link: Link) -> bool {
             .is_some_and(|since| since.elapsed() < crate::options::REMOTE_LINK_ATTEMPT_WINDOW)
 }
 
+/// Whether the own upstream is up: a wait armed on it ends once it no
+/// longer is, even if a new link follows. A host that says it is connecting
+/// that upstream has left the last one, whose detach may still be on its way.
+pub(crate) fn is_live(link: Link) -> bool {
+    link.hint == RemoteLinkHint::Live && !link.detached && link.connecting.is_none()
+}
+
 /// When a gated opening is released.
 pub(crate) struct Gate {
     /// The read it waits for: released once the current connection
@@ -3628,7 +3635,7 @@ impl Gate {
             Some(deadline) => {
                 let open = Instant::now() >= deadline
                     || !first_load_may_wait(link)
-                    || (self.live && link.hint != RemoteLinkHint::Live);
+                    || (self.live && !is_live(link));
                 if !open {
                     self.wakes.wake_at(deadline);
                     self.wakes.note_link(link);
@@ -3705,7 +3712,10 @@ impl Wakes {
         if link.hint == RemoteLinkHint::Attempting {
             self.wake_at(link.since + crate::options::REMOTE_LINK_ATTEMPT_WINDOW);
         }
-        if let Some(since) = link.connecting {
+        // A wait another path to the server holds outlasts this window.
+        if let Some(since) = link.connecting
+            && !may_wait(link)
+        {
             self.wake_at(since + crate::options::REMOTE_LINK_ATTEMPT_WINDOW);
         }
     }
@@ -12637,8 +12647,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// upstream, or no longer is: the attempt failed or was called off.
     /// Until then a first load told to wait for the server
     /// ([`FirstLoad::WaitForRemote`]) waits for the connection. No other
-    /// read does, unlike under [`RemoteLinkHint::Attempting`]. Connecting
-    /// the upstream ends it; an authority ignores it.
+    /// read does, unlike under [`RemoteLinkHint::Attempting`]. Each call
+    /// with `true` starts a new attempt's window, and says the last upstream
+    /// is lost: reads that waited on it stop waiting. Connecting the upstream
+    /// ends it; an authority ignores it.
     pub fn set_upstream_connecting(&self, connecting: bool) {
         if let Some(client) = self.inner.without_overlay().client() {
             let link = client.hint.get();
@@ -13272,10 +13284,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let lease = self.write_operation().await;
         // Held on a live link: leaving it (even for a new attempt) releases
         // the read, as it releases a gated opening.
-        let live = self.inner.without_overlay().client().is_some_and(|client| {
-            let link = client.hint.get();
-            link.hint == RemoteLinkHint::Live && may_wait(link)
-        });
+        let live = self
+            .inner
+            .without_overlay()
+            .client()
+            .is_some_and(|client| is_live(client.hint.get()));
         // A non-durable foreground's relay answers a local read from its
         // store whatever its own path to the server: the read waits for it
         // while connected to it.
@@ -13291,7 +13304,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             } else {
                 may_wait(link)
             };
-            may_answer && !(live && link.hint != RemoteLinkHint::Live)
+            may_answer && !(live && !is_live(link))
         };
         {
             let inner = self.inner.without_overlay();
