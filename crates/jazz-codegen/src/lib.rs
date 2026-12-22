@@ -210,6 +210,7 @@ pub fn generate(lang: Lang, app_json: &[u8]) -> Result<String, CodegenError> {
 /// The bindings for a loaded `app` in `lang`.
 pub fn generate_app(lang: Lang, app: &App) -> Result<String, CodegenError> {
     refuse_stranded(app)?;
+    refuse_loop(app)?;
     match lang {
         Lang::TypeScript => ts::generate(app),
         Lang::Rust => rust::generate(app),
@@ -233,6 +234,64 @@ fn refuse_stranded(app: &App) -> Result<(), CodegenError> {
         [] => Ok(()),
         stranded => Err(CodegenError::new(stranded.join("\n"))),
     }
+}
+
+/// Refuse a history the deploy would refuse as a cycle (#6777). It counts
+/// versions whose rows pass unchanged as one, so undoing an edit together
+/// with, say, a column reorder makes a new version and still closes a loop:
+/// better refused here than when the server starts.
+fn refuse_loop(app: &App) -> Result<(), CodegenError> {
+    use jazz::tools::deployment::compatible_form;
+    let schemas = &app.compiled.schemas;
+    let forms: Vec<_> = schemas.iter().map(|(_, s)| compatible_form(s)).collect();
+    // Each version's group: the first version with the same form.
+    let group: Vec<usize> = forms
+        .iter()
+        .map(|form| {
+            forms
+                .iter()
+                .position(|other| other == form)
+                .expect("itself")
+        })
+        .collect();
+    let group_of = |hash: &str| {
+        let at = schemas.iter().position(|(h, _)| h.to_string() == hash);
+        at.map(|at| group[at])
+    };
+    let edges: Vec<(usize, usize)> = app
+        .compiled
+        .migrations
+        .iter()
+        .filter_map(|m| Some((group_of(&m.from_hash)?, group_of(&m.to_hash)?)))
+        .filter(|(from, to)| from != to)
+        .collect();
+    for (first, _) in schemas.iter().enumerate().filter(|(i, _)| group[*i] == *i) {
+        let mut reached = vec![false; schemas.len()];
+        let mut pending = vec![first];
+        while let Some(at) = pending.pop() {
+            for (_, to) in edges.iter().filter(|(from, _)| *from == at) {
+                if !std::mem::replace(&mut reached[*to], true) {
+                    pending.push(*to);
+                }
+            }
+        }
+        if !reached[first] {
+            continue;
+        }
+        let last = group.iter().rposition(|g| *g == first).expect("itself");
+        let name = |at: usize| schemas[at].0.to_string()[..12].to_string();
+        return Err(CodegenError::new(format!(
+            "{}: version {} stores its rows as version {} does, but migrations lead from one to \
+             the other through a version that doesn't. The server refuses such a history as a \
+             cycle and wouldn't start. An edit undone together with a change of column order, \
+             default, index, merge strategy or history retention does this; see \
+             https://github.com/garden-co/jazz/issues/6777",
+            jazz::tools::deployment::artifact::APP_FILE,
+            name(last),
+            name(first),
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
