@@ -313,16 +313,14 @@ function isQcontent(value: string): boolean {
     if (char === "\\") {
       const escaped = chars[++index]?.codePointAt(0);
       if (escaped === undefined || escaped < 0x21 || escaped > 0x7e) return false;
-    } else if (
-      !(
-        char === " " ||
-        char === "\t" ||
-        code === 0x21 ||
-        (code >= 0x23 && code <= 0x5b) ||
-        (code >= 0x5d && code <= 0x7e) ||
-        isUtf8NonAscii(char)
-      )
-    ) {
+    } else if (!(
+      char === " " ||
+      char === "\t" ||
+      code === 0x21 ||
+      (code >= 0x23 && code <= 0x5b) ||
+      (code >= 0x5d && code <= 0x7e) ||
+      isUtf8NonAscii(char)
+    )) {
       return false;
     }
   }

@@ -87,4 +87,3 @@ path = "tests/generate_languages.rs"
 [[test]]
 name = "heap_sampler"
 path = "tests/heap_sampler.rs"
-

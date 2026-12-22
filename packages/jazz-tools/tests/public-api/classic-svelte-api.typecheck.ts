@@ -7,7 +7,7 @@ import {
   JazzProvider as JazzSvelteProvider,
 } from "jazz-tools/svelte";
 
-// Svelte consumers use Bundler resolution to read generated .svelte.d.ts files.
+// Svelte consumers use Bundler resolution to read generated .d.svelte.ts files.
 // NodeNext can fall back to Svelte's ambient, permissive *.svelte declaration.
 // @ts-expect-error Classic Svelte classes cannot be constructed.
 new CoState();

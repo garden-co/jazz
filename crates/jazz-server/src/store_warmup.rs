@@ -26,13 +26,19 @@
 //!
 //! `posix_fadvise(WILLNEED)` would be cheaper, but it is only a hint: on a
 //! FUSE disk it loads nothing. Plain parallel reads work on every disk.
+//!
+//! **Unix only.** Elsewhere (a Windows development machine) the warm-up finds
+//! no files and does nothing: the store is on a local disk there, and handles
+//! that are never closed would get in the way of deleting or replacing it.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
@@ -54,14 +60,19 @@ const FILES: [&str; 2] = ["jazz.sqlite-wal", "jazz.sqlite"];
 /// Every handle a warm-up opened, by `(device, inode)`: kept open until the
 /// process exits (see the module docs), and reused by a later warm-up of the
 /// same file in the same process.
+#[cfg(unix)]
 static KEPT: Mutex<Option<HashMap<FileId, Arc<File>>>> = Mutex::new(None);
 
 /// A file's `(device, inode)`.
+#[cfg(unix)]
 type FileId = (u64, u64);
 
 /// A kept-open handle on `path`, if it exists as a non-empty file. Never
 /// opens a second handle on a file it already holds, and never closes one.
+#[cfg(unix)]
 fn kept_handle(path: &Path) -> Option<Arc<File>> {
+    use std::os::unix::fs::MetadataExt;
+
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
@@ -82,6 +93,24 @@ fn kept_handle(path: &Path) -> Option<Arc<File>> {
         std::mem::forget(file);
     }
     Some(kept_file)
+}
+
+/// No warm-up off Unix (see the module docs).
+#[cfg(not(unix))]
+fn kept_handle(_path: &Path) -> Option<Arc<File>> {
+    None
+}
+
+/// Read into `buf` from `offset`, without moving a cursor the readers share.
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+/// Never reached: off Unix there are no files to read.
+#[cfg(not(unix))]
+fn read_at(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// The store's files, opened before the store opens (see the module docs).
@@ -265,7 +294,7 @@ pub fn warm(
                             return;
                         }
                         let want = (file.bytes - offset).min(buf.len() as u64) as usize;
-                        match file.file.read_at(&mut buf[..want], offset) {
+                        match read_at(&file.file, &mut buf[..want], offset) {
                             // The file shrank (a checkpoint truncated the WAL).
                             Ok(0) => return,
                             Ok(read) => {

@@ -1,4 +1,5 @@
 {
+  "contentMappers": [{ "package": "@vue/content-mapper", "extensions": [".vue"] }],
   "compilerOptions": {
     "target": "ES2020",
     "module": "ESNext",
