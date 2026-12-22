@@ -120,6 +120,7 @@ export type JazzClientConfig = Omit<
 type OpenJazzSessionConfig = Omit<JazzClientConfig, "initial" | "permissions"> & {
   /** Set only by jazz.createClient(). */
   host?: JazzClientHost;
+  experimental_partition?: string;
   /** The engine's policies, compiled from the app's jazz.permissions.json. */
   permissions: NonNullable<BackendContextConfig["permissions"]>;
   /** `"local-first"`: the session core's name for a device account. */
@@ -382,12 +383,16 @@ export interface BackendClientSession extends Omit<JazzSession<JazzClient>, "clo
 
 /** Local storage and diagnostics for jazz.createClient(). Explicit bindings
  * can be supplied together to check them against the published bundle. */
-export type HostedClientConfig = Partial<
-  Pick<JazzClientConfig, "driver" | "slowQueryThresholdMs" | "subscriptionBacklogRows">
-> &
+export type HostedClientConfig = {
+  /** Select a partition by UUID on a compatible remote store. Routing only.
+   * Privileged queries must still filter by partition. Use separate persistent
+   * data paths for different partitions. */
+  experimental_partition?: string;
+} & Partial<Pick<JazzClientConfig, "driver" | "slowQueryThresholdMs" | "subscriptionBacklogRows">> &
   (Pick<JazzClientConfig, "app" | "permissions"> | { app?: never; permissions?: never });
 
 const HOSTED_OPTIONS = {
+  experimental_partition: true,
   driver: true,
   slowQueryThresholdMs: true,
   subscriptionBacklogRows: true,
@@ -463,6 +468,13 @@ export async function openHostedClient(
   refuseInvalidSessionConfig(input, HOSTED_OPTIONS, "jazz.createClient");
   if ((input.app === undefined) !== (input.permissions === undefined))
     throw new Error("jazz.createClient: supply app and permissions together");
+  const partition = input.experimental_partition;
+  if (
+    partition !== undefined &&
+    (typeof partition !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(partition))
+  )
+    throw new Error("experimental_partition must be a UUID");
   const driver = input.driver ?? { type: "memory" };
   const published = host.bundle();
   const { permissions, bundle } =
@@ -697,9 +709,14 @@ export async function openJazzSession(
     input.credential === undefined
       ? undefined
       : credentialedTransport(input.serverUrl, input.credential, globalThis, describeFailedUpgrade);
+  const partition = input.experimental_partition;
+  const socket =
+    partition === undefined ? transport?.WebSocket : input.host?.partitionSocket?.(partition);
+  if (partition !== undefined && !socket)
+    throw new Error("experimental_partition requires remote()");
   const config: OpenJazzSessionConfig & { webSocket?: WebSocketConstructor } = {
     ...input,
-    webSocket: transport?.WebSocket,
+    webSocket: socket,
   };
   refuseClientCredentials(config);
   if (!config.app) throw new Error("Node createJazzClient requires app");
