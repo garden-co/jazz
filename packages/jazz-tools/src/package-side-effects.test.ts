@@ -11,12 +11,12 @@ afterAll(() => api.close());
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const srcRoot = fileURLToPath(new URL(".", import.meta.url));
 
-/** Shipped sources: what `tsc` compiles into dist/ (see tsconfig.json's excludes). */
+/** Shipped sources: what `tsrs` compiles into dist/ (see tsconfig.json's excludes). */
 function shippedSources(dir = srcRoot): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = `${dir}/${entry.name}`;
     if (entry.isDirectory()) {
-      // tsc's `src/**/*` skips dot-directories (scratch dirs, caches).
+      // tsrs's `src/**/*` skips dot-directories (scratch dirs, caches).
       const unshipped =
         entry.name.startsWith(".") ||
         /^(fixtures|__fixtures__|__typecheck__|testing|client-tests)$/.test(entry.name);
