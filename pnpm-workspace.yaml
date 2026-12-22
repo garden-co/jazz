@@ -58,7 +58,7 @@ catalogs:
     "@sveltejs/ts-content-mapper": 0.2.2
     typescript: 7.1.2
     vite: 8.3.8
-    vite-plus: 1.7.0
+    vite-plus: 1.11.1
     vite-plugin-solid: 2.11.17
     "vite-plugin-top-level-await": 1.6.0
     "vite-plugin-wasm": 3.6.0
