@@ -567,10 +567,14 @@ fn a_session_has_at_most_four_reads_on_workers_at_once() {
         answer(&mut stream, 1).await;
         let hold = hold_first(&runtime).await;
         let burst = read_workers::SESSION_READS_IN_FLIGHT as u64 + 2;
-        for id in 2..2 + burst {
+        // Hold the burst's first query, sent alone: in one go, a later one
+        // may pin first and be held instead, and the first is answered and
+        // leaves the queue.
+        send_thin(&runtime, session, 2, thin_query(None)).await;
+        hold.pinned.recv().unwrap();
+        for id in 3..2 + burst {
             send_thin(&runtime, session, id, thin_query(None)).await;
         }
-        hold.pinned.recv().unwrap();
         // Every query of the burst has reached the session's queue.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
