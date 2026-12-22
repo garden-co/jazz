@@ -2734,3 +2734,33 @@ fn a_subscription_made_before_the_old_link_detaches_asks_for_that_tick_too() {
         waiting.later
     );
 }
+
+/// A subscription told to wait for the server on a live link opens on local
+/// data once that link closes, on a host that ticks only when asked: the
+/// close asks for the tick. While the link stands, the opening stays held.
+#[test]
+fn a_dropped_live_link_asks_for_the_tick_that_opens_a_subscription() {
+    let client = open(0xb5);
+    let mut upstream = client.connect_upstream();
+    let asked = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&asked);
+    *client.hooks.schedule_tick.borrow_mut() = Some(Box::new(move || flag.set(true)));
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let wait = json!({ "tier": "local-first", "first_load_remote_wait_ms": 600_000 });
+    let mut stream = client.subscribe(&query, &wait, None, None).unwrap();
+    for _ in 0..8 {
+        asked.set(false);
+        block_on(client.tick()).unwrap();
+        assert!(stream.try_next_event().is_none(), "the live link holds it");
+    }
+    assert!(!asked.get(), "nothing else asks for a tick");
+
+    assert!(upstream.close());
+    assert!(asked.replace(false), "the host is asked for a tick");
+    block_on(client.tick()).unwrap();
+    assert!(stream.try_next_event().is_some(), "the opening is released");
+    assert!(
+        !upstream.close() && !asked.get(),
+        "a closed link asks no more"
+    );
+}
