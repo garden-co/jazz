@@ -4446,9 +4446,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         };
         let gate = match (&remote, self.link_hint()) {
             (Some(signal), Some(hint)) => {
-                let deadline =
-                    sync::remote_deadline(&opts, non_durable, sync::may_wait(hint.get()));
-                let live = hint.get().hint == RemoteLinkHint::Live;
+                let deadline = sync::remote_deadline(
+                    &opts,
+                    non_durable,
+                    sync::first_load_may_wait(hint.get()),
+                );
+                let live = sync::is_live(hint.get());
                 if let Some(Some(at)) = deadline {
                     self.inner.wakes.wake_at(at);
                     self.inner.wakes.note_link(hint.get());
