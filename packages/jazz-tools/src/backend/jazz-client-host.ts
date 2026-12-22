@@ -1,6 +1,7 @@
 /** Internal connection to a Jazz core and verified request sessions. */
 import { withCanonicalUser } from "../runtime/author-id.js";
 import type { PublicSession, Session } from "../runtime/context.js";
+import type { WebSocketConstructor } from "../runtime/native-runtime/websocket.js";
 import type { JazzUser } from "./create-jazz.js";
 import type { JazzClient } from "./create-jazz-session.js";
 
@@ -11,6 +12,7 @@ export interface JazzClientHost {
   readonly environment: string;
   /** The process-local URL of the Jazz's core. */
   readonly serverUrl: string;
+  partitionSocket?(id: string): WebSocketConstructor;
   /** The secret the core admits the Jazz's own clients with. */
   readonly backendSecret: string;
   /** The bundle the Jazz published now (its app and permissions). */
