@@ -13,6 +13,7 @@ use crate::common::{allow_all_policies, compile_schema};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -329,6 +330,88 @@ fn a_ledger_read_stops_waiting_for_its_own_commit_after_its_bound() {
     }
     let error = answer
         .expect("answers once the bound passes")
+        .expect_err("refused below alice's note");
+    assert_eq!(error.code, ErrorCode::NotObserved, "{error}");
+    net.alice.abandon_transaction_handle(open).unwrap();
+}
+
+/// Polls `read` once per round, pumping the network between polls, until
+/// it answers or `ROUNDS` pass.
+fn answer<T>(net: &Net, mut read: std::pin::Pin<&mut impl Future<Output = T>>) -> Option<T> {
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..ROUNDS {
+        if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            return Some(result);
+        }
+        net.pump();
+    }
+    None
+}
+
+/// Contract: alice's device clock stepped back an hour while her ledger
+/// read waits does not stretch the wait by the step: 5 s after the step,
+/// on her clock, the read stops waiting and refuses with `NotObserved`.
+///
+/// ```text
+/// alice ──ledger read──► waits ··· clock −1 h ··· +5 s: NotObserved
+/// core: hold still standing throughout
+/// ```
+#[test]
+fn a_ledger_read_waiting_for_its_own_commit_survives_a_clock_stepped_back() {
+    let (net, _part) = Net::alices_note_above_a_hold();
+    let start = net.now.get();
+    let open = OpenTransactionId::new();
+    block_on(net.alice.begin_serializable(open)).unwrap();
+    let prepared = net.alice.prepare_query(&Query::from("notes")).unwrap();
+    let tx = net.alice.tx_ref(open);
+    let mut read = pin!(tx.ledger_read(&prepared));
+    assert!(
+        answer(&net, read.as_mut()).is_none(),
+        "waits under the hold"
+    );
+
+    let stepped = start - 3_600_000;
+    net.now.set(stepped);
+    assert!(
+        answer(&net, read.as_mut()).is_none(),
+        "still waiting after the step"
+    );
+    net.now.set(stepped + 5_000);
+    let error = answer(&net, read.as_mut())
+        .expect("stops waiting 5 s after the step")
+        .expect_err("refused below alice's note");
+    assert_eq!(error.code, ErrorCode::NotObserved, "{error}");
+    net.alice.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a host that ticks only when alice's store asks it to is
+/// still woken at her waiting read's bound: the wait asks to be woken at
+/// 5 s on her clock, and polled then, the read refuses with `NotObserved`.
+/// White-box: the store's wakes reach its host deduplicated on the real
+/// clock, so the test reads the deadline the wait asked for instead.
+#[test]
+fn a_ledger_read_waiting_for_its_own_commit_asks_to_be_woken_at_its_bound() {
+    let (net, _part) = Net::alices_note_above_a_hold();
+    let start = net.now.get();
+    let open = OpenTransactionId::new();
+    block_on(net.alice.begin_serializable(open)).unwrap();
+    let prepared = net.alice.prepare_query(&Query::from("notes")).unwrap();
+    let tx = net.alice.tx_ref(open);
+    let mut read = pin!(tx.ledger_read(&prepared));
+    assert!(
+        answer(&net, read.as_mut()).is_none(),
+        "waits under the hold"
+    );
+
+    let asked = net.alice.own_settle_wakes_for_test();
+    assert!(!asked.is_empty(), "the wait asks to be woken");
+    let wake = *asked.iter().min().unwrap();
+    assert_eq!(wake, start + 5_000, "woken at the bound: {asked:?}");
+
+    // The host wakes the store when asked, and polls the read then.
+    net.now.set(wake);
+    let error = answer(&net, read.as_mut())
+        .expect("answers when woken at the bound")
         .expect_err("refused below alice's note");
     assert_eq!(error.code, ErrorCode::NotObserved, "{error}");
     net.alice.abandon_transaction_handle(open).unwrap();
