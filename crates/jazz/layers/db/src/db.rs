@@ -36,6 +36,8 @@ use crate::compile::{
 };
 use crate::tools::{CmpOp, PolicyExpr};
 
+#[path = "counting.rs"]
+mod counting;
 #[path = "cursor.rs"]
 pub(crate) mod cursor;
 #[path = "fanout.rs"]
@@ -2657,6 +2659,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merging: Cell::new(false),
                 me: Cell::new(0),
                 last_stamp: Cell::new((0, 0)),
+                totals_from: Cell::default(),
                 hlc_last: Cell::new(0),
                 as_sent: RefCell::new(BTreeMap::new()),
                 stored_view: RefCell::new(None),
@@ -5189,6 +5192,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let inner = self.inner.without_overlay();
             let (physical, names, admitted, owner, owner_version) = saved;
             inner.physical.replace(physical);
+            inner.retention_by_version.borrow_mut().clear();
             inner.names.replace(names);
             inner.admitted.replace(admitted);
             inner.owner.replace(owner);
@@ -5520,6 +5524,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             })
             .await;
         if let Err(error) = mirrored {
+            self.retention_by_version.borrow_mut().clear();
             self.physical.replace(physical);
             self.names.replace(names);
             self.admitted.replace(admitted);
@@ -10232,6 +10237,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let Some(value) = cells.get(&column.name) else {
                 continue;
             };
+            // The first write of a row says its number whole in every version.
+            if let Some((_, seq)) = at.filter(|_| held.is_some())
+                && column.is_integer()
+            {
+                self.admit_number(table, column, seq).await?;
+            }
             let merged = match column.merge {
                 MergeStrategy::Lww => continue,
                 // An encrypted text column's stored `bytes` (SPEC 4
@@ -10792,13 +10803,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// version, or the owner's schema, declares latest-only. Cached, keyed
     /// by what was admitted: a version id names its schema's content.
     fn retention(&self) -> Rc<BTreeSet<String>> {
-        let key = (
-            self.names().len(),
-            self.admitted().len(),
-            self.owner_version.get(),
-        );
+        // By identity: a version admitted after another one's admission failed
+        // leaves as many of them as the failed one did.
+        let (names, admitted, owner) = (self.names(), self.admitted(), self.owner_version.get());
         if let Some((cached, set)) = &*self.retention.borrow()
-            && *cached == key
+            && Rc::ptr_eq(&cached.0, &names)
+            && Rc::ptr_eq(&cached.1, &admitted)
+            && cached.2 == owner
         {
             return set.clone();
         }
@@ -10807,7 +10818,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             latest.extend(self.retention_of(*version).iter().cloned());
         }
         let latest = Rc::new(latest);
-        *self.retention.borrow_mut() = Some((key, latest.clone()));
+        *self.retention.borrow_mut() = Some(((names, admitted, owner), latest.clone()));
         latest
     }
 
@@ -13121,6 +13132,9 @@ struct Store<
     /// share a time, and later commits get strictly later ones, so
     /// `$createdAt` orders this node's writes even within one millisecond.
     last_stamp: Cell<(u64, i64)>,
+    /// Where this open's range of `counter_totals.v1` starts (see
+    /// `counting.rs`), once it has one.
+    totals_from: Cell<Option<u64>>,
     /// The newest commit HLC this store gave or saw (see
     /// [`Store::next_hlc`]). Apart from `last_stamp`: a clock seen from
     /// another writer moves no `$createdAt`/`$updatedAt` this store stamps.
@@ -13136,11 +13150,16 @@ struct Store<
     /// built from.
     #[allow(clippy::type_complexity)]
     stored_view: RefCell<Option<(*const Schema, Rc<Schema>, Rc<BTreeSet<String>>, Rc<Schema>)>>,
-    /// [`Store::retention`], keyed by how many versions were named and
-    /// admitted and the owner's version.
+    /// [`Store::retention`], keyed by the names and admitted versions it was
+    /// built from and the owner's version.
+    #[allow(clippy::type_complexity)]
     retention: RefCell<
         Option<(
-            (usize, usize, crate::ids::SchemaVersionId),
+            (
+                Rc<crate::names::Names>,
+                Rc<Vec<(crate::ids::SchemaVersionId, JazzSchema)>>,
+                crate::ids::SchemaVersionId,
+            ),
             Rc<BTreeSet<String>>,
         )>,
     >,

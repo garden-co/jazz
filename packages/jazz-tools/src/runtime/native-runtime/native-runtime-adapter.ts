@@ -6922,6 +6922,9 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   base_truncated: "write_rejected",
   // A write to a row `jazz.eraseRows` erased: refused by the authority.
   row_erased: "write_rejected",
+  // The write may be in place, as when a thin client's connection ends
+  // before the answer: an app must not blindly make it again.
+  outcome_unknown: "outcome_unknown",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

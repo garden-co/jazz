@@ -144,6 +144,39 @@ Core sequences them; accepted ops still commute (`INV-HIST-15`). A redelivered
 commit unit is the same transaction
 and is not applied again, so a retried increment counts once (`INV-EDGE-16`).
 
+Nothing in a write tells a counter's delta from a plain number, so an update of
+a number reads by the schema version it was made under. Where every admitted
+version that declares the column agrees on whether it counts, that is the
+reading, for a core that runs under its genesis and after a reopen too. Where
+they disagree, Core reads the update by the version its session writes under,
+and refuses one whose version is not known (a cross-shard part). A commit
+names no version: its link's `Join` does. So a client or a relay refuses, with
+the column and the reason, an update made under a version that reads the column
+otherwise than the one its link declares: a relayed session's, or one made
+offline before the app moved to another version. Its reason is
+`outcome_unknown`: the refusing store cannot tell an update that was never sent
+from one Core applied whose fate was lost, and sending it again to find out
+would have Core misread the first kind. Clients before 2.0.0-beta.13
+do not, and Core reads what they send by their link's version (a known limit).
+Inserts say their number whole in every version. An upsert is read like an
+update, also where it created its row on the client: the row may exist by the
+time it arrives. A set written to a g-set
+column is whole too, so there a version that merges wins, as for text.
+
+Two records keep this across reopens, both additive: an older build ignores
+them, and the storage format is unchanged.
+
+- `pending_versions.v1`, a replica's row of `_jazz_meta`: the versions its
+  pending commits were made under, as 24-byte entries by ascending local tx (a
+  big-endian u64 tx, then the 16-byte version id), each holding up to the next.
+- `counter_totals.v1`, an authority's table `_jazz_counter_totals_v1 (first,
+  last)`: the seq ranges in which it stored updates of numbers that builds
+  before [#6810](https://github.com/garden-co/jazz/issues/6810) could misread.
+  Such an update outside every range may hold a delta where a total belongs.
+  One inside a range was read by the version its link declared, which does not
+  make its total right: it may count on from a damaged value, or come from a
+  client before 2.0.0-beta.13 that wrote it under another version.
+
 Text-merging columns merge concurrent edits to one string. The text
 strategies (`MergeStrategy::Text`, `Markdown`, `Html`; `text`, `markdown`
 and `html` in the DSL) are opt-in and may be declared only on string
