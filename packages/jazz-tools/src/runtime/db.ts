@@ -4416,6 +4416,7 @@ export class Db {
     if (this.writeDeferred(client)) data = { ...data };
     const context = this.getAccessContext();
     const normalized = normalizeViewOptions(table._schema, table._table, options);
+    const asked = this.writeDeferred(client) ? askAhead() : undefined;
     const result = this.runWrite(table._schema, (client, db) => db.readied(mutate(client)));
     function mutate(client: JazzClient): WriteHandle | Promise<WriteHandle> {
       const submit = (record: Record<string, unknown>) => {
@@ -4445,20 +4446,14 @@ export class Db {
       // Partial edits as a user are refused outside a transaction anyway.
       if (session && !stage) {
         const refusal = () => unreadableTargetError("Update", table._table);
-        const update = () => waitAsUserUpdate(submit(record), refusal);
-        const held = () =>
-          client.sessionRow?.(
-            table._table,
-            id,
-            toWriteRecordForOperation(operation, record, table._schema, table._table),
-            normalized,
-            session,
-            context.attribution,
-          );
+        const mayRead = () => client.requestReadPermissionAdvice(table._table, id, session);
+        const update = () => waitAsUserUpdate(submit(record), refusal, mayRead);
+        const held = () => heldRow(client, session, record);
         const row = held();
         if (row === "readable" || row === "deleted") return update();
         // This backend's own data doesn't settle it: ask the server.
-        if (row !== undefined) return confirmed(client, session, row, held, update, refusal);
+        if (row !== undefined)
+          return confirmed(client, row, held, update, refusal, () => ask(client, session));
       }
       try {
         return submit(record);
@@ -4491,6 +4486,47 @@ export class Db {
         );
       }
     }
+    /** What this backend's own data says of the row and `session`. */
+    function heldRow(client: JazzClient, session: Session, record: Record<string, unknown>) {
+      return client.sessionRow?.(
+        table._table,
+        id,
+        toWriteRecordForOperation(operation, record, table._schema, table._table),
+        normalized,
+        session,
+        context?.attribution,
+      );
+    }
+    /** Ask the server whether `session` may read the row, and load it as them. */
+    function ask(client: JazzClient, session: Session) {
+      const loading = loadRow(client, table, id, context?.readSession, normalized?.branch);
+      const advice = client.requestReadPermissionAdvice(table._table, id, session);
+      // An answer nobody waits for any more fails no one.
+      loading.catch(() => undefined);
+      advice.catch(() => undefined);
+      const queue = getOwnerPreparation(client);
+      const succeeded = queue?.succeeded;
+      // Whether writes made before this one were stored since: they may have
+      // given the user access.
+      const outdated = () => queue?.succeeded !== succeeded;
+      return { loading, advice, outdated };
+    }
+    /**
+     * An update for a user that queues behind other writes asks the server
+     * now, not in its turn: updates of many rows then wait for one round trip
+     * together, and are still stored in the order they were made.
+     */
+    function askAhead() {
+      const session = context?.writeSession;
+      if (operation !== "Update" || !session || stage) return undefined;
+      try {
+        const row = heldRow(client, session, transformInputColumns(table, data));
+        return row === "absent" || row === "unconfirmed" ? ask(client, session) : undefined;
+      } catch {
+        // The update reports it, in its turn.
+        return undefined;
+      }
+    }
     /**
      * An update for a user of a row this backend can't tell they may read.
      * The server is asked, and the row is loaded as the user, at once. Only
@@ -4499,28 +4535,33 @@ export class Db {
      */
     async function confirmed(
       client: JazzClient,
-      session: Session,
       before: SessionRow,
       held: () => SessionRow | undefined,
       update: () => WriteHandle,
       refusal: () => Error,
+      askNow: () => ReturnType<typeof ask>,
     ): Promise<WriteHandle> {
-      const loading = loadRow(client, table, id, context?.readSession, normalized?.branch);
-      loading.catch(() => undefined);
-      const advice = await client.requestReadPermissionAdvice(table._table, id, session);
-      if (advice !== "unknown" || before === "absent") {
+      const refused = async ({ advice, loading }: ReturnType<typeof ask>) => {
+        const answer = await advice;
+        if (answer === "unknown" && before !== "absent") return false;
         const loaded = (await loading).length > 0;
         const now = held();
-        if (advice === "denied" && !loaded && (now === "absent" || now === "unconfirmed"))
+        return answer === "denied" && !loaded && (now === "absent" || now === "unconfirmed");
+      };
+      if (await refused(asked ?? askNow())) {
+        // Refused before the writes ahead of it were stored: ask again.
+        if (!asked?.outdated() || (await refused(askNow()))) throw refusal();
+      }
+      // The loaded row may turn out to need a key, waited for as elsewhere.
+      return client.retryAfterKey(() => {
+        try {
+          return update();
+        } catch (error) {
+          // Still not held: the server sent no row.
+          if (!isRowNotHeld(error)) throw error;
           throw refusal();
-      }
-      try {
-        return update();
-      } catch (error) {
-        // Still not held: the server sent no row.
-        if (nativeCoreErrorCode(error) !== "not_observed") throw error;
-        throw refusal();
-      }
+        }
+      });
     }
     return this.coverRootWrite(
       table,

@@ -43,6 +43,17 @@ describe.skipIf(!hostBuilt && !process.env.CI)("createJazz in a Cloudflare Worke
     expect(await (await fetch(`${url}/todos`)).json()).toEqual(["first"]);
   });
 
+  it("updates a row for a user", async () => {
+    const { url } = await worker();
+    await fetch(`${url}/todos`, { method: "POST", body: "first" });
+    const renamed = await fetch(`${url}/rename`, {
+      method: "POST",
+      body: JSON.stringify({ from: "first", to: "renamed" }),
+    });
+    expect(renamed.status, await renamed.clone().text()).toBe(200);
+    expect(await (await fetch(`${url}/todos`)).json()).toEqual(["renamed"]);
+  });
+
   it.each(["remote", "durableObjects"])("uses %s to reach a core by URL", async (provider) => {
     const core = await startDurableObjectCore({
       script: await bundleWorker(join(__dirname, "real-core-worker.ts")),

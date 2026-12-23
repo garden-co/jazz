@@ -980,23 +980,42 @@ function rejectionFromRuntimeWaitError(error: unknown): PersistedWriteRejectedEr
 const rejectionDiagnostics = new WeakMap<PersistedWriteRejectedError, string>();
 
 /** Handles whose failed wait rejects with another error than its own. */
-const waitFailures = new WeakMap<WriteHandle<unknown, unknown>, (error: unknown) => unknown>();
+const waitFailures = new WeakMap<
+  WriteHandle<unknown, unknown>,
+  (error: unknown) => unknown | Promise<unknown>
+>();
+
+/**
+ * @internal Whether the server refused an update because its writer may not
+ * read the row, going by `detail`: `"itself"`, or `"earlier"` if it refused
+ * one this update was built on, which may be another writer's.
+ */
+export function unreadableUpdate(
+  code: string,
+  detail: string | undefined,
+): "itself" | "earlier" | undefined {
+  if (!detail?.includes("read policy denied UPDATE on ")) return undefined;
+  if (code === "permission_denied") return "itself";
+  return code === "write_rejected" ? "earlier" : undefined;
+}
 
 /**
  * @internal `handle` is for an update made as a user. If the server refuses
  * it because the user may not read the row (or no longer), its wait fails
- * with `refusal()`, as for an update refused before it was sent.
+ * with `refusal()`, as for an update refused before it was sent. `mayRead`
+ * asks the server, for an update built on a refused one.
  */
 export function waitAsUserUpdate<T extends WriteHandle<unknown, unknown>>(
   handle: T,
   refusal: () => Error,
+  mayRead: () => Promise<PermissionAdvice>,
 ): T {
-  waitFailures.set(handle, (error) =>
-    error instanceof PersistedWriteRejectedError &&
-    rejectionDiagnostics.get(error)?.includes("authorization_denied: read policy denied UPDATE on ")
-      ? refusal()
-      : error,
-  );
+  waitFailures.set(handle, async (error) => {
+    if (!(error instanceof PersistedWriteRejectedError)) return error;
+    const refused = unreadableUpdate(error.code, rejectionDiagnostics.get(error) ?? error.reason);
+    if (refused === "itself" || (refused && (await mayRead()) === "denied")) return refusal();
+    return error;
+  });
   return handle;
 }
 
@@ -1260,8 +1279,8 @@ export class WriteHandle<T = void, WaitResult = void> {
       const ready = writeWaitReadiness.get(this)?.(tier);
       result = (await this.#client
         .waitForTransaction(this.txId, tier, ready, options.timeoutMs)
-        .catch((error: unknown) => {
-          throw waitFailures.get(this)?.(error) ?? error;
+        .catch(async (error: unknown) => {
+          throw (await waitFailures.get(this)?.(error)) ?? error;
         })) as WaitResult;
     }
     // An encrypted write that added members: the global tier also means

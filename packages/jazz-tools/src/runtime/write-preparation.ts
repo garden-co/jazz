@@ -11,6 +11,8 @@ export class WritePreparation {
     this.error = error;
   }
   cancelled = false;
+  /** How many operations have succeeded behind or as this queue's head. */
+  succeeded = 0;
 
   constructor(private readonly failClosed = false) {}
 
@@ -22,7 +24,9 @@ export class WritePreparation {
     const result = this.pending ? this.pending.then(start) : start();
     if (result instanceof Promise) {
       const tail = result.then(
-        () => {},
+        () => {
+          this.succeeded++;
+        },
         (error) => {
           if (this.failClosed) this.failure = error;
         },
