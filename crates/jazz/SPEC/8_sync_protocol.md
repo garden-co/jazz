@@ -490,8 +490,8 @@ its row, not by a limit of its own: a row of 33 or more inline cells near
 64 KiB each is over 2 MiB, and such a store refuses it as a row too. A refused commit moves
 to the retry store, `_jazz_rejected (tx, error, serializable)` with its ops
 in `_jazz_rejected_ops`, `_jazz_rejected_cells` and `_jazz_rejected_deltas`
-(the op tables' layout), until the host discards it. The last 256 refused
-repairs are kept in `_jazz_refused_repairs (n, node, tx, beneath)`, `beneath`
+(the op tables' layout), until the host discards it. Every refused
+repair is kept in `_jazz_refused_repairs (node, tx, beneath)`, `beneath`
 being what each of their rows was built on (ch. 4 §4.6): the postcard encoding
 of a list of `((table, row id, branch key), version)`, ordered by row, with the
 version as a base names it. The first refused repair creates the table. A build

@@ -21699,9 +21699,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             } => {
                 let (mut kind, mut ops) = (kind, ops);
                 // Its tab made it before it was told of a refused repair.
-                if let Some(client) = self.inner.without_overlay().client() {
-                    client.reseals.step_over_refused(&id, &mut kind, &mut ops);
-                }
+                self.inner
+                    .without_overlay()
+                    .step_over_refused(&id, &mut kind, &mut ops)
+                    .await?;
                 let (node, tx) = (*id.node.as_bytes(), id.time.0);
                 // A commit keeps its writer's id at every hop: a link may
                 // send one only as a node its identity writes as. A
