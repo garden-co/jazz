@@ -864,6 +864,35 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
     expect(event!.detail).toMatch(/^INSERT policy denied the new row in `todos`/);
   }, 15_000);
 
+  it("tells onMutationError of a refusal whose global wait ended first", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime, insertAsAlice } = await refusingServerRuntime(
+      "core-napi-late-refusal",
+      "00000000-0000-0000-0000-00000000d008",
+    );
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event));
+
+    const inserted = insertAsAlice("refused row nobody waits for any more");
+    const transactionId = await committedTxId(inserted);
+    const control = new AbortController();
+    const wait = runtime.waitForTransaction(transactionId, "global", { signal: control.signal });
+    control.abort(new Error("stopped waiting"));
+    await expect(wait).rejects.toThrow("stopped waiting");
+
+    const [event] = await waitFor(
+      async () => (events.length > 0 ? events : undefined),
+      "the late refusal did not reach onMutationError",
+      10_000,
+    );
+    expect(event).toMatchObject({
+      code: "permission_denied",
+      handled: false,
+      rows: [{ table: "todos", id: inserted.id }],
+      transaction: { transactionId },
+    });
+  }, 15_000);
+
   it("admits concurrent reads and cancels a subscription before callback admission", async () => {
     const { NapiDb } = await loadNapiModule();
     const runtime = new NativeRuntimeAdapter(

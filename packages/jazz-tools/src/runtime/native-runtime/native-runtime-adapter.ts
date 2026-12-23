@@ -1105,6 +1105,18 @@ const NATIVE_RUNTIME_PHASE_ORDER: Record<NativeRuntimePhase, number> = {
   closed: 3,
 };
 
+/** The callers' waits for one write (see `claimedWaits`). */
+interface ClaimedWaits {
+  /** Waits that have not ended. */
+  open: number;
+  /** Waits, ended ones included, whose tier the write has not reached. */
+  unsettled: number;
+  /** Whether one of them ended with the write's rejection. */
+  reported: boolean;
+  /** The rejection's event, until the open waits show whether one reports it. */
+  missed: MutationErrorEvent | null;
+}
+
 export class NativeRuntimeAdapter implements Runtime {
   private readonly auxiliaryReceiveDeadlines = new Map<Transport, AuxiliaryReceiveDeadline>();
   private readonly pendingNativeAdmissionCancels = new Set<() => void>();
@@ -1173,6 +1185,12 @@ export class NativeRuntimeAdapter implements Runtime {
     | ((error: Error, state: { retrying: boolean }) => void)
     | null = null;
   private readonly deliveredMutationErrors = new Set<string>();
+  /**
+   * The writes a caller waited for that have no outcome yet. The binding
+   * counts a rejection as handled from the moment a wait starts, so this
+   * tells a wait that reported it from one that ended first.
+   */
+  private readonly claimedWaits = new Map<string, ClaimedWaits>();
   private serverTransport: Transport | null = null;
   private peerUpstreamAttached = false;
   private nonDurableClient = false;
@@ -3277,13 +3295,63 @@ export class NativeRuntimeAdapter implements Runtime {
     if (!write) {
       throw new Error(`Wait for transaction failed: unknown transaction ${txId}`);
     }
-    const { signal } = options;
     // Claim the error as soon as the transaction ID is available, before any
     // readiness or transport awaits. Reuse this wait across transport wakes.
     const settlement = options.observeOnly ? write.wait(tier, true) : write.wait(tier);
     // Readiness can outlive a rejected settlement. Observe it now so the host
     // never sees an unhandled Promise rejection while readiness is pending.
     void settlement.catch(() => undefined);
+    if (options.observeOnly) return this.settleWait(txId, tier, settlement, options);
+    const claims = this.claimWait(txId, settlement);
+    try {
+      await this.settleWait(txId, tier, settlement, options);
+    } catch (error) {
+      if ((error as { kind?: unknown } | null)?.kind === "rejected") claims.reported = true;
+      throw error;
+    } finally {
+      claims.open--;
+      this.deliverMissedRejection(claims);
+    }
+  }
+
+  /** Counts a caller's wait for `txId`, until `settlement` says its outcome. */
+  private claimWait(txId: TxId, settlement: Promise<unknown>): ClaimedWaits {
+    let claims = this.claimedWaits.get(txId);
+    if (!claims) {
+      claims = { open: 0, unsettled: 0, reported: false, missed: null };
+      this.claimedWaits.set(txId, claims);
+    }
+    const counted = claims;
+    counted.open++;
+    counted.unsettled++;
+    void settlement.then(
+      () => {
+        // Accepted at every tier waited for: no rejection of it is claimed.
+        if (--counted.unsettled === 0) this.claimedWaits.delete(txId);
+      },
+      () => {
+        // The rejection's event takes the entry, unless it came before.
+        if (this.deliveredMutationErrors.has(txId)) this.claimedWaits.delete(txId);
+      },
+    );
+    return counted;
+  }
+
+  /** Hands on a rejection held for waits that all ended without reporting it. */
+  private deliverMissedRejection(claims: ClaimedWaits): void {
+    const event = claims.missed;
+    if (!event || (claims.open > 0 && !claims.reported)) return;
+    claims.missed = null;
+    this.emitMutationError(claims.reported ? event : { ...event, handled: false });
+  }
+
+  private async settleWait(
+    txId: TxId,
+    tier: string,
+    settlement: Promise<unknown>,
+    options: RuntimeWriteWaitOptions,
+  ): Promise<void> {
+    const { signal } = options;
     if (options.ready) {
       if (signal) {
         // A wait abandoned while readiness is pending must not park here.
@@ -4298,6 +4366,20 @@ export class NativeRuntimeAdapter implements Runtime {
     const transactionId = event.transaction.transactionId;
     if (this.deliveredMutationErrors.has(transactionId)) return;
     this.deliveredMutationErrors.add(transactionId);
+    const claims = this.claimedWaits.get(transactionId);
+    this.claimedWaits.delete(transactionId);
+    if (event.handled && claims) {
+      // The binding counts it as handled since a wait started. That holds
+      // only if one reports it: they may all have ended before (a timeout,
+      // a lost worker), or still do.
+      claims.missed = event;
+      this.deliverMissedRejection(claims);
+      return;
+    }
+    this.emitMutationError(event);
+  }
+
+  private emitMutationError(event: MutationErrorEvent): void {
     // A rejection a wait handled goes only to a callback that asked for it.
     if (event.handled && !this.mutationErrorsIncludeHandled) return;
     this.mutationErrorCallback?.(event);
