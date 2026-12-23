@@ -12,6 +12,6 @@
 - **Breaking: some writes need their row in the store of the handle that makes them.** Rows the backend's `db` has loaded no longer count for its users, nor theirs for it. Read the row first, in the same transaction if there is one, before an `update` in a transaction or an `updateStreaming` (`not_observed` otherwise), an `upsert` with only some columns (`write_rejected`), and an `upsert` or `delete` in a serializable transaction (`serialization_conflict`). Before a `restore`, read it with `includeDeleted()`. A plain `update` loads the row by itself in TypeScript, but not in Rust, Swift, Kotlin or Go.
 - **Unsent writes** of a user are held in memory, also with a persistent driver, so they are lost if the process stops first. Wait for a write (`.wait({ tier: "global", timeoutMs })`) when you need certainty.
 - **`getSyncStatus()`** of the backend client counts its users' unsent writes too.
-- **When the server ends the user's session** (`jazz.revokeUser`, for example), older handles fail and their live reads end with the error. A `forUser` made after the user signed in again gets a connection of its own.
+- **`jazz.revokeUser` now also ends the user's `forUser` handles.** Handles from before it fail, and their live reads end with the error. A `forUser` made after the user signed in again gets a connection of its own.
 - **Reads of the past** (`allAsOf`, `oneAsOf`) now work through `forUser`.
 - **Device accounts:** `forUser` for a session from a device proof stops acting when the proof expires, live reads included, and needs a new `sessionFor` to go on.

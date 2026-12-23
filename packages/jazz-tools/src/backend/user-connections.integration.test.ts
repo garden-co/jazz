@@ -116,6 +116,12 @@ const connected = (db: Db) =>
 const titles = async (db: Db) =>
   (await db.all(app.notes, { tier: "remote" })).map((row) => row.title).sort();
 
+/** Past this millisecond: sign-ins are told apart by it. */
+async function tick() {
+  const before = Date.now();
+  await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(before);
+}
+
 /** A live read of `db`'s notes, and the titles it delivered last. */
 function follow(db: Db, onError?: (error: Error) => void) {
   const seen: string[][] = [];
@@ -196,13 +202,63 @@ describe("a user's own connection", () => {
     };
   }
 
+  type DeviceSession = Awaited<ReturnType<Awaited<ReturnType<typeof deviceOf>>>>;
+
+  const proofOf = (session: DeviceSession, appId: string) => {
+    const inner = sessionOfRequest(session, "test", appId);
+    const proof = verifiedLocalFirstRequestProof(inner)!;
+    return { inner, proof, claims: parseJwtPayload(proof.token) as { exp: number } };
+  };
+  const expiryOf = (session: DeviceSession, appId: string) => proofOf(session, appId).claims.exp;
+
+  /** `session` with a proof that expires at `exp`. Only opening a store checks its signature. */
+  function renewed(session: DeviceSession, appId: string, exp: number) {
+    const { inner, proof, claims } = proofOf(session, appId);
+    const payload = Buffer.from(JSON.stringify({ ...claims, exp })).toString("base64url");
+    const [header, , signature] = proof.token.split(".");
+    const newer = deviceAccountSession(
+      {
+        token: `${header}.${payload}.${signature}`,
+        subject: inner.user_id,
+        account: inner.account_id!,
+      },
+      proof.appId,
+      proof.audience ?? proof.appId,
+    );
+    return requestSessionOf(proof.appId, newer);
+  }
+
+  it("a device account's live read goes on until the newest proof it was given expires", async () => {
+    const { jazz, client } = await world({ idleMs: LONG });
+    const session = await (await deviceOf(jazz))();
+    const exp = expiryOf(session, jazz.appId);
+    vi.useFakeTimers({ toFake: ["Date"], now: exp * 1000 - 300 });
+    cleanups.push(async () => vi.useRealTimers());
+    const db = await client.forUser(session);
+    const errors: string[] = [];
+    const [delivered, ended] = [gate(), gate()];
+    db.subscribe(app.notes, {
+      onUpdate: delivered.open,
+      onError: (error) => {
+        errors.push(error.message);
+        ended.open();
+      },
+    });
+    await delivered.opened;
+    await client.forUser(renewed(session, jazz.appId, exp + 1));
+    // The older one again takes nothing away.
+    await client.forUser(session);
+    vi.setSystemTime(exp * 1000);
+    await expect(db.all(app.notes)).resolves.toEqual([]);
+    vi.setSystemTime((exp + 1) * 1000);
+    await ended.opened;
+    expect(errors).toEqual([expect.stringMatching(`^token expired: exp=${exp + 1},`)]);
+  });
+
   it("serves a device account until its proof expires, and again with a newer one", async () => {
     const { jazz, client } = await world({ idleMs: LONG });
     const session = await (await deviceOf(jazz))();
-    const inner = sessionOfRequest(session, "test", jazz.appId);
-    const proof = verifiedLocalFirstRequestProof(inner)!;
-    const claims = parseJwtPayload(proof.token) as { exp: number };
-    const { exp } = claims;
+    const exp = expiryOf(session, jazz.appId);
     vi.useFakeTimers({ toFake: ["Date"], now: exp * 1000 - 1 });
     cleanups.push(async () => vi.useRealTimers());
     const db = await client.forUser(session);
@@ -232,20 +288,8 @@ describe("a user's own connection", () => {
     await expect(
       (async () => db.transaction((tx) => void tx.insert(app.topics, { title: "late" })))(),
     ).rejects.toThrow(expired);
-    // A newer proof goes on, over the store that is still open. Only opening
-    // a store checks its signature.
-    const payload = Buffer.from(JSON.stringify({ ...claims, exp: exp + 60 })).toString("base64url");
-    const [header, , signature] = proof.token.split(".");
-    const newer = deviceAccountSession(
-      {
-        token: `${header}.${payload}.${signature}`,
-        subject: inner.user_id,
-        account: inner.account_id!,
-      },
-      proof.appId,
-      proof.audience ?? proof.appId,
-    );
-    const again = await client.forUser(requestSessionOf(proof.appId, newer));
+    // A newer proof goes on, over the store that is still open.
+    const again = await client.forUser(renewed(session, jazz.appId, exp + 60));
     await expect(again.all(app.notes)).resolves.toEqual([]);
     expect(storeOf(again)).toBe(store);
   });
@@ -370,10 +414,6 @@ describe("a user's own connection", () => {
 
   it("goes on for a `forUser` made after `revokeUser`, whatever older handles did", async () => {
     const { jazz, alice, note, as } = await world({ idleMs: 1 });
-    const tick = async () => {
-      const before = Date.now();
-      await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(before);
-    };
     const older = await as("alice");
     await older.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
     await closed(older);
@@ -400,6 +440,52 @@ describe("a user's own connection", () => {
     await newer.insert(app.notes, note(alice, "more")).wait(GLOBAL);
     await expect(older.all(app.notes)).rejects.toThrow(/revokeUser/);
     expect(await titles(newer)).toEqual(["mine", "more"]);
+  });
+
+  it("a `forUser` after `revokeUser` opens a connection of its own, also while offline", async () => {
+    const { jazz, client, as } = await world({ idleMs: LONG });
+    const older = await as("alice");
+    await older.all(app.notes);
+    // The server can't tell the older handle's connection.
+    await client.db.disconnect();
+    await tick();
+    await jazz.revokeUser("alice");
+    await tick();
+    expect(storeOf(await as("alice"))).not.toBe(storeOf(older));
+  });
+
+  it("a newer handle's read that ends with the older session is made again", async () => {
+    const { jazz, alice, note, as } = await world({});
+    const db = await as("alice");
+    await db.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
+    // As if signed in after the revocation below.
+    (db as any).authenticatedAt = Date.now() + 60_000;
+    const { coreSource } = db as any;
+    const cut = vi
+      .spyOn(coreSource.userClient(), "queryInternal")
+      .mockImplementationOnce(async () => {
+        await jazz.revokeUser("alice");
+        await expect.poll(() => coreSource.refusal).toBeDefined();
+        throw coreSource.refusal;
+      });
+    expect(await titles(db)).toEqual(["mine"]);
+    expect(cut).toHaveBeenCalledOnce();
+    expect((db as any).coreSource).not.toBe(coreSource);
+  });
+
+  it("a newer handle's `onMutationError` goes on with its next connection", async () => {
+    const { jazz, alice, note, as } = await world({});
+    const db = await as("alice");
+    await db.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
+    (db as any).authenticatedAt = Date.now() + 60_000;
+    const refused: string[] = [];
+    db.onMutationError((event) => refused.push(event.transaction.transactionId));
+    const { coreSource } = db as any;
+    await jazz.revokeUser("alice");
+    await expect.poll(() => coreSource.refusal).toBeDefined();
+    const write = db.insert(app.notes, note(alice, "no such room", "b"));
+    await expect.poll(() => refused).toEqual([await write.txId]);
+    expect((db as any).coreSource).not.toBe(coreSource);
   });
 
   it("a handle shares no connection of a later sign-in", async () => {
@@ -675,6 +761,26 @@ describe("a connection that closed while idle", () => {
       .toMatchObject({ pendingUploads: 0, rejected: 1, synced: true });
     expect(db.getSyncStatus()).toMatchObject({ pendingUploads: 0, rejected: 1, synced: true });
     stop();
+  });
+
+  it("closes with the client, which waits for a store already closing", async () => {
+    const { client, as } = await world({ idleMs: 1 });
+    const db = await as("alice");
+    const user = (db as any).coreSource.userClient();
+    const [closing, held] = [gate(), gate()];
+    const order: string[] = [];
+    const retire = user.retire.bind(user);
+    vi.spyOn(user, "retire").mockImplementation(async (...args: unknown[]) => {
+      closing.open();
+      await held.opened;
+      await retire(...args);
+      order.push("alice's store");
+    });
+    await closing.opened;
+    const shutdown = client.close().then(() => order.push("the client"));
+    setTimeout(held.open, 50);
+    await shutdown;
+    expect(order).toEqual(["alice's store", "the client"]);
   });
 
   it("closes with the client, also when an older handle opened it beside a newer one's", async () => {

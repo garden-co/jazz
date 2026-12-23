@@ -609,6 +609,26 @@ async fn a_handle_shares_no_connection_of_a_later_sign_in() {
     world.end(job).await;
 }
 
+/// The user's own client, unlike one that acts for them, asks the backend who
+/// is signed in now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_own_client_reconnects_once_the_server_ended_its_session() {
+    let world = World::start().await;
+    let own = owner(&world.a);
+    let mut live = world.a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    for body in ["one", "two"] {
+        tick().await;
+        end_sessions(&world, "a").await;
+        let durable = world.a.durable(DurabilityTier::GlobalServer);
+        durable.insert(NewNote::new(own, body)).await.unwrap();
+        while !format!("{:?}", live.next().await.unwrap().unwrap()).contains(body) {}
+    }
+    assert_eq!(bodies(&world.a).await, ["one", "two"]);
+    let job = world.job(UserConnections::default()).await;
+    world.end(job).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_read_ends_with_its_session_and_a_later_sign_ins_opens() {
     let world = World::start().await;
@@ -635,6 +655,44 @@ async fn a_live_read_ends_with_its_session_and_a_later_sign_ins_opens() {
     }
     assert!(ended.next().await.is_none());
     drop(live);
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handles_of_ended_sessions_open_no_further_connection() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(SOON)).await;
+    let older = acting_for(&job, "a").await;
+    bodies(&older).await;
+    until("closed", async || open(&job).await == 0).await;
+    tick().await;
+    let newer = acting_for(&job, "a").await;
+    // The newer one's opens first, so the older one gets its own. The
+    // transactions keep both open.
+    let mut held = Vec::new();
+    for handle in [&newer, &older] {
+        let transaction = handle.begin_transaction().await.unwrap();
+        let mut live = handle.subscribe(notes::query()).await.unwrap();
+        live.next().await.unwrap().unwrap();
+        held.push((transaction, live));
+    }
+    assert_eq!(open(&job).await, 2);
+    tick().await;
+    end_sessions(&world, "a").await;
+    for (_, live) in &mut held {
+        while live.next().await.unwrap().is_ok() {}
+    }
+    let read = newer.all_with(notes::query(), ReadTier::Remote).await;
+    assert!(read.is_err());
+    assert_eq!(open(&job).await, 2);
+    let (transaction, _) = held.remove(0);
+    transaction.rollback().await.unwrap();
+    until("the newer one's closed", async || open(&job).await == 1).await;
+    let read = older.all_with(notes::query(), ReadTier::Remote).await;
+    assert!(read.is_err());
+    assert_eq!(open(&job).await, 1);
+    let (transaction, _) = held.remove(0);
+    transaction.rollback().await.unwrap();
     world.end(job).await;
 }
 
