@@ -2544,6 +2544,11 @@ fn an_unknown_outcome_is_reconciled_after_a_restart() {
 /// The test app with `projects` that only their owner updates: a member
 /// who is not the owner may not create the space (R15).
 fn owned_schema() -> jazz::schema::JazzSchema {
+    owned_schema_with(allow_all())
+}
+
+/// [`owned_schema`] with `notes` as the policies of the notes.
+fn owned_schema_with(notes: jazz::tools::TablePolicies) -> jazz::schema::JazzSchema {
     use jazz::tools::deployment::artifact::system_tables::{
         derive_e2ee_policies, with_e2ee_fragment,
     };
@@ -2573,7 +2578,7 @@ fn owned_schema() -> jazz::schema::JazzSchema {
                 .column("attachment", ColumnType::Bytea)
                 .column("rank", ColumnType::Bytea)
                 .nullable_column("plainNote", ColumnType::Text)
-                .policies(allow_all()),
+                .policies(notes),
         )
         .table(
             TableSchemaBuilder::new("vaults")
@@ -11223,5 +11228,301 @@ fn a_write_after_a_refused_creation_is_not_sealed_under_its_key() {
             }
             other => panic!("expected space-pending, got {other:?}"),
         }
+    });
+}
+
+/// The rows a client was told no other device can read, and their repair.
+type Told = Vec<(jazz::ids::RowUuid, jazz_e2ee_client::RepairState)>;
+
+fn told_unreadable(reports: &Rc<RefCell<Vec<Report>>>) -> Told {
+    let mut told: Told = reports
+        .borrow()
+        .iter()
+        .filter_map(|report| match report {
+            Report::RowUnreadableToOthers {
+                table,
+                id,
+                columns,
+                repair,
+                ..
+            } => {
+                assert_eq!(table, "notes");
+                assert!(columns.contains(&"body".to_owned()), "{columns:?}");
+                Some((*id, *repair))
+            }
+            _ => None,
+        })
+        .collect();
+    told.sort_by_key(|(id, repair)| (*id, repair.as_str()));
+    told
+}
+
+/// Bob's device on its own files, with a host.
+struct BobFiles {
+    dir: tempfile::TempDir,
+    store: MemoryStore,
+    schema: jazz::schema::JazzSchema,
+}
+
+impl BobFiles {
+    fn open(&self, server: &Db) -> Wired {
+        let settings = EncryptionSettings::default();
+        let who = account(0xb0);
+        let client = open_account(Rc::new(self.store.clone()), who, settings, None);
+        let path = self.dir.path().join("bob");
+        let (db, link, wire) =
+            recorded_session_with(&client, server, who, self.schema.clone(), 2, Some(&path));
+        let device = Device {
+            who,
+            client,
+            db,
+            _link: Some(link),
+            live: Default::default(),
+        };
+        (device, wire)
+    }
+
+    /// Bob's client, its runtime and what it is told, driven until it rests.
+    fn host(
+        &self,
+        server: &Db,
+        watched: Option<uuid::Uuid>,
+    ) -> (QuietHost, Rc<RefCell<Vec<Report>>>) {
+        let bob = self.open(server);
+        let reports = reports_of(&bob.0);
+        // The background pass retries after a wait: only a test ends it.
+        bob.0.client.advance_settle_clock(std::time::Duration::ZERO);
+        let host = QuietHost::new(bob);
+        if let Some(space) = watched {
+            host.runtime
+                .use_space(true, "projects".to_owned(), space.to_string());
+        }
+        host.settle(server);
+        (host, reports)
+    }
+}
+
+/// Alice's project, which only she may update, with bob as a member and no
+/// encrypted row yet. Notes have the given policies.
+fn bob_in_a_space_without_a_root(
+    notes: jazz::tools::TablePolicies,
+) -> (Db, Device, BobFiles, uuid::Uuid) {
+    let schema = owned_schema_with(notes);
+    let config = jazz::db::DbConfig::new(schema.clone(), identity(0));
+    let server = block_on(Db::open(config)).unwrap();
+    block_on(server.set_authority()).unwrap();
+    let settings = EncryptionSettings::default();
+    let who = account(0xa1);
+    let client = open_account(Rc::new(MemoryStore::new()), who, settings, None);
+    let (db, link, _) = recorded_session_with(&client, &server, who, schema.clone(), 1, None);
+    let alice = Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    };
+    alice.activate(&server);
+    let files = BobFiles {
+        dir: tempfile::tempdir().unwrap(),
+        store: MemoryStore::new(),
+        schema,
+    };
+    let (bob, _) = files.open(&server);
+    bob.activate(&server);
+    let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+    let space = block_on(alice.db.insert(
+        "projects",
+        BTreeMap::from([
+            ("name".to_owned(), text("plans")),
+            ("ownerId".to_owned(), owner),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid()
+    .0;
+    pump(&server, &alice.db);
+    add_member(&server, &alice, space, &alice.id());
+    add_member(&server, &alice, space, &bob.id());
+    alice.follow_notes(&server);
+    bob.follow_notes(&server);
+    pump(&server, &bob.db);
+    (server, alice, files, space)
+}
+
+/// [`bob_in_a_space_without_a_root`], where bob wrote two notes before the
+/// authority refused his root: it holds the second, which only his device
+/// can read.
+fn a_note_only_bob_can_read(
+    notes: jazz::tools::TablePolicies,
+) -> (Db, Device, BobFiles, uuid::Uuid, jazz::ids::RowUuid) {
+    let (server, alice, files, space) = bob_in_a_space_without_a_root(notes);
+    let (bob, _) = files.open(&server);
+    bob.activate(&server);
+    write_note(&server, &bob, space, "first").unwrap();
+    let stuck = write_note(&server, &bob, space, "second")
+        .unwrap()
+        .row_uuid();
+    pump(&server, &bob.db);
+    assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 1));
+    (server, alice, files, space, stuck)
+}
+
+/// Alice's first encrypted write, and her delivery of the space's key.
+fn write_and_deliver(server: &Db, alice: &Device, space: uuid::Uuid) {
+    write_note(server, alice, space, "owner").unwrap();
+    pump(server, &alice.db);
+    drive(server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+    assert_eq!(deliver(server, alice, &[], space), 1);
+}
+
+/// Contract: a client whose rows only it can read tells its app each of
+/// them once: first that they wait for the space's real key, then that the
+/// authority refused their repair, and again after a restart, whether or
+/// not the app watches the space.
+///
+/// ```text
+/// bob: note 1 + root ✗ refused, note 2 ✓ ──► told: waiting-for-key
+/// alice ──root, delivery──► bob's repair ✗ refused ──► told: refused
+/// bob restarts ──► told: refused
+/// ```
+#[test]
+fn a_row_no_other_device_can_read_is_told_to_its_writer() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    use jazz_e2ee_client::RepairState::{Refused, WaitingForKey};
+    for watched in [true, false] {
+        within(move || {
+            let read_and_insert = TablePolicies::new()
+                .with_select(PolicyExpr::True)
+                .with_insert(PolicyExpr::True);
+            let (server, alice, files, space, stuck) = a_note_only_bob_can_read(read_and_insert);
+            let watch = watched.then_some(space);
+            let (host, reports) = files.host(&server, watch);
+            assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+
+            write_and_deliver(&server, &alice, space);
+            host.settle(&server);
+            assert_eq!(
+                told_unreadable(&reports),
+                [(stuck, Refused), (stuck, WaitingForKey)],
+                "watched: {watched}"
+            );
+            assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1);
+            host.stop_at_rest();
+            drop(host);
+
+            let (host, reports) = files.host(&server, watch);
+            assert_eq!(told_unreadable(&reports), [(stuck, Refused)]);
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: where the app lets a row's creator update it, the repair
+/// rewrites the row once the real key arrives: everyone reads it, and the
+/// client tells no refusal.
+#[test]
+fn a_row_its_creator_may_update_is_repaired_and_not_told_as_refused() {
+    use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, TablePolicies};
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let creator = PolicyExpr::Cmp {
+            column: "$createdBy.account".to_owned(),
+            op: CmpOp::Eq,
+            value: PolicyValue::SessionRef(vec!["user".to_owned()]),
+        };
+        let notes = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(creator.clone()), creator);
+        let (server, alice, files, space, stuck) = a_note_only_bob_can_read(notes);
+        let (host, reports) = files.host(&server, Some(space));
+        write_and_deliver(&server, &alice, space);
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 2);
+        host.stop_at_rest();
+        drop(host);
+
+        let (host, reports) = files.host(&server, Some(space));
+        assert_eq!(told_unreadable(&reports), []);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: an app that stays open is told without another write, a
+/// restart or a change in the space: the refusal of bob's root alone makes
+/// his runtime tell the note it leaves.
+#[test]
+fn a_refusal_alone_tells_the_rows_it_leaves_unreadable() {
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let (server, _alice, files, space) = bob_in_a_space_without_a_root(allow_all());
+        let (host, reports) = files.host(&server, None);
+        host.runtime.set_online(false);
+        let mut rows = Vec::new();
+        for body in ["first", "second"] {
+            let written = block_on(host_write(&host.device, &host.db, async || {
+                host.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }));
+            rows.push(written.unwrap().row_uuid());
+        }
+        host.runtime.set_online(true);
+        host.settle(&server);
+        // The background pass takes the space up after a short wait.
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
+        host.runtime.drive();
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(rows[1], WaitingForKey)]);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: an app that stays online throughout is told too, with no
+/// reconnect to start a pass: the refusal itself queues the space.
+#[test]
+fn a_refusal_tells_an_app_that_never_went_offline() {
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let (server, _alice, files, space) = bob_in_a_space_without_a_root(allow_all());
+        let (host, reports) = files.host(&server, None);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        // Driven like the host's own calls: the first write reads the space
+        // before it prepares a root.
+        let mut write = |body: &'static str, turns: usize| {
+            let mut write = std::pin::pin!(host_write(&host.device, &host.db, async || {
+                host.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }));
+            for _ in 0..turns {
+                if let std::task::Poll::Ready(written) = write.as_mut().poll(&mut context) {
+                    return written.unwrap().row_uuid();
+                }
+                block_on(server.tick()).unwrap();
+                block_on(host.db.tick()).unwrap();
+                host.runtime.drive();
+            }
+            panic!("the write never ended: {}", host.runtime.state());
+        };
+        write("first", 500);
+        // Before the refusal of the first arrives: sealed under the same key.
+        let stuck = write("second", 1);
+        host.settle(&server);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 1));
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
+        host.runtime.drive();
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+        // One turn may follow the pass; then it rests.
+        host.runtime.drive();
+        host.settle(&server);
+        host.stop_at_rest();
     });
 }

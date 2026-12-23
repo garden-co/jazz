@@ -662,11 +662,16 @@ Its event is not an `Error`: read `event.code` and `event.reason`, not `.message
 This includes mutations you did not wait for and mutations whose wait finished before a later
 rejection arrived.
 
-An event with code `outcome_unknown` is not a rejection: the thin client's connection ended for
-good before the server answered (after `refresh()` signed in someone else, `disconnect()` or
-`close()`), and the write may have been applied. Read the row again before you revert or retry it.
-An ordinary dropped socket doesn't cause this, since the thin client resends unanswered writes when
-it reconnects.
+An event with code `outcome_unknown` means that the write may have been applied. Read the row again
+before you revert or retry it. It has two causes:
+
+- The thin client's connection ended for good before the server answered (after `refresh()` signed in
+  someone else, `disconnect()` or `close()`). An ordinary dropped socket doesn't cause this, since the
+  thin client resends unanswered writes when it reconnects.
+- A local-first client had an unanswered update of a number, and the app's schema versions disagree on
+  whether that column is a counter. The client can't send the update again, because the server could
+  read "add 1" as "set to 1". `wait(...)` rejects with the same code. An update refused before it was
+  ever sent can have this code too.
 
 <Tabs groupId="jazz-environment" items={["TypeScript", "Effect"]} persist updateAnchor>
   <Tab value="TypeScript">

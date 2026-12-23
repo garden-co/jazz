@@ -8,10 +8,13 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 use jazz::db::{
-    CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, ReadTier, Transport, block_on, duplex,
+    CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, ReadTier, SyncMessage, Transport,
+    TransportError, block_on, duplex,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{BranchSelector, SnapshotRef};
@@ -841,6 +844,118 @@ fn local_first_history_subscriptions_receive_accepted_versions() {
             (third, ALICE_NODE)
         ]
     );
+}
+
+type Queue = Rc<RefCell<VecDeque<SyncMessage>>>;
+
+/// One end of a link that hands over at most `allowance` messages.
+struct Paced {
+    out: Queue,
+    inbox: Queue,
+    allowance: Rc<Cell<usize>>,
+}
+
+impl Transport for Paced {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        if self.allowance.get() == 0 {
+            return None;
+        }
+        let message = self.inbox.borrow_mut().pop_front()?;
+        self.allowance.set(self.allowance.get() - 1);
+        Some(message)
+    }
+}
+
+/// A version reaches Alice's store before the server says that her reads are
+/// settled past it, here with a tick between any two messages. Until then her
+/// live history and one-shot reads list the versions already settled; they
+/// are never refused, and another note's change adds nothing (#6852).
+///
+/// ```text
+/// server ──Rows(second)──► alice: [first]
+///        ──Settled───────► alice: [first, second]
+/// ```
+#[test]
+fn a_history_read_waits_for_the_settle_of_a_new_version() {
+    let server = open(notes_schema(), SERVER_NODE, AuthorSubject::SYSTEM);
+    let author = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice = open(notes_schema(), ALICE_NODE, author);
+    let (up, down): (Queue, Queue) = Default::default();
+    let allowance = Rc::new(Cell::new(usize::MAX));
+    let _upstream = block_on(alice.connect_upstream(Box::new(Paced {
+        out: up.clone(),
+        inbox: down.clone(),
+        allowance: allowance.clone(),
+    })));
+    block_on(server.accept_subscriber(
+        Box::new(Paced {
+            out: down.clone(),
+            inbox: up,
+            allowance: Rc::new(Cell::new(usize::MAX)),
+        }),
+        author,
+    ))
+    .unwrap();
+    let (note, other) = (row(1), row(2));
+    insert(&server, note, "first");
+    insert(&server, other, "another note");
+
+    let live = alice.prepare_query(&Query::from("notes")).unwrap();
+    let _live = block_on(alice.subscribe(&live, ReadOpts::default())).unwrap();
+    let history = alice.prepare_query(&history_of(note)).unwrap();
+    let mut subscription = block_on(alice.subscribe(&history, ReadOpts::default())).unwrap();
+    let mut listed = Vec::new();
+    let mut drain = || {
+        while let Some(event) = subscription.try_next_event() {
+            match event {
+                jazz::db::SubscriptionEvent::Delta { added, removed, .. } => {
+                    assert!(removed.is_empty(), "no version leaves");
+                    listed.extend(added.iter().flat_map(|row| titles(&[(**row).clone()])));
+                }
+                other => panic!("the live history failed: {other:?}"),
+            }
+        }
+        listed.clone()
+    };
+    for _ in 0..4 {
+        block_on(alice.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    block_on(alice.tick()).unwrap();
+    assert_eq!(drain(), ["first"]);
+
+    let mut before = vec!["first".to_owned()];
+    for (changed, text) in [(note, "second"), (other, "unrelated"), (note, "third")] {
+        let mut after = before.clone();
+        if changed == note {
+            after.push(text.to_owned());
+        }
+        update(&server, changed, text);
+        block_on(server.tick()).unwrap();
+        let mut waited = false;
+        while !down.borrow().is_empty() {
+            allowance.set(1);
+            block_on(alice.tick()).unwrap();
+            let live = drain();
+            assert!(live == before || live == after, "{text}: {live:?}");
+            waited |= live == before;
+            let once = titles(&read(&alice, &history_of(note), local_only()));
+            assert!(once == before || once == after, "{text}: {once:?}");
+            block_on(server.tick()).unwrap();
+        }
+        assert!(waited, "{text} arrived before its settle");
+        assert_eq!(drain(), after);
+        assert_eq!(
+            titles(&read(&alice, &history_of(note), local_only())),
+            after
+        );
+        before = after;
+    }
 }
 
 /// Alice holds a note's history; her own update makes the current row
