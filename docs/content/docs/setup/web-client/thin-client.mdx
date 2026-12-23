@@ -48,8 +48,8 @@ from `jazz-tools/client`, without a `client` loader.
     }
     ```
 
-    Server components and route handlers read through
-    [`jazz.forReqUser`](/docs/setup/deployment/own-server#user-scoped-use) instead.
+    In server components and route handlers, check that `await jazz.sessionFor(request)` returns a session before reading through
+    [`await client.forUser(session)`](/docs/setup/deployment/own-server#user-scoped-use).
 
   </Tab>
   <Tab value="Vue">
@@ -90,7 +90,7 @@ from `jazz-tools/client`, without a `client` loader.
   <Tab value="TypeScript">
     ```ts title="app.ts"
     import { createJazzClient } from "jazz-tools/client";
-    import { app } from "./schema";
+    import { app } from "./jazz.generated";
 
     const session = await createJazzClient({ serverUrl: "/jazz" });
     // After your own sign-in or sign-out, ask your backend again.
@@ -101,6 +101,28 @@ from `jazz-tools/client`, without a `client` loader.
       const todos = await session.db.all(app.todos);
     }
     ```
+
+    `await createJazzClient(…)` resolves once the session started, and rejects if it can't. To
+    show a loading screen and a failed-to-start screen while it starts, use `startJazzClient`: it
+    returns the session at once, in `"starting"`.
+
+    ```ts title="app.ts"
+    import { startJazzClient } from "jazz-tools/client";
+
+    const session = startJazzClient({ serverUrl: "/jazz" });
+    const render = () => {
+      const { status, error } = session.getSnapshot();
+      if (status === "starting" || status === "transitioning") showLoading();
+      else if (status === "error") showError(error, () => void session.retry());
+      else if (status === "signed-out") showSignIn();
+      else if (status === "ready") showApp(session.db);
+    };
+    session.subscribe(render);
+    render();
+    ```
+
+    A failed start leaves the session open, in `"error"`: `retry()` starts it again, and
+    `session.close()` is yours to call when the app is done with it.
 
   </Tab>
 </Tabs>
@@ -120,8 +142,6 @@ Each is an explicit "not supported" error:
 - no offline use: while the backend is unreachable, reads and subscriptions wait and are answered after the reconnect; writes are not optimistic: they show after one round trip, and `wait({ tier })` resolves when the server committed them, whatever the tier
 - no attributed writes
 - no streaming inside a transaction
-- text edits with `editedFrom` on merge text columns are rejected (`NotObserved`) for now; use the
-  local-first client for [collaborative text editing](/docs/recipes/data-patterns/collaborative-text-editing)
 - pending writes live in memory only: a write the server hasn't answered yet is lost if the page
   reloads or closes (see [Pending writes](#pending-writes) below)
 - a single write, and a single answer to a query, can be at most 32 MiB. The client refuses a
@@ -131,6 +151,25 @@ Each is an explicit "not supported" error:
   includes it. Read such a value a page at a time with a
   [range select](/docs/reading/includes-and-relations#partial-large-values), such as
   `select({ content: { from, to } })`, until streaming reads arrive
+
+## Concurrent writes
+
+A thin write outside a transaction runs on the server as a plain write of the values it names: the
+client holds no copy of the row, so the server can't tell what the write was based on. When two
+people change the same row at once:
+
+- **Text-merge columns:** pass `editedFrom` with the text the editor started from, and the server
+  merges both people's edits (also inside transactions and branch views). A whole-value write
+  without `editedFrom` replaces the text: the later write wins. See
+  [collaborative text editing](/docs/recipes/data-patterns/collaborative-text-editing).
+  A text field must not take a value a subscription delivers as someone's edit just because it
+  differs from what the field shows: subscriptions show your own writes a round trip late, so
+  while someone types, they deliver older versions of the text. `textFieldSync` from
+  `jazz-tools/text-field` tells those echoes apart. `markdownSync` from `jazz-tools/prosemirror`
+  doesn't yet, so use it on the local-first client.
+- **Counter columns:** a write of a new total replaces the one there, so two concurrent `+1`s from
+  thin clients count once. Use the local-first client for counters several people change at once.
+  Set columns merge as they do everywhere.
 
 ## Pending writes
 
@@ -172,7 +211,8 @@ For writes that survive a reload, [upgrade to local-first](#upgrading-to-local-f
 To keep initial loading fast, start with the thin client and upgrade to the local-first client
 when it's needed. Hand the provider a loader to upgrade in the background after the first load, or
 call `upgradeToLocalFirst` when your app needs it (below). The session keeps the same `Db`: live queries and listeners carry on, restarting from the
-local-first client's first result, and the thin client's pending writes finish first:
+local-first client's first result. Writes still pending at the upgrade are sent from memory, not
+stored on the device, so they can be lost if the page closes before the server answers:
 
 ```tsx
 <JazzProvider config={{ serverUrl: "/jazz", client: () => import("jazz-tools/local-first") }}>

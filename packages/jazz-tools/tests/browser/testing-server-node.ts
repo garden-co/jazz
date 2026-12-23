@@ -1,3 +1,5 @@
+import type { VitestPluginContext } from "vitest/node";
+import { storedBytes } from "../../src/testing/stored-bytes.js";
 import { transportControlBrowserCommands } from "./transport-control-commands.js";
 import {
   startLocalJazzServer,
@@ -6,8 +8,12 @@ import {
   type TestJazz,
 } from "../../src/testing/index.js";
 import type { WasmSchema } from "../../src/drivers/types.js";
-import type { CompiledPermissionsMap } from "../../src/schema-permissions.js";
-import { shipMigrations, type ClientMigrations } from "../../src/runtime/client-migrations.js";
+import { bindApp, type BoundApp } from "../../src/typed-app.js";
+import { resolveSchemaSource } from "../../src/schema-source.js";
+import type { TestPermissionsFile } from "../../src/testing/test-app.js";
+import { loadBackendApp } from "../../src/dev/codegen-napi.js";
+import type { AppPermissionsFile } from "../../src/backend/create-jazz.js";
+import type { LoadedDeployment } from "../../src/dev/catalogue.js";
 import {
   createTransportControl,
   type TransportControl,
@@ -19,19 +25,33 @@ interface StartedJazzServer {
   front?: TestJazz;
   /** The schema the app backend runs (from its latest `jazzAppFront`). */
   frontSchema?: WasmSchema;
+  /** The `jazz.permissions.json` the app backend runs (from its latest `jazzAppFront`). */
+  frontPermissions?: AppPermissionsFile;
   appId: string;
   serverUrl: string;
   adminSecret: string;
+  /** Its store is on disk, in `server.dataDir`. */
+  onDisk: boolean;
+}
+
+/** How a test's core starts; the first `jazzServerInfo` for an app id decides. */
+export interface JazzServerStartOptions {
+  /** Keep the core's store on disk (default: in memory), for {@link jazzServerStoreHolds}. */
+  onDisk?: boolean;
 }
 
 const DEFAULT_JAZZ_SERVER_KEY = "__default__";
 const jazzServerPromises = new Map<string, Promise<StartedJazzServer>>();
-async function startJazzServer(appId?: string): Promise<StartedJazzServer> {
+async function startJazzServer(
+  appId?: string,
+  options: JazzServerStartOptions = {},
+): Promise<StartedJazzServer> {
   const adminSecret = "jazz-browser-test-admin";
   const backendSecret = "jazz-browser-test-backend";
   const server = await startLocalJazzServer({
     appId: appId ?? "00000000-0000-0000-0000-000000000001",
-    inMemory: true,
+    // On disk only for a test that looks at what the core stores.
+    inMemory: !options.onDisk,
     adminSecret,
     backendSecret,
   });
@@ -40,15 +60,19 @@ async function startJazzServer(appId?: string): Promise<StartedJazzServer> {
     appId: server.appId,
     serverUrl: server.url,
     adminSecret: server.adminSecret,
+    onDisk: !!options.onDisk,
   };
 }
 
-async function getOrStartJazzServer(appId?: string): Promise<StartedJazzServer> {
+async function getOrStartJazzServer(
+  appId?: string,
+  options?: JazzServerStartOptions,
+): Promise<StartedJazzServer> {
   const key = appId ?? DEFAULT_JAZZ_SERVER_KEY;
   const existing = jazzServerPromises.get(key);
 
   if (!existing) {
-    const startedServer = startJazzServer(appId).catch((error) => {
+    const startedServer = startJazzServer(appId, options).catch((error) => {
       jazzServerPromises.delete(key);
       throw error;
     });
@@ -59,12 +83,15 @@ async function getOrStartJazzServer(appId?: string): Promise<StartedJazzServer> 
   return existing;
 }
 
-export async function jazzServerInfo(appId?: string): Promise<{
+export async function jazzServerInfo(
+  appId?: string,
+  options?: JazzServerStartOptions,
+): Promise<{
   appId: string;
   serverUrl: string;
   adminSecret: string;
 }> {
-  const started = await getOrStartJazzServer(appId);
+  const started = await getOrStartJazzServer(appId, options);
   return {
     appId: started.appId,
     serverUrl: started.serverUrl,
@@ -80,9 +107,34 @@ async function startedFor(url: string): Promise<[string, StartedJazzServer] | un
   return undefined;
 }
 
+/** The app backend (createJazz) a test started in front of a core, by its `/jazz` URL. */
+export async function jazzAppFrontAt(frontUrl: string): Promise<TestJazz> {
+  const front = (await startedFor(frontUrl))?.[1].front;
+  if (!front) throw new Error(`No Jazz app backend is running at ${frontUrl}`);
+  return front;
+}
+
 async function stopStarted(started: StartedJazzServer): Promise<void> {
   await started.front?.stop();
   await started.server.stop();
+}
+
+/**
+ * Whether the files of the on-disk core at `serverUrl` (its own URL or its
+ * app backend's) hold each of `needles`, as UTF-8 bytes: what the server
+ * stores, read as an attacker with its disk would.
+ */
+export async function jazzServerStoreHolds(
+  serverUrl: string,
+  needles: string[],
+): Promise<boolean[]> {
+  const started = (await startedFor(serverUrl))?.[1];
+  if (!started) throw new Error(`No Jazz test server is running at ${serverUrl}`);
+  const dataDir = started.server.dataDir;
+  if (!started.onDisk || !dataDir)
+    throw new Error("This core keeps its store in memory: start it with onDisk");
+  const stored = await storedBytes(dataDir);
+  return needles.map((needle) => stored.includes(Buffer.from(needle, "utf8")));
 }
 
 /** Stop a core (named by its own URL or its app backend's) and its app backend. */
@@ -93,38 +145,61 @@ export async function stopJazzServerByUrl(serverUrl: string): Promise<void> {
   await stopStarted(found[1]);
 }
 
+/** The app whose bindings passed `bound` to `bindApp`, bound again here in Node. */
+function rebind(bound: BoundApp): WasmSchema {
+  return resolveSchemaSource(bindApp(bound as never));
+}
+
+/**
+ * What `deploy` publishes for the app whose bindings passed `bound` to
+ * `bindApp` and `permissions` (its `jazz.permissions.json`), as Jazz's Rust
+ * loader builds it. The browser can't load jazz-napi, so it publishes this
+ * with `publishLoadedDeployment`.
+ */
+export async function jazzTestDeployment(
+  bound: BoundApp,
+  permissions: TestPermissionsFile,
+): Promise<LoadedDeployment> {
+  const { deployment, warnings } = await loadBackendApp(
+    bound,
+    JSON.stringify({ format: 1, ...permissions }),
+  );
+  return { deployment, warnings };
+}
+
 /**
  * Run the app's backend for what a test just deployed to the core at
- * `coreUrl`: createJazz with that schema and permissions, as the app's
- * deployment does. A later call (a redeploy) restarts it on the same origin.
- * Returns the backend's `/jazz` URL, which browser clients sync through.
+ * `coreUrl`: createJazz with that app and its `jazz.permissions.json`, as
+ * the app's deployment does. A later call (a redeploy) restarts it on the
+ * same origin. Returns the backend's `/jazz` URL, which browser clients sync
+ * through.
  */
 export async function jazzAppFront(
   coreUrl: string,
   app: {
-    schema: WasmSchema;
-    migrations?: ClientMigrations;
-    permissions: CompiledPermissionsMap;
+    /** What the app's bindings passed to `bindApp`: schema, history and migrations. */
+    bound: BoundApp;
+    permissions: TestPermissionsFile;
     pageOrigin: string;
   },
 ): Promise<string> {
-  // Restore what the command's serialization dropped: the migrations the
-  // app ships, which its createJazz publishes with the schema.
-  if (app.migrations) shipMigrations(app.schema, app.migrations);
+  const schema = rebind(app.bound);
   const found = await startedFor(coreUrl);
   if (!found) throw new Error(`No Jazz test server is running at ${coreUrl}`);
   const started = found[1];
   const port = started.front ? Number(new URL(started.front.url).port) : undefined;
   await started.front?.stop();
+  const permissions = { format: 1, ...app.permissions };
   started.front = await startTestJazz({
-    app: app.schema,
-    permissions: app.permissions,
+    app: schema,
+    permissions,
     core: started.server,
     port,
     // The test page is served from the browser runner's own origin.
     jazz: { allowedOrigins: [app.pageOrigin] },
   });
-  started.frontSchema = app.schema;
+  started.frontSchema = schema;
+  started.frontPermissions = permissions;
   return started.front.url;
 }
 
@@ -139,7 +214,12 @@ export async function jazzAppBackendInsert(
   row: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const started = (await startedFor(frontUrl))?.[1];
-  if (!started?.front || started.front.url !== frontUrl || !started.frontSchema)
+  if (
+    !started?.front ||
+    started.front.url !== frontUrl ||
+    !started.frontSchema ||
+    !started.frontPermissions
+  )
     throw new Error(`No Jazz app backend is running at ${frontUrl}`);
   const proxy = {
     _table: table,
@@ -147,7 +227,16 @@ export async function jazzAppBackendInsert(
     _rowType: {} as Record<string, unknown>,
     _initType: {} as Record<string, unknown>,
   };
-  return started.front.jazz.db.insert(proxy, row).wait({ tier: "global" });
+  // A client of the app's Jazz for this one write, as a server route opens one.
+  const client = await started.front.jazz.createClient({
+    app: started.frontSchema,
+    permissions: started.frontPermissions,
+  });
+  try {
+    return await client.db.insert(proxy, row).wait({ tier: "global" });
+  } finally {
+    await client.close();
+  }
 }
 
 /** Sign `userId` in to the app backend at `frontUrl`: their own origin's `/jazz` URL. */
@@ -211,7 +300,17 @@ export async function jazzAppRequest(
   return { status: response.status, headers: [...response.headers], body: await response.text() };
 }
 
-export async function stopJazzServer(): Promise<void> {
+// Register teardown from the config module that owns the browser commands.
+// A separately loaded globalSetup module gets its own, empty server registry.
+export const jazzBrowserServerLifecycle = {
+  name: "jazz-browser-server-lifecycle",
+  configureVitest({ vitest, project }: VitestPluginContext) {
+    project.onTestsRerun(stopJazzServer);
+    vitest.onClose(stopJazzServer);
+  },
+};
+
+async function stopJazzServer(): Promise<void> {
   for (const url of transportControls.keys()) await stopJazzServerTransportControl(url);
   const runningServers = [...jazzServerPromises.values()];
   jazzServerPromises.clear();
@@ -243,7 +342,7 @@ function transportControl(url: string): TransportControl {
  * an app backend (from `jazzAppUser`), it carries that user's sign-in, as the
  * browser behind it would.
  */
-export async function createJazzServerTransportControl(serverUrl: string): Promise<string> {
+async function createJazzServerTransportControl(serverUrl: string): Promise<string> {
   const control = await createTransportControl(serverUrl);
   transportControls.set(control.url, control);
   for (const runningServer of jazzServerPromises.values()) {
@@ -253,22 +352,22 @@ export async function createJazzServerTransportControl(serverUrl: string): Promi
   return control.url;
 }
 
-export function blockJazzServerTransport(url: string, direction: "both" | "inbound"): void {
+function blockJazzServerTransport(url: string, direction: "both" | "inbound"): void {
   const control = transportControl(url);
   if (direction === "inbound") control.blockInbound();
   else control.block();
 }
 
-export function unblockJazzServerTransport(url: string): void {
+function unblockJazzServerTransport(url: string): void {
   transportControl(url).unblock();
 }
 
-export function downJazzServerTransport(url: string): void {
+function downJazzServerTransport(url: string): void {
   transportControl(url).down();
 }
 
 /** Bring the transport back up in front of `serverUrl` (a restarted front). */
-export async function upJazzServerTransport(url: string, serverUrl?: string): Promise<void> {
+async function upJazzServerTransport(url: string, serverUrl?: string): Promise<void> {
   if (serverUrl) {
     for (const runningServer of jazzServerPromises.values()) {
       const front = (await runningServer.catch(() => undefined))?.front;
@@ -278,7 +377,7 @@ export async function upJazzServerTransport(url: string, serverUrl?: string): Pr
   transportControl(url).up(serverUrl);
 }
 
-export async function stopJazzServerTransportControl(url: string): Promise<void> {
+async function stopJazzServerTransportControl(url: string): Promise<void> {
   const control = transportControl(url);
   transportControls.delete(url);
   await control.stop();

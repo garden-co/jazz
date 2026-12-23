@@ -1,11 +1,6 @@
-import {
-  PersistedWriteRejectedError,
-  ReadTier,
-  schema as s,
-  type Db,
-  type RowAuthor,
-} from "jazz-tools";
-import { app } from "../schema.js";
+import { PersistedWriteRejectedError, ReadTier, type Db, type RowAuthor } from "jazz-tools";
+import { app } from "../jazz.generated.js";
+import { app as requiredReferences } from "./recipes/required-references/jazz.generated.js";
 
 const EXAMPLE_PROJECT_ID = "00000000-0000-0000-0000-000000000000";
 const EXAMPLE_OWNER_ID = "local:example-owner";
@@ -51,10 +46,6 @@ const byNewest = openTodos.orderBy("id", "desc");
 const byTitle = openTodos.orderBy("title", "asc").limit(20);
 const urgent = openTodos.where({ title: { contains: "urgent" } });
 // #endregion reading-composing-queries-ts
-
-// #region reading-chained-query-ts
-const incompleteTodos = app.todos.where({ done: false }).orderBy("title", "asc").limit(50);
-// #endregion reading-chained-query-ts
 
 // #region reading-filters-ts
 export async function readTodosWithFilters(db: Db) {
@@ -142,6 +133,15 @@ export async function readTodosSortedByTitle(db: Db) {
 }
 // #endregion reading-sorting-ts
 
+// #region reading-cursor-pagination-ts
+export async function readNextTodoPage(db: Db) {
+  const page = app.todos.orderBy("title", "asc").limit(20);
+  const firstPage = await db.all(page);
+  const lastRow = firstPage[firstPage.length - 1];
+  return lastRow ? await db.all(page.after(lastRow)) : [];
+}
+// #endregion reading-cursor-pagination-ts
+
 // #region reading-pagination-ts
 export async function readTodoPage(db: Db, page: number, pageSize = 20) {
   const offset = Math.max(0, (page - 1) * pageSize);
@@ -219,14 +219,6 @@ export async function readProjectsWithTodos(db: Db) {
 // #endregion reading-reverse-relation-ts
 
 // #region reading-require-includes-ts
-const requiredReferences = s.defineApp(
-  {
-    customers: s.table({ name: s.string() }, { orders: s.reverse("orders", "customer") }),
-    orders: s.table({ customerId: s.uuid() }, { customer: s.rel("customers", "customerId") }),
-  },
-  { migrations: "none" },
-);
-
 export async function readOrdersWithRequiredCustomer(db: Db) {
   return db.all(requiredReferences.orders.include({ customer: true }).requireIncludes());
 }
@@ -241,18 +233,6 @@ export function buildTodoLineageQuery() {
   });
 }
 // #endregion reading-recursive-ts
-
-// #region reading-seeding-ts
-export async function seedDefaultProject(db: Db) {
-  // Read from the server before seeding — prevents duplicate seeding
-  // from concurrent fresh clients on first visit.
-  const existing = await db.all(app.projects, { tier: "remote" });
-
-  if (existing.length === 0) {
-    db.insert(app.projects, { name: "Default" });
-  }
-}
-// #endregion reading-seeding-ts
 
 // #region writing-crud-ts
 export async function writeTodoCrud(db: Db, todoId: string) {
@@ -352,6 +332,23 @@ export function listenForMutationErrors(db: Db) {
 }
 // #endregion writing-mutation-error-listener-ts
 
+// #region writing-mutation-error-trace-ts
+export function traceWriteRejections(db: Db) {
+  return db.onMutationError(
+    (event) => {
+      // `handled` is true when a `wait(...)` already gave this rejection to its caller.
+      console.info("write rejected", {
+        code: event.code,
+        detail: event.detail,
+        rows: event.rows,
+        handled: event.handled,
+      });
+    },
+    { includeHandled: true },
+  );
+}
+// #endregion writing-mutation-error-trace-ts
+
 // #region writing-transaction-ts
 export async function groupTodoWrites(db: Db, existingTodoId: string) {
   const result = await db.transaction(async (tx) => {
@@ -428,29 +425,3 @@ export async function stageTodoAcrossSteps(db: Db, shouldCancel: boolean) {
   await result.wait({ tier: "global" });
 }
 // #endregion writing-manual-transaction-ts
-
-// #region chaining-ts
-export async function chainingExamples(db: Db) {
-  // Multiple where calls produce AND semantics
-  const results = await db.all(
-    app.todos.where({ done: false }).where({ title: { contains: "docs" } }),
-  );
-
-  return results;
-}
-// #endregion chaining-ts
-
-// #region combining-ts
-export async function combinedQuery(db: Db) {
-  const results = await db.all(
-    app.todos
-      .where({ done: false, title: { contains: "docs" } })
-      .include({ project: true, parent: true })
-      .orderBy("title", "asc")
-      .limit(20)
-      .offset(0),
-  );
-
-  return results;
-}
-// #endregion combining-ts

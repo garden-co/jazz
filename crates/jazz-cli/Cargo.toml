@@ -1,9 +1,22 @@
 [package]
-name = "jazz-cli"
-version = "0.1.0"
+name = "jazz-tools"
+version.workspace = true
 edition = "2024"
+description = "The jazz-tools CLI: runs a Jazz server, generates typed bindings and manages apps."
 autobins = false
 autotests = false
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+# Only what builds the library: tests, benches and their fixtures stay in the repo.
+include = ["src/**", "build.rs", "README.md"]
+
+# Published as jazz-tools, like its binary and the npm package; the library
+# keeps the name `jazz_cli`.
+[lib]
+name = "jazz_cli"
+path = "src/lib.rs"
 
 [features]
 default = ["transport-compression-zstd", "heap-profiling"]
@@ -18,16 +31,13 @@ heap-profiling = ["dep:flate2", "dep:libc", "dep:mappings", "dep:prost", "dep:ru
 
 [dependencies]
 jazz = { workspace = true, default-features = false, features = ["runtime"] }
-jazz-server = { path = "../jazz-server" }
-jazz-alpha59-alpha60-dump = { path = "../jazz-alpha59-alpha60-dump" }
-serde_json = "1.0"
+jazz-codegen.workspace = true
+jazz-server.workspace = true
 mimalloc = { version = "0.1", default-features = false }
 jazz-otel = { workspace = true, optional = true }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive", "env"] }
 opentelemetry = { version = "0.31", optional = true }
 opentelemetry_sdk = { version = "0.31", features = ["logs", "metrics"], optional = true }
-postcard = { version = "1.1.3", features = ["alloc"] }
 tokio = { version = "1", features = [
   "macros",
   "net",
@@ -39,7 +49,6 @@ tokio = { version = "1", features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1.18.1", features = ["v4"] }
 
 # Used only on Linux with the `heap-profiling` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -50,27 +59,21 @@ prost = { version = "0.14", optional = true }
 rustc-demangle = { version = "0.1", optional = true }
 
 [dev-dependencies]
-base64 = "0.22"
+uuid = { version = "1.18.1", features = ["v4"] }
 flate2 = "1"
 jazz-native-transport.workspace = true
 jazz-testkit = { path = "../jazz-testkit" }
-futures-util = "0.3"
 jsonwebtoken = { version = "10.4", default-features = false, features = ["rust_crypto", "use_pem"] }
 libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 stacker = "0.1"
 tempfile = "3.27.0"
-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [[bin]]
 name = "jazz-tools"
 path = "src/bin/jazz-tools.rs"
-
-[[bin]]
-name = "jazz-alpha59-alpha60-import"
-path = "src/bin/jazz-alpha59-alpha60-import.rs"
 
 [[test]]
 name = "client_restart_integration"
@@ -78,6 +81,9 @@ path = "tests/client_restart_integration.rs"
 required-features = ["test"]
 
 [[test]]
+name = "generate_languages"
+path = "tests/generate_languages.rs"
+
+[[test]]
 name = "heap_sampler"
 path = "tests/heap_sampler.rs"
-

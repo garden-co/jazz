@@ -1,13 +1,11 @@
+import { SessionContext } from "./session-context.js";
 import { createContext, useContext, type JSX, type Accessor, Show } from "solid-js";
-import type { PublicSession } from "../runtime/context.js";
 import {
-  createSolidJazzClient,
   isPendingSolidJazzClientReady,
   type SolidJazzClient,
   type PendingSolidJazzClient,
 } from "./create-solid-jazz-client.js";
 import type { Db } from "../runtime/db.js";
-import type { AccountDbConfig as DbConfig } from "../accounts/context.js";
 import {
   refuseAutoAttachDevTools,
   type NoAutoAttachDevTools,
@@ -31,23 +29,12 @@ export function JazzClientProvider(props: JazzClientProviderProps) {
   return (
     <Show when={clientReady()} keyed fallback={props.fallback ?? null}>
       {(client) => (
-        <JazzClientContext.Provider value={client}>{props.children}</JazzClientContext.Provider>
+        // Its children read this client, not an enclosing <JazzProvider>'s session.
+        <SessionContext.Provider value={undefined}>
+          <JazzClientContext.Provider value={client}>{props.children}</JazzClientContext.Provider>
+        </SessionContext.Provider>
       )}
     </Show>
-  );
-}
-
-export type LegacyJazzProviderProps = Omit<JazzClientProviderProps, "client"> & {
-  config: DbConfig;
-};
-
-export function LegacyJazzProvider(props: LegacyJazzProviderProps) {
-  const client = createSolidJazzClient(() => props.config);
-
-  return (
-    <JazzClientProvider client={client} fallback={props.fallback}>
-      {props.children}
-    </JazzClientProvider>
   );
 }
 
@@ -62,11 +49,6 @@ export function useJazzClient(): JazzClientContextValue {
 export function useDb<TDb = Db>(): Accessor<TDb> {
   const client = useJazzClient();
   return () => client.db as TDb;
-}
-
-export function useSession(): Accessor<PublicSession | null> {
-  const client = useJazzClient();
-  return () => client.session;
 }
 
 export function useAuthState() {

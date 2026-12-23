@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { Db } from "jazz-tools";
 import { startLocalJazzServer, type LocalJazzServerHandle } from "jazz-tools/testing";
-import { app } from "../schema";
-import permissions from "../permissions";
+import { app } from "../jazz.generated";
+import permissions from "../jazz.permissions.json" with { type: "json" };
 
 // The agent runs exactly as it does in the app: backend authority against a
 // Jazz server that enforces the app's schema and permissions.
@@ -24,8 +24,8 @@ afterAll(async () => {
   await server?.stop();
 });
 
-// A second server process: its own backend client, which sees the first
-// one's writes only through the Jazz server.
+// A second server process: its own Jazz and backend client, which see the
+// first one's writes only through the Jazz server.
 let second: Db | undefined;
 let secondSession: { close(): Promise<void> } | undefined;
 async function secondBackend(): Promise<Db> {
@@ -36,8 +36,9 @@ async function secondBackend(): Promise<Db> {
     permissions,
     store: remote({ url: server.url, appId: server.appId, secret: server.adminSecret }),
   });
+  const client = await jazz.createClient();
   secondSession = jazz;
-  second = jazz.db;
+  second = client.db;
   return second;
 }
 

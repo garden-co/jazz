@@ -1,4 +1,5 @@
 import { rel, reverse } from "./relationships.js";
+import { ENUM_CASES_NOT_SUPPORTED } from "./schema-errors.js";
 // DSL for defining schemas and migrations
 
 import type { StandardJSONSchemaV1 } from "@standard-schema/spec";
@@ -6,8 +7,6 @@ import type {
   Column,
   ColumnMergeStrategy,
   ColumnMergeStrategyName,
-  Schema,
-  Table,
   SqlType,
   EnumCaseSqlType,
   EnumSqlType,
@@ -21,12 +20,6 @@ import type {
   TSTypeFromSqlType,
   TSInitFromSqlType,
 } from "./schema.js";
-import {
-  assertUserColumnNameAllowed,
-  assertUserTableColumnNameAllowed,
-  type NoExplicitIdColumn,
-} from "./magic-columns.js";
-
 const MAX_ENUM_VARIANTS = 256;
 
 function normalizeEnumVariants(variants: readonly string[]): string[] {
@@ -57,7 +50,10 @@ function isJsonObject(value: unknown): value is JsonSchema {
 }
 
 function normalizeJsonSchema<Output>(schema: JsonSchemaSource<Output>): JsonSchema {
-  const maybeStandard = "~standard" in schema ? schema["~standard"] : undefined;
+  const maybeStandard =
+    "~standard" in schema
+      ? (schema as StandardJSONSchemaV1<unknown, Output>)["~standard"]
+      : undefined;
   if (maybeStandard) {
     const converted = maybeStandard.jsonSchema.output({ target: "draft-07" });
     if (!isJsonObject(converted)) {
@@ -78,7 +74,9 @@ function jsonColumn(): JsonBuilder<JsonValue>;
 function jsonColumn<Schema extends StandardJSONSchemaV1<unknown, unknown>>(
   schema: Schema,
 ): JsonBuilder<StandardJSONSchemaV1.InferOutput<Schema>>;
-function jsonColumn(schema: JsonSchema): JsonBuilder<JsonValue>;
+function jsonColumn<Schema extends JsonSchema>(
+  schema: Schema & Unencrypted<Schema>,
+): JsonBuilder<JsonValue>;
 function jsonColumn(schema?: JsonSchemaSource): JsonBuilder {
   return new JsonBuilder(schema);
 }
@@ -87,17 +85,58 @@ function jsonColumn(schema?: JsonSchemaSource): JsonBuilder {
 // Column Builder (for schema context)
 // ============================================================================
 
-interface ColumnBuilder {
+export interface ColumnBuilder {
   optional(): this;
   default(value: unknown): this;
   merge(strategy: ColumnMergeStrategyName): this;
-  transform(transform: ColumnTransform<unknown, unknown>): ColumnBuilder;
+  transform(name: string, view: ColumnBuilder): ColumnBuilder;
   _build(name: string): Column;
   _sqlType: SqlType;
   _references: string | undefined;
-  _transform?: ColumnTransform<unknown, unknown>;
+  _transform?: ColumnTransform;
+  _encryption?: ColumnEncryption;
+  readonly _element?: ColumnBuilder;
   _allowExternalProvenanceName?: true;
 }
+
+/** How a column is encrypted: `.encrypted({ equality })`. */
+export interface ColumnEncryption {
+  /** Whether rows can be found by this column's value, through equality tokens. */
+  readonly equality: boolean;
+}
+
+export function hasEncryptionDeclaration(
+  builder: Pick<ColumnBuilder, "_element" | "_encryption" | "_sqlType" | "_transform"> | undefined,
+  seen = new Set<object>(),
+): boolean {
+  if (!builder || seen.has(builder)) return false;
+  seen.add(builder);
+  if (builder._encryption || hasEncryptionDeclaration(builder._transform?.view, seen)) return true;
+  if (builder._element) return hasEncryptionDeclaration(builder._element, seen);
+  const type = builder._sqlType;
+  return (
+    typeof type === "object" &&
+    type.kind === "JSON" &&
+    hasEncryptionDeclarationInJsonSchema(type.schema, seen)
+  );
+}
+
+export function hasEncryptionDeclarationInJsonSchema(
+  schema: unknown,
+  seen = new Set<object>(),
+): boolean {
+  if (!schema || typeof schema !== "object" || seen.has(schema)) return false;
+  if (isTypedColumnBuilder(schema)) return hasEncryptionDeclaration(schema, seen);
+  seen.add(schema);
+  return Object.values(schema).some((value) => hasEncryptionDeclarationInJsonSchema(value, seen));
+}
+
+/** A column declared `.encrypted()`: `Column` carrying its encryption declaration. */
+export type EncryptedColumn<Column> = Column & { readonly _encryption: ColumnEncryption };
+
+type Unencrypted<T> = T extends AnyTypedColumnBuilder & { readonly _encryption: ColumnEncryption }
+  ? never
+  : T;
 
 type MergeStrategyColumnType = {
   counter: "INTEGER" | "BIGINT";
@@ -115,13 +154,12 @@ type AllowedColumnMergeStrategy<
   Optional extends boolean,
 > = Optional extends true
   ? "lww" | (Sql extends "TEXT" ? TextMergeStrategy : never)
-  :
-      | "lww"
-      | {
-          [Strategy in keyof MergeStrategyColumnType]: Sql extends MergeStrategyColumnType[Strategy]
-            ? Strategy
-            : never;
-        }[keyof MergeStrategyColumnType];
+  : | "lww"
+    | {
+        [Strategy in keyof MergeStrategyColumnType]: Sql extends MergeStrategyColumnType[Strategy]
+          ? Strategy
+          : never;
+      }[keyof MergeStrategyColumnType];
 type ColumnDefaultValue<Sql extends SqlType> = Sql extends "TIMESTAMP"
   ? Date | number
   : TSInitFromSqlType<Sql>;
@@ -156,45 +194,41 @@ export type TypedColumnBuilder<
     strategy: AllowedColumnMergeStrategy<Sql, Optional>,
   ): ColumnAlias<Sql, Optional, Ref, HasDefault, Value, Init>;
   /**
-   * Transform stored column values at the TypeScript boundary.
-   *
-   * @experimental This API may change before the stable release.
+   * Store the column through the app-wide transform `name`: the engine keeps
+   * this column's type, code reads and writes `view`'s. Every language
+   * implements the transform (in TS, `jazz.computed.ts`). Permissions see
+   * the stored value.
    */
-  transform<
-    TransformedValue,
-    const Dependencies extends readonly string[] = readonly [],
-    StoredContext extends Record<Dependencies[number], unknown> = Record<
-      Dependencies[number],
-      unknown
-    >,
-    InputContext extends Record<Dependencies[number], unknown> = Record<
-      Dependencies[number],
-      unknown
-    >,
-  >(transform: {
-    dependsOn?: Dependencies;
-    from(
-      value: MaybeOptional<TSTypeFromSqlType<Sql>, Optional>,
-      dependencies: Readonly<StoredContext>,
-    ): TransformedValue;
-    to(
-      value: TransformedValue,
-      dependencies: Readonly<InputContext>,
-    ): MaybeOptional<TSTypeFromSqlType<Sql>, Optional>;
-  }): DependentColumn<
-    Sql,
-    Optional,
-    Ref,
-    HasDefault,
-    TransformedValue,
-    Dependencies,
-    StoredContext,
-    InputContext
-  >;
+  transform<const Name extends string, View extends AnyTypedColumnBuilder = AnyTypedColumnBuilder>(
+    name: Name,
+    view: View & Unencrypted<View>,
+  ): ColumnAlias<Sql, Optional, Ref, HasDefault, Value, Init>;
   /**
    * Make the column nullable
    */
   optional(): ColumnAlias<Sql, true, Ref, HasDefault, Value, Init>;
+  /**
+   * Encrypt the column's values on the device, under the key of the row's
+   * space (the table's `space` option). The server stores ciphertext and
+   * cannot read, filter or sort by the value; code reads and writes the
+   * plaintext type. With `equality: true`, rows can also be found by an
+   * exact value, through tokens that reveal which rows share a value.
+   * An encrypted column takes no transform, and no merge strategy except
+   * that a string column may take `text`, `markdown` or `html` (an
+   * encrypted text column: key holders merge it), where this build of Jazz
+   * accepts them; it then takes no `equality`.
+   */
+  encrypted(options?: {
+    equality?: boolean;
+  }): EncryptedColumn<ColumnAlias<Sql, Optional, Ref, HasDefault, Value, Init>>;
+  /**
+   * The column holds ids of `table`'s rows, for a reference no forward
+   * relation names (a forward relation's column references its table
+   * without it).
+   */
+  references<const Target extends string>(
+    table: Target,
+  ): ColumnAlias<Sql, Optional, Target, HasDefault, Value, Init>;
 };
 
 // This is a constraint for builder input positions, not a public builder
@@ -222,16 +256,16 @@ export function allowExternalProvenanceName<T extends AnyTypedColumnBuilder>(col
   return column;
 }
 
-export function hasExternalProvenanceNameAllowance(column: {
-  _allowExternalProvenanceName?: true;
-}): boolean {
-  return column._allowExternalProvenanceName === true;
-}
 /** A client-side, read-only field with no stored column. */
-export interface ComputedColumn<Value = unknown> {
+/**
+ * A field computed in code from stored columns of the same row (`s.computed`):
+ * not stored, so only its type and inputs are declared here; the
+ * implementation lives in `jazz.computed.ts`.
+ */
+export interface ComputedColumn<Value = unknown, From extends string = string> {
   readonly _computed: {
-    readonly rowColumns: readonly string[];
-    readonly compute: (row: Readonly<Record<string, unknown>>) => Value;
+    readonly type: ColumnBuilder;
+    readonly from: readonly From[];
   };
   readonly _transform?: never;
   readonly _allowExternalProvenanceName?: never;
@@ -241,6 +275,24 @@ export interface ComputedColumn<Value = unknown> {
   readonly __jazzHasDefault: false;
   readonly __jazzValue: Readonly<Value>;
   readonly __jazzInitValue: never;
+}
+
+/** `s.computed(type, from)`: a field of the row computed in code from `from`'s stored columns. */
+export function computed<const T extends AnyTypedColumnBuilder, const From extends string>(
+  type: T & Unencrypted<T>,
+  from: readonly From[],
+): ComputedColumn<
+  ColumnBuilderOptional<T> extends true ? ColumnBuilderValue<T> | null : ColumnBuilderValue<T>,
+  From
+> {
+  const builder = type as unknown as ColumnBuilder;
+  if (!builder || typeof builder !== "object" || !("_sqlType" in builder))
+    throw new TypeError("s.computed(type, from) requires a column type such as s.int().");
+  if (!Array.isArray(from) || from.some((name) => typeof name !== "string"))
+    throw new TypeError("s.computed(type, from) requires the array of columns it reads.");
+  return Object.freeze({
+    _computed: Object.freeze({ type: builder, from: Object.freeze([...from]) }),
+  }) as unknown as ComputedColumn<never, From>;
 }
 
 export type AnyColumnDefinition = AnyTypedColumnBuilder | ComputedColumn;
@@ -254,62 +306,13 @@ export type ColumnBuilderOptional<TBuilder extends AnyColumnDefinition> =
   TBuilder["__jazzOptional"];
 export type ColumnBuilderReferences<TBuilder extends AnyColumnDefinition> =
   TBuilder["__jazzReferences"];
-export type ColumnBuilderHasDefault<TBuilder extends AnyColumnDefinition> =
-  TBuilder["__jazzHasDefault"];
 export type ColumnBuilderValue<TBuilder extends AnyColumnDefinition> = TBuilder["__jazzValue"];
 
-/** Input values are explicit so even same-shape transforms retain their contract. */
-export type ColumnBuilderInitValue<TBuilder extends AnyColumnDefinition> =
-  TBuilder["__jazzInitValue"];
-
-export interface ColumnTransform<Stored = unknown, View = unknown> {
-  readonly dependsOn?: readonly string[];
-  from(value: Stored, dependencies: Readonly<Record<string, unknown>>): View;
-  to(value: View, dependencies: Readonly<Record<string, unknown>>): Stored;
+/** A column's transform: its app-wide name and the type code sees. */
+export interface ColumnTransform {
+  readonly name: string;
+  readonly view: ColumnBuilder;
 }
-
-type DependentColumn<
-  Sql extends SqlType,
-  Optional extends boolean,
-  Ref extends string | undefined,
-  HasDefault extends boolean,
-  Value,
-  Dependencies extends readonly string[],
-  StoredContext,
-  InputContext,
-> = Omit<
-  ColumnAlias<Sql, Optional, Ref, HasDefault, Value, Value>,
-  "default" | "optional" | "merge"
-> & {
-  readonly __jazzDependencies: Dependencies;
-  readonly __jazzStoredDependencies: StoredContext;
-  readonly __jazzInputDependencies: InputContext;
-  default(
-    value: MaybeOptional<ColumnDefaultValue<Sql>, Optional>,
-  ): DependentColumn<Sql, Optional, Ref, true, Value, Dependencies, StoredContext, InputContext>;
-  optional(): DependentColumn<
-    Sql,
-    true,
-    Ref,
-    HasDefault,
-    Value,
-    Dependencies,
-    StoredContext,
-    InputContext
-  >;
-  merge(
-    strategy: AllowedColumnMergeStrategy<Sql, Optional>,
-  ): DependentColumn<
-    Sql,
-    Optional,
-    Ref,
-    HasDefault,
-    Value,
-    Dependencies,
-    StoredContext,
-    InputContext
-  >;
-};
 
 export type StringColumn<
   Optional extends boolean = false,
@@ -474,7 +477,12 @@ function normalizeColumnMergeStrategy(
     return undefined;
   }
   if (strategy === "text" || strategy === "markdown" || strategy === "html") {
-    if (sqlType !== "TEXT") {
+    // The one exception: an encrypted text column as stored, a required
+    // `bytes` column that a migration witness spells `s.bytes().merge(...)`
+    // (E2EE protocol §1.5). In schema.ts, Rust refuses it on a plain
+    // column; a witness keeps it only on a column its version declares
+    // encrypted (dev/migrations.ts `checkWitnessTextMerges`).
+    if (sqlType !== "TEXT" && (sqlType !== "BYTEA" || nullable)) {
       throw new Error(`${strategy} merge strategy is only supported on TEXT columns.`);
     }
     return strategy;
@@ -497,7 +505,7 @@ abstract class BaseColumnBuilder implements ColumnBuilder {
   private _nullable = false;
   private _default: unknown = undefined;
   private _mergeStrategy: ColumnMergeStrategy | undefined;
-  _transform?: ColumnTransform<unknown, unknown>;
+  _transform?: ColumnTransform;
   abstract readonly _sqlType: SqlType;
 
   optional(): this {
@@ -520,8 +528,42 @@ abstract class BaseColumnBuilder implements ColumnBuilder {
     return this;
   }
 
-  transform(transform: ColumnTransform<unknown, unknown>): this {
-    this._transform = transform;
+  transform(name: string, view: ColumnBuilder): this {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
+      throw new Error(`.transform(name, view): "${name}" is not an identifier.`);
+    if (view._transform || view._sqlType === undefined)
+      throw new Error(`.transform("${name}", view): view must be a plain column type.`);
+    this._transform = { name, view };
+    return this;
+  }
+
+  _encryption?: ColumnEncryption;
+
+  encrypted(options: { equality?: boolean } = {}): this {
+    if (typeof options !== "object" || options === null || Array.isArray(options))
+      throw new Error(".encrypted(options) takes { equality?: boolean }.");
+    for (const key of Object.keys(options))
+      if (key !== "equality")
+        throw new Error(
+          `.encrypted(options): unknown option "${key}"; it takes { equality?: boolean }.`,
+        );
+    if (options.equality !== undefined && typeof options.equality !== "boolean")
+      throw new Error(".encrypted({ equality }) takes true or false.");
+    this._encryption = { equality: options.equality === true };
+    return this;
+  }
+
+  private _referencesTable: string | undefined;
+
+  references(table: string): this {
+    const sqlType = this._sqlType;
+    const uuid =
+      sqlType === "UUID" ||
+      (typeof sqlType === "object" && sqlType.kind === "ARRAY" && sqlType.element === "UUID");
+    if (!uuid) throw new Error(".references(table) is only for uuid and uuid-array columns.");
+    if (typeof table !== "string" || !table)
+      throw new Error(".references(table) requires a table name.");
+    this._referencesTable = table;
     return this;
   }
 
@@ -530,13 +572,14 @@ abstract class BaseColumnBuilder implements ColumnBuilder {
       name,
       sqlType: this._sqlType,
       nullable: this._nullable,
+      ...(this._referencesTable === undefined ? {} : { references: this._referencesTable }),
       ...(this._default === undefined ? {} : { default: this._default }),
       ...(this._mergeStrategy === undefined ? {} : { mergeStrategy: this._mergeStrategy }),
     };
   }
 
   get _references(): string | undefined {
-    return undefined;
+    return this._referencesTable;
   }
 }
 
@@ -549,53 +592,10 @@ class ScalarBuilder extends BaseColumnBuilder {
 class EnumBuilder extends BaseColumnBuilder {
   public _sqlType: EnumSqlType;
 
-  constructor(variantsOrCases: string[] | Record<string, ColumnBuilder>) {
+  constructor(variants: string[]) {
     super();
-    if (Array.isArray(variantsOrCases)) {
-      this._sqlType = { kind: "ENUM", variants: normalizeEnumVariants(variantsOrCases) };
-      return;
-    }
-    const cases: EnumCaseSqlType[] = [];
-    for (const [caseName, payload] of Object.entries(variantsOrCases)) {
-      if (!caseName) throw new Error("Enum case names cannot be empty strings.");
-      const fields: Column[] = [];
-      for (const [fieldName, builder] of Object.entries(
-        payload as unknown as Record<string, ColumnBuilder>,
-      )) {
-        if (fieldName === "type") {
-          throw new Error('Enum payload field name "type" is reserved for the discriminant.');
-        }
-        assertUserColumnNameAllowed(fieldName);
-        if (builder._references !== undefined) {
-          throw new Error("Enum payload fields cannot use references; use a UUID value instead.");
-        }
-        const field = builder._build(fieldName);
-        if (typeof field.sqlType !== "string") {
-          throw new Error(
-            "Payload enum v1 fields must be scalar columns; arrays and nested enums are not supported yet.",
-          );
-        }
-        if (containsReference(field.sqlType)) {
-          throw new Error(
-            "Enum payload fields cannot contain references; use UUID values instead.",
-          );
-        }
-        fields.push(field);
-      }
-      cases.push({ name: caseName, fields });
-    }
-    if (cases.length === 0) throw new Error("Payload enums must declare at least one case.");
-    if (new Set(cases.map((entry) => entry.name)).size !== cases.length) {
-      throw new Error("Enum case names must be unique.");
-    }
-    this._sqlType = { kind: "ENUM", cases };
+    this._sqlType = { kind: "ENUM", variants: normalizeEnumVariants(variants) };
   }
-}
-
-function containsReference(sqlType: SqlType): boolean {
-  return (
-    typeof sqlType === "object" && sqlType.kind === "ARRAY" && containsReference(sqlType.element)
-  );
 }
 
 function isUuidArrayReference(builder: ColumnBuilder): boolean {
@@ -630,7 +630,8 @@ class ArrayBuilder<T extends ColumnBuilder> extends BaseColumnBuilder {
   }
 
   _build(name: string): Column {
-    return { ...super._build(name), references: this._references };
+    const references = this._references;
+    return { ...super._build(name), ...(references === undefined ? {} : { references }) };
   }
 
   get _sqlType(): SqlType {
@@ -638,7 +639,7 @@ class ArrayBuilder<T extends ColumnBuilder> extends BaseColumnBuilder {
   }
 
   get _references(): string | undefined {
-    return this._element._references;
+    return super._references ?? this._element._references;
   }
 }
 
@@ -654,7 +655,7 @@ type ArrayElementValue<TElement extends ArrayElementSource> = TSTypeFromSqlType<
   ArrayElementSqlType<TElement>
 >;
 
-function isTypedColumnBuilder(value: ArrayElementSource): value is AnyTypedColumnBuilder {
+function isTypedColumnBuilder(value: unknown): value is AnyTypedColumnBuilder {
   return typeof value === "object" && value !== null && "_build" in value && "_sqlType" in value;
 }
 
@@ -713,15 +714,20 @@ class AddBuilder {
     return { _type: "add", sqlType: "UUID", default: opts.default };
   }
 
-  json<const TDefault extends JsonValue | null>(opts: {
+  json<
+    const TDefault extends JsonValue | null,
+    Schema extends JsonSchemaSource = JsonSchemaSource,
+  >(opts: {
     default: TDefault;
-    schema?: JsonSchemaSource;
+    schema?: Schema & Unencrypted<Schema>;
   }): AddOp<JsonSqlType, TDefault> {
+    const schema = opts.schema && normalizeJsonSchema(opts.schema);
     return {
       _type: "add",
-      sqlType: opts.schema
-        ? { kind: "JSON", schema: normalizeJsonSchema(opts.schema) }
-        : { kind: "JSON" },
+      sqlType: schema ? { kind: "JSON", schema } : { kind: "JSON" },
+      ...(hasEncryptionDeclarationInJsonSchema(schema)
+        ? { _containsEncryptionDeclaration: true }
+        : {}),
       default: opts.default,
     };
   }
@@ -745,17 +751,20 @@ class AddBuilder {
     TElement extends ArrayElementSource,
     const TDefault extends ArrayElementValue<TElement>[] | null,
   >(opts: {
-    of: TElement;
+    of: TElement & Unencrypted<TElement>;
     default: TDefault;
   }): AddOp<{ kind: "ARRAY"; element: ArrayElementSqlType<TElement> }, TDefault> {
+    const element = opts.of;
+    const builder = isTypedColumnBuilder(element) ? element : undefined;
     return {
       _type: "add",
       sqlType: {
         kind: "ARRAY",
-        element: (isTypedColumnBuilder(opts.of)
-          ? opts.of._sqlType
-          : opts.of) as ArrayElementSqlType<TElement>,
+        element: (builder ? builder._sqlType : element) as ArrayElementSqlType<TElement>,
       },
+      ...(builder && hasEncryptionDeclaration(builder)
+        ? { _containsEncryptionDeclaration: true }
+        : {}),
       default: opts.default,
     };
   }
@@ -822,15 +831,20 @@ class DropBuilder {
     return { _type: "drop", sqlType: "UUID", backwardsDefault: opts.backwardsDefault };
   }
 
-  json<const TBackwardsDefault extends JsonValue | null>(opts: {
+  json<
+    const TBackwardsDefault extends JsonValue | null,
+    Schema extends JsonSchemaSource = JsonSchemaSource,
+  >(opts: {
     backwardsDefault: TBackwardsDefault;
-    schema?: JsonSchemaSource;
+    schema?: Schema & Unencrypted<Schema>;
   }): DropOp<JsonSqlType, TBackwardsDefault> {
+    const schema = opts.schema && normalizeJsonSchema(opts.schema);
     return {
       _type: "drop",
-      sqlType: opts.schema
-        ? { kind: "JSON", schema: normalizeJsonSchema(opts.schema) }
-        : { kind: "JSON" },
+      sqlType: schema ? { kind: "JSON", schema } : { kind: "JSON" },
+      ...(hasEncryptionDeclarationInJsonSchema(schema)
+        ? { _containsEncryptionDeclaration: true }
+        : {}),
       backwardsDefault: opts.backwardsDefault,
     };
   }
@@ -854,17 +868,20 @@ class DropBuilder {
     TElement extends ArrayElementSource,
     const TBackwardsDefault extends ArrayElementValue<TElement>[] | null,
   >(opts: {
-    of: TElement;
+    of: TElement & Unencrypted<TElement>;
     backwardsDefault: TBackwardsDefault;
   }): DropOp<{ kind: "ARRAY"; element: ArrayElementSqlType<TElement> }, TBackwardsDefault> {
+    const element = opts.of;
+    const builder = isTypedColumnBuilder(element) ? element : undefined;
     return {
       _type: "drop",
       sqlType: {
         kind: "ARRAY",
-        element: (isTypedColumnBuilder(opts.of)
-          ? opts.of._sqlType
-          : opts.of) as ArrayElementSqlType<TElement>,
+        element: (builder ? builder._sqlType : element) as ArrayElementSqlType<TElement>,
       },
+      ...(builder && hasEncryptionDeclaration(builder)
+        ? { _containsEncryptionDeclaration: true }
+        : {}),
       backwardsDefault: opts.backwardsDefault,
     };
   }
@@ -888,38 +905,19 @@ export const schemaColumns = {
     <Schema extends StandardJSONSchemaV1<unknown, unknown>>(
       schema: Schema,
     ): JsonColumn<StandardJSONSchemaV1.InferOutput<Schema>>;
-    (schema: JsonSchema): JsonColumn;
+    <Schema extends JsonSchema>(schema: Schema & Unencrypted<Schema>): JsonColumn;
   },
   enum: ((...input: unknown[]) => {
     if (input.length === 1 && typeof input[0] === "object" && input[0] !== null) {
-      return new EnumBuilder(input[0] as Record<string, ColumnBuilder>);
+      throw new Error(ENUM_CASES_NOT_SUPPORTED);
     }
     return new EnumBuilder(input as string[]);
-  }) as unknown as {
-    <const Variants extends readonly [string, ...string[]]>(
-      ...variants: Variants
-    ): EnumColumn<Variants>;
-    <const Cases extends Record<string, Record<string, AnyTypedColumnBuilder>>>(
-      cases: Cases,
-    ): EnumCasesColumn<
-      {
-        [Name in keyof Cases & string]: {
-          name: Name;
-          fields: {
-            [Field in keyof Cases[Name] & string]: Column & {
-              name: Field;
-              sqlType: ColumnBuilderSqlType<Cases[Name][Field]>;
-              nullable: ColumnBuilderOptional<Cases[Name][Field]>;
-              __jazzHasDefault: ColumnBuilderHasDefault<Cases[Name][Field]>;
-            };
-          }[keyof Cases[Name] & string][];
-        };
-      }[keyof Cases & string][]
-    >;
-  },
+  }) as unknown as <const Variants extends readonly [string, ...string[]]>(
+    ...variants: Variants
+  ) => EnumColumn<Variants>,
   rel,
   reverse,
-  array: <Builder extends AnyTypedColumnBuilder>(element: Builder) =>
+  array: <Builder extends AnyTypedColumnBuilder>(element: Builder & Unencrypted<Builder>) =>
     new ArrayBuilder(element as unknown as ColumnBuilder) as unknown as ArrayColumn<
       ColumnBuilderSqlType<Builder>,
       false,
@@ -931,11 +929,11 @@ export const migrationOperations = {
   /**
    * Add a new column to the table
    */
-  add: new AddBuilder(),
+  add: /*#__PURE__*/ new AddBuilder(),
   /**
    * Drop a column from the table
    */
-  drop: new DropBuilder(),
+  drop: /*#__PURE__*/ new DropBuilder(),
   /**
    * Rename a column in the table
    */
@@ -944,43 +942,3 @@ export const migrationOperations = {
     oldName,
   }),
 };
-
-// ============================================================================
-// Schema side-effect collection
-// ============================================================================
-
-let collectedTables: Table[] = [];
-
-export function table<const T extends Record<string, ColumnBuilder>>(
-  name: string,
-  columns: T & NoExplicitIdColumn,
-): void {
-  if (arguments.length > 2) {
-    throw new Error(
-      "Inline table permissions are no longer supported in schema.ts. " +
-        "Define policies in permissions.ts with definePermissions(...).",
-    );
-  }
-
-  const cols: Column[] = [];
-  for (const [colName, builder] of Object.entries(columns as Record<string, ColumnBuilder>)) {
-    assertUserTableColumnNameAllowed(colName);
-    const column = builder._build(colName);
-    if (hasExternalProvenanceNameAllowance(builder)) column.allowExternalProvenanceName = true;
-    cols.push(column);
-  }
-  collectedTables.push({
-    name,
-    columns: cols,
-  });
-}
-
-export function getCollectedSchema(): Schema {
-  const schema = { tables: [...collectedTables] };
-  collectedTables = [];
-  return schema;
-}
-
-export function resetCollectedState(): void {
-  collectedTables = [];
-}

@@ -22,17 +22,20 @@
 //! ([`crate::chunk_store`]) the bytes of settled leaves move out of the
 //! file on tick; their metadata stays.
 
-use crate::values::CachedRow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
+use crate::storage::SqlConnection;
+use crate::storage::Storage;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::storage::Cell as ValueRef;
+use crate::storage::OptionalExtension;
 use bytes::Bytes;
 use jazz_types::large_values::{
     self as lv, AttemptError, ChunkInputs, ChunkNode, LargeValueKind, LargeValueRef,
     chunks::ChunkRequest, epoch,
 };
-use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension};
 
 use crate::chunk_store::{ChunkStore, NodeKey};
 use crate::options::{Error, ErrorCode, Reason};
@@ -41,6 +44,15 @@ use crate::values::{Column, Sql, Table, quote, storage};
 #[cfg(feature = "testing")]
 thread_local! {
     static FULL_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CELL_RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many ranges of chunked or inline cells this thread has read for a
+/// partial selection (a read's `select_part`), so tests can tell whether a
+/// read decoded its cells at all.
+#[cfg(feature = "testing")]
+pub fn cell_ranges_for_test() -> usize {
+    CELL_RANGES.with(std::cell::Cell::get)
 }
 
 /// How many chunked values have been rebuilt whole on this thread, so tests
@@ -144,100 +156,134 @@ CREATE TABLE IF NOT EXISTS _jazz_lv_offload_delete (hash BLOB PRIMARY KEY) WITHO
 /// Prepare a store for its chunk store, or refuse to open a store that
 /// has one without it. The first open with a chunk store queues every leaf
 /// the file already holds.
-pub(crate) fn open_offload(conn: &Connection, chunks: &Chunks) -> Result<(), Error> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
-             AND name = '_jazz_lv_offload')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(storage)?;
+pub(crate) async fn open_offload<Driver: SqlConnection + Send>(
+    conn: &crate::storage::Storage<Driver>,
+    chunks: &Chunks,
+) -> Result<(), Error> {
+    let exists = crate::schema_objects::has_table(conn, "_jazz_lv_offload").await?;
     match (exists, chunks.offload_store().is_some()) {
         (true, false) => Err(unconfigured()),
         (false, false) | (true, true) => Ok(()),
-        (false, true) => crate::values::in_savepoint(conn, "jazz_lv_offload", || {
-            crate::db::execute_script(conn, OFFLOAD_DDL)?;
-            conn.execute(
-                "INSERT INTO _jazz_lv_offload (hash, state) SELECT n.hash, 0 \
+        (false, true) => {
+            conn.scope("jazz_lv_offload", async |conn| {
+                crate::db::execute_script(conn, OFFLOAD_DDL).await?;
+                conn.execute(
+                    "INSERT INTO _jazz_lv_offload (hash, state) SELECT n.hash, 0 \
                  FROM _jazz_lv_node n WHERE NOT EXISTS \
                  (SELECT 1 FROM _jazz_lv_edge e WHERE e.parent = n.hash)",
-                [],
-            )
-            .map_err(storage)?;
-            Ok(())
-        }),
+                    [],
+                )
+                .await
+                .map_err(storage)?;
+                Ok(())
+            })
+            .await
+        }
     }
 }
 
 /// Up to `limit` queued leaves that are settled (no unpushed upload,
 /// receipt or upload lease holds them), marked as being put. Their bytes
 /// must reach the chunk store before [`offloaded`] drops them here.
-pub(crate) fn begin_offload(
-    conn: &Connection,
+pub(crate) async fn begin_offload<Driver: SqlConnection + Send>(
+    conn: &crate::storage::Storage<Driver>,
     limit: usize,
 ) -> Result<Vec<(NodeKey, Vec<u8>)>, Error> {
-    crate::values::in_savepoint(conn, "jazz_lv_offload", || {
-        let picked: Vec<(Vec<u8>, Vec<u8>)> = conn
-            .prepare_cached(
+    conn.scope("jazz_lv_offload", async |conn| {
+        let picked: Vec<(Vec<u8>, Vec<u8>)> = (async {
+            let mut statement = conn.prepare(
                 "SELECT o.hash, n.bytes FROM _jazz_lv_offload o \
                  JOIN _jazz_lv_node n ON n.hash = o.hash \
                  WHERE NOT EXISTS (SELECT 1 FROM _jazz_lv_unpushed WHERE hash = o.hash) \
                  AND NOT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE hash = o.hash) \
                  AND NOT EXISTS (SELECT 1 FROM _jazz_lv_upload_node WHERE hash = o.hash) \
                  LIMIT ?1",
-            )
-            .and_then(|mut statement| {
+                true,
+            )?;
+            {
                 statement
-                    .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<_, _>>()
-            })
-            .map_err(storage)?;
+                    .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .await?
+                    .collect::<_>()
+                    .await
+            }
+        })
+        .await
+        .map_err(storage)?;
         let mut mark = conn
-            .prepare_cached("UPDATE _jazz_lv_offload SET state = 1 WHERE hash = ?1")
+            .prepare(
+                "UPDATE _jazz_lv_offload SET state = 1 WHERE hash = ?1",
+                true,
+            )
             .map_err(storage)?;
         let mut out = Vec::with_capacity(picked.len());
         for (hash, bytes) in picked {
-            mark.execute([&hash]).map_err(storage)?;
+            mark.execute([&hash]).await.map_err(storage)?;
             out.push((key(&hash)?, bytes));
         }
         Ok(out)
     })
+    .await
 }
 
 /// A leaf's bytes reached the chunk store: drop them here, unless it was
 /// reclaimed (and perhaps stored again) while the put ran.
-pub(crate) fn offloaded(conn: &Connection, node: &NodeKey) -> Result<(), Error> {
+pub(crate) async fn offloaded<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    node: &NodeKey,
+) -> Result<(), Error> {
     let hash = node.hash.as_slice();
-    conn.prepare_cached(
-        "UPDATE _jazz_lv_node SET bytes = X'' WHERE hash = ?1 AND EXISTS \
+    (async {
+        let mut statement = conn.prepare(
+            "UPDATE _jazz_lv_node SET bytes = X'' WHERE hash = ?1 AND EXISTS \
          (SELECT 1 FROM _jazz_lv_offload WHERE hash = ?1 AND state = 1)",
-    )
-    .and_then(|mut statement| statement.execute([hash]))
-    .and_then(|_| conn.prepare_cached("DELETE FROM _jazz_lv_offload WHERE hash = ?1 AND state = 1"))
-    .and_then(|mut statement| statement.execute([hash]))
+            true,
+        )?;
+        statement.execute([hash]).await?;
+        let mut statement = conn.prepare(
+            "DELETE FROM _jazz_lv_offload WHERE hash = ?1 AND state = 1",
+            true,
+        )?;
+        statement.execute([hash]).await
+    })
+    .await
     .map_err(storage)?;
     Ok(())
 }
 
 /// Up to `limit` reclaimed leaves to delete from the chunk store.
-pub(crate) fn pending_deletes(conn: &Connection, limit: usize) -> Result<Vec<NodeKey>, Error> {
-    let rows: Vec<Vec<u8>> = conn
-        .prepare_cached("SELECT hash FROM _jazz_lv_offload_delete LIMIT ?1")
-        .and_then(|mut statement| {
+pub(crate) async fn pending_deletes<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    limit: usize,
+) -> Result<Vec<NodeKey>, Error> {
+    let rows: Vec<Vec<u8>> = (async {
+        let mut statement =
+            conn.prepare("SELECT hash FROM _jazz_lv_offload_delete LIMIT ?1", true)?;
+        {
             statement
-                .query_map([limit as i64], |r| r.get(0))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(storage)?;
+                .query_map([limit as i64], |r| r.get(0))
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
     rows.iter().map(|hash| key(hash)).collect()
 }
 
 /// A reclaimed leaf is gone from the chunk store.
-pub(crate) fn deleted(conn: &Connection, node: &NodeKey) -> Result<(), Error> {
-    conn.prepare_cached("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1")
-        .and_then(|mut statement| statement.execute([node.hash.as_slice()]))
-        .map_err(storage)?;
+pub(crate) async fn deleted<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    node: &NodeKey,
+) -> Result<(), Error> {
+    (async {
+        let mut statement =
+            conn.prepare("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1", true)?;
+        statement.execute([node.hash.as_slice()]).await
+    })
+    .await
+    .map_err(storage)?;
     Ok(())
 }
 
@@ -303,6 +349,9 @@ pub(crate) fn kind(column: &Column) -> LargeValueKind {
 /// first (`set`), beside the table's earlier ones. An update retains every
 /// new epoch before it releases any old one, so an epoch that moves from
 /// one column to another is never freed in between.
+///
+/// Generated only for new tables or new column sets. A name already in use
+/// must fail: silently skipping a foreign trigger would lose refcount updates.
 pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) -> String {
     let mut sql = String::new();
     if columns.is_empty() {
@@ -341,9 +390,9 @@ pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) ->
                 .join(" ")
         };
         sql.push_str(&format!(
-            "CREATE TRIGGER IF NOT EXISTS {ins} AFTER INSERT ON {on} WHEN {} BEGIN {} END;\n\
-             CREATE TRIGGER IF NOT EXISTS {del} AFTER DELETE ON {on} WHEN {} BEGIN {} END;\n\
-             CREATE TRIGGER IF NOT EXISTS {upd} AFTER UPDATE OF {} ON {on} WHEN {} BEGIN {} {} END;\n",
+            "CREATE TRIGGER {ins} AFTER INSERT ON {on} WHEN {} BEGIN {} END;\n\
+             CREATE TRIGGER {del} AFTER DELETE ON {on} WHEN {} BEGIN {} END;\n\
+             CREATE TRIGGER {upd} AFTER UPDATE OF {} ON {on} WHEN {} BEGIN {} {} END;\n",
             any(&|name| chunked_sql(&format!("NEW.{name}"))),
             each(&|name| count(&format!("NEW.{name}"), "+", None)),
             any(&|name| chunked_sql(&format!("OLD.{name}"))),
@@ -354,16 +403,8 @@ pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) ->
                 epoch_sql(&format!("OLD.{name}")),
                 epoch_sql(&format!("NEW.{name}"))
             )),
-            each(&|name| count(
-                &format!("NEW.{name}"),
-                "+",
-                Some(&format!("OLD.{name}"))
-            )),
-            each(&|name| count(
-                &format!("OLD.{name}"),
-                "-",
-                Some(&format!("NEW.{name}"))
-            )),
+            each(&|name| count(&format!("NEW.{name}"), "+", Some(&format!("OLD.{name}")))),
+            each(&|name| count(&format!("OLD.{name}"), "-", Some(&format!("NEW.{name}")))),
             ins = trigger("ins"),
             del = trigger("del"),
             upd = trigger("upd"),
@@ -372,35 +413,32 @@ pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) ->
     sql
 }
 
-/// The stored columns of `table` that the refcount triggers of
+/// The stored columns of each of `tables` that the refcount triggers of
 /// [`triggers`] watch: its large-capable columns, under every schema
 /// version the store has held. Read from the `AFTER UPDATE OF` column
-/// list of each `__lv_upd` trigger.
+/// list of each `__lv_upd` trigger among `triggers`, the store's triggers
+/// as one read of `sqlite_master` lists them
+/// ([`crate::schema_objects::triggers`]): it has no index, so a read per
+/// table would visit every schema object once per table. A table with none
+/// is left out.
 pub(crate) fn stored_large_columns(
-    conn: &Connection,
-    table: &str,
-) -> Result<BTreeSet<String>, Error> {
-    let prefix = format!("{table}__lv_upd");
-    let sqls: Vec<(String, String)> = conn
-        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1")
-        .and_then(|mut statement| {
-            statement
-                .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(storage)?;
-    let mut columns = BTreeSet::new();
-    for (name, sql) in sqls {
-        if !name.starts_with(&prefix) {
+    triggers: &[crate::schema_objects::Trigger],
+    tables: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+    let mut columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for trigger in triggers {
+        let (table, name) = (&trigger.table, &trigger.name);
+        let sql = trigger.sql.as_deref().unwrap_or_default();
+        if !tables.contains(table) || !name.starts_with(&format!("{table}__lv_upd")) {
             continue;
         }
-        let watched = update_of_columns(&sql).ok_or_else(|| {
+        let watched = update_of_columns(sql).ok_or_else(|| {
             Error::new(
                 ErrorCode::Storage,
                 format!("large value: unreadable refcount trigger {name}"),
             )
         })?;
-        columns.extend(watched);
+        columns.entry(table.clone()).or_default().extend(watched);
     }
     Ok(columns)
 }
@@ -451,7 +489,7 @@ pub(crate) fn chunked_sql(cell: &str) -> String {
 }
 
 /// SQL: a chunked cell's epoch; NULL for any other cell.
-pub(crate) fn epoch_sql(cell: &str) -> String {
+fn epoch_sql(cell: &str) -> String {
     format!("(CASE WHEN {} THEN {cell} / {SPAN} END)", chunked_sql(cell))
 }
 
@@ -498,6 +536,17 @@ pub(crate) fn missing() -> Error {
     Error::with_reason(ErrorCode::NotObserved, Reason::MissingChunks, MISSING)
 }
 
+const REFUSED: &str = "large-value chunks are not available: the upstream cannot supply them \
+     (it answered that it does not hold them, or no version this replica received holds them); \
+     they are asked for again after a reconnect, or once a version of the row that may hold \
+     them arrives";
+
+/// Chunks the upstream cannot supply ([`Chunks::refuse`]): still missing,
+/// but not on their way.
+fn refused() -> Error {
+    Error::with_reason(ErrorCode::NotObserved, Reason::MissingChunks, REFUSED)
+}
+
 /// An offloaded node its chunk store does not hold: data loss, not demand.
 fn lost() -> Error {
     Error::new(
@@ -536,6 +585,53 @@ pub(crate) struct Chunks {
 /// that did not hand it out is refused.
 static NEXT_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[async_trait::async_trait(?Send)]
+pub(crate) trait ChunkReader: Send + Sync {
+    async fn epoch(&self, id: i64) -> Result<Option<(Vec<u8>, Vec<u8>, i64)>, Error>;
+    async fn node(&self, request: &ChunkRequest) -> Result<Option<(Vec<u8>, Vec<u8>)>, Error>;
+}
+
+#[async_trait::async_trait(?Send)]
+impl<C: SqlConnection + Send> ChunkReader for futures::lock::Mutex<Storage<C>> {
+    async fn epoch(&self, id: i64) -> Result<Option<(Vec<u8>, Vec<u8>, i64)>, Error> {
+        let reader = self.lock().await;
+        let found: Option<(Vec<u8>, Vec<u8>, i64)> = (async {
+            let mut statement = reader.prepare(
+                "SELECT base, edits, count FROM _jazz_lv_epoch WHERE id = ?1",
+                true,
+            )?;
+            {
+                statement
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .await
+                    .optional()
+            }
+        })
+        .await
+        .map_err(storage)?;
+        Ok(found)
+    }
+    async fn node(&self, request: &ChunkRequest) -> Result<Option<(Vec<u8>, Vec<u8>)>, Error> {
+        let reader = self.lock().await;
+        let found: Option<(Vec<u8>, Vec<u8>)> = (async {
+            let mut statement = reader.prepare(
+                "SELECT hash, bytes FROM _jazz_lv_node WHERE hash = ?1",
+                true,
+            )?;
+            {
+                statement
+                    .query_row([&request.object_hash.as_slice()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .await
+                    .optional()
+            }
+        })
+        .await
+        .map_err(storage)?;
+        Ok(found)
+    }
+}
 struct State {
     nodes: HashMap<[u8; 32], Cached>,
     /// Epochs read or written here, by id. An epoch only grows, so a cached
@@ -547,9 +643,15 @@ struct State {
     budget: Option<usize>,
     clock: u64,
     /// A second, read-only connection to a file store.
-    reader: Option<Connection>,
+    reader: Option<Arc<dyn ChunkReader>>,
     /// Chunks a statement needed and nothing local holds.
     demand: BTreeSet<ChunkRequest>,
+    /// Chunks the upstream cannot supply (the replica's unavailable nodes,
+    /// which it keeps in step): a read that needs one fails with why
+    /// ([`refused`]) rather than as plain demand, until they are asked for
+    /// again ([`Chunks::clear_refused`]). Consulted only by reads, for
+    /// nodes nothing local holds; answering a pull never consults it.
+    refused: BTreeSet<ChunkRequest>,
     /// The base-tree byte ranges reads of a value (by root) waited on:
     /// the next pull asks for each range whole (SPEC 19.8).
     spans: HashMap<[u8; 32], std::ops::Range<u64>>,
@@ -570,10 +672,47 @@ struct State {
     /// The batch of chunk-store work that is out, if one is: one at a
     /// time, so a delete never overtakes the put it undoes.
     batch: Option<u64>,
+    /// Descriptors whose edit tail replayed here in full, so are valid:
+    /// by the digest of their tail base, then tail length, the digests of
+    /// base and tail ([`lv::edit_tail_digests`]). A later descriptor that
+    /// extends one replays only its own further edits
+    /// ([`Chunks::validated_prefix`]).
+    validated_tails: HashMap<[u8; 32], HashMap<usize, HashSet<[u8; 32]>>>,
+    /// How many digests `validated_tails` holds.
+    validated_count: usize,
     /// Counts fetches answered (installed or failed) and failures
     /// forgotten: a read that waited on offloaded nodes may answer now.
     answered: u64,
+    /// Nodes' logical hashes as reads computed them, by object hash, with
+    /// the format version and kind each was decoded as. A node's logical
+    /// hash is a function of its bytes, so each later read is handed it
+    /// ([`ChunkInputs::install_logical_hash`]) and still checks it against
+    /// what the node's parent expects, without hashing the node again.
+    logical: HashMap<[u8; 32], Vec<(u8, LargeValueKind, lv::ContentHash)>>,
+    /// Whole values assembled here lately, by descriptor, oldest first: a
+    /// value is a function of its descriptor, so a later read of the same
+    /// one copies it instead of assembling it from its nodes again
+    /// ([`Chunks::value_bytes`]). A text merge reads one value several
+    /// times (its base, the held value, the value it splices).
+    values: VecDeque<(LargeValueRef, Arc<[u8]>)>,
+    /// The bytes `values` holds.
+    values_bytes: usize,
 }
+
+/// The most bytes [`State::values`] holds: a few values of a megabyte.
+const VALUES_MAX_BYTES: usize = 4 << 20;
+
+/// The most values [`State::values`] holds.
+const VALUES_MAX: usize = 8;
+
+/// The most tail digests [`State::validated_tails`] keeps (32 bytes
+/// each); past it they are all dropped, and validations replay from their
+/// tail bases again until they refill.
+const VALIDATED_TAILS_MAX: usize = 1 << 16;
+
+/// The most nodes [`State::logical`] keeps logical hashes for (about 100
+/// bytes each); past it they are all dropped, and reads hash nodes again.
+const LOGICAL_HASHES_MAX: usize = 1 << 16;
 
 /// Where a node's verified bytes are.
 enum Local {
@@ -582,6 +721,12 @@ enum Local {
     Absent,
     /// The chunk store holds it, and answers only asynchronously.
     Fetching,
+    /// This store holds it, but its bytes are gone (the chunk store it
+    /// moved them to answered it does not hold them) or do not match
+    /// their hash: data loss, which asking again does not cure. A failure
+    /// to read the bytes (the chunk store's or the file's) is an error
+    /// instead.
+    Damaged(Error),
 }
 
 /// One epoch row.
@@ -609,50 +754,143 @@ struct Cached {
 }
 
 impl Chunks {
-    /// Chunks of a store in memory (`path` is `None`) or the file at
-    /// `path`, on its VFS.
-    pub(crate) fn install(
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+    /// With a reader the cache can evict persisted nodes and reload them on demand.
+    pub(crate) fn new(
+        reader: Option<Arc<dyn ChunkReader>>,
         store: Option<Arc<dyn ChunkStore>>,
         host_io: bool,
-    ) -> Result<Arc<Self>, Error> {
-        let reader = match path {
-            None => None,
-            Some((path, vfs)) => {
-                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                let reader = match vfs {
-                    None => Connection::open_with_flags(path, flags),
-                    Some(vfs) => Connection::open_with_flags_and_vfs(path, flags, vfs),
-                }
-                .map_err(storage)?;
-                Some(reader)
-            }
-        };
-        let chunks = Arc::new(Self {
+    ) -> Arc<Self> {
+        Arc::new(Self {
             state: Mutex::new(State {
                 nodes: HashMap::new(),
                 epochs: HashMap::new(),
                 bytes: 0,
-                budget: path.map(|_| CACHE_BYTES),
+                budget: reader.as_ref().map(|_| CACHE_BYTES),
                 clock: 0,
                 reader,
                 demand: BTreeSet::new(),
+                refused: BTreeSet::new(),
                 spans: HashMap::new(),
                 fetch: BTreeSet::new(),
                 in_flight: BTreeSet::new(),
                 failed: BTreeMap::new(),
                 batch: None,
                 answered: 0,
+                validated_tails: HashMap::new(),
+                validated_count: 0,
+                logical: HashMap::new(),
+                values: VecDeque::new(),
+                values_bytes: 0,
             }),
             store,
             host_io,
-        });
-        Ok(chunks)
+        })
+    }
+
+    /// How many leading edits of `value`'s tail need no replay: the longest
+    /// prefix that, with `value`'s tail base, was the whole tail of a
+    /// descriptor noted valid here ([`Self::note_validated_tail`]). 0 when
+    /// there is none. Digests are computed outside the cache's lock.
+    fn validated_prefix(&self, value: &LargeValueRef) -> usize {
+        let Ok((base, _)) = lv::edit_tail_digests(value, |_, _| false) else {
+            return 0;
+        };
+        let lengths: BTreeSet<usize> = {
+            let state = self.state.lock().expect("chunk cache");
+            match state.validated_tails.get(&base) {
+                Some(lengths) => lengths.keys().copied().collect(),
+                None => return 0,
+            }
+        };
+        let Ok((_, prefixes)) = lv::edit_tail_digests(value, |_, length| lengths.contains(&length))
+        else {
+            return 0;
+        };
+        let state = self.state.lock().expect("chunk cache");
+        let Some(known) = state.validated_tails.get(&base) else {
+            return 0;
+        };
+        prefixes
+            .iter()
+            .rev()
+            .find(|(length, digest)| known.get(length).is_some_and(|set| set.contains(digest)))
+            .map_or(0, |(length, _)| *length)
+    }
+
+    /// Note that `value` is valid: its tail replayed here over its
+    /// authenticated tree. Only the authority asks
+    /// [`Self::validated_prefix`].
+    fn note_validated_tail(&self, value: &LargeValueRef) {
+        let length = value.edit_tail.len();
+        if length == 0 {
+            return;
+        }
+        let Ok((base, prefixes)) = lv::edit_tail_digests(value, |_, at| at == length) else {
+            return;
+        };
+        let Some(&(_, digest)) = prefixes.last() else {
+            return;
+        };
+        let mut state = self.state.lock().expect("chunk cache");
+        if state.validated_count >= VALIDATED_TAILS_MAX {
+            state.validated_tails.clear();
+            state.validated_count = 0;
+        }
+        let new = state
+            .validated_tails
+            .entry(base)
+            .or_default()
+            .entry(length)
+            .or_default()
+            .insert(digest);
+        if new {
+            state.validated_count += 1;
+        }
+    }
+
+    /// Note `next`, made by replaying one edit over `held`, as valid only
+    /// when `held` itself was proven here: its tail is empty (its tree is
+    /// checked wherever it is stored) or was replayed here. A cell stored
+    /// without a replay so never vouches for an extension of it.
+    pub(crate) fn note_derived_tail(&self, held: &LargeValueRef, next: &LargeValueRef) {
+        if self.validated_prefix(held) == held.edit_tail.len() {
+            self.note_validated_tail(next);
+        }
+    }
+
+    /// Hand a read the logical hashes earlier reads computed for the node
+    /// it is about to install.
+    fn hand_in_logical_hashes(&self, request: &ChunkRequest, inputs: &mut ChunkInputs) {
+        let state = self.state.lock().expect("chunk cache");
+        for &(format, kind, hash) in state
+            .logical
+            .get(&request.object_hash)
+            .into_iter()
+            .flatten()
+        {
+            inputs.install_logical_hash((request.clone(), format, kind), hash);
+        }
+    }
+
+    /// Keep the logical hashes a read computed, for later reads.
+    fn keep_logical_hashes(&self, fresh: Vec<(lv::LogicalKey, lv::ContentHash)>) {
+        if fresh.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().expect("chunk cache");
+        for ((request, format, kind), hash) in fresh {
+            if state.logical.len() >= LOGICAL_HASHES_MAX {
+                state.logical.clear();
+            }
+            let known = state.logical.entry(request.object_hash).or_default();
+            if !known.iter().any(|&(f, k, _)| f == format && k == kind) {
+                known.push((format, kind, hash));
+            }
+        }
     }
 
     /// Cache a node the open transaction wrote.
-    pub(crate) fn put(&self, request: &ChunkRequest, bytes: Bytes) {
+    fn put(&self, request: &ChunkRequest, bytes: Bytes) {
         let mut state = self.state.lock().expect("chunk cache");
         state.clock += 1;
         let used = state.clock;
@@ -781,6 +1019,25 @@ impl Chunks {
         }
     }
 
+    /// The upstream cannot supply `request`: reads that need it fail with
+    /// that until [`Self::clear_refused`].
+    pub(crate) fn refuse(&self, request: &ChunkRequest) {
+        let mut state = self.state.lock().expect("chunk cache");
+        state.refused.insert(request.clone());
+    }
+
+    fn is_refused(&self, request: &ChunkRequest) -> bool {
+        let state = self.state.lock().expect("chunk cache");
+        state.refused.contains(request)
+    }
+
+    /// Refused chunks may be supplied now (a new session, or a version
+    /// that may hold them): reads of them ask again.
+    pub(crate) fn clear_refused(&self) {
+        let mut state = self.state.lock().expect("chunk cache");
+        state.refused.clear();
+    }
+
     /// Forget the last batch's failed fetches, so reads of them ask again;
     /// whether there were any.
     pub(crate) fn clear_failed(&self) -> bool {
@@ -791,6 +1048,15 @@ impl Chunks {
             state.answered += 1;
         }
         any
+    }
+
+    /// Whether no batch ever fetches for this store: it has no chunk
+    /// store, or one that always answers at once
+    /// ([`ChunkStore::always_answers_now`]).
+    pub(crate) fn never_fetches(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_none_or(|store| store.always_answers_now())
     }
 
     /// Refuse reads of `request` with `error` until the next batch starts:
@@ -849,7 +1115,7 @@ impl Chunks {
 
     /// Forget a reclaimed node, and the epochs over it (which were
     /// deleted before it could be).
-    pub(crate) fn forget(&self, hash: &[u8; 32]) {
+    fn forget(&self, hash: &[u8; 32]) {
         let mut state = self.state.lock().expect("chunk cache");
         if let Some(old) = state.nodes.remove(hash)
             && !old.pinned
@@ -857,6 +1123,17 @@ impl Chunks {
             state.bytes -= old.bytes.len();
         }
         state.epochs.retain(|_, epoch| epoch.root != *hash);
+        // A reclaimed value reads as absent again (its bytes, a deleted
+        // value's plaintext, leave memory with it).
+        let mut dropped = 0;
+        state.values.retain(|(value, bytes)| {
+            let gone = value.root.object_hash.0 == *hash;
+            if gone {
+                dropped += bytes.len();
+            }
+            !gone
+        });
+        state.values_bytes -= dropped;
     }
 
     /// Cache an epoch the open transaction wrote.
@@ -878,26 +1155,27 @@ impl Chunks {
     }
 
     /// The epoch `id`: from the cache, or the file.
-    fn epoch(&self, id: i64) -> Result<CachedEpoch, Error> {
-        let mut state = self.state.lock().expect("chunk cache");
-        state.clock += 1;
-        let used = state.clock;
-        if let Some(epoch) = state.epochs.get_mut(&id) {
-            epoch.used = used;
-            return Ok(epoch.clone());
-        }
+    async fn epoch(&self, id: i64) -> Result<CachedEpoch, Error> {
         let gone = || corrupt(lv::Error::MalformedScalar);
-        let Some(reader) = &state.reader else {
+        let reader = {
+            let mut state = self.state.lock().expect("chunk cache");
+            state.clock += 1;
+            let used = state.clock;
+            if let Some(epoch) = state.epochs.get_mut(&id) {
+                epoch.used = used;
+                return Ok(epoch.clone());
+            }
+            state.reader.clone()
+        };
+        let Some(reader) = reader else {
             return Err(gone());
         };
-        let found: Option<(Vec<u8>, Vec<u8>, i64)> = reader
-            .prepare_cached("SELECT base, edits, count FROM _jazz_lv_epoch WHERE id = ?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .optional()
-            })
-            .map_err(storage)?;
+        let found = reader.epoch(id).await?;
+        let mut state = self.state.lock().expect("chunk cache");
+        if let Some(epoch) = state.epochs.get(&id) {
+            return Ok(epoch.clone());
+        }
+        let used = state.clock;
         let (base, edits, count) = found.ok_or_else(gone)?;
         let base = lv::decode_large_value_ref(&base).map_err(corrupt)?;
         let epoch = CachedEpoch {
@@ -915,9 +1193,9 @@ impl Chunks {
 
     /// The descriptor of a chunked cell: its epoch's tree with the first
     /// `n` edits as the tail.
-    pub(crate) fn descriptor(&self, cell: i64) -> Result<LargeValueRef, Error> {
+    pub(crate) async fn descriptor(&self, cell: i64) -> Result<LargeValueRef, Error> {
         let (id, n) = split(cell)?;
-        let epoch = self.epoch(id)?;
+        let epoch = self.epoch(id).await?;
         if n > epoch.count {
             return Err(corrupt(lv::Error::MalformedScalar));
         }
@@ -938,10 +1216,10 @@ impl Chunks {
     }
 
     /// A stored cell of a large-capable column as its logical value.
-    pub(crate) fn logical<'a>(&self, cell: ValueRef<'a>) -> Result<Logical<'a>, Error> {
+    pub(crate) async fn logical<'a>(&self, cell: ValueRef<'a>) -> Result<Logical<'a>, Error> {
         match cell {
             ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(Logical::Inline(bytes)),
-            ValueRef::Integer(cell) => Ok(Logical::Chunked(Box::new(self.descriptor(cell)?))),
+            ValueRef::Integer(cell) => Ok(Logical::Chunked(Box::new(self.descriptor(cell).await?))),
             ValueRef::Null | ValueRef::Real(_) => Err(corrupt(lv::Error::MalformedScalar)),
         }
     }
@@ -973,7 +1251,7 @@ impl Chunks {
     }
 
     /// Whether the cache is the store's only readable copy of its nodes.
-    pub(crate) fn in_memory(&self) -> bool {
+    fn in_memory(&self) -> bool {
         self.state.lock().expect("chunk cache").budget.is_none()
     }
 
@@ -1011,40 +1289,40 @@ impl Chunks {
     /// [`Self::run`] for a read of `value`'s logical bytes `range`: when
     /// it waits on absent nodes, the pull for them asks for the whole
     /// range at once.
-    pub(crate) fn run_range<T>(
+    pub(crate) async fn run_range<T>(
         &self,
         value: &LargeValueRef,
         range: std::ops::Range<u64>,
         attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
     ) -> Result<T, Error> {
         self.read_attempt(attempt, |_| {}, Some((value, range)))
+            .await
     }
 
     /// The verified bytes of one node, if anything local holds it.
-    fn get(&self, request: &ChunkRequest) -> Result<Local, Error> {
-        let mut state = self.state.lock().expect("chunk cache");
-        state.clock += 1;
-        let used = state.clock;
-        if let Some(node) = state.nodes.get_mut(&request.object_hash) {
-            if node.hash != request.object_hash {
-                return Err(corrupt(lv::Error::ObjectHashMismatch));
+    async fn get(&self, request: &ChunkRequest) -> Result<Local, Error> {
+        let reader = {
+            let mut state = self.state.lock().expect("chunk cache");
+            state.clock += 1;
+            let used = state.clock;
+            if let Some(node) = state.nodes.get_mut(&request.object_hash) {
+                if node.hash != request.object_hash {
+                    return Err(corrupt(lv::Error::ObjectHashMismatch));
+                }
+                node.used = used;
+                return Ok(Local::Found(node.bytes.clone()));
             }
-            node.used = used;
-            return Ok(Local::Found(node.bytes.clone()));
-        }
-        let Some(reader) = &state.reader else {
+            state.reader.clone()
+        };
+        let Some(reader) = reader else {
             return Ok(Local::Absent);
         };
-        let found: Option<(Vec<u8>, Vec<u8>)> = reader
-            .prepare_cached("SELECT hash, bytes FROM _jazz_lv_node WHERE hash = ?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row([&request.object_hash.as_slice()], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .optional()
-            })
-            .map_err(storage)?;
+        let found = reader.node(request).await?;
+        let mut state = self.state.lock().expect("chunk cache");
+        if let Some(node) = state.nodes.get(&request.object_hash) {
+            return Ok(Local::Found(node.bytes.clone()));
+        }
+        let used = state.clock;
         let Some((hash, bytes)) = found else {
             return Ok(Local::Absent);
         };
@@ -1061,7 +1339,7 @@ impl Chunks {
             };
             match store.get_now(&NodeKey::from(request)) {
                 None => return Ok(Local::Fetching),
-                Some(Ok(None)) => return Err(lost()),
+                Some(Ok(None)) => return Ok(Local::Damaged(lost())),
                 Some(Err(error)) => return Err(error),
                 Some(Ok(Some(bytes))) => bytes,
             }
@@ -1069,7 +1347,7 @@ impl Chunks {
             Bytes::from(bytes)
         };
         if lv::object_hash(&bytes).0 != request.object_hash {
-            return Err(corrupt(lv::Error::ObjectHashMismatch));
+            return Ok(Local::Damaged(corrupt(lv::Error::ObjectHashMismatch)));
         }
         state.bytes += bytes.len();
         state.nodes.insert(
@@ -1088,28 +1366,30 @@ impl Chunks {
 
     /// Run an attempt to completion against local chunks. A chunk nothing
     /// local holds is recorded as demand and fails the read.
-    pub(crate) fn run<T>(
+    pub(crate) async fn run<T>(
         &self,
         attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
     ) -> Result<T, Error> {
-        self.run_reading(attempt, |_| {})
+        self.run_reading(attempt, |_| {}).await
     }
 
     /// [`Self::run`] for an attempt that validates a write: a large-value
     /// error is the write's fault (a split code point, a range past the
     /// end), so it rejects the write instead of reporting damage.
-    pub(crate) fn run_write<T>(
+    pub(crate) async fn run_write<T>(
         &self,
         mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
     ) -> Result<T, Error> {
         let mut refused = None;
-        let result = self.run(|inputs| match attempt(inputs) {
-            Err(AttemptError::LargeValue(error)) => {
-                refused = Some(error.clone());
-                Err(AttemptError::LargeValue(error))
-            }
-            other => other,
-        });
+        let result = self
+            .run(|inputs| match attempt(inputs) {
+                Err(AttemptError::LargeValue(error)) => {
+                    refused = Some(error.clone());
+                    Err(AttemptError::LargeValue(error))
+                }
+                other => other,
+            })
+            .await;
         match refused {
             Some(error) => Err(Error::new(ErrorCode::WriteRejected, error.to_string())),
             None => result,
@@ -1117,15 +1397,15 @@ impl Chunks {
     }
 
     /// [`Self::run`], reporting the size of each node it reads.
-    fn run_reading<T>(
+    async fn run_reading<T>(
         &self,
         attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
         read: impl Fn(usize),
     ) -> Result<T, Error> {
-        self.read_attempt(attempt, read, None)
+        self.read_attempt(attempt, read, None).await
     }
 
-    fn read_attempt<T>(
+    async fn read_attempt<T>(
         &self,
         mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
         read: impl Fn(usize),
@@ -1134,22 +1414,29 @@ impl Chunks {
         let mut inputs = ChunkInputs::default();
         loop {
             match attempt(&mut inputs) {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.keep_logical_hashes(inputs.take_fresh_logical_hashes());
+                    return Ok(value);
+                }
                 Err(AttemptError::LargeValue(error)) => return Err(corrupt(error)),
                 Err(AttemptError::Blocked) => {
                     let mut absent = Vec::new();
                     let mut fetching = Vec::new();
+                    let mut any_refused = false;
                     for request in inputs.take_missing_chunks() {
-                        match self.get(&request)? {
+                        match self.get(&request).await? {
                             Local::Found(bytes) => {
                                 read(bytes.len());
+                                self.hand_in_logical_hashes(&request, &mut inputs);
                                 inputs.install_verified_chunk(request, bytes)
                             }
+                            Local::Absent if self.is_refused(&request) => any_refused = true,
                             Local::Absent => absent.push(request),
                             Local::Fetching => fetching.push(request),
+                            Local::Damaged(error) => return Err(error),
                         }
                     }
-                    if !absent.is_empty() || !fetching.is_empty() {
+                    if any_refused || !absent.is_empty() || !fetching.is_empty() {
                         let span =
                             span.filter(|_| !absent.is_empty())
                                 .and_then(|(value, range)| {
@@ -1162,7 +1449,9 @@ impl Chunks {
                         if let Some((root, span)) = span {
                             state.note_span(root, span);
                         }
-                        return Err(missing());
+                        // The other nodes are asked for all the same; the
+                        // read cannot complete without the refused ones.
+                        return Err(if any_refused { refused() } else { missing() });
                     }
                 }
             }
@@ -1170,20 +1459,61 @@ impl Chunks {
     }
 
     /// The whole logical value of a cell.
-    pub(crate) fn materialize(&self, cell: ValueRef<'_>) -> Result<Vec<u8>, Error> {
-        match self.logical(cell)? {
+    pub(crate) async fn materialize(&self, cell: ValueRef<'_>) -> Result<Vec<u8>, Error> {
+        match self.logical(cell).await? {
             Logical::Inline(bytes) => Ok(bytes.to_vec()),
-            Logical::Chunked(value) => self.value_bytes(&value),
+            Logical::Chunked(value) => self.value_bytes(&value).await,
         }
     }
 
     /// The whole logical value of a descriptor.
-    pub(crate) fn value_bytes(&self, value: &LargeValueRef) -> Result<Vec<u8>, Error> {
+    pub(crate) async fn value_bytes(&self, value: &LargeValueRef) -> Result<Vec<u8>, Error> {
+        if let Some(bytes) = self.assembled(value) {
+            return Ok(bytes.to_vec());
+        }
         #[cfg(feature = "testing")]
         FULL_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
-        self.run_range(value, 0..value.byte_length, |inputs| {
-            lv::materialize_attempt(value, inputs)
-        })
+        let bytes = self
+            .run_range(value, 0..value.byte_length, |inputs| {
+                lv::materialize_attempt(value, inputs)
+            })
+            .await?;
+        self.keep_assembled(value, &bytes);
+        Ok(bytes)
+    }
+
+    /// `value`'s bytes as a read here assembled them, if they are still
+    /// kept ([`State::values`]).
+    fn assembled(&self, value: &LargeValueRef) -> Option<Arc<[u8]>> {
+        let mut state = self.state.lock().expect("chunk cache");
+        let at = state.values.iter().position(|(kept, _)| kept == value)?;
+        let entry = state.values.remove(at).expect("found");
+        let bytes = entry.1.clone();
+        state.values.push_back(entry);
+        Some(bytes)
+    }
+
+    /// Keep `bytes`, `value`'s whole bytes (assembled here, or known to
+    /// be its bytes by how it was made), for later reads of it: the oldest
+    /// kept values make room.
+    pub(crate) fn keep_assembled(&self, value: &LargeValueRef, bytes: &[u8]) {
+        if bytes.len() > VALUES_MAX_BYTES {
+            return;
+        }
+        let mut state = self.state.lock().expect("chunk cache");
+        if state.values.iter().any(|(kept, _)| kept == value) {
+            return;
+        }
+        while state.values.len() >= VALUES_MAX
+            || state.values_bytes + bytes.len() > VALUES_MAX_BYTES
+        {
+            let Some((_, dropped)) = state.values.pop_front() else {
+                break;
+            };
+            state.values_bytes -= dropped.len();
+        }
+        state.values_bytes += bytes.len();
+        state.values.push_back((value.clone(), Arc::from(bytes)));
     }
 }
 
@@ -1247,45 +1577,108 @@ impl State {
 
 /// Store a prepared value's new nodes and cache them. A replica (`replica`)
 /// also marks them unpushed, for its next upload.
-pub(crate) fn store(
-    conn: &Connection,
+pub(crate) async fn store<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     prepared: &lv::PreparedLargeValue,
     replica: bool,
 ) -> Result<(), Error> {
     for chunk in &prepared.staged_chunks {
-        store_chunk(conn, chunks, true, chunk)?;
+        store_chunk(conn, chunks, true, chunk).await?;
         if replica {
-            mark_unpushed(conn, &chunk.node_ref.object_hash)?;
+            mark_unpushed(conn, &chunk.node_ref.object_hash).await?;
         }
     }
-    record_base(conn, &prepared.value_ref)
+    record_base(conn, &prepared.value_ref).await
 }
 
 /// Record `value`'s base descriptor on its root as built or validated here.
-fn record_base(conn: &Connection, value: &LargeValueRef) -> Result<(), Error> {
+async fn record_base<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+) -> Result<(), Error> {
     let base = lv::tail_base_descriptor(value).map_err(corrupt)?;
     let encoded = lv::encode_large_value_ref(&base).map_err(corrupt)?;
-    conn.prepare_cached(
-        "INSERT INTO _jazz_lv_root (root, base) VALUES (?1, ?2) \
+    (async {
+        let mut statement = conn.prepare(
+            "INSERT INTO _jazz_lv_root (root, base) VALUES (?1, ?2) \
          ON CONFLICT (root) DO UPDATE SET base = excluded.base",
-    )
-    .and_then(|mut statement| {
-        statement.execute(rusqlite::params![
-            value.root.object_hash.as_bytes().as_slice(),
-            encoded
-        ])
+            true,
+        )?;
+        {
+            statement
+                .execute(crate::storage::params![
+                    value.root.object_hash.as_bytes().as_slice(),
+                    encoded
+                ])
+                .await
+        }
     })
+    .await
     .map_err(storage)?;
     Ok(())
+}
+
+/// The epochs over `value`'s root and base (`encoded_base`): `(id,
+/// edits, count)`, oldest first.
+async fn epochs_over<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+    encoded_base: &[u8],
+) -> Result<Vec<(i64, Vec<u8>, i64)>, Error> {
+    let root = value.root.object_hash.as_bytes().as_slice();
+    (async {
+        let mut statement = conn.prepare(
+            "SELECT id, edits, count FROM _jazz_lv_epoch WHERE root = ?1 AND base = ?2 ORDER BY id",
+            true,
+        )?;
+        {
+            statement
+                .query_map(crate::storage::params![root, encoded_base], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)
+}
+
+/// Every cell this store holds `value` as, read only: one per epoch over
+/// its tree whose edits begin with its tail. Cells compare by identity
+/// (SPEC 19.5), so a row holds a value it is keyed or joined on as one of
+/// these, and no other value is among them: each names `value` itself
+/// (`INV-CONTENT-2`). Empty when no epoch here names it.
+pub(crate) async fn cells_of<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+) -> Result<Vec<i64>, Error> {
+    let base = lv::tail_base_descriptor(value).map_err(corrupt)?;
+    let encoded_base = lv::encode_large_value_ref(&base).map_err(corrupt)?;
+    let n = value.edit_tail.len();
+    let edits = epoch::encode_edits(
+        value.kind,
+        base.byte_length,
+        base.utf16_length,
+        &value.edit_tail,
+    )
+    .map_err(corrupt)?;
+    Ok(epochs_over(conn, value, &encoded_base)
+        .await?
+        .into_iter()
+        .filter(|(_, held, _)| held.starts_with(&edits))
+        .map(|(id, ..)| id * SPAN + n as i64)
+        .collect())
 }
 
 /// The chunked cell of `value`, whose tail fits one epoch: the epoch over
 /// its tree whose edits start with its tail, else one whose edits its tail
 /// extends (appended to), else a new epoch. An epoch only grows, so every
 /// cell already naming one keeps its value.
-pub(crate) fn intern(
-    conn: &Connection,
+pub(crate) async fn intern<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     value: &LargeValueRef,
 ) -> Result<i64, Error> {
@@ -1306,16 +1699,7 @@ pub(crate) fn intern(
         ));
     }
     let root = value.root.object_hash.as_bytes().as_slice();
-    let candidates: Vec<(i64, Vec<u8>, i64)> = conn
-        .prepare_cached("SELECT id, edits, count FROM _jazz_lv_epoch WHERE root = ?1 AND base = ?2")
-        .and_then(|mut statement| {
-            statement
-                .query_map(rusqlite::params![root, encoded_base], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(storage)?;
+    let candidates = epochs_over(conn, value, &encoded_base).await?;
     let mut extend: Option<(i64, i64)> = None;
     for (id, held, count) in &candidates {
         // Edits are self-delimiting and concatenated, so a byte prefix of
@@ -1329,30 +1713,53 @@ pub(crate) fn intern(
     }
     let id = match extend {
         Some((id, _)) => {
-            conn.prepare_cached("UPDATE _jazz_lv_epoch SET edits = ?2, count = ?3 WHERE id = ?1")
-                .and_then(|mut statement| statement.execute(rusqlite::params![id, edits, n as i64]))
-                .map_err(storage)?;
+            (async {
+                let mut statement = conn.prepare(
+                    "UPDATE _jazz_lv_epoch SET edits = ?2, count = ?3 WHERE id = ?1",
+                    true,
+                )?;
+                statement
+                    .execute(crate::storage::params![id, edits, n as i64])
+                    .await
+            })
+            .await
+            .map_err(storage)?;
             id
         }
         None => {
-            conn.prepare_cached(
-                "INSERT INTO _jazz_lv_epoch (root, base, edits, count) VALUES (?1, ?2, ?3, ?4)",
-            )
-            .and_then(|mut statement| {
-                statement.execute(rusqlite::params![root, encoded_base, edits, n as i64])
+            (async {
+                let mut statement = conn.prepare(
+                    "INSERT INTO _jazz_lv_epoch (root, base, edits, count) VALUES (?1, ?2, ?3, ?4)",
+                    true,
+                )?;
+                {
+                    statement
+                        .execute(crate::storage::params![root, encoded_base, edits, n as i64])
+                        .await
+                }
             })
+            .await
             .map_err(storage)?;
-            conn.last_insert_rowid()
+            conn.last_insert_rowid().await.map_err(storage)?
         }
     };
     chunks.put_epoch(id, &base, &edits, n);
     Ok(id * SPAN + n as i64)
 }
 
-pub(crate) fn mark_unpushed(conn: &Connection, hash: &lv::ContentHash) -> Result<(), Error> {
-    conn.prepare_cached("INSERT OR IGNORE INTO _jazz_lv_unpushed (hash) VALUES (?1)")
-        .and_then(|mut statement| statement.execute([hash.as_bytes().as_slice()]))
-        .map_err(storage)?;
+pub(crate) async fn mark_unpushed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &lv::ContentHash,
+) -> Result<(), Error> {
+    (async {
+        let mut statement = conn.prepare(
+            "INSERT OR IGNORE INTO _jazz_lv_unpushed (hash) VALUES (?1)",
+            true,
+        )?;
+        statement.execute([hash.as_bytes().as_slice()]).await
+    })
+    .await
+    .map_err(storage)?;
     Ok(())
 }
 
@@ -1360,20 +1767,25 @@ pub(crate) fn mark_unpushed(conn: &Connection, hash: &lv::ContentHash) -> Result
 /// records an edge to each child, whether or not the child is stored yet;
 /// a new leaf is queued for the chunk store, if there is one.
 /// The caller verified `chunk` against its hash (or produced it).
-fn store_chunk(
-    conn: &Connection,
+async fn store_chunk<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     cache: bool,
     chunk: &lv::StagedChunk,
 ) -> Result<(), Error> {
     let hash = chunk.node_ref.object_hash.0;
-    let inserted = conn
-        .prepare_cached(
+    let inserted = (async {
+        let mut insert = conn.prepare(
             "INSERT INTO _jazz_lv_node (hash, bytes) VALUES (?1, ?2) \
              ON CONFLICT (hash) DO NOTHING",
-        )
-        .and_then(|mut insert| insert.execute(rusqlite::params![hash.as_slice(), chunk.encoded]))
-        .map_err(storage)?;
+            true,
+        )?;
+        insert
+            .execute(crate::storage::params![hash.as_slice(), chunk.encoded])
+            .await
+    })
+    .await
+    .map_err(storage)?;
     if cache {
         chunks.put(
             &ChunkRequest { object_hash: hash },
@@ -1386,26 +1798,33 @@ fn store_chunk(
     let node = lv::decode_node_untyped_verified(&chunk.encoded).map_err(corrupt)?;
     if let ChunkNode::Branch { children, .. } = node {
         let mut edge = conn
-            .prepare_cached("INSERT OR IGNORE INTO _jazz_lv_edge (child, parent) VALUES (?1, ?2)")
+            .prepare(
+                "INSERT OR IGNORE INTO _jazz_lv_edge (child, parent) VALUES (?1, ?2)",
+                true,
+            )
             .map_err(storage)?;
         for child in children {
             edge.execute([
                 child.node_ref.object_hash.as_bytes().as_slice(),
                 hash.as_slice(),
             ])
+            .await
             .map_err(storage)?;
         }
     } else if chunks.offload_store().is_some() {
         // Stored again after it was reclaimed: the chunk store keeps it.
-        conn.prepare_cached("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1")
-            .and_then(|mut statement| statement.execute([hash.as_slice()]))
-            .and_then(|_| {
-                conn.prepare_cached(
-                    "INSERT OR IGNORE INTO _jazz_lv_offload (hash, state) VALUES (?1, 0)",
-                )
-            })
-            .and_then(|mut statement| statement.execute([hash.as_slice()]))
-            .map_err(storage)?;
+        (async {
+            let mut statement =
+                conn.prepare("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1", true)?;
+            statement.execute([hash.as_slice()]).await?;
+            let mut statement = conn.prepare(
+                "INSERT OR IGNORE INTO _jazz_lv_offload (hash, state) VALUES (?1, 0)",
+                true,
+            )?;
+            statement.execute([hash.as_slice()]).await
+        })
+        .await
+        .map_err(storage)?;
     }
     Ok(())
 }
@@ -1414,21 +1833,37 @@ fn store_chunk(
 /// [`expire_uploads`], every node staged under `id` is held from
 /// reclamation, so the row that will reference the finished value never
 /// races the reclaimer.
-pub(crate) fn begin_upload(conn: &Connection, id: &[u8; 32], now: i64) -> Result<(), Error> {
+pub(crate) async fn begin_upload<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    id: &[u8; 32],
+    now: i64,
+) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO _jazz_lv_upload (id, touched) VALUES (?1, ?2)",
-        rusqlite::params![id.as_slice(), now],
+        crate::storage::params![id.as_slice(), now],
     )
+    .await
     .map_err(storage)?;
     Ok(())
 }
 
 /// Renew `id`'s lease; false once it was ended or expired.
-pub(crate) fn touch_upload(conn: &Connection, id: &[u8; 32], now: i64) -> Result<bool, Error> {
-    let renewed = conn
-        .prepare_cached("UPDATE _jazz_lv_upload SET touched = ?2 WHERE id = ?1")
-        .and_then(|mut statement| statement.execute(rusqlite::params![id.as_slice(), now]))
-        .map_err(storage)?;
+pub(crate) async fn touch_upload<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    id: &[u8; 32],
+    now: i64,
+) -> Result<bool, Error> {
+    let renewed = (async {
+        let mut statement = conn.prepare(
+            "UPDATE _jazz_lv_upload SET touched = ?2 WHERE id = ?1",
+            true,
+        )?;
+        statement
+            .execute(crate::storage::params![id.as_slice(), now])
+            .await
+    })
+    .await
+    .map_err(storage)?;
     Ok(renewed > 0)
 }
 
@@ -1436,89 +1871,135 @@ pub(crate) fn touch_upload(conn: &Connection, id: &[u8; 32], now: i64) -> Result
 /// transaction the nodes commit at once and a file store reads them back
 /// from the file, so they are not cached; an in-memory store (whose cache
 /// is its only readable copy) or an open transaction caches them pinned.
-pub(crate) fn stage_upload(
-    conn: &Connection,
+pub(crate) async fn stage_upload<Driver: SqlConnection + Send>(
+    conn: &crate::storage::Storage<Driver>,
     chunks: &Chunks,
     id: &[u8; 32],
     staged: &[lv::StagedChunk],
     replica: bool,
 ) -> Result<(), Error> {
     let cache = !conn.is_autocommit() || chunks.in_memory();
-    crate::values::in_savepoint(conn, "jazz_lv_upload", || {
-        staged.iter().try_for_each(|chunk| {
-            store_chunk(conn, chunks, cache, chunk)?;
-            if replica {
-                mark_unpushed(conn, &chunk.node_ref.object_hash)?;
+    conn.scope("jazz_lv_upload", async |conn| {
+        (async {
+            for chunk in staged.iter() {
+                (async {
+                    {
+                        store_chunk(conn, chunks, cache, chunk).await?;
+                        if replica {
+                            mark_unpushed(conn, &chunk.node_ref.object_hash).await?;
+                        }
+                        (async {
+                            let mut statement = conn.prepare(
+                "INSERT OR IGNORE INTO _jazz_lv_upload_node (id, hash) VALUES (?1, ?2)", true)?;
+                            {
+                                statement
+                                    .execute([
+                                        id.as_slice(),
+                                        chunk.node_ref.object_hash.as_bytes().as_slice(),
+                                    ])
+                                    .await
+                            }
+                        })
+                        .await
+                        .map_err(storage)?;
+                        Ok::<(), Error>(())
+                    }
+                })
+                .await?;
             }
-            conn.prepare_cached(
-                "INSERT OR IGNORE INTO _jazz_lv_upload_node (id, hash) VALUES (?1, ?2)",
-            )
-            .and_then(|mut statement| {
-                statement.execute([
-                    id.as_slice(),
-                    chunk.node_ref.object_hash.as_bytes().as_slice(),
-                ])
-            })
-            .map_err(storage)?;
             Ok(())
         })
+        .await
     })
+    .await
 }
 
 /// Record the finished value's tail-free base, so binding it trusts it.
-pub(crate) fn finish_upload(conn: &Connection, value: &LargeValueRef) -> Result<(), Error> {
-    record_base(conn, value)
+pub(crate) async fn finish_upload<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+) -> Result<(), Error> {
+    record_base(conn, value).await
 }
 
 /// Drop `id`'s lease. Its nodes are queued for reclamation, which keeps
 /// whatever a committed row now references.
-pub(crate) fn end_upload(conn: &Connection, id: &[u8; 32]) -> Result<(), Error> {
-    conn.execute(
-        "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) \
+pub(crate) async fn end_upload<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    id: &[u8; 32],
+) -> Result<(), Error> {
+    (async {
+        let _ = (async {
+            let _ = conn
+                .execute(
+                    "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) \
          SELECT hash FROM _jazz_lv_upload_node WHERE id = ?1",
-        [id.as_slice()],
-    )
-    .and_then(|_| {
-        conn.execute(
-            "DELETE FROM _jazz_lv_upload_node WHERE id = ?1",
-            [id.as_slice()],
-        )
+                    [id.as_slice()],
+                )
+                .await?;
+            {
+                conn.execute(
+                    "DELETE FROM _jazz_lv_upload_node WHERE id = ?1",
+                    [id.as_slice()],
+                )
+                .await
+            }
+        })
+        .await?;
+        conn.execute("DELETE FROM _jazz_lv_upload WHERE id = ?1", [id.as_slice()])
+            .await
     })
-    .and_then(|_| conn.execute("DELETE FROM _jazz_lv_upload WHERE id = ?1", [id.as_slice()]))
+    .await
     .map_err(storage)?;
     Ok(())
 }
 
 /// End every upload not touched since `before` (ms); returns how many.
-pub(crate) fn expire_uploads(conn: &Connection, before: i64) -> Result<usize, Error> {
-    let ids: Vec<Vec<u8>> = conn
-        .prepare("SELECT id FROM _jazz_lv_upload WHERE touched <= ?1")
-        .and_then(|mut statement| {
+pub(crate) async fn expire_uploads<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    before: i64,
+) -> Result<usize, Error> {
+    let ids: Vec<Vec<u8>> = (async {
+        let mut statement =
+            conn.prepare("SELECT id FROM _jazz_lv_upload WHERE touched <= ?1", false)?;
+        {
             statement
-                .query_map([before], |row| row.get(0))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(storage)?;
+                .query_map([before], |row| row.get(0))
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
     for id in &ids {
         let id: [u8; 32] = id
             .as_slice()
             .try_into()
             .map_err(|_| Error::new(ErrorCode::Storage, "large value: malformed upload id"))?;
-        end_upload(conn, &id)?;
+        end_upload(conn, &id).await?;
     }
     Ok(ids.len())
 }
 
 /// One stored node's encoded bytes (empty once they moved to the chunk
 /// store).
-pub(crate) fn node(conn: &Connection, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
-    conn.prepare_cached("SELECT bytes FROM _jazz_lv_node WHERE hash = ?1")
-        .and_then(|mut statement| {
+pub(crate) async fn node<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &[u8; 32],
+) -> Result<Option<Vec<u8>>, Error> {
+    (async {
+        let mut statement =
+            conn.prepare("SELECT bytes FROM _jazz_lv_node WHERE hash = ?1", true)?;
+        {
             statement
                 .query_row([hash.as_slice()], |r| r.get(0))
+                .await
                 .optional()
-        })
-        .map_err(storage)
+        }
+    })
+    .await
+    .map_err(storage)
 }
 
 fn request_of(node_ref: &lv::NodeRef) -> ChunkRequest {
@@ -1537,24 +2018,47 @@ fn authenticate(request: &ChunkRequest, bytes: &[u8]) -> Result<ChunkNode, Error
 /// there; `None` if this store does not hold the node. A node the chunk
 /// store answers only asynchronously is demand for the next fetch, and
 /// fails the caller as missing.
-pub(crate) fn stored_bytes(
-    conn: &Connection,
+async fn stored_bytes<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     request: &ChunkRequest,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let Some(bytes) = node(conn, &request.object_hash)? else {
-        return Ok(None);
+    match held_bytes(conn, chunks, request).await? {
+        Held::Bytes(bytes) => Ok(Some(bytes)),
+        Held::Absent => Ok(None),
+        Held::Damaged(error) => Err(error),
+    }
+}
+
+/// What [`held_bytes`] finds of a node.
+enum Held {
+    Bytes(Vec<u8>),
+    Absent,
+    /// See [`Local::Damaged`].
+    Damaged(Error),
+}
+
+/// [`stored_bytes`], with a node whose bytes are lost or do not match
+/// their hash told apart from a failure to read them.
+async fn held_bytes<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    chunks: &Chunks,
+    request: &ChunkRequest,
+) -> Result<Held, Error> {
+    let Some(bytes) = node(conn, &request.object_hash).await? else {
+        return Ok(Held::Absent);
     };
     if !bytes.is_empty() {
-        return Ok(Some(bytes));
+        return Ok(Held::Bytes(bytes));
     }
-    match chunks.get(request)? {
-        Local::Found(bytes) => Ok(Some(bytes.to_vec())),
-        Local::Absent => Ok(None),
+    match chunks.get(request).await? {
+        Local::Found(bytes) => Ok(Held::Bytes(bytes.to_vec())),
+        Local::Absent => Ok(Held::Absent),
         Local::Fetching => {
             chunks.want(request);
             Err(missing())
         }
+        Local::Damaged(error) => Ok(Held::Damaged(error)),
     }
 }
 
@@ -1563,13 +2067,13 @@ pub(crate) fn stored_bytes(
 /// source), which the upstream counts as the writer's (SPEC 19.4). A
 /// node held by the upstream for others proves nothing, so nothing else
 /// is skipped. `Err` lists the nodes this replica must fetch first.
-pub(crate) fn to_push(
-    conn: &Connection,
+pub(crate) async fn to_push<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     value: &LargeValueRef,
     named: &BTreeSet<[u8; 32]>,
 ) -> Result<Result<Vec<(ChunkRequest, Vec<u8>)>, Vec<ChunkRequest>>, Error> {
-    let covered = named_nodes(conn, named)?;
+    let covered = named_nodes(conn, named).await?;
     let mut out = Vec::new();
     let mut absent = Vec::new();
     let mut stack = vec![request_of(&value.root)];
@@ -1578,7 +2082,7 @@ pub(crate) fn to_push(
         if covered.contains(&request.object_hash) || !seen.insert(request.object_hash) {
             continue;
         }
-        let bytes = match stored_bytes(conn, chunks, &request) {
+        let bytes = match stored_bytes(conn, chunks, &request).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 absent.push(request);
@@ -1608,13 +2112,17 @@ pub(crate) fn to_push(
 
 /// The upstream accepted (or finally refused) the commit these nodes were
 /// pushed for.
-pub(crate) fn mark_pushed(conn: &Connection, hashes: &[lv::ContentHash]) -> Result<(), Error> {
+pub(crate) async fn mark_pushed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hashes: &[lv::ContentHash],
+) -> Result<(), Error> {
     let mut statement = conn
-        .prepare_cached("DELETE FROM _jazz_lv_unpushed WHERE hash = ?1")
+        .prepare("DELETE FROM _jazz_lv_unpushed WHERE hash = ?1", true)
         .map_err(storage)?;
     for hash in hashes {
         statement
             .execute([hash.as_bytes().as_slice()])
+            .await
             .map_err(storage)?;
     }
     Ok(())
@@ -1622,8 +2130,8 @@ pub(crate) fn mark_pushed(conn: &Connection, hashes: &[lv::ContentHash]) -> Resu
 
 /// Store a node fetched from upstream, after authenticating it against the
 /// hash this replica asked for.
-pub(crate) fn install_fetched(
-    conn: &Connection,
+pub(crate) async fn install_fetched<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     request: &ChunkRequest,
     bytes: Vec<u8>,
@@ -1640,30 +2148,37 @@ pub(crate) fn install_fetched(
             encoded: bytes,
         },
     )
+    .await
 }
 
 /// Store a node a session (`author`) pushed ahead of its commit, held by
 /// the session's receipt until `expires`.
-pub(crate) fn receive_pushed(
-    conn: &Connection,
+pub(crate) async fn receive_pushed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     request: &ChunkRequest,
     bytes: Vec<u8>,
     expires: i64,
     author: &[u8],
 ) -> Result<(), Error> {
-    install_fetched(conn, chunks, request, bytes)?;
-    conn.prepare_cached(
-        "INSERT INTO _jazz_lv_receipt (hash, author, expires) VALUES (?1, ?2, ?3) \
+    install_fetched(conn, chunks, request, bytes).await?;
+    (async {
+        let mut statement = conn.prepare(
+            "INSERT INTO _jazz_lv_receipt (hash, author, expires) VALUES (?1, ?2, ?3) \
          ON CONFLICT (hash, author) DO UPDATE SET expires = MAX(expires, excluded.expires)",
-    )
-    .and_then(|mut statement| {
-        statement.execute(rusqlite::params![
-            request.object_hash.as_slice(),
-            author,
-            expires
-        ])
+            true,
+        )?;
+        {
+            statement
+                .execute(crate::storage::params![
+                    request.object_hash.as_slice(),
+                    author,
+                    expires
+                ])
+                .await
+        }
     })
+    .await
     .map_err(storage)?;
     Ok(())
 }
@@ -1672,21 +2187,27 @@ pub(crate) fn receive_pushed(
 /// commit now references: the cell holds the tree from here on. Walks only
 /// nodes that still hold its receipt, so an append settles just the nodes
 /// it pushed.
-pub(crate) fn settle_receipts(
-    conn: &Connection,
+pub(crate) async fn settle_receipts<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     root: &lv::ContentHash,
     author: &[u8],
 ) -> Result<(), Error> {
-    conn.prepare_cached(
-        "WITH RECURSIVE pushed (hash) AS ( \
+    (async {
+        let mut statement = conn.prepare(
+            "WITH RECURSIVE pushed (hash) AS ( \
            SELECT hash FROM _jazz_lv_receipt WHERE hash = ?1 AND author = ?2 \
            UNION SELECT e.child FROM _jazz_lv_edge e JOIN pushed p ON e.parent = p.hash \
            WHERE EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE hash = e.child AND author = ?2)) \
          DELETE FROM _jazz_lv_receipt WHERE author = ?2 AND hash IN (SELECT hash FROM pushed)",
-    )
-    .and_then(|mut statement| {
-        statement.execute(rusqlite::params![root.as_bytes().as_slice(), author])
+            true,
+        )?;
+        {
+            statement
+                .execute(crate::storage::params![root.as_bytes().as_slice(), author])
+                .await
+        }
     })
+    .await
     .map_err(storage)?;
     Ok(())
 }
@@ -1694,53 +2215,67 @@ pub(crate) fn settle_receipts(
 /// Drop receipts that expired by `now`; their nodes are reclaimed unless a
 /// commit referenced them meanwhile. Servers run this every tick: a cached
 /// probe, and the writes only once a receipt expired.
-pub(crate) fn expire_receipts(conn: &Connection, now: i64) -> Result<(), Error> {
+pub(crate) async fn expire_receipts<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    now: i64,
+) -> Result<(), Error> {
     let expired: bool = conn
         .cached_row(
             "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE expires <= ?1)",
             [now],
             |r| r.get(0),
         )
+        .await
         .map_err(storage)?;
     if !expired {
         return Ok(());
     }
-    conn.prepare_cached(
-        "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) \
+    (async {
+        let mut statement = conn.prepare(
+            "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) \
          SELECT hash FROM _jazz_lv_receipt WHERE expires <= ?1",
-    )
-    .and_then(|mut statement| statement.execute([now]))
-    .and_then(|_| conn.prepare_cached("DELETE FROM _jazz_lv_receipt WHERE expires <= ?1"))
-    .and_then(|mut statement| statement.execute([now]))
+            true,
+        )?;
+        statement.execute([now]).await?;
+        let mut statement =
+            conn.prepare("DELETE FROM _jazz_lv_receipt WHERE expires <= ?1", true)?;
+        statement.execute([now]).await
+    })
+    .await
     .map_err(storage)?;
     Ok(())
 }
 
-struct Stored<'a> {
-    conn: &'a Connection,
+struct Stored<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    conn: &'a Storage<Driver>,
     chunks: &'a Chunks,
     /// A node is only in the chunk store, which answers asynchronously.
     fetching: std::cell::Cell<bool>,
 }
 
-impl lv::chunks::ChunkProvider for Stored<'_> {
+impl<Driver: SqlConnection + Send> lv::chunks::ChunkProvider for Stored<'_, Driver> {
     fn get(
         &self,
         request: ChunkRequest,
     ) -> lv::chunks::ChunkFuture<'_, Result<Bytes, lv::chunks::ChunkError>> {
-        let found = match stored_bytes(self.conn, self.chunks, &request) {
-            Ok(Some(bytes)) => {
-                lv::record_finalize_validation_bytes(bytes.len());
-                Ok(Bytes::from(bytes))
+        Box::pin(async move {
+            match stored_bytes(self.conn, self.chunks, &request).await {
+                Ok(Some(bytes)) => {
+                    lv::record_finalize_validation_bytes(bytes.len());
+                    Ok(Bytes::from(bytes))
+                }
+                Ok(None) => Err(lv::chunks::ChunkError::Unavailable),
+                Err(error) if is_missing(&error) => {
+                    self.fetching.set(true);
+                    Err(lv::chunks::ChunkError::Unavailable)
+                }
+                Err(error) => Err(lv::chunks::ChunkError::Backend(error.to_string())),
             }
-            Ok(None) => Err(lv::chunks::ChunkError::Unavailable),
-            Err(error) if is_missing(&error) => {
-                self.fetching.set(true);
-                Err(lv::chunks::ChunkError::Unavailable)
-            }
-            Err(error) => Err(lv::chunks::ChunkError::Backend(error.to_string())),
-        };
-        Box::pin(std::future::ready(found))
+        })
     }
 }
 
@@ -1748,22 +2283,25 @@ impl lv::chunks::ChunkProvider for Stored<'_> {
 /// (structure, metrics, logical hash and content), and its edit tail must
 /// replay against it. A root validated once is trusted afterwards, so an
 /// append re-checks only its tail.
-pub(crate) fn admit(
-    conn: &Connection,
+pub(crate) async fn admit<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     value: &LargeValueRef,
 ) -> Result<(), Error> {
     let rejected = |what: String| Error::new(ErrorCode::WriteRejected, what);
     let base = lv::tail_base_descriptor(value).map_err(|e| rejected(e.to_string()))?;
     let encoded = lv::encode_large_value_ref(&base).map_err(corrupt)?;
-    let known: Option<Option<Vec<u8>>> = conn
-        .prepare_cached("SELECT base FROM _jazz_lv_root WHERE root = ?1")
-        .and_then(|mut statement| {
+    let known: Option<Option<Vec<u8>>> = (async {
+        let mut statement = conn.prepare("SELECT base FROM _jazz_lv_root WHERE root = ?1", true)?;
+        {
             statement
                 .query_row([value.root.object_hash.as_bytes().as_slice()], |r| r.get(0))
+                .await
                 .optional()
-        })
-        .map_err(storage)?;
+        }
+    })
+    .await
+    .map_err(storage)?;
     match known.flatten() {
         Some(known) if known == encoded => {}
         Some(_) => {
@@ -1777,21 +2315,29 @@ pub(crate) fn admit(
                 chunks,
                 fetching: std::cell::Cell::new(false),
             };
-            let visited =
-                crate::options::block_on(lv::visit_reachable_chunks(&base, &stored, |_| {}));
+            let visited = lv::visit_reachable_chunks(&base, &stored, |_| {}).await;
             if stored.fetching.get() {
                 return Err(missing());
             }
             visited.map_err(|e| rejected(format!("large value: {e}")))?;
             let mut validator =
                 lv::LogicalValueValidator::new(&base).map_err(|e| rejected(e.to_string()))?;
-            let mut offset = 0;
+            // A bytes value has no content rule beyond its tree, which the
+            // walk above proved node by node (object hash, logical hash,
+            // metrics); reading it back again would feed nothing.
+            let mut offset = if validator.reads_bytes() {
+                0
+            } else {
+                base.byte_length
+            };
             while offset < base.byte_length {
                 let end = (offset + WINDOW).min(base.byte_length);
-                let window = chunks.run_reading(
-                    |inputs| lv::byte_range_attempt(&base, offset..end, inputs),
-                    lv::record_finalize_validation_bytes,
-                )?;
+                let window = chunks
+                    .run_reading(
+                        |inputs| lv::byte_range_attempt(&base, offset..end, inputs),
+                        lv::record_finalize_validation_bytes,
+                    )
+                    .await?;
                 validator
                     .push(&window)
                     .map_err(|e| rejected(e.to_string()))?;
@@ -1800,25 +2346,36 @@ pub(crate) fn admit(
             validator
                 .finish(&base)
                 .map_err(|e| rejected(e.to_string()))?;
-            record_base(conn, &base)?;
+            record_base(conn, &base).await?;
         }
     }
     if !value.edit_tail.is_empty() {
-        chunks.run_reading(
-            |inputs| lv::validate_edit_tail_attempt(value, inputs),
-            lv::record_finalize_validation_bytes,
-        )?;
+        // A tail extending one already replayed here replays only its
+        // further edits: an editor's write adds one edit to the value it
+        // read, which this store admitted or derived.
+        let from = chunks.validated_prefix(value);
+        chunks
+            .run_reading(
+                |inputs| lv::validate_edit_tail_from_attempt(value, from, inputs),
+                lv::record_finalize_validation_bytes,
+            )
+            .await?;
+        chunks.note_validated_tail(value);
     }
     Ok(())
 }
 
 /// Whether the root `value` names is stored here.
-pub(crate) fn root_is_local(conn: &Connection, value: &LargeValueRef) -> Result<bool, Error> {
+pub(crate) async fn root_is_local<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+) -> Result<bool, Error> {
     conn.cached_row(
         "SELECT EXISTS (SELECT 1 FROM _jazz_lv_node WHERE hash = ?1)",
         [value.root.object_hash.as_bytes().as_slice()],
         |r| r.get(0),
     )
+    .await
     .map_err(storage)
 }
 
@@ -1843,8 +2400,8 @@ pub(crate) struct Possession {
 /// readable version's tree, or pushed under the session's receipt with
 /// its children covered in turn. A node held here for anyone else proves
 /// nothing, so naming a hash never reads another row's content.
-pub(crate) fn possessed(
-    conn: &Connection,
+pub(crate) async fn possessed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     value: &LargeValueRef,
     possession: &Possession,
@@ -1863,7 +2420,7 @@ pub(crate) fn possessed(
         }
         let named = match &mut named {
             Some(named) => named,
-            None => named.insert(named_nodes(conn, &possession.roots)?),
+            None => named.insert(named_nodes(conn, &possession.roots).await?),
         };
         if named.contains(&hash) {
             continue;
@@ -1871,15 +2428,16 @@ pub(crate) fn possessed(
         let receipt: bool = conn
             .cached_row(
                 "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE hash = ?1 AND author = ?2)",
-                rusqlite::params![hash.as_slice(), possession.author],
+                crate::storage::params![hash.as_slice(), possession.author],
                 |r| r.get(0),
             )
+            .await
             .map_err(storage)?;
         if !receipt {
             return Ok(false);
         }
         let request = ChunkRequest { object_hash: hash };
-        let Some(bytes) = stored_bytes(conn, chunks, &request)? else {
+        let Some(bytes) = stored_bytes(conn, chunks, &request).await? else {
             return Ok(false);
         };
         if let ChunkNode::Branch { children, .. } =
@@ -1903,20 +2461,30 @@ pub(crate) struct Via {
 
 /// Record that `root` arrived in `via`, the version later pulls of its
 /// nodes cite.
-pub(crate) fn record_via(conn: &Connection, root: &[u8; 32], via: &Via) -> Result<(), Error> {
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO _jazz_lv_via (root, tbl, id, key, t) \
+pub(crate) async fn record_via<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    root: &[u8; 32],
+    via: &Via,
+) -> Result<(), Error> {
+    (async {
+        let mut statement = conn.prepare(
+            "INSERT OR REPLACE INTO _jazz_lv_via (root, tbl, id, key, t) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
-    )
-    .and_then(|mut statement| {
-        statement.execute(rusqlite::params![
-            root.as_slice(),
-            via.table,
-            via.id.as_slice(),
-            via.key,
-            via.at.t()
-        ])
+            true,
+        )?;
+        {
+            statement
+                .execute(crate::storage::params![
+                    root.as_slice(),
+                    via.table,
+                    via.id.as_slice(),
+                    via.key,
+                    via.at.t()
+                ])
+                .await
+        }
     })
+    .await
     .map_err(storage)?;
     Ok(())
 }
@@ -1928,12 +2496,18 @@ const UPWARD_WALK: usize = 4096;
 /// The received root `hash` hangs under, with the version that names it:
 /// walks up the stored edges (a replica learns a node's hash only from a
 /// stored parent or a descriptor).
-pub(crate) fn via_of(conn: &Connection, hash: &[u8; 32]) -> Result<Option<([u8; 32], Via)>, Error> {
+pub(crate) async fn via_of<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &[u8; 32],
+) -> Result<Option<([u8; 32], Via)>, Error> {
     let mut via = conn
-        .prepare_cached("SELECT tbl, id, key, t FROM _jazz_lv_via WHERE root = ?1")
+        .prepare(
+            "SELECT tbl, id, key, t FROM _jazz_lv_via WHERE root = ?1",
+            true,
+        )
         .map_err(storage)?;
     let mut parents = conn
-        .prepare_cached("SELECT parent FROM _jazz_lv_edge WHERE child = ?1")
+        .prepare("SELECT parent FROM _jazz_lv_edge WHERE child = ?1", true)
         .map_err(storage)?;
     let mut stack = vec![*hash];
     let mut seen = BTreeSet::new();
@@ -1950,6 +2524,7 @@ pub(crate) fn via_of(conn: &Connection, hash: &[u8; 32]) -> Result<Option<([u8; 
                     r.get::<_, i64>(3)?,
                 ))
             })
+            .await
             .optional()
             .map_err(storage)?;
         if let Some((table, id, key, t)) = found
@@ -1965,10 +2540,12 @@ pub(crate) fn via_of(conn: &Connection, hash: &[u8; 32]) -> Result<Option<([u8; 
                 },
             )));
         }
-        let found: Vec<Vec<u8>> = parents
-            .query_map([hash.as_slice()], |r| r.get(0))
-            .and_then(|rows| rows.collect())
-            .map_err(storage)?;
+        let found: Vec<Vec<u8>> = (async {
+            let rows = parents.query_map([hash.as_slice()], |r| r.get(0)).await?;
+            rows.collect().await
+        })
+        .await
+        .map_err(storage)?;
         stack.extend(
             found
                 .iter()
@@ -1981,8 +2558,8 @@ pub(crate) fn via_of(conn: &Connection, hash: &[u8; 32]) -> Result<Option<([u8; 
 /// Whether `hash` is a node of `root`'s tree: walked up the stored edges,
 /// or down from the root once the walk up spreads too far (a node many
 /// trees share). `down` caches the walk down.
-fn under(
-    conn: &Connection,
+async fn under<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     root: &[u8; 32],
     hash: &[u8; 32],
     down: &mut Option<std::collections::HashSet<[u8; 32]>>,
@@ -1991,7 +2568,7 @@ fn under(
         return Ok(down.contains(hash));
     }
     let mut parents = conn
-        .prepare_cached("SELECT parent FROM _jazz_lv_edge WHERE child = ?1")
+        .prepare("SELECT parent FROM _jazz_lv_edge WHERE child = ?1", true)
         .map_err(storage)?;
     let mut stack = vec![*hash];
     let mut seen = BTreeSet::new();
@@ -2003,15 +2580,17 @@ fn under(
             continue;
         }
         if seen.len() > UPWARD_WALK {
-            let nodes = named_nodes(conn, &BTreeSet::from([*root]))?;
+            let nodes = named_nodes(conn, &BTreeSet::from([*root])).await?;
             let found = nodes.contains(&hash);
             *down = Some(nodes);
             return Ok(found);
         }
-        let found: Vec<Vec<u8>> = parents
-            .query_map([hash.as_slice()], |r| r.get(0))
-            .and_then(|rows| rows.collect())
-            .map_err(storage)?;
+        let found: Vec<Vec<u8>> = (async {
+            let rows = parents.query_map([hash.as_slice()], |r| r.get(0)).await?;
+            rows.collect().await
+        })
+        .await
+        .map_err(storage)?;
         stack.extend(
             found
                 .iter()
@@ -2022,13 +2601,16 @@ fn under(
 }
 
 /// What a pull is answered with: the nodes found, the wanted nodes not
-/// under the cited tree, the wanted nodes under it this store lacks, and
-/// the wanted nodes left for a later answer once `budget` ran out.
+/// under the cited tree, the wanted nodes under it this store lacks, the
+/// wanted nodes left for a later answer once `budget` ran out, and the
+/// nodes it would send whose bytes this store has lost or holds damaged
+/// (see [`Local::Damaged`]), with why.
 pub(crate) type Pulled = (
     Vec<([u8; 32], Vec<u8>)>,
     Vec<[u8; 32]>,
     Vec<[u8; 32]>,
     Vec<[u8; 32]>,
+    Vec<([u8; 32], Error)>,
 );
 
 /// Answer a pull of `root`'s tree (a version the reader may read): the
@@ -2038,9 +2620,10 @@ pub(crate) type Pulled = (
 /// in this answer) are not sent again; at least one wanted node is
 /// answered whatever the budget, so a pull always progresses. A node the
 /// chunk store answers only asynchronously fails the pull as missing; it
-/// is answered again once fetched.
-pub(crate) fn pulled(
-    conn: &Connection,
+/// is answered again once fetched. A node whose bytes are lost or damaged
+/// is not sent, and neither is what lies beneath it.
+pub(crate) async fn pulled<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     chunks: &Chunks,
     root: &[u8; 32],
     wanted: &[[u8; 32]],
@@ -2050,6 +2633,7 @@ pub(crate) fn pulled(
 ) -> Result<Pulled, Error> {
     let wanted_set: BTreeSet<[u8; 32]> = wanted.iter().copied().collect();
     let mut out = Vec::new();
+    let mut damaged = Vec::new();
     let mut size = 0;
     if let Some(span) = span.filter(|span| !span.is_empty()) {
         // Walk down through the bytes the read needs, sending what lies
@@ -2059,23 +2643,36 @@ pub(crate) fn pulled(
             if size >= budget {
                 break;
             }
-            let Some(raw) = node(conn, &hash)? else {
+            let Some(raw) = node(conn, &hash).await? else {
                 continue;
             };
             let bytes = if send {
-                let Some(bytes) = stored_bytes(conn, chunks, &ChunkRequest { object_hash: hash })?
-                else {
-                    continue;
-                };
-                bytes
+                match held_bytes(conn, chunks, &ChunkRequest { object_hash: hash }).await? {
+                    Held::Bytes(bytes) => bytes,
+                    Held::Absent => continue,
+                    Held::Damaged(error) => {
+                        damaged.push((hash, error));
+                        continue;
+                    }
+                }
             } else {
                 raw
             };
             // An offloaded leaf's bytes are elsewhere: it has no children.
-            if !bytes.is_empty()
-                && let ChunkNode::Branch { children, .. } =
-                    lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
-            {
+            let node = if bytes.is_empty() {
+                None
+            } else {
+                match lv::decode_node_untyped_verified(&bytes) {
+                    Ok(node) => Some(node),
+                    Err(error) => {
+                        if send {
+                            damaged.push((hash, corrupt(error)));
+                        }
+                        continue;
+                    }
+                }
+            };
+            if let Some(ChunkNode::Branch { children, .. }) = node {
                 let mut at = offset;
                 let mut next = Vec::new();
                 for child in children {
@@ -2106,51 +2703,61 @@ pub(crate) fn pulled(
             rest.push(*hash);
             continue;
         }
-        if !under(conn, root, hash, &mut down)? {
+        if !under(conn, root, hash, &mut down).await? {
             foreign.push(*hash);
             continue;
         }
-        match stored_bytes(conn, chunks, &ChunkRequest { object_hash: *hash })? {
-            Some(bytes) => {
+        if damaged.iter().any(|(node, _)| node == hash) {
+            continue;
+        }
+        match held_bytes(conn, chunks, &ChunkRequest { object_hash: *hash }).await? {
+            Held::Bytes(bytes) => {
                 sent.insert(*hash);
                 size += bytes.len();
                 out.push((*hash, bytes));
             }
-            None => absent.push(*hash),
+            Held::Absent => absent.push(*hash),
+            Held::Damaged(error) => damaged.push((*hash, error)),
         }
     }
-    Ok((out, foreign, absent, rest))
+    Ok((out, foreign, absent, rest, damaged))
 }
 
 /// Whether a parent this store holds names `hash`: a node a range pull
 /// sent beneath one this replica asked for.
-pub(crate) fn has_parent(conn: &Connection, hash: &[u8; 32]) -> Result<bool, Error> {
+pub(crate) async fn has_parent<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &[u8; 32],
+) -> Result<bool, Error> {
     conn.cached_row(
         "SELECT EXISTS (SELECT 1 FROM _jazz_lv_edge WHERE child = ?1)",
         [hash.as_slice()],
         |r| r.get(0),
     )
+    .await
     .map_err(storage)
 }
 
 /// Every node under `roots` this store knows of, through its edges.
-fn named_nodes(
-    conn: &Connection,
+async fn named_nodes<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     roots: &BTreeSet<[u8; 32]>,
 ) -> Result<std::collections::HashSet<[u8; 32]>, Error> {
     let mut out = std::collections::HashSet::new();
     let mut stack: Vec<[u8; 32]> = roots.iter().copied().collect();
     let mut children = conn
-        .prepare_cached("SELECT child FROM _jazz_lv_edge WHERE parent = ?1")
+        .prepare("SELECT child FROM _jazz_lv_edge WHERE parent = ?1", true)
         .map_err(storage)?;
     while let Some(hash) = stack.pop() {
         if !out.insert(hash) {
             continue;
         }
-        let found: Vec<Vec<u8>> = children
-            .query_map([hash.as_slice()], |r| r.get(0))
-            .and_then(|rows| rows.collect())
-            .map_err(storage)?;
+        let found: Vec<Vec<u8>> = (async {
+            let rows = children.query_map([hash.as_slice()], |r| r.get(0)).await?;
+            rows.collect().await
+        })
+        .await
+        .map_err(storage)?;
         for child in found {
             if let Ok(child) = <[u8; 32]>::try_from(child.as_slice()) {
                 stack.push(child);
@@ -2161,10 +2768,29 @@ fn named_nodes(
 }
 
 /// Whether nodes wait in the reclaim queue.
-pub(crate) fn reclaim_queued(conn: &Connection) -> Result<bool, Error> {
+pub(crate) async fn reclaim_queued<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
     conn.cached_row("SELECT EXISTS (SELECT 1 FROM _jazz_lv_reclaim)", [], |r| {
         r.get(0)
     })
+    .await
+    .map_err(storage)
+}
+
+/// Whether a [`reclaim`] pass has anything to do: an epoch no cell names
+/// yet (it frees its root), or a root queued for reclaiming. One statement,
+/// outside any transaction, where the pass itself opens one and runs
+/// several: on a Durable Object every statement and transaction crosses
+/// into the host.
+pub(crate) async fn reclaim_pending(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_reclaim) \
+         OR EXISTS (SELECT 1 FROM _jazz_lv_epoch WHERE refs <= 0)",
+        [],
+        |r| r.get(0),
+    )
+    .await
     .map_err(storage)
 }
 
@@ -2172,23 +2798,35 @@ pub(crate) fn reclaim_queued(conn: &Connection) -> Result<bool, Error> {
 /// epoch references it and no parent branch holds it; deleting a branch
 /// releases its children, which are reclaimed in turn. Returns the number
 /// of nodes deleted.
-pub(crate) fn reclaim(conn: &Connection, chunks: &Chunks, budget: usize) -> Result<usize, Error> {
+pub(crate) async fn reclaim<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    chunks: &Chunks,
+    budget: usize,
+) -> Result<usize, Error> {
     // An epoch interned for a write that then stored another cell is named
     // by none: free it, releasing its root.
-    conn.prepare_cached("DELETE FROM _jazz_lv_epoch WHERE refs <= 0")
-        .and_then(|mut statement| statement.execute([]))
-        .map_err(storage)?;
+    (async {
+        let mut statement = conn.prepare("DELETE FROM _jazz_lv_epoch WHERE refs <= 0", true)?;
+        statement.execute([]).await
+    })
+    .await
+    .map_err(storage)?;
     let mut deleted = 0;
-    let mut queue: Vec<Vec<u8>> = conn
-        .prepare_cached("SELECT root FROM _jazz_lv_reclaim LIMIT ?1")
-        .and_then(|mut statement| {
+    let mut queue: Vec<Vec<u8>> = (async {
+        let mut statement = conn.prepare("SELECT root FROM _jazz_lv_reclaim LIMIT ?1", true)?;
+        {
             statement
-                .query_map([budget as i64], |r| r.get(0))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(storage)?;
+                .query_map([budget as i64], |r| r.get(0))
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
     for root in &queue {
         conn.execute("DELETE FROM _jazz_lv_reclaim WHERE root = ?1", [root])
+            .await
             .map_err(storage)?;
     }
     while let Some(hash) = queue.pop() {
@@ -2198,6 +2836,7 @@ pub(crate) fn reclaim(conn: &Connection, chunks: &Chunks, budget: usize) -> Resu
                 "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) VALUES (?1)",
                 [&hash],
             )
+            .await
             .map_err(storage)?;
             continue;
         }
@@ -2211,6 +2850,7 @@ pub(crate) fn reclaim(conn: &Connection, chunks: &Chunks, budget: usize) -> Resu
                 [&hash],
                 |r| r.get(0),
             )
+            .await
             .map_err(storage)?;
         if referenced {
             continue;
@@ -2219,14 +2859,21 @@ pub(crate) fn reclaim(conn: &Connection, chunks: &Chunks, budget: usize) -> Resu
             .as_slice()
             .try_into()
             .map_err(|_| corrupt(lv::Error::MalformedNode))?;
-        let bytes = node(conn, &key)?;
-        conn.execute("DELETE FROM _jazz_lv_root WHERE root = ?1", [&hash])
-            .and_then(|_| conn.execute("DELETE FROM _jazz_lv_via WHERE root = ?1", [&hash]))
-            .map_err(storage)?;
+        let bytes = node(conn, &key).await?;
+        (async {
+            let _ = conn
+                .execute("DELETE FROM _jazz_lv_root WHERE root = ?1", [&hash])
+                .await?;
+            conn.execute("DELETE FROM _jazz_lv_via WHERE root = ?1", [&hash])
+                .await
+        })
+        .await
+        .map_err(storage)?;
         let Some(bytes) = bytes else {
             continue;
         };
         conn.execute("DELETE FROM _jazz_lv_node WHERE hash = ?1", [&hash])
+            .await
             .map_err(storage)?;
         chunks.forget(&key);
         deleted += 1;
@@ -2240,15 +2887,18 @@ pub(crate) fn reclaim(conn: &Connection, chunks: &Chunks, budget: usize) -> Resu
                     [&hash],
                     |r| r.get(0),
                 )
+                .await
                 .map_err(storage)?;
             if bytes.is_empty() || put {
                 conn.execute(
                     "INSERT OR REPLACE INTO _jazz_lv_offload_delete (hash) VALUES (?1)",
                     [&hash],
                 )
+                .await
                 .map_err(storage)?;
             }
             conn.execute("DELETE FROM _jazz_lv_offload WHERE hash = ?1", [&hash])
+                .await
                 .map_err(storage)?;
             if bytes.is_empty() {
                 // Only leaves are offloaded: no children to release.
@@ -2259,6 +2909,7 @@ pub(crate) fn reclaim(conn: &Connection, chunks: &Chunks, budget: usize) -> Resu
             lv::decode_node_untyped_authenticated(lv::ContentHash(key), &bytes).map_err(corrupt)?;
         if let ChunkNode::Branch { children, .. } = node {
             conn.execute("DELETE FROM _jazz_lv_edge WHERE parent = ?1", [&hash])
+                .await
                 .map_err(storage)?;
             for child in children {
                 queue.push(child.node_ref.object_hash.as_bytes().to_vec());
@@ -2284,11 +2935,60 @@ mod tests {
             .collect()
     }
 
-    fn chunks() -> (Connection, Arc<Chunks>) {
-        let conn = Connection::open_in_memory().unwrap();
-        let chunks = Chunks::install(None, None, false).unwrap();
-        conn.execute_batch(DDL).unwrap();
+    fn chunks() -> (crate::storage::Storage, Arc<Chunks>) {
+        let conn = Storage::open_in_memory().unwrap();
+        let chunks = Chunks::new(None, None, false);
+        crate::options::block_on(conn.execute_batch(DDL)).unwrap();
         (conn, chunks)
+    }
+
+    /// Unit test, not black box: on an authority every stored large cell
+    /// passes `admit` or is derived from one, so no public path stores a
+    /// tail that was never replayed. The guard that keeps such a cell from
+    /// vouching for its extension is checked here directly.
+    ///
+    /// ```text
+    /// held (tail never replayed) ── one edit ──► next: not noted
+    /// held (tail replayed)       ── one edit ──► next: noted, extensions resume after it
+    /// ```
+    #[test]
+    fn a_derived_tail_is_noted_only_over_a_proven_one() {
+        let (_conn, cache) = chunks();
+        let text = text(7, 4096);
+        let prepared = lv::prepare(LargeValueKind::String, &text).unwrap();
+        let edit = |value: &LargeValueRef, at: u64| {
+            let mut inputs = ChunkInputs::default();
+            for chunk in &prepared.staged_chunks {
+                inputs.install_chunk(
+                    ChunkRequest {
+                        object_hash: chunk.node_ref.object_hash.0,
+                    },
+                    chunk.encoded.clone().into(),
+                );
+            }
+            match lv::replace_tail_attempt(value, at, 0, b"x".to_vec(), &mut inputs).unwrap() {
+                lv::TailOutcome::Updated(next) => next,
+                lv::TailOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+            }
+        };
+        let held = edit(&prepared.value_ref, 10);
+        let next = edit(&held, 20);
+        let extended = edit(&next, 30);
+
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 0, "held was never proven");
+        assert_eq!(cache.validated_prefix(&extended), 0);
+
+        cache.note_validated_tail(&held);
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 2);
+        assert_eq!(cache.validated_prefix(&extended), 2, "resumes after next");
+
+        // An empty tail is a checked tree.
+        let (_conn, fresh) = chunks();
+        let first = edit(&prepared.value_ref, 10);
+        fresh.note_derived_tail(&prepared.value_ref, &first);
+        assert_eq!(fresh.validated_prefix(&first), 1);
     }
 
     /// A reopened store learns its large-capable columns from the
@@ -2307,35 +3007,47 @@ mod tests {
         for column in &mut table.columns[..2] {
             column.ty = ValueType::String;
         }
-        crate::db::execute_script(&conn, &table.ddl()).unwrap();
+        crate::options::block_on(crate::db::execute_script(&conn, &table.ddl())).unwrap();
         let mut late = Table::stored_only(docs.to_owned(), vec![names[3].to_owned()]).columns;
         late[0].ty = ValueType::Bytes;
         for target in [docs.to_owned(), format!("{docs}__h")] {
-            conn.execute_batch(&format!("ALTER TABLE {} ADD COLUMN late;", quote(&target)))
-                .unwrap();
+            crate::options::block_on(
+                conn.execute_batch(&format!("ALTER TABLE {} ADD COLUMN late;", quote(&target))),
+            )
+            .unwrap();
         }
-        crate::db::execute_script(&conn, &triggers(&table, &[&late[0]], Some("late"))).unwrap();
-        let expected: BTreeSet<String> = [names[0], names[1], names[3]].map(str::to_owned).into();
-        assert_eq!(stored_large_columns(&conn, docs).unwrap(), expected);
-
+        crate::options::block_on(crate::db::execute_script(
+            &conn,
+            &triggers(&table, &[&late[0]], Some("late")),
+        ))
+        .unwrap();
         // A table without large-capable columns has no triggers.
         let plain = Table::stored_only("plain".to_owned(), vec!["count".to_owned()]);
-        crate::db::execute_script(&conn, &plain.ddl()).unwrap();
+        crate::options::block_on(crate::db::execute_script(&conn, &plain.ddl())).unwrap();
+        let expected: BTreeSet<String> = [names[0], names[1], names[3]].map(str::to_owned).into();
+        let tables: BTreeSet<String> = [docs.to_owned(), "plain".to_owned()].into();
+        crate::db::take_schema_reads_for_test();
+        let triggers = crate::options::block_on(crate::schema_objects::triggers(&conn)).unwrap();
         assert_eq!(
-            stored_large_columns(&conn, "plain").unwrap(),
-            BTreeSet::new()
+            stored_large_columns(&triggers, &tables).unwrap(),
+            BTreeMap::from([(docs.to_owned(), expected)])
+        );
+        assert_eq!(
+            crate::db::take_schema_reads_for_test().len(),
+            1,
+            "one read of sqlite_master answers every table"
         );
     }
 
-    fn chunked(conn: &Connection, chunks: &Chunks, kind: LargeValueKind, logical: &[u8]) -> Sql {
+    fn chunked(conn: &Storage, chunks: &Chunks, kind: LargeValueKind, logical: &[u8]) -> Sql {
         let prepared = lv::prepare(kind, logical).unwrap();
-        store(conn, chunks, &prepared, false).unwrap();
-        Sql::Integer(intern(conn, chunks, &prepared.value_ref).unwrap())
+        crate::options::block_on(store(conn, chunks, &prepared, false)).unwrap();
+        Sql::Integer(crate::options::block_on(intern(conn, chunks, &prepared.value_ref)).unwrap())
     }
 
     /// Every physical form of a value: inline, chunked, and chunked as a
     /// shorter base plus an appended edit tail.
-    fn forms(conn: &Connection, chunks: &Chunks, kind: LargeValueKind, logical: &[u8]) -> Vec<Sql> {
+    fn forms(conn: &Storage, chunks: &Chunks, kind: LargeValueKind, logical: &[u8]) -> Vec<Sql> {
         let mut forms = vec![inline_cell(kind, logical.to_vec())];
         if !logical.is_empty() {
             forms.push(chunked(conn, chunks, kind, logical));
@@ -2343,13 +3055,15 @@ mod tests {
         if logical.len() > 10 {
             let (base, tail) = logical.split_at(logical.len() - 7);
             let prepared = lv::prepare(kind, base).unwrap();
-            store(conn, chunks, &prepared, false).unwrap();
+            crate::options::block_on(store(conn, chunks, &prepared, false)).unwrap();
             let lv::TailOutcome::Updated(appended) =
                 lv::append_tail(&prepared.value_ref, tail.to_vec()).unwrap()
             else {
                 panic!("a short append fits the tail");
             };
-            forms.push(Sql::Integer(intern(conn, chunks, &appended).unwrap()));
+            forms.push(Sql::Integer(
+                crate::options::block_on(intern(conn, chunks, &appended)).unwrap(),
+            ));
         }
         forms
     }
@@ -2364,7 +3078,11 @@ mod tests {
         for kind in [LargeValueKind::String, LargeValueKind::Bytes] {
             let cells = forms(&conn, &chunks, kind, &big);
             for cell in &cells {
-                assert_eq!(chunks.materialize(cell.as_ref()).unwrap(), big, "{kind:?}");
+                assert_eq!(
+                    crate::options::block_on(chunks.materialize(cell.as_ref())).unwrap(),
+                    big,
+                    "{kind:?}"
+                );
             }
             let [_, built, appended] = cells.as_slice() else {
                 panic!("three forms");
@@ -2380,7 +3098,7 @@ mod tests {
         let (conn, chunks) = chunks();
         let logical = text(20, 200_000);
         let prepared = lv::prepare(LargeValueKind::String, &logical).unwrap();
-        store(&conn, &chunks, &prepared, false).unwrap();
+        crate::options::block_on(store(&conn, &chunks, &prepared, false)).unwrap();
         let append = |value: &LargeValueRef, suffix: &str| match lv::append_tail(
             value,
             suffix.as_bytes().to_vec(),
@@ -2394,29 +3112,43 @@ mod tests {
         let one = append(&base, "a");
         let two = append(&one, "b");
         let epochs = || {
-            conn.query_row("SELECT count(*) FROM _jazz_lv_epoch", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            crate::options::block_on(conn.query_row(
+                "SELECT count(*) FROM _jazz_lv_epoch",
+                [],
+                |r| r.get::<_, i64>(0),
+            ))
             .unwrap()
         };
-        let cell_two = intern(&conn, &chunks, &two).unwrap();
+        let cell_two = crate::options::block_on(intern(&conn, &chunks, &two)).unwrap();
         assert_eq!(cell_two % SPAN, 2);
         // A prefix of an epoch's edits names the same epoch.
-        assert_eq!(intern(&conn, &chunks, &one).unwrap(), cell_two - 1);
-        assert_eq!(intern(&conn, &chunks, &base).unwrap(), cell_two - 2);
+        assert_eq!(
+            crate::options::block_on(intern(&conn, &chunks, &one)).unwrap(),
+            cell_two - 1
+        );
+        assert_eq!(
+            crate::options::block_on(intern(&conn, &chunks, &base)).unwrap(),
+            cell_two - 2
+        );
         // An edit on its newest version extends it.
         let three = append(&two, "c");
-        assert_eq!(intern(&conn, &chunks, &three).unwrap(), cell_two + 1);
+        assert_eq!(
+            crate::options::block_on(intern(&conn, &chunks, &three)).unwrap(),
+            cell_two + 1
+        );
         assert_eq!(epochs(), 1);
         // An edit on an older version forks a new epoch holding the shared
         // prefix; the old epoch keeps its edits.
         let fork = append(&one, "z");
-        let cell_fork = intern(&conn, &chunks, &fork).unwrap();
+        let cell_fork = crate::options::block_on(intern(&conn, &chunks, &fork)).unwrap();
         assert_ne!(cell_fork / SPAN, cell_two / SPAN);
         assert_eq!(cell_fork % SPAN, 2);
         assert_eq!(epochs(), 2);
         for (cell, value) in [(cell_two + 1, &three), (cell_fork, &fork)] {
-            assert_eq!(&chunks.descriptor(cell).unwrap(), value);
+            assert_eq!(
+                &crate::options::block_on(chunks.descriptor(cell)).unwrap(),
+                value
+            );
             let mut expected = logical.clone();
             expected.extend(
                 value
@@ -2425,12 +3157,12 @@ mod tests {
                     .flat_map(|edit| edit.insert_bytes.clone()),
             );
             assert_eq!(
-                chunks.materialize(ValueRef::Integer(cell)).unwrap(),
+                crate::options::block_on(chunks.materialize(ValueRef::Integer(cell))).unwrap(),
                 expected
             );
         }
         // Epochs no cell names are freed by the next reclamation.
-        reclaim(&conn, &chunks, 64).unwrap();
+        crate::options::block_on(reclaim(&conn, &chunks, 64)).unwrap();
         assert_eq!(epochs(), 0);
     }
 
@@ -2441,22 +3173,110 @@ mod tests {
         else {
             unreachable!()
         };
-        let value = chunks.descriptor(cell).unwrap();
+        let value = crate::options::block_on(chunks.descriptor(cell)).unwrap();
         let (_, empty) = self::chunks();
         assert_eq!(
-            empty.value_bytes(&value).unwrap_err().code,
+            crate::options::block_on(empty.value_bytes(&value))
+                .unwrap_err()
+                .code,
             ErrorCode::NotObserved
         );
         assert!(!empty.take_demand().is_empty());
     }
 
+    /// A stored value of `len` bytes and its descriptor.
+    fn stored(conn: &Storage, chunks: &Chunks, seed: u64, len: usize) -> LargeValueRef {
+        let Sql::Integer(cell) = chunked(conn, chunks, LargeValueKind::String, &text(seed, len))
+        else {
+            unreachable!()
+        };
+        crate::options::block_on(chunks.descriptor(cell)).unwrap()
+    }
+
+    fn kept(chunks: &Chunks) -> Vec<LargeValueRef> {
+        let state = chunks.state.lock().unwrap();
+        let held: usize = state.values.iter().map(|(_, bytes)| bytes.len()).sum();
+        assert_eq!(state.values_bytes, held, "values_bytes counts what is kept");
+        state
+            .values
+            .iter()
+            .map(|(value, _)| value.clone())
+            .collect()
+    }
+
+    /// A value read whole is kept and read again without its nodes, until
+    /// its tree is reclaimed: then it is absent again, a fetch demand.
+    #[test]
+    fn an_assembled_value_is_read_again_until_its_tree_is_forgotten() {
+        let (conn, chunks) = chunks();
+        let value = stored(&conn, &chunks, 1, 100_000);
+        let bytes = crate::options::block_on(chunks.value_bytes(&value)).unwrap();
+        assert_eq!(bytes, text(1, 100_000));
+        assert_eq!(kept(&chunks), vec![value.clone()]);
+
+        // Served from the kept bytes: the nodes are gone from memory and
+        // there is no reader to fetch them from.
+        let nodes = std::mem::take(&mut chunks.state.lock().unwrap().nodes);
+        assert_eq!(
+            crate::options::block_on(chunks.value_bytes(&value)).unwrap(),
+            bytes
+        );
+        chunks.state.lock().unwrap().nodes = nodes;
+
+        chunks.forget(&value.root.object_hash.0);
+        assert!(kept(&chunks).is_empty());
+        let error = crate::options::block_on(chunks.value_bytes(&value)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotObserved);
+        assert!(!chunks.take_demand().is_empty());
+    }
+
+    /// At most `VALUES_MAX` values and `VALUES_MAX_BYTES` bytes are kept,
+    /// least recently read first out; a value over the byte bound is not
+    /// kept and evicts nothing.
+    #[test]
+    fn assembled_values_are_bounded_by_count_and_bytes() {
+        let (conn, chunks) = chunks();
+        let read = |value: &LargeValueRef| {
+            crate::options::block_on(chunks.value_bytes(value)).unwrap();
+        };
+        let small: Vec<_> = (0..=VALUES_MAX as u64)
+            .map(|seed| stored(&conn, &chunks, seed, 10_000))
+            .collect();
+        for value in &small[..VALUES_MAX] {
+            read(value);
+        }
+        // Reading the first again makes the second the oldest.
+        read(&small[0]);
+        read(&small[VALUES_MAX]);
+        let held = kept(&chunks);
+        assert_eq!(held.len(), VALUES_MAX);
+        assert!(!held.contains(&small[1]), "the least recently read went");
+        assert!(held.contains(&small[0]) && held.contains(&small[VALUES_MAX]));
+
+        // Three values of 1.5 MiB: the fourth MiB of a third does not fit.
+        let big: Vec<_> = (100..103)
+            .map(|seed| stored(&conn, &chunks, seed, 3 << 19))
+            .collect();
+        for value in &big {
+            read(value);
+        }
+        let held = kept(&chunks);
+        assert_eq!(held, big[1..].to_vec(), "bytes bound the cache");
+        assert_eq!(chunks.state.lock().unwrap().values_bytes, 3 << 20);
+
+        // One over the bound is read, but kept bytes stay as they were.
+        let huge = stored(&conn, &chunks, 200, VALUES_MAX_BYTES + 1);
+        read(&huge);
+        assert_eq!(kept(&chunks), big[1..].to_vec());
+    }
+
     #[test]
     fn unreferenced_trees_are_reclaimed_whole() {
         let (conn, chunks) = chunks();
-        conn.execute_batch(
+        crate::options::block_on(conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, body);
              CREATE TABLE t__h (id INTEGER, body);",
-        )
+        ))
         .unwrap();
         let table = Table {
             name: "t".to_owned(),
@@ -2470,6 +3290,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
@@ -2481,32 +3302,37 @@ mod tests {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
+            counting: None,
         };
-        conn.execute_batch(&triggers(&table, &[&column], None))
-            .unwrap();
-        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
+        let count = |sql: &str| {
+            crate::options::block_on(conn.query_row(sql, [], |r| r.get::<_, i64>(0))).unwrap()
+        };
         let one = chunked(&conn, &chunks, LargeValueKind::String, &text(4, 400_000));
         let two = chunked(&conn, &chunks, LargeValueKind::String, &text(5, 400_000));
         let nodes = count("SELECT count(*) FROM _jazz_lv_node");
         assert!(nodes > 8);
-        conn.execute("INSERT INTO t (id, body) VALUES (1, ?1)", [&one])
+        crate::options::block_on(conn.execute("INSERT INTO t (id, body) VALUES (1, ?1)", [&one]))
             .unwrap();
-        conn.execute("INSERT INTO t__h (id, body) VALUES (1, ?1)", [&one])
-            .unwrap();
-        conn.execute("INSERT INTO t (id, body) VALUES (2, ?1)", [&two])
+        crate::options::block_on(
+            conn.execute("INSERT INTO t__h (id, body) VALUES (1, ?1)", [&one]),
+        )
+        .unwrap();
+        crate::options::block_on(conn.execute("INSERT INTO t (id, body) VALUES (2, ?1)", [&two]))
             .unwrap();
         // The tree of `two` is referenced once; `one` twice.
-        conn.execute("UPDATE t SET body = 'inline' WHERE id = 2", [])
+        crate::options::block_on(conn.execute("UPDATE t SET body = 'inline' WHERE id = 2", []))
             .unwrap();
-        conn.execute("DELETE FROM t WHERE id = 1", []).unwrap();
-        while reclaim(&conn, &chunks, 3).unwrap() > 0 {}
+        crate::options::block_on(conn.execute("DELETE FROM t WHERE id = 1", [])).unwrap();
+        while crate::options::block_on(reclaim(&conn, &chunks, 3)).unwrap() > 0 {}
         let left = count("SELECT count(*) FROM _jazz_lv_node");
         assert!(
             left > 0 && left < nodes,
             "only `two`'s tree goes: {left} of {nodes}"
         );
-        conn.execute("DELETE FROM t__h", []).unwrap();
-        while reclaim(&conn, &chunks, 3).unwrap() > 0 {}
+        crate::options::block_on(conn.execute("DELETE FROM t__h", [])).unwrap();
+        while crate::options::block_on(reclaim(&conn, &chunks, 3)).unwrap() > 0 {}
         assert_eq!(count("SELECT count(*) FROM _jazz_lv_node"), 0);
         assert_eq!(count("SELECT count(*) FROM _jazz_lv_reclaim"), 0);
     }
@@ -2514,10 +3340,10 @@ mod tests {
     #[test]
     fn one_trigger_set_counts_every_column_and_later_sets_add_columns() {
         let (conn, chunks) = chunks();
-        conn.execute_batch(
+        crate::options::block_on(conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a, b);
              CREATE TABLE t__h (id INTEGER, a, b);",
-        )
+        ))
         .unwrap();
         let table = Table {
             name: "t".to_owned(),
@@ -2531,6 +3357,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = |name: &str| Column {
             name: name.to_owned(),
@@ -2542,11 +3369,14 @@ mod tests {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
+            counting: None,
         };
         let (a, b, c) = (column("a"), column("b"), column("c"));
-        conn.execute_batch(&triggers(&table, &[&a, &b], None))
-            .unwrap();
-        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        crate::options::block_on(conn.execute_batch(&triggers(&table, &[&a, &b], None))).unwrap();
+        let count = |sql: &str| {
+            crate::options::block_on(conn.query_row(sql, [], |r| r.get::<_, i64>(0))).unwrap()
+        };
         // One insert, delete and update trigger per table and history table.
         assert_eq!(
             count(
@@ -2558,64 +3388,73 @@ mod tests {
             .map(|seed| lv::prepare(LargeValueKind::String, &text(seed, 300_000)).unwrap())
             .collect();
         for value in &values {
-            store(&conn, &chunks, value, false).unwrap();
+            crate::options::block_on(store(&conn, &chunks, value, false)).unwrap();
         }
         // A cell is interned right before the write that stores it.
-        let cell = |i: usize| Sql::Integer(intern(&conn, &chunks, &values[i].value_ref).unwrap());
+        let cell = |i: usize| {
+            Sql::Integer(
+                crate::options::block_on(intern(&conn, &chunks, &values[i].value_ref)).unwrap(),
+            )
+        };
         // How many cells hold the value's tree: through its epochs, which
         // hold its root.
         let refs = |i: usize| {
-            let refs: i64 = conn
-                .query_row(
-                    "SELECT coalesce(sum(refs), 0) FROM _jazz_lv_epoch WHERE root = ?1",
-                    [values[i].value_ref.root.object_hash.as_bytes().as_slice()],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let roots: i64 = conn
-                .query_row(
-                    "SELECT coalesce(sum(refs), 0) FROM _jazz_lv_root WHERE root = ?1",
-                    [values[i].value_ref.root.object_hash.as_bytes().as_slice()],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let refs: i64 = crate::options::block_on(conn.query_row(
+                "SELECT coalesce(sum(refs), 0) FROM _jazz_lv_epoch WHERE root = ?1",
+                [values[i].value_ref.root.object_hash.as_bytes().as_slice()],
+                |r| r.get(0),
+            ))
+            .unwrap();
+            let roots: i64 = crate::options::block_on(conn.query_row(
+                "SELECT coalesce(sum(refs), 0) FROM _jazz_lv_root WHERE root = ?1",
+                [values[i].value_ref.root.object_hash.as_bytes().as_slice()],
+                |r| r.get(0),
+            ))
+            .unwrap();
             assert_eq!(roots, i64::from(refs > 0), "one epoch holds the root");
             refs
         };
         let (one, two, three) = (0, 1, 2);
-        conn.execute(
+        crate::options::block_on(conn.execute(
             "INSERT INTO t (id, a, b) VALUES (1, ?1, ?2)",
             [&cell(one), &cell(two)],
-        )
+        ))
         .unwrap();
         assert_eq!((refs(one), refs(two)), (1, 1));
         // Swapping one column's tree releases the old and retains the new;
         // an unchanged column keeps its count.
-        conn.execute("UPDATE t SET a = ?1, b = b WHERE id = 1", [&cell(three)])
-            .unwrap();
+        crate::options::block_on(
+            conn.execute("UPDATE t SET a = ?1, b = b WHERE id = 1", [&cell(three)]),
+        )
+        .unwrap();
         assert_eq!((refs(one), refs(two), refs(three)), (0, 1, 1));
         // Moving an epoch between columns never frees it in between.
-        conn.execute("UPDATE t SET a = b, b = ?1 WHERE id = 1", [&cell(one)])
-            .unwrap();
+        crate::options::block_on(
+            conn.execute("UPDATE t SET a = b, b = ?1 WHERE id = 1", [&cell(one)]),
+        )
+        .unwrap();
         assert_eq!((refs(one), refs(two), refs(three)), (1, 1, 0));
-        conn.execute("UPDATE t SET b = a, a = ?1 WHERE id = 1", [&cell(three)])
-            .unwrap();
+        crate::options::block_on(
+            conn.execute("UPDATE t SET b = a, a = ?1 WHERE id = 1", [&cell(three)]),
+        )
+        .unwrap();
         assert_eq!((refs(one), refs(two), refs(three)), (0, 1, 1));
         // A column added later gets its own set beside the first.
-        conn.execute_batch("ALTER TABLE t ADD COLUMN c; ALTER TABLE t__h ADD COLUMN c;")
-            .unwrap();
-        conn.execute_batch(&triggers(&table, &[&c], Some("c")))
-            .unwrap();
+        crate::options::block_on(
+            conn.execute_batch("ALTER TABLE t ADD COLUMN c; ALTER TABLE t__h ADD COLUMN c;"),
+        )
+        .unwrap();
+        crate::options::block_on(conn.execute_batch(&triggers(&table, &[&c], Some("c")))).unwrap();
         assert_eq!(
             count(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('t', 't__h')"
             ),
             12
         );
-        conn.execute("UPDATE t SET c = ?1 WHERE id = 1", [&cell(one)])
+        crate::options::block_on(conn.execute("UPDATE t SET c = ?1 WHERE id = 1", [&cell(one)]))
             .unwrap();
         assert_eq!((refs(one), refs(two), refs(three)), (1, 1, 1));
-        conn.execute("DELETE FROM t WHERE id = 1", []).unwrap();
+        crate::options::block_on(conn.execute("DELETE FROM t WHERE id = 1", [])).unwrap();
         assert_eq!((refs(one), refs(two), refs(three)), (0, 0, 0));
     }
 
@@ -2626,42 +3465,45 @@ mod tests {
         let built = lv::prepare(LargeValueKind::String, &body).unwrap();
         // Pushed by a client: stored under receipts, never validated here.
         for chunk in &built.staged_chunks {
-            receive_pushed(
+            crate::options::block_on(receive_pushed(
                 &conn,
                 &chunks,
                 &request_of(&chunk.node_ref),
                 chunk.encoded.clone(),
                 0,
                 b"",
-            )
+            ))
             .unwrap();
         }
         let mut forged = built.value_ref.clone();
         forged.byte_length += 1;
-        assert!(admit(&conn, &chunks, &forged).is_err(), "dishonest metrics");
-        admit(&conn, &chunks, &built.value_ref).unwrap();
+        assert!(
+            crate::options::block_on(admit(&conn, &chunks, &forged)).is_err(),
+            "dishonest metrics"
+        );
+        crate::options::block_on(admit(&conn, &chunks, &built.value_ref)).unwrap();
         // Once validated, the root's base is trusted and checked directly.
-        assert!(admit(&conn, &chunks, &forged).is_err());
+        assert!(crate::options::block_on(admit(&conn, &chunks, &forged)).is_err());
         let appended = match lv::append_tail(&built.value_ref, b"!".to_vec()).unwrap() {
             lv::TailOutcome::Updated(value) => value,
             other => panic!("{other:?}"),
         };
-        admit(&conn, &chunks, &appended).unwrap();
+        crate::options::block_on(admit(&conn, &chunks, &appended)).unwrap();
 
         // A tree with a node missing is refused.
         let other = lv::prepare(LargeValueKind::String, &text(7, 300_000)).unwrap();
         for chunk in other.staged_chunks.iter().skip(1) {
-            receive_pushed(
+            crate::options::block_on(receive_pushed(
                 &conn,
                 &chunks,
                 &request_of(&chunk.node_ref),
                 chunk.encoded.clone(),
                 0,
                 b"",
-            )
+            ))
             .unwrap();
         }
-        assert!(admit(&conn, &chunks, &other.value_ref).is_err());
+        assert!(crate::options::block_on(admit(&conn, &chunks, &other.value_ref)).is_err());
     }
 
     #[test]
@@ -2669,29 +3511,31 @@ mod tests {
         let (conn, chunks) = chunks();
         let built = lv::prepare(LargeValueKind::String, &text(8, 300_000)).unwrap();
         for chunk in &built.staged_chunks {
-            receive_pushed(
+            crate::options::block_on(receive_pushed(
                 &conn,
                 &chunks,
                 &request_of(&chunk.node_ref),
                 chunk.encoded.clone(),
                 1_000,
                 b"",
-            )
+            ))
             .unwrap();
         }
         let count = || {
-            conn.query_row("SELECT count(*) FROM _jazz_lv_node", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            crate::options::block_on(conn.query_row(
+                "SELECT count(*) FROM _jazz_lv_node",
+                [],
+                |r| r.get::<_, i64>(0),
+            ))
             .unwrap()
         };
         let pushed = count();
         assert!(pushed > 2);
-        expire_receipts(&conn, 999).unwrap();
-        while reclaim(&conn, &chunks, 64).unwrap() > 0 {}
+        crate::options::block_on(expire_receipts(&conn, 999)).unwrap();
+        while crate::options::block_on(reclaim(&conn, &chunks, 64)).unwrap() > 0 {}
         assert_eq!(count(), pushed, "receipts still hold the nodes");
-        expire_receipts(&conn, 1_000).unwrap();
-        while reclaim(&conn, &chunks, 64).unwrap() > 0 {}
+        crate::options::block_on(expire_receipts(&conn, 1_000)).unwrap();
+        while crate::options::block_on(reclaim(&conn, &chunks, 64)).unwrap() > 0 {}
         assert_eq!(count(), 0, "nothing referenced them");
     }
 
@@ -2699,21 +3543,23 @@ mod tests {
     fn a_commit_settles_the_receipts_of_the_tree_it_references() {
         let (conn, chunks) = chunks();
         let receipts = || {
-            conn.query_row("SELECT count(*) FROM _jazz_lv_receipt", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            crate::options::block_on(conn.query_row(
+                "SELECT count(*) FROM _jazz_lv_receipt",
+                [],
+                |r| r.get::<_, i64>(0),
+            ))
             .unwrap()
         };
         let push = |built: &lv::PreparedLargeValue| {
             for chunk in &built.staged_chunks {
-                receive_pushed(
+                crate::options::block_on(receive_pushed(
                     &conn,
                     &chunks,
                     &request_of(&chunk.node_ref),
                     chunk.encoded.clone(),
                     1_000,
                     b"",
-                )
+                ))
                 .unwrap();
             }
         };
@@ -2723,7 +3569,12 @@ mod tests {
         push(&pending);
         let pending_nodes = pending.staged_chunks.len() as i64;
         assert!(receipts() > pending_nodes);
-        settle_receipts(&conn, &referenced.value_ref.root.object_hash, b"").unwrap();
+        crate::options::block_on(settle_receipts(
+            &conn,
+            &referenced.value_ref.root.object_hash,
+            b"",
+        ))
+        .unwrap();
         // Only the other push, still ahead of its commit, keeps receipts,
         // so expiring them later touches nothing the commit holds.
         assert_eq!(receipts(), pending_nodes);
@@ -2740,33 +3591,42 @@ mod tests {
         // Two uploads of the same value; the first ends before the second
         // finishes, which queues the shared root.
         for id in [[1; 32], [2; 32]] {
-            begin_upload(&conn, &id, 1_000).unwrap();
-            stage_upload(&conn, &chunks, &id, &built.staged_chunks, false).unwrap();
-        }
-        end_upload(&conn, &[1; 32]).unwrap();
-        finish_upload(&conn, &built.value_ref).unwrap();
-        finish_upload(&conn, &built.value_ref).unwrap();
-        let queued: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM _jazz_lv_reclaim WHERE root = ?1",
-                [built.value_ref.root.object_hash.as_bytes().as_slice()],
-                |r| r.get(0),
-            )
+            crate::options::block_on(begin_upload(&conn, &id, 1_000)).unwrap();
+            crate::options::block_on(stage_upload(
+                &conn,
+                &chunks,
+                &id,
+                &built.staged_chunks,
+                false,
+            ))
             .unwrap();
+        }
+        crate::options::block_on(end_upload(&conn, &[1; 32])).unwrap();
+        crate::options::block_on(finish_upload(&conn, &built.value_ref)).unwrap();
+        crate::options::block_on(finish_upload(&conn, &built.value_ref)).unwrap();
+        let queued: i64 = crate::options::block_on(conn.query_row(
+            "SELECT count(*) FROM _jazz_lv_reclaim WHERE root = ?1",
+            [built.value_ref.root.object_hash.as_bytes().as_slice()],
+            |r| r.get(0),
+        ))
+        .unwrap();
         assert_eq!(queued, 1);
         // Losing the last reference still queues the root exactly once.
         let root = built.value_ref.root.object_hash.as_bytes().to_vec();
-        conn.execute("UPDATE _jazz_lv_root SET refs = 1 WHERE root = ?1", [&root])
-            .unwrap();
-        conn.execute("UPDATE _jazz_lv_root SET refs = 0 WHERE root = ?1", [&root])
-            .unwrap();
-        let queued: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM _jazz_lv_reclaim WHERE root = ?1",
-                [&root],
-                |r| r.get(0),
-            )
-            .unwrap();
+        crate::options::block_on(
+            conn.execute("UPDATE _jazz_lv_root SET refs = 1 WHERE root = ?1", [&root]),
+        )
+        .unwrap();
+        crate::options::block_on(
+            conn.execute("UPDATE _jazz_lv_root SET refs = 0 WHERE root = ?1", [&root]),
+        )
+        .unwrap();
+        let queued: i64 = crate::options::block_on(conn.query_row(
+            "SELECT count(*) FROM _jazz_lv_reclaim WHERE root = ?1",
+            [&root],
+            |r| r.get(0),
+        ))
+        .unwrap();
         assert_eq!(queued, 1);
     }
 
@@ -2774,33 +3634,48 @@ mod tests {
     fn ended_uploads_keep_only_what_a_row_references() {
         let (conn, chunks) = chunks();
         let count = || {
-            conn.query_row("SELECT count(*) FROM _jazz_lv_node", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            crate::options::block_on(conn.query_row(
+                "SELECT count(*) FROM _jazz_lv_node",
+                [],
+                |r| r.get::<_, i64>(0),
+            ))
             .unwrap()
         };
         let kept = lv::prepare(LargeValueKind::String, &text(9, 300_000)).unwrap();
         let dropped = lv::prepare(LargeValueKind::String, &text(10, 300_000)).unwrap();
         for (id, built) in [([1; 32], &kept), ([2; 32], &dropped)] {
-            begin_upload(&conn, &id, 1_000).unwrap();
-            stage_upload(&conn, &chunks, &id, &built.staged_chunks, false).unwrap();
+            crate::options::block_on(begin_upload(&conn, &id, 1_000)).unwrap();
+            crate::options::block_on(stage_upload(
+                &conn,
+                &chunks,
+                &id,
+                &built.staged_chunks,
+                false,
+            ))
+            .unwrap();
         }
         let staged = count();
         // An expiry pass before the leases age out keeps both uploads.
-        assert_eq!(expire_uploads(&conn, 999).unwrap(), 0);
-        while reclaim(&conn, &chunks, 64).unwrap() > 0 {}
+        assert_eq!(
+            crate::options::block_on(expire_uploads(&conn, 999)).unwrap(),
+            0
+        );
+        while crate::options::block_on(reclaim(&conn, &chunks, 64)).unwrap() > 0 {}
         assert_eq!(count(), staged, "the leases hold every staged node");
         // The first upload's row commits; the second is abandoned.
-        conn.execute(
+        crate::options::block_on(conn.execute(
             "INSERT INTO _jazz_lv_root (root, refs) VALUES (?1, 1)",
             [kept.value_ref.root.object_hash.as_bytes().as_slice()],
-        )
+        ))
         .unwrap();
-        end_upload(&conn, &[1; 32]).unwrap();
-        assert!(touch_upload(&conn, &[2; 32], 1_500).unwrap());
-        assert_eq!(expire_uploads(&conn, 1_500).unwrap(), 1);
-        assert!(!touch_upload(&conn, &[2; 32], 2_000).unwrap());
-        while reclaim(&conn, &chunks, 64).unwrap() > 0 {}
+        crate::options::block_on(end_upload(&conn, &[1; 32])).unwrap();
+        assert!(crate::options::block_on(touch_upload(&conn, &[2; 32], 1_500)).unwrap());
+        assert_eq!(
+            crate::options::block_on(expire_uploads(&conn, 1_500)).unwrap(),
+            1
+        );
+        assert!(!crate::options::block_on(touch_upload(&conn, &[2; 32], 2_000)).unwrap());
+        while crate::options::block_on(reclaim(&conn, &chunks, 64)).unwrap() > 0 {}
         assert_eq!(count(), kept.staged_chunks.len() as i64);
     }
 
@@ -2809,7 +3684,7 @@ mod tests {
     struct Offloading {
         dir: std::path::PathBuf,
         path: std::path::PathBuf,
-        conn: Connection,
+        conn: crate::storage::Storage,
         chunks: Arc<Chunks>,
         store: Arc<dyn ChunkStore>,
     }
@@ -2826,16 +3701,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.sqlite");
-        let conn = Connection::open(&path).unwrap();
+        let conn = Storage::open(&path).unwrap();
         let store: Arc<dyn ChunkStore> =
             Arc::new(crate::chunk_store::FileChunkStore::new(dir.join("chunks")).unwrap());
-        let chunks = Chunks::install(Some((&path, None)), Some(store.clone()), false).unwrap();
-        conn.execute_batch(DDL).unwrap();
-        open_offload(&conn, &chunks).unwrap();
-        conn.execute_batch(
+        let chunks = Chunks::new(
+            Some(Arc::new(futures::lock::Mutex::new(
+                Storage::open_read_only(&path, None).unwrap(),
+            ))),
+            Some(store.clone()),
+            false,
+        );
+        crate::options::block_on(conn.execute_batch(DDL)).unwrap();
+        crate::options::block_on(open_offload(&conn, &chunks)).unwrap();
+        crate::options::block_on(conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, body);
              CREATE TABLE t__h (id INTEGER, body);",
-        )
+        ))
         .unwrap();
         let table = Table {
             name: "t".to_owned(),
@@ -2849,6 +3730,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
@@ -2860,9 +3742,10 @@ mod tests {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
+            counting: None,
         };
-        conn.execute_batch(&triggers(&table, &[&column], None))
-            .unwrap();
+        crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
         Offloading {
             dir,
             path,
@@ -2875,14 +3758,16 @@ mod tests {
     impl Offloading {
         /// Store a chunked value in row `id`.
         fn insert(&self, id: i64, prepared: &lv::PreparedLargeValue) -> Sql {
-            store(&self.conn, &self.chunks, prepared, false).unwrap();
-            let cell = Sql::Integer(intern(&self.conn, &self.chunks, &prepared.value_ref).unwrap());
-            self.conn
-                .execute(
-                    "INSERT INTO t (id, body) VALUES (?1, ?2)",
-                    rusqlite::params![id, cell],
-                )
-                .unwrap();
+            crate::options::block_on(store(&self.conn, &self.chunks, prepared, false)).unwrap();
+            let cell = Sql::Integer(
+                crate::options::block_on(intern(&self.conn, &self.chunks, &prepared.value_ref))
+                    .unwrap(),
+            );
+            crate::options::block_on(self.conn.execute(
+                "INSERT INTO t (id, body) VALUES (?1, ?2)",
+                crate::storage::params![id, cell],
+            ))
+            .unwrap();
             cell
         }
 
@@ -2894,15 +3779,15 @@ mod tests {
 
         fn drop_bytes(&self, batch: &[(NodeKey, Vec<u8>)]) {
             for (key, _) in batch {
-                offloaded(&self.conn, key).unwrap();
+                crate::options::block_on(offloaded(&self.conn, key)).unwrap();
             }
         }
 
         fn delete_pending(&self) -> Vec<NodeKey> {
-            let pending = pending_deletes(&self.conn, 1_000).unwrap();
+            let pending = crate::options::block_on(pending_deletes(&self.conn, 1_000)).unwrap();
             for key in &pending {
                 crate::options::block_on(self.store.delete(key)).unwrap();
-                deleted(&self.conn, key).unwrap();
+                crate::options::block_on(deleted(&self.conn, key)).unwrap();
             }
             pending
         }
@@ -2914,11 +3799,11 @@ mod tests {
         }
 
         fn count(&self, sql: &str) -> i64 {
-            self.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+            crate::options::block_on(self.conn.query_row(sql, [], |r| r.get(0))).unwrap()
         }
 
         fn reclaim_all(&self) {
-            while reclaim(&self.conn, &self.chunks, 1_000).unwrap() > 0 {}
+            while crate::options::block_on(reclaim(&self.conn, &self.chunks, 1_000)).unwrap() > 0 {}
         }
     }
 
@@ -2941,7 +3826,7 @@ mod tests {
         let logical = text(11, 400_000);
         let prepared = lv::prepare(LargeValueKind::String, &logical).unwrap();
         let cell = o.insert(1, &prepared);
-        let batch = begin_offload(&o.conn, 1_000).unwrap();
+        let batch = crate::options::block_on(begin_offload(&o.conn, 1_000)).unwrap();
         let leaves = o.count(
             "SELECT count(*) FROM _jazz_lv_node n WHERE NOT EXISTS \
              (SELECT 1 FROM _jazz_lv_edge WHERE parent = n.hash)",
@@ -2955,14 +3840,23 @@ mod tests {
             leaves
         );
         assert_eq!(o.count("SELECT count(*) FROM _jazz_lv_offload"), 0);
-        let cold = Chunks::install(Some((&o.path, None)), Some(o.store.clone()), false).unwrap();
-        assert_eq!(cold.materialize(cell.as_ref()).unwrap(), logical);
+        let cold = Chunks::new(
+            Some(Arc::new(futures::lock::Mutex::new(
+                Storage::open_read_only(&o.path, None).unwrap(),
+            ))),
+            Some(o.store.clone()),
+            false,
+        );
+        assert_eq!(
+            crate::options::block_on(cold.materialize(cell.as_ref())).unwrap(),
+            logical
+        );
         assert!(cold.take_demand().is_empty());
         // A second value keeps its leaves when the first goes.
         let other = text(12, 300_000);
         let kept = lv::prepare(LargeValueKind::String, &other).unwrap();
         o.insert(2, &kept);
-        o.conn.execute("DELETE FROM t WHERE id = 1", []).unwrap();
+        crate::options::block_on(o.conn.execute("DELETE FROM t WHERE id = 1", [])).unwrap();
         o.reclaim_all();
         assert!(batch.iter().all(|(key, _)| o.stored(key)), "not before");
         let deleted: BTreeSet<NodeKey> = o.delete_pending().into_iter().collect();
@@ -2983,8 +3877,8 @@ mod tests {
         let logical = text(13, 300_000);
         let prepared = lv::prepare(LargeValueKind::String, &logical).unwrap();
         o.insert(1, &prepared);
-        let batch = begin_offload(&o.conn, 1_000).unwrap();
-        o.conn.execute("DELETE FROM t WHERE id = 1", []).unwrap();
+        let batch = crate::options::block_on(begin_offload(&o.conn, 1_000)).unwrap();
+        crate::options::block_on(o.conn.execute("DELETE FROM t WHERE id = 1", [])).unwrap();
         o.reclaim_all();
         assert_eq!(o.count("SELECT count(*) FROM _jazz_lv_node"), 0);
         o.put(&batch);
@@ -3002,9 +3896,9 @@ mod tests {
         let logical = text(14, 300_000);
         let prepared = lv::prepare(LargeValueKind::String, &logical).unwrap();
         o.insert(1, &prepared);
-        let first = begin_offload(&o.conn, 1_000).unwrap();
+        let first = crate::options::block_on(begin_offload(&o.conn, 1_000)).unwrap();
         o.put(&first);
-        let again = begin_offload(&o.conn, 1_000).unwrap();
+        let again = crate::options::block_on(begin_offload(&o.conn, 1_000)).unwrap();
         assert_eq!(keys(&again), keys(&first));
         o.put(&again);
         o.drop_bytes(&again);
@@ -3020,10 +3914,10 @@ mod tests {
         let logical = text(15, 300_000);
         let prepared = lv::prepare(LargeValueKind::String, &logical).unwrap();
         o.insert(1, &prepared);
-        let batch = begin_offload(&o.conn, 1_000).unwrap();
+        let batch = crate::options::block_on(begin_offload(&o.conn, 1_000)).unwrap();
         o.put(&batch);
         o.drop_bytes(&batch);
-        o.conn.execute("DELETE FROM t WHERE id = 1", []).unwrap();
+        crate::options::block_on(o.conn.execute("DELETE FROM t WHERE id = 1", [])).unwrap();
         o.reclaim_all();
         assert_eq!(
             o.count("SELECT count(*) FROM _jazz_lv_offload_delete"),
@@ -3031,9 +3925,21 @@ mod tests {
         );
         let cell = o.insert(2, &prepared);
         assert!(o.delete_pending().is_empty());
-        assert_eq!(keys(&begin_offload(&o.conn, 1_000).unwrap()), keys(&batch));
-        let cold = Chunks::install(Some((&o.path, None)), Some(o.store.clone()), false).unwrap();
-        assert_eq!(cold.materialize(cell.as_ref()).unwrap(), logical);
+        assert_eq!(
+            keys(&crate::options::block_on(begin_offload(&o.conn, 1_000)).unwrap()),
+            keys(&batch)
+        );
+        let cold = Chunks::new(
+            Some(Arc::new(futures::lock::Mutex::new(
+                Storage::open_read_only(&o.path, None).unwrap(),
+            ))),
+            Some(o.store.clone()),
+            false,
+        );
+        assert_eq!(
+            crate::options::block_on(cold.materialize(cell.as_ref())).unwrap(),
+            logical
+        );
     }
 
     /// Leaves still held by an upload lease, a receipt or an unpushed mark
@@ -3043,12 +3949,25 @@ mod tests {
         let o = offloading("held");
         let logical = text(16, 300_000);
         let prepared = lv::prepare(LargeValueKind::String, &logical).unwrap();
-        begin_upload(&o.conn, &[7; 32], 1_000).unwrap();
-        stage_upload(&o.conn, &o.chunks, &[7; 32], &prepared.staged_chunks, true).unwrap();
-        assert!(begin_offload(&o.conn, 1_000).unwrap().is_empty());
-        end_upload(&o.conn, &[7; 32]).unwrap();
+        crate::options::block_on(begin_upload(&o.conn, &[7; 32], 1_000)).unwrap();
+        crate::options::block_on(stage_upload(
+            &o.conn,
+            &o.chunks,
+            &[7; 32],
+            &prepared.staged_chunks,
+            true,
+        ))
+        .unwrap();
         assert!(
-            begin_offload(&o.conn, 1_000).unwrap().is_empty(),
+            crate::options::block_on(begin_offload(&o.conn, 1_000))
+                .unwrap()
+                .is_empty()
+        );
+        crate::options::block_on(end_upload(&o.conn, &[7; 32])).unwrap();
+        assert!(
+            crate::options::block_on(begin_offload(&o.conn, 1_000))
+                .unwrap()
+                .is_empty(),
             "unpushed"
         );
         let hashes: Vec<lv::ContentHash> = prepared
@@ -3056,7 +3975,11 @@ mod tests {
             .iter()
             .map(|chunk| chunk.node_ref.object_hash)
             .collect();
-        mark_pushed(&o.conn, &hashes).unwrap();
-        assert!(!begin_offload(&o.conn, 1_000).unwrap().is_empty());
+        crate::options::block_on(mark_pushed(&o.conn, &hashes)).unwrap();
+        assert!(
+            !crate::options::block_on(begin_offload(&o.conn, 1_000))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

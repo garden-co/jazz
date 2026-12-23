@@ -2,11 +2,26 @@
 //! owns the enrolled handle; native code owns proof checking and OS paths.
 
 use super::*;
+use jazz::identity::DeviceAccountSecret;
 use jazz::ids::AuthorSubject;
+
+#[cfg(test)]
+#[path = "tests/encrypted_foreground.rs"]
+mod encrypted_foreground;
 
 pub(super) struct AccountSessionOwner {
     pub runtime_token: u64,
     pub app_id: String,
+    /// The app's real id, when it isn't its client's endpoint scope `app_id`
+    /// (an RN client learns it from its backend, as a browser does): the
+    /// account's encryption domain, and a device account's founding
+    /// namespace. A device account's tokens stay signed for `app_id`.
+    pub founding: Option<String>,
+    pub environment: String,
+    /// The device account's secret until the scope's first encrypted
+    /// foreground takes it for its runtime's recovery at start (wiped when
+    /// dropped). Nothing here keeps a copy after that.
+    pub device_account_secret: Option<DeviceAccountSecret>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -18,10 +33,13 @@ struct AccountSessionRequest {
     account_id: jazz::account_registry::AccountId,
     issuer: String,
     subject: String,
-    /// A local-first account's own token: it proves the account and is what
+    /// A device account's own token: it proves the account and is what
     /// its socket presents.
     #[serde(default)]
     jwt: Option<String>,
+    /// Optional self-recovery secret, sent only with a matching device proof.
+    #[serde(default, deserialize_with = "account_secret", skip_serializing)]
+    device_account_secret: Option<DeviceAccountSecret>,
     /// For a user signed in through the app's backend: the app's own bearer,
     /// which that backend authenticates the socket by. Opaque here.
     #[serde(default)]
@@ -29,6 +47,63 @@ struct AccountSessionRequest {
     server_url: Option<String>,
     #[serde(default)]
     claims: BTreeMap<String, serde_json::Value>,
+    /// The app's real id, which its backend named, when it isn't `app_id`
+    /// (its client's endpoint scope): the account's end-to-end encryption
+    /// domain. For a device account it is also the namespace the account was
+    /// founded under: the account is checked against it and its socket
+    /// states it beside its token (`local_first_founding`). A user signed in
+    /// through the backend states none: its backend vouches for its account.
+    #[serde(default)]
+    founding: Option<String>,
+}
+
+impl AccountSessionRequest {
+    /// The app id named by `founding`, canonical: a UUID app id (any other is
+    /// refused), and none for an account under `app_id` itself.
+    fn checked_founding(&self) -> Result<Option<String>, JazzNativeRelayStatus> {
+        let Some(founding) = &self.founding else {
+            return Ok(None);
+        };
+        let founding = jazz::tools::AppId::from_string(founding.trim())
+            .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?
+            .uuid()
+            .to_string();
+        Ok(Some(founding))
+    }
+}
+
+/// Verify a device account's token for `app_id` (its audience), with its
+/// account founded under `founding` where given (else `app_id`).
+fn verify_founded_author(
+    jwt: &str,
+    app_id: &str,
+    founding: Option<&str>,
+    claimed_author: &str,
+) -> Result<AuthorSubject, JazzNativeRelayStatus> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?
+        .as_secs();
+    jazz::tools::identity::verify_client_runtime_author_founded_until_at(
+        jwt,
+        app_id,
+        founding,
+        claimed_author,
+        now,
+    )
+    .map(|(author, _)| author)
+    .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)
+}
+
+// A later invalid request field must also drop the secret in zeroizing storage.
+fn account_secret<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<DeviceAccountSecret>, D::Error> {
+    use serde::Deserialize;
+    Option::<String>::deserialize(input)?
+        .map(DeviceAccountSecret::parse_owned)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 /// A new credential for the same principal: `jwt` for a local-first
@@ -66,6 +141,11 @@ impl AccountSessionRequest {
         mut self,
         storage_root: &std::path::Path,
     ) -> Result<PendingPrivateSession, JazzNativeRelayStatus> {
+        let founding = self.checked_founding()?;
+        let local_first = self.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER;
+        // Founded under it: a device account. A backend user only encrypts
+        // under it; its backend decides its account.
+        let founded = founding.clone().filter(|_| local_first);
         let app = jazz::tools::AppId::from_string(&self.app_id)
             .unwrap_or_else(|_| jazz::tools::AppId::from_name(&self.app_id));
         let canonical_app = app.uuid().to_string();
@@ -115,7 +195,6 @@ impl AccountSessionRequest {
             }
             self.server_url = Some(transport.to_string());
         }
-        let local_first = self.issuer == jazz::tools::identity::LOCAL_FIRST_ISSUER;
         // Exactly one credential, of the account's kind: a core admits no
         // other token, and an app's backend reads only its own bearer.
         let (author, bearer, backend_session) = match (local_first, self.jwt, self.bearer) {
@@ -131,12 +210,8 @@ impl AccountSessionRequest {
                     self.subject.clone(),
                 ])
                 .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
-                let author = jazz::tools::identity::verify_client_runtime_author(
-                    &jwt,
-                    &self.app_id,
-                    &claimed,
-                )
-                .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
+                let author =
+                    verify_founded_author(&jwt, &self.app_id, founded.as_deref(), &claimed)?;
                 (author, jwt, None)
             }
             (false, None, Some(bearer)) if !bearer.is_empty() => {
@@ -189,6 +264,7 @@ impl AccountSessionRequest {
                 app_id: self.app_id,
                 bearer,
                 backend_session,
+                founding: founded,
             }),
         })
     }
@@ -221,9 +297,24 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_begin_account_session_json
             Ok(root) if !root.contains('\0') => std::path::Path::new(root),
             _ => return Err(JazzNativeRelayStatus::InvalidArgument),
         };
-        let request = serde_json::from_slice::<AccountSessionRequest>(request)
+        let mut request = serde_json::from_slice::<AccountSessionRequest>(request)
             .map_err(|_| JazzNativeRelayStatus::InvalidCommand)?;
-        let app_id = request.app_id.clone();
+        let device_account_secret = request.device_account_secret.take();
+        // A recovery secret is accepted only if it is the account's own
+        // signing root. The normal admission below still verifies its JWT.
+        if let Some(secret) = &device_account_secret
+            && (request.issuer != jazz::identity::DEVICE_ACCOUNT_ISSUER
+                || jazz::identity::derive_user_id(secret.as_bytes()).to_string() != request.subject)
+        {
+            return Err(JazzNativeRelayStatus::LifecycleFailure);
+        }
+        let owner = AccountSessionOwner {
+            runtime_token: lease.runtime_token,
+            app_id: request.app_id.clone(),
+            founding: request.checked_founding()?,
+            environment: request.env.clone(),
+            device_account_secret,
+        };
         let pending = request.prepare(root)?;
         let mut host = lease.lock()?;
         if host
@@ -234,13 +325,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_begin_account_session_json
         }
         let capability = host.allocate_admission_capability().map_err(relay_status)?;
         host.pending_private_sessions.insert(capability, pending);
-        host.account_session_owners.insert(
-            capability,
-            AccountSessionOwner {
-                runtime_token: lease.runtime_token,
-                app_id,
-            },
-        );
+        host.account_session_owners.insert(capability, owner);
         unsafe { write_capability_out(out, capability) };
         Ok(())
     })
@@ -345,13 +430,15 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_refresh_account_session(
         } else {
             return Err(JazzNativeRelayStatus::InvalidHandle);
         };
-        let local_first = author.principal_parts().0 == jazz::tools::identity::LOCAL_FIRST_ISSUER;
+        let local_first =
+            author.principal_parts().0 == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER;
         let token = match (local_first, &refresh.jwt, &refresh.bearer) {
             (true, Some(jwt), None) => {
                 if jazz::tools::unverified_jwt_scope_subject(jwt) != Some(author.principal_parts())
-                    || jazz::tools::identity::verify_client_runtime_author(
+                    || verify_founded_author(
                         jwt,
                         &owner.app_id,
+                        owner.founding.as_deref(),
                         author.canonical(),
                     )
                     .is_err()
@@ -405,10 +492,7 @@ impl NativeRelayHost {
             .find(|relay| relay.scope == scope)
             .map(|relay| relay.relay.clone());
         if live_relay.is_none() && self.private_scope_workers.contains_key(&scope) {
-            live_relay = match self.registry.open_admitted(config) {
-                Ok(relay) => Some(relay),
-                Err(error) => return Err(relay_status(error)),
-            };
+            live_relay = Some(self.open_admitted_relay(capability, config)?);
         }
         let replacement = if !self.explicitly_offline_scopes.contains(&scope) {
             match (
@@ -461,7 +545,9 @@ impl NativeRelayHost {
         self.private_scope_workers.remove(&scope);
         if let Some(replacement) = replacement {
             replacement._worker.activate();
-            self.private_scope_workers.insert(scope, replacement);
+            self.private_scope_workers
+                .insert(scope.clone(), replacement);
+            self.refresh_link_wakes(&scope);
         }
         Ok(())
     }
@@ -483,10 +569,75 @@ mod tests {
             issuer: "https://issuer.example".into(),
             subject: subject.into(),
             jwt: None,
+            device_account_secret: None,
             // The app's own bearer for its backend: opaque to the relay.
             bearer: Some(format!("x.app-session-{subject}")),
             server_url: None,
             claims: BTreeMap::new(),
+            founding: None,
+        }
+    }
+
+    /// [`external`] with a sync server, so its setup has a socket.
+    fn external_with_server(subject: &str) -> AccountSessionRequest {
+        AccountSessionRequest {
+            server_url: Some("https://edge.example".into()),
+            ..external(subject)
+        }
+    }
+
+    /// Alice can admit her own device secret with or without encryption support.
+    /// A well-formed secret for Bob fails the identity check, and malformed text fails decoding.
+    #[test]
+    fn admission_checks_the_device_account_secret_against_its_subject() {
+        use jazz::identity::{DEVICE_ACCOUNT_ISSUER, derive_user_id, mint_jazz_self_signed_token};
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().as_os_str().as_encoded_bytes();
+        let mut alice = external("alice");
+        let seed = [7; 32];
+        alice.subject = derive_user_id(&seed).to_string();
+        alice.account_id = jazz::account_registry::device_account_id(
+            alice.app_id.parse().unwrap(),
+            &alice.subject,
+        );
+        alice.issuer = DEVICE_ACCOUNT_ISSUER.into();
+        alice.jwt = Some(
+            mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, &alice.app_id, 3600).unwrap(),
+        );
+        alice.bearer = None;
+        let mut request = serde_json::to_value(alice).unwrap();
+        unsafe {
+            let host = jazz_native_relay_host_new();
+            let lease = jazz_native_relay_host_retain(host, 1);
+            let mut admit = |text: &str| {
+                request["device_account_secret"] = serde_json::json!(text);
+                let bytes = serde_json::to_vec(&request).unwrap();
+                let mut out = JazzNativeRelayBytes::EMPTY;
+                let status = jazz_native_relay_host_lease_begin_account_session_json(
+                    lease,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    root.as_ptr(),
+                    root.len(),
+                    &mut out,
+                );
+                jazz_native_relay_bytes_free(&mut out);
+                status
+            };
+            assert_eq!(
+                admit("jazz-auth-v1:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"),
+                JazzNativeRelayStatus::Ok
+            );
+            assert_eq!(
+                admit("jazz-auth-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                JazzNativeRelayStatus::LifecycleFailure
+            );
+            assert_eq!(
+                admit("jazz-auth-v1:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwd"),
+                JazzNativeRelayStatus::InvalidCommand
+            );
+            jazz_native_relay_host_lease_free(lease);
+            jazz_native_relay_host_free(host);
         }
     }
 
@@ -998,7 +1149,7 @@ mod tests {
         request.jwt = Some(
             jazz::tools::identity::mint_jazz_self_signed_token(
                 &[9; 32],
-                jazz::tools::identity::LOCAL_FIRST_ISSUER,
+                jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
                 &request.app_id,
                 3600,
             )
@@ -1008,10 +1159,8 @@ mod tests {
             jazz::tools::unverified_jwt_scope_subject(request.jwt.as_deref().unwrap()).unwrap();
         request.issuer = issuer;
         request.subject = subject.clone();
-        request.account_id = jazz::account_registry::local_first_account_id(
-            request.app_id.parse().unwrap(),
-            &subject,
-        );
+        request.account_id =
+            jazz::account_registry::device_account_id(request.app_id.parse().unwrap(), &subject);
         let account = request.account_id;
         let token = request.jwt.clone();
         let prepared = request.prepare(root.path()).unwrap();
@@ -1019,12 +1168,189 @@ mod tests {
         let mut forged = external("unused");
         forged.bearer = None;
         forged.jwt = token;
-        forged.issuer = jazz::tools::identity::LOCAL_FIRST_ISSUER.into();
+        forged.issuer = jazz::tools::identity::DEVICE_ACCOUNT_ISSUER.into();
         forged.subject = subject;
         assert!(
             forged.prepare(root.path()).is_err(),
             "valid proof cannot select another account"
         );
+    }
+
+    /// An app scoped by its endpoint signs its device account's tokens for
+    /// that endpoint and founds the account under the app id its backend
+    /// named. Admission checks the account against that id, the socket states
+    /// it, and nothing else may name it.
+    #[test]
+    fn a_device_account_founded_under_the_app_id_is_checked_against_it() {
+        const SERVER: &str = "https://app.example.com/jazz";
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        let root = tempfile::tempdir().unwrap();
+        let scope = SERVER.to_owned();
+        let scope_uuid = *jazz::tools::AppId::from_name(&scope).uuid();
+        let jwt = jazz::tools::identity::mint_jazz_self_signed_token(
+            &[9; 32],
+            jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
+            &scope,
+            3600,
+        )
+        .unwrap();
+        let (issuer, subject) = jazz::tools::unverified_jwt_scope_subject(&jwt).unwrap();
+        let founded = jazz::account_registry::device_account_id(APP.parse().unwrap(), &subject);
+        let endpoint_founded = jazz::account_registry::device_account_id(scope_uuid, &subject);
+        let request = |account_id, founding: Option<&str>| AccountSessionRequest {
+            registry: format!("{SERVER}/apps/{scope_uuid}/accounts"),
+            app_id: scope.clone(),
+            env: "dev".into(),
+            account_id,
+            issuer: issuer.clone(),
+            subject: subject.clone(),
+            jwt: Some(jwt.clone()),
+            device_account_secret: None,
+            bearer: None,
+            server_url: Some(SERVER.into()),
+            claims: BTreeMap::new(),
+            founding: founding.map(str::to_owned),
+        };
+
+        let prepared = request(founded, Some(&APP.to_uppercase()))
+            .prepare(root.path())
+            .unwrap();
+        assert_eq!(prepared.identity.author.account_id(), Some(founded));
+        let socket = prepared.socket.expect("a socket for the server");
+        assert_eq!(socket.founding.as_deref(), Some(APP), "stated canonical");
+        assert_eq!(socket.app_id, scope, "its token stays for the endpoint");
+
+        assert!(
+            request(endpoint_founded, Some(APP))
+                .prepare(root.path())
+                .is_err(),
+            "an account founded under the endpoint is another account"
+        );
+        assert!(
+            request(founded, None).prepare(root.path()).is_err(),
+            "without its founding, the account doesn't follow from the token"
+        );
+        assert!(
+            request(founded, Some("not-an-app-id"))
+                .prepare(root.path())
+                .is_err(),
+            "a founding names an app id"
+        );
+        // Without one, an endpoint-founded account is admitted as before.
+        let prepared = request(endpoint_founded, None)
+            .prepare(root.path())
+            .unwrap();
+        assert_eq!(prepared.socket.unwrap().founding, None);
+
+        // A backend user's account is the backend's: the app id is only its
+        // encryption domain, and its socket states no founding.
+        let mut external = external("alice");
+        external.founding = Some(APP.into());
+        let prepared = external.prepare(root.path()).unwrap();
+        assert!(prepared.socket.is_none(), "no server in this request");
+        let mut external = external_with_server("alice");
+        external.founding = Some(APP.into());
+        let prepared = external.prepare(root.path()).unwrap();
+        assert_eq!(prepared.socket.unwrap().founding, None);
+        let mut external = external_with_server("alice");
+        external.founding = Some("not-an-app-id".into());
+        assert!(external.prepare(root.path()).is_err());
+    }
+
+    /// The account's owner record keeps its founding, which its encryption
+    /// domain and token renewals use.
+    #[test]
+    fn begin_account_session_keeps_the_founding_for_its_owner() {
+        const SERVER: &str = "https://app.example.com/jazz";
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        let root = tempfile::tempdir().unwrap();
+        let root_bytes = root.path().to_str().unwrap().as_bytes();
+        let scope_uuid = *jazz::tools::AppId::from_name(SERVER).uuid();
+        let jwt = jazz::tools::identity::mint_jazz_self_signed_token(
+            &[9; 32],
+            jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
+            SERVER,
+            3600,
+        )
+        .unwrap();
+        let (issuer, subject) = jazz::tools::unverified_jwt_scope_subject(&jwt).unwrap();
+        let request = serde_json::json!({
+            "registry": format!("{SERVER}/apps/{scope_uuid}/accounts"),
+            "app_id": SERVER,
+            "env": "dev",
+            "account_id": jazz::account_registry::device_account_id(APP.parse().unwrap(), &subject).0.to_string(),
+            "issuer": issuer,
+            "subject": subject,
+            "jwt": jwt,
+            "server_url": null,
+            "claims": {},
+            "founding": APP,
+        });
+        let request = serde_json::to_vec(&request).unwrap();
+        let host = jazz_native_relay_host_new();
+        // The host and lease are owned here until their frees below.
+        unsafe {
+            let lease = jazz_native_relay_host_retain(host, 1);
+            let mut out = JazzNativeRelayBytes::EMPTY;
+            assert_eq!(
+                jazz_native_relay_host_lease_begin_account_session_json(
+                    lease,
+                    request.as_ptr(),
+                    request.len(),
+                    root_bytes.as_ptr(),
+                    root_bytes.len(),
+                    &mut out,
+                ),
+                JazzNativeRelayStatus::Ok
+            );
+            jazz_native_relay_bytes_free(&mut out);
+            {
+                let host = (*lease).lock().unwrap();
+                let owner = host.account_session_owners.values().next().unwrap();
+                assert_eq!(owner.founding.as_deref(), Some(APP));
+                assert_eq!(owner.app_id, SERVER);
+            }
+            jazz_native_relay_host_lease_free(lease);
+            jazz_native_relay_host_free(host);
+        }
+    }
+
+    /// A user the backend signed in encrypts under the app id its backend
+    /// named, as on the web and Node: its owner keeps it as its encryption
+    /// domain.
+    #[test]
+    fn a_backend_user_keeps_the_app_id_as_its_encryption_domain() {
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        let root = tempfile::tempdir().unwrap();
+        let root_bytes = root.path().to_str().unwrap().as_bytes();
+        let mut request = external("alice");
+        request.founding = Some(APP.into());
+        let request = serde_json::to_vec(&request).unwrap();
+        let host = jazz_native_relay_host_new();
+        // The host and lease are owned here until their frees below.
+        unsafe {
+            let lease = jazz_native_relay_host_retain(host, 1);
+            let mut out = JazzNativeRelayBytes::EMPTY;
+            assert_eq!(
+                jazz_native_relay_host_lease_begin_account_session_json(
+                    lease,
+                    request.as_ptr(),
+                    request.len(),
+                    root_bytes.as_ptr(),
+                    root_bytes.len(),
+                    &mut out,
+                ),
+                JazzNativeRelayStatus::Ok
+            );
+            jazz_native_relay_bytes_free(&mut out);
+            {
+                let host = (*lease).lock().unwrap();
+                let owner = host.account_session_owners.values().next().unwrap();
+                assert_eq!(owner.founding.as_deref(), Some(APP));
+            }
+            jazz_native_relay_host_lease_free(lease);
+            jazz_native_relay_host_free(host);
+        }
     }
 
     #[test]

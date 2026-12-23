@@ -27,7 +27,8 @@ export type RelPredicateExpr =
   | { IsNotNull: { column: RelColumnRef } }
   | { In: { left: RelColumnRef; values: RelValueRef[] } }
   | { Contains: { left: RelColumnRef; right: RelValueRef } }
-  | { EnumMatch: { column: RelColumnRef; case: string; payload: RelPredicateExpr } }
+  | { StartsWith: { left: RelColumnRef; right: RelValueRef } }
+  | { EndsWith: { left: RelColumnRef; right: RelValueRef } }
   | { And: RelPredicateExpr[] }
   | { Or: RelPredicateExpr[] }
   | { Not: RelPredicateExpr }
@@ -60,7 +61,7 @@ export type RelOrderByExpr = {
 /**
  * A semantic recursion bound. `MaxDepth: 0` includes the seed and no recursive hop.
  */
-export type RelRecursionBound = "Fixpoint" | { MaxDepth: number };
+type RelRecursionBound = "Fixpoint" | { MaxDepth: number };
 
 export type RelExpr =
   | { TableScan: { table: string; alias?: string } }
@@ -83,7 +84,7 @@ export type RelExpr =
   | { Limit: { input: RelExpr; limit: number } };
 
 /** A numeric lexeme retained only while adapting raw native query JSON to Postcard. */
-export class RawJsonNumber {
+class RawJsonNumber {
   constructor(readonly text: string) {}
 }
 
@@ -163,7 +164,7 @@ export function parseRelationQueryJsonLossless(queryJson: string): unknown {
   return revive(JSON.parse(rewritten));
 }
 
-export type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
+type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
 
 /** A relational policy expression used by the query IR, distinct from the schema DSL AST. */
 export type PolicyIRExpr =
@@ -422,7 +423,18 @@ export function encodeRelationQueryPostcard(relation: RelExpr): Uint8Array {
     }
     tagged(
       value,
-      ["Cmp", "IsNull", "IsNotNull", "In", "Contains", "EnumMatch", "And", "Or", "Not"],
+      [
+        "Cmp",
+        "IsNull",
+        "IsNotNull",
+        "In",
+        "Contains",
+        "And",
+        "Or",
+        "Not",
+        "StartsWith",
+        "EndsWith",
+      ],
       "predicate",
     );
     if ("Cmp" in value) {
@@ -447,12 +459,14 @@ export function encodeRelationQueryPostcard(relation: RelExpr): Uint8Array {
       u64(4);
       column(value.Contains.left);
       nested(() => valueRef(value.Contains.right));
-    } else if ("EnumMatch" in value) {
-      u64(5);
-      column(value.EnumMatch.column);
-      string(value.EnumMatch.case);
-      nested(() => predicate(value.EnumMatch.payload));
+    } else if ("StartsWith" in value || "EndsWith" in value) {
+      // Appended after False (10), so every earlier tag keeps its number.
+      const affix = "StartsWith" in value ? value.StartsWith : value.EndsWith;
+      u64("StartsWith" in value ? 11 : 12);
+      column(affix.left);
+      nested(() => valueRef(affix.right));
     } else if ("And" in value) {
+      // Tag 5 was the removed payload-enum match; the tags after it keep their numbers.
       u64(6);
       collection(value.And.length);
       value.And.forEach((child) => nested(() => predicate(child)));

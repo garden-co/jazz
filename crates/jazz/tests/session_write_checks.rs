@@ -6,14 +6,13 @@
 //! timestamped too far ahead of its clock.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 
 use duplex_transport::duplex;
-use jazz::db::WriteIdentity;
 use jazz::db::{
     Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, ReadTier, UpdateOptions,
     UpsertOptions, block_on,
@@ -22,7 +21,9 @@ use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::tools::{ColumnType, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder};
+use jazz::tools::{
+    ColumnType, OpenTransactionId, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder,
+};
 use jazz::tx::DurabilityTier;
 
 use common::{allow_all_policies, compile_schema, exists, outer_eq, session_eq};
@@ -127,8 +128,16 @@ fn seed(db: &Db, table: &str, row: RowUuid, pairs: &[(&str, Value)]) {
         .iter()
         .map(|(k, v)| ((*k).to_owned(), v.clone()))
         .collect::<BTreeMap<_, _>>();
-    db.seed_settled_mergeable_for_bootstrap(table, row, AuthorSubject::SYSTEM, cells)
-        .unwrap();
+    jazz::db::block_on(db.insert(
+        table,
+        cells,
+        jazz::db::InsertOptions {
+            row_id: Some(row),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
 }
 
 fn text(s: &str) -> Value {
@@ -138,16 +147,16 @@ fn text(s: &str) -> Value {
 /// A user whose `claims.sub` is `sub`, as `db` knows them.
 fn user(db: &Db, n: u8, sub: &str) -> AuthorSubject {
     let author = AuthorSubject::for_test_bytes([0x60 + n; 16]);
-    db.set_identity_claims(
+    jazz::db::block_on(db.set_identity_claims(
         author,
         BTreeMap::from([(jazz::query::provider_claim_key("sub"), text(sub))]),
-    );
+    ));
     author
 }
 
-fn as_session(author: AuthorSubject) -> UpdateOptions {
+fn as_session(db: &Db, author: AuthorSubject) -> UpdateOptions {
     UpdateOptions {
-        identity: WriteIdentity::Session(author),
+        identity: db.session_as_bound(author),
         ..Default::default()
     }
 }
@@ -179,18 +188,59 @@ fn with_check_compares_the_new_row_with_the_old_one() {
         "chats",
         id(1, 1),
         BTreeMap::from([("name".to_owned(), text("project"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect("the name may change");
     let error = block_on(db.update(
         "chats",
         id(1, 1),
         BTreeMap::from([("is_public".to_owned(), Value::Bool(true))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
-    .err()
-    .expect("visibility may not change");
+    .expect_err("visibility may not change");
     assert!(error.message.contains("WITH CHECK"), "{}", error.message);
+}
+
+/// The same check inside one transaction: "the old row" is the row as the
+/// transaction left it (its staged version), as `updateTo`'s `old` columns
+/// compile to `exists chats(id = this.id, col = this.col)`.
+#[test]
+fn with_check_compares_with_the_row_as_the_transaction_left_it() {
+    let db = open(0);
+    seed(
+        &db,
+        "chats",
+        id(1, 2),
+        &[("name", text("general")), ("is_public", Value::Bool(false))],
+    );
+    let alice = user(&db, 1, "alice");
+    let open = OpenTransactionId::new();
+    block_on(db.begin_mergeable(open)).unwrap();
+    block_on(db.tx_ref(open).update(
+        "chats",
+        id(1, 2),
+        BTreeMap::from([("name".to_owned(), text("project"))]),
+        as_session(&db, alice),
+    ))
+    .expect("the name may change");
+    block_on(db.tx_ref(open).update(
+        "chats",
+        id(1, 2),
+        BTreeMap::from([("name".to_owned(), text("launch"))]),
+        as_session(&db, alice),
+    ))
+    .expect("the staged row keeps its visibility, so the name may change again");
+    let error = block_on(db.tx_ref(open).update(
+        "chats",
+        id(1, 2),
+        BTreeMap::from([("is_public".to_owned(), Value::Bool(true))]),
+        as_session(&db, alice),
+    ))
+    .expect_err("visibility may not change, staged or not");
+    assert!(error.message.contains("WITH CHECK"), "{}", error.message);
+    block_on(db.commit_mergeable_handle(open)).expect("the allowed writes commit");
+    assert_eq!(cell(&db, "chats", "name"), text("launch"));
+    assert_eq!(cell(&db, "chats", "is_public"), Value::Bool(false));
 }
 
 /// A policy set is closed: an operation without a declared policy denies
@@ -200,26 +250,24 @@ fn an_operation_without_a_policy_denies_session_writes() {
     let db = open(0);
     seed(&db, "drafts", id(4, 1), &[("body", text("first"))]);
     let alice = user(&db, 1, "alice");
-    let session = WriteIdentity::Session(alice);
+    let session = db.session_as_bound(alice);
     let insert = block_on(db.insert(
         "drafts",
         BTreeMap::from([("body".to_owned(), text("second"))]),
         InsertOptions {
-            identity: session,
+            identity: session.clone(),
             ..Default::default()
         },
     ))
-    .err()
-    .expect("no insert policy");
+    .expect_err("no insert policy");
     assert!(insert.is_authorization_denied(), "{}", insert.message);
     let update = block_on(db.update(
         "drafts",
         id(4, 1),
         BTreeMap::from([("body".to_owned(), text("edited"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
-    .err()
-    .expect("no update policy");
+    .expect_err("no update policy");
     assert!(update.is_authorization_denied(), "{}", update.message);
     let delete = block_on(db.delete(
         "drafts",
@@ -229,8 +277,7 @@ fn an_operation_without_a_policy_denies_session_writes() {
             ..Default::default()
         },
     ))
-    .err()
-    .expect("no delete policy");
+    .expect_err("no delete policy");
     assert!(delete.is_authorization_denied(), "{}", delete.message);
     assert_eq!(cell(&db, "drafts", "body"), text("first"));
 
@@ -252,26 +299,24 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
     let db = open(0);
     seed(&db, "board", id(5, 1), &[("body", text("first"))]);
     let anonymous = AuthorSubject::reserved(AuthorSubject::ANONYMOUS_ISSUER, "visitor").unwrap();
-    let session = WriteIdentity::Session(anonymous);
+    let session = db.session_as_bound(anonymous);
     let insert = block_on(db.insert(
         "board",
         BTreeMap::from([("body".to_owned(), text("second"))]),
         InsertOptions {
-            identity: session,
+            identity: session.clone(),
             ..Default::default()
         },
     ))
-    .err()
-    .expect("anonymous insert");
+    .expect_err("anonymous insert");
     assert!(insert.is_authorization_denied(), "{}", insert.message);
     let update = block_on(db.update(
         "board",
         id(5, 1),
         BTreeMap::from([("body".to_owned(), text("edited"))]),
-        as_session(anonymous),
+        as_session(&db, anonymous),
     ))
-    .err()
-    .expect("anonymous update");
+    .expect_err("anonymous update");
     assert!(update.is_authorization_denied(), "{}", update.message);
     let delete = block_on(db.delete(
         "board",
@@ -281,8 +326,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
             ..Default::default()
         },
     ))
-    .err()
-    .expect("anonymous delete");
+    .expect_err("anonymous delete");
     assert!(delete.is_authorization_denied(), "{}", delete.message);
     assert_eq!(cell(&db, "board", "body"), text("first"));
 
@@ -291,7 +335,7 @@ fn an_anonymous_session_cannot_write_where_policies_allow_it() {
         "board",
         id(5, 1),
         BTreeMap::from([("body".to_owned(), text("edited"))]),
-        as_session(alice),
+        as_session(&db, alice),
     ))
     .expect("the policy allows a signed-in session");
     assert_eq!(cell(&db, "board", "body"), text("edited"));
@@ -311,7 +355,7 @@ fn a_session_write_timestamped_too_far_ahead_is_rejected() {
         .as_millis() as u64;
     let at = |ms: u64| UpdateOptions {
         updated_at_ms: Some(ms),
-        ..as_session(alice)
+        ..as_session(&db, alice)
     };
     let ahead = now + jazz::db::SKEW_TOLERANCE_MS as u64 + 60_000;
     let refused = block_on(db.update(
@@ -320,8 +364,7 @@ fn a_session_write_timestamped_too_far_ahead_is_rejected() {
         BTreeMap::from([("body".to_owned(), text("future"))]),
         at(ahead),
     ))
-    .err()
-    .expect("too far ahead");
+    .expect_err("too far ahead");
     assert_eq!(
         refused.reason,
         Some(jazz::db::Reason::ClientClockTooFarAhead),
@@ -382,7 +425,7 @@ fn a_trusted_links_session_write_is_checked_as_that_session_at_the_authority() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
-        as_session(bob),
+        as_session(&backend, bob),
     ))
     .expect("the replica stages the session write");
     pump();
@@ -394,7 +437,7 @@ fn a_trusted_links_session_write_is_checked_as_that_session_at_the_authority() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("alice"))]),
-        as_session(alice),
+        as_session(&backend, alice),
     ))
     .unwrap();
     pump();
@@ -436,7 +479,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
         "notes",
         id(4, 1),
         BTreeMap::from([("data".to_owned(), text("alice"))]),
-        as_session(alice),
+        as_session(&backend, alice),
     ))
     .expect("the replica stages an update it cannot decide");
     pump();
@@ -449,7 +492,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
         "notes",
         id(4, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
-        as_session(bob),
+        as_session(&backend, bob),
     ))
     .expect("the replica stages the session update");
     // Until the authority answers, the replica shows the staged value, as it
@@ -458,8 +501,7 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
     pump();
     let refusal =
         block_on(backend.wait_for_transaction(update.mergeable_tx_id(), DurabilityTier::Global))
-            .err()
-            .expect("the authority refuses the update, and its wait says so");
+            .expect_err("the authority refuses the update, and its wait says so");
     assert!(
         format!("{refusal:?}").contains("read policy denied UPDATE"),
         "{refusal:?}"
@@ -472,15 +514,14 @@ fn a_replica_leaves_a_relational_read_for_write_to_the_authority() {
         id(4, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
         UpsertOptions {
-            identity: WriteIdentity::Session(bob),
+            identity: backend.session_as_bound(bob),
             ..Default::default()
         },
     ))
     .expect("the replica stages the session upsert");
     pump();
     block_on(backend.wait_for_transaction(upsert.mergeable_tx_id(), DurabilityTier::Global))
-        .err()
-        .expect("the authority refuses the upsert, and its wait says so");
+        .expect_err("the authority refuses the upsert, and its wait says so");
     assert_eq!(cell(&server, "notes", "data"), text("alice"));
     assert_eq!(cell(&backend, "notes", "data"), text("alice"));
 }
@@ -522,15 +563,14 @@ fn a_replica_leaves_a_row_local_read_for_write_to_the_authority() {
         "owned",
         id(7, 1),
         BTreeMap::from([("data".to_owned(), text("bob"))]),
-        as_session(bob),
+        as_session(&backend, bob),
     ))
     .expect("the replica stages the session update");
     assert_eq!(cell(&backend, "owned", "data"), text("bob"));
     pump();
     let refusal =
         block_on(backend.wait_for_transaction(update.mergeable_tx_id(), DurabilityTier::Global))
-            .err()
-            .expect("the authority refuses the update, and its wait says so");
+            .expect_err("the authority refuses the update, and its wait says so");
     assert!(refusal.is_authorization_denied(), "{refusal:?}");
     assert!(
         format!("{refusal:?}").contains("read policy denied UPDATE"),
@@ -545,7 +585,7 @@ fn a_replica_leaves_a_row_local_read_for_write_to_the_authority() {
         "owned",
         id(7, 1),
         BTreeMap::from([("data".to_owned(), text("alice"))]),
-        as_session(alice),
+        as_session(&backend, alice),
     ))
     .expect("the replica stages the owner's update");
     pump();
@@ -595,7 +635,7 @@ fn a_session_links_session_write_is_checked_as_the_link() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("bob as alice"))]),
-        as_session(alice_on_bobs),
+        as_session(&bob_client, alice_on_bobs),
     ))
     .expect("the replica stages the session write");
     pump(&bob_client);
@@ -608,7 +648,7 @@ fn a_session_links_session_write_is_checked_as_the_link() {
         "protected",
         id(3, 1),
         BTreeMap::from([("data".to_owned(), text("alice as bob"))]),
-        as_session(bob_on_alices),
+        as_session(&alice_client, bob_on_alices),
     ))
     .unwrap();
     pump(&alice_client);
@@ -628,10 +668,9 @@ fn a_write_to_a_hidden_row_reads_as_one_to_a_missing_row() {
             "notes",
             row,
             BTreeMap::from([("data".to_owned(), text("bob"))]),
-            as_session(bob),
+            as_session(&db, bob),
         ))
-        .err()
-        .expect("bob may not read notes")
+        .expect_err("bob may not read notes")
     };
     let (hidden, missing) = (update(id(4, 1)), update(id(4, 9)));
     assert!(hidden.is_authorization_denied(), "{}", hidden.message);
@@ -643,12 +682,11 @@ fn a_write_to_a_hidden_row_reads_as_one_to_a_missing_row() {
             "notes",
             row,
             DeleteOptions {
-                identity: WriteIdentity::Session(bob),
+                identity: db.session_as_bound(bob),
                 ..Default::default()
             },
         ))
-        .err()
-        .expect("notes declares no delete policy")
+        .expect_err("notes declares no delete policy")
     };
     let (hidden, missing) = (delete(id(4, 1)), delete(id(4, 9)));
     assert!(hidden.is_authorization_denied(), "{}", hidden.message);

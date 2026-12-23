@@ -154,7 +154,7 @@ class ScriptedRuntimePort {
   }
 }
 
-function runtimeBootstrapFixture(aliveDelayMs = 0) {
+function runtimeBootstrapFixture(aliveDelayMs = 0, runtimeStillMade?: Promise<never>) {
   const sent: Array<{ type?: string; id?: number }> = [];
   const port = new ScriptedRuntimePort((message) => {
     sent.push(message);
@@ -170,17 +170,18 @@ function runtimeBootstrapFixture(aliveDelayMs = 0) {
       readonly port = port;
     },
   );
+  const runtime = {
+    connectUpstreamPeer: () => ({ recvWireFrames: () => [] }),
+    onPeerTransportWork: () => () => undefined,
+    onLocalSettlementChange: () => () => undefined,
+    progressPeerTransport: async () => undefined,
+    retirePeerTransport: async () => undefined,
+    reportRemoteServerTransportError: vi.fn(),
+    reportRemoteMutationError: vi.fn(),
+    flushLocalSettlements: async () => undefined,
+  } as never;
   const connection = new SharedBrowserWorkerConnection(
-    {
-      connectUpstreamPeer: () => ({ recvWireFrames: () => [] }),
-      onPeerTransportWork: () => () => undefined,
-      onLocalSettlementChange: () => () => undefined,
-      progressPeerTransport: async () => undefined,
-      retirePeerTransport: async () => undefined,
-      reportRemoteServerTransportError: vi.fn(),
-      reportRemoteMutationError: vi.fn(),
-      flushLocalSettlements: async () => undefined,
-    } as never,
+    runtimeStillMade ? runtimeStillMade.then(() => runtime) : runtime,
     {
       schema: {},
       dbName: "runtime-budget-controls",
@@ -767,6 +768,28 @@ describe("browser SharedWorker realm identity", () => {
     expect(port.closed).toBe(true);
   });
 
+  it("connects before its runtime exists and asks the worker to attach it once it does", async () => {
+    let made!: () => void;
+    const runtimeMade = new Promise<never>((resolve) => (made = resolve as () => void));
+    const { connection, port, sent } = runtimeBootstrapFixture(0, runtimeMade);
+    expect(sent.find((message) => message.type === "connect-runtime")).toMatchObject({
+      attachWhenAsked: true,
+    });
+    port.emit({ type: "runtime-prepared" });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Nothing to attach yet: the worker holds the admission meanwhile.
+    expect(sent.map((message) => message.type)).not.toContain("attach-runtime");
+    made();
+    await vi.waitFor(() => expect(sent.map((message) => message.type)).toContain("attach-runtime"));
+    port.emit({ type: "runtime-ready" });
+    await expect(connection.ready()).resolves.toBeUndefined();
+    const shutdown = connection.shutdown();
+    await Promise.resolve();
+    port.emit({ type: "result", id: sent.find((message) => message.type === "close")?.id });
+    await shutdown;
+  });
+
   it("names its page lock to the worker only once it holds it", async () => {
     // The worker waits on the lock to notice a page that went away. Asked for
     // before the tab holds it, the worker would be granted it and drop a live
@@ -1219,7 +1242,7 @@ describe("browser SharedWorker realm identity", () => {
     );
 
     expect(current).not.toBe(next);
-    expect(current).toContain('"protocolVersion":"jazz-shared-runtime-v2"');
+    expect(current).toContain('"protocolVersion":"jazz-shared-runtime-v3"');
   });
 });
 

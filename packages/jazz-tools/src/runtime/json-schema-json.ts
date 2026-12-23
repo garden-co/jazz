@@ -11,7 +11,7 @@
  */
 
 /** A whole number written with a fraction or exponent, or too large for `i64`/`u64`. */
-export class IntegralFloat {
+class IntegralFloat {
   constructor(readonly value: number) {}
 }
 
@@ -274,7 +274,7 @@ function toFraction(value: number): [bigint, bigint] {
 function powi(base: number, exponent: number): number {
   let result = 1;
   let factor = base;
-  for (let remaining = exponent; ; ) {
+  for (let remaining = exponent; ;) {
     if (remaining & 1) result *= factor;
     remaining = Math.trunc(remaining / 2);
     if (remaining === 0) break;

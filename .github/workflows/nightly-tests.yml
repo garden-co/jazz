@@ -10,10 +10,25 @@ name: Nightly tests
 #   runtime is measured. PR CI runs one bounded seed.
 # - browser-soak: the two JAZZ_BROWSER_SOAK worker-bridge tests, which no
 #   other workflow enables.
+# - webkit-small-stack: reads many row versions in WebKit with a small stack
+#   and its interpreter only. SQL nested one level per version overflows a
+#   Safari worker's stack (jazz#6844), and no other job runs WebKit.
 # - benchmark-api: benchmark-smoke.sh --compile-ci, which checks every
 #   maintained benchmark API (including `cargo check -p jazz-sim --benches`).
 #   This is its only CI home since the realistic benchmark workflow was
 #   retired on 2026-10-15.
+# - commit-seq-older-core: this tree and a released older core (beta.0, what
+#   Jazz Cloud runs) take turns on one store, and the commit seq row
+#   (jazz#6367) must follow every commit of either. It builds the older tag
+#   from source, so it is too slow for every PR.
+# - e2ee-text-merge-load: the encrypted text merge load bench
+#   (crates/jazz-sim/benches/e2ee_text_merge_load.rs) under
+#   JAZZ_TM_ASSERT_EXACT=1: concurrent writers on large notes must end with
+#   exactly what they typed, on every device, in both worlds. Its corruption
+#   configs (4+ writers on 100 KB+ notes) failed before jazz#6589.
+# - text-merge-differential-fuzz: an hour of random edit scripts through the
+#   jazz-text merge natively and as wasm32, which must agree byte for byte
+#   (crates/jazz-text/conformance). PR CI runs two minutes.
 #
 # A scheduled failure opens (or reopens) one issue per job.
 
@@ -36,7 +51,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:457972f436c36e4d00c31d89fe13506e43afff95fe933e831c0efb4b6f492dba
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -55,13 +70,122 @@ jobs:
           JAZZ_DIFFERENTIAL_CHURN_DEPTHS: "10,1000"
         run: JAZZ_SEED="$(seq -s, 1 300)" dev/t --test maintained_differential --exact maintained_one_shot_differential_oracle -- --ignored
 
+  e2ee-text-merge-fuzz:
+    name: 200-seed encrypted text merge equivalence fuzz
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 120
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # A failing seed prints the line that replays it.
+      - name: Run 200 seeds of 60 steps
+        env:
+          JAZZ_E2EE_MERGE_FUZZ_SEEDS: "200"
+          JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
+        run: cargo test --release -p jazz-sim --test e2ee_text_merge_equivalence -- --nocapture
+
+  e2ee-text-merge-editors:
+    name: Encrypted text merge editors at scale
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # Editors typing into one note, checked against what each typed
+      # (tests/e2ee_text_merge_editors.rs), past CI's two seeds of 3 writers
+      # on 80 KB. A failing seed prints the line that replays it.
+      - name: Run 6 seeds of 4 writers on 200 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "6"
+          JAZZ_E2EE_EDITORS_WRITERS: "4"
+          JAZZ_E2EE_EDITORS_KB: "200"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --test e2ee_text_merge_editors -- --nocapture
+      - name: Run 4 seeds of 8 writers on 100 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "4"
+          JAZZ_E2EE_EDITORS_WRITERS: "8"
+          JAZZ_E2EE_EDITORS_KB: "100"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --test e2ee_text_merge_editors -- --nocapture
+
+  e2ee-text-merge-load:
+    name: Encrypted text merges under concurrent load, exact text
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # Each line: writers, note KB, seconds of typing, seed. A failing run
+      # prints which paragraphs lost or doubled text; JAZZ_TM_DUMP keeps the
+      # notes. The 100 KB+ lines with 4+ writers corrupted text before jazz#6589.
+      - name: Run the load configs with exact text asserted
+        env:
+          JAZZ_TM_ASSERT_EXACT: "1"
+          JAZZ_TM_DRAIN_SECS: "15"
+        shell: bash
+        # GitHub runs bash with -e: each config's failure is caught below so
+        # every config runs, and the step fails at the end if any did.
+        run: |
+          set -uo pipefail
+          cargo bench -p jazz-sim --bench e2ee_text_merge_load --no-run
+          failed=0
+          while read -r writers kb secs seed; do
+            echo "::group::${writers} writers, ${kb} KB, ${secs} s, seed ${seed}"
+            if ! JAZZ_TM_WRITERS="$writers" JAZZ_TM_DOC_KB="$kb" JAZZ_TM_SECS="$secs" JAZZ_SEED="$seed" \
+              cargo bench -p jazz-sim --bench e2ee_text_merge_load </dev/null; then
+              echo "::error::not exact: ${writers} writers, ${kb} KB, seed ${seed}"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<'CONFIGS'
+          2 10 10 1146439
+          8 10 10 1146439
+          2 875 5 1146439
+          4 100 10 1146439
+          4 100 10 99
+          8 100 10 1146439
+          4 875 5 1146439
+          CONFIGS
+          exit "$failed"
+
   browser-soak:
     name: Worker-bridge browser soak
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 60
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:457972f436c36e4d00c31d89fe13506e43afff95fe933e831c0efb4b6f492dba
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -89,13 +213,65 @@ jobs:
           # reaching the config, would otherwise pass with every test skipped.
           grep -E "Tests +2 passed" "${RUNNER_TEMP}/browser-soak.log"
 
+  webkit-small-stack:
+    name: WebKit with a small stack
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      - name: Install WebKit
+        env:
+          # The image holds Chromium only, in a read-only directory that the
+          # setup above checks: only these steps look elsewhere.
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
+        run: pnpm exec playwright install --with-deps webkit
+      - name: Build correctness artifacts
+        run: node dev/gates/ensure-correctness-artifacts.mjs
+      # Correctness artifacts hold an unoptimized WASM build, which overflows
+      # this stack where the released kind of build fits.
+      - name: Build the release WASM packages
+        run: pnpm --filter jazz-wasm build
+      - name: Read many row versions on a small stack
+        env:
+          JAZZ_BROWSER: webkit
+          JAZZ_CORRECTNESS_WASM_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/pkg
+          JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/plain/pkg
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
+          # WebKit keeps 128 KB of this in reserve, so 128 KB are usable. The
+          # interpreter takes more stack than compiled code, and always the
+          # same.
+          JSC_maxPerThreadStackUsage: "262144"
+          JSC_useBBQJIT: "0"
+          JSC_useOMGJIT: "0"
+          NO_COLOR: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Not test:browser:focused, which runs the correctness artifacts.
+          pnpm --dir packages/jazz-tools exec vitest run --config vitest.config.browser.ts \
+            tests/browser/many-row-versions.server.test.ts \
+            | tee "${RUNNER_TEMP}/webkit-small-stack.log"
+          # The test skips itself when the stack is not small.
+          grep -E "Tests +1 passed" "${RUNNER_TEMP}/webkit-small-stack.log"
+
   benchmark-api:
     name: Benchmark API compile
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:457972f436c36e4d00c31d89fe13506e43afff95fe933e831c0efb4b6f492dba
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -109,10 +285,95 @@ jobs:
       - name: Compile maintained benchmark APIs
         run: dev/gates/benchmark-smoke.sh --compile-ci
 
+  # Merge groups run jazz-tools' Durable Object suite on a wasm-opt -O1 host
+  # (same Rust, same fat LTO). This runs it on the -Oz host that ships, so an
+  # -Oz-only break (a wasm-opt miscompile, or the glue or reinstantiation
+  # interacting with optimised code) shows by the next morning, and
+  # build-jazz-packages.yml runs it again before every release.
+  durable-object-release-host:
+    name: Durable Object suite on the release (-Oz) host
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      - name: Build correctness artifacts
+        run: node dev/gates/ensure-correctness-artifacts.mjs
+      - name: Build the release (-Oz) Durable Object host
+        run: pnpm --filter jazz-wasm build:durable-object
+      - name: Build the release (-Oz) backend build
+        run: pnpm --filter jazz-wasm build:backend
+      - name: Run jazz-tools' Durable Object suite on it
+        run: node dev/gates/run-ts-consumers.mjs --shard durable-objects
+
+  commit-seq-older-core:
+    name: Commit seq row across an older core
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      - name: Fetch the older core's tag
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch --depth=1 --no-tags origin "refs/tags/v2.0.0-beta.0:refs/tags/v2.0.0-beta.0"
+      - name: Round trip with beta.0
+        run: node dev/gates/commit-seq-older-core.mjs v2.0.0-beta.0
+
+  text-merge-differential-fuzz:
+    name: Text merge differential fuzz, native against WASM
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 80
+    env:
+      CACHE_SCOPE_REPOSITORY_ID: ${{ github.repository_id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+        with:
+          setup-node: "false"
+          rust-targets: wasm32-wasip1
+      - name: One hour of differential fuzz
+        run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 3600 "${GITHUB_RUN_ID}"
+
   report:
     name: Report nightly failures
     if: ${{ always() && github.event_name == 'schedule' }}
-    needs: [oracle-300, browser-soak, benchmark-api]
+    needs:
+      [
+        oracle-300,
+        e2ee-text-merge-fuzz,
+        e2ee-text-merge-editors,
+        e2ee-text-merge-load,
+        browser-soak,
+        webkit-small-stack,
+        benchmark-api,
+        durable-object-release-host,
+        commit-seq-older-core,
+        text-merge-differential-fuzz,
+      ]
     runs-on: ubuntu-latest
     permissions:
       contents: read

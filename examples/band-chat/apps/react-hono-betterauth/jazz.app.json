@@ -1,6 +1,9 @@
 {
-  "$schema": "https://jazz.tools/schemas/jazz.app.schema.json",
-  "format": 1,
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "$generated": {
+    "by": "jazz-tools generate from schema.ts — edit the TypeScript, not this file",
+    "sha256": "4d7cff3f747bb28f6182fc6dc3bf48b1c74ff0b06241d5564ae48d1fa172825c"
+  },
   "tables": {
     "better_auth_account": {
       "columns": {
@@ -89,7 +92,8 @@
         "reactionsViaMessage": { "reverse": "reactions", "relation": "message" },
         "room": { "rel": "rooms", "column": "roomId" },
         "sender": { "rel": "profiles", "column": "senderId" }
-      }
+      },
+      "indexes": [["roomId", "$createdAt"]]
     },
     "profiles": {
       "columns": {
@@ -266,14 +270,133 @@
           }
         }
       }
+    },
+    "c05382c3683b": {
+      "tables": {
+        "better_auth_account": {
+          "columns": {
+            "accountId": "string",
+            "providerId": "string",
+            "userId": { "type": "uuid", "references": "better_auth_user" },
+            "password": "string?",
+            "createdAt": "timestamp",
+            "updatedAt": "timestamp"
+          }
+        },
+        "better_auth_jwks": {
+          "columns": {
+            "publicKey": "string",
+            "privateKey": "string",
+            "createdAt": "timestamp",
+            "expiresAt": "timestamp?",
+            "alg": "string?",
+            "crv": "string?"
+          }
+        },
+        "better_auth_session": {
+          "columns": {
+            "expiresAt": "timestamp",
+            "token": "string",
+            "createdAt": "timestamp",
+            "updatedAt": "timestamp",
+            "ipAddress": "string?",
+            "userAgent": "string?",
+            "userId": { "type": "uuid", "references": "better_auth_user" }
+          }
+        },
+        "better_auth_user": {
+          "columns": {
+            "name": "string",
+            "email": "string",
+            "emailVerified": "boolean",
+            "image": "string?",
+            "createdAt": "timestamp",
+            "updatedAt": "timestamp"
+          }
+        },
+        "better_auth_verification": {
+          "columns": {
+            "identifier": "string",
+            "value": "string",
+            "expiresAt": "timestamp",
+            "createdAt": "timestamp",
+            "updatedAt": "timestamp"
+          }
+        },
+        "canvases": {
+          "columns": { "roomId": { "type": "uuid", "references": "rooms" }, "title": "string" }
+        },
+        "joinRequests": {
+          "columns": {
+            "roomId": { "type": "uuid", "references": "rooms" },
+            "requester": "uuid",
+            "profileId": { "type": "uuid", "references": "profiles" }
+          }
+        },
+        "messages": {
+          "columns": {
+            "roomId": { "type": "uuid", "references": "rooms" },
+            "senderId": { "type": "uuid", "references": "profiles" },
+            "text": "string",
+            "attachment": "bytes?",
+            "attachmentName": "string?",
+            "attachmentType": "string?",
+            "attachmentSize": "int?",
+            "canvasId": { "type": "uuid", "optional": true, "references": "canvases" }
+          }
+        },
+        "profiles": {
+          "columns": {
+            "author": "uuid",
+            "displayName": "string",
+            "avatar": "bytes?",
+            "avatarType": "string?"
+          }
+        },
+        "reactions": {
+          "columns": {
+            "roomId": { "type": "uuid", "references": "rooms" },
+            "messageId": { "type": "uuid", "references": "messages" },
+            "author": "uuid",
+            "emoji": "string"
+          }
+        },
+        "readMarkers": {
+          "columns": {
+            "roomId": { "type": "uuid", "references": "rooms" },
+            "reader": "uuid",
+            "lastReadAt": "timestamp"
+          }
+        },
+        "roomMembers": {
+          "columns": {
+            "roomId": { "type": "uuid", "references": "rooms" },
+            "memberAuthor": "uuid",
+            "memberProfileId": { "type": "uuid", "optional": true, "references": "profiles" }
+          }
+        },
+        "rooms": { "columns": { "name": "string", "lastActivityAt": "timestamp?" } },
+        "strokes": {
+          "columns": {
+            "canvasId": { "type": "uuid", "references": "canvases" },
+            "roomId": { "type": "uuid", "references": "rooms" },
+            "author": "uuid",
+            "color": "string",
+            "width": "int",
+            "points": { "array": "int" }
+          }
+        }
+      }
     }
   },
   "migrations": [
     {
       "from": "22763a78d819",
+      "to": "c05382c3683b",
       "migrate": {
         "better_auth_account": { "issuer": { "drop": "string", "backwardsDefault": "" } }
       }
-    }
+    },
+    { "from": "c05382c3683b" }
   ]
 }

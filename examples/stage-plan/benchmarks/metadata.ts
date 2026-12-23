@@ -135,16 +135,25 @@ export const stagePlanBenchmarks: BenchmarkMetadata[] = [
     "task-detail operations/s",
     "One task-detail operation = two queries; this is not individual queries/s.",
   ),
-  board(
-    "stage_plan_activity_page[30000]",
-    "file",
-    "StagePlan · activity page from a large log",
-    "Read a 50-row activity page using two indexed equality predicates from a 30,000-row activity log. Page cost should not depend on the log's size (#2026).",
-    "3,000 tasks, 12,000 comments and 30,000 activity rows.",
-    ["One prepared one-shot query and its result count"],
-    "page reads/s",
-    "One bounded-page query per iteration, regardless of the surrounding table size.",
-  ),
+  {
+    ...board(
+      "stage_plan_activity_page[30000]",
+      "file",
+      "StagePlan · activity page from a large log",
+      "Read a 50-row activity page using two indexed equality predicates from a 30,000-row activity log: the second read, right after one untimed check read on a freshly reopened copy of the board. Page cost should not depend on the log's size (#2026).",
+      "3,000 tasks, 12,000 comments and 30,000 activity rows, seeded once; each sample reads its own freshly opened copy of the board's files.",
+      ["One prepared one-shot query, read after its check read, and its result count"],
+      "page reads/s",
+      "One bounded-page query per iteration, regardless of the surrounding table size.",
+    ),
+    excludes: [
+      "Fixture seeding",
+      "Copying the board's files, opening the copy and preparing the query",
+      "The check read on each copy",
+      "Checking the timed read's row count and dropping the copy",
+      "Real-network latency and JS/browser scheduling",
+    ],
+  },
   board(
     "stage_plan_move_card_to_done",
     "file",
@@ -158,33 +167,31 @@ export const stagePlanBenchmarks: BenchmarkMetadata[] = [
   ...[
     [600, 60],
     [6000, 60],
-  ].map(
-    ([rows, lists]): BenchmarkMetadata => ({
-      name: `stage_plan_crew_dashboard[(${rows}, ${lists})]`,
-      title: `StagePlan · crew dashboard with ${lists} live lists`,
-      description:
-        "Open a crew member's dashboard: one overview plus 60 department lists, each an independent subscription from Core to an in-memory foreground; wait for every list to settle.",
-      fixture: `Two crews of ${rows.toLocaleString("en-US")} tasks each; 60 departments per crew. Inherited crew-member permission excludes the other crew's rows. One overview plus ${lists} separately opened department lists.`,
-      storage: "Three independent in-memory Jazz runtimes",
-      includes: [
-        "Query preparation and subscription admission",
-        "Core and foreground progress",
-        "Initial result consumption",
-      ],
-      excludes: [
-        "Seeding, database opening and connection setup",
-        "Teardown, mutation correctness checks",
-        "Serialization, network latency, IndexedDB and React",
-      ],
-      work: {
-        count: lists + 1,
-        unit: "subscriptions/s",
-        explanation:
-          "All initial settled subscriptions per measured dashboard opening; not row throughput.",
-      },
-      source,
-    }),
-  ),
+  ].map(([rows, lists]): BenchmarkMetadata => ({
+    name: `stage_plan_crew_dashboard[(${rows}, ${lists})]`,
+    title: `StagePlan · crew dashboard with ${lists} live lists`,
+    description:
+      "Open a crew member's dashboard: one overview plus 60 department lists, each an independent subscription from Core to an in-memory foreground; wait for every list to settle.",
+    fixture: `Two crews of ${rows.toLocaleString("en-US")} tasks each; 60 departments per crew. Inherited crew-member permission excludes the other crew's rows. One overview plus ${lists} separately opened department lists.`,
+    storage: "Three independent in-memory Jazz runtimes",
+    includes: [
+      "Query preparation and subscription admission",
+      "Core and foreground progress",
+      "Initial result consumption",
+    ],
+    excludes: [
+      "Seeding, database opening and connection setup",
+      "Teardown, mutation correctness checks",
+      "Serialization, network latency, IndexedDB and React",
+    ],
+    work: {
+      count: lists + 1,
+      unit: "subscriptions/s",
+      explanation:
+        "All initial settled subscriptions per measured dashboard opening; not row throughput.",
+    },
+    source,
+  })),
   board(
     "stage_plan_update_under_policy[9000]",
     "memory",

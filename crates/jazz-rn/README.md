@@ -1,13 +1,13 @@
 # jazz-rn
 
 This directory is the native relay package for Jazz's supported React Native
-alpha. Applications use the public `jazz-tools/react-native` client API: open
+client. Applications use the public `jazz-tools/react-native` client API: open
 a session with `createJazzClient` (or `<JazzProvider>` from
 `jazz-tools/expo`), which signs in a device account or your backend's user. The
 [canonical Expo scaffold](https://github.com/garden-co/jazz/tree/main/examples/todo-client-localfirst-expo) shows the
 complete client lifecycle.
 
-The alpha requires a matching native development or release build. Expo Go
+The client requires a matching native development or release build. Expo Go
 cannot contain this native module.
 
 The shared JSI HostObject source plus Rust C ABI opens an account-scoped native
@@ -59,7 +59,7 @@ iOS link that artifact directly from the `jazz-rn-android` and `jazz-rn-ios`
 payloads; neither routes through the obsolete UniFFI library.
 
 The wrapper accepts exactly one ABI version, `NATIVE_RELAY_ABI_V1` (currently
-6, generated from `jazz-native-relay`), and refuses any other native build. That
+8, generated from `jazz-native-relay`), and refuses any other native build. That
 ABI uses opaque host-generated admission capabilities and trusted revocation.
 It defines the shared foreground
 `NativeDb` postcard seam with canonical-query prepare/read/subscribe/drain,
@@ -126,7 +126,7 @@ those are produced by the native artifact/release workflows and are checked sepa
 acceptance app. A source checkout with no staged native artifacts should fail
 at relay use rather than pretend to provide persistence.
 
-## Alpha validation limit
+## Validation limit
 
 The installed-device receipt currently covers two foreground aliases in one
 physical JSI runtime. It does not yet prove two physical JSI runtimes attached

@@ -15,8 +15,13 @@ use crate::schema::{ColumnSchema as JazzColumnSchema, JazzSchema, RuntimeSchema,
 /// Semantic limits on recursively encoded policy expressions.
 pub mod policy_limits;
 
+/// What a `{ column, op, value }` where condition means, for every client.
+pub mod where_condition;
+
 // Stable public syntax and relation-facade vocabulary.
 include!("query/ast.rs");
+#[path = "query/query_wire.rs"]
+mod query_wire;
 include!("query/relation_codec.rs");
 
 // Relation-facade validation and name resolution into the stable query vocabulary.
@@ -38,6 +43,7 @@ include!("query/validation.rs");
 
 // Canonical request ordering, identity bytes, and normalized-facing contracts.
 include!("query/canonical_request.rs");
+include!("query/union_arm_label.rs");
 
 include!("query/doctest_support.rs");
 include!("query/tests.rs");

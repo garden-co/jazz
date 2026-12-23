@@ -1,15 +1,14 @@
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import { CodeBlock, Pre, type CodeBlockProps } from "fumadocs-ui/components/codeblock";
-import * as TabsComponents from "./components/mdx/tabs";
+import { Tab, Tabs } from "./components/mdx/tabs";
 import type { MDXComponents } from "mdx/types";
 import type { ReactNode } from "react";
-import { GenerateAppId } from "./components/mdx/generate-app-id";
-import { CloudConfig } from "./components/mdx/cloud-config";
-import { DeployCommand } from "./components/mdx/deploy-command";
+import { ExperimentalBadge } from "./components/mdx/experimental-badge";
 import { LensDiagram } from "./components/mdx/lens-diagram";
 import { TierSyncDiagram } from "./components/mdx/tier-sync-diagram";
 import { Graph, Sequence } from "./components/mdx/diagram";
 import { WriteTierDiagram } from "./components/mdx/write-tier-diagram";
+import { E2eeKeyHierarchyDiagram } from "./components/mdx/e2ee-key-hierarchy-diagram";
 import { JazzLogo } from "./components/brand/jazz-logo";
 
 type CodeBlockPreProps = CodeBlockProps & {
@@ -52,15 +51,15 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
   return {
     ...defaultMdxComponents,
     pre: CodeBlockPre,
-    ...TabsComponents,
-    GenerateAppId,
-    CloudConfig,
-    DeployCommand,
+    Tab,
+    Tabs,
+    ExperimentalBadge,
     LensDiagram,
     TierSyncDiagram,
     Graph,
     Sequence,
     WriteTierDiagram,
+    E2eeKeyHierarchyDiagram,
     JazzLogo,
     SlideCodeCell,
     ...components,

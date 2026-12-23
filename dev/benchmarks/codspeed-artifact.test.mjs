@@ -18,6 +18,8 @@ import {
   runArgs,
   runCommand,
   seal,
+  rustflags,
+  shippedCfgFlags,
   sourcePathFlags,
   suiteGroups,
   suiteWorkloads,
@@ -35,7 +37,7 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const identity = {
   source: "a".repeat(40),
   run: "12345",
-  compiler: "rustc 1.93.1 (fixture)\nhost: aarch64-unknown-linux-gnu",
+  compiler: "rustc 1.100.0 (fixture)\nhost: aarch64-unknown-linux-gnu",
 };
 
 test("benchmark artifact handoff fails closed on stale or corrupted executables", async (t) => {
@@ -171,6 +173,9 @@ test("each workload builds and runs exactly what it measured on the macro runner
     "music-agent": native("music-agent"),
     "big-label": "--package jazz-example-big-label-benchmark --bench ingest_walltime --bench loads",
     "permissioned-resources": native("permissioned-resources"),
+    // Added after the move, measured as built here from the start.
+    "e2ee-primitives": "--package jazz-e2ee --bench post_quantum",
+    "e2ee-reopen": "--package jazz-e2ee-client --bench reopen",
   };
   assert.deepEqual(workloads, Object.keys(previous));
   for (const [workload, args] of Object.entries(previous)) {
@@ -215,8 +220,18 @@ test("source remapping uses the exact measurement root and rejects checkout drif
       cwd: root,
       encoding: "utf8",
     }).trim(),
-    sourcePathFlags(root),
+    rustflags(root),
   );
+  assert.equal(rustflags(root), `${sourcePathFlags(root)} ${shippedCfgFlags}`);
+});
+
+test("rustflags repeat every cfg that .cargo/config.toml sets", async () => {
+  const config = await readFile(path.join(root, ".cargo/config.toml"), "utf8");
+  const cfgs = [...config.matchAll(/"--cfg",\s*'([^']+)'/g)].map((match) => match[1]);
+  assert.deepEqual(cfgs, ['poly1305_backend="soft"']);
+  for (const cfg of cfgs) {
+    assert.ok(rustflags(root).split(/\s+/).includes(cfg), `${cfg} missing from rustflags`);
+  }
 });
 
 test("timing shim adds only --timings to build, preserving all arguments", async () => {
@@ -287,6 +302,8 @@ test("measurement keeps each workload's former thread stack and timeout", () => 
     "music-agent": { min_stack: stack, timeout: 20 },
     "big-label": { min_stack: "", timeout: 25 },
     "permissioned-resources": { min_stack: stack, timeout: 20 },
+    "e2ee-primitives": { min_stack: "", timeout: 10 },
+    "e2ee-reopen": { min_stack: "", timeout: 15 },
   });
 
   const cli = (action) =>
@@ -442,7 +459,7 @@ test("compiler cache restores across revisions while isolating compatible worklo
   ]) {
     assert.ok(!oldKey.startsWith(render(prefix, change)), "incompatible cache must not restore");
   }
-  assert.match(prefix, /ubuntu2204-rust1\.93\.1-codspeed5\.0\.1-per-workload-absolute-remap/);
+  assert.match(prefix, /ubuntu2204-rust1\.100\.0-codspeed5\.0\.1-per-workload-absolute-remap/);
   assert.match(cache, /path: target\/release/);
   assert.match(workflow, /key: \$\{\{ steps.native-build-cache.outputs.cache-primary-key \}\}/);
   assert.doesNotMatch(workflow, /JAZZ_BENCHMARK_SOURCE/);

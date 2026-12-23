@@ -1,6 +1,6 @@
 import { createOpenTransactionId, type TxId } from "../runtime/client.js";
 import type { WasmDb } from "jazz-wasm";
-import { loadWasmModule, type WasmModule } from "../runtime/wasm-loader.js";
+import { loadWasmModule, type WasmModule, type WasmVariant } from "../runtime/wasm-loader.js";
 import { IndexedDbPageStore } from "../runtime/indexeddb-page-store.js";
 import {
   acquireBrowserPhysicalDatabaseEpoch,
@@ -27,11 +27,17 @@ import {
   type BrowserWorkerLifecycleTrace,
   type BrowserSharedWorkerConnectRequest,
   type BrowserSharedWorkerConnectResponse,
+  type BrowserSharedWorkerAttachRequest,
   type BrowserSharedWorkerBootstrapCancelRequest,
+  type BrowserSharedWorkerBootstrapLivenessRequest,
   type BrowserDeleteStoreRequest,
   type BrowserDeleteStoreResponse,
   type BrowserWorkerInitOptions,
+  type BrowserWorkerLinkFate,
   BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN,
+  BROWSER_STORE_HELD_BY_ANOTHER_BUILD,
+  BROWSER_STORE_OPEN_WITH_NEWER_BUILD,
+  NEWER_BUILD_HANDOFF_MS,
 } from "../runtime/native-runtime/browser-worker-protocol.js";
 // Worker failures cross a MessagePort boundary, so retain enough WASM frames to
 // identify the Rust call site before serializing them for the owning tab.
@@ -42,11 +48,11 @@ import {
   type Transport,
 } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { encodeSchema } from "../runtime/native-runtime/schema-codec.js";
+import { getRuntimeSchemaCacheKey } from "../drivers/schema-wire.js";
 import { deliverMutationErrorToAttachedPeers } from "./mutation-error-delivery.js";
 import { toError } from "../runtime/util.js";
-import type { RemoteLinkState } from "../runtime/remote-link-state.js";
-import { sameLinkStatus, type LinkStatus } from "../runtime/sync-status.js";
-import { compareRuntimeAdmission } from "./runtime-admission.js";
+import { sameLinkStatus } from "../runtime/sync-status.js";
+import { compareBuildLineage, compareRuntimeAdmission } from "./runtime-admission.js";
 
 const DEFAULT_WASM_LOG_LEVEL = "warn";
 
@@ -115,6 +121,14 @@ type RuntimeContext = {
   runtime: NativeRuntimeAdapter | null;
   initialize: Promise<void>;
   closing: Promise<void> | null;
+  /** Handing the store to a newer build of the app (see `handOffToNewerBuild`). */
+  newerBuildHandoff: Promise<void> | null;
+  /**
+   * The exact schemas (`getRuntimeSchemaCacheKey`) of the builds whose tabs
+   * share this store: the one that opened it, and every build differing
+   * only in indexes that it admitted beside it (see `admitSiblingBuild`).
+   */
+  buildSchemas: Set<string>;
   idleReleaseTimer: ReturnType<typeof setTimeout> | null;
   pageStore: IndexedDbPageStore | null;
   disposePageStoreInvalidation: (() => void) | null;
@@ -131,6 +145,18 @@ type RuntimeContext = {
   transportStateEpoch: number;
   transportStateWaiters: Set<() => void>;
   authFailureEpoch: number;
+  /**
+   * Why the server refused the worker's credential, until it accepts one
+   * (a successful auth update, or the upstream connecting again).
+   */
+  authFailure: string | null;
+  /** The server's own words on `authFailure`, where it gave them. */
+  authFailureMessage: string | null;
+  /**
+   * The link fate last sent to this context's tabs, and the runtime error
+   * its `failure` was serialized from. Each tab gets it when it attaches.
+   */
+  linkFate: { fate: BrowserWorkerLinkFate; error: Error | null } | null;
   /** Why writing the store to IndexedDB fails now, or null while it works. */
   storageFailure: string | null;
 };
@@ -228,6 +254,8 @@ const physicalDatabaseOwnerAdmissions = new Map<string, Promise<PhysicalDatabase
 const inspectorControlPorts = new Set<MessagePort>();
 let wasmModulePromise: Promise<WasmModule> | null = null;
 let wasmModuleSource: string | null = null;
+/** The build this realm loaded: one for its whole life, as its name says. */
+let wasmModuleVariant: WasmVariant | null = null;
 let contextInitializationTail: Promise<void> = Promise.resolve();
 let nextResetId = 1;
 // A port has joined this worker but has not yet completed its first durable
@@ -451,14 +479,38 @@ function attachBootstrapPort(
   let operationStarted = false;
   let runtimeAdmission = false;
   const parentLifetime = new AbortController();
+  // A tab that connected before its runtime existed asks to attach here.
+  // Until the worker watches that page's liveness lock, nothing tells it the
+  // page went away (the page posts the lock's name once it is granted), so a
+  // held admission expires as an idle bootstrap port does.
+  let askToAttach!: () => void;
+  let expireAttachHold!: (error: Error) => void;
+  const attachAsked = new Promise<void>((resolve, reject) => {
+    askToAttach = resolve;
+    expireAttachHold = reject;
+  });
+  attachAsked.catch(() => undefined);
+  let attachHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  let livenessWatched = false;
+  const attachHold: AttachHold = {
+    asked: attachAsked,
+    prepared() {
+      if (livenessWatched || bootstrapFinished) return;
+      attachHoldTimer = setTimeout(
+        () => expireAttachHold(new Error(BROWSER_ATTACH_HOLD_EXPIRED)),
+        BOOTSTRAP_IDLE_MS,
+      );
+    },
+  };
   // A vanished page or iframe may never deliver a close message. Probe-only
   // ports remain unclaimed; starting runtime admission or lease allocation
   // clears this timer and uses that operation's own cancellation protocol.
-  const idleTimer = setTimeout(() => closeBootstrapPort(), 30_000);
+  const idleTimer = setTimeout(() => closeBootstrapPort(), BOOTSTRAP_IDLE_MS);
   const finishBootstrap = () => {
     if (bootstrapFinished) return;
     bootstrapFinished = true;
     clearTimeout(idleTimer);
+    clearTimeout(attachHoldTimer);
     pendingBootstrapOperations -= 1;
     maybeCloseWorker();
     retireUnclaimedRuntimeOwners();
@@ -478,6 +530,8 @@ function attachBootstrapPort(
   function onBootstrapMessage(
     messageEvent: MessageEvent<
       | BrowserSharedWorkerConnectRequest
+      | BrowserSharedWorkerAttachRequest
+      | BrowserSharedWorkerBootstrapLivenessRequest
       | BrowserSharedWorkerBootstrapCancelRequest
       | BrowserForegroundNodeLeaseProbeRequest
       | BrowserForegroundNodeLeaseAcquireRequest
@@ -493,6 +547,28 @@ function attachBootstrapPort(
       post(port, { type: "runtime-bootstrap-cancelled" });
       detachBootstrapListeners();
       finishBootstrap();
+      return;
+    }
+    if (message?.type === "attach-runtime" && runtimeAdmission) {
+      clearTimeout(attachHoldTimer);
+      askToAttach();
+      return;
+    }
+    if (message?.type === "bootstrap-liveness-lock" && runtimeAdmission) {
+      // The page went away before it attached: fence the admission as a
+      // cancel does. Attaching (which detaches these listeners) or a cancel
+      // stops the watch, which from now on replaces the hold's expiry.
+      livenessWatched = true;
+      clearTimeout(attachHoldTimer);
+      const locks = (globalThis.navigator as Navigator | undefined)?.locks;
+      locks
+        ?.request(message.name, { signal: parentLifetime.signal }, () => {
+          if (bootstrapFinished) return;
+          parentLifetime.abort();
+          detachBootstrapListeners();
+          finishBootstrap();
+        })
+        .catch(() => undefined);
       return;
     }
     if (operationStarted) return;
@@ -587,10 +663,16 @@ function attachBootstrapPort(
         message.options.authSessionKey,
       );
       post(port, { type: "worker-alive" });
-      void connectTab(port, message, parentLifetime.signal, () => {
-        detachBootstrapListeners();
-        finishBootstrap();
-      });
+      void connectTab(
+        port,
+        message,
+        parentLifetime.signal,
+        () => {
+          detachBootstrapListeners();
+          finishBootstrap();
+        },
+        message.attachWhenAsked ? attachHold : null,
+      );
     } else {
       detachBootstrapListeners();
       if (probedLeaseAttemptId !== null && message.attemptId !== probedLeaseAttemptId) {
@@ -1035,11 +1117,26 @@ function retireUnclaimedRuntimeOwners(): void {
   }
 }
 
+/** How long a bootstrap port may sit without an operation, or a held admission without its page's liveness lock. */
+const BOOTSTRAP_IDLE_MS = 30_000;
+const BROWSER_ATTACH_HOLD_EXPIRED =
+  "The tab did not attach to its prepared runtime in time, and its page's liveness is not watched";
+
+/** A tab connecting before its runtime exists: the worker holds its admission until it asks to attach. */
+interface AttachHold {
+  /** Resolves when the tab asks to attach; rejects when the hold expires. */
+  asked: Promise<void>;
+  /** The worker answered `runtime-prepared`: the hold's expiry starts, unless the page's liveness is watched. */
+  prepared(): void;
+}
+
 async function connectTab(
   port: MessagePort,
   message: BrowserSharedWorkerConnectRequest,
   signal: AbortSignal,
   finishBootstrap: () => void,
+  /** Set when the tab connected before its runtime existed. */
+  attachHold: AttachHold | null = null,
 ): Promise<void> {
   const claim = Symbol("runtime-admission");
   let claimedContext: RuntimeContext | undefined;
@@ -1077,14 +1174,63 @@ async function connectTab(
     if (context && !workerTelemetryCompatible(context.options, message.options)) {
       throw new Error("incompatible persistent browser telemetry configuration");
     }
-    const admission = context
+    let admission = context
       ? compareRuntimeAdmission(context.fingerprint, message.fingerprint, message.options.schema)
       : "admit";
+    // A tab of a build differing only in indexes shares the store once the
+    // store admits its schema beside its own (building its indexes, so its
+    // queries never scan for want of one). If the store refuses it, the
+    // builds are ordered as for any other schema.
+    if (
+      context &&
+      admission === "admit" &&
+      !context.newerBuildHandoff &&
+      Object.keys(message.options.schema).length > 0 &&
+      !context.buildSchemas.has(getRuntimeSchemaCacheKey(message.options.schema))
+    ) {
+      const shared = context;
+      await shared.initialize;
+      assertAdmission();
+      if (shared.closing || contexts.get(key) !== shared) {
+        // Released meanwhile: with no context left, this tab opens the store
+        // with its own schema; another tab's new one is waited for, as for
+        // any build it can't yet share.
+        context = contexts.get(key);
+        if (context) admission = "held-by-another-build";
+      } else if (!admitSiblingBuild(shared, message.options)) {
+        admission = "held-by-another-build";
+      }
+    }
+    // A store being handed to a newer build takes no more tabs of the build
+    // it leaves: they're older than the one waiting for it.
+    if (context?.newerBuildHandoff && admission === "admit") {
+      throw new Error(BROWSER_STORE_OPEN_WITH_NEWER_BUILD);
+    }
+    if (context && admission === "held-by-another-build") {
+      const order = compareBuildLineage(context.options.migrations, message.options.migrations);
+      if (order === "older") throw new Error(BROWSER_STORE_OPEN_WITH_NEWER_BUILD);
+      if (order === "newer") {
+        // A newer build takes the store: the older build's tabs let go (or
+        // are closed), and this tab opens it with its own schema.
+        await handOffToNewerBuild(context);
+        assertAdmission();
+        context = contexts.get(key);
+        admission = context
+          ? compareRuntimeAdmission(
+              context.fingerprint,
+              message.fingerprint,
+              message.options.schema,
+            )
+          : "admit";
+      }
+    }
     if (admission !== "admit") {
       throw new Error(
         admission === "held-by-another-sign-in"
           ? BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN
-          : "incompatible persistent browser configuration",
+          : admission === "held-by-another-build"
+            ? BROWSER_STORE_HELD_BY_ANOTHER_BUILD
+            : "incompatible persistent browser configuration",
       );
     }
     // Only an admitted tab keeps an idle context: a refused one must not
@@ -1108,6 +1254,37 @@ async function connectTab(
       return configureServer(context, message.options);
     });
     assertAdmission();
+    if (attachHold) {
+      const admitted = context;
+      // The store is open and this tab admitted: dial the server now, as
+      // the tab's first message would, so the link is up when the tab's
+      // runtime comes. The claim stays held meanwhile, as for a connect in
+      // flight: the context is not released, and another sign-in or build
+      // is refused just as while this tab connects.
+      await enqueueTransportTransition(admitted, () => {
+        assertAdmission();
+        if (!admitted.explicitlyDisconnected) ensureServerConnection(admitted);
+      });
+      assertAdmission();
+      post(port, { type: "runtime-prepared" });
+      attachHold.prepared();
+      await new Promise<void>((resolve, reject) => {
+        const aborted = () => reject(signal.reason);
+        if (signal.aborted) return aborted();
+        signal.addEventListener("abort", aborted, { once: true });
+        attachHold.asked.then(
+          () => {
+            signal.removeEventListener("abort", aborted);
+            resolve();
+          },
+          (error: unknown) => {
+            signal.removeEventListener("abort", aborted);
+            reject(error);
+          },
+        );
+      });
+      assertAdmission();
+    }
     // No await between the final fence, peer publication and listener handoff.
     attachTab(context, message.tabId, port, message.options.author);
     releaseClaim();
@@ -1171,9 +1348,14 @@ function createContext(
     transportStateEpoch: 0,
     transportStateWaiters: new Set(),
     authFailureEpoch: 0,
+    authFailure: null,
+    authFailureMessage: null,
+    linkFate: null,
     storageFailure: null,
     initialize: Promise.resolve(),
     closing: null,
+    newerBuildHandoff: null,
+    buildSchemas: new Set([getRuntimeSchemaCacheKey(options.schema)]),
     idleReleaseTimer: null,
   };
   const initializeContext = contextInitializationTail.then(() => initialize(context));
@@ -1223,17 +1405,44 @@ async function initialize(context: RuntimeContext): Promise<void> {
         "WASM runtime does not support self-signed client opens; rebuild the matching Jazz WASM artifact",
       );
     }
-    unownedDb = proof
-      ? await wasmModule.WasmDb.openBrowserWithSelfSignedProof(
+    const keyless = options.keyless;
+    if (keyless && typeof wasmModule.WasmDb.openBrowserKeyless !== "function") {
+      throw new Error(
+        "WASM runtime does not support encrypted apps; rebuild the matching Jazz WASM artifact",
+      );
+    }
+    // The keyless open seals under one app id, the one the proof's account
+    // was founded under: a proof for another app's account must not open
+    // this one (nor this app's rows be sealed under the proof's).
+    const domain = keyless?.domain ?? options.appId;
+    if (keyless && proof && (proof.founding ?? proof.appId) !== domain) {
+      throw new Error(
+        `The encrypted app's id (${domain}) is not the one its client proof names (${proof.founding ?? proof.appId})`,
+      );
+    }
+    unownedDb = keyless
+      ? await wasmModule.WasmDb.openBrowserKeyless(
           context.pageStore,
           schema,
           config,
-          proof.token,
-          proof.appId,
-          proof.claimedAuthor,
           options.dbName,
+          keyless.bindings,
+          domain,
+          keyless.environment,
+          proof ?? null,
         )
-      : await wasmModule.WasmDb.openBrowser(context.pageStore, schema, config, options.dbName);
+      : proof
+        ? await wasmModule.WasmDb.openBrowserWithSelfSignedProof(
+            context.pageStore,
+            schema,
+            config,
+            proof.token,
+            proof.appId,
+            proof.claimedAuthor,
+            options.dbName,
+            ...(proof.founding === undefined ? [] : [proof.founding]),
+          )
+        : await wasmModule.WasmDb.openBrowser(context.pageStore, schema, config, options.dbName);
     const runtime = NativeRuntimeAdapter.fromDb(
       unownedDb as never,
       options.schema,
@@ -1250,13 +1459,20 @@ async function initialize(context: RuntimeContext): Promise<void> {
           // End users see a browser's console: plan and SQL go to debug.
           consoleDetail: "summary",
         },
+        subscriptionBacklogRows: options.subscriptionBacklogRows,
       },
     );
     context.runtime = runtime;
+    // A new runtime starts a new link: a refusal of the old one's credential
+    // is its own to report again.
+    context.linkFate = null;
+    context.authFailure = null;
     unownedDb = null;
-    context.runtime.onAuthFailure((reason) => {
+    context.runtime.onAuthFailure((reason, message) => {
       context.authFailureEpoch += 1;
-      broadcast(context, { type: "auth-failure", reason });
+      context.authFailure = reason;
+      context.authFailureMessage = message ?? null;
+      publishLinkFate(context);
     });
     context.runtime.onStorageFailure((message) => {
       // Tabs reject their writes' local waits while it lasts: the worker
@@ -1273,32 +1489,31 @@ async function initialize(context: RuntimeContext): Promise<void> {
         post(peer.port, { type: "mutation-error", event: received }),
       );
     });
-    let announced: { state: RemoteLinkState; link: LinkStatus } | null = null;
-    const announceLink = () => {
+    // The link's state, its failure and the auth refusal are one latched
+    // value per context (#4808): a tab attaching later must learn what one
+    // attached all along did, so none of it travels as a one-off event.
+    const publish = () => {
       // Only the current runtime speaks for this namespace's upstream.
+      if (context.runtime === runtime) publishLinkFate(context);
+    };
+    runtime.onRemoteLinkStateChange(publish, new AbortController().signal);
+    runtime.onUpstreamLinkStatusChange(publish, new AbortController().signal);
+    runtime.onServerTransportError(publish);
+    // The worker's own link is what its tabs' first loads wait on: tell its
+    // read gate, as a tab's connection manager tells the tab's. Untold, the
+    // gate sees no server until the upstream attaches, and serves a first
+    // load that reaches the worker while it dials from the worker's store
+    // (an empty or stale answer, just before the link connects).
+    let reportedLink: ReturnType<typeof runtime.remoteLinkState> | null = null;
+    const reportLink = () => {
       if (context.runtime !== runtime) return;
       const state = runtime.remoteLinkState();
-      const link = runtime.upstreamLinkStatus();
-      // Both sources can report one transition; attaching peers get their own copy.
-      if (announced?.state === state && sameLinkStatus(announced.link, link)) return;
-      announced = { state, link };
-      broadcast(context, { type: "remote-link", state, link });
+      if (state === reportedLink) return;
+      reportedLink = state;
+      runtime.setRemoteLinkHint(state);
     };
-    runtime.onRemoteLinkStateChange(announceLink, new AbortController().signal);
-    runtime.onUpstreamLinkStatusChange(announceLink, new AbortController().signal);
-    context.runtime.onServerTransportError((error, { retrying }) => {
-      // Transport failures are foreground events, not authority fates or
-      // durable notifications. Only peers that have completed admission own a
-      // tab runtime capable of rejecting an active remote wait.
-      for (const peer of context.peers.values()) {
-        if (!peer.subscriber || !peer.pump) continue;
-        post(peer.port, {
-          type: "transport-error",
-          error: serializeBrowserRelayError(error),
-          retrying,
-        });
-      }
-    });
+    runtime.onRemoteLinkStateChange(reportLink, new AbortController().signal);
+    reportLink();
     if (options.logLevel === "trace") {
       context.disposeAuxiliaryTrace = context.runtime.onAuxiliaryTrace((entries) => {
         broadcast(context, {
@@ -1341,24 +1556,40 @@ function prefetchWorkerWasmModule(
 async function loadWorkerWasmModule(
   runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
 ): Promise<WasmModule> {
+  const variant = workerWasmVariant(runtimeSources);
+  if (wasmModulePromise && wasmModuleVariant !== variant) {
+    throw new Error(
+      `this SharedWorker runs the ${wasmModuleVariant} WASM build, not the ${variant} one; start a worker scoped to the ${variant} build`,
+    );
+  }
   const source = workerWasmSource(runtimeSources);
   if (wasmModulePromise && (!source || wasmModuleSource !== source)) {
     throw new Error(
       "incompatible WASM asset source for this SharedWorker; start a worker scoped to the new asset URL",
     );
   }
+  // The sources name the build (`wasmVariant`).
   const load = wasmModulePromise ?? loadWasmModule(runtimeSources);
   wasmModulePromise = load;
   wasmModuleSource = source;
+  wasmModuleVariant = variant;
   try {
     return await load;
   } catch (error) {
     if (wasmModulePromise === load) {
       wasmModulePromise = null;
       wasmModuleSource = null;
+      wasmModuleVariant = null;
     }
     throw error;
   }
+}
+
+/** The build a page asked this worker for: plain (no end-to-end encryption) or full. */
+function workerWasmVariant(
+  runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
+): WasmVariant {
+  return runtimeSources?.wasmVariant === "plain" ? "plain" : "full";
 }
 
 function workerWasmSource(
@@ -1880,11 +2111,10 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
           if (peer.context.storageFailure !== null) {
             post(peer.port, { type: "storage-failure", message: peer.context.storageFailure });
           }
-          post(peer.port, {
-            type: "remote-link",
-            state: activeRuntime.remoteLinkState(),
-            link: activeRuntime.upstreamLinkStatus(),
-          });
+          // The tab's runtime takes the link's fate before its first reply:
+          // a refusal the worker already holds fails its Global waits too.
+          const latched = publishLinkFate(peer.context);
+          if (latched && !latched.sent) post(peer.port, { type: "link-fate", fate: latched.fate });
           result(peer, message.id, undefined, {
             peerAuthority,
             workerRealmId,
@@ -1933,7 +2163,10 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
         peer.context.serverAuthJson = message.authJson;
         await publishWorkerSessionClaims(peer.context, message.sessionClaims);
       });
-      if (!authenticationRejected) broadcast(peer.context, { type: "auth-restored" });
+      if (!authenticationRejected) {
+        peer.context.authFailure = null;
+        publishLinkFate(peer.context);
+      }
       return;
     }
     if (message.type === "disconnect") {
@@ -1998,6 +2231,9 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
         if (dial) {
           activeRuntime.connect(serverUrl, authJson);
           await activeRuntime.waitForUpstreamServerConnection();
+          // The server admitted this credential.
+          peer.context.authFailure = null;
+          publishLinkFate(peer.context);
         }
         peer.context.serverAuthJson = authJson;
         if (own) await publishWorkerSessionClaims(peer.context, message.sessionClaims);
@@ -2202,6 +2438,60 @@ function detachPeerRuntime(peer: TabPeer): void {
   peer.pendingFrames.length = 0;
 }
 
+/**
+ * Recompute the link fate this context's tabs should hold, from its runtime's
+ * link and upstream failure and the worker's auth refusal, and send it to
+ * every admitted tab if it changed (`sent`). A tab being admitted is sent
+ * the returned fate itself when it was not.
+ */
+function publishLinkFate(
+  context: RuntimeContext,
+): { fate: BrowserWorkerLinkFate; sent: boolean } | null {
+  const runtime = context.runtime;
+  if (!runtime) return null;
+  const previous = context.linkFate;
+  const state = runtime.remoteLinkState();
+  // An upstream that admits the worker again has accepted its credential.
+  if (state === "connected" && previous && previous.fate.state !== "connected")
+    context.authFailure = null;
+  const failure = runtime.upstreamFailure();
+  const error = failure?.error ?? null;
+  const fate: BrowserWorkerLinkFate = {
+    state,
+    link: runtime.upstreamLinkStatus(),
+    // The same failure keeps its serialized form, so it compares equal.
+    failure:
+      failure && previous?.error === error && previous.fate.failure?.retrying === failure.retrying
+        ? previous.fate.failure
+        : failure && {
+            error: serializeBrowserRelayError(failure.error),
+            retrying: failure.retrying,
+          },
+    authFailure: context.authFailure,
+    // Only with a refusal the server gave its words for.
+    ...(context.authFailure !== null && context.authFailureMessage !== null
+      ? { authFailureMessage: context.authFailureMessage }
+      : {}),
+  };
+  if (previous && sameLinkFate(previous.fate, fate)) return { fate: previous.fate, sent: false };
+  context.linkFate = { fate, error };
+  for (const peer of context.peers.values()) {
+    if (!peer.subscriber || !peer.pump) continue;
+    post(peer.port, { type: "link-fate", fate });
+  }
+  return { fate, sent: true };
+}
+
+function sameLinkFate(a: BrowserWorkerLinkFate, b: BrowserWorkerLinkFate): boolean {
+  return (
+    a.state === b.state &&
+    sameLinkStatus(a.link, b.link) &&
+    a.authFailure === b.authFailure &&
+    a.failure?.retrying === b.failure?.retrying &&
+    a.failure?.error === b.failure?.error
+  );
+}
+
 function broadcast(context: RuntimeContext, event: BrowserFollowerPortEvent): void {
   for (const peer of context.peers.values()) post(peer.port, event);
 }
@@ -2250,6 +2540,74 @@ async function finalizeContextStorageReset(context: RuntimeContext): Promise<voi
   // Web Lock must nevertheless be released so a successor can claim the new
   // physical epoch.
   await releasePhysicalDatabaseOwner(context.options.dbName).catch(() => undefined);
+}
+
+/**
+ * Hand `context`'s store to a newer build of the app: tell its tabs (each
+ * makes its writes durable, closes with `releaseContext` and reloads), wait
+ * for them to go for at most `NEWER_BUILD_HANDOFF_MS`, close the ones that
+ * haven't (a frozen or unresponsive tab: what it hadn't sent is lost), and
+ * release the context. Every newer tab asking meanwhile shares one handoff.
+ */
+/** How long a forced handoff waits for the closed tabs' received frames to be applied. */
+const FORCED_CLOSE_SETTLE_MS = 1_000;
+
+async function handOffToNewerBuild(context: RuntimeContext): Promise<void> {
+  context.newerBuildHandoff ??= (async () => {
+    broadcast(context, { type: "newer-build-waiting" });
+    const deadline = Date.now() + NEWER_BUILD_HANDOFF_MS;
+    const stillOpen = () => contexts.get(context.key) === context;
+    while (
+      stillOpen() &&
+      (context.peers.size > 0 || context.pendingAdmissionTasks > 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (!stillOpen()) return;
+    // Apply what the tabs still here already sent (bounded: their own
+    // durability is theirs), as a closing tab's flush would have, then tell
+    // them (those that can hear it) before closing them, a task later: a port
+    // closed in the same task can drop the message. Frames still on their
+    // way are lost, as a crashed tab's are.
+    await Promise.race([
+      Promise.all([...context.peers.values()].map((peer) => peer.pump?.settleInbound())),
+      new Promise((resolve) => setTimeout(resolve, FORCED_CLOSE_SETTLE_MS)),
+    ]).catch(() => undefined);
+    if (!stillOpen()) return;
+    broadcast(context, { type: "closed-for-newer-build" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (!stillOpen()) return;
+    closeContextPeers(context);
+    // Returns early while another tab is mid-admission to this context: it
+    // stays, and the newer tab's admission is refused as held by another
+    // build, so it waits and tries again.
+    await releaseIdleContext(context);
+  })().finally(() => {
+    context.newerBuildHandoff = null;
+  });
+  await context.newerBuildHandoff;
+}
+
+/**
+ * Admit the build of `options` (a joining tab's) into `context`'s open store
+ * beside the schema it opened with, when its schema differs only in indexes
+ * (the admission check found the rest equal). Whether the tab may share the
+ * store: `false` when the store refused it, admitting nothing.
+ */
+function admitSiblingBuild(context: RuntimeContext, options: BrowserWorkerInitOptions): boolean {
+  if (Object.keys(options.schema).length === 0) return true;
+  const key = getRuntimeSchemaCacheKey(options.schema);
+  if (context.buildSchemas.has(key)) return true;
+  if (!context.runtime) return false;
+  try {
+    context.runtime.admitSiblingBuild(options.schema, options.migrations);
+  } catch (error) {
+    console.warn("Jazz: this store can't share another build of the app", error);
+    return false;
+  }
+  context.buildSchemas.add(key);
+  return true;
 }
 
 async function releaseIdleContext(context: RuntimeContext): Promise<void> {

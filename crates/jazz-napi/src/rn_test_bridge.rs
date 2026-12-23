@@ -474,6 +474,27 @@ pub fn foreground_response_corpus() -> Result<String> {
             issuer: "fixture-issuer".into(),
             user_id: "fixture-user".into(),
         },
+        ForegroundDbCommandResponse::ReportedRows {
+            rows: vec![9, 8],
+            unreadable_json: r#"[{"table":"notes","id":"λ","column":null,"code":"key-pending"}]"#
+                .into(),
+        },
+        ForegroundDbCommandResponse::SubscriptionEvents {
+            events: vec![ForegroundSubscriptionEvent::UnreadableDelta {
+                reset: true,
+                settled: false,
+                tier: "Local".into(),
+                delta: vec![7],
+                unreadable_json:
+                    r#"[{"table":"notes","id":"λ","column":"body","code":"key-unavailable"}]"#
+                        .into(),
+            }],
+        },
+        ForegroundDbCommandResponse::PastRows {
+            answered_at: 1_843_405_235_200_000,
+            rows: vec![9, 8],
+            unreadable_json: "[]".into(),
+        },
     ];
     let bytes = responses
         .iter()

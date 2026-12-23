@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { schema as s } from "../index.js";
+import { testApp } from "../testing/index.js";
 import { acceptDeviceAccounts, createJazz, memory } from "../backend/index.js";
 import type { AccountStore } from "../accounts/persistence.js";
 import { DeviceAccountNeedsStoreError } from "../accounts/process-store.js";
@@ -13,14 +13,13 @@ import { createJazzClient } from "../client/index.js";
 // `store` of its own: the documented path of "In Node, Deno, Bun or a CLI"
 // (docs/content/docs/setup/auth/backend.mdx).
 
-const app = s.defineApp(
-  { todos: s.table({ title: s.string(), owner: s.uuid() }, {}) },
-  { migrations: "none" },
-);
-const permissions = s.definePermissions(app, ({ policy, session }) => {
-  policy.todos.allowRead.where({ owner: session.user });
-  policy.todos.allowInsert.where({ owner: session.user });
+const app = testApp({
+  tables: { todos: { columns: { title: "string", owner: "uuid" } } },
 });
+const permissions = {
+  format: 1,
+  tables: { todos: { read: "owner = session.user", insert: "owner = session.user" } },
+};
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -88,7 +87,10 @@ describe("createJazzClient on Node without a store", () => {
     const row = await session.db.insert(app.todos, { title: "from the CLI", owner }).wait({
       tier: "global",
     });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+    // The backend's own database: a client of its Jazz, closed before it.
+    const backend = await jazz.createClient();
+    cleanups.push(() => backend.close({ timeoutMs: 0 }));
+    const [written] = await backend.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
     expect(written?.$createdBy).toMatchObject({ account: owner });
 
     // Asking the backend again keeps the same user.

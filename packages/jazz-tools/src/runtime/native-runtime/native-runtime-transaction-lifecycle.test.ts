@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   PostcardWriter,
   createRecord,
@@ -12,9 +12,11 @@ import { NativeRuntimeAdapter } from "./native-runtime-adapter.js";
 import { parseSnapshotRef, UnsupportedSnapshotError } from "../snapshot-ref.js";
 import {
   createOpenTransactionId,
+  StreamingPublicationTimeoutError,
   type TxId,
   type MutationErrorEvent,
   type OpenTransactionId,
+  type StreamingInsertResult,
 } from "../client.js";
 
 function beginTestBatch(runtime: NativeRuntimeAdapter, userId?: string): OpenTransactionId {
@@ -322,6 +324,108 @@ it("drains an already admitted streaming mutation before returning its foregroun
   expect(await handoff).toBe(42n);
   await runtime.close();
 });
+
+it.each(["standalone", "transaction"])(
+  "gives %s stream publication a fresh deadline after a slow source",
+  async (mode) => {
+    vi.useFakeTimers();
+    try {
+      let release!: () => void;
+      const stuck = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const finish = vi
+        .fn()
+        .mockImplementationOnce(() => new Promise<void>((resolve) => setTimeout(resolve, 9_999)))
+        .mockImplementationOnce(() => stuck);
+      const runtime = new NativeRuntimeAdapter(
+        {
+          openMemory: () =>
+            fakeDb({
+              beginStreamingMutation: () => ({
+                push: () => undefined,
+                finish: async () => {
+                  await finish();
+                  return fakeWrite();
+                },
+                finishInTransaction: finish,
+                abort: () => true,
+              }),
+              tick: () => undefined,
+            }),
+        } as never,
+        testSchema,
+        new Uint8Array(16),
+        TEST_RUNTIME_AUTHOR,
+        1,
+        true,
+      );
+      const tx = mode === "transaction" ? beginTestBatch(runtime) : undefined;
+      const context = tx && JSON.stringify({ transaction_id: tx });
+      const write = (id?: string) =>
+        runtime.streamingMutation(
+          "insert",
+          "todos",
+          {},
+          "title",
+          (async function* () {
+            await new Promise((resolve) => setTimeout(resolve, 15_000));
+            yield "slow source";
+          })(),
+          context,
+          id,
+        );
+      const first = write();
+      await vi.advanceTimersByTimeAsync(24_999);
+      await expect(first).resolves.toBeDefined();
+
+      const refused = vi.fn<(error: unknown) => void>();
+      const id = "00000000-0000-7000-8000-000000000002";
+      const second = write(id).catch(refused);
+      await vi.advanceTimersByTimeAsync(24_999);
+      expect(finish).toHaveBeenCalledTimes(2);
+      expect(refused).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(refused).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "TimeoutError",
+          message: expect.stringContaining("may still complete"),
+          rowId: id,
+          settled: expect.any(Promise),
+        }),
+      );
+      const error = refused.mock.calls[0]![0];
+      expect(error).toBeInstanceOf(StreamingPublicationTimeoutError);
+      if (!(error instanceof StreamingPublicationTimeoutError)) throw error;
+      expectTypeOf(error.rowId).toEqualTypeOf<string>();
+      expectTypeOf(error.settled).toEqualTypeOf<Promise<StreamingInsertResult>>();
+
+      const queuedId = "00000000-0000-7000-8000-000000000003";
+      const queued = write(queuedId).catch(refused);
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(refused).toHaveBeenCalledTimes(2);
+      expect(refused.mock.calls[1]![0]).toMatchObject({
+        name: "TimeoutError",
+        message: "Streaming write timed out before publication started",
+      });
+      expect(refused.mock.calls[1]![0]).not.toBeInstanceOf(StreamingPublicationTimeoutError);
+      release();
+      await expect(error.settled).resolves.toMatchObject({ id, kind: tx ? "staged" : "committed" });
+      await Promise.all([second, queued]);
+
+      const retry = write(queuedId);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(retry).resolves.toMatchObject({
+        id: queuedId,
+        kind: tx ? "staged" : "committed",
+      });
+      await runtime.close();
+      expect(finish).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("waits for a failed stream's native abort before foreground handoff", async () => {
   let releaseSource!: () => void;
@@ -1192,6 +1296,12 @@ it.each([
     "serialization_conflict",
     "Serializable transaction conflicted with another write",
   ],
+  [
+    "outcome_unknown",
+    "WriteRejected: the server may already have applied it",
+    "outcome_unknown",
+    "the server may already have applied it",
+  ],
   ...(
     [
       ["row_already_deleted", "row already deleted: 00000000-0000-0000-0000-000000000045"],
@@ -1630,3 +1740,318 @@ it.each([
     runtime.rollbackTransaction(id);
   },
 );
+
+/** A runtime whose binding's mutation-error callback the test drives. */
+function runtimeWithBindingEvents(): {
+  runtime: NativeRuntimeAdapter;
+  emit: (event: MutationErrorEvent) => void;
+} {
+  let callback: ((event: MutationErrorEvent) => void) | undefined;
+  const runtime = new NativeRuntimeAdapter(
+    {
+      openMemory: () =>
+        fakeDb({
+          onMutationError: (registered: (event: MutationErrorEvent) => void) => {
+            callback = registered;
+          },
+        }),
+    } as never,
+    testSchema,
+    new Uint8Array(16),
+    TEST_RUNTIME_AUTHOR,
+    1,
+    true,
+  );
+  return { runtime, emit: (event) => callback?.(event) };
+}
+
+function refusal(txId: TxId, extra: Partial<MutationErrorEvent>): MutationErrorEvent {
+  return {
+    code: "permission_denied",
+    reason: "Write rejected by server authorization",
+    transaction: {
+      transactionId: txId,
+      kind: "mergeable",
+      sealed: true,
+      latestSettlement: {
+        kind: "rejected",
+        transactionId: txId,
+        code: "permission_denied",
+        reason: "Write rejected by server authorization",
+      },
+    },
+    ...extra,
+  };
+}
+
+it("passes a refusal's detail and rows through to onMutationError", () => {
+  const { runtime, emit } = runtimeWithBindingEvents();
+  const listener = vi.fn();
+  runtime.onMutationError(listener);
+  const txId = "00000000000070008000000000000051" as TxId;
+  const event = refusal(txId, {
+    detail: "UPDATE policy (WITH CHECK) denied the new row in `todos`",
+    rows: [{ table: "todos", id: "00000000-0000-0000-0000-000000000051" }],
+    handled: false,
+  });
+
+  emit(event);
+
+  expect(listener).toHaveBeenCalledExactlyOnceWith(event);
+});
+
+describe("a refusal that arrives after a wait for its write ended", () => {
+  const TX = "00000000000070008000000000000054" as TxId;
+  const denied = () =>
+    Object.assign(
+      new Error("WriteRejected: authorization_denied: INSERT policy denied the new row"),
+      { code: "write_rejected", reason: "authorization_denied" },
+    );
+
+  function settledByTest() {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((accept, refuse) => {
+      resolve = accept;
+      reject = refuse;
+    });
+    return { promise, resolve, reject };
+  }
+
+  /** One write whose tiers the test settles, and the events its app gets. */
+  async function waitedWrite(options?: { includeHandled: boolean }) {
+    const tiers = { local: settledByTest(), global: settledByTest() };
+    let emit!: (event: MutationErrorEvent) => void;
+    const write = {
+      txId: TX,
+      payload: new Uint8Array(),
+      wait: (tier: "local" | "global") => tiers[tier].promise,
+      writeState: () => ({}),
+    };
+    const runtime = new NativeRuntimeAdapter(
+      {
+        openMemory: () =>
+          fakeDb({
+            insert: () => write,
+            onMutationError: (registered: typeof emit) => {
+              emit = registered;
+            },
+          }),
+      } as never,
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    const listener = vi.fn();
+    runtime.onMutationError(listener, options);
+    runtime.insert(
+      "todos",
+      { title: { type: "Text", value: "refused late" } },
+      null,
+      "00000000-0000-0000-0000-000000000054",
+    );
+    return {
+      runtime,
+      listener,
+      tiers,
+      emit: (event: MutationErrorEvent) => emit(event),
+      /** The server refuses the write, which the binding takes as handled. */
+      refuse: async (error: Error = denied()) => {
+        tiers.global.reject(error);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        emit(refusal(TX, { handled: true }));
+      },
+    };
+  }
+
+  async function endedWait(runtime: NativeRuntimeAdapter, ready?: Promise<void>) {
+    const control = new AbortController();
+    const wait = runtime.waitForTransaction(TX, "global", { signal: control.signal, ready });
+    wait.catch(() => undefined);
+    await Promise.resolve();
+    return {
+      end: async () => {
+        control.abort(new Error("stopped waiting"));
+        await expect(wait).rejects.toThrow("stopped waiting");
+      },
+    };
+  }
+
+  it("goes to onMutationError as unhandled", async () => {
+    const { runtime, listener, refuse } = await waitedWrite();
+    await (await endedWait(runtime)).end();
+    await refuse();
+    expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: false }));
+  });
+
+  it("is unhandled for a listener of handled refusals too", async () => {
+    const { runtime, listener, refuse } = await waitedWrite({ includeHandled: true });
+    await (await endedWait(runtime)).end();
+    await refuse();
+    expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: false }));
+  });
+
+  it("stays with another wait that reports it", async () => {
+    const { runtime, listener, refuse } = await waitedWrite();
+    const reporting = runtime.waitForTransaction(TX, "global");
+    const reported = expect(reporting).rejects.toMatchObject({ kind: "rejected" });
+    await (await endedWait(runtime)).end();
+    await refuse();
+    await reported;
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("goes to onMutationError though a local wait succeeded", async () => {
+    const { runtime, listener, tiers, refuse } = await waitedWrite();
+    await (await endedWait(runtime)).end();
+    tiers.local.resolve();
+    await runtime.waitForTransaction(TX, "local");
+    await refuse();
+    expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: false }));
+  });
+
+  it("stays with a wait that reports it under any code", async () => {
+    // A refusal the wire has no code for arrives as `protocol`.
+    const protocol = Object.assign(new Error("refused by the server"), { code: "protocol" });
+    for (const includeHandled of [false, true]) {
+      const { runtime, listener, refuse } = await waitedWrite({ includeHandled });
+      const reported = expect(runtime.waitForTransaction(TX, "global")).rejects.toBe(protocol);
+      await refuse(protocol);
+      await reported;
+      if (includeHandled)
+        expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: true }));
+      else expect(listener).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["reports the refusal", "is aborted first"])(
+    "leaves a wait that %s its own error though the listener throws",
+    async (how) => {
+      const aborted = how === "is aborted first";
+      const { runtime, listener, refuse } = await waitedWrite({ includeHandled: !aborted });
+      listener.mockImplementation(() => {
+        throw new Error("the listener failed");
+      });
+      const ready = settledByTest();
+      const control = new AbortController();
+      const wait = runtime.waitForTransaction(TX, "global", {
+        ready: ready.promise,
+        signal: control.signal,
+      });
+      const ended = aborted
+        ? expect(wait).rejects.toThrow("stopped waiting")
+        : expect(wait).rejects.toMatchObject({ kind: "rejected" });
+      await refuse();
+      expect(listener).not.toHaveBeenCalled();
+
+      const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        if (aborted) control.abort(new Error("stopped waiting"));
+        else ready.resolve();
+        await ended;
+        expect(logged).toHaveBeenCalledExactlyOnceWith(
+          "A Jazz mutation error listener threw",
+          expect.objectContaining({ message: "the listener failed" }),
+        );
+      } finally {
+        logged.mockRestore();
+      }
+      expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: !aborted }));
+    },
+  );
+
+  it.each(["before", "after"])(
+    "goes out once when a second wait, started %s its settlement failed, reports it",
+    async (when) => {
+      const { runtime, listener, tiers, emit } = await waitedWrite({ includeHandled: true });
+      const first = await endedWait(runtime, new Promise<void>(() => undefined));
+      // The event comes first, and is held for the first wait.
+      emit(refusal(TX, { handled: true }));
+      const failed = async () => {
+        tiers.global.reject(denied());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      };
+      if (when === "after") await failed();
+      const second = runtime.waitForTransaction(TX, "global");
+      const reported = expect(second).rejects.toMatchObject({ kind: "rejected" });
+      if (when === "before") await failed();
+      await reported;
+      await first.end();
+      expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: true }));
+    },
+  );
+
+  it("goes nowhere once the runtime closed", async () => {
+    const held = await waitedWrite();
+    const wait = await endedWait(held.runtime, new Promise<void>(() => undefined));
+    await held.refuse();
+    await held.runtime.close();
+    await wait.end().catch(() => undefined);
+
+    const late = await waitedWrite();
+    await (await endedWait(late.runtime)).end();
+    await late.runtime.close();
+    await late.refuse();
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(held.listener).not.toHaveBeenCalled();
+    expect(late.listener).not.toHaveBeenCalled();
+  });
+
+  it("is no longer expected once the write has an outcome", async () => {
+    const claimed = (runtime: NativeRuntimeAdapter) =>
+      (runtime as unknown as { claimedWaits: Map<TxId, unknown> }).claimedWaits.size;
+
+    // Accepted, though a local wait failed for another reason.
+    const accepted = await waitedWrite();
+    const local = expect(accepted.runtime.waitForTransaction(TX, "local")).rejects.toThrow("disk");
+    accepted.tiers.local.reject(Object.assign(new Error("Storage: disk"), { code: "storage" }));
+    await local;
+    expect(claimed(accepted.runtime)).toBe(1);
+    accepted.tiers.global.resolve();
+    await accepted.runtime.waitForTransaction(TX, "global");
+    expect(claimed(accepted.runtime)).toBe(0);
+
+    // Refused, with its event delivered.
+    const refused = await waitedWrite();
+    await (await endedWait(refused.runtime)).end();
+    expect(claimed(refused.runtime)).toBe(1);
+    await refused.refuse();
+    expect(claimed(refused.runtime)).toBe(0);
+  });
+
+  it("goes to onMutationError once a wait that held it back ends", async () => {
+    const { runtime, listener, refuse } = await waitedWrite();
+    const wait = await endedWait(runtime, new Promise<void>(() => undefined));
+    await refuse();
+    expect(listener).not.toHaveBeenCalled();
+    await wait.end();
+    expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: false }));
+  });
+});
+
+it("gives a refusal a wait handled only to a callback that asked for handled ones", () => {
+  const handled = (txId: TxId) =>
+    refusal(txId, {
+      rows: [{ table: "todos", id: "00000000-0000-0000-0000-000000000052" }],
+      handled: true,
+    });
+
+  const fallback = runtimeWithBindingEvents();
+  const fallbackListener = vi.fn();
+  fallback.runtime.onMutationError(fallbackListener);
+  fallback.emit(handled("00000000000070008000000000000052" as TxId));
+  expect(fallbackListener).not.toHaveBeenCalled();
+
+  const tracing = runtimeWithBindingEvents();
+  const tracingListener = vi.fn();
+  tracing.runtime.onMutationError(tracingListener, { includeHandled: true });
+  const event = handled("00000000000070008000000000000053" as TxId);
+  tracing.emit(event);
+  expect(tracingListener).toHaveBeenCalledExactlyOnceWith(event);
+  // Each transaction is reported once, handled or not.
+  tracing.emit(refusal("00000000000070008000000000000053" as TxId, { handled: false }));
+  expect(tracingListener).toHaveBeenCalledTimes(1);
+});

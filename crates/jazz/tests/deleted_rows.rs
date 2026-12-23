@@ -8,6 +8,7 @@
 //! it holds).
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 
@@ -89,6 +90,57 @@ fn delete(db: &Db, id: RowUuid) {
 
 fn restore(db: &Db, id: RowUuid) {
     block_on(db.restore("notes", id, None, Default::default())).unwrap();
+}
+
+#[test]
+fn replacement_restore_preserves_the_deleted_rows_partition() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("workspaces")
+                    .root()
+                    .column("name", ColumnType::Text),
+            )
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .fk_column("workspace", "workspaces")
+                    .routed_by("workspace")
+                    .column("title", ColumnType::Text),
+            )
+            .build(),
+    );
+    let db = open(schema, 1, alice());
+    let note = row(1);
+    let cells = |tenant: u8, text: &str| {
+        let mut cells = title(text);
+        cells.insert("workspace".into(), Value::Uuid(row(tenant).0));
+        cells
+    };
+    block_on(db.insert(
+        "notes",
+        cells(2, "original"),
+        jazz::db::InsertOptions {
+            row_id: Some(note),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    delete(&db, note);
+    let error = block_on(db.restore("notes", note, Some(cells(3, "moved")), Default::default()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot change the partition key"),
+        "{error}"
+    );
+    block_on(db.restore(
+        "notes",
+        note,
+        Some(cells(2, "restored")),
+        Default::default(),
+    ))
+    .unwrap();
 }
 
 fn deleted() -> ReadOpts {
@@ -581,8 +633,10 @@ impl Synced {
         let (client_side, server_side) = duplex();
         self.upstream = Some(block_on(self.alice.connect_upstream(client_side)));
         self.server.accept_subscriber(server_side, alice()).unwrap();
-        self.alice
-            .set_remote_link_hint(jazz::db::RemoteLinkHint::Live);
+        jazz::db::block_on(
+            self.alice
+                .set_remote_link_hint(jazz::db::RemoteLinkHint::Live),
+        );
     }
 
     fn disconnect(&mut self) {
@@ -805,12 +859,15 @@ fn an_offline_edit_of_a_row_deleted_meanwhile_applies_and_leaves_it_deleted() {
 
     synced.disconnect();
     delete(&synced.server, row(1));
-    block_on(synced.alice.transaction(async |tx| {
+    block_on(async {
+        let tx = synced.alice.mergeable_tx().await?;
+
         tx.update("notes", row(1), title("edited"), Default::default())
             .await?;
         tx.update("notes", row(2), title("also"), Default::default())
-            .await
-    }))
+            .await?;
+        tx.commit().await
+    })
     .expect("alice commits offline");
     delete(&synced.alice, row(1));
     synced.connect();
@@ -834,16 +891,14 @@ fn an_offline_edit_of_a_row_deleted_meanwhile_applies_and_leaves_it_deleted() {
         title("again"),
         Default::default(),
     ))
-    .err()
-    .expect("alice holds the deletion");
+    .expect_err("alice holds the deletion");
     assert!(
         refused.message.contains("row already deleted"),
         "{}",
         refused.message
     );
     let refused = block_on(synced.alice.delete("notes", row(1), Default::default()))
-        .err()
-        .expect("alice holds the deletion");
+        .expect_err("alice holds the deletion");
     assert!(
         refused.message.contains("row already deleted"),
         "{}",

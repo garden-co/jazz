@@ -1,9 +1,10 @@
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 use jazz::block_on;
 use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, SeededRowIdSource, SubscriptionEvent};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::protocol::{CurrentWriteSchema, LensOp, MigrationLens, SchemaVersion, TableLens};
+use jazz::protocol::{LensOp, MigrationLens, SchemaVersion, TableLens};
 use jazz::query::{OrderDirection, Query, col, eq, param};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
@@ -573,8 +574,8 @@ fn assert_call_order(
     let team_a = row(0x11);
     let team_b = row(0x12);
     seed(&db, team_a, team_b, region_a, region_b);
-    db.set_identity_claims(user_a(), test_user_claims(region_a));
-    db.set_identity_claims(user_b(), test_user_claims(region_b));
+    jazz::db::block_on(db.set_identity_claims(user_a(), test_user_claims(region_a)));
+    jazz::db::block_on(db.set_identity_claims(user_b(), test_user_claims(region_b)));
     let query = Query::from(DOCUMENTS)
         .filter(eq(col("team"), param("team")))
         .order_by("updated_at", OrderDirection::Desc)
@@ -652,8 +653,8 @@ fn prepared_policy_claim_routing_preserves_claimless_union_branches() {
     let public = row(0x51);
     let private = row(0x52);
     let regional = row(0x53);
-    db.set_identity_claims(user_a(), test_user_claims("region-a"));
-    db.set_identity_claims(user_b(), test_user_claims("region-b"));
+    jazz::db::block_on(db.set_identity_claims(user_a(), test_user_claims("region-a")));
+    jazz::db::block_on(db.set_identity_claims(user_b(), test_user_claims("region-b")));
     block_on(db.insert(
         DOCUMENTS,
         BTreeMap::from([
@@ -745,8 +746,8 @@ fn assert_retained_subscription_regions(region_a: &str, region_b: &str) {
     let team_a = row(0x11);
     let team_b = row(0x12);
     seed(&db, team_a, team_b, region_a, region_b);
-    db.set_identity_claims(user_a(), test_user_claims(region_a));
-    db.set_identity_claims(user_b(), test_user_claims(region_b));
+    jazz::db::block_on(db.set_identity_claims(user_a(), test_user_claims(region_a)));
+    jazz::db::block_on(db.set_identity_claims(user_b(), test_user_claims(region_b)));
     let query = Query::from(DOCUMENTS)
         .filter(eq(col("team"), param("team")))
         .order_by("updated_at", OrderDirection::Desc)
@@ -858,13 +859,13 @@ fn prepared_nested_claim_routes_keep_two_bindings_isolated_through_live_membersh
         .expect("seed invite chat");
     }
     for (identity, join_code) in [(user_a(), join_code_a), (user_b(), join_code_b)] {
-        db.set_identity_claims(
+        jazz::db::block_on(db.set_identity_claims(
             identity,
             BTreeMap::from([(
                 provider_claim("join_code"),
                 Value::Nullable(Some(Box::new(Value::String(join_code.to_owned())))),
             )]),
-        );
+        ));
     }
     let query = Query::from(CHATS).filter(eq(col("id"), param("id")));
     let prepared = |chat: RowUuid| {
@@ -973,7 +974,7 @@ fn policy_dependency_reads_do_not_expose_dependency_rows() {
     let team_a = row(0x11);
     let team_b = row(0x12);
     seed(&db, team_a, team_b, "region-a", "region-b");
-    db.set_identity_claims(
+    jazz::db::block_on(db.set_identity_claims(
         user_a(),
         BTreeMap::from([
             (
@@ -985,8 +986,8 @@ fn policy_dependency_reads_do_not_expose_dependency_rows() {
                 Value::String("not-region-a".to_owned()),
             ),
         ]),
-    );
-    db.set_identity_claims(
+    ));
+    jazz::db::block_on(db.set_identity_claims(
         user_b(),
         BTreeMap::from([
             (
@@ -998,7 +999,7 @@ fn policy_dependency_reads_do_not_expose_dependency_rows() {
                 Value::String("region-b".to_owned()),
             ),
         ]),
-    );
+    ));
     let query = Query::from(DOCUMENTS).filter(eq(col("team"), param("team")));
 
     for (identity, team, expected) in [(user_a(), team_a, row(0x41)), (user_b(), team_b, row(0x42))]
@@ -1147,8 +1148,8 @@ fn prepared_binding_reprepares_claim_routing_after_schema_change() {
     let document_a = row(0x41);
     let document_b = row(0x42);
     seed(&db, team_a, team_b, "region-a", "region-b");
-    db.set_identity_claims(user_a(), test_user_claims("region-a"));
-    db.set_identity_claims(user_b(), test_user_claims("region-b"));
+    jazz::db::block_on(db.set_identity_claims(user_a(), test_user_claims("region-a")));
+    jazz::db::block_on(db.set_identity_claims(user_b(), test_user_claims("region-b")));
     let query = Query::from(DOCUMENTS).filter(eq(col("team"), param("team")));
     let prepared_v1 = db
         .prepare_query_bound(
@@ -1202,23 +1203,17 @@ fn prepared_binding_reprepares_claim_routing_after_schema_change() {
         ],
     )
     .expect("valid migration lens");
-    let publication = db
-        .author_schema_lineage_publication(v2.clone(), lens)
-        .expect("authority authors v1-to-v2 lineage");
-    block_on(db.publish_schema_with_lens(publication)).expect("publish v1-to-v2 lineage");
-    block_on(db.activate_catalogue_schema_for_test(CurrentWriteSchema {
-        revision: 1,
-        schema: v2.id,
-    }))
-    .expect("select v2 schema");
+    block_on(db.admit_schema_with_lenses(v2.schema.clone(), &[lens])).expect("admit v2 schema");
+    // Admitting v2 rebuilds the runtime; a session on v2 reads by it.
+    let v2_db = block_on(db.register_schema_view(v2.schema.clone())).expect("v2 view");
 
-    let prepared_v2_a = db
+    let prepared_v2_a = v2_db
         .prepare_query_bound(
             &query,
             BTreeMap::from([("team".to_owned(), Value::Uuid(team_a.0))]),
         )
         .expect("reprepare v2 team A binding");
-    let prepared_v2_b = db
+    let prepared_v2_b = v2_db
         .prepare_query_bound(
             &query,
             BTreeMap::from([("team".to_owned(), Value::Uuid(team_b.0))]),
@@ -1234,10 +1229,10 @@ fn prepared_binding_reprepares_claim_routing_after_schema_change() {
         prepared_v2_b.shape().shape_id()
     );
     assert_eq!(
-        row_ids_for_identity(&db, &prepared_v2_a, user_a()),
+        row_ids_for_identity(&v2_db, &prepared_v2_a, user_a()),
         vec![document_a]
     );
-    let projected = block_on(db.all_for_identity(&prepared_v2_a, opts(), user_a()))
+    let projected = block_on(v2_db.all_for_identity(&prepared_v2_a, opts(), user_a()))
         .expect("read v2 defaulted document");
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].cell_at(2), Some(Value::U64(0)));
@@ -1250,15 +1245,15 @@ fn prepared_binding_reprepares_claim_routing_after_schema_change() {
         vec![team_a]
     );
     assert!(
-        row_ids_for_identity(&db, &prepared_v2_a, user_b()).is_empty(),
+        row_ids_for_identity(&v2_db, &prepared_v2_a, user_b()).is_empty(),
         "principal B's claim must not select principal A's row after re-preparation"
     );
     assert!(
-        row_ids_for_identity(&db, &prepared_v2_b, user_a()).is_empty(),
+        row_ids_for_identity(&v2_db, &prepared_v2_b, user_a()).is_empty(),
         "principal A's claim must not select principal B's row after re-preparation"
     );
     assert_eq!(
-        row_ids_for_identity(&db, &prepared_v2_b, user_b()),
+        row_ids_for_identity(&v2_db, &prepared_v2_b, user_b()),
         vec![document_b]
     );
 }
@@ -1280,8 +1275,8 @@ fn rebuilt_subscription_drop_releases_rehydrated_handle_without_touching_peer() 
     let team_a = row(0x11);
     let team_b = row(0x12);
     seed(&db, team_a, team_b, "region-a", "region-b");
-    db.set_identity_claims(user_a(), test_user_claims("region-a"));
-    db.set_identity_claims(user_b(), test_user_claims("region-b"));
+    jazz::db::block_on(db.set_identity_claims(user_a(), test_user_claims("region-a")));
+    jazz::db::block_on(db.set_identity_claims(user_b(), test_user_claims("region-b")));
     let query = Query::from(DOCUMENTS).filter(eq(col("team"), param("team")));
     let prepared = |team: RowUuid| {
         db.prepare_query_bound(
@@ -1323,15 +1318,7 @@ fn rebuilt_subscription_drop_releases_rehydrated_handle_without_touching_peer() 
         ],
     )
     .expect("valid migration lens");
-    let publication = db
-        .author_schema_lineage_publication(v2.clone(), lens)
-        .expect("authority authors v1-to-v2 lineage");
-    block_on(db.publish_schema_with_lens(publication)).expect("publish v1-to-v2 lineage");
-    block_on(db.activate_catalogue_schema_for_test(CurrentWriteSchema {
-        revision: 1,
-        schema: v2.id,
-    }))
-    .expect("activate v2");
+    block_on(db.admit_schema_with_lenses(v2.schema.clone(), &[lens])).expect("admit v2");
     block_on(db.update(
         DOCUMENTS,
         row(0x41),
@@ -1466,15 +1453,7 @@ fn prepared_join_handle_recompiles_after_catalogue_runtime_rebuild() {
         ],
     )
     .expect("valid migration lens");
-    let publication = db
-        .author_schema_lineage_publication(v2.clone(), lens)
-        .expect("authority authors v1-to-v2 lineage");
-    block_on(db.publish_schema_with_lens(publication)).expect("publish v2 with lineage lens");
-    block_on(db.activate_catalogue_schema_for_test(CurrentWriteSchema {
-        revision: 1,
-        schema: v2.id,
-    }))
-    .expect("activate v2");
+    block_on(db.admit_schema_with_lenses(v2.schema.clone(), &[lens])).expect("admit v2");
 
     // A distinct v2 prepared shape occupies the fresh runtime before the old
     // handle is read, so correctness cannot rely on an accidentally matching
@@ -1537,10 +1516,10 @@ fn prepared_binding_rejects_conflicting_claim_types_across_policies() {
             .build(),
     );
     let db = open_db_with_schema(schema);
-    db.set_identity_claims(
+    jazz::db::block_on(db.set_identity_claims(
         user_a(),
         BTreeMap::from([(provider_claim("shared_scope"), Value::Uuid(row(0x11).0))]),
-    );
+    ));
     let error = db
         .prepare_query(&Query::from(DOCUMENTS))
         .expect_err("conflicting policy claim types must fail during preparation");

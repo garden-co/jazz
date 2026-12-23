@@ -11,7 +11,9 @@ import {
   deserializeBrowserRelayError,
   type BrowserSharedWorkerConnectRequest,
   type BrowserSharedWorkerConnectResponse,
+  type BrowserSharedWorkerAttachRequest,
   type BrowserSharedWorkerBootstrapCancelRequest,
+  type BrowserSharedWorkerBootstrapLivenessRequest,
   type BrowserForegroundNodeLeaseProbeRequest,
   type BrowserForegroundNodeLeaseAcquireResponse,
   type BrowserForegroundNodeLeasePortEvent,
@@ -23,6 +25,8 @@ import {
   type BrowserDeleteStoreRequest,
   type BrowserDeleteStoreResponse,
   BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN,
+  BROWSER_STORE_HELD_BY_ANOTHER_BUILD,
+  BROWSER_STORE_OPEN_WITH_NEWER_BUILD,
 } from "./browser-worker-protocol.js";
 import type {
   BrowserForegroundNodeLease,
@@ -197,7 +201,7 @@ export function createBrowserSharedWorkerBaseName(
 }
 
 /** How long a store delete may take before the page gives up on the worker (it tries again later). */
-export const DELETE_STORE_TIMEOUT_MS = 30_000;
+const DELETE_STORE_TIMEOUT_MS = 30_000;
 
 /**
  * Delete `dbName`'s store through its broker worker, without opening it
@@ -617,7 +621,10 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
   private worker: SharedWorker | null = null;
   private readonly readyPromise: Promise<void>;
   private initialConfigurationAdmissionRejected = false;
-  private heldByAnotherSignIn = false;
+  /** Why the worker refused this tab for now: another tab holds the store. */
+  private heldByAnotherTab: "sign-in" | "build" | false = false;
+  /** The worker refused this tab because a newer build of the app has the store open. */
+  private olderThanStore = false;
   private readyError: Error | null = null;
   private connection: MessagePortBrowserFollowerConnection | null = null;
   private closed = false;
@@ -630,8 +637,13 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
   /** The store's incarnation when the page left for the back/forward cache. */
   private storeGenerationWhenLeft: string | null = null;
 
+  /**
+   * `runtime` may be one still being made: the worker then admits this tab,
+   * opens the store and dials the server meanwhile, and attaches the
+   * runtime once it exists (`attachWhenAsked`).
+   */
   constructor(
-    runtime: NativeRuntimeAdapter,
+    runtime: NativeRuntimeAdapter | Promise<NativeRuntimeAdapter>,
     options: BrowserWorkerInitOptions,
     fingerprint: string,
     private readonly callbacks: Pick<
@@ -643,6 +655,7 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
       | "onFailure"
       | "onStorageReset"
       | "onStorageInvalidated"
+      | "onNewerBuild"
     >,
   ) {
     // A physical database namespace has exactly one broker realm for a given
@@ -723,7 +736,7 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
   }
 
   private async connect(
-    runtime: NativeRuntimeAdapter,
+    runtime: NativeRuntimeAdapter | Promise<NativeRuntimeAdapter>,
     options: BrowserWorkerInitOptions,
     fingerprint: string,
     workerName: string,
@@ -740,6 +753,7 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
         fingerprint,
         generationName,
         createWorker,
+        livenessLock,
       );
       if (outcome.error) throw outcome.error;
       if (this.closed) return;
@@ -754,12 +768,16 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
   }
 
   private connectOnce(
-    runtime: NativeRuntimeAdapter,
+    runtime: NativeRuntimeAdapter | Promise<NativeRuntimeAdapter>,
     options: BrowserWorkerInitOptions,
     fingerprint: string,
     workerName: string,
     createWorker: (name: string) => SharedWorker,
+    livenessLock?: { name: string; granted: Promise<void> },
   ): Promise<{ connected: boolean; error?: Error }> {
+    // A runtime still being made attaches once it exists (see the constructor).
+    const deferred = runtime instanceof Promise ? runtime : null;
+    let attached: NativeRuntimeAdapter | null = deferred ? null : (runtime as NativeRuntimeAdapter);
     const worker = createWorker(workerName);
     this.worker = worker;
     const port = worker.port;
@@ -868,15 +886,35 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
         // Liveness is not completed initialization. A first or repeated
         // alive reply must not restart the single startup budget.
         if (event.data?.type === "worker-alive") return;
+        if (event.data?.type === "runtime-prepared") {
+          if (!deferred) return;
+          deferred.then(
+            (made) => {
+              if (settled) return;
+              attached = made;
+              port.postMessage({
+                type: "attach-runtime",
+              } satisfies BrowserSharedWorkerAttachRequest);
+            },
+            (error: unknown) => cancel({ connected: false, error: toError(error) }),
+          );
+          return;
+        }
         if (event.data?.type === "runtime-error") {
           cleanup();
           port.close();
           if (this.worker === worker) this.worker = null;
           const error = deserializeBrowserRelayError(event.data.error);
-          this.heldByAnotherSignIn = error.message === BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN;
+          this.olderThanStore = error.message === BROWSER_STORE_OPEN_WITH_NEWER_BUILD;
+          this.heldByAnotherTab =
+            error.message === BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN
+              ? "sign-in"
+              : error.message === BROWSER_STORE_HELD_BY_ANOTHER_BUILD || this.olderThanStore
+                ? "build"
+                : false;
           this.initialConfigurationAdmissionRejected =
             error.message === "incompatible persistent browser configuration" ||
-            this.heldByAnotherSignIn;
+            this.heldByAnotherTab !== false;
           settle({ connected: false, error });
           return;
         }
@@ -888,6 +926,9 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
           return;
         }
         if (event.data?.type !== "runtime-ready") return;
+        // The worker attaches a deferred runtime only once asked, after it exists.
+        if (!attached) return;
+        const runtime = attached;
         cleanup();
         // The installed follower owns liveness from this synchronous handoff.
         if (this.cancelBootstrap === cancelForShutdown) this.cancelBootstrap = null;
@@ -912,6 +953,7 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
               renewBrowserStoreGeneration(this.dbName);
               this.callbacks.onStorageInvalidated?.();
             },
+            onNewerBuild: this.callbacks.onNewerBuild,
           },
           options.logLevel === "trace",
         );
@@ -964,7 +1006,22 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
           tabId: crypto.randomUUID(),
           fingerprint,
           options,
+          ...(deferred ? { attachWhenAsked: true as const } : {}),
         } satisfies BrowserSharedWorkerConnectRequest);
+        // Until it attaches, the worker holds this tab's admission: it lets
+        // go once it is granted the page's lock (the page went away).
+        if (deferred && livenessLock) {
+          void livenessLock.granted.then(
+            () => {
+              if (settled || attached) return;
+              port.postMessage({
+                type: "bootstrap-liveness-lock",
+                name: livenessLock.name,
+              } satisfies BrowserSharedWorkerBootstrapLivenessRequest);
+            },
+            () => undefined,
+          );
+        }
       } catch (error) {
         cleanup();
         port.close();
@@ -1014,8 +1071,12 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
     return this.initialConfigurationAdmissionRejected;
   }
 
-  waitsForAnotherSignIn(): boolean {
-    return this.heldByAnotherSignIn;
+  waitsForAnotherTab(): "sign-in" | "build" | false {
+    return this.heldByAnotherTab;
+  }
+
+  isOlderThanStore(): boolean {
+    return this.olderThanStore;
   }
 
   /**

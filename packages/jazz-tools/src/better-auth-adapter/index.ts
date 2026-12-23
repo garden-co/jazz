@@ -9,13 +9,11 @@ import type { BackendSchemaInput } from "../backend/index.js";
 import { resolveSchemaSource } from "../schema-source.js";
 import { createJazzSchemaSourceFile } from "./schema.js";
 import { readTableIndexes } from "./indexes.js";
-import type { JazzBuiltCondition, JazzRowRecord, JazzSortBy } from "./types.js";
+import type { JazzBuiltCondition, JazzRowRecord, JazzSortBy, JazzWhereEntry } from "./types.js";
 import {
-  filterListByWhere,
-  paginateList,
-  sortListByField,
+  jazzWhereOperator,
+  planBetterAuthQuery,
   assertNativeJoinsDisabled,
-  isQuerySupported,
   createQueryBuilder,
 } from "./utils.js";
 
@@ -26,6 +24,8 @@ interface JazzAdapterConfig {
   db: () => Db | Promise<Db>;
   schema: BackendSchemaInput;
 }
+
+export { UnsupportedBetterAuthQueryError } from "./utils.js";
 
 export const jazzAdapter = (config: JazzAdapterConfig) => {
   const prefix = config.prefix ?? "better_auth_";
@@ -134,7 +134,7 @@ export const jazzAdapter = (config: JazzAdapterConfig) => {
 
         return {
           column,
-          op: condition.operator === "not_in" ? "notIn" : condition.operator,
+          op: jazzWhereOperator(condition.operator),
           value: condition.value,
         };
       };
@@ -146,7 +146,6 @@ export const jazzAdapter = (config: JazzAdapterConfig) => {
           sortBy?: JazzSortBy;
           limit?: number;
           offset?: number;
-          forceClientSide?: boolean;
         } = {},
         readAll: (
           query: QueryBuilder<Record<string, unknown>>,
@@ -161,42 +160,24 @@ export const jazzAdapter = (config: JazzAdapterConfig) => {
             }
           : undefined;
 
-        const querySupportedByJazz = isQuerySupported(wasmSchema[table]!, options.where);
-
-        if (querySupportedByJazz) {
-          // Preserve ordering semantics: until sorting is lowered, pagination
-          // must remain after the client-side sort. Predicate-only bounded reads
-          // (including mutation/uniqueness warmups) can be bounded by the engine.
-          const lowerPagination = storedSortBy === undefined;
-          const qb = createQueryBuilder(table, wasmSchema, {
-            conditions: (options.where ?? []).map((condition) =>
-              toQueryCondition(model, condition),
-            ),
-            limit: lowerPagination ? options.limit : undefined,
-            offset: lowerPagination ? options.offset : undefined,
+        const plan = planBetterAuthQuery(table, wasmSchema[table]!, options.where);
+        const conditions: JazzWhereEntry[] = plan.and.map((condition) =>
+          toQueryCondition(model, condition),
+        );
+        if (plan.or.length > 0) {
+          conditions.push({
+            or: plan.or.map((condition) => [toQueryCondition(model, condition)]),
           });
-
-          let rows = (await readAll(qb)) as JazzRowRecord[];
-          rows = sortListByField(rows, storedSortBy);
-          if (!lowerPagination) {
-            rows = paginateList(rows, options.limit, options.offset);
-          }
-          return rows;
-        } else {
-          console.warn(
-            `Query not supported yet by Jazz engine: ${JSON.stringify(options.where?.map((c) => ({ ...c, value: typeof c.value === "string" ? "..." : c.value })))}`,
-          );
         }
+        // The engine filters, sorts and pages.
+        const qb = createQueryBuilder(table, wasmSchema, {
+          conditions,
+          orderBy: storedSortBy,
+          limit: options.limit,
+          offset: options.offset,
+        });
 
-        const qb = createQueryBuilder(table, wasmSchema);
-
-        let rows = (await readAll(qb)) as JazzRowRecord[];
-
-        rows = filterListByWhere(rows, options.where);
-        rows = sortListByField(rows, storedSortBy);
-        rows = paginateList(rows, options.limit, options.offset);
-
-        return rows;
+        return (await readAll(qb)) as JazzRowRecord[];
       };
 
       const findByJazzRowId = async (model: string, jazzRowId: string) => {

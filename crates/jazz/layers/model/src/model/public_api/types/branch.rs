@@ -41,7 +41,7 @@ impl SchemaHash {
     }
 
     pub fn to_hex(&self) -> String {
-        ::hex::encode(self.0)
+        hex::encode(self.0)
     }
 
     /// Convert to an ObjectId for storage in the catalogue.
@@ -55,6 +55,10 @@ impl SchemaHash {
     /// Compute hash for a complete schema (HashMap<TableName, TableSchema>).
     pub fn compute(schema: &Schema) -> Self {
         let mut hasher = jazz_types::sha256::Hasher::new();
+
+        hasher.update(&crate::schema::sharding_prefix(schema.iter().filter_map(
+            |(name, table)| Some((name.as_str(), table.sharding.as_ref()?)),
+        )));
 
         // Sort tables by name for deterministic ordering
         let mut table_names: Vec<_> = schema.keys().collect();
@@ -124,7 +128,12 @@ impl Serialize for SchemaHash {
 impl<'de> Deserialize<'de> for SchemaHash {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        let bytes = hex::decode(&s).map_err(serde::de::Error::custom)?;
+        let bytes = hex::decode(&s).map_err(|error| {
+            serde::de::Error::custom(match error {
+                hex::FromHexError::OddLength => "hex string must have even length",
+                _ => "invalid hex character",
+            })
+        })?;
         if bytes.len() != 32 {
             return Err(serde::de::Error::custom("SchemaHash must be 32 bytes"));
         }
@@ -135,7 +144,10 @@ impl<'de> Deserialize<'de> for SchemaHash {
 }
 
 /// Hash a RowDescriptor into a hasher, preserving declared column order.
-pub fn hash_row_descriptor(hasher: &mut jazz_types::sha256::Hasher, descriptor: &RowDescriptor) {
+pub(super) fn hash_row_descriptor(
+    hasher: &mut jazz_types::sha256::Hasher,
+    descriptor: &RowDescriptor,
+) {
     for col in &descriptor.columns {
         hash_column_descriptor(hasher, col);
     }
@@ -188,6 +200,13 @@ fn hash_column_descriptor(hasher: &mut jazz_types::sha256::Hasher, col: &ColumnD
         }
     } else {
         hasher.update(&[0]);
+    }
+
+    // Like a default, an absent merge-function version hashes as schemas
+    // from before it did, so existing hashes stay put.
+    if let Some(version) = super::normalized_merge_fn(col.merge_fn) {
+        hasher.update(&[1]);
+        hasher.update(&version.to_le_bytes());
     }
 
     hasher.update(&[0]); // delimiter
@@ -245,14 +264,6 @@ fn hash_value(hasher: &mut jazz_types::sha256::Hasher, value: &Value) {
                 hash_value(hasher, inner);
             }
         }
-        Value::Enum { case, values } => {
-            hasher.update(&[14]);
-            hash_cstr(hasher, case);
-            hasher.update(&(values.len() as u64).to_le_bytes());
-            for inner in values {
-                hash_value(hasher, inner);
-            }
-        }
         Value::Null => {
             hasher.update(&[9]);
         }
@@ -265,7 +276,9 @@ fn hash_cstr(hasher: &mut jazz_types::sha256::Hasher, value: &str) {
     hasher.update(&[0]);
 }
 
-fn hash_enum_payload_cases(hasher: &mut jazz_types::sha256::Hasher, cases: &[EnumCaseDescriptor]) {
+/// A legacy payload enum's cases, encoded as 2.0.0-alpha.64 encoded them,
+/// so a stored schema that declared one still hashes to its key.
+fn hash_legacy_enum_cases(hasher: &mut jazz_types::sha256::Hasher, cases: &[LegacyEnumCase]) {
     hasher.update(&(cases.len() as u64).to_le_bytes());
     for case in cases {
         hash_cstr(hasher, &case.name);
@@ -313,14 +326,10 @@ fn hash_column_type(hasher: &mut jazz_types::sha256::Hasher, col_type: &ColumnTy
                 hash_cstr(hasher, variant);
             }
         }
-        ColumnType::CatalogueEnumPayload { name, cases } => {
-            hasher.update(&[15]);
-            hash_cstr(hasher, name);
-            hash_enum_payload_cases(hasher, cases);
-        }
-        ColumnType::EnumPayload { cases } => {
+        // Tag 13, as `EnumPayload` was (15 was the catalogue-native form).
+        ColumnType::LegacyEnumPayload { cases } => {
             hasher.update(&[13]);
-            hash_enum_payload_cases(hasher, cases);
+            hash_legacy_enum_cases(hasher, cases);
         }
         ColumnType::Timestamp => {
             hasher.update(&[5]);
@@ -359,22 +368,5 @@ fn hash_column_type(hasher: &mut jazz_types::sha256::Hasher, col_type: &ColumnTy
             hasher.update(&[8]);
             hash_row_descriptor(hasher, desc);
         }
-    }
-}
-
-/// Simple hex encoding/decoding (avoiding external crate).
-pub mod hex {
-    pub fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{:02x}", b)).collect()
-    }
-
-    pub fn decode(s: &str) -> Result<Vec<u8>, &'static str> {
-        if !s.len().is_multiple_of(2) {
-            return Err("hex string must have even length");
-        }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "invalid hex character"))
-            .collect()
     }
 }

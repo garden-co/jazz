@@ -20,7 +20,7 @@ export class AccountAuthError extends Error {
  * session is signed out, or its account came from your backend.
  */
 export const LINK_NEEDS_GUEST_MESSAGE =
-  "local_first_account_required: linkDeviceAccount() links this device's device account (a guest) to the user your backend signed in, and there is no device account to link: the session is signed out, or its account came from your backend. Call refresh() to open the backend user's account instead. To keep what a device account wrote, link while it is signed in.";
+  "device_account_required: linkDeviceAccount() links this device's device account (a guest) to the user your backend signed in, and there is no device account to link: the session is signed out, or its account came from your backend. Call refresh() to open the backend user's account instead. To keep what a device account wrote, link while it is signed in.";
 
 /**
  * `linkDeviceAccount()` was called with a device account whose key this
@@ -28,7 +28,7 @@ export const LINK_NEEDS_GUEST_MESSAGE =
  * another client.
  */
 export const LINK_GUEST_KEY_MISSING_MESSAGE =
-  "local_first_account_required: this device account's key isn't held by this client any more (it signed out, or comes from another Jazz client), so it can't prove itself to link. Link from the client where it is signed in, or call refresh() instead.";
+  "device_account_required: this device account's key isn't held by this client any more (it signed out, or comes from another Jazz client), so it can't prove itself to link. Link from the client where it is signed in, or call refresh() instead.";
 
 /**
  * A backend secret of only whitespace (`"  "`, a stray newline): usually an
@@ -53,7 +53,7 @@ export function isWhitespaceOnlySecret(secret: unknown): boolean {
 export const AUTHENTICATE_EXPIRES_AT_MISSING = "authenticate_expires_at_missing";
 
 /** What a client says on {@link AUTHENTICATE_EXPIRES_AT_MISSING}: the fix is in the backend. */
-export const AUTHENTICATE_EXPIRES_AT_MISSING_MESSAGE =
+const AUTHENTICATE_EXPIRES_AT_MISSING_MESSAGE =
   "authenticate_expires_at_missing: your backend's authenticate (createJazz) named a user without a valid expiresAt (none, not a number, or in milliseconds), so Jazz can't tell how long that sign-in holds and can't sign them in. Return expiresAt with the user: when the answer stops holding, as Unix time in seconds (your session's expiry, or its token's exp). Your backend's log says what it returned. See https://jazz.tools/docs/setup/auth/backend#when-a-session-expires";
 
 /**

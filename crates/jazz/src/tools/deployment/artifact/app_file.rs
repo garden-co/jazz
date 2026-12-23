@@ -7,16 +7,26 @@ use base64::Engine as _;
 
 use crate::tools::ObjectId;
 use crate::tools::public_schema::{
-    ColumnDescriptor, ColumnMergeStrategy, ColumnType, EnumCaseDescriptor, HistoryRetention,
-    RowDescriptor, Schema, SchemaHash, TableName, TablePolicies, TableSchema, Value,
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, EncryptedColumn, EncryptionEntry,
+    EncryptionSettings, HistoryRetention, LegacyEnumCase, PlainType, RowDescriptor, Schema,
+    SchemaHash, TableName, TablePolicies, TableSchema, Value,
 };
 
 use super::super::published::{PublishLensOp, PublishMigrationRequest, PublishTableLens};
+use super::encryption::Entries;
 use super::json::Json;
-use super::{Codegen, CodegenRelation, CodegenTable, TsOnlyColumn};
+use super::system_tables::FragmentVersion;
+use super::{
+    Codegen, CodegenRelation, CodegenTable, ComputedField, FieldType, TransformDecl, TsOnlyColumn,
+};
 
 /// A refusal at a JSON path of the app file.
 pub type Refusal = (String, String);
+
+/// Why an `enum` given as an object of cases with fields is refused: Jazz
+/// had such columns declared but no store could hold them, and they were
+/// removed in 2.0.0-alpha.66.
+const PAYLOAD_ENUM_REFUSAL: &str = "enum cases with fields are not supported; use a string enum plus a nullable column per field, or a json column (see https://github.com/garden-co/jazz/issues/5758)";
 
 fn refuse(path: impl Into<String>, message: impl Into<String>) -> Refusal {
     (path.into(), message.into())
@@ -29,13 +39,80 @@ fn refuse(path: impl Into<String>, message: impl Into<String>) -> Refusal {
 /// `jazz.app.json`, read.
 #[derive(Debug, Clone)]
 pub struct AppFile {
+    pub current_fragment: FragmentVersion,
+    pub history_fragments: Vec<FragmentVersion>,
     pub current: Schema,
+    /// The current tables' `encryption` entries.
+    pub current_encryption: Entries,
     /// Earlier versions by name, oldest first.
     pub history: Vec<(String, Schema)>,
+    /// Each earlier version's `encryption` entries, in `history`'s order.
+    pub history_encryption: Vec<Entries>,
+    /// The top-level `encryption` settings.
+    pub settings: Option<EncryptionSettings>,
     /// Migrations, with `from`/`to` still as version names (`None` = current).
-    pub migrations: Vec<(String, Option<String>, Vec<PublishTableLens>)>,
+    /// One from the current version leads to a later one the app went back
+    /// from.
+    pub migrations: Vec<(Option<String>, Option<String>, Vec<PublishTableLens>)>,
     pub codegen: Codegen,
+    /// What loads but is ignored (a .63 file's `slices` and `tsOnly`).
+    pub warnings: Vec<String>,
 }
+
+// The keys each object of the file takes (besides `$comment`), which the
+// JSON Schema in docs/public/schemas/ must list too.
+pub const TOP_KEYS: &[&str] = &[
+    // Legacy (before alpha.66): `$schema` carries the version now.
+    "format",
+    "$schema",
+    "$generated",
+    "tables",
+    "history",
+    "systemTablesVersion",
+    "migrations",
+    "transforms",
+    "slices",
+    "encryption",
+    "defaultMergeFn",
+];
+pub const TABLE_KEYS: &[&str] = &[
+    "columns",
+    "relations",
+    "indexes",
+    "branchBy",
+    "sharding",
+    "history",
+    "computed",
+    "tsOnly",
+    "encryption",
+];
+pub const COLUMN_KEYS: &[&str] = &[
+    "type",
+    "enum",
+    "json",
+    "array",
+    "optional",
+    "default",
+    "merge",
+    "mergeFn",
+    "references",
+    "transform",
+];
+pub const MIGRATION_KEYS: &[&str] = &[
+    "name",
+    "from",
+    "to",
+    "createTables",
+    "dropTables",
+    "renameTables",
+    "migrate",
+];
+pub const TRANSFORM_KEYS: &[&str] = &["stored", "view"];
+pub const COMPUTED_KEYS: &[&str] = &["type", "from"];
+pub const VERSION_KEYS: &[&str] = &["tables", "systemTablesVersion"];
+pub const SETTINGS_KEYS: &[&str] = &["allowAccountReset", "mechanisms", "systemPolicies"];
+pub const ENCRYPTION_KEYS: &[&str] = &["space", "scope", "columns", "equality"];
+pub const ENCRYPTED_COLUMN_KEYS: &[&str] = &["type", "sealedType", "default"];
 
 /// Keys of `object` that aren't `allowed` (nor `$comment`) are refused.
 fn only_keys(object: &[(String, Json)], allowed: &[&str], path: &str) -> Result<(), Refusal> {
@@ -90,6 +167,17 @@ fn names(value: &Json, path: &str) -> Result<Vec<String>, Refusal> {
     }
 }
 
+/// Why an application table may not be named `name`, which starts with
+/// [`crate::schema::SYSTEM_TABLE_PREFIX`]: Jazz defines its own system
+/// tables with that prefix, and schema validation treats them differently.
+pub(super) fn reserved_table_name(name: &str) -> String {
+    format!(
+        "`{name}`: table names starting with `{}` are reserved for Jazz's own end-to-end \
+         encryption tables; give the table another name",
+        crate::schema::SYSTEM_TABLE_PREFIX
+    )
+}
+
 fn identifier(name: &str, path: &str) -> Result<(), Refusal> {
     let mut chars = name.chars();
     let valid = chars
@@ -108,39 +196,106 @@ fn identifier(name: &str, path: &str) -> Result<(), Refusal> {
     }
 }
 
+fn read_fragment(version: &Json, prefix: &str) -> Result<FragmentVersion, Refusal> {
+    let Some(value) = version.get("systemTablesVersion") else {
+        return Ok(FragmentVersion::V1);
+    };
+    let path = format!("{prefix}systemTablesVersion");
+    let Json::Number(number) = value else {
+        return Err(refuse(path, "expected a positive integer"));
+    };
+    let number = number
+        .parse::<usize>()
+        .map_err(|_| refuse(&path, "expected a positive integer"))?;
+    FragmentVersion::known(number).map_err(|e| refuse(path, e))
+}
+
 pub fn read(root: &Json) -> Result<AppFile, Refusal> {
     let top = object(root, "(top)")?;
-    only_keys(
-        top,
-        &[
-            "format",
-            "$schema",
-            "tables",
-            "history",
-            "migrations",
-            "slices",
-        ],
-        "(top)",
-    )?;
+    only_keys(top, TOP_KEYS, "(top)")?;
+    let mut warnings = Vec::new();
     let tables_json = root
         .get("tables")
         .ok_or_else(|| refuse("(top)", "no `tables`"))?;
     let mut codegen = Codegen::default();
-    let current = read_tables(tables_json, "tables", Some(&mut codegen))?;
+    let (mut current, current_encryption) =
+        read_tables(tables_json, "tables", Some((&mut codegen, &mut warnings)))?;
+    codegen.default_merge_fn = root
+        .get("defaultMergeFn")
+        .map(|value| read_default_merge_fn(value, "defaultMergeFn"))
+        .transpose()?
+        .flatten();
+    let settings = root
+        .get("encryption")
+        .map(|value| read_settings(value, "encryption"))
+        .transpose()?;
+    refuse_current_enum_cases(&current)?;
+    codegen.sharding = current
+        .iter()
+        .filter_map(|(name, table)| Some((name.as_str().to_owned(), table.sharding.clone()?)))
+        .collect();
+    if let Some(transforms) = root.get("transforms") {
+        for (name, spec) in object(transforms, "transforms")? {
+            let path = format!("transforms.{name}");
+            identifier(name, &path)?;
+            let fields = object(spec, &path)?;
+            only_keys(fields, TRANSFORM_KEYS, &path)?;
+            let side = |key: &str| -> Result<ColumnType, Refusal> {
+                let value = spec.get(key).ok_or_else(|| {
+                    refuse(
+                        &path,
+                        format!(
+                            "a transform needs `{key}`, e.g. {{ \"stored\": \"timestamp\", \"view\": \"string\" }}"
+                        ),
+                    )
+                })?;
+                let sub = format!("{path}.{key}");
+                let column = read_column(key, value, &sub)?;
+                if column.nullable {
+                    return Err(refuse(
+                        sub,
+                        "a transform's types carry no `?`: the column it is named on says whether it is optional",
+                    ));
+                }
+                plain_type(&column, value, &sub)?;
+                Ok(column.column_type)
+            };
+            let decl = TransformDecl {
+                stored: side("stored")?,
+                view: side("view")?,
+            };
+            codegen.transforms.insert(name.clone(), decl);
+        }
+    }
 
+    let mut history_fragments = Vec::new();
     let mut history = Vec::new();
+    let mut history_encryption = Vec::new();
     if let Some(versions) = root.get("history") {
         for (name, version) in object(versions, "history")? {
             let path = format!("history.{name}");
+            // JavaScript moves integer keys below 2^32 - 1 first in every
+            // object, so a tool round-tripping the file would reorder such
+            // versions. (A 12-hex short hash never is one: twelve digits
+            // are either at least 10^11 or start with a zero.)
+            if is_array_index(name) {
+                return Err(refuse(
+                    &path,
+                    format!(
+                        "`{name}` can't name a version: JavaScript reorders integer keys, so \
+                         `history`'s order wouldn't survive a JS tool; use e.g. `v{name}`"
+                    ),
+                ));
+            }
             let fields = object(version, &path)?;
-            only_keys(fields, &["tables"], &path)?;
+            only_keys(fields, VERSION_KEYS, &path)?;
             let tables = version
                 .get("tables")
                 .ok_or_else(|| refuse(&path, "no `tables`"))?;
-            history.push((
-                name.clone(),
-                read_tables(tables, &format!("{path}.tables"), None)?,
-            ));
+            let (schema, entries) = read_tables(tables, &format!("{path}.tables"), None)?;
+            history_fragments.push(read_fragment(version, &format!("{path}."))?);
+            history.push((name.clone(), schema));
+            history_encryption.push(entries);
         }
     }
 
@@ -155,52 +310,273 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         }
     }
 
-    if let Some(slices) = root.get("slices") {
-        for (name, tables) in object(slices, "slices")? {
-            codegen
-                .slices
-                .insert(name.clone(), names(tables, &format!("slices.{name}"))?);
-        }
+    let into_current: Vec<&PublishTableLens> = migrations
+        .iter()
+        .filter(|(_, to, _)| to.is_none())
+        .flat_map(|(_, _, lenses)| lenses)
+        .collect();
+    pin_introduced_text_columns(
+        &mut current,
+        history.iter().map(|(_, schema)| schema),
+        &into_current,
+        codegen.default_merge_fn,
+    );
+
+    if root.get("slices").is_some() {
+        warnings.push(
+            "slices: schema slicing is gone in alpha.66, so `slices` is ignored; \
+             remove it"
+                .to_string(),
+        );
     }
     Ok(AppFile {
+        current_fragment: read_fragment(root, "")?,
+        history_fragments,
         current,
+        current_encryption,
         history,
+        history_encryption,
+        settings,
         migrations,
         codegen,
+        warnings,
     })
+}
+
+/// The file's `defaultMergeFn`: a merge-function version this build
+/// implements. 1 is the default already, so it reads as `None`.
+fn read_default_merge_fn(value: &Json, path: &str) -> Result<Option<u32>, Refusal> {
+    let version = match value {
+        Json::Number(number) => number.parse::<u32>().ok(),
+        _ => None,
+    }
+    .filter(|version| *version >= 1)
+    .ok_or_else(|| refuse(path, "must be a merge-function version: an integer from 1"))?;
+    if !jazz_text::supports_merge_fn(version) {
+        return Err(refuse(
+            path,
+            format!(
+                "text merge function version {version} is not implemented by this build \
+                 (it implements {:?})",
+                jazz_text::SUPPORTED_MERGE_FNS
+            ),
+        ));
+    }
+    Ok((version != 1).then_some(version))
+}
+
+/// Pin the text columns `current` introduces to the app's default
+/// merge-function version (SPEC 4 §4.3: a column's `MERGE_FN` is "set from
+/// the app's default when the deploy introduces the column").
+///
+/// A column is not introduced when any earlier version in `history` has it
+/// as a text column, under its name or, through a migration into `current`
+/// (`into_current`), under the table and column names it was renamed from:
+/// it keeps the newest such version's pin (none: version 1), so raising the
+/// default never re-pins it, and a rename never changes its version (which
+/// on an encrypted column would change its sealed type). A rename's source
+/// wins over an older column that had the new name. "Newest" is `history`'s
+/// order, oldest first. A column re-added after a version that dropped it
+/// counts as existing too, and keeps its old pin; one that gains a text
+/// strategy only now is introduced. A column naming its own version keeps
+/// it. With the default at 1 nothing changes: 1 is
+/// never stored, so schemas and hashes stay as before.
+///
+/// TODO(MERGE_FN 2): with no `history` (an app whose first version was
+/// deployed without `migrations create` recording it), every column reads
+/// as introduced. Before a version other than 1 is accepted, judge
+/// "introduced" against the deployed catalogue too.
+pub(crate) fn pin_introduced_text_columns<'a>(
+    current: &mut Schema,
+    history: impl IntoIterator<Item = &'a Schema>,
+    into_current: &[&PublishTableLens],
+    default: Option<u32>,
+) {
+    let Some(default) = default.filter(|version| *version != 1) else {
+        return;
+    };
+    let text = |column: &ColumnDescriptor| {
+        column
+            .merge_strategy
+            .is_some_and(ColumnMergeStrategy::is_text)
+    };
+    // (table, column) → the newest earlier version's pin of that text column.
+    let mut earlier: BTreeMap<(String, String), Option<u32>> = BTreeMap::new();
+    for schema in history {
+        for (table, definition) in schema.iter() {
+            for column in definition.columns.columns.iter().filter(|c| text(c)) {
+                earlier.insert(
+                    (table.as_str().to_owned(), column.name_str().to_owned()),
+                    column.merge_fn,
+                );
+            }
+        }
+    }
+    // The (table, column) a current column was renamed from.
+    let renamed_from = |table: &str, column: &str| -> Option<(String, String)> {
+        into_current
+            .iter()
+            .filter(|lens| lens.table == table)
+            .find_map(|lens| {
+                let old_table = lens
+                    .renamed_from
+                    .clone()
+                    .unwrap_or_else(|| table.to_owned());
+                let old_column = lens.operations.iter().find_map(|op| match op {
+                    PublishLensOp::Rename { column: was, value } if value == column => {
+                        Some(was.clone())
+                    }
+                    _ => None,
+                });
+                match (old_column, lens.renamed_from.is_some()) {
+                    (Some(old_column), _) => Some((old_table, old_column)),
+                    (None, true) => Some((old_table, column.to_owned())),
+                    (None, false) => None,
+                }
+            })
+    };
+    for (table, definition) in current.iter_mut() {
+        for column in definition.columns.columns.iter_mut() {
+            if column.merge_fn.is_some() || !text(column) {
+                continue;
+            }
+            let key = (table.as_str().to_owned(), column.name_str().to_owned());
+            // A rename's source first: the column holds its data, even when
+            // an older version had another column of the new name.
+            let existing = renamed_from(&key.0, &key.1)
+                .and_then(|old| earlier.get(&old).copied())
+                .or_else(|| earlier.get(&key).copied());
+            column.merge_fn = match existing {
+                Some(pin) => pin,
+                None => Some(default),
+            };
+        }
+    }
+}
+
+/// Whether JavaScript treats `key` as an array index (a canonical integer
+/// below 2^32 - 1), which objects order before every other key.
+fn is_array_index(key: &str) -> bool {
+    key.parse::<u32>()
+        .is_ok_and(|n| n < u32::MAX && n.to_string() == key)
+}
+
+/// The current tables may not declare an enum whose cases carry fields;
+/// an earlier version in `history`, and a migration from it, may (Jazz
+/// read them before 2.0.0-alpha.66), so such an app can migrate away.
+fn refuse_current_enum_cases(current: &Schema) -> Result<(), Refusal> {
+    fn declares(ty: &ColumnType) -> bool {
+        match ty {
+            ColumnType::LegacyEnumPayload { .. } => true,
+            ColumnType::Array { element } => declares(element),
+            _ => false,
+        }
+    }
+    for (table, schema) in current.iter() {
+        for column in &schema.columns.columns {
+            if declares(&column.column_type) {
+                return Err(refuse(
+                    format!("tables.{}.columns.{}", table.as_str(), column.name_str()),
+                    PAYLOAD_ENUM_REFUSAL,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_tables(
     value: &Json,
     path: &str,
-    mut codegen: Option<&mut Codegen>,
-) -> Result<Schema, Refusal> {
+    mut codegen: Option<(&mut Codegen, &mut Vec<String>)>,
+) -> Result<(Schema, Entries), Refusal> {
     let mut schema = Schema::new();
+    let mut entries = Entries::new();
     let mut forwards: Vec<(String, String, String)> = Vec::new();
     for (name, table) in object(value, path)? {
         let path = format!("{path}.{name}");
         identifier(name, &path)?;
+        let current = codegen.is_some();
+        // Every version: no app was deployed with such a table.
+        if crate::schema::is_system_table(name) {
+            return Err(refuse(&path, reserved_table_name(name)));
+        }
+        if let Some(entry) = table.get("encryption") {
+            entries.insert(
+                name.clone(),
+                read_entry(entry, &format!("{path}.encryption"))?,
+            );
+        }
         let fields = object(table, &path)?;
-        only_keys(
-            fields,
-            &[
-                "columns",
-                "relations",
-                "indexes",
-                "branchBy",
-                "history",
-                "tsOnly",
-            ],
-            &path,
-        )?;
+        only_keys(fields, TABLE_KEYS, &path)?;
+        for key in ["computed", "tsOnly"] {
+            if !current && table.get(key).is_some() {
+                return Err(refuse(
+                    format!("{path}.{key}"),
+                    "only the current `tables` declare computed fields and transforms",
+                ));
+            }
+        }
         let columns_json = table
             .get("columns")
             .ok_or_else(|| refuse(&path, "no `columns`"))?;
         let mut columns = Vec::new();
+        let mut transforms = BTreeMap::new();
         for (column, spec) in object(columns_json, &format!("{path}.columns"))? {
             let column_path = format!("{path}.columns.{column}");
             identifier(column, &column_path)?;
-            columns.push(read_column(column, spec, &column_path)?);
+            if let Some(transform) = spec.get("transform") {
+                let transform_path = format!("{column_path}.transform");
+                if !current {
+                    return Err(refuse(
+                        transform_path,
+                        "only the current `tables` declare computed fields and transforms",
+                    ));
+                }
+                let name = string(transform, &transform_path)?;
+                transforms.insert(column.clone(), name.to_string());
+            }
+            let descriptor = read_column(column, spec, &column_path)?;
+            if let Some(target) = &descriptor.references {
+                refuse_system_target(target.as_str(), &format!("{column_path}.references"))?;
+            }
+            columns.push(descriptor);
+        }
+        let mut computed = Vec::new();
+        if let Some(fields) = table.get("computed") {
+            for (field, spec) in object(fields, &format!("{path}.computed"))? {
+                let field_path = format!("{path}.computed.{field}");
+                identifier(field, &field_path)?;
+                let entries = object(spec, &field_path)?;
+                only_keys(entries, COMPUTED_KEYS, &field_path)?;
+                let example = "e.g. { \"type\": \"int\", \"from\": [\"score\"] }";
+                let ty = spec.get("type").ok_or_else(|| {
+                    refuse(
+                        &field_path,
+                        format!("a computed field needs `type`, {example}"),
+                    )
+                })?;
+                let type_path = format!("{field_path}.type");
+                let column = read_column(field, ty, &type_path)?;
+                plain_type(&column, ty, &type_path)?;
+                let from = names(
+                    spec.get("from").ok_or_else(|| {
+                        refuse(
+                            &field_path,
+                            format!("a computed field needs `from`, {example}"),
+                        )
+                    })?,
+                    &format!("{field_path}.from"),
+                )?;
+                computed.push(ComputedField {
+                    name: field.clone(),
+                    field_type: FieldType {
+                        column_type: column.column_type,
+                        nullable: column.nullable,
+                    },
+                    from,
+                });
+            }
         }
         let mut relations = BTreeMap::new();
         if let Some(rels) = table.get("relations") {
@@ -215,6 +591,7 @@ fn read_tables(
                         &format!("{rel_path}.column"),
                     )?;
                     let target = string(target, &format!("{rel_path}.rel"))?;
+                    refuse_system_target(target, &format!("{rel_path}.rel"))?;
                     forwards.push((name.clone(), column.to_string(), target.to_string()));
                     CodegenRelation::Forward {
                         table: target.to_string(),
@@ -226,8 +603,10 @@ fn read_tables(
                         spec.get("relation").ok_or_else(|| refuse(&rel_path, "a reverse relation needs `relation`, e.g. { \"reverse\": \"messages\", \"relation\": \"chat\" }"))?,
                         &format!("{rel_path}.relation"),
                     )?;
+                    let source = string(source, &format!("{rel_path}.reverse"))?;
+                    refuse_system_target(source, &format!("{rel_path}.reverse"))?;
                     CodegenRelation::Reverse {
-                        table: string(source, &format!("{rel_path}.reverse"))?.to_string(),
+                        table: source.to_string(),
                         relation: forward.to_string(),
                     }
                 } else {
@@ -264,6 +643,42 @@ fn read_tables(
                 }
             }
         }
+        // An index names stored columns (a composite one also `$createdAt`
+        // or `$updatedAt`).
+        let column_names: Vec<&str> = columns.iter().map(|c| c.name_str()).collect();
+        let check_index =
+            |column: &str, item_path: String, composite: bool| -> Result<(), Refusal> {
+                if column_names.contains(&column)
+                    || (composite && matches!(column, "$createdAt" | "$updatedAt"))
+                {
+                    return Ok(());
+                }
+                if computed.iter().any(|f| f.name == column) {
+                    return Err(refuse(
+                        item_path,
+                        format!(
+                            "`{column}` is a computed field, which isn't stored, so it can't be \
+                         indexed; index the columns it's computed from"
+                        ),
+                    ));
+                }
+                Err(refuse(
+                    item_path,
+                    format!(
+                        "table {name} has no column `{column}`{}",
+                        super::expr::did_you_mean(column, column_names.iter().copied())
+                    ),
+                ))
+            };
+        for (i, column) in indexed_columns.iter().flatten().enumerate() {
+            check_index(column, format!("{path}.indexes[{i}]"), false)?;
+        }
+        for (i, index) in composite_indexes.iter().enumerate() {
+            for column in index {
+                check_index(column, format!("{path}.indexes"), true)
+                    .map_err(|(p, m)| (format!("{p}.composite[{i}]"), m))?;
+            }
+        }
         let branch_by = match table.get("branchBy") {
             Some(value) => names(value, &format!("{path}.branchBy"))?,
             None => Vec::new(),
@@ -280,6 +695,12 @@ fn read_tables(
         };
         let mut ts_only = Vec::new();
         if let Some(fields) = table.get("tsOnly") {
+            if let Some((_, warnings)) = codegen.as_mut() {
+                warnings.push(format!(
+                    "{path}.tsOnly: `tsOnly` (written before alpha.66) is ignored; \
+                     declare those fields in schema.ts with `s.computed(…)` or `.transform(…)`"
+                ));
+            }
             for (field, kind) in object(fields, &format!("{path}.tsOnly"))? {
                 ts_only.push(match kind.as_str() {
                     Some("computed") => TsOnlyColumn::Computed {
@@ -297,12 +718,21 @@ fn read_tables(
                 });
             }
         }
-        if let Some(codegen) = codegen.as_deref_mut()
-            && (!relations.is_empty() || !ts_only.is_empty())
+        if let Some((codegen, _)) = codegen.as_mut()
+            && (!relations.is_empty()
+                || !ts_only.is_empty()
+                || !computed.is_empty()
+                || !transforms.is_empty())
         {
-            codegen
-                .tables
-                .insert(name.clone(), CodegenTable { relations, ts_only });
+            codegen.tables.insert(
+                name.clone(),
+                CodegenTable {
+                    relations,
+                    computed,
+                    transforms,
+                    ts_only,
+                },
+            );
         }
         schema.insert(
             TableName::from(name.as_str()),
@@ -315,6 +745,13 @@ fn read_tables(
                     .map(|index| index.iter().map(|c| c.as_str().into()).collect())
                     .collect(),
                 policies: TablePolicies::default(),
+                sharding: table
+                    .get("sharding")
+                    .map(|value| {
+                        serde_json::from_str(&super::json::print(value))
+                            .map_err(|error| refuse(format!("{path}.sharding"), error.to_string()))
+                    })
+                    .transpose()?,
                 branch_by: branch_by.iter().map(|c| c.as_str().into()).collect(),
                 history,
             },
@@ -342,7 +779,224 @@ fn read_tables(
             descriptor.references = Some(TableName::from(target.as_str()));
         }
     }
-    Ok(schema)
+    crate::tools::public_schema_convert::validate_sharding(&schema, path)
+        .map_err(|error| refuse(path, error.to_string()))?;
+    super::encryption::copy_text_merges(&schema, &mut entries);
+    for (table, entry) in &entries {
+        super::encryption::check_version_entry(table, entry, &schema, codegen.is_some())
+            .map_err(|(at, message)| refuse(format!("{path}.{table}.encryption{at}"), message))?;
+    }
+    super::encryption::check_sealed_text_columns(&schema, Some(&entries))
+        .map_err(|(table, (at, message))| refuse(format!("{path}.{table}{at}"), message))?;
+    Ok((schema, entries))
+}
+
+/// An app relation or reference may not lead to a system table.
+fn refuse_system_target(table: &str, path: &str) -> Result<(), Refusal> {
+    if super::system_tables::is_system_table(table) {
+        return Err(refuse(
+            path,
+            format!(
+                "`{table}` is one of Jazz's system tables; an app table may not reference one \
+                 (test the members table in a policy with `exists` instead)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The top-level `encryption` settings (protocol §1.5).
+fn read_settings(value: &Json, path: &str) -> Result<EncryptionSettings, Refusal> {
+    let fields = object(value, path)?;
+    only_keys(fields, SETTINGS_KEYS, path)?;
+    let allow_account_reset = match value.get("allowAccountReset") {
+        None => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => {
+            return Err(refuse(
+                format!("{path}.allowAccountReset"),
+                "must be true or false",
+            ));
+        }
+    };
+    let system_policies = match value.get("systemPolicies") {
+        None => EncryptionSettings::default().system_policies,
+        Some(value) => {
+            let path = format!("{path}.systemPolicies");
+            let version = match value {
+                Json::Number(number) => number.parse::<u32>().ok().filter(|n| *n > 0),
+                _ => None,
+            }
+            .ok_or_else(|| refuse(&path, "expected a positive integer"))?;
+            // A version newer than this loader's is refused as unsupported
+            // once the file is read (`read_app`), not as a malformed file.
+            version
+        }
+    };
+    Ok(EncryptionSettings {
+        allow_account_reset,
+        mechanisms: value
+            .get("mechanisms")
+            .map(|value| to_serde(value, &format!("{path}.mechanisms")))
+            .transpose()?,
+        system_policies,
+    })
+}
+
+/// A table's `encryption` entry (protocol §1.5, E2EE_SCHEMA_CHANGES.md §3.1), read
+/// for its form only; [`super::encryption::check_version_entry`] checks it against
+/// its schema version.
+fn read_entry(value: &Json, path: &str) -> Result<EncryptionEntry, Refusal> {
+    const EXAMPLE: &str = "e.g. { \"space\": \"projectId\", \"scope\": \"projects\", \"columns\": { \"title\": \"string\" } }";
+    let fields = object(value, path)?;
+    only_keys(fields, ENCRYPTION_KEYS, path)?;
+    let required = |key: &str| -> Result<&str, Refusal> {
+        let value = value.get(key).ok_or_else(|| {
+            refuse(
+                path,
+                format!("an encryption entry needs `{key}`, {EXAMPLE}"),
+            )
+        })?;
+        string(value, &format!("{path}.{key}"))
+    };
+    let space = required("space")?.to_string();
+    let scope = required("scope")?.to_string();
+    let columns_json = value.get("columns").ok_or_else(|| {
+        refuse(
+            path,
+            format!("an encryption entry needs `columns`, {EXAMPLE}"),
+        )
+    })?;
+    let mut columns = BTreeMap::new();
+    for (column, spec) in object(columns_json, &format!("{path}.columns"))? {
+        let column_path = format!("{path}.columns.{column}");
+        identifier(column, &column_path)?;
+        columns.insert(column.clone(), read_encrypted_column(spec, &column_path)?);
+    }
+    let list = |key: &str| -> Result<Vec<String>, Refusal> {
+        value
+            .get(key)
+            .map(|v| names(v, &format!("{path}.{key}")))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    Ok(EncryptionEntry {
+        space,
+        scope,
+        columns,
+        equality: list("equality")?,
+    })
+}
+
+/// Check only type objects. A JSON schema inside a type is application data.
+fn encrypted_type_keys(spec: &Json, path: &str, allowed: &[&str]) -> Result<(), Refusal> {
+    let Some(fields) = spec.as_object() else {
+        return Ok(());
+    };
+    only_keys(fields, allowed, path)?;
+    for (key, value) in fields {
+        match key.as_str() {
+            "type" | "array" => encrypted_type_keys(
+                value,
+                &format!("{path}.{key}"),
+                &["type", "enum", "json", "array"],
+            )?,
+            "enum" => {
+                if let Some(cases) = value.as_object() {
+                    for (case, fields) in cases {
+                        if let Some(fields) = fields.as_object() {
+                            for (name, field) in fields {
+                                encrypted_type_keys(
+                                    field,
+                                    &format!("{path}.enum.{case}.{name}"),
+                                    COLUMN_KEYS,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A plaintext type: a type string (`"string?"`) or type object, without
+/// the options only a stored column has, and, where `with_default`, its
+/// declared default (protocol §4.1): a sealed type takes none.
+fn read_plain(spec: &Json, path: &str, with_default: bool) -> Result<PlainType, Refusal> {
+    encrypted_type_keys(
+        spec,
+        path,
+        &["type", "enum", "json", "array", "optional", "default"],
+    )?;
+    let mut column = read_column("", spec, path)?;
+    let default = if with_default {
+        column.default.take()
+    } else {
+        None
+    };
+    plain_type(&column, spec, path)?;
+    Ok(PlainType {
+        column_type: column.column_type,
+        nullable: column.nullable,
+        default,
+    })
+}
+
+/// One `columns` value of an encryption entry: a plaintext type, or a
+/// declaration with a default or the type that its cells were first sealed under.
+fn read_encrypted_column(spec: &Json, path: &str) -> Result<EncryptedColumn, Refusal> {
+    let sealed = spec.get("sealedType");
+    if sealed.is_none() && spec.get("type").and_then(Json::as_object).is_none() {
+        return Ok(EncryptedColumn {
+            plain: read_plain(spec, path, true)?,
+            sealed_type: None,
+            merge: None,
+        });
+    }
+    only_keys(object(spec, path)?, ENCRYPTED_COLUMN_KEYS, path)?;
+    let ty = spec
+        .get("type")
+        .ok_or_else(|| refuse(path, "a column with sealedType needs its declared type"))?;
+    let mut plain = read_plain(ty, &format!("{path}.type"), false)?;
+    if let Some(default) = spec.get("default") {
+        let at = format!("{path}.default");
+        plain.default = Some(read_value(default, &plain.column_type, &at)?);
+    }
+    Ok(EncryptedColumn {
+        plain,
+        sealed_type: sealed
+            .map(|ty| read_plain(ty, &format!("{path}.sealedType"), false))
+            .transpose()?,
+        merge: None,
+    })
+}
+
+/// A computed field's or transform's type: a type and `?`, without the
+/// options only a stored column has.
+fn plain_type(column: &ColumnDescriptor, spec: &Json, path: &str) -> Result<(), Refusal> {
+    let option = if spec.get("transform").is_some() {
+        Some("transform")
+    } else if column.default.is_some() {
+        Some("default")
+    } else if column.merge_strategy.is_some() {
+        Some("merge")
+    } else if column.merge_fn.is_some() {
+        Some("mergeFn")
+    } else if column.references.is_some() {
+        Some("references")
+    } else {
+        None
+    };
+    match option {
+        Some(option) => Err(refuse(
+            format!("{path}.{option}"),
+            format!("`{option}` is for stored columns; this is a type only"),
+        )),
+        None => Ok(()),
+    }
 }
 
 fn scalar(name: &str) -> Option<ColumnType> {
@@ -375,20 +1029,7 @@ fn read_column(name: &str, spec: &Json, path: &str) -> Result<ColumnDescriptor, 
     let (column_type, mut nullable) = read_type(spec, path)?;
     let mut descriptor = ColumnDescriptor::new(name, column_type);
     if let Json::Object(fields) = spec {
-        only_keys(
-            fields,
-            &[
-                "type",
-                "enum",
-                "json",
-                "array",
-                "optional",
-                "default",
-                "merge",
-                "references",
-            ],
-            path,
-        )?;
+        only_keys(fields, COLUMN_KEYS, path)?;
         if let Some(optional) = spec.get("optional") {
             match optional {
                 Json::Bool(b) => nullable |= b,
@@ -416,6 +1057,29 @@ fn read_column(name: &str, spec: &Json, path: &str) -> Result<ColumnDescriptor, 
                     ));
                 }
             });
+        }
+        if let Some(version) = spec.get("mergeFn") {
+            let at = format!("{path}.mergeFn");
+            let version = match version {
+                Json::Number(number) => number.parse::<u32>().ok(),
+                _ => None,
+            }
+            .filter(|version| *version >= 1)
+            .ok_or_else(|| refuse(&at, "must be a merge-function version: an integer from 1"))?;
+            if !descriptor
+                .merge_strategy
+                .is_some_and(ColumnMergeStrategy::is_text)
+            {
+                return Err(refuse(
+                    at,
+                    "a merge-function version is only for a column with a text merge strategy \
+                     (\"text\", \"markdown\" or \"html\")",
+                ));
+            }
+            // Version 1 is the default: naming it changes nothing.
+            descriptor.merge_fn = crate::tools::public_schema::normalized_merge_fn(Some(version));
+            crate::tools::public_schema::check_supported_merge_fn(&descriptor)
+                .map_err(|message| refuse(&at, message))?;
         }
         if let Some(target) = spec.get("references") {
             descriptor.references = Some(TableName::from(string(
@@ -468,7 +1132,8 @@ fn read_type(spec: &Json, path: &str) -> Result<(ColumnType, bool), Refusal> {
                         Json::Array(_) => ColumnType::Enum {
                             variants: names(value, &sub)?,
                         },
-                        Json::Object(cases) => ColumnType::EnumPayload {
+                        // Only history may hold one (see `refuse_current_enum_cases`).
+                        Json::Object(cases) => ColumnType::LegacyEnumPayload {
                             cases: cases
                                 .iter()
                                 .map(|(case, fields)| {
@@ -483,7 +1148,7 @@ fn read_type(spec: &Json, path: &str) -> Result<(ColumnType, bool), Refusal> {
                                             )
                                         })
                                         .collect::<Result<_, _>>()?;
-                                    Ok(EnumCaseDescriptor {
+                                    Ok(LegacyEnumCase {
                                         name: case.clone(),
                                         fields,
                                     })
@@ -500,7 +1165,7 @@ fn read_type(spec: &Json, path: &str) -> Result<(ColumnType, bool), Refusal> {
                     "json" => ColumnType::Json {
                         schema: match value {
                             Json::Bool(true) => None,
-                            other => Some(to_serde(other)),
+                            other => Some(to_serde(other, &sub)?),
                         },
                     },
                     _ => ColumnType::Array {
@@ -546,9 +1211,7 @@ fn read_value(value: &Json, ty: &ColumnType, path: &str) -> Result<Value, Refusa
                 .decode(s)
                 .map_err(|_| refuse(path, "bytes are written as base64"))?,
         ),
-        (ColumnType::Json { .. }, other) => {
-            Value::Text(serde_json::to_string(&to_serde(other)).expect("JSON"))
-        }
+        (ColumnType::Json { .. }, other) => Value::Text(to_serde(other, path)?.to_string()),
         (ColumnType::Array { element }, Json::Array(items)) => Value::Array(
             items
                 .iter()
@@ -556,29 +1219,6 @@ fn read_value(value: &Json, ty: &ColumnType, path: &str) -> Result<Value, Refusa
                 .map(|(i, item)| read_value(item, element, &format!("{path}[{i}]")))
                 .collect::<Result<_, _>>()?,
         ),
-        (ColumnType::EnumPayload { cases }, Json::Object(entries)) if entries.len() == 1 => {
-            let (case, fields) = &entries[0];
-            let descriptor = cases
-                .iter()
-                .find(|c| &c.name == case)
-                .ok_or_else(|| refuse(path, format!("unknown case `{case}`")))?;
-            let values = descriptor
-                .fields
-                .iter()
-                .map(|field| {
-                    let value = fields.get(field.name_str()).unwrap_or(&Json::Null);
-                    read_value(
-                        value,
-                        &field.column_type,
-                        &format!("{path}.{case}.{}", field.name_str()),
-                    )
-                })
-                .collect::<Result<_, _>>()?;
-            Value::Enum {
-                case: case.clone(),
-                values,
-            }
-        }
         _ => return Err(wrong()),
     })
 }
@@ -588,20 +1228,9 @@ fn read_migration(
     path: &str,
     history: &[(String, Schema)],
     current: &Schema,
-) -> Result<(String, Option<String>, Vec<PublishTableLens>), Refusal> {
+) -> Result<(Option<String>, Option<String>, Vec<PublishTableLens>), Refusal> {
     let fields = object(item, path)?;
-    only_keys(
-        fields,
-        &[
-            "from",
-            "to",
-            "createTables",
-            "dropTables",
-            "renameTables",
-            "migrate",
-        ],
-        path,
-    )?;
+    only_keys(fields, MIGRATION_KEYS, path)?;
     let version = |key: &str| -> Result<Option<String>, Refusal> {
         let Some(value) = item.get(key) else {
             return Ok(None);
@@ -618,14 +1247,24 @@ fn read_migration(
         }
         Ok(Some(name.to_string()))
     };
-    let from = version("from")?
-        .ok_or_else(|| refuse(path, "a migration needs `from`, a version of `history`"))?;
+    if let Some(name) = item.get("name") {
+        string(name, &format!("{path}.name"))?;
+    }
+    let from = version("from")?;
     let to = version("to")?;
-    let source = &history.iter().find(|(n, _)| *n == from).expect("checked").1;
-    let target = match &to {
+    if from.is_none() && to.is_none() {
+        return Err(refuse(
+            path,
+            "a migration needs `from`, a version of `history` (or `to`, if it leads from the \
+             current version to one the app went back from)",
+        ));
+    }
+    let schema_of = |name: &Option<String>| match name {
         Some(name) => &history.iter().find(|(n, _)| n == name).expect("checked").1,
         None => current,
     };
+    let source = schema_of(&from);
+    let target = schema_of(&to);
     let mut lenses: BTreeMap<String, PublishTableLens> = BTreeMap::new();
     let lens = |lenses: &mut BTreeMap<String, PublishTableLens>, table: &str| -> PublishTableLens {
         lenses.remove(table).unwrap_or(PublishTableLens {
@@ -660,8 +1299,16 @@ fn read_migration(
     }
     if let Some(migrate) = item.get("migrate") {
         for (table, columns) in object(migrate, &format!("{path}.migrate"))? {
+            if table == "$comment" {
+                string(columns, &format!("{path}.migrate.$comment"))?;
+                continue;
+            }
             let mut l = lens(&mut lenses, table);
             for (column, op) in object(columns, &format!("{path}.migrate.{table}"))? {
+                if column == "$comment" {
+                    string(op, &format!("{path}.migrate.{table}.$comment"))?;
+                    continue;
+                }
                 let op_path = format!("{path}.migrate.{table}.{column}");
                 let fields = object(op, &op_path)?;
                 let ty_in = |schema: &Schema, key: &str| -> Result<ColumnType, Refusal> {
@@ -702,24 +1349,43 @@ fn read_migration(
             lenses.insert(table.clone(), l);
         }
     }
+    for lens in lenses.values() {
+        if let Some(name) = std::iter::once(lens.table.as_str())
+            .chain(lens.renamed_from.as_deref())
+            .find(|name| super::system_tables::is_system_table(name))
+        {
+            return Err(refuse(
+                path,
+                format!("a migration may not change {name}, one of Jazz's system tables"),
+            ));
+        }
+    }
     Ok((from, to, lenses.into_values().collect()))
 }
 
-/// Our JSON as serde_json's, for JSON Schemas.
-pub fn to_serde(value: &Json) -> serde_json::Value {
-    match value {
+/// Convert an app-file value, reporting the path of any number that overflows.
+fn to_serde(value: &Json, path: &str) -> Result<serde_json::Value, Refusal> {
+    Ok(match value {
         Json::Null => serde_json::Value::Null,
         Json::Bool(b) => serde_json::Value::Bool(*b),
-        Json::Number(n) => serde_json::from_str(n).unwrap_or(serde_json::Value::Null),
+        Json::Number(n) => {
+            serde_json::from_str(n).map_err(|error| refuse(path, error.to_string()))?
+        }
         Json::String(s) => serde_json::Value::String(s.clone()),
-        Json::Array(items) => serde_json::Value::Array(items.iter().map(to_serde).collect()),
+        Json::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, value)| to_serde(value, &format!("{path}[{i}]")))
+                .collect::<Result<_, _>>()?,
+        ),
         Json::Object(entries) => serde_json::Value::Object(
             entries
                 .iter()
-                .map(|(k, v)| (k.clone(), to_serde(v)))
-                .collect(),
+                .map(|(key, value)| Ok((key.clone(), to_serde(value, &format!("{path}.{key}"))?)))
+                .collect::<Result<_, Refusal>>()?,
         ),
-    }
+    })
 }
 
 pub fn from_serde(value: &serde_json::Value) -> Json {
@@ -747,35 +1413,27 @@ pub fn version_name(hash: &SchemaHash) -> String {
 }
 
 pub fn write(
-    current: &Schema,
-    history: &[(String, &Schema)],
+    current: (&Schema, &Entries),
+    history: &[(String, &Schema, &Entries)],
     migrations: &[(Option<String>, Option<String>, &PublishMigrationRequest)],
     codegen: &Codegen,
+    settings: Option<&EncryptionSettings>,
 ) -> Result<Json, String> {
-    let mut top = vec![
-        (
-            "format".to_string(),
-            Json::Number(super::FORMAT.to_string()),
-        ),
-        (
-            "tables".to_string(),
-            write_tables(current, Some(codegen)).map_err(|e| format!("tables.{e}"))?,
-        ),
-    ];
+    let mut top =
+        version_fields(current.0, Some(codegen), current.1).map_err(|e| format!("tables.{e}"))?;
     if !history.is_empty() {
         top.push((
             "history".into(),
             Json::Object(
                 history
                     .iter()
-                    .map(|(name, schema)| {
+                    .map(|(name, schema, entries)| {
                         Ok((
                             name.clone(),
-                            Json::Object(vec![(
-                                "tables".into(),
-                                write_tables(schema, None)
+                            Json::Object(
+                                version_fields(schema, None, entries)
                                     .map_err(|e| format!("history.{name}.tables.{e}"))?,
-                            )]),
+                            ),
                         ))
                     })
                     .collect::<Result<_, String>>()?,
@@ -797,30 +1455,97 @@ pub fn write(
             ),
         ));
     }
-    if !codegen.slices.is_empty() {
+    if !codegen.transforms.is_empty() {
         top.push((
-            "slices".into(),
+            "transforms".into(),
             Json::Object(
                 codegen
-                    .slices
+                    .transforms
                     .iter()
-                    .map(|(name, tables)| {
-                        (
+                    .map(|(name, decl)| {
+                        Ok((
                             name.clone(),
-                            Json::Array(tables.iter().map(Json::string).collect()),
-                        )
+                            Json::Object(vec![
+                                ("stored".into(), write_type(&decl.stored)?),
+                                ("view".into(), write_type(&decl.view)?),
+                            ]),
+                        ))
                     })
-                    .collect(),
+                    .collect::<Result<_, String>>()
+                    .map_err(|e| format!("transforms: {e}"))?,
             ),
         ));
+    }
+    if let Some(settings) = settings.filter(|s| **s != EncryptionSettings::default()) {
+        let mut fields = Vec::new();
+        if settings.allow_account_reset {
+            fields.push(("allowAccountReset".to_string(), Json::Bool(true)));
+        }
+        if let Some(mechanisms) = &settings.mechanisms {
+            fields.push(("mechanisms".to_string(), from_serde(mechanisms)));
+        }
+        if settings.system_policies != EncryptionSettings::default().system_policies {
+            fields.push((
+                "systemPolicies".to_string(),
+                Json::Number(settings.system_policies.to_string()),
+            ));
+        }
+        top.push(("encryption".into(), Json::Object(fields)));
+    }
+    if let Some(version) = codegen.default_merge_fn.filter(|version| *version != 1) {
+        top.push(("defaultMergeFn".into(), Json::Number(version.to_string())));
     }
     Ok(Json::Object(top))
 }
 
-fn write_tables(schema: &Schema, codegen: Option<&Codegen>) -> Result<Json, String> {
+pub(super) fn version_fields(
+    schema: &Schema,
+    codegen: Option<&Codegen>,
+    entries: &Entries,
+) -> Result<Vec<(String, Json)>, String> {
+    let (tables, version) = write_tables(schema, codegen, entries)?;
+    let mut fields = vec![("tables".into(), tables)];
+    if let Some(version) = version
+        && version != FragmentVersion::V1
+    {
+        fields.push((
+            "systemTablesVersion".into(),
+            Json::Number(version.number().to_string()),
+        ));
+    }
+    Ok(fields)
+}
+
+/// A schema's tables, with their encryption entries. Jazz's system tables
+/// are left out when they are exactly Jazz's fragment: the loaders add them.
+/// Any other table with the reserved prefix, or a partial or altered
+/// fragment, is refused before anything is written, as the reader would
+/// refuse it.
+pub(super) fn write_tables(
+    schema: &Schema,
+    codegen: Option<&Codegen>,
+    entries: &Entries,
+) -> Result<(Json, Option<FragmentVersion>), String> {
+    let system: Schema = schema
+        .iter()
+        .filter(|(name, _)| super::system_tables::is_system_table(name.as_str()))
+        .map(|(name, table)| (*name, table.clone()))
+        .collect();
+    let version = super::system_tables::fragment_version(&system).map_err(|_| {
+        let fragment = super::system_tables::e2ee_system_tables_v1();
+        let offender = system
+            .keys()
+            .find(|name| !fragment.contains_key(*name))
+            .or_else(|| system.keys().next())
+            .expect("a fragment that fails the check holds a table");
+        format!("{offender}: {}", reserved_table_name(offender.as_str()))
+    })?;
     let mut tables = Vec::new();
     for (name, table) in schema.iter() {
         let name = name.as_str();
+        if super::system_tables::is_system_table(name) {
+            continue;
+        }
         let info = codegen.and_then(|c| c.tables.get(name));
         let relations = info.map(|i| &i.relations);
         let covered = |column: &str, target: &TableName| {
@@ -837,11 +1562,12 @@ fn write_tables(schema: &Schema, codegen: Option<&Codegen>) -> Result<Json, Stri
                     .iter()
                     .map(|c| {
                         let explicit = c.references.as_ref().filter(|t| !covered(c.name_str(), t));
-                        Ok((
-                            c.name_str().to_string(),
-                            write_column(c, explicit)
-                                .map_err(|e| format!("{name}.columns.{}: {e}", c.name_str()))?,
-                        ))
+                        let mut spec = write_column(c, explicit)
+                            .map_err(|e| format!("{name}.columns.{}: {e}", c.name_str()))?;
+                        if let Some(transform) = info.and_then(|i| i.transforms.get(c.name_str())) {
+                            spec = with_transform(spec, transform);
+                        }
+                        Ok((c.name_str().to_string(), spec))
                     })
                     .collect::<Result<_, String>>()?,
             ),
@@ -893,6 +1619,13 @@ fn write_tables(schema: &Schema, codegen: Option<&Codegen>) -> Result<Json, Stri
         if !indexes.is_empty() {
             fields.push(("indexes".into(), Json::Array(indexes)));
         }
+        if let Some(rule) = &table.sharding {
+            let bytes = serde_json::to_vec(rule).map_err(|error| error.to_string())?;
+            fields.push((
+                "sharding".into(),
+                super::json::parse(&bytes).map_err(|error| error.to_string())?,
+            ));
+        }
         if !table.branch_by.is_empty() {
             fields.push((
                 "branchBy".into(),
@@ -907,6 +1640,34 @@ fn write_tables(schema: &Schema, codegen: Option<&Codegen>) -> Result<Json, Stri
         }
         if table.history == HistoryRetention::Latest {
             fields.push(("history".into(), Json::string("latest")));
+        }
+        if let Some(info) = info.filter(|i| !i.computed.is_empty()) {
+            fields.push((
+                "computed".into(),
+                Json::Object(
+                    info.computed
+                        .iter()
+                        .map(|field| {
+                            let mut ty = ColumnDescriptor::new(
+                                field.name.as_str(),
+                                field.field_type.column_type.clone(),
+                            );
+                            ty.nullable = field.field_type.nullable;
+                            Ok((
+                                field.name.clone(),
+                                Json::Object(vec![
+                                    ("type".into(), write_column(&ty, None)?),
+                                    (
+                                        "from".into(),
+                                        Json::Array(field.from.iter().map(Json::string).collect()),
+                                    ),
+                                ]),
+                            ))
+                        })
+                        .collect::<Result<_, String>>()
+                        .map_err(|e| format!("{name}.computed: {e}"))?,
+                ),
+            ));
         }
         if let Some(info) = info.filter(|i| !i.ts_only.is_empty()) {
             fields.push((
@@ -926,12 +1687,71 @@ fn write_tables(schema: &Schema, codegen: Option<&Codegen>) -> Result<Json, Stri
                 ),
             ));
         }
+        if let Some(entry) = entries.get(name) {
+            fields.push((
+                "encryption".into(),
+                write_entry(entry).map_err(|e| format!("{name}.encryption: {e}"))?,
+            ));
+        }
         tables.push((name.to_string(), Json::Object(fields)));
     }
-    Ok(Json::Object(tables))
+    Ok((Json::Object(tables), version))
+}
+
+fn write_plain(plain: &PlainType) -> Result<Json, String> {
+    let mut column = ColumnDescriptor::new("", plain.column_type.clone());
+    column.nullable = plain.nullable;
+    column.default = plain.default.clone();
+    write_column(&column, None)
+}
+
+/// A table's `encryption` entry, as [`read_entry`] reads it.
+fn write_entry(entry: &EncryptionEntry) -> Result<Json, String> {
+    let names = |list: &[String]| Json::Array(list.iter().map(Json::string).collect());
+    let mut fields = vec![
+        ("space".to_string(), Json::string(&entry.space)),
+        ("scope".to_string(), Json::string(&entry.scope)),
+        (
+            "columns".to_string(),
+            Json::Object(
+                entry
+                    .columns
+                    .iter()
+                    .map(|(name, column)| {
+                        let spec = if let Some(sealed) = &column.sealed_type {
+                            let plain = PlainType::new(
+                                column.plain.column_type.clone(),
+                                column.plain.nullable,
+                            );
+                            let mut fields = vec![
+                                ("type", write_plain(&plain)?),
+                                ("sealedType", write_plain(sealed)?),
+                            ];
+                            if let Some(value) = &column.plain.default {
+                                fields.push(("default", write_value(value, &plain.column_type)?));
+                            }
+                            Json::object(fields)
+                        } else {
+                            write_plain(&column.plain)?
+                        };
+                        Ok((name.clone(), spec))
+                    })
+                    .collect::<Result<_, String>>()?,
+            ),
+        ),
+    ];
+    if !entry.equality.is_empty() {
+        fields.push(("equality".to_string(), names(&entry.equality)));
+    }
+    Ok(Json::Object(fields))
 }
 
 /// A column type's spec, without options.
+/// A column type's spec, without options, as the file writes it.
+pub fn type_spec(ty: &ColumnType) -> Result<Json, String> {
+    write_type(ty)
+}
+
 fn write_type(ty: &ColumnType) -> Result<Json, String> {
     Ok(match ty {
         ColumnType::Text => Json::string("string"),
@@ -946,7 +1766,13 @@ fn write_type(ty: &ColumnType) -> Result<Json, String> {
             "enum",
             Json::Array(variants.iter().map(Json::string).collect()),
         )]),
-        ColumnType::EnumPayload { cases } => Json::object(vec![(
+        ColumnType::Json { schema } => Json::object(vec![(
+            "json",
+            schema.as_ref().map_or(Json::Bool(true), from_serde),
+        )]),
+        ColumnType::Array { element } => Json::object(vec![("array", write_type(element)?)]),
+        // Written back as read, for the history that holds it.
+        ColumnType::LegacyEnumPayload { cases } => Json::object(vec![(
             "enum",
             Json::Object(
                 cases
@@ -970,12 +1796,7 @@ fn write_type(ty: &ColumnType) -> Result<Json, String> {
                     .collect::<Result<_, String>>()?,
             ),
         )]),
-        ColumnType::Json { schema } => Json::object(vec![(
-            "json",
-            schema.as_ref().map_or(Json::Bool(true), from_serde),
-        )]),
-        ColumnType::Array { element } => Json::object(vec![("array", write_type(element)?)]),
-        ColumnType::ScalarEnum { .. } | ColumnType::CatalogueEnumPayload { .. } => {
+        ColumnType::ScalarEnum { .. } => {
             return Err(super::expr::unsupported("a catalogue-native enum"));
         }
         ColumnType::TransactionId => {
@@ -985,9 +1806,29 @@ fn write_type(ty: &ColumnType) -> Result<Json, String> {
     })
 }
 
+/// `spec` naming `transform`: in object form, `transform` last.
+fn with_transform(spec: Json, transform: &str) -> Json {
+    let mut fields = match spec {
+        Json::String(text) => match text.strip_suffix('?') {
+            Some(base) => vec![
+                ("type".to_string(), Json::string(base)),
+                ("optional".to_string(), Json::Bool(true)),
+            ],
+            None => vec![("type".to_string(), Json::String(text))],
+        },
+        Json::Object(fields) => fields,
+        other => return other,
+    };
+    fields.push(("transform".into(), Json::string(transform)));
+    Json::Object(fields)
+}
+
 fn write_column(column: &ColumnDescriptor, references: Option<&TableName>) -> Result<Json, String> {
     let ty = write_type(&column.column_type)?;
-    let plain = column.default.is_none() && column.merge_strategy.is_none() && references.is_none();
+    let plain = column.default.is_none()
+        && column.merge_strategy.is_none()
+        && column.merge_fn.is_none()
+        && references.is_none();
     if plain && let Json::String(name) = &ty {
         return Ok(Json::String(if column.nullable {
             format!("{name}?")
@@ -1018,10 +1859,18 @@ fn write_column(column: &ColumnDescriptor, references: Option<&TableName>) -> Re
             }),
         ));
     }
+    if let Some(version) = column.merge_fn {
+        fields.push(("mergeFn".into(), Json::Number(version.to_string())));
+    }
     if let Some(target) = references {
         fields.push(("references".into(), Json::string(target.as_str())));
     }
     Ok(Json::Object(fields))
+}
+
+/// A value of `ty` as the file writes it.
+pub fn value_spec(value: &Value, ty: &ColumnType) -> Result<Json, String> {
+    write_value(value, ty)
 }
 
 fn write_value(value: &Value, ty: &ColumnType) -> Result<Json, String> {
@@ -1051,25 +1900,6 @@ fn write_value(value: &Value, ty: &ColumnType) -> Result<Json, String> {
                 .map(|v| write_value(v, element))
                 .collect::<Result<_, _>>()?,
         ),
-        (Value::Enum { case, values }, ColumnType::EnumPayload { cases }) => {
-            let descriptor = cases
-                .iter()
-                .find(|c| &c.name == case)
-                .ok_or_else(|| super::expr::unsupported("an enum default of an unknown case"))?;
-            Json::Object(vec![(
-                case.clone(),
-                Json::Object(
-                    descriptor
-                        .fields
-                        .iter()
-                        .zip(values)
-                        .map(|(f, v)| {
-                            Ok((f.name_str().to_string(), write_value(v, &f.column_type)?))
-                        })
-                        .collect::<Result<_, String>>()?,
-                ),
-            )])
-        }
         (other, _) => return Err(super::expr::unsupported(&format!("the default {other:?}"))),
     })
 }
@@ -1079,9 +1909,10 @@ fn write_migration(
     to: Option<&str>,
     migration: &PublishMigrationRequest,
 ) -> Result<Json, String> {
-    let from =
-        from.ok_or_else(|| super::expr::unsupported("a migration from the current version"))?;
-    let mut fields = vec![("from".to_string(), Json::string(from))];
+    let mut fields = Vec::new();
+    if let Some(from) = from {
+        fields.push(("from".to_string(), Json::string(from)));
+    }
     if let Some(to) = to {
         fields.push(("to".into(), Json::string(to)));
     }
@@ -1089,7 +1920,13 @@ fn write_migration(
     let mut drop = Vec::new();
     let mut renames = Vec::new();
     let mut migrate = Vec::new();
-    for lens in &migration.forward {
+    // The loaders add Jazz's system tables along a migration that starts or
+    // stops declaring encryption; the file never names them.
+    for lens in migration
+        .forward
+        .iter()
+        .filter(|lens| !super::system_tables::is_system_table(&lens.table))
+    {
         if lens.added && lens.removed {
             return Err(format!(
                 "table {} cannot be both added and removed",

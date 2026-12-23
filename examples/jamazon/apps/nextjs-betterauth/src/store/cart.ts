@@ -4,7 +4,7 @@ import type { Db } from "jazz-tools";
 import { useAll } from "jazz-tools/react";
 import { useMemo } from "react";
 import { MAX_LINE_QUANTITY } from "@/src/store/limits";
-import { app, type Cart, type CartLine, type Product, type Stock } from "@/schema";
+import { app, type Cart, type CartLine, type Product, type Stock } from "@/jazz.generated";
 import { ids } from "@/src/lib/ids";
 import { shippingCents } from "./pricing";
 
@@ -74,7 +74,7 @@ export function useCart(account: string) {
   };
 }
 
-export function clampQuantity(quantity: number): number {
+function clampQuantity(quantity: number): number {
   return Math.max(0, Math.min(MAX_LINE_QUANTITY, Math.floor(quantity)));
 }
 
@@ -84,7 +84,7 @@ function ensureCart(db: Db, account: string) {
   db.upsert(app.carts, ids.cart(account), { shopper: account });
 }
 
-export function setLineQuantity(db: Db, account: string, productId: string, quantity: number) {
+function setLineQuantity(db: Db, account: string, productId: string, quantity: number) {
   const cartId = ids.cart(account);
   ensureCart(db, account);
   db.upsert(app.cartLines, ids.cartLine(cartId, productId), {

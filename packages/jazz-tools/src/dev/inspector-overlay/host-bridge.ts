@@ -1,6 +1,7 @@
 import type { Db, DbConfig } from "../../runtime/db.js";
 import { resolveDefaultPersistentDbName, resolvePersistentDbBaseName } from "../../runtime/db.js";
 import { clientScope } from "../../runtime/client-scope.js";
+import { authorTokenFor } from "../../runtime/local-first-sign-in.js";
 import {
   ANONYMOUS_JWT_ISSUER,
   internalSessionFromVerifiedReservedJwtPayload,
@@ -33,7 +34,7 @@ function overlayBrowserWorkerSession(
   const payload = parseJwtPayload(config.jwtToken ?? "");
   const authMode =
     payload?.iss === LOCAL_FIRST_JWT_ISSUER
-      ? "local-first"
+      ? "device-account"
       : payload?.iss === ANONYMOUS_JWT_ISSUER
         ? "anonymous"
         : null;
@@ -65,9 +66,15 @@ function buildOverlayDbConfig(
     appId: clientScope(config),
     accountId: config.accountId,
     accountRegistryAuthority: config.accountRegistryAuthority,
+    ...(config.localFirstFounding ? { localFirstFounding: config.localFirstFounding } : {}),
     serverUrl: config.serverUrl,
     env: config.env,
     jwtToken: config.jwtToken,
+    // A composite token's Ed25519 copy lives in this realm only; the
+    // overlay's runtime opens with it, as the host's does.
+    ...(authorTokenFor(config.jwtToken) !== config.jwtToken
+      ? { authorToken: authorTokenFor(config.jwtToken) }
+      : {}),
     // `persistent` selects the SharedWorker connection so this client joins
     // the host's IndexedDB-backed runtime. Pass the original logical base so
     // the usual app/environment/auth derivation yields that exact same root.
@@ -129,7 +136,9 @@ export function installInspectorHost(
       if (live) return live;
       const registered = getRegisteredWasmSchema();
       if (registered) return registered;
-      throw new Error("Inspector: no schema available — no client and no defineApp() yet.");
+      throw new Error(
+        "Inspector: no schema available — no client and no app from jazz.generated.ts yet.",
+      );
     },
     getActiveSubscriptions() {
       return serializeActiveSubscriptions(db.getActiveQuerySubscriptions());

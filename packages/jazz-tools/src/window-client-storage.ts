@@ -6,8 +6,6 @@ import {
   type WindowJazzStorageDb,
 } from "./runtime/page-handle.js";
 
-export type { WindowJazzClientApi } from "./runtime/page-handle.js";
-
 function resolveStorageNamespace(config: DbConfig): string | null {
   const driver = config.driver ?? { type: "persistent" };
   if (driver.type !== "persistent") {

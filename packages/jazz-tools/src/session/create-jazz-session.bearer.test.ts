@@ -1,25 +1,24 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { schema as s } from "../index.js";
+import { testApp } from "../testing/index.js";
 import { createJazz, memory } from "../backend/index.js";
 import { createDb as createLocalFirstDb } from "../runtime/default-create-db.js";
 import { isThinDb } from "../runtime/local-first-upgrade.js";
 import type { AccountStore } from "../accounts/persistence.js";
-import { createAccountManager } from "../accounts/create-account-manager.js";
+import { createTestAccountManager } from "../runtime/testing/account-fixtures.js";
 import { openBrowserSessionCore as createJazzClient } from "./create-jazz-session.js";
 
 // A host without cookies (Node, a CLI) whose user the app's backend signs in
 // with the app's own token: `bearer` on createJazzClient.
 
-const app = s.defineApp(
-  { todos: s.table({ title: s.string(), owner: s.uuid() }, {}) },
-  { migrations: "none" },
-);
-const permissions = s.definePermissions(app, ({ policy, session }) => {
-  policy.todos.allowRead.where({ owner: session.user });
-  policy.todos.allowInsert.where({ owner: session.user });
+const app = testApp({
+  tables: { todos: { columns: { title: "string", owner: "uuid" } } },
 });
+const permissions = {
+  format: 1,
+  tables: { todos: { read: "owner = session.user", insert: "owner = session.user" } },
+};
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -95,7 +94,10 @@ describe("a host without cookies signing in with the app's bearer", () => {
     const owner = thin.session!.user!;
 
     const row = await thin.db.insert(app.todos, { title: "thin", owner }).wait({ tier: "global" });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+    // The backend's own database: a client of its Jazz, closed before it.
+    const backend = await jazz.createClient();
+    cleanups.push(() => backend.close({ timeoutMs: 0 }));
+    const [written] = await backend.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
     expect(written?.$createdBy).toMatchObject({ account: owner });
     expect((await thin.db.all(app.todos)).map((todo) => todo.title)).toEqual(["thin"]);
 
@@ -164,7 +166,7 @@ describe("a host without cookies signing in with the app's bearer", () => {
   it("is refused in a browser, whose sync connection can't carry it", async () => {
     vi.stubGlobal("document", {});
     await expect(
-      createAccountManager({
+      createTestAccountManager({
         serverUrl: "https://app.example/jazz",
         store: memoryStore(),
         bearer: () => "token-alice",
@@ -175,7 +177,7 @@ describe("a host without cookies signing in with the app's bearer", () => {
   it("is refused on React Native, whose own entry sends the bearer", async () => {
     vi.stubGlobal("navigator", { product: "ReactNative" });
     await expect(
-      createAccountManager({
+      createTestAccountManager({
         serverUrl: "https://app.example/jazz",
         store: memoryStore(),
         bearer: () => "token-alice",

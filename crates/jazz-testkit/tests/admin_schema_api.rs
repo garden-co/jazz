@@ -38,7 +38,7 @@ fn publish_body(schema: Schema) -> Value {
 #[tokio::test]
 async fn admin_deploy_requires_secret_and_explicit_permissions() {
     let server = start_server().await;
-    let client = reqwest::Client::new();
+    let client = jazz_server::http_client();
     let url = app_url(&server, "/admin/bundles");
     let body = publish_body(SchemaBuilder::new().build());
 
@@ -76,7 +76,7 @@ async fn admin_deploy_requires_secret_and_explicit_permissions() {
 #[tokio::test]
 async fn admin_schema_api_rejects_oversized_bodies_before_the_handler_runs() {
     let server = start_server().await;
-    let client = reqwest::Client::new();
+    let client = jazz_server::http_client();
     let response = admin_request(client.post(app_url(&server, "/admin/bundles")))
         .header("content-type", "application/json")
         .body(vec![b' '; MAX_ADMIN_REQUEST_BODY_BYTES + 1])
@@ -92,7 +92,7 @@ async fn admin_schema_api_rejects_oversized_bodies_before_the_handler_runs() {
 #[tokio::test]
 async fn admin_schema_api_publishes_lists_and_gets_schema_json() {
     let server = start_server().await;
-    let client = reqwest::Client::new();
+    let client = jazz_server::http_client();
     let publish_url = app_url(&server, "/admin/bundles");
     let published = admin_request(client.post(&publish_url))
         .json(&publish_body(schema_with_column(
@@ -119,7 +119,13 @@ async fn admin_schema_api_publishes_lists_and_gets_schema_json() {
         .unwrap();
     assert_eq!(list.status(), 200);
     let list = json_response(list).await;
-    assert_eq!(list["hashes"], json!([hash]));
+    assert_eq!(list.get("hashes"), None, "{list}");
+    assert_eq!(list["schemas"].as_array().map(Vec::len), Some(1), "{list}");
+    assert_eq!(list["schemas"][0]["hash"], json!(hash));
+    assert!(
+        list["schemas"][0]["publishedAt"].as_u64().is_some(),
+        "{list}"
+    );
 
     let fetched = admin_request(client.get(app_url(&server, &format!("/schema/{hash}"))))
         .send()
@@ -145,7 +151,7 @@ async fn admin_schema_api_publishes_lists_and_gets_schema_json() {
 #[tokio::test]
 async fn admin_schema_api_rejects_noncanonical_schema_payloads() {
     let server = start_server().await;
-    let client = reqwest::Client::new();
+    let client = jazz_server::http_client();
     let url = app_url(&server, "/admin/bundles");
 
     // These intentionally bypass the schema builders: the HTTP boundary must
@@ -182,7 +188,7 @@ async fn admin_schema_api_rejects_noncanonical_schema_payloads() {
 #[tokio::test]
 async fn admin_schema_api_accepts_public_schema_tables_wrapper() {
     let server = start_server().await;
-    let client = reqwest::Client::new();
+    let client = jazz_server::http_client();
     let response = admin_request(client.post(app_url(&server, "/admin/bundles")))
         .json(&publish_body(
             SchemaBuilder::new()
@@ -213,7 +219,7 @@ async fn admin_schema_api_persists_catalogue_in_the_production_storage_backend()
         .start()
         .await
         .expect("start test server");
-    let client = reqwest::Client::new();
+    let client = jazz_server::http_client();
     let published = admin_request(client.post(app_url(&server, "/admin/bundles")))
         .json(&publish_body(schema_with_column(
             "notes",
@@ -243,7 +249,10 @@ async fn admin_schema_api_persists_catalogue_in_the_production_storage_backend()
         .await
         .unwrap();
     assert_eq!(list.status(), 200);
-    assert_eq!(json_response(list).await["hashes"], json!([hash]));
+    let list = json_response(list).await;
+    assert_eq!(list.get("hashes"), None, "{list}");
+    assert_eq!(list["schemas"].as_array().map(Vec::len), Some(1), "{list}");
+    assert_eq!(list["schemas"][0]["hash"], json!(hash));
 
     restarted.shutdown().await;
 }

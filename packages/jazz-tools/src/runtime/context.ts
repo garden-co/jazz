@@ -46,6 +46,13 @@ export interface RuntimeSourcesConfig {
   /** @internal Stable identity for an in-memory WASM input sent to a worker. */
   workerWasmAssetIdentity?: string;
 
+  /**
+   * @internal The WASM build a page's broker worker loads: `"plain"` (no
+   * end-to-end encryption) for an app that declares none, unset for the full
+   * build. Part of the worker realm's name, so a realm hosts one build.
+   */
+  wasmVariant?: "plain";
+
   /** @internal Pre-attached worker peer used by the same-origin inspector. */
   browserWorkerPort?: MessagePort;
 
@@ -70,7 +77,7 @@ export interface RuntimeSourcesConfig {
 /**
  * Mirrors the Rust `AuthMode` enum in `crates/jazz-tools/src/public_schema.rs`.
  */
-export type AuthMode = "external" | "local-first" | "anonymous";
+export type AuthMode = "external" | "device-account" | "anonymous";
 
 /**
  * Session context for policy evaluation.
@@ -111,6 +118,8 @@ export interface PublicSession {
 export interface AppContext {
   /** @internal Registry-admitted account supplied by an account handle. */
   accountId?: string;
+  /** @internal The app id a device account was founded under (see `DbConfig.localFirstFounding`). */
+  localFirstFounding?: string;
   /** Application identifier (used for isolation) */
   appId: string;
 
@@ -159,4 +168,11 @@ export interface AppContext {
    * log off).
    */
   slowQueryThresholdMs?: number;
+
+  /**
+   * How many changed rows a subscription's undelivered deltas may hold before
+   * they are coalesced into one update of its current result, marked
+   * `reason: "backlog"` (default 10000; at least 1, it cannot be turned off).
+   */
+  subscriptionBacklogRows?: number;
 }

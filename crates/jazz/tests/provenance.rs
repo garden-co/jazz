@@ -3,6 +3,7 @@
 //! name, kept by history, and never writable by the app.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 
@@ -212,7 +213,7 @@ fn user(n: u8) -> AuthorSubject {
 fn as_user(n: u8, id: RowUuid) -> InsertOptions {
     InsertOptions {
         row_id: Some(id),
-        identity: WriteIdentity::Session(user(n)),
+        identity: WriteIdentity::session(user(n), Default::default()),
         ..Default::default()
     }
 }
@@ -229,7 +230,7 @@ fn authors_are_interned_once_and_read_back_by_identity() {
         block_on(db.update("notes", row(n), body("y"), Default::default())).unwrap();
     }
     assert_eq!(
-        db.interned_authors_for_test(),
+        block_on(db.interned_authors_for_test()),
         3,
         "two writers and the database"
     );
@@ -358,7 +359,7 @@ fn author_provenance_carries_the_account() {
             body("a"),
             InsertOptions {
                 row_id: Some(row(n)),
-                identity: WriteIdentity::Session(who),
+                identity: WriteIdentity::session(who, Default::default()),
                 ..Default::default()
             },
         ))
@@ -416,7 +417,7 @@ fn author_provenance_carries_the_account() {
         ))),
         1
     );
-    assert_eq!(db.interned_authors_for_test(), 2);
+    assert_eq!(block_on(db.interned_authors_for_test()), 2);
 }
 
 /// A live query filtered by a provenance part (`$createdBy...`) sees the
@@ -449,7 +450,9 @@ fn a_subscription_filtered_by_its_author_sees_new_rows() {
 #[test]
 fn a_transaction_for_an_identity_attributes_its_writes_and_fixes_their_identity() {
     let db = db();
-    block_on(db.transaction_for_identity(user(1), async |tx| {
+    block_on(async {
+        let tx = db.mergeable_tx_for_identity(user(1)).await?;
+
         tx.insert(
             "notes",
             body("a"),
@@ -458,8 +461,9 @@ fn a_transaction_for_an_identity_attributes_its_writes_and_fixes_their_identity(
                 ..Default::default()
             },
         )
-        .await
-    }))
+        .await?;
+        tx.commit().await
+    })
     .unwrap();
     let staged = block_on(db.mergeable_tx_for_identity(user(2))).unwrap();
     block_on(staged.insert(
@@ -484,9 +488,11 @@ fn a_transaction_for_an_identity_attributes_its_writes_and_fixes_their_identity(
     assert_eq!(subject_of(1), user(1).principal_parts().1);
     assert_eq!(subject_of(2), user(2).principal_parts().1);
 
-    let error = block_on(db.transaction_for_identity(user(1), async |tx| {
-        tx.insert("notes", body("c"), as_user(2, row(3))).await
-    }))
+    let error = block_on(async {
+        let tx = db.mergeable_tx_for_identity(user(1)).await?;
+        tx.insert("notes", body("c"), as_user(2, row(3))).await?;
+        tx.commit().await
+    })
     .unwrap_err();
     assert!(
         error
@@ -585,7 +591,7 @@ fn a_first_sync_of_many_rows_keeps_every_body_and_author() {
             body(&format!("note {n}")),
             InsertOptions {
                 row_id: Some(many(n)),
-                identity: WriteIdentity::Session(user(1 + (n % 3) as u8)),
+                identity: WriteIdentity::session(user(1 + (n % 3) as u8), Default::default()),
                 ..Default::default()
             },
         ))
@@ -664,7 +670,7 @@ fn session_user_matches_the_account_and_session_identity_the_exact_login() {
             body("a"),
             InsertOptions {
                 row_id: Some(row(1)),
-                identity: WriteIdentity::Session(a),
+                identity: WriteIdentity::session(a, Default::default()),
                 ..Default::default()
             },
         ))

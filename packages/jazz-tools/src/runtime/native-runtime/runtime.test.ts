@@ -1,4 +1,4 @@
-import { schema as s } from "../../schema-namespace.js";
+import { testApp } from "../../testing/test-app.js";
 import { authorColumnType } from "../../magic-columns.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { performance } from "node:perf_hooks";
@@ -49,6 +49,10 @@ import {
   markTrustedReservedSession,
 } from "../client-session.js";
 import { SYSTEM_AUTHOR_ID } from "../system-identity.js";
+import { relayWorkerLink } from "../default-runtime-source.js";
+import { CONNECTED } from "../sync-status.js";
+import { Encryption } from "../../encryption/index.js";
+import { memoryPrivateStore, servePrivateStore } from "../../encryption/private-store.js";
 
 type NativeDbForTest = ReturnType<
   NonNullable<ConstructorParameters<typeof NativeRuntimeAdapter>[0]>["openMemory"]
@@ -1221,6 +1225,96 @@ describe("NativeRuntimeAdapter server transport", () => {
     },
   );
 
+  // #6049: a native host reports a refused credential (`onAuthRejected`) but
+  // not the admission after it. Once its link is connected again with no
+  // refusal, the runtime calls `onAuthRestored`, as the link machine does on
+  // `live`, so the Db's auth error clears.
+  it("calls onAuthRestored once a native host's link is admitted again after a refusal", async () => {
+    let schedule: ((urgency: "immediate" | "deferred") => void) | undefined;
+    let reportAuthRejected: ((reason: string) => void) | undefined;
+    let reportUpstreamFailure:
+      | ((failure: { reason: string; retrying: boolean } | null) => void)
+      | undefined;
+    let connected = false;
+    let authRejected: string | null = null;
+    const runtime = new NativeRuntimeAdapter(
+      {
+        openMemory: () =>
+          fakeDb({
+            setTickScheduler: (callback: (urgency: "immediate" | "deferred") => void) => {
+              schedule = callback;
+            },
+            tick: () => undefined,
+            onAuthRejected: (callback: (reason: string) => void) => {
+              reportAuthRejected = callback;
+            },
+            onUpstreamFailure: (
+              callback: (failure: { reason: string; retrying: boolean } | null) => void,
+            ) => {
+              reportUpstreamFailure = callback;
+            },
+            nativeConnectionStatus: () => ({
+              configured: true,
+              explicitlyOffline: false,
+              connected,
+              authRejected,
+            }),
+            isNativeForegroundClosed: () => false,
+          }),
+        openBrowser: async () => {
+          throw new Error("not used");
+        },
+      } as never,
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    let restored = 0;
+    runtime.onAuthFailure(() => undefined);
+    runtime.onAuthRestored(() => {
+      restored += 1;
+    });
+    const settle = async () => {
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    };
+
+    // Connected before any refusal: nothing to restore.
+    connected = true;
+    schedule!("immediate");
+    await settle();
+    expect(restored).toBe(0);
+
+    const reason = "authentication expired";
+    connected = false;
+    authRejected = reason;
+    reportAuthRejected!(reason);
+    reportUpstreamFailure!({ reason, retrying: false });
+    schedule!("immediate");
+    await settle();
+    expect(restored).toBe(0);
+
+    // Reconnecting, not yet admitted.
+    authRejected = null;
+    reportUpstreamFailure!(null);
+    schedule!("immediate");
+    await settle();
+    expect(restored).toBe(0);
+
+    // Admitted: the host's link is connected with no refusal.
+    connected = true;
+    schedule!("immediate");
+    await settle();
+    expect(restored).toBe(1);
+
+    // Only once per refusal.
+    schedule!("immediate");
+    await settle();
+    expect(restored).toBe(1);
+    await runtime.close();
+  });
+
   it("reports pre-hello auth failures and reconnects with refreshed auth", async () => {
     const sockets: FakeWebSocket[] = [];
     let allowServerHello = false;
@@ -1413,7 +1507,9 @@ describe("NativeRuntimeAdapter server transport", () => {
     runtime.executeSubscription(handle, updates);
     await Promise.resolve();
 
-    sockets[0]!.emitMessage(encodeWebSocketFrameBatch([encodeWireError(5, 3, "server died")]));
+    // `malformed_frame` (2) is fatal even with `later` (3): retrying cannot
+    // help. (`internal` with `later` is a server shutting down, retried.)
+    sockets[0]!.emitMessage(encodeWebSocketFrameBatch([encodeWireError(2, 3, "server died")]));
     await Promise.resolve();
 
     expect(subscription.closed).toBe(true);
@@ -1666,7 +1762,7 @@ describe("NativeRuntimeAdapter server transport", () => {
         descriptors,
         JSON.stringify({ branch_view: { head: { values: {} } } }),
       ),
-    ).toThrow("are not yet supported in branch views");
+    ).toThrow("in branch views are not supported by this runtime yet");
     expect(() =>
       runtime.updateLargeValues(
         "todos",
@@ -1677,6 +1773,58 @@ describe("NativeRuntimeAdapter server transport", () => {
       ),
     ).toThrow("do not yet support a session or attributed identity outside a transaction");
     expect(calls).toHaveLength(1);
+  });
+
+  it("routes typed large-value updates in a branch view through the view-aware entrypoints", () => {
+    const calls: unknown[][] = [];
+    const staged: unknown[][] = [];
+    const runtime = new NativeRuntimeAdapter(
+      {
+        openMemory: () =>
+          fakeDb({
+            all: () => Uint8Array.from([0]),
+            updateLargeValues: () => {
+              throw new Error("a branch-view update must not write the root");
+            },
+            updateLargeValuesWithOptions: (...args: unknown[]) => {
+              calls.push(args);
+              return fakeWrite();
+            },
+            updateLargeValuesInTransactionWithOptions: (...args: unknown[]) => {
+              staged.push(args);
+            },
+            tick: () => undefined,
+          }),
+        openBrowser: async () => {
+          throw new Error("not used");
+        },
+      } as never,
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    const descriptors = [
+      { kind: "text_edit", column: "title", text: "draft", edited_from: "main" },
+    ];
+    const head = { values: { branch_id: [1] } };
+    const base = { values: { branch_id: [2] } };
+
+    const receipt = runtime.updateLargeValues(
+      "todos",
+      "00000000-0000-0000-0000-000000000001",
+      {},
+      descriptors,
+      JSON.stringify({ branch_view: { head, base }, updated_at: 44_000 }),
+    );
+
+    expect(receipt.kind).toBe("committed");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[0]).toBe("todos");
+    expect(calls[0]?.[3]).toBe(descriptors);
+    expect(calls[0]?.[4]).toEqual({ head, base, updatedAtMs: 44_000 });
+    expect(staged).toHaveLength(0);
   });
 
   it("accepts typed partial projections as ordinary carrier columns", async () => {
@@ -1988,10 +2136,7 @@ describe("NativeRuntimeAdapter server transport", () => {
   it.each(["query", "subscription"] as const)(
     "installs client correlation claims before opening a %s without preparing a native plan",
     async (kind) => {
-      const app = s.defineApp(
-        { todos: s.table({ title: s.string() }, {}) },
-        { migrations: "none" },
-      );
+      const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
       let releaseClaims!: () => void;
       const installed = new Promise<void>((resolve) => {
         releaseClaims = resolve;
@@ -2437,7 +2582,7 @@ describe("NativeRuntimeAdapter server transport", () => {
         claims: {},
         authMode:
           issuer === LOCAL_FIRST_JWT_ISSUER
-            ? "local-first"
+            ? "device-account"
             : issuer === ANONYMOUS_JWT_ISSUER
               ? "anonymous"
               : "external",
@@ -2455,7 +2600,7 @@ describe("NativeRuntimeAdapter server transport", () => {
     const authors: string[] = [];
     const trustedSession = internalSessionFromVerifiedReservedJwtPayload(
       { iss: LOCAL_FIRST_JWT_ISSUER, sub: "verified-user" },
-      "local-first",
+      "device-account",
     )!;
     const runtimeSessionJson = JSON.stringify({
       ...trustedSession,
@@ -2537,7 +2682,7 @@ describe("NativeRuntimeAdapter server transport", () => {
     );
 
     for (const [issuer, authMode] of [
-      [LOCAL_FIRST_JWT_ISSUER, "local-first"],
+      [LOCAL_FIRST_JWT_ISSUER, "device-account"],
       [ANONYMOUS_JWT_ISSUER, "anonymous"],
     ] as const) {
       const trustedSession = internalSessionFromVerifiedReservedJwtPayload(
@@ -2565,7 +2710,7 @@ describe("NativeRuntimeAdapter server transport", () => {
           issuer: LOCAL_FIRST_JWT_ISSUER,
           user_id: "forged-browser-user",
           claims: {},
-          authMode: "local-first",
+          authMode: "device-account",
         }),
         "local-first",
       ),
@@ -2726,106 +2871,6 @@ describe("NativeRuntimeAdapter server transport", () => {
     expect(preparedBytes).toEqual(queryWithPredicates("todos", [], { relation }));
   });
 
-  it("carries a payload enum match relation filter in the Query envelope", () => {
-    let preparedBytes: Uint8Array | undefined;
-    const runtime = new NativeRuntimeAdapter(
-      {
-        openMemory: () =>
-          fakeDb({
-            subscribe: (query: Uint8Array) => {
-              preparedBytes = query;
-              return new ReadableStream();
-            },
-            tick: () => undefined,
-          }),
-        openBrowser: async () => {
-          throw new Error("not used");
-        },
-      } as never,
-      {
-        events: {
-          columns: [
-            {
-              name: "event",
-              column_type: {
-                type: "EnumPayload",
-                cases: [
-                  {
-                    name: "message",
-                    fields: [{ name: "level", column_type: { type: "Integer" }, nullable: false }],
-                  },
-                ],
-              },
-              nullable: false,
-            },
-          ],
-        },
-      },
-      new Uint8Array(16),
-      TEST_RUNTIME_AUTHOR,
-      1,
-      true,
-    );
-
-    const handle = runtime.createSubscription(
-      JSON.stringify({
-        table: "events",
-        relation_ir: {
-          Project: {
-            input: {
-              Filter: {
-                input: { TableScan: { table: "events" } },
-                predicate: {
-                  EnumMatch: {
-                    column: { column: "event", scope: "events" },
-                    case: "message",
-                    payload: {
-                      Cmp: {
-                        left: { column: "level" },
-                        op: "Eq",
-                        right: { Literal: { type: "Integer", value: 2 } },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-            columns: [{ alias: "event", expr: { Column: { column: "event", scope: "events" } } }],
-          },
-        },
-      }),
-    );
-
-    expect(handle).toBe(1);
-    expect(preparedBytes).toEqual(
-      queryWithPredicates("events", [], {
-        relation: {
-          Project: {
-            input: {
-              Filter: {
-                input: { TableScan: { table: "events" } },
-                predicate: {
-                  EnumMatch: {
-                    column: { column: "event", scope: "events" },
-                    case: "message",
-                    payload: {
-                      Cmp: {
-                        left: { column: "level" },
-                        op: "Eq",
-                        right: { Literal: { type: "Integer", value: 2 } },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-            columns: [{ alias: "event", expr: { Column: { column: "event", scope: "events" } } }],
-          },
-        },
-      }),
-    );
-  });
-
   it.each(["stream", "native", "native-close-throws"] as const)(
     "forwards %s subscription source failures exactly once without an unhandled rejection",
     async (kind) => {
@@ -2852,10 +2897,7 @@ describe("NativeRuntimeAdapter server transport", () => {
               close,
             };
       const runtime = runtimeWithSubscriptionSource(source);
-      const app = s.defineApp(
-        { todos: s.table({ title: s.string() }, {}) },
-        { migrations: "none" },
-      );
+      const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
       const handle = runtime.createSubscription(app.todos._build());
       const callback = vi.fn();
       runtime.executeSubscription(handle, callback);
@@ -2903,10 +2945,7 @@ describe("NativeRuntimeAdapter server transport", () => {
               },
             });
       const runtime = runtimeWithSubscriptionSource(source);
-      const app = s.defineApp(
-        { todos: s.table({ title: s.string() }, {}) },
-        { migrations: "none" },
-      );
+      const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
       const handle = runtime.createSubscription(app.todos._build());
       const replacement = vi.fn();
       const callback = vi.fn(() => {
@@ -3001,7 +3040,7 @@ describe("NativeRuntimeAdapter server transport", () => {
       return { runtime, native, queues, failures, drain, readAll, pump };
     }
 
-    const app = s.defineApp({ todos: s.table({ title: s.string() }, {}) }, { migrations: "none" });
+    const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
     const row = (n: number) => ({
       table: "todos",
       rowId: uuidBytes(`00000000-0000-0000-0000-00000000000${n}`),
@@ -3029,6 +3068,24 @@ describe("NativeRuntimeAdapter server transport", () => {
         expect(callbacks[0]).not.toHaveBeenCalled();
         expect(callbacks[1]).toHaveBeenCalledWith(expect.objectContaining({ reset: true }));
         expect(callbacks[2]).not.toHaveBeenCalled();
+      } finally {
+        await runtime.close();
+      }
+    });
+
+    it("marks a reset the core coalesced from a backlog with reason backlog", async () => {
+      const { runtime, native, pump } = pooledRuntime();
+      try {
+        const callback = vi.fn();
+        runtime.executeSubscription(runtime.createSubscription(app.todos._build()), callback);
+        native[0]!.queue.push(subscriptionReset([row(1)]));
+        native[0]!.queue.push({ ...subscriptionReset([row(2)]), coalesced: true });
+        pump();
+        expect(callback).toHaveBeenCalledTimes(2);
+        expect(callback.mock.calls[0]![0]).not.toHaveProperty("reason");
+        expect(callback.mock.calls[1]![0]).toEqual(
+          expect.objectContaining({ reset: true, reason: "backlog" }),
+        );
       } finally {
         await runtime.close();
       }
@@ -3121,10 +3178,7 @@ describe("NativeRuntimeAdapter server transport", () => {
       const runtime = runtimeWithSubscriptionSource({
         getReader: () => ({ read: () => pending, cancel }),
       });
-      const app = s.defineApp(
-        { todos: s.table({ title: s.string() }, {}) },
-        { migrations: "none" },
-      );
+      const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
       const handle = runtime.createSubscription(app.todos._build());
       const callback = vi.fn();
       runtime.executeSubscription(handle, callback);
@@ -4518,6 +4572,51 @@ describe("NativeRuntimeAdapter server transport", () => {
     sockets[0]!.emitMessage(encodeWebSocketFrameBatch([encodeWireError(4, 3, "server busy")]));
 
     await expect(query).rejects.toThrow("server busy");
+  });
+
+  it("keeps a pending binding-owned read waiting while the link retries a first socket that dropped", async () => {
+    const sockets: FakeWebSocket[] = [];
+    globalThis.WebSocket = class extends FakeWebSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    } as unknown as typeof WebSocket;
+    const runtime = new NativeRuntimeAdapter(
+      {
+        openMemory: () =>
+          fakeDb({
+            all: () => ({ poll: () => null, cancel: () => {} }),
+            connectUpstream: () => new FakeTransport([]),
+            tick: () => undefined,
+          }),
+        openBrowser: async () => {
+          throw new Error("not used");
+        },
+      } as never,
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    await runtime.connect("ws://127.0.0.1:4200/apps/app-a/ws", "{}");
+
+    const query = runtime.query(JSON.stringify({ table: "todos" }), null, "remote");
+    let settled: string | null = null;
+    query.then(
+      () => (settled = "resolved"),
+      (error: unknown) => (settled = `rejected: ${(error as Error).message}`),
+    );
+    await Promise.resolve();
+    // Dropped before the server said anything: a network failure the link
+    // retries, not a verdict on the read.
+    sockets[0]!.emitClose(1006);
+
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(1), { timeout: 5_000 });
+    await waitForFakeWebSocketNegotiation();
+    expect(settled).toBeNull();
+    await runtime.close();
   });
 
   it("passes supported subscription read tiers through", () => {
@@ -6135,7 +6234,7 @@ describe("NativeRuntimeAdapter server transport", () => {
   });
 });
 describe("NativeRuntimeAdapter read and subscription lifecycle", () => {
-  const app = s.defineApp({ todos: s.table({ title: s.string() }, {}) }, { migrations: "none" });
+  const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
   const query = app.todos.where({ title: "lifecycle" })._build();
   const openRuntime = (overrides: Partial<NativeDbForTest>) =>
     new NativeRuntimeAdapter(
@@ -6665,7 +6764,7 @@ describe("NativeRuntimeAdapter streaming inserts", () => {
         iss: LOCAL_FIRST_JWT_ISSUER,
         sub: "verified-attribution",
       },
-      "local-first",
+      "device-account",
     )!;
     session.account_id = "00000000-0000-4000-8000-000000000001";
     const token = trustedReservedSessionToken(session);
@@ -6802,7 +6901,7 @@ describe("NativeRuntimeAdapter streaming inserts", () => {
     );
     const trustedSession = internalSessionFromVerifiedReservedJwtPayload(
       { iss: LOCAL_FIRST_JWT_ISSUER, sub: "verified-writer" },
-      "local-first",
+      "device-account",
     )!;
     const runtime = new NativeRuntimeAdapter(
       {
@@ -6956,18 +7055,11 @@ const testSchema = {
   },
 } satisfies WasmSchema;
 
-const bigintQuerySchema = s.defineApp(
-  {
-    metrics: s.table(
-      {
-        largeCount: s.bigint(),
-        largeCounts: s.array(s.bigint()),
-      },
-      {},
-    ),
+const bigintQuerySchema = testApp({
+  tables: {
+    metrics: { columns: { largeCount: "bigint", largeCounts: { array: "bigint" } } },
   },
-  { migrations: "none" },
-).wasmSchema;
+}).wasmSchema;
 
 // Capture native bytes for valid queries through the serialized adapter interface.
 async function captureNativeQuery(schema: WasmSchema, query: object): Promise<Uint8Array> {
@@ -7584,6 +7676,7 @@ class FakeWebSocket {
   readonly readyState = 1;
   readonly sent: Array<Uint8Array | string> = [];
   private readonly messageListeners: Array<(event: { data: unknown }) => void> = [];
+  private readonly closeListeners: Array<(event: { code: number; reason: string }) => void> = [];
   closed = false;
 
   private sawClientPrelude = false;
@@ -7609,8 +7702,14 @@ class FakeWebSocket {
     this.closed = true;
   }
 
-  addEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+  addEventListener(type: string, listener: (event: any) => void): void {
     if (type === "message") this.messageListeners.push(listener);
+    if (type === "close") this.closeListeners.push(listener);
+  }
+
+  /** The socket drops under the client, as the network or a frozen process sees it. */
+  emitClose(code: number, reason = ""): void {
+    for (const listener of this.closeListeners) listener({ code, reason });
   }
 
   emitMessage(data: Uint8Array): void {
@@ -8575,7 +8674,7 @@ it("isolates throwing callbacks when replaying a deferred subscription failure",
 });
 
 it("passes different claims independently on same-query reads", async () => {
-  const app = s.defineApp({ todos: s.table({ title: s.string() }, {}) }, { migrations: "none" });
+  const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
   const rows = [
     { table: "todos", rowId: new Uint8Array(16), title: "Draft proposal", team: "team-a" },
     { table: "todos", rowId: new Uint8Array(16), title: "Review budget", team: "team-b" },
@@ -8783,5 +8882,161 @@ describe("NativeRuntimeAdapter waitForPendingWrites cancellation", () => {
     await expect(wait).rejects.toThrow("gave up");
     await expect(cancelled).resolves.toBeUndefined();
     await runtime.close();
+  });
+});
+
+it("closes an encrypted database when its private store never answers", async () => {
+  vi.useFakeTimers();
+  const close = vi.fn();
+  const runtime = NativeRuntimeAdapter.fromDb(
+    fakeDb({ tick: () => undefined, close }),
+    testSchema,
+    new Uint8Array(16),
+    TEST_RUNTIME_AUTHOR,
+    1,
+    true,
+  );
+  const requests: string[] = [];
+  const native = {
+    encryptionCall: vi.fn((op: string) => {
+      expect(op).toBe("shutdown");
+      requests.push(JSON.stringify({ id: "1", op: "load", scope: "device", doc: "keys" }));
+      return new Promise<string>(() => {});
+    }),
+    takeStoreRequests: () => requests.splice(0),
+    replyStore: vi.fn(() => true),
+    encryptionSetOnline: vi.fn(),
+    encryptionSpaces: () => "{}",
+  };
+  const load = vi.fn(() => new Promise<never>(() => {}));
+  const serving = servePrivateStore(native, { ...memoryPrivateStore(), load });
+  const stop = vi.spyOn(serving, "stop");
+  runtime.attachEncryption(native as never, serving, (adapter) => new Encryption(adapter));
+  const retained = runtime.encryptionHandle()!;
+  try {
+    const closing = runtime.close();
+    await expect(retained.deviceId()).rejects.toMatchObject({ code: "closed" });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(load).toHaveBeenCalledWith("device", "keys");
+    expect(close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(close).toHaveBeenCalledOnce();
+    await closing;
+    expect(stop).toHaveBeenCalledWith({ cancelPending: true });
+  } finally {
+    serving.stop({ cancelPending: true });
+    vi.useRealTimers();
+  }
+});
+
+describe("a tab's encryption follows its worker's server link", () => {
+  it("goes offline when the connection that replaced the worker's fails before relaying a link", async () => {
+    const runtime = NativeRuntimeAdapter.fromDb(
+      fakeDb({ tick: () => undefined }),
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    const encryptionSetOnline = vi.fn();
+    runtime.attachEncryption(
+      {
+        encryptionSetOnline,
+        encryptionSpaces: () => "{}",
+        encryptionCall: async () => "null",
+      } as never,
+      { stop: () => undefined },
+      () => ({}) as never,
+    );
+    const online = () => encryptionSetOnline.mock.calls.at(-1)?.[0];
+    try {
+      const first = relayWorkerLink(runtime, undefined, () => undefined);
+      first.onRemoteLinkChange?.("connected" as never, CONNECTED);
+      expect(online()).toBe(true);
+      // A new connection to the worker replaces the first, then fails
+      // before it relayed anything: the tab can no longer reach the server.
+      const replacement = relayWorkerLink(runtime, undefined, () => undefined);
+      replacement.onFailure(new Error("the worker went away"));
+      expect(online()).toBe(false);
+      // The first connection failing late changes nothing more.
+      first.onFailure(new Error("the old connection closed"));
+      expect(online()).toBe(false);
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+describe("encryption follows a native host's server link", () => {
+  // A React Native host owns its socket: the adapter sees the link only by
+  // asking `nativeConnectionStatus`. Encryption attaches before the socket
+  // connects, so it starts offline, and must hear the link come up.
+  function nativeHost() {
+    const link = { connected: false };
+    const runtime = NativeRuntimeAdapter.fromDb(
+      fakeDb({
+        tick: () => undefined,
+        nativeConnectionStatus: () => ({
+          configured: true,
+          explicitlyOffline: false,
+          connected: link.connected,
+          authRejected: null,
+        }),
+        isNativeForegroundClosed: () => false,
+      }),
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+    );
+    const told: string[] = [];
+    let native: { encryptionCall(op: string): Promise<string> } | undefined;
+    runtime.attachEncryption(
+      {
+        encryptionSetOnline: (online: boolean) => told.push(online ? "online" : "offline"),
+        encryptionSpaces: () => "{}",
+        encryptionCall: async (op: string) => {
+          told.push(op);
+          return "null";
+        },
+      } as never,
+      { stop: () => undefined },
+      (adapter) => {
+        native = adapter as never;
+        return { stop: () => undefined } as never;
+      },
+    );
+    runtime.encryptionHandle();
+    return { runtime, link, told, call: (op: string) => native!.encryptionCall(op) };
+  }
+
+  it("tells the runtime the link is up before a call made as soon as it connected", async () => {
+    const { runtime, link, told, call } = nativeHost();
+    try {
+      expect(told).toEqual(["offline"]);
+      link.connected = true;
+      await call("keysDeliver");
+      expect(told).toEqual(["offline", "online", "keysDeliver"]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("tells the runtime the link came up with no one else watching it", async () => {
+    vi.useFakeTimers();
+    const { runtime, link, told } = nativeHost();
+    try {
+      link.connected = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(told).toEqual(["offline", "online"]);
+      link.connected = false;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(told).toEqual(["offline", "online", "offline"]);
+    } finally {
+      await runtime.close();
+      vi.useRealTimers();
+    }
   });
 });

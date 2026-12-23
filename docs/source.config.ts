@@ -6,6 +6,7 @@ import { rehypeCodeMeta } from "./lib/rehype-code-meta";
 import { remarkPartialComponents } from "./lib/remark-partial-components";
 import { remarkBundleSizes } from "./lib/bundle-sizes/remark";
 import { remarkJazzVersion } from "./lib/jazz-version/remark";
+import { languageTabsPlugin } from "./lib/languages/plugin";
 
 type ParseMetaString = NonNullable<typeof rehypeCodeDefaultOptions.parseMetaString>;
 
@@ -53,6 +54,9 @@ export const docs = defineDocs({
   docs: {
     schema: pageSchema.extend({
       reviewedAt: z.string().optional(),
+      // Which languages get tabs (docs/lib/languages): "main-backend" only those that
+      // run a main backend (TypeScript), "backend" those that run as a backend client.
+      languageTabs: z.enum(["backend", "main-backend"]).optional(),
     }),
     postprocess: {
       includeProcessedMarkdown: true,
@@ -69,6 +73,9 @@ export const blogPosts = defineCollections({
   schema: pageSchema.extend({
     author: z.string(),
     date: z.string().date().or(z.date()),
+    // Optional hero image, a path under `public/`. Shown above the post and
+    // used as its Open Graph image.
+    image: z.string().optional(),
   }),
 });
 
@@ -82,6 +89,7 @@ export const presentationDecks = defineCollections({
 // Docs pages, blog posts and the `content/partials` they import render code with Astryx
 // CodeBlock (client-side highlighting from the raw source), so Shiki is off.
 export default defineConfig({
+  plugins: [languageTabsPlugin()],
   mdxOptions: {
     rehypeCodeOptions: false,
     remarkPlugins: (plugins) => [

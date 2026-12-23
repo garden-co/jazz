@@ -82,7 +82,8 @@ fn schema() -> JazzSchema {
 
 fn open_db() -> Db {
     let schema = schema();
-    let db = block_on(Db::open(
+
+    block_on(Db::open(
         DbConfig::new(
             schema,
             DbIdentity {
@@ -92,8 +93,7 @@ fn open_db() -> Db {
         )
         .with_id_source(SeededRowIdSource::new(0x8100)),
     ))
-    .expect("open authorization scope re-entry db");
-    db
+    .expect("open authorization scope re-entry db")
 }
 
 fn opts() -> ReadOpts {
@@ -154,7 +154,7 @@ fn upsert_applies_insert_policy_only_to_a_genuinely_absent_target() {
         document,
         cells.clone(),
         UpsertOptions {
-            identity: WriteIdentity::Session(reader()),
+            identity: WriteIdentity::session(reader(), Default::default()),
             ..Default::default()
         },
     ))
@@ -164,7 +164,7 @@ fn upsert_applies_insert_policy_only_to_a_genuinely_absent_target() {
         document,
         cells,
         UpsertOptions {
-            identity: WriteIdentity::Session(reader()),
+            identity: WriteIdentity::session(reader(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -303,7 +303,7 @@ fn write_only_updates_and_upserts_are_denied_without_disclosing_the_target() {
             ("rank".to_owned(), Value::U64(5)),
         ]),
         UpdateOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -325,7 +325,7 @@ fn write_only_updates_and_upserts_are_denied_without_disclosing_the_target() {
         winner,
         BTreeMap::from([("rank".to_owned(), Value::U64(40))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -342,26 +342,32 @@ fn write_only_updates_and_upserts_are_denied_without_disclosing_the_target() {
     );
     assert_eq!(ordered_page(&db, reader(), &prepared), vec![winner, second]);
 
-    block_on(db.transaction_for_identity(writer(), async |tx| {
+    block_on(async {
+        let tx = db.mergeable_tx_for_identity(writer()).await?;
+
         tx.update(
             DOCUMENTS,
             winner,
             BTreeMap::from([("rank".to_owned(), Value::U64(5))]),
             Default::default(),
         )
-        .await
-    }))
+        .await?;
+        tx.commit().await
+    })
     .expect("mergeable transaction stages its write for authority admission");
 
-    block_on(db.transaction_for_identity(writer(), async |tx| {
+    block_on(async {
+        let tx = db.mergeable_tx_for_identity(writer()).await?;
+
         tx.upsert(
             DOCUMENTS,
             winner,
             BTreeMap::from([("rank".to_owned(), Value::U64(5))]),
             Default::default(),
         )
-        .await
-    }))
+        .await?;
+        tx.commit().await
+    })
     .expect("mergeable transaction stages its upsert for authority admission");
 
     let upsert_error = match block_on(db.upsert(
@@ -372,7 +378,7 @@ fn write_only_updates_and_upserts_are_denied_without_disclosing_the_target() {
             ("rank".to_owned(), Value::U64(40)),
         ]),
         UpsertOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -469,7 +475,7 @@ fn maintained_authorization_restores_an_ordered_page_after_scope_reentry() {
         winner,
         BTreeMap::from([("team".to_owned(), Value::Uuid(unauthorized_team.0))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -492,7 +498,7 @@ fn maintained_authorization_restores_an_ordered_page_after_scope_reentry() {
         winner,
         BTreeMap::from([("team".to_owned(), Value::Uuid(unauthorized_team.0))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(maintainer()),
+            identity: WriteIdentity::session(maintainer(), Default::default()),
             ..Default::default()
         },
     ))
@@ -511,7 +517,8 @@ fn maintained_authorization_restores_an_ordered_page_after_scope_reentry() {
         "WRITER must still not read documents after the move out of scope"
     );
 
-    block_on(db.transaction_for_identity(maintainer(), async |tx| {
+    block_on(async {
+        let tx = db.mergeable_tx_for_identity(maintainer()).await?;
         tx.update(
             DOCUMENTS,
             winner,
@@ -529,8 +536,8 @@ fn maintained_authorization_restores_an_ordered_page_after_scope_reentry() {
             Default::default(),
         )
         .await?;
-        Ok(())
-    }))
+        tx.commit().await
+    })
     .expect("commit mixed scope re-entry and retained-row update");
     assert_eq!(reader_page(), vec![winner, second]);
     let move_back_delta = exact_mixed_reentry_delta(&mut stream);

@@ -12,7 +12,7 @@ const MIME: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
-  ".wasm": "application/wasm",
+  ".gz": "application/gzip",
   ".json": "application/json; charset=utf-8",
   ".map": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
@@ -115,7 +115,7 @@ test.describe("inspector overlay (embedded, shared runtime peer end-to-end)", ()
     expect(overlayConfig.hasJwtToken).toBe(true);
     expect(overlayConfig.browserWorkerSession).toMatchObject({
       issuer: "urn:jazz:local-first",
-      authMode: "local-first",
+      authMode: "device-account",
     });
 
     // The overlay reads the handle, opens its connection joining that store, and

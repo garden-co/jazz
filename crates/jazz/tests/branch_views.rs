@@ -3,7 +3,9 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, SeededRowIdSource, SubscriptionEvent};
+use jazz::db::{
+    Db, DbConfig, DbIdentity, ReadOpts, SeededRowIdSource, SubscriptionEvent, block_on,
+};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{
     BranchSelector, BranchViewBase, ReadViewSourceSpec, ReadViewSpec, SnapshotRef,
@@ -17,18 +19,6 @@ use jazz::tools::{
 };
 
 use common::{allow_all_policies, compile_schema, physical_column};
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
 
 trait TestResultFutureExt<T, E>: Future<Output = Result<T, E>> {
     fn unwrap(self) -> T
@@ -350,6 +340,229 @@ fn open_file_db(path: &std::path::Path, schema: &JazzSchema) -> Db {
         jazz::db::FileOptions::default(),
     ))
     .unwrap()
+}
+
+/// Alice pages through history after a single transaction writes her document on
+/// two branches. The clock orders versions and the branch orders same-clock copies.
+#[test]
+fn history_pages_order_same_clock_versions_by_branch() {
+    let (_, schema) = open_db();
+    let db = open_history_complete_db_with_schema(schema);
+    let id = RowUuid::from_bytes([77; 16]);
+    let tx = db.mergeable_tx().unwrap();
+    for branch in [2, 1] {
+        tx.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("original".into()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(selector(branch)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    db.update(
+        "todos",
+        id,
+        BTreeMap::from([("title".into(), Value::String("revised".into()))]),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: selector(1),
+                base: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (direction, expected) in [
+        (
+            OrderDirection::Asc,
+            [(1, "original"), (2, "original"), (1, "revised")],
+        ),
+        (
+            OrderDirection::Desc,
+            [(1, "revised"), (2, "original"), (1, "original")],
+        ),
+    ] {
+        let query = Query::from("history.todos")
+            .filter(eq(col("id"), lit(Value::Uuid(id.0))))
+            .order_by("id", direction)
+            .limit(1);
+        for (offset, (branch, title)) in expected.into_iter().enumerate() {
+            let page = db.prepare_query(&query.clone().offset(offset)).unwrap();
+            let rows = db.all(&page, ReadOpts::default()).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].cell("branch_id"),
+                Some(Value::Uuid(uuid::Uuid::from_bytes([branch; 16])))
+            );
+            assert_eq!(rows[0].cell("title"), Some(Value::String(title.into())));
+        }
+    }
+}
+
+/// Alice pages across two branch-local copies with the same ID and title.
+/// A draft view instead exposes one copy and inherits the base's other row.
+#[test]
+fn cursor_pages_use_the_branch_coordinate_after_id() {
+    let (db, _) = open_db();
+    let base = selector(1);
+    let draft = selector(2);
+    let shared = RowUuid::from_bytes([1; 16]);
+    let inherited = RowUuid::from_bytes([2; 16]);
+    for (id, branch) in [
+        (shared, draft.clone()),
+        (shared, base.clone()),
+        (inherited, base.clone()),
+    ] {
+        db.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("same".into()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(branch),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let cells = |r: &jazz::db::CurrentRow| {
+        r.cells()
+            .filter_map(|(k, v)| Some((k.to_owned(), v?.clone())))
+            .chain([("id".into(), Value::Uuid(r.row_uuid().0))])
+            .collect::<BTreeMap<_, _>>()
+    };
+    for direction in [OrderDirection::Asc, OrderDirection::Desc] {
+        let q = Query::from("todos")
+            .order_by("title", direction)
+            .order_by("id", direction);
+        let one = q.clone().limit(1);
+        for opts in [
+            ReadOpts::default(),
+            ReadOpts::default().branch_view(draft.clone(), None),
+            ReadOpts::default()
+                .branch_view(draft.clone(), Some(BranchViewBase::Current(base.clone()))),
+        ] {
+            let all = db
+                .all(&db.prepare_query(&q).unwrap(), opts.clone())
+                .unwrap();
+            let mut page = db
+                .all(&db.prepare_query(&one).unwrap(), opts.clone())
+                .unwrap();
+            for expected in &all {
+                assert_eq!(page.len(), 1);
+                let last = &page[0];
+                assert_eq!(
+                    (last.row_uuid(), last.cell("branch_id")),
+                    (expected.row_uuid(), expected.cell("branch_id"))
+                );
+                let next = db.prepare_query(&one.clone().after(cells(last))).unwrap();
+                page = db.all(&next, opts.clone()).unwrap();
+            }
+            assert!(page.is_empty());
+        }
+    }
+    let q = Query::from("todos")
+        .order_by("id", OrderDirection::Asc)
+        .order_by("branch_id", OrderDirection::Desc);
+    let all = db
+        .all(&db.prepare_query(&q).unwrap(), ReadOpts::default())
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        all[0].cell("branch_id"),
+        Some(Value::Uuid(uuid::Uuid::from_bytes([2; 16])))
+    );
+    let next = db.prepare_query(&q.limit(1).after(cells(&all[0]))).unwrap();
+    let rows = db.all(&next, ReadOpts::default()).unwrap();
+    assert_eq!(rows[0].cell("branch_id"), all[1].cell("branch_id"));
+
+    // The fixed title needs no cursor value, but its DESC direction still
+    // orders the two branch copies when their explicit IDs tie.
+    let q = Query::from("todos")
+        .filter(eq(col("title"), lit(Value::String("same".into()))))
+        .order_by("id", OrderDirection::Asc)
+        .order_by("title", OrderDirection::Desc)
+        .limit(1);
+    let first = db
+        .all(&db.prepare_query(&q).unwrap(), ReadOpts::default())
+        .unwrap();
+    let branch = |n| Value::Uuid(uuid::Uuid::from_bytes([n; 16]));
+    assert_eq!(first[0].cell("branch_id"), Some(branch(2)));
+    let next = db
+        .prepare_query(&q.clone().after(BTreeMap::from([
+            ("id".into(), Value::Uuid(first[0].row_uuid().0)),
+            ("branch_id".into(), branch(2)),
+        ])))
+        .unwrap();
+    let next = db.all(&next, ReadOpts::default()).unwrap();
+    assert_eq!(next[0].row_uuid(), shared);
+    assert_eq!(next[0].cell("branch_id"), Some(branch(1)));
+}
+
+/// Alice's live page contains two copies of a task. Removing one refills its
+/// position with the following task and keeps the other copy visible.
+#[test]
+fn a_live_cursor_page_refills_after_one_branch_copy_is_deleted() {
+    let (db, _) = open_db();
+    let first = RowUuid::from_bytes([1; 16]);
+    let shared = RowUuid::from_bytes([2; 16]);
+    let next = RowUuid::from_bytes([3; 16]);
+    for (id, branch) in [(first, 1), (shared, 1), (shared, 2), (next, 1)] {
+        db.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("task".into()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(selector(branch)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let coordinate = Value::Uuid(uuid::Uuid::from_bytes([1; 16]));
+    let cursor = BTreeMap::from([
+        ("id".into(), Value::Uuid(first.0)),
+        ("branch_id".into(), coordinate.clone()),
+    ]);
+    let page = db
+        .prepare_query(&Query::from("todos").limit(2).after(cursor))
+        .unwrap();
+    let mut stream = db.subscribe(&page, ReadOpts::default()).unwrap();
+    let Some(SubscriptionEvent::Delta { added, .. }) = stream.try_next_event() else {
+        panic!("expected opening page")
+    };
+    assert_eq!(
+        added.iter().map(|r| r.row.row_uuid()).collect::<Vec<_>>(),
+        [shared, shared]
+    );
+    db.delete(
+        "todos",
+        shared,
+        jazz::db::DeleteOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: selector(2),
+                base: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let Some(SubscriptionEvent::Delta {
+        reset: true, added, ..
+    }) = stream.try_next_event()
+    else {
+        panic!("expected refreshed page")
+    };
+    assert_eq!(
+        added
+            .iter()
+            .map(|r| (r.row.row_uuid(), r.row.cell("branch_id")))
+            .collect::<Vec<_>>(),
+        [(shared, Some(coordinate.clone())), (next, Some(coordinate))]
+    );
 }
 
 #[test]
@@ -1241,7 +1454,7 @@ fn branch_column_reference_policy_controls_effective_reads() {
         BTreeMap::from([("title".to_owned(), Value::String("allowed".to_owned()))]),
         jazz::db::InsertOptions {
             row_id: Some(todo),
-            identity: jazz::db::WriteIdentity::Session(owner),
+            identity: jazz::db::WriteIdentity::session(owner, Default::default()),
             target: jazz::db::ExactWriteTarget::Branch(selector.clone()),
             ..Default::default()
         },
@@ -1357,7 +1570,7 @@ fn frozen_base_applies_one_cut_to_policy_dependencies() {
             BTreeMap::from([("title".to_owned(), Value::String("frozen".to_owned()))]),
             jazz::db::InsertOptions {
                 row_id: Some(row),
-                identity: jazz::db::WriteIdentity::Session(before),
+                identity: jazz::db::WriteIdentity::session(before, Default::default()),
                 target: jazz::db::ExactWriteTarget::Branch(base.clone()),
                 ..Default::default()
             },
@@ -1451,7 +1664,7 @@ fn branch_view_subscription_tracks_reference_policy_revoke_and_grant() {
         BTreeMap::from([("title".to_owned(), Value::String("visible".to_owned()))]),
         jazz::db::InsertOptions {
             row_id: Some(row),
-            identity: jazz::db::WriteIdentity::Session(owner),
+            identity: jazz::db::WriteIdentity::session(owner, Default::default()),
             target: jazz::db::ExactWriteTarget::Branch(selector.clone()),
             ..Default::default()
         },
@@ -2749,22 +2962,15 @@ fn widening_a_stored_enum_column_is_not_supported_yet() {
     let db = open_history_complete_db_with_schema(v1.clone());
     let v2 = todos_with_status(&["open", "closed"]);
     let target = jazz::protocol::SchemaVersion::new(v2);
-    let publication = db
-        .author_schema_lineage_publication(target.clone(), status_widening_lens(&v1, &target))
-        .unwrap();
-    block_on(db.publish_schema_with_lens(publication)).unwrap();
-    let error = block_on(db.activate_catalogue_schema_for_test(
-        jazz::protocol::CurrentWriteSchema {
-            revision: 1,
-            schema: target.id,
-        },
-    ))
+    let error = block_on(
+        db.admit_schema_with_lenses(target.schema.clone(), &[status_widening_lens(&v1, &target)]),
+    )
     .unwrap_err();
     assert!(
         error.to_string().contains("is not supported yet"),
         "{error}"
     );
-    let error = block_on(db.activate_schema(target.schema.clone())).unwrap_err();
+    let error = block_on(db.admit_schema_with_lenses(target.schema.clone(), &[])).unwrap_err();
     assert!(
         error.to_string().contains("is not supported yet"),
         "{error}"
@@ -2818,15 +3024,8 @@ fn branch_view_head_row_an_older_reader_omits_still_masks_the_base() {
     }
     let v2 = schema(&["open", "closed"]);
     let target = jazz::protocol::SchemaVersion::new(v2.clone());
-    let publication = db
-        .author_schema_lineage_publication(target.clone(), status_widening_lens(&v1, &target))
-        .unwrap();
-    block_on(db.publish_schema_with_lens(publication)).unwrap();
     block_on(
-        db.activate_catalogue_schema_for_test(jazz::protocol::CurrentWriteSchema {
-            revision: 1,
-            schema: target.id,
-        }),
+        db.admit_schema_with_lenses(target.schema.clone(), &[status_widening_lens(&v1, &target)]),
     )
     .unwrap();
     let new = block_on(db.register_schema_view(v2.clone())).unwrap();
@@ -2985,8 +3184,7 @@ fn an_update_cannot_move_a_row_to_another_branch() {
     assert_eq!((on(0xd1), on(0xd2)), (1, 0));
 }
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 /// A tab over a worker with no server captures a snapshot of its own
 /// writes, changes them, and edits a draft frozen at the snapshot: the
@@ -3016,11 +3214,11 @@ fn a_tab_over_its_worker_edits_a_draft_frozen_at_its_capture() {
         .unwrap()
     };
     let worker = open(0x70);
-    worker.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer);
+    jazz::db::block_on(worker.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer));
     let tab = open(0x71);
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     // As its worker's: no server to wait for.
-    tab.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer);
+    jazz::db::block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer));
     let (client_side, server_side) = duplex_transport::duplex();
     block_on(tab.connect_upstream(client_side));
     worker
@@ -3114,11 +3312,11 @@ fn a_tab_edits_a_draft_frozen_at_a_capture_it_awaits_after_updating_and_a_new_ta
         .unwrap()
     };
     let worker = open(0x70);
-    worker.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer);
+    jazz::db::block_on(worker.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer));
     let tab = open(0x71);
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     // As its worker's: no server to wait for.
-    tab.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer);
+    jazz::db::block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer));
     let (client_side, server_side) = duplex_transport::duplex();
     block_on(tab.connect_upstream(client_side));
     worker
@@ -3224,8 +3422,8 @@ fn a_tab_edits_a_draft_frozen_at_a_capture_it_awaits_after_updating_and_a_new_ta
     // A reopened tab is a new, empty foreground over the same worker: the
     // worker holds what the capture names, and reads it as of the capture.
     let tab = open(0x72);
-    tab.set_non_durable_client();
-    tab.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer);
+    jazz::db::block_on(tab.set_non_durable_client());
+    jazz::db::block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::NoServer));
     let (client_side, server_side) = duplex_transport::duplex();
     block_on(tab.connect_upstream(client_side));
     worker
@@ -3390,7 +3588,7 @@ fn synced_head_deletion_restores(schedule: u32) {
     let (client_side, server_side) = jazz::db::duplex();
     let _upstream = block_on(client.connect_upstream(client_side));
     server.accept_subscriber(server_side, author).unwrap();
-    client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live);
+    jazz::db::block_on(client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
     // Step `n` of the schedule: 0 no sync, 1 one exchange, 2 a full pump.
     let sync = |step: u32| match schedule / 3u32.pow(step) % 3 {
         0 => {}
@@ -3491,19 +3689,19 @@ fn a_remote_branch_read_keeps_the_rows_of_other_branches() {
     };
     let author = AuthorSubject::for_test_bytes([0x63; 16]);
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     // A tab over its storage owner, as in a browser.
     let worker = open(0x02, author);
     let (worker_side, server_side) = jazz::db::duplex();
     let _upstream = block_on(worker.connect_upstream(worker_side));
     server.accept_subscriber(server_side, author).unwrap();
-    worker.set_remote_link_hint(jazz::db::RemoteLinkHint::Live);
+    jazz::db::block_on(worker.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
     let client = open(0x03, author);
-    client.set_non_durable_client();
+    jazz::db::block_on(client.set_non_durable_client());
     let (tab_side, owner_side) = jazz::db::duplex();
     let _owner = block_on(client.connect_upstream(tab_side));
     worker.accept_subscriber(owner_side, author).unwrap();
-    client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live);
+    jazz::db::block_on(client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
     let tick = || {
         block_on(client.tick()).unwrap();
         block_on(worker.tick()).unwrap();
@@ -3772,4 +3970,363 @@ fn row_state_bits_record_deletion_and_content_per_version() {
     )
     .unwrap();
     assert_eq!(state(inherited, 0xd7), 0, "inherited update");
+}
+
+/// The host read path (`all_serialized_query`) inside an open transaction.
+fn titles_in_tx(
+    db: &Db,
+    opts: ReadOpts,
+    tx: jazz::model::transaction::OpenTransactionId,
+) -> Result<Vec<(Value, String)>, jazz::db::Error> {
+    let bytes = postcard::to_allocvec(&db.table("todos")).unwrap();
+    let rows = match block_on(db.all_serialized_query(&bytes, opts, Some(tx), None, None))? {
+        jazz::db::SerializedReadResult::Rows(rows) => rows,
+        other => panic!("{other:?}"),
+    };
+    let mut titles: Vec<(Value, String)> = rows
+        .iter()
+        .map(|row| {
+            let Some(Value::String(title)) = row.cell("title") else {
+                panic!("a title")
+            };
+            (row.cell("branch_id").expect("a branch"), title)
+        })
+        .collect();
+    titles.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(titles)
+}
+
+/// Alice reads through her draft inside a mergeable transaction: the read
+/// composes the draft over main, with the transaction's own staged writes,
+/// as it does outside one (jazz#5806). It used to read every branch-local
+/// row as stored instead.
+#[test]
+fn a_mergeable_transaction_reads_through_a_branch_view() {
+    let (db, _) = open_db();
+    let main = selector(0xa1);
+    let draft = selector(0xa2);
+    let draft_id = Value::Uuid(uuid::Uuid::from_bytes([0xa2; 16]));
+    let insert = |title: &str, branch: &BranchSelector| {
+        db.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String(title.into()))]),
+            jazz::db::InsertOptions {
+                target: jazz::db::ExactWriteTarget::Branch(branch.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .row_uuid()
+    };
+    let intro = insert("Intro", &main);
+    insert("Outro", &main);
+
+    let tx = jazz::model::transaction::OpenTransactionId::new();
+    block_on(db.begin_mergeable(tx)).unwrap();
+    let view =
+        ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::current(main.clone())));
+    // Before any staged write: main's rows, under the draft's coordinate.
+    assert_eq!(
+        titles_in_tx(&db, view.clone(), tx).unwrap(),
+        [
+            (draft_id.clone(), "Intro".to_owned()),
+            (draft_id.clone(), "Outro".to_owned())
+        ]
+    );
+    block_on(db.tx_ref(tx).update(
+        "todos",
+        intro,
+        BTreeMap::from([("title".into(), Value::String("Intro, drafted".into()))]),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: draft.clone(),
+                base: Some(BranchViewBase::current(main.clone())),
+            },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    block_on(db.tx_ref(tx).insert(
+        "todos",
+        BTreeMap::from([("title".into(), Value::String("Added".into()))]),
+        jazz::db::InsertOptions {
+            target: jazz::db::ExactWriteTarget::Branch(draft.clone()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    // The staged writes show through the view, inside the transaction.
+    assert_eq!(
+        titles_in_tx(&db, view.clone(), tx).unwrap(),
+        [
+            (draft_id.clone(), "Added".to_owned()),
+            (draft_id.clone(), "Intro, drafted".to_owned()),
+            (draft_id.clone(), "Outro".to_owned())
+        ]
+    );
+    // The draft alone: only what the transaction staged into it.
+    assert_eq!(
+        titles_in_tx(
+            &db,
+            ReadOpts::default().branch_view(draft.clone(), None),
+            tx
+        )
+        .unwrap()
+        .len(),
+        2
+    );
+    // Outside the transaction nothing staged is visible yet.
+    let query = db.prepare_query(&db.table("todos")).unwrap();
+    assert_eq!(block_on(db.all(&query, view.clone())).unwrap().len(), 2);
+}
+
+/// Three todos on main, read through a draft (draft over main) inside a
+/// serializable transaction that also stages a draft insert. Returns the
+/// database, the transaction, main's rows by title and the selectors.
+fn serializable_draft_read(
+    base_frozen: bool,
+) -> (
+    Db,
+    jazz::model::transaction::OpenTransactionId,
+    BTreeMap<String, RowUuid>,
+    BranchSelector,
+    BranchSelector,
+) {
+    let (db, _) = open_db();
+    let main = selector(0xd1);
+    let draft = selector(0xd2);
+    let mut rows = BTreeMap::new();
+    for title in ["Intro", "Outro"] {
+        let row = db
+            .insert(
+                "todos",
+                BTreeMap::from([("title".into(), Value::String(title.into()))]),
+                jazz::db::InsertOptions {
+                    target: jazz::db::ExactWriteTarget::Branch(main.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .row_uuid();
+        rows.insert(title.to_owned(), row);
+    }
+    // The draft already holds its own copy of Outro, and another branch a
+    // row of its own: the read set is the draft view's rows (main's Intro,
+    // the draft's Outro), not every branch's.
+    retitle(&db, rows["Outro"], &draft, Some(&main), "Outro, drafted");
+    db.insert(
+        "todos",
+        BTreeMap::from([("title".into(), Value::String("Elsewhere".into()))]),
+        jazz::db::InsertOptions {
+            target: jazz::db::ExactWriteTarget::Branch(selector(0xd3)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let base = if base_frozen {
+        BranchViewBase::snapshot(main.clone(), captured_branch_snapshot(&db))
+    } else {
+        BranchViewBase::current(main.clone())
+    };
+    let tx = jazz::model::transaction::OpenTransactionId::new();
+    block_on(db.begin_serializable(tx)).unwrap();
+    let view = ReadOpts::default().branch_view(draft.clone(), Some(base));
+    let draft_id = Value::Uuid(uuid::Uuid::from_bytes([0xd2; 16]));
+    assert_eq!(
+        titles_in_tx(&db, view, tx).unwrap(),
+        [
+            (draft_id.clone(), "Intro".to_owned()),
+            (draft_id, "Outro, drafted".to_owned())
+        ]
+    );
+    block_on(db.tx_ref(tx).insert(
+        "todos",
+        BTreeMap::from([("title".into(), Value::String("Summary".into()))]),
+        jazz::db::InsertOptions {
+            target: jazz::db::ExactWriteTarget::Branch(draft.clone()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    (db, tx, rows, main, draft)
+}
+
+fn retitle(
+    db: &Db,
+    row: RowUuid,
+    head: &BranchSelector,
+    base: Option<&BranchSelector>,
+    title: &str,
+) {
+    db.update(
+        "todos",
+        row,
+        BTreeMap::from([("title".into(), Value::String(title.into()))]),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: head.clone(),
+                base: base.cloned().map(BranchViewBase::current),
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn is_conflict(result: Result<jazz::db::TxReceipt, jazz::db::Error>) -> bool {
+    matches!(result, Err(error) if error.to_string().contains("changed since its snapshot"))
+}
+
+/// Alice's serializable transaction read her draft over main; Bob then
+/// changes a main row the draft inherits. Her commit conflicts, as it would
+/// for a root read of that row (jazz#5806).
+#[test]
+fn a_serializable_branch_read_conflicts_when_an_inherited_row_changes() {
+    let (db, tx, rows, main, _) = serializable_draft_read(false);
+    retitle(&db, rows["Intro"], &main, None, "Intro, by Bob");
+    assert!(is_conflict(block_on(db.commit_serializable_handle(tx))));
+}
+
+/// Bob copies a row into the draft and deletes it there: the draft's view
+/// changed (the inherited row is masked) though main did not.
+#[test]
+fn a_serializable_branch_read_conflicts_when_the_head_masks_a_row() {
+    let (db, tx, rows, main, draft) = serializable_draft_read(false);
+    db.delete(
+        "todos",
+        rows["Outro"],
+        jazz::db::DeleteOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: draft,
+                base: Some(BranchViewBase::current(main)),
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(is_conflict(block_on(db.commit_serializable_handle(tx))));
+}
+
+/// Writes outside the view (another branch) don't touch what Alice read:
+/// her commit lands, with its draft insert.
+#[test]
+fn a_serializable_branch_read_ignores_other_branches() {
+    let (db, tx, rows, main, draft) = serializable_draft_read(false);
+    let other = selector(0xd3);
+    retitle(&db, rows["Intro"], &other, Some(&main), "Intro, elsewhere");
+    block_on(db.commit_serializable_handle(tx)).unwrap();
+    let query = db.prepare_query(&db.table("todos")).unwrap();
+    let mut titles: Vec<_> = block_on(db.all(&query, ReadOpts::default().branch_view(draft, None)))
+        .unwrap()
+        .iter()
+        .map(|row| row.cell("title"))
+        .collect();
+    titles.sort_by_key(|title| format!("{title:?}"));
+    assert_eq!(
+        titles,
+        [
+            Some(Value::String("Outro, drafted".into())),
+            Some(Value::String("Summary".into()))
+        ]
+    );
+}
+
+/// A frozen base can't change under the read: Bob's later main edit does
+/// not conflict with Alice's draft over main at its snapshot.
+#[test]
+fn a_serializable_read_over_a_frozen_base_ignores_later_base_writes() {
+    let (db, tx, rows, main, _) = serializable_draft_read(true);
+    retitle(&db, rows["Intro"], &main, None, "Intro, by Bob");
+    block_on(db.commit_serializable_handle(tx)).unwrap();
+}
+
+/// A historic (snapshot) read in a transaction is still refused.
+#[test]
+fn a_transaction_refuses_a_snapshot_read() {
+    let (db, _) = open_db();
+    let snapshot = captured_branch_snapshot(&db);
+    let tx = jazz::model::transaction::OpenTransactionId::new();
+    block_on(db.begin_serializable(tx)).unwrap();
+    let mut opts = ReadOpts::default();
+    opts.read_view.source = ReadViewSourceSpec::Snapshot { snapshot };
+    let error = titles_in_tx(&db, opts, tx).unwrap_err();
+    assert!(error.to_string().contains("not supported"), "{error}");
+}
+
+/// Alice drafts over main frozen at a captured snapshot, inside a mergeable
+/// transaction: the read sees main as it was, under the draft's
+/// coordinate, plus what the transaction staged through the frozen view.
+#[test]
+fn a_mergeable_transaction_reads_through_a_frozen_base() {
+    let (db, _) = open_db();
+    let main = selector(0xc1);
+    let draft = selector(0xc2);
+    let draft_id = Value::Uuid(uuid::Uuid::from_bytes([0xc2; 16]));
+    let row = db
+        .insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("Original".into()))]),
+            jazz::db::InsertOptions {
+                target: jazz::db::ExactWriteTarget::Branch(main.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .row_uuid();
+    let snapshot = captured_branch_snapshot(&db);
+    let set_title = |title: &str| BTreeMap::from([("title".into(), Value::String(title.into()))]);
+    db.update(
+        "todos",
+        row,
+        set_title("Changed"),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: main.clone(),
+                base: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let frozen_base = BranchViewBase::snapshot(main.clone(), snapshot);
+    let frozen = ReadOpts::default().branch_view(draft.clone(), Some(frozen_base.clone()));
+
+    let tx = jazz::model::transaction::OpenTransactionId::new();
+    block_on(db.begin_mergeable(tx)).unwrap();
+    assert_eq!(
+        titles_in_tx(&db, frozen.clone(), tx).unwrap(),
+        [(draft_id.clone(), "Original".to_owned())]
+    );
+    block_on(db.tx_ref(tx).update(
+        "todos",
+        row,
+        set_title("Drafted"),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: draft.clone(),
+                base: Some(frozen_base),
+            },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        titles_in_tx(&db, frozen.clone(), tx).unwrap(),
+        [(draft_id, "Drafted".to_owned())]
+    );
+    // Main itself, in the transaction: its live row.
+    assert_eq!(
+        titles_in_tx(&db, ReadOpts::default().branch_view(main, None), tx)
+            .unwrap()
+            .into_iter()
+            .map(|(_, title)| title)
+            .collect::<Vec<_>>(),
+        ["Changed"]
+    );
+    // Outside the transaction the draft is still empty.
+    let query = db.prepare_query(&db.table("todos")).unwrap();
+    assert_eq!(
+        block_on(db.all(&query, frozen)).unwrap()[0].cell("title"),
+        Some(Value::String("Original".into()))
+    );
 }

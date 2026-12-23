@@ -8,7 +8,9 @@ import type {
 } from "./runtime/db.js";
 import { createInspectorLocalQueryOptions } from "./internal/inspector-query.js";
 import type { SubscriptionDelta } from "./runtime/subscription-manager.js";
+import { RowChangeKind } from "./runtime/subscription-manager.js";
 import { parseSnapshotRef } from "./runtime/snapshot-ref.js";
+import { unreadableRows, withUnreadable, type UnreadableRow } from "./encryption/unreadable.js";
 import {
   SubscriptionsOrchestrator,
   makeDeferred,
@@ -528,6 +530,42 @@ describe("SubscriptionsOrchestrator unit coverage", () => {
     }
   });
 
+  it("carries the rows each delta's result leaves out onto the entry's data", async () => {
+    const harness = createUnitHarness();
+    const pending = (id: string): UnreadableRow => ({
+      table: "todos",
+      id,
+      column: "title",
+      code: "key-pending",
+    });
+    try {
+      const { entry } = harness.makeEntry();
+      const data = () => (entry.state.status === "fulfilled" ? entry.state.data : []);
+
+      harness.emit(0, makeDelta(withUnreadable([makeTodo("1")], [pending("2")])));
+      expect(data()).toEqual([makeTodo("1")]);
+      expect(unreadableRows(data())).toEqual([pending("2")]);
+
+      // A delta with `all` restates the list, here as empty.
+      harness.emit(0, makeDelta([makeTodo("1")]));
+      expect(unreadableRows(data())).toEqual([]);
+
+      harness.emit(0, makeDelta(withUnreadable([makeTodo("1")], [pending("3")])));
+      // A delta without `all` keeps the previous list.
+      harness.emit(0, {
+        delta: [{ kind: RowChangeKind.Added, id: "4", index: 1, item: makeTodo("4") }],
+      });
+      expect(data()).toEqual([makeTodo("1"), makeTodo("4")]);
+      expect(unreadableRows(data())).toEqual([pending("3")]);
+
+      // A reset replaces it.
+      harness.emit(0, { all: [makeTodo("5")], delta: [], reset: true });
+      expect(unreadableRows(data())).toEqual([]);
+    } finally {
+      await harness.manager.shutdown();
+    }
+  });
+
   it("accepts an empty opening without a supplemental snapshot read", async () => {
     vi.useFakeTimers();
     const harness = createUnitHarness();
@@ -640,6 +678,61 @@ describe("SubscriptionsOrchestrator unit coverage", () => {
         data: undefined,
         error: setupError,
       });
+    } finally {
+      await harness.manager.shutdown();
+    }
+  });
+
+  it("SO-U14d a rejected entry with readers subscribes again once the link recovers", async () => {
+    const harness = createUnitHarness();
+    try {
+      const { entry } = harness.makeEntry();
+      const onError = vi.fn();
+      const onReset = vi.fn();
+      const onfulfilled = vi.fn();
+      const unsubscribe = entry.subscribe({ onError, onReset, onfulfilled });
+      const refusal = Object.assign(new Error("server authority changed"), {
+        code: "authority_changed",
+      });
+      harness.emitError(0, refusal);
+      expect(entry.status).toBe("rejected");
+      expect(onError).toHaveBeenCalledWith(refusal);
+
+      harness.manager.retryRejected();
+
+      expect(harness.calls).toHaveLength(2);
+      expect(harness.calls[0]!.unsubscribe).toHaveBeenCalledOnce();
+      expect(onReset).toHaveBeenCalledOnce();
+      expect(entry.status).toBe("pending");
+      // The old subscription's late events are ignored.
+      harness.emitError(0, new Error("late"));
+      expect(entry.status).toBe("pending");
+
+      harness.emit(1, makeDelta([makeTodo("1")]));
+      expect(entry.status).toBe("fulfilled");
+      expect(onfulfilled).toHaveBeenLastCalledWith([makeTodo("1")]);
+      await expect(entry.promise).resolves.toEqual([makeTodo("1")]);
+
+      // Nothing to retry: a fulfilled entry keeps its subscription.
+      harness.manager.retryRejected();
+      expect(harness.calls).toHaveLength(2);
+      unsubscribe();
+    } finally {
+      await harness.manager.shutdown();
+    }
+  });
+
+  it("SO-U14e a rejected entry nobody reads is not retried", async () => {
+    const harness = createUnitHarness();
+    try {
+      const { entry } = harness.makeEntry();
+      harness.emitError(0, new Error("refused"));
+      expect(entry.status).toBe("rejected");
+
+      harness.manager.retryRejected();
+
+      expect(harness.calls).toHaveLength(1);
+      expect(entry.status).toBe("rejected");
     } finally {
       await harness.manager.shutdown();
     }
@@ -988,6 +1081,46 @@ describe("SubscriptionsOrchestrator unit coverage", () => {
         expect(harness.calls[1]?.unsubscribe).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(29_000);
         expect((harness.manager as any).slots.has(key)).toBe(false);
+      } finally {
+        await harness.manager.shutdown();
+      }
+    });
+
+    it("a returning listener hears a failed resubscription once", async () => {
+      vi.useFakeTimers();
+      const harness = createUnitHarness();
+      try {
+        const { key } = await opened(harness);
+        await vi.advanceTimersByTimeAsync(1_000);
+        const failure = new Error("resubscribe failed");
+        harness.setThrowOnSubscribe(failure);
+        const onError = vi.fn();
+        const onfulfilled = vi.fn();
+        const off = harness.manager.getCacheEntry<Todo>(key).subscribe({ onError, onfulfilled });
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError).toHaveBeenCalledWith(failure);
+        expect(onfulfilled).not.toHaveBeenCalled();
+        expect(harness.manager.peekState<Todo>(key)).toMatchObject({ status: "rejected" });
+        off();
+      } finally {
+        await harness.manager.shutdown();
+      }
+    });
+
+    it("a returning listener hears an asynchronous resubscription failure once", async () => {
+      vi.useFakeTimers();
+      const harness = createUnitHarness();
+      try {
+        const { key } = await opened(harness);
+        await vi.advanceTimersByTimeAsync(1_000);
+        const failure = new Error("admission refused");
+        harness.setNextReadiness(Promise.reject(failure));
+        const onError = vi.fn();
+        const off = harness.manager.getCacheEntry<Todo>(key).subscribe({ onError });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError).toHaveBeenCalledWith(failure);
+        off();
       } finally {
         await harness.manager.shutdown();
       }

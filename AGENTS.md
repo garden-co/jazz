@@ -35,11 +35,13 @@ layers, WASM + NAPI + React Native bindings.
 - **Docs sidebar.** A sidebar entry is either a page link or a folder
   expander, never both: docs folders get no `index.mdx` and no `"index"` in
   `meta.json`. Put an overview in its own page or in the pages that need it.
-- **Schema changes.** Never delete or move a store (an example's, a dev
-  backend's, a test fixture you didn't create) to get past a schema error: it
-  means a migration is missing. Run `npx jazz-tools migrations create` before
-  the first change to a schema a store already holds, and ship the app's
-  migrations with `defineApp(schema, { migrations })`.
+- **Schema changes.** Edit `schema.ts`, run
+  `npx jazz-tools migrations create --name <name>` and resolve every
+  `"TODO: …"` it writes, then run `npx jazz-tools generate` and commit
+  `schema.ts` and `migrations/` with the files it writes (`jazz.app.json`,
+  `jazz.permissions.json` and the bindings). Never edit those by hand. Never delete or move a store (an
+  example's, a dev backend's, a test fixture you didn't create) to get past a
+  schema error: it means a migration is missing.
 - **Backlog.** Follow-ups go in GitHub Issues, not in specs or docs.
 - **Changesets.** Name only published packages. Rust-facing notes go under
   `jazz-tools` (the crates ship at its version); private `@jazz/rust` makes
@@ -73,9 +75,10 @@ trusted with repository secrets and write the shared compile cache, so only
 admins may push `merge-group/**`, and only approved PRs go into a group. A green full run posts a `full-suite` commit status on
 its head and, for a merge group, on each PR head the group merged cleanly;
 branch protection requires it on main, so every PR into main (Dependabot,
-docs-only and hotfixes included) goes through a merge group or a dispatched
-full run, and pushing to a covered PR voids its coverage. Like `test-rust`,
-the status trusts repository writers: the workflow that posts it comes from
-the ref under test.
+docs-only and hotfixes included) goes through a merge group, and pushing to a
+covered PR voids its coverage. A hotfix goes into a group of its own. Like
+`test-rust`, the status trusts repository writers: the workflow that posts it
+comes from the ref under test.
 PRs into `release` still run the full suite. To get a full run earlier,
-dispatch the CI workflow on your branch.
+dispatch the CI workflow on your branch: it tests the branch as it is, not
+merged with main, so it posts `test-rust` but never `full-suite`.

@@ -23,9 +23,10 @@ import type {
   InspectorWrite,
 } from "../contexts/inspector-data.js";
 import type { DynamicTableRow, GenericQueryBuilder } from "../utility/generic-query-builder.js";
+import { isEncryptedColumn } from "../components/data-explorer/row-mutation-form.js";
 import type { InspectorCall } from "./api.js";
 
-export const REFRESH_INTERVAL_MS = 3_000;
+const REFRESH_INTERVAL_MS = 3_000;
 
 const PROVENANCE_TIMESTAMPS = new Set(["$createdAt", "$updatedAt"]);
 
@@ -59,13 +60,17 @@ export function decodeRow(
 ): DynamicTableRow {
   const decoded: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
-    if (isLargeValueSummary(value)) {
+    const column = columns.get(key);
+    if (column && isEncryptedColumn(column)) {
+      // A marker, whatever the column's type.
+      decoded[key] = value;
+    } else if (isLargeValueSummary(value)) {
       // Not the value: a summary of one too large to list. Shown as such.
       decoded[key] = value;
     } else if (PROVENANCE_TIMESTAMPS.has(key) && typeof value === "string") {
       decoded[key] = new Date(value);
     } else {
-      decoded[key] = fromJsonForColumn(columns.get(key)?.column_type, value);
+      decoded[key] = fromJsonForColumn(column?.column_type, value);
     }
   }
   return decoded as DynamicTableRow;
@@ -76,23 +81,19 @@ export function toWriteOps(table: string, changes: InspectorChanges): InspectWri
   const encode = (values: Record<string, unknown>) =>
     Object.fromEntries(Object.entries(values).map(([key, value]) => [key, toJsonValue(value)]));
   return [
-    ...changes.updates.map(
-      ({ rowId, updates }): InspectWriteOp => ({
-        kind: "update",
-        table,
-        id: rowId,
-        values: encode(updates),
-      }),
-    ),
+    ...changes.updates.map(({ rowId, updates }): InspectWriteOp => ({
+      kind: "update",
+      table,
+      id: rowId,
+      values: encode(updates),
+    })),
     ...changes.deletes.map((id): InspectWriteOp => ({ kind: "delete", table, id })),
-    ...changes.inserts.map(
-      ({ id, values }): InspectWriteOp => ({
-        kind: "insert",
-        table,
-        id,
-        values: encode(values),
-      }),
-    ),
+    ...changes.inserts.map(({ id, values }): InspectWriteOp => ({
+      kind: "insert",
+      table,
+      id,
+      values: encode(values),
+    })),
   ];
 }
 

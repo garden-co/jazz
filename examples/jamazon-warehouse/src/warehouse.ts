@@ -1,5 +1,6 @@
 import type { Db } from "jazz-tools";
-import { app, REORDER_LEVEL_CAP } from "../schema";
+import { app } from "../jazz.generated";
+import { REORDER_LEVEL_CAP } from "../app-extras";
 import { isDefinitiveRejection, retryOnConflict } from "./write-errors";
 
 export interface WarehouseScope {
@@ -7,7 +8,7 @@ export interface WarehouseScope {
   districtId: string;
 }
 
-export interface PurchaseLine {
+interface PurchaseLine {
   itemId: string;
   quantity: number;
 }
@@ -19,7 +20,7 @@ export interface PurchaseRequest extends WarehouseScope {
   idempotencyKey: string;
 }
 
-export interface ReceiptLine {
+interface ReceiptLine {
   lineNumber: number;
   itemId: string;
   quantity: number;

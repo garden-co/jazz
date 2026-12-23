@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "check": "tsc --noEmit",
-    "build": "node ../../../packages/jazz-tools/dist/cli.js validate && pnpm run check && vite build",
+    "check": "tsrs --noEmit",
+    "build": "node ../../../packages/jazz-tools/dist/cli.js generate && pnpm run check && vite build",
     "preview": "vite preview",
     "test": "vitest run --config vitest.config.browser.ts",
     "typecheck": "pnpm run check"
@@ -20,7 +20,6 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "catalog:default",
-    "@vitest/browser": "catalog:default",
     "@vitest/browser-playwright": "catalog:default",
     "typescript": "catalog:default",
     "vite": "catalog:default",

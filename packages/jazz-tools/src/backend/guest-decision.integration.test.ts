@@ -6,19 +6,20 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { defineShippedApp } from "../testing/client-migrations.js";
-import { schema as s } from "../index.js";
+import { testApp, testPermissions } from "../testing/index.js";
 import {
   acceptDeviceAccounts,
   createJazz,
   createJazzClient,
   memory,
   remote,
+  files,
   sqlite,
-  vercel,
   type JazzStore,
 } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import type { SandboxHandle, SandboxSdk } from "./vercel-store.js";
+import { closedLoopbackPort } from "./fixtures/ports.js";
 
 // Which local-first guests sync is the app's call alone: `authenticate`
 // returning `acceptDeviceAccounts(request)`. A core has no switch of its own
@@ -30,13 +31,16 @@ import type { SandboxHandle, SandboxSdk } from "./vercel-store.js";
 // (`serveCore`) with only its secrets, and a `vercel()` core's from the
 // Sandbox start script.
 
-const app = await defineShippedApp({ todos: s.table({ title: s.string(), owner: s.uuid() }, {}) });
-const permissions = s.definePermissions(app, ({ policy, session }) => {
-  policy.todos.allowRead.where({ owner: session.user });
-  policy.todos.allowInsert.where({ owner: session.user });
-  policy.todos.allowUpdate.never();
-  policy.todos.allowDelete.never();
+const app = testApp({
+  tables: { todos: { columns: { title: "string", owner: "uuid" } } },
 });
+// Updates and deletes are denied.
+const permissionsFile = {
+  format: 1,
+  tables: { todos: { read: "owner = session.user", insert: "owner = session.user" } },
+};
+/** The engine's permissions, for the clients. */
+const permissions = testPermissions(app, permissionsFile);
 
 // The Sandbox loads the addon with require(); its ES entry doesn't export serveCore.
 const { serveCore } = createRequire(import.meta.url)("jazz-napi") as typeof import("jazz-napi");
@@ -59,16 +63,11 @@ async function listening(server: Server): Promise<number> {
   return (server.address() as AddressInfo).port;
 }
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  const port = await listening(server);
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 /** A production core, as `serveCore` runs one: these options and its defaults. */
 async function servedCore(options: Record<string, unknown>): Promise<string> {
-  const port = await freePort();
+  // `serveCore` can't say which port it bound, so not port 0: a port only a
+  // server asking for it can take.
+  const port = await closedLoopbackPort();
   const core = serveCore({
     ...(options as Parameters<typeof serveCore>[0]),
     port,
@@ -135,6 +134,7 @@ async function deployedVercel(): Promise<JazzStore> {
   let coreUrl = "http://127.0.0.1:9";
   const handle = (): SandboxHandle => ({
     status: "running",
+    region: "iad1",
     domain: () => coreUrl,
     currentSession: () => ({
       startedAt: new Date(),
@@ -178,22 +178,28 @@ async function deployedVercel(): Promise<JazzStore> {
       },
     },
     Drive: {
+      async get() {
+        if (!state.drive) throw new Error("404 drive not found");
+        return { region: "iad1" };
+      },
       async getOrCreate() {
         state.drive = true;
-        return {};
+        return { region: "iad1" };
       },
     },
   };
   return vercel({
+    blobs: "sqlite",
     sdk,
     backendCredential: () => oidcToken(issuer),
     namespace: ({ environment }) => environment,
+    region: "iad1",
   });
 }
 
 const stores: Array<[string, () => Promise<JazzStore>]> = [
   ["memory", async () => memory()],
-  ["sqlite", async () => sqlite({ path: join(await tempDir(), "local") })],
+  ["sqlite", async () => sqlite({ path: join(await tempDir(), "local"), blobs: files() })],
   [
     "remote (a production core with only its secrets)",
     async () => {
@@ -215,7 +221,7 @@ const stores: Array<[string, () => Promise<JazzStore>]> = [
 async function appOn(store: JazzStore, guests: boolean) {
   const jazz = await createJazz({
     app,
-    permissions,
+    permissions: permissionsFile,
     store,
     authenticate: (request) => (guests ? acceptDeviceAccounts(request) : null),
   }).ready();
@@ -250,7 +256,9 @@ describe.each(stores)("on a %s store", (_kind, store) => {
     const row = await guest.db
       .insert(app.todos, { title: "made as a guest", owner: guest.session!.user! })
       .wait({ tier: "global" });
-    const seen = await jazz.db.all(app.todos.where({ id: row.id }));
+    const backend = await jazz.createClient();
+    cleanups.push(() => backend.close());
+    const seen = await backend.db.all(app.todos.where({ id: row.id }));
     expect(seen.map((todo) => todo.title)).toEqual(["made as a guest"]);
   }, 60_000);
 
@@ -264,7 +272,7 @@ describe.each(stores)("on a %s store", (_kind, store) => {
     await vi.waitFor(
       () =>
         expect(
-          warn.mock.calls.some((call) => /refused a local-first guest/.test(call.join(" "))),
+          warn.mock.calls.some((call) => /refused a device account/.test(call.join(" "))),
         ).toBe(true),
       { timeout: 20_000 },
     );

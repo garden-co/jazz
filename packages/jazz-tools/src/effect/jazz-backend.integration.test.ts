@@ -1,10 +1,9 @@
 import { Effect, Fiber, Layer, Schema, Stream } from "effect";
 import { HttpServerRequest } from "effect/http";
 import { describe, expect, it } from "vitest";
-import { schema as s } from "../index.js";
-import { createJazz, memory } from "../backend/index.js";
+import { createJazz, memory, type Jazz as AppJazz } from "../backend/index.js";
 import { createDb } from "../runtime/default-create-db.js";
-import { startTestJazz } from "../testing/index.js";
+import { startTestJazz, testApp } from "../testing/index.js";
 import { Jazz, JazzBackend, JazzNoAccount, JazzWriteRejected } from "./backend/index.js";
 
 /** A device account of its own (a fresh store) for each session a test opens. */
@@ -18,26 +17,25 @@ function memoryAccountStore() {
   };
 }
 
-const app = s.defineApp(
-  {
-    notes: s.table({ text: s.string() }, {}),
-    posts: s.table({ text: s.string() }, {}),
-    diaries: s.table({ text: s.string() }, {}),
+const app = testApp({
+  tables: {
+    notes: { columns: { text: "string" } },
+    posts: { columns: { text: "string" } },
+    diaries: { columns: { text: "string" } },
   },
-  { migrations: "none" },
-);
-const permissions = s.definePermissions(app, ({ policy, session }) => {
-  policy.diaries.allowRead.where({ $createdBy: session.user });
-  policy.diaries.allowInsert.always();
-  policy.posts.allowRead.always();
-  policy.posts.allowInsert.always();
-  policy.posts.allowUpdate.always();
-  policy.posts.allowDelete.always();
-  policy.notes.allowRead.always();
-  policy.notes.allowInsert.never();
-  policy.notes.allowUpdate.never();
-  policy.notes.allowDelete.never();
 });
+// Absent operations are denied: notes are read-only.
+const permissions = {
+  format: 1,
+  tables: {
+    diaries: { read: "$createdBy = session.user", insert: "true" },
+    posts: { read: "true", insert: "true", update: "true", delete: "true" },
+    notes: { read: "true" },
+  },
+};
+
+/** The backend layer's client of `jazz`: the test closes it, before `jazz`. */
+const clientOf = (jazz: AppJazz) => jazz.createClient();
 
 /** A request handler written once, against the plain Jazz service. */
 const createPost = (text: string) =>
@@ -55,8 +53,9 @@ describe("JazzBackend Effect layer", () => {
     // The app's Jazz decides who a request is (its `authenticate`); Effect
     // clients sync as guests through it.
     const server = await startTestJazz({ app, permissions });
+    const backendClient = await clientOf(server.jazz);
     try {
-      const backendLayer = JazzBackend.layerJazz(server.jazz);
+      const backendLayer = JazzBackend.layerJazz(server.jazz, backendClient);
       const clientLayer = Jazz.layer({
         scope: server.appId,
         serverUrl: server.url,
@@ -117,12 +116,14 @@ describe("JazzBackend Effect layer", () => {
       expect(result.denied).toBeInstanceOf(JazzWriteRejected);
       expect(result.seenByClient).toMatchObject({ _tag: "Some" });
     } finally {
+      await backendClient.close();
       await server.stop();
     }
   }, 60_000);
 
   it("fails with JazzNoAccount for a user without an account, until the backend creates one", async () => {
     const server = await startTestJazz({ app, permissions });
+    const backendClient = await clientOf(server.jazz);
     try {
       const request = new Request("http://localhost/posts", {
         headers: { authorization: `Bearer ${server.bearer("newcomer")}` },
@@ -142,7 +143,7 @@ describe("JazzBackend Effect layer", () => {
           const account = yield* backend.createAccountFor("newcomer");
           const created = yield* write;
           return { refused, account, created };
-        }).pipe(Effect.provide(JazzBackend.layerJazz(server.jazz))),
+        }).pipe(Effect.provide(JazzBackend.layerJazz(server.jazz, backendClient))),
       );
       expect(outcome.refused).toMatchObject({
         _tag: "JazzNoAccount",
@@ -154,14 +155,16 @@ describe("JazzBackend Effect layer", () => {
         value: { $createdBy: { account: outcome.account } },
       });
     } finally {
+      await backendClient.close();
       await server.stop();
     }
   }, 60_000);
 
   it("isolates concurrent request handlers to each user's own permissions", async () => {
     const server = await startTestJazz({ app, permissions });
+    const backendClient = await clientOf(server.jazz);
     try {
-      const backendLayer = JazzBackend.layerJazz(server.jazz);
+      const backendLayer = JazzBackend.layerJazz(server.jazz, backendClient);
       const users = ["diarist-a", "diarist-b"];
       for (const user of users) await server.jazz.createAccountFor(user);
       const requests = users.map(
@@ -191,6 +194,7 @@ describe("JazzBackend Effect layer", () => {
 
       expect(seen).toEqual([["diarist-a entry"], ["diarist-b entry"]]);
     } finally {
+      await backendClient.close();
       await server.stop();
     }
   }, 60_000);
@@ -205,6 +209,7 @@ describe("JazzBackend Effect layer", () => {
         return { userId: "body-reader", expiresAt: Math.floor(Date.now() / 1000) + 3600 };
       },
     });
+    const backendClient = await clientOf(jazz);
     try {
       await jazz.createAccountFor("body-reader");
       const handler = Effect.gen(function* () {
@@ -227,13 +232,14 @@ describe("JazzBackend Effect layer", () => {
               }),
             ),
           ),
-          Effect.provide(JazzBackend.layerJazz(jazz)),
+          Effect.provide(JazzBackend.layerJazz(jazz, backendClient)),
         ),
       );
       expect(created).toMatchObject({ _tag: "Some", value: { text: "from the body" } });
       // authenticate decides from the method, URL and headers; the body stays unread.
       expect(seenBodies).toEqual([null]);
     } finally {
+      await backendClient.close();
       await jazz.close();
     }
   }, 60_000);

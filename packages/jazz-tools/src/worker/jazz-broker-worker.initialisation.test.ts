@@ -15,8 +15,15 @@ import type {
   BrowserSharedWorkerConnectRequest,
   BrowserSharedWorkerConnectResponse,
   BrowserWorkerInitOptions,
+  BrowserWorkerLinkFate,
 } from "../runtime/native-runtime/browser-worker-protocol.js";
 import {
+  AuthorityChangedError,
+  isAuthorityChangedError,
+} from "../runtime/authority-changed-error.js";
+import {
+  BROWSER_STORE_HELD_BY_ANOTHER_BUILD,
+  BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN,
   deserializeBrowserRelayError,
   type BrowserRelayError,
 } from "../runtime/native-runtime/browser-worker-protocol.js";
@@ -28,6 +35,7 @@ const mocks = vi.hoisted(() => {
   const acquireBrowserPhysicalDatabaseEpoch = vi.fn();
   const openBrowser = vi.fn();
   const openBrowserWithSelfSignedProof = vi.fn();
+  const openBrowserKeyless = vi.fn();
   const fromDb = vi.fn();
   const encodeSchema = vi.fn(() => new Uint8Array());
   const openConfig = vi.fn((_node: Uint8Array, ..._rest: unknown[]) => new Uint8Array());
@@ -57,6 +65,7 @@ const mocks = vi.hoisted(() => {
     WasmDb: {
       openBrowser,
       openBrowserWithSelfSignedProof,
+      openBrowserKeyless,
     },
   };
 
@@ -67,6 +76,7 @@ const mocks = vi.hoisted(() => {
     acquireBrowserPhysicalDatabaseEpoch,
     openBrowser,
     openBrowserWithSelfSignedProof,
+    openBrowserKeyless,
     fromDb,
     encodeSchema,
     openConfig,
@@ -117,6 +127,7 @@ const mocks = vi.hoisted(() => {
       }));
       openBrowser.mockReset().mockImplementation(async () => createBrowserDb());
       openBrowserWithSelfSignedProof.mockReset().mockImplementation(async () => createBrowserDb());
+      openBrowserKeyless.mockReset().mockImplementation(async () => createBrowserDb());
       fromDb.mockReset().mockImplementation(() => {
         const subscriber = {
           close: vi.fn(() => true),
@@ -136,6 +147,7 @@ const mocks = vi.hoisted(() => {
           remoteLinkState: vi.fn(() => "connected"),
           onUpstreamLinkStatusChange: vi.fn(),
           upstreamLinkStatus: vi.fn(() => ({ state: "connected" })),
+          upstreamFailure: vi.fn((): { error: Error; retrying: boolean } | null => null),
           setRemoteLinkHint: vi.fn(),
           onPeerTransportWork: vi.fn(() => () => {}),
           progressPeerTransport: vi.fn(async () => undefined),
@@ -153,6 +165,7 @@ const mocks = vi.hoisted(() => {
           updateAuth: vi.fn(async () => undefined),
           assertCredentialKeepsPrincipal: vi.fn(),
           waitForUpstreamServerConnection: vi.fn(async () => undefined),
+          admitSiblingBuild: vi.fn(),
         };
         runtimes.push(runtime);
         return runtime;
@@ -321,6 +334,11 @@ class TestPort {
     if (message.type === "foreground-node-lease-test-allocated") {
       throw new Error(`Unexpected lease bootstrap response: ${message.type}`);
     }
+    // Test ports never connect with `attachWhenAsked`; those tests use
+    // `connectRuntimeChannel` instead.
+    if (message.type === "runtime-prepared") {
+      throw new Error(`Unexpected runtime bootstrap response: ${message.type}`);
+    }
     const waiterIndex = this.eventWaiters.findIndex(({ predicate }) => predicate(message));
     if (waiterIndex >= 0) {
       this.eventWaiters.splice(waiterIndex, 1)[0]!.resolve(message);
@@ -383,6 +401,16 @@ class TestPort {
 
   hasEvent(predicate: (event: TestPortEvent) => boolean): boolean {
     return this.events.some(predicate);
+  }
+
+  takeEvent(predicate: (event: TestPortEvent) => boolean): TestPortEvent | undefined {
+    const index = this.events.findIndex(predicate);
+    return index >= 0 ? this.events.splice(index, 1)[0] : undefined;
+  }
+
+  discardEvents(predicate: (event: TestPortEvent) => boolean): void {
+    const kept = this.events.filter((event) => !predicate(event));
+    this.events.splice(0, this.events.length, ...kept);
   }
 }
 
@@ -545,7 +573,13 @@ async function connect(
   return { outcome: await outcome, port };
 }
 
-function connectRuntimeChannel(initOptions: BrowserWorkerInitOptions, tabId: string) {
+function connectRuntimeChannel(
+  initOptions: BrowserWorkerInitOptions,
+  tabId: string,
+  request: Pick<BrowserSharedWorkerConnectRequest, "attachWhenAsked" | "fingerprint"> = {
+    fingerprint: "shared-fingerprint",
+  },
+) {
   const channel = new MessageChannel();
   const messages: Array<BrowserSharedWorkerConnectResponse | BrowserFollowerPortEvent> = [];
   const waiters = new Set<() => void>();
@@ -560,8 +594,8 @@ function connectRuntimeChannel(initOptions: BrowserWorkerInitOptions, tabId: str
   channel.port1.postMessage({
     type: "connect-runtime",
     tabId,
-    fingerprint: "shared-fingerprint",
     options: initOptions,
+    ...request,
   } satisfies BrowserSharedWorkerConnectRequest);
   return {
     port: channel.port1,
@@ -591,6 +625,10 @@ function connectRuntimeChannel(initOptions: BrowserWorkerInitOptions, tabId: str
       channel.port2.close();
     },
   };
+}
+
+function authFailureFate(reason: string | null) {
+  return (event: TestPortEvent) => event.type === "link-fate" && event.fate.authFailure === reason;
 }
 
 async function initializeFollower(port: TestPort, id: number): Promise<void> {
@@ -928,11 +966,11 @@ describe("broker worker context initialization", () => {
       // Exhaust this task's microtasks while admission remains held. An auth
       // transition that overtakes init would now have published restoration.
       await bounded(nextTask());
-      expect(owner.port.hasEvent((event) => event.type === "auth-restored")).toBe(false);
-      const restored = owner.port.waitForEvent((event) => event.type === "auth-restored");
+      expect(runtime.updateAuth).not.toHaveBeenCalled();
+      const rebound = vi.spyOn(subscriber, "updateAuthenticatedClaims");
       admission.resolve(subscriber);
       expect(await initialised).not.toHaveProperty("error");
-      await bounded(restored);
+      await vi.waitFor(() => expect(rebound).toHaveBeenCalledWith({ role: "writer" }));
       joining.port.emitMessage({ type: "frames", frames: [Uint8Array.of(7)] });
       expect(await subscriberResponses(joining.port)).toEqual([
         { claims: { role: "writer" }, frame: [7] },
@@ -1378,6 +1416,43 @@ describe("broker worker context initialization", () => {
       type: "runtime-ready",
     });
     expect(mocks.loadWasmModule).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens an encrypted app keyless under its proof's app id, and refuses a proof minted for another app", async () => {
+    const keyless = { bindings: "{}", environment: "dev" };
+    const proof = (appId: string) => ({
+      token: "token",
+      appId,
+      claimedAuthor: "author",
+    });
+    const matching = {
+      ...options("keyless-matching"),
+      keyless,
+      selfSignedClientProof: proof("worker-initialization-test"),
+    };
+    expect((await connect(matching, "matching-tab")).outcome).toEqual({ type: "runtime-ready" });
+    expect(mocks.openBrowserKeyless).toHaveBeenCalledOnce();
+    expect(mocks.openBrowserKeyless.mock.calls[0]!.slice(4)).toEqual([
+      "{}",
+      "worker-initialization-test",
+      "dev",
+      proof("worker-initialization-test"),
+    ]);
+
+    const mismatch = {
+      ...options("keyless-mismatch"),
+      keyless,
+      selfSignedClientProof: proof("another-app"),
+    };
+    expect((await connect(mismatch, "mismatch-tab")).outcome).toMatchObject({
+      type: "runtime-error",
+      error: {
+        message:
+          "The encrypted app's id (worker-initialization-test) is not the one its client proof names (another-app)",
+      },
+    });
+    expect(mocks.openBrowserKeyless).toHaveBeenCalledOnce();
+    expect(mocks.openBrowserWithSelfSignedProof).not.toHaveBeenCalled();
   });
 
   it("acknowledges a lease probe before touching its durable root", async () => {
@@ -2048,6 +2123,50 @@ describe("broker worker context initialization", () => {
     expect(mocks.loadWasmModule).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses, by name, a request for the other WASM build than the one its realm loaded", async () => {
+    const plainOptions = {
+      ...options("plain-build"),
+      runtimeSources: { wasmVariant: "plain" as const },
+    };
+    const fullOptions = { ...options("full-build"), runtimeSources: {} };
+
+    expect((await connect(plainOptions, "plain-tab")).outcome).toEqual({ type: "runtime-ready" });
+    // The worker loads the build its sources name.
+    expect(mocks.loadWasmModule).toHaveBeenCalledWith(plainOptions.runtimeSources);
+    expect((await connect(fullOptions, "full-tab")).outcome).toMatchObject({
+      type: "runtime-error",
+      error: {
+        name: "Error",
+        message:
+          "this SharedWorker runs the plain WASM build, not the full one; start a worker scoped to the full build",
+      },
+    });
+    expect(mocks.loadWasmModule).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an encrypted app's keyless open under the plain WASM build", async () => {
+    // The plain build's WasmDb has no keyless open (plain-build-refusals.test.ts).
+    mocks.loadWasmModule.mockResolvedValue({
+      WasmDb: {
+        openBrowser: mocks.openBrowser,
+        openBrowserWithSelfSignedProof: mocks.openBrowserWithSelfSignedProof,
+      },
+    });
+    const keyless = {
+      ...options("plain-keyless"),
+      runtimeSources: { wasmVariant: "plain" as const },
+      keyless: { bindings: "{}", environment: "dev" },
+    };
+    expect((await connect(keyless, "keyless-tab")).outcome).toMatchObject({
+      type: "runtime-error",
+      error: {
+        message:
+          "WASM runtime does not support encrypted apps; rebuild the matching Jazz WASM artifact",
+      },
+    });
+    expect(mocks.openBrowser).not.toHaveBeenCalled();
+  });
+
   it("never aliases distinct supplied WASM byte arrays to the first worker realm", async () => {
     const firstOptions = {
       ...options("first-source"),
@@ -2363,6 +2482,210 @@ describe("broker worker context initialization", () => {
     expect(mocks.fromDb.mock.calls[0]?.[2]).toEqual(mocks.pageStores[0]?.canonicalReplicaNode);
     expect(mocks.fromDb.mock.calls[1]?.[2]).toEqual(mocks.pageStores[1]?.canonicalReplicaNode);
     expect(mocks.fromDb.mock.calls[0]?.[2]).not.toEqual(mocks.fromDb.mock.calls[1]?.[2]);
+  });
+
+  it("opens the store and dials for a tab connecting before its runtime, and attaches it only once asked", async () => {
+    const initOptions = {
+      ...options("attach-when-asked"),
+      serverUrl: "ws://server.test",
+      authJson: '{"jwt_token":"early"}',
+    };
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: "shared-fingerprint",
+      attachWhenAsked: true,
+    });
+    try {
+      await early.waitFor("runtime-prepared");
+      const runtime = mocks.runtimes[0]!;
+      expect(mocks.openBrowser).toHaveBeenCalledOnce();
+      expect(runtime.connect).toHaveBeenCalledWith("ws://server.test", '{"jwt_token":"early"}');
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+
+      early.port.postMessage({ type: "attach-runtime" });
+      await early.waitFor("runtime-ready");
+      early.port.postMessage({ type: "init", id: 1, sessionClaims: {} });
+      expect(await early.waitFor("result", 1)).not.toHaveProperty("error");
+      expect(runtime.connect).toHaveBeenCalledOnce();
+    } finally {
+      early.dispose();
+    }
+  });
+
+  describe("tabs of builds that differ only in indexes", () => {
+    const tasks = (extra: Record<string, unknown> = {}) =>
+      ({
+        tasks: {
+          columns: [{ name: "owner", column_type: { type: "Text" }, nullable: false }],
+          ...extra,
+        },
+      }) as unknown as BrowserWorkerInitOptions["schema"];
+    // Both builds' fingerprints carry the same index-free schema key.
+    const fingerprint = JSON.stringify({ schemaHash: "index-free", dbName: "siblings" });
+    const build = (schema: BrowserWorkerInitOptions["schema"], migrations?: unknown) =>
+      ({
+        ...options("siblings"),
+        schema,
+        ...(migrations ? { migrations } : {}),
+      }) as BrowserWorkerInitOptions;
+
+    it("share the store once it admits the joining build's schema beside its own", async () => {
+      const older = await connect(build(tasks()), "older-tab", fingerprint);
+      expect(older.outcome.type).toBe("runtime-ready");
+      const runtime = mocks.runtimes[0]!;
+      expect(runtime.admitSiblingBuild).not.toHaveBeenCalled();
+
+      const lineage = { schemas: [], migrations: [] };
+      const newerSchema = tasks({ composite_indexes: [["owner"]] });
+      const newer = await connect(build(newerSchema, lineage), "newer-tab", fingerprint);
+      expect(newer.outcome.type).toBe("runtime-ready");
+      expect(runtime.admitSiblingBuild).toHaveBeenCalledExactlyOnceWith(newerSchema, lineage);
+      expect(mocks.runtimes).toHaveLength(1);
+
+      // Another tab of either build joins without admitting anything again.
+      const again = await connect(
+        build(tasks({ composite_indexes: [["owner"]] })),
+        "third",
+        fingerprint,
+      );
+      const same = await connect(build(tasks()), "fourth", fingerprint);
+      expect([again.outcome.type, same.outcome.type]).toEqual(["runtime-ready", "runtime-ready"]);
+      expect(runtime.admitSiblingBuild).toHaveBeenCalledOnce();
+    });
+
+    it("wait as another build when the store refuses the joining build", async () => {
+      const older = await connect(build(tasks()), "older-tab", fingerprint);
+      expect(older.outcome.type).toBe("runtime-ready");
+      mocks.runtimes[0]!.admitSiblingBuild!.mockImplementationOnce(() => {
+        throw new Error("another build shares this store only through an empty lens");
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const newer = await connect(
+          build(tasks({ composite_indexes: [["owner"]] })),
+          "newer-tab",
+          fingerprint,
+        );
+        expect(newer.outcome).toMatchObject({
+          type: "runtime-error",
+          error: { message: BROWSER_STORE_HELD_BY_ANOTHER_BUILD },
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  it("holds a tab's admission until it attaches, as a connect in flight, and lets go when it cancels", async () => {
+    const initOptions = options("held-until-attached");
+    const fingerprint = (authClass: string) =>
+      JSON.stringify({ authClass, schemaHash: "same", dbName: "held-until-attached" });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: fingerprint("alice"),
+      attachWhenAsked: true,
+    });
+    const other = () =>
+      connectRuntimeChannel(initOptions, "other-tab", { fingerprint: fingerprint("bob") });
+    let refused: ReturnType<typeof other> | undefined;
+    let admitted: ReturnType<typeof other> | undefined;
+    try {
+      await early.waitFor("runtime-prepared");
+      // Another sign-in waits, as it would for an attached tab: the context
+      // is neither released nor shared.
+      refused = other();
+      expect(await refused.waitFor("runtime-error")).toMatchObject({
+        error: { message: BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN },
+      });
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+
+      early.port.postMessage({ type: "cancel-runtime-bootstrap" });
+      await early.waitFor("runtime-bootstrap-cancelled");
+      await vi.waitFor(() => expect(mocks.runtimes[0]?.discard).toHaveBeenCalledOnce());
+      admitted = other();
+      await admitted.waitFor("runtime-ready");
+      expect(early.messages.map((message) => message.type)).not.toContain("runtime-ready");
+    } finally {
+      early.dispose();
+      refused?.dispose();
+      admitted?.dispose();
+    }
+  });
+
+  it("lets go of a held admission whose page never sends its liveness lock, and admits another sign-in", async () => {
+    const initOptions = options("hold-expires");
+    const fingerprint = (authClass: string) =>
+      JSON.stringify({ authClass, schemaHash: "same", dbName: "hold-expires" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: fingerprint("alice"),
+      attachWhenAsked: true,
+    });
+    let admitted: ReturnType<typeof connectRuntimeChannel> | undefined;
+    try {
+      await early.waitFor("runtime-prepared");
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await early.waitFor("runtime-error")).toMatchObject({
+        error: { message: expect.stringContaining("did not attach to its prepared runtime") },
+      });
+      await vi.waitFor(() => expect(mocks.runtimes[0]?.discard).toHaveBeenCalledOnce());
+      vi.useRealTimers();
+      admitted = connectRuntimeChannel(initOptions, "other-tab", {
+        fingerprint: fingerprint("bob"),
+      });
+      await admitted.waitFor("runtime-ready");
+    } finally {
+      vi.useRealTimers();
+      early.dispose();
+      admitted?.dispose();
+    }
+  });
+
+  it("keeps holding an admission once its page's liveness lock is watched", async () => {
+    const initOptions = options("hold-watched");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const early = connectRuntimeChannel(initOptions, "early-tab", {
+      fingerprint: "shared-fingerprint",
+      attachWhenAsked: true,
+    });
+    // The page holds its liveness lock for as long as it lives.
+    let leavePage = () => {};
+    const pageLock = new Promise<void>((held) => {
+      void globalThis.navigator?.locks?.request(
+        "early-tab-page",
+        () =>
+          new Promise<void>((leave) => {
+            leavePage = leave;
+            held();
+          }),
+      );
+      if (!globalThis.navigator?.locks) held();
+    });
+    try {
+      await pageLock;
+      await early.waitFor("runtime-prepared");
+      early.port.postMessage({ type: "bootstrap-liveness-lock", name: "early-tab-page" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(early.messages.map((message) => message.type)).toEqual([
+        "worker-alive",
+        "runtime-prepared",
+      ]);
+      expect(mocks.runtimes[0]?.discard).not.toHaveBeenCalled();
+      vi.useRealTimers();
+      early.port.postMessage({ type: "attach-runtime" });
+      await early.waitFor("runtime-ready");
+    } finally {
+      vi.useRealTimers();
+      leavePage();
+      early.dispose();
+    }
   });
 
   it("shares one successful initialization between concurrent connections for the same key", async () => {
@@ -2758,17 +3081,20 @@ describe("broker worker context initialization", () => {
       publishAuthFailure("invalid");
       throw new Error("authentication rejected");
     });
-    const firstFailure = first.port.waitForEvent((event) => event.type === "auth-failure");
-    const secondFailure = second.port.waitForEvent((event) => event.type === "auth-failure");
+    const firstFailure = first.port.waitForEvent(authFailureFate("invalid"));
+    const secondFailure = second.port.waitForEvent(authFailureFate("invalid"));
     first.port.emitMessage({ type: "update-auth", authJson: "invalid", sessionClaims: {} });
     await Promise.all([firstFailure, secondFailure]);
+    // Drop the fates the tabs were admitted with.
+    first.port.discardEvents((event) => event.type === "link-fate");
+    second.port.discardEvents((event) => event.type === "link-fate");
 
     expect(first.port.close).not.toHaveBeenCalled();
     expect(second.port.close).not.toHaveBeenCalled();
 
     runtime.updateAuth.mockResolvedValueOnce(undefined);
-    const firstRestored = first.port.waitForEvent((event) => event.type === "auth-restored");
-    const secondRestored = second.port.waitForEvent((event) => event.type === "auth-restored");
+    const firstRestored = first.port.waitForEvent(authFailureFate(null));
+    const secondRestored = second.port.waitForEvent(authFailureFate(null));
     second.port.emitMessage({ type: "update-auth", authJson: "valid", sessionClaims: {} });
     await Promise.all([firstRestored, secondRestored]);
 
@@ -2924,14 +3250,12 @@ describe("broker worker context initialization", () => {
     expect(runtime.connect).not.toHaveBeenCalled();
 
     // Revalidation binds the provider JWT: that update dials, with it.
-    const restored = retained.port.waitForEvent((event) => event.type === "auth-restored");
     retained.port.emitMessage({
       type: "update-auth",
       authJson: '{"jwt_token":"revalidated"}',
       sessionClaims: { role: "editor" },
     });
-    await restored;
-    expect(runtime.connect).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(runtime.connect).toHaveBeenCalledOnce());
     expect(runtime.connect).toHaveBeenCalledWith("ws://server.test", '{"jwt_token":"revalidated"}');
     expect(runtime.updateAuth).not.toHaveBeenCalled();
   });
@@ -3025,49 +3349,130 @@ describe("broker worker context initialization", () => {
     await initialized;
   });
 
-  it("relays a terminal server error only to active followers and never replays it", async () => {
-    const initOptions = { ...options("terminal-error-continuity"), serverUrl: "ws://server.test" };
-    const owner = await connect(initOptions, "owner-tab");
-    const successor = await connect(initOptions, "successor-tab");
-    await initializeFollower(owner.port, 1);
-    await initializeFollower(successor.port, 1);
+  // A runtime's link callbacks, and its link state as the worker reads it.
+  function linkControls(runtime: (typeof mocks.runtimes)[number]) {
+    const linkChanged = runtime.onRemoteLinkStateChange.mock.calls[0]?.[0] as () => void;
+    const transportError = runtime.onServerTransportError.mock.calls[0]?.[0] as (
+      error: Error,
+      state: { retrying: boolean },
+    ) => void;
+    const authFailure = runtime.onAuthFailure.mock.calls[0]?.[0] as (reason: string) => void;
+    return {
+      refuse(error: Error) {
+        runtime.remoteLinkState.mockReturnValue("unavailable");
+        runtime.upstreamLinkStatus.mockReturnValue({
+          state: "offline",
+          reason: "authority-changed",
+          willRetry: false,
+        } as never);
+        runtime.upstreamFailure.mockReturnValue({ error, retrying: false });
+        transportError(error, { retrying: false });
+        linkChanged();
+      },
+      drop() {
+        runtime.remoteLinkState.mockReturnValue("unavailable");
+        runtime.upstreamLinkStatus.mockReturnValue({
+          state: "offline",
+          reason: "auth",
+          willRetry: false,
+        } as never);
+        linkChanged();
+      },
+      recover() {
+        runtime.remoteLinkState.mockReturnValue("connected");
+        runtime.upstreamLinkStatus.mockReturnValue({ state: "connected" });
+        runtime.upstreamFailure.mockReturnValue(null);
+        linkChanged();
+      },
+      authFailure,
+    };
+  }
 
-    const late = await connect(initOptions, "late-tab");
-    const runtime = mocks.runtimes[0]!;
-    const callback = runtime.onServerTransportError.mock.calls[0]?.[0] as
-      | ((error: Error, state: { retrying: boolean }) => void)
-      | undefined;
-    expect(callback).toBeTypeOf("function");
-    const terminalError = new Error("Protocol: terminal maintained view failure");
-    callback?.(terminalError, { retrying: false });
-
-    for (const port of [owner.port, successor.port]) {
-      await expect(
-        port.waitForEvent((event) => event.type === "transport-error"),
-      ).resolves.toMatchObject({
-        type: "transport-error",
-        error: {
-          name: "Error",
-          message: terminalError.message,
-          stack: terminalError.stack,
-        },
-        retrying: false,
-      });
+  function linkFates(port: TestPort) {
+    const fates: BrowserWorkerLinkFate[] = [];
+    while (port.hasEvent((candidate) => candidate.type === "link-fate")) {
+      const event = port.takeEvent((candidate) => candidate.type === "link-fate");
+      if (event?.type === "link-fate") fates.push(event.fate);
     }
-    expect(late.port.hasEvent((event) => event.type === "transport-error")).toBe(false);
+    return fates;
+  }
 
-    owner.port.emitMessage({
-      type: "reconnect",
-      id: 2,
-      authJson: "{}",
-      sessionClaims: {},
+  it("keeps an upstream refusal as link state for tabs admitted before and after it (#4808)", async () => {
+    const initOptions = { ...options("latched-refusal"), serverUrl: "ws://server.test" };
+    const early = await connect(initOptions, "early-tab");
+    await initializeFollower(early.port, 1);
+    const late = await connect(initOptions, "late-tab");
+    const link = linkControls(mocks.runtimes[0]!);
+    expect(linkFates(early.port)).toEqual([
+      { state: "connected", link: { state: "connected" }, failure: null, authFailure: null },
+    ]);
+
+    const refusal = new AuthorityChangedError("the server's store was recreated");
+    link.refuse(refusal);
+    // The tab attached now hears it live, once for one refusal.
+    const [live, ...rest] = linkFates(early.port);
+    expect(rest).toEqual([]);
+    expect(live).toMatchObject({
+      state: "unavailable",
+      link: { state: "offline", reason: "authority-changed" },
+      failure: {
+        error: { name: "AuthorityChangedError", code: "authority_changed" },
+        retrying: false,
+      },
+      authFailure: null,
     });
-    await owner.port.waitForEvent((event) => event.type === "result" && event.id === 2);
+    // A tab still being admitted holds no remote waits to fail yet.
+    expect(linkFates(late.port)).toEqual([]);
+
+    // A tab admitted later gets the same fate before its init reply.
+    const reply = late.port.waitForEvent((event) => event.type === "result" && event.id === 1);
+    late.port.emitMessage({ type: "init", id: 1, sessionClaims: {} });
+    await reply;
+    const [attached] = linkFates(late.port);
+    expect(attached).toEqual(live);
+    // The late tab's Global waits fail with the typed error.
+    expect(isAuthorityChangedError(deserializeBrowserRelayError(attached!.failure!.error))).toBe(
+      true,
+    );
+
+    // Recovery (say deleteClientStorage and a fresh upstream) clears it for
+    // every tab, and a tab admitted afterwards sees no stale failure.
+    link.recover();
+    for (const port of [early.port, late.port]) {
+      expect(linkFates(port)).toEqual([
+        { state: "connected", link: { state: "connected" }, failure: null, authFailure: null },
+      ]);
+    }
+    const fresh = await connect(initOptions, "fresh-tab");
+    await initializeFollower(fresh.port, 1);
+    expect(linkFates(fresh.port)).toEqual([
+      { state: "connected", link: { state: "connected" }, failure: null, authFailure: null },
+    ]);
+  });
+
+  it("keeps an auth refusal for later tabs until the upstream connects again", async () => {
+    const initOptions = { ...options("latched-auth-refusal"), serverUrl: "ws://server.test" };
+    const early = await connect(initOptions, "early-tab");
+    await initializeFollower(early.port, 1);
+    const link = linkControls(mocks.runtimes[0]!);
+    linkFates(early.port);
+
+    link.authFailure("expired");
+    link.drop();
+    expect(linkFates(early.port).map((fate) => fate.authFailure)).toEqual(["expired", "expired"]);
+    const late = await connect(initOptions, "late-tab");
     await initializeFollower(late.port, 1);
-    // A reconnect/admission completed after the terminal observation starts a
-    // successor runtime, not a recipient for an old foreground error.
-    await Promise.resolve();
-    expect(late.port.hasEvent((event) => event.type === "transport-error")).toBe(false);
+    expect(linkFates(late.port)).toMatchObject([{ state: "unavailable", authFailure: "expired" }]);
+
+    // The worker reconnected (a renewed credential reached it): no tab keeps
+    // a stale auth error, so an offline sign-out reads as an outage again.
+    link.recover();
+    for (const port of [early.port, late.port]) {
+      expect(linkFates(port)).toMatchObject([{ state: "connected", authFailure: null }]);
+    }
+    const fresh = await connect(initOptions, "fresh-tab");
+    await initializeFollower(fresh.port, 1);
+    expect(linkFates(fresh.port)).toMatchObject([{ authFailure: null }]);
   });
 
   it("cancels a closed peer's offline server wait", async () => {

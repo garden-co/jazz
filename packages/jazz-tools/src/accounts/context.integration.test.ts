@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { schema } from "../index.js";
+import { testApp } from "../testing/test-app.js";
 import { createDb } from "../runtime/default-create-db.js";
 import { getDbInternalSession } from "../runtime/db-internal-session.js";
 import { mapAuthReason, type AuthFailureReason } from "../runtime/auth-state.js";
 import { localAccountConfig } from "../runtime/testing/account-fixtures.js";
-import { createAccountManager } from "./create-account-manager.js";
+import { createTestAccountManager } from "../runtime/testing/account-fixtures.js";
 import { createAccountManagerWithMinter } from "./account-manager-core.js";
 import { mintLocalFirstTokenInJs } from "../thin/index.js";
 
@@ -15,10 +15,7 @@ function failAuth(db: object, reason: AuthFailureReason): void {
 describe("account context authority", () => {
   it("opens locally without activating its registry transport and rejects another app or authority", async () => {
     const { serverUrl: _serverUrl, ...config } = await localAccountConfig("local-only-account");
-    const app = schema.defineApp(
-      { notes: schema.table({ text: schema.string() }, {}) },
-      { migrations: "none" },
-    );
+    const app = testApp({ tables: { notes: { columns: { text: "string" } } } });
     const db = await createDb(config);
     try {
       const { value: row } = await db.insert(app.notes, { text: "offline" });
@@ -90,7 +87,7 @@ describe("account context authority", () => {
         });
       }
       expect(db.getAuthState()).toMatchObject({
-        authMode: "local-first",
+        authMode: "device-account",
         session: { identity: config.account.identity },
       });
     } finally {
@@ -221,7 +218,7 @@ describe("account context authority", () => {
     vi.stubGlobal("document", {});
     const appId = "backend-signed-in-no-renewal";
     let stored: string | null = null;
-    const accounts = await createAccountManager({
+    const accounts = await createTestAccountManager({
       appId,
       serverUrl: "http://127.0.0.1:1",
       store: {

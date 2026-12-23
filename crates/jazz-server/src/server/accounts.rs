@@ -1,7 +1,12 @@
 //! Dedicated owner for the Rust account registry and its durable adapter.
 use super::account_store::{RegistryError, StoredAccountRegistry};
 use crate::kv::HostSql;
+use crate::portable::device_account_keys::{
+    ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey, StageSummary,
+};
+use crate::portable::encryption_settings::{EncryptionKeyCounts, EncryptionSettings};
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Assignment, Principal};
+use jazz::tools::identity::VerifiedDeviceAccountKeyPublish;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -24,8 +29,61 @@ enum Request {
         Principal,
         oneshot::Sender<Result<Assignment, RegistryError>>,
     ),
+    RevokeSessions(Principal, u64, oneshot::Sender<Result<u64, RegistryError>>),
+    SessionsRevokedBefore(
+        Principal,
+        oneshot::Sender<Result<Option<u64>, RegistryError>>,
+    ),
+    BackendSigningKey(
+        oneshot::Sender<Result<crate::portable::backend_signing_key::Key, RegistryError>>,
+    ),
+    PublishDeviceAccountKey(
+        Box<VerifiedDeviceAccountKeyPublish>,
+        oneshot::Sender<Result<PublishOutcome, RegistryError>>,
+    ),
+    DeviceAccountKey(
+        String,
+        oneshot::Sender<Result<Option<PublishedKey>, RegistryError>>,
+    ),
+    DeviceAccountKeyCounts(oneshot::Sender<Result<KeyCounts, RegistryError>>),
+    ClassicalKeys(oneshot::Sender<Result<ClassicalKeys, RegistryError>>),
+    DeviceAccountStage(oneshot::Sender<Result<StageSummary, RegistryError>>),
+    SetClassicalKeys(
+        ClassicalKeys,
+        bool,
+        oneshot::Sender<Result<(), RegistryError>>,
+    ),
+    EncryptionSettings(
+        Option<ClassicalKeys>,
+        bool,
+        oneshot::Sender<Result<EncryptionSettings, RegistryError>>,
+    ),
+    EncryptionKeyCounts(
+        String,
+        String,
+        oneshot::Sender<Result<EncryptionKeyCounts, RegistryError>>,
+    ),
     Close(mpsc::Sender<Result<(), String>>),
 }
+
+/// A session revocation the registry recorded: `principal`'s sessions
+/// authenticated before `before_ms` (Unix ms) are revoked.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionsRevoked {
+    pub(crate) principal: Principal,
+    pub(crate) before_ms: u64,
+}
+
+impl SessionsRevoked {
+    /// Whether it ends the session `session` checks for.
+    pub(crate) fn ends(&self, session: &crate::portable::admission::SessionRevocation) -> bool {
+        self.principal == session.principal && self.before_ms > session.authenticated_at_ms
+    }
+}
+
+/// Revocations a slow subscriber may fall behind by before it re-checks its
+/// own user in the registry instead.
+const REVOCATIONS_BUFFERED: usize = 256;
 
 pub(crate) struct AccountRegistryOwner {
     sender: mpsc::Sender<Request>,
@@ -34,6 +92,12 @@ pub(crate) struct AccountRegistryOwner {
     /// watch closes (and every subscriber re-checks and fails closed) if that
     /// thread exits for any reason, including a panic.
     changes: tokio::sync::watch::Receiver<u64>,
+    /// Session revocations as they are recorded: the user and the mark in
+    /// force. Template receiver: the only sender lives on the owner thread,
+    /// so subscribers see the channel close if that thread exits. Live user
+    /// sessions filter by their own user, so a revocation costs other users'
+    /// sessions nothing (no registry lookup).
+    revocations: tokio::sync::broadcast::Receiver<SessionsRevoked>,
     #[cfg(test)]
     failpoint: Failpoint,
 }
@@ -43,6 +107,8 @@ impl AccountRegistryOwner {
     pub(crate) fn open(storage: HostSql) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel();
         let (notify, changes) = tokio::sync::watch::channel(0u64);
+        let (notify_revocation, revocations) =
+            tokio::sync::broadcast::channel(REVOCATIONS_BUFFERED);
         let (ready, opened) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("jazz-account-registry".into())
@@ -96,6 +162,57 @@ impl AccountRegistryOwner {
                             // A lookup never mutates: nothing to announce.
                             let _ = response.send(registry.login(&principal));
                         }
+                        Request::RevokeSessions(principal, before_ms, response) => {
+                            let result = registry.revoke_sessions(&principal, before_ms);
+                            // As for commands: an `Unavailable` failure may
+                            // come after the write committed, so the user's
+                            // live sessions end on it too.
+                            let before_ms = match &result {
+                                Ok(in_force) => *in_force,
+                                Err(_) => before_ms,
+                            };
+                            let _ = notify_revocation.send(SessionsRevoked {
+                                principal,
+                                before_ms,
+                            });
+                            let _ = response.send(result);
+                        }
+                        Request::SessionsRevokedBefore(principal, response) => {
+                            let _ = response.send(registry.sessions_revoked_before(&principal));
+                        }
+                        Request::BackendSigningKey(response) => {
+                            // On this one thread, so concurrent first
+                            // requests keep one key between them.
+                            let _ = response.send(registry.backend_signing_key());
+                        }
+                        Request::PublishDeviceAccountKey(verified, response) => {
+                            // A publish never founds: no assignment changes.
+                            let _ = response.send(registry.publish_device_account_key(&verified));
+                        }
+                        Request::DeviceAccountKey(subject, response) => {
+                            let _ = response.send(registry.device_account_key(&subject));
+                        }
+                        Request::DeviceAccountKeyCounts(response) => {
+                            let _ = response.send(registry.device_account_key_counts());
+                        }
+                        Request::ClassicalKeys(response) => {
+                            let _ = response.send(registry.classical_keys());
+                        }
+                        Request::DeviceAccountStage(response) => {
+                            let _ = response.send(registry.device_account_stage());
+                        }
+                        Request::SetClassicalKeys(stage, allow_lowering, response) => {
+                            let _ =
+                                response.send(registry.set_classical_keys(stage, allow_lowering));
+                        }
+                        Request::EncryptionSettings(next, allow_lowering, response) => {
+                            let _ =
+                                response.send(registry.encryption_settings(next, allow_lowering));
+                        }
+                        Request::EncryptionKeyCounts(app_id, environment, response) => {
+                            let _ =
+                                response.send(registry.encryption_key_counts(app_id, environment));
+                        }
                         Request::Close(response) => {
                             drop(registry);
                             let _ = response.send(Ok(()));
@@ -112,6 +229,7 @@ impl AccountRegistryOwner {
         Ok(Self {
             sender,
             changes,
+            revocations,
             closed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             failpoint: _failpoint,
@@ -142,6 +260,50 @@ impl AccountRegistryOwner {
         let mut changes = self.changes.clone();
         changes.mark_unchanged();
         changes
+    }
+
+    /// Session revocations recorded from now on.
+    pub(crate) fn subscribe_revocations(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<SessionsRevoked> {
+        self.revocations.resubscribe()
+    }
+
+    /// End `principal`'s sessions authenticated before `before_ms`; returns
+    /// the mark in force (never earlier than one recorded before).
+    pub(crate) async fn revoke_sessions(
+        &self,
+        principal: Principal,
+        before_ms: u64,
+    ) -> Result<u64, RegistryError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Request::RevokeSessions(principal, before_ms, reply))
+            .map_err(|_| unavailable())?;
+        response.await.map_err(|_| unavailable())?
+    }
+
+    /// The latest session revocation mark for `principal`, if any.
+    pub(crate) async fn sessions_revoked_before(
+        &self,
+        principal: Principal,
+    ) -> Result<Option<u64>, RegistryError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Request::SessionsRevokedBefore(principal, reply))
+            .map_err(|_| unavailable())?;
+        response.await.map_err(|_| unavailable())?
+    }
+
+    /// The app's backend signing key kept in the store, made on first use.
+    pub(crate) async fn backend_signing_key(
+        &self,
+    ) -> Result<crate::portable::backend_signing_key::Key, RegistryError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Request::BackendSigningKey(reply))
+            .map_err(|_| unavailable())?;
+        response.await.map_err(|_| unavailable())?
     }
 
     pub(crate) fn close(&self) -> Result<(), String> {
@@ -177,6 +339,75 @@ impl AccountRegistryOwner {
             .send(Request::LoginOrRegister(principal, reply))
             .map_err(|_| unavailable())?;
         response.await.map_err(|_| unavailable())?
+    }
+
+    /// Send the request `make` builds, and wait for its answer.
+    async fn ask<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, RegistryError>>) -> Request,
+    ) -> Result<T, RegistryError> {
+        let (reply, response) = oneshot::channel();
+        self.sender.send(make(reply)).map_err(|_| unavailable())?;
+        response.await.map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn publish_device_account_key(
+        &self,
+        verified: VerifiedDeviceAccountKeyPublish,
+    ) -> Result<PublishOutcome, RegistryError> {
+        self.ask(|reply| Request::PublishDeviceAccountKey(Box::new(verified), reply))
+            .await
+    }
+
+    pub(crate) async fn device_account_key(
+        &self,
+        subject: String,
+    ) -> Result<Option<PublishedKey>, RegistryError> {
+        self.ask(|reply| Request::DeviceAccountKey(subject, reply))
+            .await
+    }
+
+    pub(crate) async fn device_account_key_counts(&self) -> Result<KeyCounts, RegistryError> {
+        self.ask(Request::DeviceAccountKeyCounts).await
+    }
+
+    pub(crate) async fn classical_keys(&self) -> Result<ClassicalKeys, RegistryError> {
+        self.ask(Request::ClassicalKeys).await
+    }
+
+    pub(crate) async fn device_account_stage(&self) -> Result<StageSummary, RegistryError> {
+        self.ask(Request::DeviceAccountStage).await
+    }
+
+    pub(crate) async fn set_classical_keys(
+        &self,
+        stage: ClassicalKeys,
+        allow_lowering: bool,
+    ) -> Result<(), RegistryError> {
+        self.ask(|reply| Request::SetClassicalKeys(stage, allow_lowering, reply))
+            .await
+    }
+
+    /// Set the encryption stage to `next` if given (lowering it only if
+    /// `allow_lowering`); the settings in force.
+    pub(crate) async fn encryption_settings(
+        &self,
+        next: Option<ClassicalKeys>,
+        allow_lowering: bool,
+    ) -> Result<EncryptionSettings, RegistryError> {
+        self.ask(|reply| Request::EncryptionSettings(next, allow_lowering, reply))
+            .await
+    }
+
+    /// The core's device counts for app `app_id` (its UUID), verified under
+    /// `environment`, and the setting.
+    pub(crate) async fn encryption_key_counts(
+        &self,
+        app_id: String,
+        environment: String,
+    ) -> Result<EncryptionKeyCounts, RegistryError> {
+        self.ask(|reply| Request::EncryptionKeyCounts(app_id, environment, reply))
+            .await
     }
 
     pub(crate) async fn login(&self, principal: Principal) -> Result<Assignment, RegistryError> {

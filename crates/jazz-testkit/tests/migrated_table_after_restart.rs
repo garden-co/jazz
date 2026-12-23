@@ -78,7 +78,7 @@ async fn deploy(server: &JazzServer) {
         }],
         "permissions": permissions,
     });
-    let response = reqwest::Client::new()
+    let response = jazz_server::http_client()
         .post(format!(
             "{}/apps/{}/admin/bundles",
             server.base_url(),

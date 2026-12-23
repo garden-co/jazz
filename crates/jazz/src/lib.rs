@@ -27,18 +27,28 @@ pub use jazz_db::binding_host;
 pub use jazz_db::catalogue;
 pub use jazz_db::chunk_store;
 pub use jazz_db::db;
-pub use jazz_db::format;
 #[cfg(feature = "testing")]
-pub use jazz_db::full_materializations_for_test;
+pub use jazz_db::derived_binds_for_test;
+/// The client's end-to-end encryption hooks.
+#[cfg(feature = "e2ee-client")]
+pub use jazz_db::e2ee;
+pub use jazz_db::format;
 pub use jazz_db::host;
 pub use jazz_db::link;
+#[cfg(feature = "testing")]
+pub use jazz_db::pruned_txs_lookups_for_test;
 pub use jazz_db::result_tree;
 pub use jazz_db::slow;
+pub use jazz_db::storage;
+pub use jazz_db::thin_transactions;
+#[cfg(feature = "testing")]
+pub use jazz_db::{
+    cell_ranges_for_test, decode_session_read_cells_for_test, full_materializations_for_test,
+};
 pub use jazz_model::model;
 pub use jazz_model::query;
 pub use jazz_model::row_input;
 pub use jazz_model::schema;
-pub use jazz_protocol::authorization_scope;
 pub use jazz_protocol::protocol;
 pub use jazz_protocol::protocol_limits;
 pub use jazz_protocol::thin;
@@ -61,8 +71,3 @@ pub use jazz_types::time;
 pub mod tools;
 pub use jazz_model::tx;
 pub use jazz_protocol::wire;
-
-/// Bounded metadata-only delivery diagnostics for native acceptance failures.
-#[doc(hidden)]
-#[cfg(any(test, feature = "testing"))]
-pub use jazz_types::delivery_diagnostics;

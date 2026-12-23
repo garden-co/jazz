@@ -3,6 +3,9 @@
 //! side, before, after }` and `{ version?, start?, end?, before, matched,
 //! after }`. Versions are optional: a resolve takes the position as is only
 //! when the anchor's version is the value's.
+// napi-derive registers `#[napi]` exports only outside `cfg(test)`, so the lib
+// test build sees this module's exports as unused.
+#![cfg_attr(test, allow(dead_code))]
 
 use jazz_text::{Anchor, Range, Side};
 use napi_derive::napi;
@@ -69,4 +72,21 @@ pub fn resolve_text_range(
 ) -> napi::Result<JsonValue> {
     let range: Range = from_json(range)?;
     to_json(&range.resolve(&text, version.map(|v| v as u64)))
+}
+
+/// Test-only: one text-merge conformance vector
+/// (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
+/// this artifact's `jazz-text`: the result, `null` past the budget, or an
+/// error for an unknown version or format. Not a host API.
+#[napi(js_name = "__testTextMergeVector", skip_typescript)]
+pub fn test_text_merge_vector(
+    merge_fn: u32,
+    format: String,
+    base: String,
+    held: String,
+    sent: String,
+    budget: String,
+) -> napi::Result<Option<String>> {
+    jazz_text::merge_for_corpus(merge_fn, &format, &base, &held, &sent, &budget)
+        .map_err(napi::Error::from_reason)
 }

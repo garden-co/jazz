@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::middleware::AuthConfig;
 use jazz::tools::AppId;
+use jazz::tools::deployment::artifact::DeclaredEncryption;
 use jazz::tools::public_schema::Schema;
 
 use super::{BuiltServer, ServerBuilder, ServerState, ShutdownPhase, StorageBackend};
@@ -24,11 +25,14 @@ pub struct JazzServerBuilder {
     app_id: Option<AppId>,
     data_dir: Option<PathBuf>,
     schema: Option<Schema>,
+    encryption: Option<DeclaredEncryption>,
     persistent_storage: bool,
     admin_secret: Option<String>,
     backend_secret: Option<String>,
     auth_clock: Option<crate::middleware::auth::AuthClock>,
     trusted_workload: Option<crate::middleware::workload::TrustedWorkload>,
+    classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
+    encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
 
 impl std::fmt::Debug for JazzServerBuilder {
@@ -67,6 +71,17 @@ impl JazzServerBuilder {
         self
     }
 
+    /// The app's encryption declarations, which the server boots the
+    /// schema with as a backend's deployment sends them
+    /// ([`jazz::tools::deployment::artifact::LoadedApp::encryption`]): an
+    /// app that declares encryption needs them: its schema carries Jazz's
+    /// system tables, which the server refuses without declarations.
+    /// Ignored without [`Self::with_schema`].
+    pub fn with_encryption(mut self, encryption: DeclaredEncryption) -> Self {
+        self.encryption = Some(encryption);
+        self
+    }
+
     pub fn with_persistent_storage(mut self) -> Self {
         self.persistent_storage = true;
         self
@@ -94,6 +109,29 @@ impl JazzServerBuilder {
         workload: crate::middleware::workload::TrustedWorkload,
     ) -> Self {
         self.trusted_workload = Some(workload);
+        self
+    }
+
+    /// What an Ed25519-only device-account sign-in still gets, set once the
+    /// server starts as an app's backend sets it (`device-account-settings`).
+    /// Unset, a test server's new store starts at `accept` (not the stage a
+    /// new app's core decides), so tests of Ed25519 sign-in run as before.
+    pub fn with_classical_keys(
+        mut self,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
+    ) -> Self {
+        self.classical_keys = Some(stage);
+        self
+    }
+
+    /// The `encryption.classicalKeys` a backend configured for a core it
+    /// opens itself ([`ServerBuilder::with_encryption_classical_keys`]):
+    /// a new store starts at it instead of the stage the core decides.
+    pub fn with_encryption_classical_keys(
+        mut self,
+        stage: crate::portable::encryption_settings::ClassicalKeys,
+    ) -> Self {
+        self.encryption_classical_keys = Some(stage);
         self
     }
 
@@ -139,20 +177,32 @@ impl JazzServer {
             app_id,
             data_dir,
             schema,
+            encryption,
             persistent_storage,
             admin_secret,
             backend_secret,
             auth_clock,
             trusted_workload,
+            classical_keys,
+            encryption_classical_keys,
         } = builder;
 
-        let app_id = app_id.unwrap_or_else(AppId::random);
         let data_dir = if persistent_storage {
             ServerDataDir::persistent(data_dir)
         } else {
             ServerDataDir::in_memory()
         };
         let storage_data_dir = data_dir.path().to_path_buf();
+        // A store keeps the app it was first opened for: a server reopened on
+        // a data dir without naming an app serves that one, as `sqlite()`
+        // does, instead of a new random app it would refuse.
+        let app_id = match app_id {
+            Some(app_id) => app_id,
+            None if persistent_storage => {
+                recorded_app_id(&storage_data_dir).unwrap_or_else(AppId::random)
+            }
+            None => AppId::random(),
+        };
         let admin_secret = admin_secret.unwrap_or_else(|| Self::ADMIN_SECRET.to_string());
         let backend_secret = backend_secret.unwrap_or_else(|| Self::BACKEND_SECRET.to_string());
         let auth_clock = auth_clock.unwrap_or_default();
@@ -164,7 +214,16 @@ impl JazzServer {
             clock: auth_clock.clone(),
         };
 
-        let server_builder = ServerBuilder::new(app_id).with_auth_config(auth_config);
+        let server_builder = ServerBuilder::new(app_id)
+            .with_auth_config(auth_config)
+            .with_classical_keys(
+                classical_keys
+                    .unwrap_or(crate::portable::device_account_keys::ClassicalKeys::Accept),
+            );
+        let server_builder = match encryption_classical_keys {
+            Some(stage) => server_builder.with_encryption_classical_keys(stage),
+            None => server_builder,
+        };
         let mut server_builder =
             apply_storage_mode(server_builder, storage_data_dir, persistent_storage);
 
@@ -187,10 +246,28 @@ impl JazzServer {
         )
         .await?;
         server.auth_clock = auth_clock;
+        if let Some(stage) = classical_keys {
+            let registry = server
+                .state
+                .accounts
+                .as_ref()
+                .ok_or("no account registry")?;
+            registry
+                .set_classical_keys(stage, true)
+                .await
+                .map_err(|error| format!("set classicalKeys: {error:?}"))?;
+        }
         // As createJazz does on boot: the schema's permissions go out as a
-        // bundle, which the clients this server makes pin their sessions to.
+        // bundle, which the clients this server makes pin their sessions to;
+        // with the app's encryption declarations, as its deployment sends
+        // them.
         if let Some(schema) = &schema {
-            crate::server::deployment::publish_source_bundle(server.state.clone(), schema).await?;
+            crate::server::deployment::publish_source_bundle(
+                server.state.clone(),
+                schema,
+                encryption,
+            )
+            .await?;
         }
         Ok(server)
     }
@@ -450,7 +527,7 @@ impl JazzServer {
     }
 
     async fn wait_ready(&self) {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let health_url = format!("{}/health", self.base_url());
         for _ in 0..80 {
             if client.get(&health_url).send().await.is_ok() {
@@ -560,6 +637,14 @@ fn apply_storage_mode(
     }
 }
 
+/// The app a persistent store in `data_dir` records, if it holds one.
+fn recorded_app_id(data_dir: &std::path::Path) -> Option<AppId> {
+    let recorded = super::identity::read_store_identity(data_dir)
+        .ok()?
+        .app_id?;
+    Some(AppId::from_string(&recorded).unwrap_or_else(|_| AppId::from_name(&recorded)))
+}
+
 #[cfg(test)]
 mod tests {
     use reqwest::StatusCode;
@@ -573,7 +658,7 @@ mod tests {
         let server = JazzServer::start().await.expect("start test server");
         let base_url = server.base_url();
         let admin_secret = server.admin_secret().to_string();
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
 
         let response = client
             .post(format!("{base_url}/internal/shutdown"))

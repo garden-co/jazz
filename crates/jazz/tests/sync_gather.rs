@@ -4,9 +4,9 @@
 //! frontier value so an edge that extends the closure reaches the replica.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 
@@ -64,28 +64,34 @@ fn id(kind: u8, n: u8) -> RowUuid {
 
 fn team(db: &Db, n: u8, name: &str, parent: Option<u8>) {
     let parent = parent.map_or(Value::Nullable(None), |p| Value::Uuid(id(1, p).0));
-    db.seed_settled_mergeable_for_bootstrap(
+    jazz::db::block_on(db.insert(
         "teams",
-        id(1, n),
-        AuthorSubject::SYSTEM,
         BTreeMap::from([
             ("name".to_owned(), Value::String(name.to_owned())),
             ("parent_id".to_owned(), parent),
         ]),
-    )
+        jazz::db::InsertOptions {
+            row_id: Some(id(1, n)),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            ..Default::default()
+        },
+    ))
     .unwrap();
 }
 
 fn edge(db: &Db, n: u8, child: u8, parent: u8) {
-    db.seed_settled_mergeable_for_bootstrap(
+    jazz::db::block_on(db.insert(
         "team_edges",
-        id(2, n),
-        AuthorSubject::SYSTEM,
         BTreeMap::from([
             ("child_team".to_owned(), Value::Uuid(id(1, child).0)),
             ("parent_team".to_owned(), Value::Uuid(id(1, parent).0)),
         ]),
-    )
+        jazz::db::InsertOptions {
+            row_id: Some(id(2, n)),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            ..Default::default()
+        },
+    ))
     .unwrap();
 }
 
@@ -231,6 +237,32 @@ fn synced_gather_ships_its_edges_and_follows_new_ones() {
     assert_eq!(held(&client, "team_edges"), [id(2, 1), id(2, 2)]);
 }
 
+/// A deleted edge leads nowhere: its tombstone ships, but the walk does
+/// not go on from its parent, so edges reached only through it stay on
+/// the server.
+#[test]
+fn a_synced_gather_does_not_walk_past_a_deleted_edge() {
+    let server = open(0);
+    team(&server, 1, "team-1", None);
+    team(&server, 2, "team-2", None);
+    team(&server, 3, "team-3", None);
+    edge(&server, 1, 1, 2);
+    edge(&server, 2, 2, 3);
+    block_on(server.delete("team_edges", id(2, 1), Default::default())).unwrap();
+    let client = connect(&server);
+    let query = edges_from("team-1");
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(names(&client, &query, ReadTier::LocalOnly), ["team-1"]);
+    assert_eq!(names(&client, &query, ReadTier::Remote), ["team-1"]);
+    assert_eq!(
+        held(&client, "team_edges"),
+        [],
+        "the edge from team 2 is reached only through the deleted edge"
+    );
+}
+
 fn held(db: &Db, table: &str) -> Vec<RowUuid> {
     let prepared = db.prepare_query(&Query::from(table)).unwrap();
     let opts = ReadOpts {
@@ -289,14 +321,19 @@ fn hop_schema() -> JazzSchema {
 }
 
 fn seed(db: &Db, table: &str, row: RowUuid, cells: Vec<(&str, Value)>) {
-    db.seed_settled_mergeable_for_bootstrap(
-        table,
-        row,
-        AuthorSubject::SYSTEM,
-        cells
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect(),
+    jazz::db::block_on(
+        db.insert(
+            table,
+            cells
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+            jazz::db::InsertOptions {
+                row_id: Some(row),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ),
     )
     .unwrap();
 }

@@ -1,5 +1,89 @@
 # jazz-wasm
 
+## 2.0.0-beta.10
+
+## 2.0.0-beta.9
+
+## 2.0.0-beta.8
+
+### Patch Changes
+
+- 3218117: Encrypted text merges in the bindings (still behind the `e2ee-text-merge` gate, off by default):
+
+  - Every binding crate takes the gate: `jazz-wasm`, `jazz-app-support` and `jazz-ffi` (Swift, Kotlin and Go) gain an `e2ee-text-merge` feature, as `jazz-napi` has.
+  - **Wire:** a link whose server `Hello` names no authority now keeps the features the carrier negotiated. NAPI and WASM `connectUpstream` take them, so an app with an encrypted text column no longer refuses that link for lacking `FEATURE_ENCRYPTED_TEXT_MERGE`.
+  - **Metrics:** `mergeResolutionMetrics` reports how saving merged values is going on a device: unsaved merges and the oldest one's age, and merges saved by trigger. It is in TS (`db.encryption.mergeResolutionMetrics()`), Swift, Kotlin, Go (`MergeResolutionMetrics`) and Rust (`Encryption::merge_resolution_metrics`).
+  - **TS types:** `EncryptionReport` names `merge-fallback`, `merge-mismatch` and `merge-resolution-refused`. A new `UnreadableCode` type lists `unreadableRows`' codes, `merge-pending` among them.
+  - **Fix:** in Rust and the FFI, a text edit (`edit_text`, `editedFrom`) of an encrypted text cell whose merge inputs aren't held yet now fails `merge-pending` instead of "no such row".
+  - **Fix:** `migrations create` for a `schema.ts` project that adds an encrypted text column leaves Jazz's system tables (`__e2ee_merge_resolutions`) out of the migration, as the Rust writer does, and its witnesses' `s.bytes().merge(...)` (the column as stored) now loads.
+
+  Outside the gate:
+
+  - The `connectUpstream` fallback (a server `Hello` that names no authority) now takes every feature the carrier negotiated (compression, scope views, serializable branch reads, affix predicates, ...), where it took none.
+  - `migrations create` for a `schema.ts` app leaves Jazz's system tables out of every migration, as the Rust writer already did.
+  - A migration witness may give a `bytes` column a text strategy only for the stored column of an encrypted text column, which its version declares encrypted; `generate` used to accept it on any `bytes` column. In `schema.ts`, Rust refuses it on a plain `bytes` column, as before.
+  - New API: `mergeResolutionMetrics` in every language and the `UnreadableCode` type.
+
+- c292cae: The local-first client now picks one of two Wasm builds from your schema. An app without end-to-end encryption loads a smaller build, about 24% smaller gzipped. An app whose schema uses encryption loads the full build, as before. The page and its worker load the same build, and a store written under one build opens under the other.
+
+  Your build output contains both `.wasm` files, but a browser fetches only one. If a service worker precaches every `.wasm`, cache only `jazz_wasm_plain_bg` (without encryption) or `jazz_wasm_bg` (with it). An app that sets `runtimeSources.wasmUrl`, `baseUrl`, `wasmSource`, `wasmModule` or `brokerWorkerUrl` keeps the full build.
+
+## 2.0.0-beta.7
+
+## 2.0.0-beta.6
+
+## 2.0.0-beta.5
+
+## 2.0.0-beta.4
+
+## 2.0.0-beta.3
+
+### Patch Changes
+
+- 96254bb: Cloudflare: run your backend and its Jazz core in one Worker with `jazzWorker` (from the new `jazz-tools/cloudflare`), two Durable Object bindings and no secrets. `durableObjects({ binding: env.JAZZ })` no longer needs `secret`: without `JAZZ_CORE_SECRET`, the core makes its own secret on its first start and hands it to the backend over Workers RPC, which only code holding the binding can call. A Worker that sets `JAZZ_CORE_SECRET` keeps using it. The Cloudflare docs page now shows the one-Worker setup.
+
+## 2.0.0-beta.2
+
+## 2.0.0-beta.1
+
+## 2.0.0-beta.0
+
+## 2.0.0-alpha.70
+
+### Patch Changes
+
+- f393bab: Add `db.getPendingUploadRows(table)` and `db.onPendingUploadRowsChange(table, listener)`: the ids of a table's rows with a write the server has neither accepted nor refused yet, so an app can show "not sent yet" beside a row. In Node and React Native this includes writes recovered from local storage after a restart. `null` means the runtime cannot tell (no client yet, or a native build without the report), never "none pending".
+
+## 2.0.0-alpha.69
+
+### Patch Changes
+
+- b4bb4b9: A Jazz core on a Cloudflare Durable Object can keep large values in R2. Bind an R2 bucket to the core's Worker as `JAZZ_BLOBS`, now the recommended setup: the bytes of large values then live in the bucket, under `jazz/<app id>/` (or `JAZZ_BLOBS_PREFIX`), and the object's SQLite keeps only their index. Every upload carries the chunk's SHA-256, so R2 rejects a corrupted one. A failed upload keeps the value in SQLite and is retried with backoff. The first core to use a prefix claims it, and any other core there is refused: its `/ready` answers 503 and names the owning app. A core that already holds large values in SQLite moves them to the bucket once the binding is added, and from then on refuses to start without the binding. Without the binding nothing changes. The `s3()` docs now say it reaches R2 only through R2's S3 API from a native server.
+
+## 2.0.0-alpha.68
+
+### Patch Changes
+
+- 47af91a: Mergeable transaction reads now fetch as reads outside a transaction do.
+  A cold foreground loads them from its durable local relay, even while its
+  server is offline, and a Remote read waits for the server, on any client.
+  Branch-view reads fetch too, including over a frozen base the foreground has
+  not synced yet. Preserve staged writes, cancellation and mergeable conflict
+  semantics instead of returning an empty foreground cache. Inside a
+  transaction, a Remote read still shows other writers' unsettled rows, as a
+  serializable read does. These reads now go through the same synced query-shape
+  check as reads outside a transaction, so a shape the relay cannot answer is
+  refused there too.
+- fc76843: The browser build no longer carries what only a backend's `createJazz` uses (about 300 KB gzip less for every browser). A backend in a Cloudflare Worker now runs on jazz-wasm's own backend build, `jazz-wasm/backend`, which `jazz-tools/backend` picks under the `workerd` condition: nothing changes for apps.
+
+## 2.0.0-alpha.67
+
+## 2.0.0-alpha.66
+
+## 2.0.0-alpha.65
+
+## 2.0.0-alpha.64
+
 ## 2.0.0-alpha.63
 
 ## 2.0.0-alpha.62

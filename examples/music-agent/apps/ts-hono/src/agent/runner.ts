@@ -1,5 +1,5 @@
 import type { Db } from "jazz-tools";
-import { app, type ToolCall, type Turn } from "@/schema";
+import { app, type ToolCall, type Turn } from "@/jazz.generated";
 import { backendJazzClient } from "@/src/lib/backend-jazz-client";
 import { retryOnConflict } from "@/src/lib/retry";
 import { isSerializationConflict } from "@/src/lib/write-errors";
@@ -8,9 +8,9 @@ import type { GenerateInput, HistoryTurn, TurnSink } from "./provider";
 import { runTool, type ToolContext } from "./tools";
 
 /** How often a running turn renews its lease when nothing else was written. */
-export const HEARTBEAT_MS = 3_000;
+const HEARTBEAT_MS = 3_000;
 /** A streaming turn whose heartbeat is older than this lost its process. */
-export const STALE_AFTER_MS = 15_000;
+const STALE_AFTER_MS = 15_000;
 
 const CLAIMABLE: Turn["status"][] = ["queued", "interrupted", "failed"];
 
@@ -436,7 +436,7 @@ class BodyWriter {
  * offer to resume or retry them: streaming turns whose heartbeat stopped and
  * queued turns no runner claimed. Runs at server start and every few seconds.
  */
-export async function sweepStaleTurns(now = Date.now()): Promise<number> {
+async function sweepStaleTurns(now = Date.now()): Promise<number> {
   const db = (await backendJazzClient()).db;
   const open = await db.all(app.turns.where({ status: { in: ["queued", "streaming"] } }));
   let swept = 0;

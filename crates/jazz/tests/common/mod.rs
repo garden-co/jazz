@@ -1,9 +1,12 @@
 #![allow(dead_code)]
 
 use jazz::schema::JazzSchema;
-use jazz::tools::{PolicyExpr, Schema, TablePolicies};
+use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 
+pub mod duplex_transport;
+pub mod long_lineage;
 pub mod member_chat;
+pub mod store_file;
 
 pub fn compile_schema(source: &Schema) -> JazzSchema {
     jazz::schema::JazzSchema::new(source).expect("integration-test public schema compiles")
@@ -39,30 +42,38 @@ pub fn outer_eq(column: &str, outer_column: &str) -> PolicyExpr {
     session_eq(column, &["__jazz_outer_row", outer_column])
 }
 
+pub fn member_of_same_space(members_table: &str) -> PolicyExpr {
+    exists(
+        members_table,
+        vec![
+            outer_eq("scopeId", "scopeId"),
+            outer_eq("identifier", "identifier"),
+            session_eq("accountId", &["user"]),
+        ],
+    )
+}
+
+pub fn member_of_space(members_table: &str, space_table: &str, row_column: &str) -> PolicyExpr {
+    exists(
+        members_table,
+        vec![
+            PolicyExpr::Cmp {
+                column: "scopeId".to_owned(),
+                op: CmpOp::Eq,
+                value: PolicyValue::TableIdentity {
+                    table: space_table.to_owned(),
+                },
+            },
+            outer_eq("identifier", row_column),
+            session_eq("accountId", &["user"]),
+        ],
+    )
+}
+
 pub fn exists(table: &str, conditions: Vec<PolicyExpr>) -> PolicyExpr {
     PolicyExpr::Exists {
         table: table.to_owned(),
         condition: Box::new(PolicyExpr::and(conditions)),
-    }
-}
-
-/// Give each admitted fixture scope a distinct ordinary usage handle.
-pub fn direct_subscription(
-    schema: &JazzSchema,
-    table: &str,
-    identity: jazz::ids::AuthorSubject,
-) -> jazz::protocol::SubscriptionKey {
-    let shape = jazz::query::Query::from(table).validate(schema).unwrap();
-    jazz::protocol::SubscriptionKey {
-        shape_id: shape.shape_id(),
-        // Fixture handles are distinct for the upstream SYSTEM subscription
-        // and the downstream user's subscription, even with identical queries.
-        // These fixtures have one immutable claims snapshot per identity.
-        binding_id: jazz::query::BindingId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_OID,
-            identity.canonical().as_bytes(),
-        )),
-        read_view: Default::default(),
     }
 }
 
@@ -136,4 +147,35 @@ pub fn physical_column(conn: &rusqlite::Connection, table: &str, column: &str) -
 /// names).
 pub fn stored(db: &jazz::db::Db, table: &str, column: &str) -> String {
     db.stored_column_for_test(table, column).1
+}
+
+/// Reopen `db`'s store file at `path` under `config`, shipping the schema
+/// `db` runs under and `lenses` as the app's migrations: how a deployment
+/// installs a newer schema, when the store opens. A running store never
+/// switches schema. An authority stays one.
+pub fn reinstall(
+    db: jazz::db::Db,
+    path: &std::path::Path,
+    mut config: jazz::db::DbConfig,
+    lenses: Vec<jazz::protocol::MigrationLens>,
+) -> jazz::db::Db {
+    let source = db.current_schema();
+    let authority = db.is_authority();
+    drop(db);
+    // With no lens, the store names the new version against the ones it
+    // admitted, as for a store opened under an unshipped schema.
+    if !lenses.is_empty() && source.version_id() != config.schema.version_id() {
+        config.migrations.schemas.push(source);
+    }
+    config.migrations.lenses.extend(lenses);
+    let db = jazz::db::block_on(jazz::db::Db::open_at(
+        config,
+        path,
+        jazz::db::FileOptions::default(),
+    ))
+    .unwrap();
+    if authority {
+        jazz::db::block_on(db.set_authority()).unwrap();
+    }
+    db
 }

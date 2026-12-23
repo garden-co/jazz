@@ -16,7 +16,7 @@ use std::time::Instant;
 use jazz::account_registry::AccountId;
 use jazz::db::{
     Db, DbConfig, DbIdentity, InsertOptions, PreparedQuery, ReadOpts, ReadTier, SubscriptionEvent,
-    SubscriptionStream, WriteIdentity, block_on,
+    SubscriptionStream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{OrderDirection, Query, col, eq, lit};
@@ -107,8 +107,8 @@ fn open_db() -> Db {
         },
     )))
     .expect("open announcements benchmark database");
-    db.set_identity_claims(admin(), role_claims(admin(), "admin"));
-    db.set_identity_claims(member(), role_claims(member(), "member"));
+    block_on(db.set_identity_claims(admin(), role_claims(admin(), "admin")));
+    block_on(db.set_identity_claims(member(), role_claims(member(), "member")));
     db
 }
 
@@ -140,7 +140,8 @@ fn seed(db: &Db, room_messages: usize) {
     for (room_index, room) in [ANNOUNCEMENTS_ROOM, GENERAL_ROOM].into_iter().enumerate() {
         for start in (0..room_messages).step_by(SEED_BATCH) {
             let end = (start + SEED_BATCH).min(room_messages);
-            block_on(db.transaction(async |tx| {
+            block_on(async {
+                let tx = db.mergeable_tx().await?;
                 for message in start..end {
                     tx.insert(
                         "messages",
@@ -152,8 +153,8 @@ fn seed(db: &Db, room_messages: usize) {
                     )
                     .await?;
                 }
-                Ok(())
-            }))
+                tx.commit().await
+            })
             .unwrap_or_else(|error| panic!("seed {room} messages {start}..{end}: {error}"));
         }
     }
@@ -236,7 +237,7 @@ impl AnnouncementsFixture {
                 message_cells(ANNOUNCEMENTS_ROOM, index, index as u64),
                 InsertOptions {
                     row_id: Some(message_row(index)),
-                    identity: WriteIdentity::Session(admin()),
+                    identity: self.db.session_as_bound(admin()),
                     ..Default::default()
                 },
             ))
@@ -262,7 +263,7 @@ impl AnnouncementsFixture {
             "messages",
             message_cells(ANNOUNCEMENTS_ROOM, usize::MAX, 0),
             InsertOptions {
-                identity: WriteIdentity::Session(member()),
+                identity: self.db.session_as_bound(member()),
                 ..Default::default()
             },
         ))

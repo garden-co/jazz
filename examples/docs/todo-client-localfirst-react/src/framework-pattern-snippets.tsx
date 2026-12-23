@@ -1,26 +1,5 @@
-import {
-  JazzProvider,
-  useAll,
-  useDb,
-  useJazzSession,
-  useSession,
-  type JazzClientConfig,
-} from "jazz-tools/react";
-import { app } from "../schema.js";
-
-function YourApp() {
-  return null;
-}
-
-// #region provider-react
-export function ProviderExample({ config }: { config: JazzClientConfig }) {
-  return (
-    <JazzProvider config={config} loading={<p>Loading...</p>}>
-      <YourApp />
-    </JazzProvider>
-  );
-}
-// #endregion provider-react
+import { useAll, useDb, useJazzSession } from "jazz-tools/react";
+import { app } from "../jazz.generated.js";
 
 // #region live-query-react
 export function LiveQueryExample() {
@@ -55,13 +34,12 @@ export function DbAccessExample() {
 
 // #region session-react
 export function SessionExample() {
-  // Who is signed in: { accountId, kind: "device" | "backend", identity, claims } | null
+  // Who is signed in: { accountId, kind: "device" | "backend", identity, claims } | null.
+  // Your permissions see the same user as `session.user` (the accountId),
+  // `session.identity` and `session.claims`.
   const { user } = useJazzSession();
-  // What your permissions see as `session` (its `user` is the account id).
-  const session = useSession();
 
   void user;
-  void session;
   return null;
 }
 // #endregion session-react

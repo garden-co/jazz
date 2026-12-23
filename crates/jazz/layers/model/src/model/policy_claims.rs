@@ -75,7 +75,7 @@ pub fn author_policy_claims(author: AuthorSubject) -> BTreeMap<String, Value> {
 
 fn auth_mode_for_author_issuer(issuer: &str) -> &'static str {
     match issuer {
-        AuthorSubject::LOCAL_FIRST_ISSUER => "local-first",
+        AuthorSubject::DEVICE_ACCOUNT_ISSUER => "device-account",
         AuthorSubject::ANONYMOUS_ISSUER => "anonymous",
         _ => "external",
     }
@@ -99,7 +99,7 @@ pub enum NumericClaimOrigin {
 /// Integral JSON numbers preserve their exact 64-bit representation. At a
 /// JavaScript boundary, only safe integral numbers participate as integers;
 /// larger values remain doubles and cannot match integer policy columns.
-pub fn json_number_to_policy_claim(
+fn json_number_to_policy_claim(
     number: serde_json::Number,
     origin: NumericClaimOrigin,
 ) -> Result<Value, String> {
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn canonical_binding_derives_reserved_auth_modes_from_reserved_issuers() {
         for (issuer, expected) in [
-            (AuthorSubject::LOCAL_FIRST_ISSUER, "local-first"),
+            (AuthorSubject::DEVICE_ACCOUNT_ISSUER, "device-account"),
             (AuthorSubject::ANONYMOUS_ISSUER, "anonymous"),
         ] {
             let author = AuthorSubject::reserved(issuer, "alice").unwrap();

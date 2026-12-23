@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { PersistedWriteRejectedError, schema as s, type WasmSchema } from "jazz-tools";
+import { PersistedWriteRejectedError, type WasmSchema } from "jazz-tools";
+import { testApp } from "jazz-tools/testing";
 import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TableDataGrid } from "./TableDataGrid";
@@ -114,17 +115,9 @@ const mockWasmSchema: WasmSchema = {
   },
 };
 
-const bigintArrayApp = s.defineApp(
-  {
-    todos: s.table(
-      {
-        ranks: s.array(s.bigint()),
-      },
-      {},
-    ),
-  },
-  { migrations: "none" },
-);
+const bigintArrayApp = testApp({
+  tables: { todos: { columns: { ranks: { array: "bigint" } } } },
+});
 let currentWasmSchema: WasmSchema = mockWasmSchema;
 const initialMockTodoColumns = [...mockWasmSchema.todos.columns];
 
@@ -308,6 +301,48 @@ describe("TableDataGrid", () => {
       "Could not load rows: worker query failed",
     );
     expect(screen.queryByText("No rows")).toBeNull();
+  });
+
+  it("says why the overlay shows no rows of an app with encrypted columns", () => {
+    mockUseAll.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error: new Error("this client can't open an app that declares end-to-end encryption yet"),
+    });
+
+    renderGrid();
+
+    const alert = screen.getByRole("alert").textContent;
+    expect(alert).toContain("This app has encrypted columns");
+    expect(alert).toContain("/jazz/inspect/");
+    expect(alert).not.toContain("Could not load rows");
+  });
+
+  it("marks encrypted columns, and offers no edit, sort or filter on them", () => {
+    mockWasmSchema.todos.columns = initialMockTodoColumns.map((column) =>
+      column.name === "title" || column.name === "done" ? { ...column, encrypted: true } : column,
+    );
+    currentRows = currentRows.map((row) => ({
+      ...row,
+      title: "[encrypted]",
+      done: "[encrypted]",
+    }));
+
+    renderGrid();
+
+    // Two columns, a boolean one among them, for each row.
+    const cells = screen.getAllByText("encrypted");
+    expect(cells).toHaveLength(currentRows.length * 2);
+    expect(screen.queryByRole("checkbox", { name: /Toggle done/ })).toBeNull();
+    fireEvent.doubleClick(getContainingCell(cells[0]!)!);
+    expect(within(screen.getByRole("grid")).queryByRole("textbox")).toBeNull();
+
+    const built = getLastTodosQuery()._build();
+    fireEvent.click(screen.getByRole("columnheader", { name: "title" }));
+    expect(getLastTodosQuery()._build()).toBe(built);
+
+    expect(screen.queryByRole("option", { name: "title" })).toBeNull();
+    expect(screen.getByRole("option", { name: "status" })).not.toBeNull();
   });
 
   it("can hide the creator and updater columns", () => {

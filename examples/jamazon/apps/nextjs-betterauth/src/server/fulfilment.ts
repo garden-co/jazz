@@ -1,9 +1,9 @@
 import type { Db } from "jazz-tools";
-import { app } from "@/schema";
+import { app } from "@/jazz.generated";
 import { shipOrder } from "./orders";
 
 /** How long the pretend warehouse takes to pack a paid order. */
-export const PACKING_MS = 6_000;
+const PACKING_MS = 6_000;
 
 /**
  * A backend worker: it subscribes to paid orders and ships each one after a

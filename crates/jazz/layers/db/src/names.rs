@@ -8,18 +8,16 @@
 //! (`_jazz_names`), so a reopened store and its old-version views find the
 //! same columns again.
 
+use crate::storage::SqlConnection;
+use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-
-use rusqlite::Connection;
 
 use crate::ids::SchemaVersionId;
 use crate::options::{Error, ErrorCode};
 use crate::protocol::{LensOp, MigrationLens};
 use crate::records::{Value, ValueType};
 use crate::schema::JazzSchema;
-use crate::values::{
-    Column, Schema, Sql, StoredNames, TagRegistry, in_savepoint, storage, to_sql, unsupported,
-};
+use crate::values::{Column, Schema, Sql, StoredNames, TagRegistry, storage, to_sql, unsupported};
 
 /// The stored-name catalogue, created with the store.
 ///
@@ -43,7 +41,7 @@ use crate::values::{
 ///   by versions that do not name them, one row per (stored table, stored
 ///   column, lens target version): `src` names the column a copy follows,
 ///   else `dflt` is a dropped column's backwards default.
-pub(crate) const DDL: &str = "\
+const DDL: &str = "\
     CREATE TABLE IF NOT EXISTS _jazz_versions (n INTEGER PRIMARY KEY, version BLOB NOT NULL UNIQUE, \
      confirmed BLOB);\
     CREATE TABLE IF NOT EXISTS _jazz_names (n INTEGER NOT NULL, tbl TEXT NOT NULL, col TEXT NOT NULL, \
@@ -107,13 +105,13 @@ pub(crate) enum LensCellRule {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LensEffects {
     /// Defaults for added columns, by (target table, column).
-    pub defaults: BTreeMap<(String, String), Value>,
+    pub(crate) defaults: BTreeMap<(String, String), Value>,
     /// Renamed tables: target name -> source name.
-    pub tables: BTreeMap<String, String>,
+    tables: BTreeMap<String, String>,
     /// Renamed columns: (target table, target name) -> source name.
-    pub columns: BTreeMap<(String, String), String>,
+    columns: BTreeMap<(String, String), String>,
     /// Copied columns: (target table, copy) -> source column.
-    pub copies: BTreeMap<(String, String), String>,
+    pub(crate) copies: BTreeMap<(String, String), String>,
 }
 
 impl LensEffects {
@@ -206,14 +204,14 @@ pub(crate) fn identity(namespace: [u8; 16], table: &str, column: Option<&str>) -
 /// without asking (SPEC 10.7). A column keeps its stored column across
 /// renames and later versions; only a new lineage (a column added or
 /// retyped) starts one.
-pub(crate) fn stored_column(version: &SchemaVersionId, name: &str) -> String {
+fn stored_column(version: &SchemaVersionId, name: &str) -> String {
     stored_name(b"column", version, name)
 }
 
 /// The stored table a table named `name` starts in when `version`, not
 /// the store's first, introduces it: as [`stored_column`]. The first
 /// version's tables keep their own names.
-pub(crate) fn stored_table(version: &SchemaVersionId, name: &str) -> String {
+fn stored_table(version: &SchemaVersionId, name: &str) -> String {
     stored_name(b"table", version, name)
 }
 
@@ -287,16 +285,20 @@ fn schema_error(message: impl Into<String>) -> Error {
 }
 
 impl Names {
-    pub(crate) fn load(conn: &Connection) -> Result<Self, Error> {
-        conn.execute_batch(DDL).map_err(storage)?;
-        conn.execute_batch(crate::catalogue::DDL).map_err(storage)?;
+    pub(crate) async fn load<Driver: SqlConnection + Send>(
+        conn: &Storage<Driver>,
+    ) -> Result<Self, Error> {
+        conn.execute_batch(DDL).await.map_err(storage)?;
+        conn.execute_batch(crate::catalogue::DDL)
+            .await
+            .map_err(storage)?;
         let mut names = Self::default();
         let bad = |what: &str| Error::new(ErrorCode::Storage, format!("bad {what}"));
         let mut by_n = HashMap::new();
         let mut statement = conn
-            .prepare("SELECT n, version, confirmed FROM _jazz_versions")
+            .prepare("SELECT n, version, confirmed FROM _jazz_versions", false)
             .map_err(storage)?;
-        let rows = statement
+        let mut rows = statement
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -304,8 +306,9 @@ impl Names {
                     r.get::<_, Option<Vec<u8>>>(2)?,
                 ))
             })
+            .await
             .map_err(storage)?;
-        for row in rows {
+        while let Some(row) = rows.next().await {
             let (n, version, confirmed) = row.map_err(storage)?;
             let version = SchemaVersionId::from_bytes(
                 version
@@ -321,11 +324,15 @@ impl Names {
             by_n.insert(n, version);
             names.versions.insert(version, (n, StoredNames::default()));
         }
+        drop(rows);
         drop(statement);
         let mut statement = conn
-            .prepare("SELECT n, tbl, col, stored_tbl, stored_col FROM _jazz_names")
+            .prepare(
+                "SELECT n, tbl, col, stored_tbl, stored_col FROM _jazz_names",
+                false,
+            )
             .map_err(storage)?;
-        let rows = statement
+        let mut rows = statement
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -335,8 +342,9 @@ impl Names {
                     r.get::<_, String>(4)?,
                 ))
             })
+            .await
             .map_err(storage)?;
-        for row in rows {
+        while let Some(row) = rows.next().await {
             let (n, table, column, stored_table, stored_column) = row.map_err(storage)?;
             let version = by_n
                 .get(&n)
@@ -352,11 +360,15 @@ impl Names {
                 columns.insert(column, stored_column);
             }
         }
+        drop(rows);
         drop(statement);
         let mut statement = conn
-            .prepare("SELECT tbl, col, ty, branch, has_dflt, dflt FROM _jazz_stored_columns")
+            .prepare(
+                "SELECT tbl, col, ty, branch, has_dflt, dflt FROM _jazz_stored_columns",
+                false,
+            )
             .map_err(storage)?;
-        let rows = statement
+        let mut rows = statement
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -367,8 +379,9 @@ impl Names {
                     r.get::<_, Sql>(5)?,
                 ))
             })
+            .await
             .map_err(storage)?;
-        for row in rows {
+        while let Some(row) = rows.next().await {
             let (table, column, ty, branch, has_default, default) = row.map_err(storage)?;
             let columns = names.branches.entry(table.clone()).or_default();
             if column.is_empty() {
@@ -382,12 +395,13 @@ impl Names {
                 serde_json::from_str(&ty).map_err(|_| bad("value type in _jazz_stored_columns"))?;
             names.types.entry(table).or_default().insert(column, ty);
         }
+        drop(rows);
         drop(statement);
-        if table_exists(conn, "_jazz_enum_tags")? {
+        if table_exists(conn, "_jazz_enum_tags").await? {
             let mut statement = conn
-                .prepare("SELECT tbl, col, tag, name FROM _jazz_enum_tags")
+                .prepare("SELECT tbl, col, tag, name FROM _jazz_enum_tags", false)
                 .map_err(storage)?;
-            let rows = statement
+            let mut rows = statement
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -396,8 +410,9 @@ impl Names {
                         r.get::<_, String>(3)?,
                     ))
                 })
+                .await
                 .map_err(storage)?;
-            for row in rows {
+            while let Some(row) = rows.next().await {
                 let (table, column, tag, name) = row.map_err(storage)?;
                 names
                     .tags
@@ -406,11 +421,11 @@ impl Names {
                     .insert(name, tag);
             }
         }
-        if table_exists(conn, "_jazz_enum_defaults")? {
+        if table_exists(conn, "_jazz_enum_defaults").await? {
             let mut statement = conn
-                .prepare("SELECT tbl, col, name FROM _jazz_enum_defaults")
+                .prepare("SELECT tbl, col, name FROM _jazz_enum_defaults", false)
                 .map_err(storage)?;
-            let rows = statement
+            let mut rows = statement
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -418,16 +433,20 @@ impl Names {
                         r.get::<_, String>(2)?,
                     ))
                 })
+                .await
                 .map_err(storage)?;
-            for row in rows {
+            while let Some(row) = rows.next().await {
                 let (table, column, name) = row.map_err(storage)?;
                 names.enum_defaults.get_mut().insert((table, column), name);
             }
         }
         let mut statement = conn
-            .prepare("SELECT tbl, col, since, src, dflt FROM _jazz_lens_cells")
+            .prepare(
+                "SELECT tbl, col, since, src, dflt FROM _jazz_lens_cells",
+                false,
+            )
             .map_err(storage)?;
-        let rows = statement
+        let mut rows = statement
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -437,8 +456,9 @@ impl Names {
                     r.get::<_, Sql>(4)?,
                 ))
             })
+            .await
             .map_err(storage)?;
-        for row in rows {
+        while let Some(row) = rows.next().await {
             let (table, column, since, src, default) = row.map_err(storage)?;
             let since = SchemaVersionId::from_bytes(
                 since
@@ -456,23 +476,25 @@ impl Names {
                 rule,
             });
         }
+        drop(rows);
         drop(statement);
         Ok(names)
     }
 
     /// Record lens cells (once each), in memory and in the file.
-    pub(crate) fn record_lens_cells(
+    pub(crate) async fn record_lens_cells<Driver: SqlConnection + Send>(
         &mut self,
-        conn: &Connection,
+        conn: &Storage<Driver>,
         cells: Vec<LensCell>,
     ) -> Result<(), Error> {
         if cells.is_empty() {
             return Ok(());
         }
         let mut insert = conn
-            .prepare_cached(
+            .prepare(
                 "INSERT OR IGNORE INTO _jazz_lens_cells (tbl, col, since, src, dflt) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
+                true,
             )
             .map_err(storage)?;
         for cell in cells {
@@ -484,13 +506,14 @@ impl Names {
                 LensCellRule::Dropped(default) => (None, default.clone()),
             };
             insert
-                .execute(rusqlite::params![
+                .execute(crate::storage::params![
                     cell.table,
                     cell.column,
                     cell.since.as_bytes().to_vec(),
                     source,
                     default
                 ])
+                .await
                 .map_err(storage)?;
             self.lens_cells.push(cell);
         }
@@ -509,7 +532,7 @@ impl Names {
     /// takes the value of a source it gives, as (source, copy). A dropped
     /// column's backwards default is never filled here: only a writer whose
     /// version descends from the drop names it, and it sends that default
-    /// itself (see `Inner::stored_op`), so an older writer's row takes the
+    /// itself (see `Store::stored_op`), so an older writer's row takes the
     /// stored column's own default.
     pub(crate) fn stored_copies(
         &self,
@@ -564,6 +587,72 @@ impl Names {
         (copies, dropped)
     }
 
+    /// Physical tables owned by all admitted schemas, including branch tables.
+    pub(crate) fn stored_tables(&self) -> BTreeSet<String> {
+        self.versions
+            .values()
+            .flat_map(|(_, names)| names.tables.values().map(|(table, _)| table.clone()))
+            .chain(self.branches.keys().cloned())
+            .collect()
+    }
+
+    /// Refuse collisions before minting metadata or issuing application DDL.
+    async fn check_schema_objects<Driver: SqlConnection + Send>(
+        &self,
+        conn: &crate::storage::Storage<Driver>,
+        schema: &Schema,
+    ) -> Result<(), Error> {
+        let owned = self.stored_tables();
+        // Each name is asked through pragmas, which read no stored row
+        // (`sqlite_master` has no index: a lookup there visits every
+        // object). Names match as SQLite matches identifiers, ASCII case
+        // folded.
+        for table in schema
+            .tables
+            .values()
+            .filter(|table| !owned.contains(&table.stored))
+        {
+            for name in [
+                &table.stored,
+                &format!("{}__h", table.stored),
+                &format!("{}__by_clock", table.stored),
+            ] {
+                if crate::schema_objects::has_object(conn, name).await? {
+                    return Err(schema_error(format!(
+                        "Cannot create Jazz table {}: SQLite object {name} already exists outside Jazz's schema catalogue",
+                        table.stored
+                    )));
+                }
+            }
+        }
+        // Index DDL is idempotent on reopen, but an index on another table
+        // must never satisfy it, including indexes added by later schemas.
+        for table in schema.tables.values() {
+            // A catalogue-owned table's own indexes, asked once for all of
+            // its indexes: on reopen every index is found here.
+            let own = if owned.contains(&table.stored) && !table.indexes.is_empty() {
+                crate::schema_objects::indexes_of(conn, &table.stored).await?
+            } else {
+                Vec::new()
+            };
+            for index in &table.indexes {
+                let name = table.index_name(index);
+                if own
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                if crate::schema_objects::has_object(conn, &name).await? {
+                    return Err(schema_error(format!(
+                        "Cannot create Jazz index {name}: an SQLite object of that name already exists outside its catalogue-owned table",
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The most recently admitted version's names.
     pub(crate) fn latest(&self) -> Option<&StoredNames> {
         self.versions
@@ -580,9 +669,25 @@ impl Names {
             .map(|(version, _)| *version)
     }
 
-    /// How many versions are named.
-    pub(crate) fn len(&self) -> usize {
-        self.versions.len()
+    /// The name the most recently admitted version that stores the table
+    /// `stored` gives it.
+    pub(crate) fn logical_table(&self, stored: &str) -> Option<&str> {
+        self.in_order().into_iter().rev().find_map(|(_, names)| {
+            names
+                .tables
+                .iter()
+                .find(|(_, (table, _))| table == stored)
+                .map(|(logical, _)| logical.as_str())
+        })
+    }
+
+    /// The stored table the most recently admitted version that names
+    /// `logical` stores it as.
+    pub(crate) fn stored_table_of(&self, logical: &str) -> Option<&str> {
+        self.in_order()
+            .into_iter()
+            .rev()
+            .find_map(|(_, names)| names.tables.get(logical).map(|(stored, _)| stored.as_str()))
     }
 
     pub(crate) fn get(&self, version: &SchemaVersionId) -> Option<&StoredNames> {
@@ -614,24 +719,30 @@ impl Names {
     /// stored columns. Another hash of a version admitted already (one that
     /// differs only in defaults or indexes) adds no names; its definition
     /// is kept, so a bundle selecting it resolves.
-    pub(crate) fn admit(&mut self, conn: &Connection, schema: &Schema) -> Result<(), Error> {
+    pub(crate) async fn admit<Driver: SqlConnection + Send>(
+        &mut self,
+        conn: &crate::storage::Storage<Driver>,
+        schema: &Schema,
+    ) -> Result<(), Error> {
         let version = schema.jazz.version_id();
         if self.versions.contains_key(&version) {
-            return crate::catalogue::record_equivalent(conn, &schema.jazz);
+            return crate::catalogue::record_equivalent(conn, &schema.jazz).await;
         }
         let n = self.versions.values().map(|(n, _)| *n).max().unwrap_or(0) + 1;
         let names = schema.names();
         let columns = self.new_stored_columns(schema)?;
-        in_savepoint(conn, "jazz_names", || {
+        conn.scope("jazz_names", async |conn| {
             conn.execute(
                 "INSERT INTO _jazz_versions (n, version) VALUES (?1, ?2)",
-                rusqlite::params![n, version.as_bytes().to_vec()],
+                crate::storage::params![n, version.as_bytes().to_vec()],
             )
+            .await
             .map_err(storage)?;
-            write_names(conn, n, &names)?;
-            write_stored_columns(conn, &columns)?;
-            crate::catalogue::record_admitted(conn, n, &schema.jazz)
-        })?;
+            write_names(conn, n, &names).await?;
+            write_stored_columns(conn, &columns).await?;
+            crate::catalogue::record_admitted(conn, n, &schema.jazz).await
+        })
+        .await?;
         self.versions.insert(version, (n, names));
         for column in columns {
             let branches = self.branches.entry(column.table.clone()).or_default();
@@ -716,25 +827,38 @@ impl Names {
     /// tag for yet: each column's next tags, in declaration order. Every
     /// store does this as it admits a version; [`Self::align`] then puts
     /// the current schema's in its order.
-    pub(crate) fn mint(&self, conn: &Connection, schema: &Schema) -> Result<(), Error> {
-        for table in schema.tables.values() {
-            for column in &table.columns {
-                if let Some(variants) = &column.variants {
-                    let variants: Vec<&str> = variants.iter().map(String::as_str).collect();
-                    self.intern(conn, &table.stored, &column.stored, &variants)?;
+    pub(crate) async fn mint<Driver: SqlConnection + Send>(
+        &self,
+        conn: &crate::storage::Storage<Driver>,
+        schema: &Schema,
+    ) -> Result<(), Error> {
+        self.check_schema_objects(conn, schema).await?;
+        // One transaction for the whole schema: each column's `intern` is a
+        // scope, and outside a transaction every one would commit (and sync
+        // the file) alone. A schema with many enum columns then paid one
+        // durable commit per column when its store opened.
+        conn.scope("jazz_tags_mint", async |conn| {
+            for table in schema.tables.values() {
+                for column in &table.columns {
+                    if let Some(variants) = &column.variants {
+                        let variants: Vec<&str> = variants.iter().map(String::as_str).collect();
+                        self.intern(conn, &table.stored, &column.stored, &variants)
+                            .await?;
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Give each of `names` that stored column `column` of stored table
     /// `table` has no tag for the column's next tag, in the file and in
     /// memory. A name no admitted version declares (a removed variant a row
     /// still holds, say) gets one too: every enum cell is a tag.
-    pub(crate) fn intern(
+    pub(crate) async fn intern<Driver: SqlConnection + Send>(
         &self,
-        conn: &Connection,
+        conn: &crate::storage::Storage<Driver>,
         table: &str,
         column: &str,
         names: &[&str],
@@ -755,20 +879,23 @@ impl Names {
         if new.is_empty() {
             return Ok(());
         }
-        in_savepoint(conn, "jazz_tags", || {
-            conn.execute_batch(ENUM_DDL).map_err(storage)?;
+        conn.scope("jazz_tags", async |conn| {
+            conn.execute_batch(ENUM_DDL).await.map_err(storage)?;
             let mut insert = conn
-                .prepare_cached(
+                .prepare(
                     "INSERT INTO _jazz_enum_tags (tbl, col, tag, name) VALUES (?1, ?2, ?3, ?4)",
+                    true,
                 )
                 .map_err(storage)?;
             for (tag, name) in &new {
                 insert
-                    .execute(rusqlite::params![table, column, tag, name])
+                    .execute(crate::storage::params![table, column, tag, name])
+                    .await
                     .map_err(storage)?;
             }
             Ok(())
-        })?;
+        })
+        .await?;
         crate::values::tags_changing(conn, &tags);
         let mut tags = tags.borrow_mut();
         for (tag, name) in new {
@@ -783,9 +910,9 @@ impl Names {
     /// takes its rank in `declared`'s order, in the file and in memory.
     /// Returns each (old, new) tag that changed; the caller rewrites the
     /// cells.
-    pub(crate) fn align(
+    pub(crate) async fn align<Driver: SqlConnection + Send>(
         &self,
-        conn: &Connection,
+        conn: &crate::storage::Storage<Driver>,
         table: &str,
         column: &str,
         declared: &[String],
@@ -812,40 +939,55 @@ impl Names {
         // it now names another variant, inserts that leave the column out
         // take the default by name instead (`_jazz_enum_defaults`).
         let key = (table.to_owned(), column.to_owned());
-        let stale_default = match self.enum_defaults.borrow().contains_key(&key) {
+        let already_recorded = self.enum_defaults.borrow().contains_key(&key);
+        // Reads the stored table's `DEFAULT`s. A fresh store opened along
+        // the app's migrations defers its tables' DDL (see
+        // `crate::values::DeferredDdl`) and aligns only its first version
+        // meanwhile, whose tags are minted in order (no read): were it to
+        // read, it would find no table and so no default, as replaying
+        // finds a fresh `CREATE TABLE` without defaults. Tests panic on a
+        // statement naming a deferred table, should that ever change.
+        let stale_default = match already_recorded {
             true => None,
-            false => ddl_default(conn, table, column)?
+            false => ddl_default(conn, table, column)
+                .await?
                 .filter(|tag| changed.iter().any(|(old, _)| old == tag))
                 .and_then(|tag| tags.borrow().name(tag).map(str::to_owned)),
         };
-        in_savepoint(conn, "jazz_tags", || {
-            conn.execute_batch(ENUM_DDL).map_err(storage)?;
+        conn.scope("jazz_tags", async |conn| {
+            conn.execute_batch(ENUM_DDL).await.map_err(storage)?;
             if let Some(name) = &stale_default {
                 conn.execute(
                     "INSERT INTO _jazz_enum_defaults (tbl, col, name) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![table, column, name],
+                    crate::storage::params![table, column, name],
                 )
+                .await
                 .map_err(storage)?;
             }
             conn.execute(
                 "DELETE FROM _jazz_enum_tags WHERE tbl = ?1 AND col = ?2",
-                rusqlite::params![table, column],
+                crate::storage::params![table, column],
             )
+            .await
             .map_err(storage)?;
             let mut insert = conn
-                .prepare_cached(
+                .prepare(
                     "INSERT INTO _jazz_enum_tags (tbl, col, tag, name) VALUES (?1, ?2, ?3, ?4)",
+                    true,
                 )
                 .map_err(storage)?;
             for (tag, name) in renumbered.iter() {
                 insert
-                    .execute(rusqlite::params![table, column, tag, name])
+                    .execute(crate::storage::params![table, column, tag, name])
+                    .await
                     .map_err(storage)?;
             }
             Ok(())
-        })?;
+        })
+        .await?;
         crate::values::tags_changing(conn, &tags);
         *tags.borrow_mut() = renumbered;
+        crate::values::tags_changed();
         if let Some(name) = stale_default {
             self.enum_defaults.borrow_mut().insert(key, name);
         }
@@ -866,9 +1008,9 @@ impl Names {
     /// A new copy `copy` of stored column `source` of stored table `table`
     /// starts with its source's tags, removed variants' too, so its cells
     /// are its source's and it sorts like its source.
-    pub(crate) fn copy_tags(
+    pub(crate) async fn copy_tags<Driver: SqlConnection + Send>(
         &self,
-        conn: &Connection,
+        conn: &crate::storage::Storage<Driver>,
         table: &str,
         source: &str,
         copy: &str,
@@ -881,7 +1023,7 @@ impl Names {
             .map(|(_, name)| name.to_owned())
             .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.intern(conn, table, copy, &names)
+        self.intern(conn, table, copy, &names).await
     }
 
     /// Whether `version`'s names are the ones this replica's authority
@@ -904,9 +1046,9 @@ impl Names {
 
     /// Record that the authority confirmed these (version, digest) pairs;
     /// whether any is new here.
-    pub(crate) fn confirm(
+    pub(crate) async fn confirm<Driver: SqlConnection + Send>(
         &mut self,
-        conn: &Connection,
+        conn: &crate::storage::Storage<Driver>,
         confirmed: &[([u8; 16], [u8; 16])],
     ) -> Result<bool, Error> {
         // Only a version this store admitted is kept confirmed: the
@@ -921,20 +1063,25 @@ impl Names {
         if new.is_empty() {
             return Ok(false);
         }
-        in_savepoint(conn, "jazz_names", || {
+        conn.scope("jazz_names", async |conn| {
             let mut update = conn
-                .prepare_cached("UPDATE _jazz_versions SET confirmed = ?2 WHERE version = ?1")
+                .prepare(
+                    "UPDATE _jazz_versions SET confirmed = ?2 WHERE version = ?1",
+                    true,
+                )
                 .map_err(storage)?;
             for (version, digest) in &new {
                 update
-                    .execute(rusqlite::params![
+                    .execute(crate::storage::params![
                         version.as_bytes().to_vec(),
                         digest.to_vec()
                     ])
+                    .await
                     .map_err(storage)?;
             }
             Ok(())
-        })?;
+        })
+        .await?;
         self.confirmed.extend(new);
         Ok(true)
     }
@@ -1092,6 +1239,47 @@ impl Names {
         // version this store admitted, as every store picks it (see
         // `migration_path`); else the base.
         into.sort_by_key(|lens| lens.source);
+        // Older versions address these rows and columns by name. Only
+        // Jazz's declared optional additions can change a carried table.
+        for lens in &into {
+            if let Some(table) = lens.table_lenses().iter().find(|table| {
+                if !jazz_model::schema::is_system_table(&table.source_table)
+                    && !jazz_model::schema::is_system_table(&table.target_table)
+                {
+                    return false;
+                }
+                table.source_table != table.target_table
+                    || table.ops.iter().any(|op| {
+                        let LensOp::AddColumn {
+                            column,
+                            default: Value::Nullable(None),
+                        } = op
+                        else {
+                            return true;
+                        };
+                        let name = &table.target_table;
+                        let descriptor = schema
+                            .public_schema()
+                            .get(&name.as_str().into())
+                            .and_then(|t| t.columns.column(column));
+                        let already_present = self
+                            .get(&lens.source)
+                            .and_then(|names| names.tables.get(name))
+                            .is_some_and(|(_, columns)| columns.contains_key(column));
+                        already_present
+                            || !jazz_model::schema::system_table_column_additions().any(
+                                |(_, table, addition)| {
+                                    name == table && descriptor == Some(&addition)
+                                },
+                            )
+                    })
+            }) {
+                return Err(schema_error(format!(
+                    "a lens changes `{}` (to `{}`), but Jazz's system tables are carried between versions unchanged",
+                    table.source_table, table.target_table
+                )));
+            }
+        }
         self.lenses_agree(schema, &into)?;
         let lens = into
             .iter()
@@ -1294,28 +1482,31 @@ impl Names {
 
 /// The tag stored column `column` of stored table `table` was added with
 /// (`ADD COLUMN ... DEFAULT`), if any.
-fn table_exists(conn: &Connection, name: &str) -> Result<bool, Error> {
-    conn.query_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE name = ?1",
-        [name],
-        |r| r.get(0),
-    )
-    .map_err(storage)
+async fn table_exists<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    name: &str,
+) -> Result<bool, Error> {
+    crate::schema_objects::has_object(conn, name).await
 }
 
-fn ddl_default(conn: &Connection, table: &str, column: &str) -> Result<Option<i64>, Error> {
+async fn ddl_default<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    table: &str,
+    column: &str,
+) -> Result<Option<i64>, Error> {
     let mut statement = conn
-        .prepare(&format!(
-            "PRAGMA table_info({})",
-            crate::values::quote(table)
-        ))
+        .prepare(
+            &format!("PRAGMA table_info({})", crate::values::quote(table)),
+            false,
+        )
         .map_err(storage)?;
-    let rows = statement
+    let mut rows = statement
         .query_map([], |r| {
             Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(4)?))
         })
+        .await
         .map_err(storage)?;
-    for row in rows {
+    while let Some(row) = rows.next().await {
         let (name, default) = row.map_err(storage)?;
         if name == column {
             return Ok(default.and_then(|default| default.trim().parse().ok()));
@@ -1324,20 +1515,33 @@ fn ddl_default(conn: &Connection, table: &str, column: &str) -> Result<Option<i6
     Ok(None)
 }
 
-fn write_names(conn: &Connection, n: i64, names: &StoredNames) -> Result<(), Error> {
+async fn write_names<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    n: i64,
+    names: &StoredNames,
+) -> Result<(), Error> {
     let mut insert = conn
-        .prepare_cached(
+        .prepare(
             "INSERT INTO _jazz_names (n, tbl, col, stored_tbl, stored_col) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
+            true,
         )
         .map_err(storage)?;
     for (table, (stored, columns)) in &names.tables {
         insert
-            .execute(rusqlite::params![n, table, "", stored, ""])
+            .execute(crate::storage::params![n, table, "", stored, ""])
+            .await
             .map_err(storage)?;
         for (column, stored_column) in columns {
             insert
-                .execute(rusqlite::params![n, table, column, stored, stored_column])
+                .execute(crate::storage::params![
+                    n,
+                    table,
+                    column,
+                    stored,
+                    stored_column
+                ])
+                .await
                 .map_err(storage)?;
         }
     }
@@ -1353,11 +1557,15 @@ struct NewStoredColumn {
     branch: Option<Option<Sql>>,
 }
 
-fn write_stored_columns(conn: &Connection, columns: &[NewStoredColumn]) -> Result<(), Error> {
+async fn write_stored_columns<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    columns: &[NewStoredColumn],
+) -> Result<(), Error> {
     let mut insert = conn
-        .prepare_cached(
+        .prepare(
             "INSERT OR IGNORE INTO _jazz_stored_columns (tbl, col, ty, branch, has_dflt, dflt) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            true,
         )
         .map_err(storage)?;
     for column in columns {
@@ -1375,7 +1583,7 @@ fn write_stored_columns(conn: &Connection, columns: &[NewStoredColumn]) -> Resul
             .transpose()?;
         let default = column.branch.clone().flatten();
         insert
-            .execute(rusqlite::params![
+            .execute(crate::storage::params![
                 column.table,
                 column.column,
                 ty,
@@ -1383,6 +1591,7 @@ fn write_stored_columns(conn: &Connection, columns: &[NewStoredColumn]) -> Resul
                 default.is_some(),
                 default.unwrap_or(Sql::Null)
             ])
+            .await
             .map_err(storage)?;
     }
     Ok(())
@@ -1479,36 +1688,104 @@ mod tests {
     /// inside a kept savepoint stays in both.
     #[test]
     fn a_rolled_back_savepoint_takes_its_interned_tags_with_it() {
-        use crate::values::{begin_savepoint, end_savepoint};
-        let conn = Connection::open_in_memory().unwrap();
-        let names = Names::load(&conn).unwrap();
+        let conn = Storage::open_in_memory().unwrap();
+        let names = crate::options::block_on(Names::load(&conn)).unwrap();
         let file = || -> Vec<(i64, String)> {
-            if !table_exists(&conn, "_jazz_enum_tags").unwrap() {
+            if !crate::options::block_on(table_exists(&conn, "_jazz_enum_tags")).unwrap() {
                 return Vec::new();
             }
             let mut statement = conn
-                .prepare("SELECT tag, name FROM _jazz_enum_tags ORDER BY tag")
+                .prepare("SELECT tag, name FROM _jazz_enum_tags ORDER BY tag", false)
                 .unwrap();
-            statement
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
+            crate::options::block_on(
+                crate::options::block_on(statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))))
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
         };
         let tag = |name: &str| names.tags().column("t", "c").borrow().tag(name);
-        begin_savepoint(&conn, "outer").unwrap();
-        begin_savepoint(&conn, "inner").unwrap();
-        names.intern(&conn, "t", "c", &["lost"]).unwrap();
-        end_savepoint(&conn, "inner", true).unwrap();
+        conn.begin_savepoint("outer").unwrap();
+        conn.begin_savepoint("inner").unwrap();
+        crate::options::block_on(names.intern(&conn, "t", "c", &["lost"])).unwrap();
+        conn.end_savepoint("inner", true).unwrap();
         assert_eq!(tag("lost"), Some(0));
-        end_savepoint(&conn, "outer", false).unwrap();
+        conn.end_savepoint("outer", false).unwrap();
         assert_eq!(tag("lost"), None);
         assert_eq!(file(), []);
 
-        begin_savepoint(&conn, "outer").unwrap();
-        names.intern(&conn, "t", "c", &["kept"]).unwrap();
-        end_savepoint(&conn, "outer", true).unwrap();
+        conn.begin_savepoint("outer").unwrap();
+        crate::options::block_on(names.intern(&conn, "t", "c", &["kept"])).unwrap();
+        conn.end_savepoint("outer", true).unwrap();
         assert_eq!(tag("kept"), Some(0));
         assert_eq!(file(), [(0, "kept".to_owned())]);
+    }
+
+    /// Every way a store's enum tags change moves the tag epoch: a name
+    /// interned, the tags renumbered, a savepoint's tags rolled back, a
+    /// snapshot restored.
+    #[test]
+    fn every_change_of_enum_tags_moves_the_tag_epoch() {
+        use crate::values::tag_epoch;
+        let conn = Storage::open_in_memory().unwrap();
+        let names = crate::options::block_on(Names::load(&conn)).unwrap();
+        let moved = |what: &str, change: &dyn Fn()| {
+            let before = tag_epoch();
+            change();
+            assert!(
+                tag_epoch() > before,
+                "{what} left the tag epoch at {before}"
+            );
+        };
+        moved("interning", &|| {
+            crate::options::block_on(names.intern(&conn, "t", "c", &["b", "a"])).unwrap();
+        });
+        moved("renumbering", &|| {
+            let changed = crate::options::block_on(names.align(
+                &conn,
+                "t",
+                "c",
+                &["a".to_owned(), "b".to_owned()],
+            ))
+            .unwrap();
+            assert!(!changed.is_empty());
+        });
+        conn.begin_savepoint("outer").unwrap();
+        crate::options::block_on(names.intern(&conn, "t", "c", &["lost"])).unwrap();
+        moved("a rollback", &|| {
+            conn.end_savepoint("outer", false).unwrap();
+        });
+        let snapshot = std::cell::Cell::new(Some(names.tags().snapshot()));
+        crate::options::block_on(names.intern(&conn, "t", "c", &["later"])).unwrap();
+        moved("a restore", &|| {
+            names
+                .tags()
+                .restore(snapshot.take().expect("restored once"));
+        });
+    }
+
+    /// A store's tags live on its thread: interning on another thread
+    /// moves that thread's epoch and leaves this one's.
+    #[test]
+    fn tags_changed_on_another_thread_leave_this_threads_epoch() {
+        use crate::values::tag_epoch;
+        let before = tag_epoch();
+        std::thread::spawn(|| {
+            let conn = Storage::open_in_memory().unwrap();
+            let names = crate::options::block_on(Names::load(&conn)).unwrap();
+            let start = tag_epoch();
+            crate::options::block_on(names.intern(&conn, "t", "c", &["a"])).unwrap();
+            assert!(
+                tag_epoch() > start,
+                "interning moved its own thread's epoch"
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            tag_epoch(),
+            before,
+            "another thread's interning moved this epoch"
+        );
     }
 }

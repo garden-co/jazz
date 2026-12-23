@@ -1,4 +1,4 @@
-import { Utf8Decoder } from "./utf8.js";
+import { compareUtf8, Utf8Decoder } from "./utf8.js";
 import { runtimeRandomBytes } from "./runtime-entropy.js";
 import type { PublicSession, Session } from "./context.js";
 import { attachPublicSessionClaims, isUsableSubject, withCanonicalUser } from "./author-id.js";
@@ -15,7 +15,7 @@ export interface ClientSessionInput {
   trustedReservedSession?: Session;
 }
 
-export type ClientSessionTransport = "bearer" | "cookie";
+type ClientSessionTransport = "bearer" | "cookie";
 
 export interface ClientSessionState {
   transport: ClientSessionTransport | null;
@@ -144,16 +144,6 @@ function reservedJwtPayloadWithoutProof(payload: JwtPayload): Record<string, unk
   return policyPayload;
 }
 
-function compareUtf8([left]: [string, unknown], [right]: [string, unknown]): number {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  for (let index = 0; index < Math.min(leftBytes.length, rightBytes.length); index += 1) {
-    const difference = leftBytes[index]! - rightBytes[index]!;
-    if (difference !== 0) return difference;
-  }
-  return leftBytes.length - rightBytes.length;
-}
-
 interface BufferLike {
   from(input: string | Uint8Array, encoding?: string): { toString(encoding?: string): string };
 }
@@ -227,7 +217,7 @@ export function parseJwtPayload(jwtToken: string): JwtPayload | null {
   }
 }
 
-export function sessionFromJwtPayload(payload: JwtPayload): PublicSession | null {
+function sessionFromJwtPayload(payload: JwtPayload): PublicSession | null {
   const session = internalSessionFromJwtPayload(payload);
   return session ? withCanonicalUser(session) : null;
 }
@@ -253,7 +243,7 @@ export function internalSessionFromJwtPayload(payload: JwtPayload): Session | nu
 
 export function sessionFromVerifiedReservedJwtPayload(
   payload: JwtPayload,
-  authMode: Extract<Session["authMode"], "local-first" | "anonymous">,
+  authMode: Extract<Session["authMode"], "device-account" | "anonymous">,
 ): PublicSession | null {
   const internal = internalSessionFromVerifiedReservedJwtPayload(payload, authMode);
   if (!internal) return null;
@@ -263,11 +253,12 @@ export function sessionFromVerifiedReservedJwtPayload(
 /** @internal Verified reserved-token form used by transport/auth plumbing. */
 export function internalSessionFromVerifiedReservedJwtPayload(
   payload: JwtPayload,
-  authMode: Extract<Session["authMode"], "local-first" | "anonymous">,
+  authMode: Extract<Session["authMode"], "device-account" | "anonymous">,
 ): Session | null {
   const subject = asUsableSubjectString(payload.sub);
   const issuer = asUsableSubjectString(payload.iss);
-  const expectedIssuer = authMode === "local-first" ? LOCAL_FIRST_JWT_ISSUER : ANONYMOUS_JWT_ISSUER;
+  const expectedIssuer =
+    authMode === "device-account" ? LOCAL_FIRST_JWT_ISSUER : ANONYMOUS_JWT_ISSUER;
   if (!subject || issuer !== expectedIssuer) return null;
   const publicClaims = claimsFromJwtPayload(reservedJwtPayloadWithoutProof(payload));
   if (!publicClaims) return null;

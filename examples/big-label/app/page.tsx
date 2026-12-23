@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { JazzProvider, useJazzSession, useSession } from "jazz-tools/react";
+import { JazzProvider, useJazzSession } from "jazz-tools/react";
 import {
   Banner,
   Button,
@@ -136,7 +136,17 @@ function Failure({ error, onRetry }: { error: Error; onRetry: () => void }) {
 export default function Page() {
   return (
     <JazzProvider
-      config={{ serverUrl: "/jazz" }}
+      config={{
+        serverUrl: "/jazz",
+        // Bench only (dev/app-comparisons): NEXT_PUBLIC_JAZZ_LOCAL_FIRST=background adds the
+        // local-first client after a thin start, "now" opens it at once. Unset: as shipped.
+        ...(process.env.NEXT_PUBLIC_JAZZ_LOCAL_FIRST
+          ? { client: () => import("jazz-tools/local-first") }
+          : {}),
+        ...(process.env.NEXT_PUBLIC_JAZZ_LOCAL_FIRST === "now"
+          ? { localFirst: "now" as const }
+          : {}),
+      }}
       signedOut={<SignIn />}
       loading={<Waiting message="Preparing your personal label…" />}
       error={(state) => (
@@ -152,9 +162,9 @@ export default function Page() {
 }
 
 function AccountApp() {
-  const account = useSession()?.user;
+  const { user, refresh } = useJazzSession();
+  const account = user?.accountId;
   const email = authClient.useSession().data?.user.email ?? "";
-  const { refresh } = useJazzSession();
   const [bootstrapping, setBootstrapping] = React.useState(false);
   // A failed background bootstrap is shown as a banner over the working app,
   // not the full-screen failure: the account and its local data are fine.

@@ -1,5 +1,5 @@
 import { useDb } from "jazz-tools/react";
-import { app } from "../schema.js";
+import { app } from "../jazz.generated.js";
 import type { FolderIndex } from "./folders.js";
 import { useAdvice, type Advice } from "./use-advice.js";
 
@@ -27,7 +27,7 @@ export function offerAction(answer: Advice | undefined, fallbackForUnknown: () =
 }
 
 /** Fallback hints for "unknown" advice; see the note above. */
-export function unknownAdviceFallback(
+function unknownAdviceFallback(
   index: FolderIndex,
   userId: string | undefined,
   memberships: readonly Membership[],

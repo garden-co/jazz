@@ -1,14 +1,22 @@
 [package]
 name = "jazz-model"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Jazz's data model layer: schema, queries, transactions and the public schema model."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+# Only what builds the library: tests, benches and their fixtures stay in the repo.
+include = ["src/**", "build.rs", "README.md"]
 
 [features]
 default = []
 runtime = []
 # Test helpers shared with the crates above this one.
 testing = ["runtime", "jazz-types/testing"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 
 [dependencies]
 jazz-text.workspace = true

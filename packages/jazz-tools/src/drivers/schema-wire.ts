@@ -2,10 +2,6 @@ import type { WasmSchema } from "./types.js";
 import type { ClientMigrations } from "../runtime/client-migrations.js";
 import { isRecord } from "../runtime/util.js";
 
-export function isWasmSchema(value: unknown): value is WasmSchema {
-  return isRecord(value);
-}
-
 interface RuntimeSchemaEnvelope {
   __jazzRuntimeSchema: 1;
   schema: WasmSchema;
@@ -22,10 +18,10 @@ export function normalizeRuntimeSchema(schema: unknown): WasmSchema {
   if (schema instanceof Map) {
     return Object.fromEntries(schema.entries()) as WasmSchema;
   }
-  if (!isWasmSchema(schema)) {
+  if (!isRecord(schema)) {
     throw new Error("Invalid runtime schema value.");
   }
-  return schema;
+  return schema as WasmSchema;
 }
 
 /**
@@ -58,11 +54,18 @@ function sortSchemaTables(schema: WasmSchema): WasmSchema {
  * Serialize the developer-authored schema AST for Rust compilation, with the
  * migrations the app ships if it attaches them.
  */
-export function serializeSchemaSource(schema: WasmSchema, migrations?: ClientMigrations): string {
+export function serializeSchemaSource(
+  schema: WasmSchema,
+  migrations?: ClientMigrations,
+  encryptionBindings?: string,
+  addCreatorAsMember?: boolean,
+): string {
   return JSON.stringify(
     {
       tables: sortSchemaTables(schema),
       ...(migrations ? { migrations } : {}),
+      ...(encryptionBindings === undefined ? {} : { encryptionBindings }),
+      ...(addCreatorAsMember === false ? { addCreatorAsMember } : {}),
     },
     runtimeSchemaJsonReplacer,
   );
@@ -99,5 +102,32 @@ export function getRuntimeSchemaCacheKey(
 
   const key = serializeRuntimeSchema(schema, options);
   keysByPolicyBundle.set(loadedPolicyBundle, key);
+  return key;
+}
+
+const workerAdmissionSchemaKeys = new WeakMap<WasmSchema, string>();
+
+/**
+ * The schema key a browser tab's shared-worker admission compares (the
+ * fingerprint's `schemaHash`, see `compareRuntimeAdmission`): the runtime
+ * schema without its indexes (`indexed_columns`, `composite_indexes`). Tabs
+ * of two builds that differ only in indexes store and govern rows alike, so
+ * they share the worker's store instead of one waiting for, or reloading
+ * away from, the other: the worker first admits the joining build's schema
+ * beside its own, which builds that build's indexes (see
+ * `admitSiblingBuild`), and falls back to ordering the builds if the store
+ * refuses it.
+ */
+export function getWorkerAdmissionSchemaKey(schema: WasmSchema): string {
+  const cached = workerAdmissionSchemaKeys.get(schema);
+  if (cached !== undefined) return cached;
+  const withoutIndexes = Object.fromEntries(
+    Object.entries(schema).map(([name, table]) => {
+      const { indexed_columns: _single, composite_indexes: _composite, ...rest } = table;
+      return [name, rest];
+    }),
+  ) as WasmSchema;
+  const key = serializeRuntimeSchema(withoutIndexes);
+  workerAdmissionSchemaKeys.set(schema, key);
   return key;
 }

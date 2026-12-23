@@ -1,9 +1,14 @@
-import { createAccountManager } from "../../src/accounts/create-account-manager.js";
+import { createTestAccountManager } from "../../src/runtime/testing/account-fixtures.js";
 import type { AccountStore } from "../../src/accounts/persistence.js";
 import type { AccountHandle } from "../../src/accounts/state.js";
 import { resolveSchemaSource, type SchemaSourceInput } from "../../src/schema-source.js";
-import { shippedMigrations } from "../../src/runtime/client-migrations.js";
-import type { CompiledPermissionsMap } from "../../src/schema-permissions.js";
+import { boundApp, type BoundApp } from "../../src/typed-app.js";
+import type { TestPermissionsFile } from "../../src/testing/test-app.js";
+import {
+  publishLoadedDeployment,
+  type DeployOptions,
+  type DeployResult,
+} from "../../src/dev/catalogue.js";
 import {
   jazzServerBrowserCommands,
   jazzServerTransportControlBrowserCommands,
@@ -26,8 +31,28 @@ export function jazzCore(server: JazzServerInfo): JazzServerInfo {
   };
 }
 
-export function getJazzServerInfo(appId?: string): Promise<JazzServerInfo> {
-  return jazzServerBrowserCommands().jazzServerInfo(appId);
+export function getJazzServerInfo(
+  appId?: string,
+  options?: { onDisk?: boolean },
+): Promise<JazzServerInfo> {
+  return options
+    ? jazzServerBrowserCommands().jazzServerInfo(appId, options)
+    : jazzServerBrowserCommands().jazzServerInfo(appId);
+}
+
+/**
+ * Whether the store of the core behind `server` holds each of `needles`: its
+ * files, read as an attacker with the server's disk would. The core must have
+ * started on disk (`getJazzServerInfo(appId, { onDisk: true })`).
+ */
+export function jazzServerStoreHolds(
+  server: JazzServerInfo,
+  needles: string[],
+): Promise<boolean[]> {
+  const holds = jazzServerBrowserCommands().jazzServerStoreHolds;
+  if (!holds)
+    throw new Error("This browser test config does not register the jazzServerStoreHolds command");
+  return holds(jazzCore(server).serverUrl, needles);
 }
 
 /**
@@ -39,19 +64,37 @@ export function getJazzServerInfo(appId?: string): Promise<JazzServerInfo> {
  */
 export async function startJazzApp(
   core: JazzServerInfo,
-  app: { schema: SchemaSourceInput; permissions: CompiledPermissionsMap },
+  app: { schema: SchemaSourceInput; permissions: TestPermissionsFile },
 ): Promise<JazzServerInfo> {
   const coreUrl = jazzCore(core).serverUrl;
-  const schema = resolveSchemaSource(app.schema);
   const serverUrl = await jazzServerBrowserCommands().jazzAppFront(coreUrl, {
-    schema,
-    // The command serializes the schema without the migrations the app
-    // ships; the backend must publish them, as the app's createJazz does.
-    migrations: shippedMigrations(schema),
+    bound: boundOf(app.schema),
     permissions: app.permissions,
     pageOrigin: location.origin,
   });
   return { ...core, serverUrl, coreUrl };
+}
+
+/**
+ * Publish `app` with `permissions` (its `jazz.permissions.json`, as an
+ * object) to the core in `options`, as `deploy` from `src/dev/catalogue.ts`
+ * does in Node. Jazz's Rust loader builds the deployment in Node (the
+ * `jazzTestDeployment` command); the browser publishes it.
+ */
+export async function deploy(options: DeployOptions): Promise<DeployResult> {
+  const { app, permissions, ...server } = options;
+  const build = jazzServerBrowserCommands().jazzTestDeployment;
+  if (!build) throw new Error("Browser test project is missing the jazzTestDeployment command.");
+  return publishLoadedDeployment(
+    server,
+    await build(boundOf(app), permissions as TestPermissionsFile),
+  );
+}
+
+function boundOf(app: SchemaSourceInput): BoundApp {
+  const bound = boundApp(resolveSchemaSource(app));
+  if (!bound) throw new Error("expected an app from a committed jazz.generated.ts");
+  return bound;
 }
 
 /**
@@ -147,10 +190,10 @@ export function jazzAppUser(
   userId: string,
   claims?: Record<string, unknown>,
 ): Promise<{ appId: string; serverUrl: string; account: AccountHandle }> {
-  return signInWithJazzApp(createAccountManager, app, userId, claims);
+  return signInWithJazzApp(createTestAccountManager, app, userId, claims);
 }
 
-/** An account manager factory: this package's or an example's own `createAccountManager`. */
+/** An account manager factory: this package's or an example's own `createTestAccountManager`. */
 export type AccountManagerFactory<Account> = (config: {
   appId: string;
   serverUrl: string;
@@ -159,10 +202,10 @@ export type AccountManagerFactory<Account> = (config: {
 }) => Promise<{ loginWithBackend(): Promise<Account> }>;
 
 /**
- * {@link jazzAppUser} with the caller's own `createAccountManager`, so an
+ * {@link jazzAppUser} with the caller's own `createTestAccountManager`, so an
  * example's account handles come from (and stay in) its own copy of Jazz.
  */
-export async function signInWithJazzApp<Account>(
+async function signInWithJazzApp<Account>(
   createManager: AccountManagerFactory<Account>,
   app: JazzServerInfo,
   userId: string,
@@ -184,7 +227,7 @@ export async function signInWithJazzApp<Account>(
 export async function loginAtJazzAppUser<Account = AccountHandle>(
   appId: string,
   userUrl: string,
-  createManager: AccountManagerFactory<Account> = createAccountManager as never,
+  createManager: AccountManagerFactory<Account> = createTestAccountManager as never,
 ): Promise<Account> {
   const accounts = await createManager({
     appId,

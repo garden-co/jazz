@@ -1,4 +1,5 @@
 {
+  "contentMappers": [{ "package": "@vue/content-mapper", "extensions": [".vue"] }],
   "compilerOptions": {
     "target": "ES2020",
     "module": "ESNext",
@@ -11,5 +12,5 @@
     "resolveJsonModule": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "schema.ts", "permissions.ts", "session-app.ts"]
+  "include": ["src", "jazz.generated.ts", "session-app"]
 }

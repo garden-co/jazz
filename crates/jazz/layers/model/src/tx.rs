@@ -4,13 +4,14 @@
 //! outcomes; the code that validates, stores, and syncs them lives in `jazz-db`
 //! (`jazz::db`). Merge and currency rules are grounded in `jazz/README.md`.
 
-use crate::ids::{AuthorSubject, NodeUuid, PhysicalTableId, RowAuthor, RowUuid, SchemaVersionId};
+use crate::ids::{AuthorSubject, NodeUuid, PhysicalTableId, RowUuid, SchemaVersionId};
 use crate::model::branch::{BranchKey, SnapshotRef};
 use crate::query::{BindingId, Query, ShapeId};
-use crate::schema::TableSchema;
 use crate::time::{GlobalTime, TxTime};
-use jazz_types::records::{OwnedRecord, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use jazz_types::records::Value;
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 /// Immutable transaction payload before upstream fate state are learned.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -48,41 +49,41 @@ pub struct Transaction {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ContributionMergeProvenance {
     /// Exact source branch coordinate read by the calculator.
-    pub source: BranchKey,
+    source: BranchKey,
     /// Exact target branch coordinate written by the calculator.
-    pub target: BranchKey,
+    target: BranchKey,
     /// Field-grained substitutions emitted by this transaction.
-    pub substitutions: Vec<ContributionSubstitution>,
+    substitutions: Vec<ContributionSubstitution>,
     /// Non-causal authorization evidence for a first head overlay copied from
     /// an inherited branch-view row.  It deliberately shares the existing
     /// non-causal transaction-provenance carrier with calculated merge
     /// substitutions: neither form is a history edge, merge dependency, read
     /// set, or CAS condition.
-    pub branch_view_copies: Vec<BranchViewCopyEvidence>,
+    branch_view_copies: Vec<BranchViewCopyEvidence>,
     /// Mandatory, canonical operation classification for every non-root
     /// branch write in this transaction. This is authorization metadata, not
     /// a history edge or a caller-trusted hint: admission matches it to the
     /// exact authored version and independently proves the declared case.
     #[serde(default)]
-    pub branch_write_intents: Vec<BranchWriteIntent>,
+    branch_write_intents: Vec<BranchWriteIntent>,
 }
 
 /// Version-one operation intent for one branch-local row version.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct BranchWriteIntent {
     /// Explicit durable layout version for this intent.
-    pub version: u8,
+    version: u8,
     /// Stable physical table identity, paired with the schema that authored
     /// the version so renamed logical tables remain resolvable.
-    pub physical_table_id: PhysicalTableId,
+    physical_table_id: PhysicalTableId,
     /// Schema version that supplied the logical coordinate.
-    pub authored_schema: SchemaVersionId,
+    authored_schema: SchemaVersionId,
     /// Row coordinate within the physical table and head.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Canonical exact target head coordinate.
-    pub head: BranchKey,
+    head: BranchKey,
     /// Authority-verifiable operation classification.
-    pub operation: BranchWriteOperation,
+    operation: BranchWriteOperation,
 }
 
 /// The authority-verifiable meaning of a branch-local write.
@@ -106,17 +107,17 @@ pub enum BranchWriteOperation {
 pub struct BranchViewCopyEvidence {
     /// Explicit durable schema for this evidence; never infer a serializer
     /// layout or unversioned variant from the enclosing transaction.
-    pub version: u8,
+    version: u8,
     /// Newly materialized target branch coordinate.
-    pub head: BranchKey,
+    head: BranchKey,
     /// Live or frozen branch-view base from which the source was selected.
-    pub base: BranchViewCopyBase,
+    base: BranchViewCopyBase,
     /// Logical table containing the inherited source row.
-    pub table: String,
+    table: String,
     /// Logical row identity copied into the head.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Exact admitted source content-version identity.
-    pub source_version: TxId,
+    source_version: TxId,
 }
 
 /// Canonical branch coordinates of the inherited source, with the only two
@@ -134,9 +135,10 @@ pub enum BranchViewCopyBase {
     },
 }
 
+#[cfg(test)]
 impl ContributionMergeProvenance {
     /// Canonicalize and validate locally calculated provenance.
-    pub fn canonical(
+    fn canonical(
         source: BranchKey,
         target: BranchKey,
         mut substitutions: Vec<ContributionSubstitution>,
@@ -164,26 +166,8 @@ impl ContributionMergeProvenance {
         })
     }
 
-    /// Construct the non-causal provenance carried by an inherited
-    /// branch-view update or existing-target upsert.
-    pub fn branch_view_copy(evidence: BranchViewCopyEvidence) -> Self {
-        Self {
-            // Calculated contribution merges use these coordinates as part of
-            // their substitution algebra. A branch-view copy is only
-            // authorization evidence, and its per-write coordinates live in
-            // `branch_view_copies`; do not accidentally make a multi-table
-            // branch-view transaction pretend it has one shared source or
-            // target branch.
-            source: BranchKey::default(),
-            target: BranchKey::default(),
-            substitutions: Vec::new(),
-            branch_view_copies: vec![evidence],
-            branch_write_intents: Vec::new(),
-        }
-    }
-
     /// Reject non-canonical or incomplete provenance received from a helper.
-    pub fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), &'static str> {
         // These keys are later encoded into durable records. Validate
         // every ordinary contribution coordinate before any caller can reach
         // the infallible `canonical_bytes` encoder through a transaction that
@@ -292,9 +276,9 @@ impl ContributionMergeProvenance {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
 pub struct ContributionSubstitution {
     /// Field or register emitted by the target transaction.
-    pub target: ContributionCoordinate,
+    target: ContributionCoordinate,
     /// Canonically sorted source dots represented by the target field.
-    pub sources: Vec<ContributionDot>,
+    sources: Vec<ContributionDot>,
 }
 
 /// Stable field-grained coordinate within one branch-keyed row branch-local row.
@@ -303,15 +287,15 @@ pub struct ContributionSubstitution {
 )]
 pub struct ContributionCoordinate {
     /// Exact branch key containing the field.
-    pub branch_key: BranchKey,
+    branch_key: BranchKey,
     /// Logical table name.
-    pub table: String,
+    table: String,
     /// Global object identity.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Independent content or deletion layer.
-    pub layer: MergeAspect,
+    layer: MergeAspect,
     /// Column, operation, or register identity.
-    pub component: ContributionComponent,
+    component: ContributionComponent,
 }
 
 /// Field or strategy-operation identity within one row layer.
@@ -338,97 +322,9 @@ pub enum ContributionComponent {
 )]
 pub struct ContributionDot {
     /// Transaction that introduced the native contribution.
-    pub tx_id: TxId,
+    tx_id: TxId,
     /// Exact branch-keyed field or register introduced by the transaction.
-    pub coordinate: ContributionCoordinate,
-}
-
-/// Index of non-causal substitutions used to compare contribution histories.
-///
-/// The index deliberately contains no branch lifecycle or merge cursor. It is
-/// reconstructed from ordinary visible transaction metadata for each local
-/// calculation.
-#[derive(Clone, Debug, Default)]
-pub struct ContributionSubstitutionIndex {
-    substitutions: BTreeMap<ContributionDot, Vec<ContributionDot>>,
-}
-
-impl ContributionSubstitutionIndex {
-    /// Add the substitutions introduced by one calculated merge transaction.
-    pub fn observe(
-        &mut self,
-        tx_id: TxId,
-        provenance: &ContributionMergeProvenance,
-    ) -> Result<(), &'static str> {
-        for substitution in &provenance.substitutions {
-            let target = ContributionDot {
-                tx_id,
-                coordinate: substitution.target.clone(),
-            };
-            if self
-                .substitutions
-                .insert(target, substitution.sources.clone())
-                .is_some()
-            {
-                return Err("contribution substitution target observed twice");
-            }
-        }
-        Ok(())
-    }
-
-    /// Recursively replace derived dots with their native contribution roots.
-    pub fn expand(
-        &self,
-        dots: impl IntoIterator<Item = ContributionDot>,
-    ) -> Result<BTreeSet<ContributionDot>, &'static str> {
-        fn visit(
-            index: &ContributionSubstitutionIndex,
-            dot: ContributionDot,
-            visiting: &mut BTreeSet<ContributionDot>,
-            expanded: &mut BTreeSet<ContributionDot>,
-        ) -> Result<(), &'static str> {
-            let Some(sources) = index.substitutions.get(&dot) else {
-                expanded.insert(dot);
-                return Ok(());
-            };
-            if !visiting.insert(dot.clone()) {
-                return Err("contribution substitution cycle");
-            }
-            for source in sources {
-                visit(index, source.clone(), visiting, expanded)?;
-            }
-            visiting.remove(&dot);
-            Ok(())
-        }
-
-        let mut expanded = BTreeSet::new();
-        for dot in dots {
-            visit(self, dot, &mut BTreeSet::new(), &mut expanded)?;
-        }
-        Ok(expanded)
-    }
-
-    /// Return source roots not already represented by target history.
-    pub fn novel(
-        &self,
-        source: impl IntoIterator<Item = ContributionDot>,
-        target: impl IntoIterator<Item = ContributionDot>,
-    ) -> Result<BTreeSet<ContributionDot>, &'static str> {
-        let source = self.expand(source)?;
-        let target = self.expand(target)?;
-        Ok(source.difference(&target).cloned().collect())
-    }
-}
-
-/// Deletion register event carried by a row version.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
-)]
-pub enum DeletionEvent {
-    /// Row was deleted.
-    Deleted,
-    /// Row was restored.
-    Restored,
+    coordinate: ContributionCoordinate,
 }
 
 /// Transaction identity: HLC time plus creating node tie-breaker.
@@ -452,11 +348,6 @@ impl TxId {
     /// Construct a transaction id.
     pub fn new(time: TxTime, node: NodeUuid) -> Self {
         Self { time, node }
-    }
-
-    /// Return the time's physical milliseconds component.
-    pub fn physical_ms(self) -> u64 {
-        self.time.physical_ms()
     }
 }
 
@@ -504,10 +395,11 @@ pub enum RejectionReason {
     MalformedCommit(String),
 }
 
+#[cfg(test)]
 impl RejectionReason {
     /// Physical payload type shared by transaction audit and retry records.
     #[doc(hidden)]
-    pub fn storage_value_type() -> jazz_types::records::ValueType {
+    fn storage_value_type() -> jazz_types::records::ValueType {
         use jazz_types::records::{EnumCase, EnumSchema, RecordDescriptor, ValueType};
         ValueType::Enum(Box::new(
             EnumSchema::new(
@@ -533,7 +425,7 @@ impl RejectionReason {
 
     /// Encode only the payload belonging to this rejection kind.
     #[doc(hidden)]
-    pub fn to_storage_value(&self) -> Result<Value, jazz_types::records::Error> {
+    fn to_storage_value(&self) -> Result<Value, jazz_types::records::Error> {
         use jazz_types::records::{EnumValue, ValueType};
         let (tag, fields) = match self {
             Self::ClientClockTooFarAhead => (0, vec![]),
@@ -561,7 +453,7 @@ impl RejectionReason {
 
     /// Decode the exact case payload; missing or unrelated fields are invalid.
     #[doc(hidden)]
-    pub fn from_storage_value(value: Value) -> Result<Self, jazz_types::records::Error> {
+    fn from_storage_value(value: Value) -> Result<Self, jazz_types::records::Error> {
         use jazz_types::records::{Error, ValueType};
         let Value::Enum(value) = value else {
             return Err(Error::NonCanonicalRecord);
@@ -612,368 +504,37 @@ pub enum MergeAspect {
     Deletion,
 }
 
-/// Durable transaction audit record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransactionRecord {
-    /// Transaction id.
-    pub tx_id: TxId,
-    /// Author that made the transaction.
-    pub made_by: AuthorSubject,
-    /// Transaction kind.
-    pub kind: TxKind,
-    /// Number of row-version records in the original commit unit.
-    pub n_total_writes: u32,
-    /// Latest known fate.
-    pub fate: Fate,
-    /// Assigned global timestamp, when accepted globally.
-    pub global_time: Option<GlobalTime>,
-    /// Highest observed durability tier.
-    pub durability: DurabilityTier,
-    /// Optional application metadata attached at commit time.
-    pub user_metadata_json: Option<String>,
-    /// Non-causal field-grained provenance for a calculated branch-view merge.
-    pub contribution_merge: Option<ContributionMergeProvenance>,
-}
-
-/// Stored edit-history entry for a row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HistoryEntry {
-    table: String,
-    version: OwnedRecord,
-    transaction: TransactionRecord,
-    is_locally_current: bool,
-    is_globally_current: bool,
-}
-
-impl HistoryEntry {
-    /// Construct a history entry from encoded storage rows and transaction state.
-    pub fn new(
-        table: impl Into<String>,
-        version: OwnedRecord,
-        transaction: TransactionRecord,
-        is_locally_current: bool,
-        is_globally_current: bool,
-    ) -> Self {
-        Self {
-            table: table.into(),
-            version,
-            transaction,
-            is_locally_current,
-            is_globally_current,
-        }
-    }
-
-    /// Logical table name.
-    pub fn table(&self) -> &str {
-        &self.table
-    }
-
-    /// Transaction id that wrote this version.
-    pub fn tx_id(&self) -> TxId {
-        self.transaction.tx_id
-    }
-
-    /// Author that made the transaction.
-    pub fn made_by(&self) -> AuthorSubject {
-        self.transaction.made_by
-    }
-
-    /// Transaction HLC timestamp.
-    pub fn made_at(&self) -> TxTime {
-        self.transaction.tx_id.time
-    }
-
-    /// Transaction kind.
-    pub fn kind(&self) -> TxKind {
-        self.transaction.kind
-    }
-
-    /// Latest known fate.
-    pub fn fate(&self) -> Fate {
-        self.transaction.fate.clone()
-    }
-
-    /// Assigned global timestamp, when accepted globally.
-    pub fn global_time(&self) -> Option<GlobalTime> {
-        self.transaction.global_time
-    }
-
-    /// Highest observed durability tier.
-    pub fn durability(&self) -> DurabilityTier {
-        self.transaction.durability
-    }
-
-    /// Cell value by application-schema column position.
-    pub fn cell_at(&self, column_position: usize) -> Option<Value> {
-        // User cells follow the row image's `_deletion` cell.
-        let descriptor = self.version.descriptor();
-        let user_cells = descriptor
-            .field_index("_deletion")
-            .or_else(|| descriptor.field_index("updated_at"))
-            .map_or(HistoryRowRecord::USER_CELLS, |idx| idx + 1);
-        self.version
-            .borrowed()
-            .get_idx(user_cells + column_position)
-            .expect("valid history cell")
-            .nullable_value()
-            .expect("valid nullable history cell")
-    }
-
-    /// Cell value by application column name using the table schema to resolve position.
-    pub fn cell(&self, table: &TableSchema, column: &str) -> Option<Value> {
-        table
-            .columns
-            .iter()
-            .position(|candidate| candidate.name == column)
-            .and_then(|idx| self.cell_at(idx))
-    }
-
-    /// Deletion-register event, if this is a deletion layer version.
-    pub fn deletion(&self) -> Option<DeletionEvent> {
-        let field = self.version.descriptor().field_index("_deletion")?;
-        deletion_from_value(
-            self.version
-                .borrowed()
-                .get_idx(field)
-                .expect("valid history deletion"),
-        )
-        .expect("valid history deletion")
-    }
-
-    /// Storage/history layer for this version.
-    pub fn layer(&self) -> MergeAspect {
-        if self.deletion().is_some() {
-            MergeAspect::Deletion
-        } else {
-            MergeAspect::Content
-        }
-    }
-
-    /// Whether this version is locally current on this node.
-    pub fn is_locally_current(&self) -> bool {
-        self.is_locally_current
-    }
-
-    /// Whether this version is globally current on this node.
-    pub fn is_globally_current(&self) -> bool {
-        self.is_globally_current
-    }
-}
-
-/// Durable rejected transaction payload retained on its originating node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RejectedTransaction {
-    tx_id: TxId,
-    record: OwnedRecord,
-    versions: Vec<RejectedVersion>,
-}
-
-impl RejectedTransaction {
-    /// Construct a rejected transaction wrapper from an encoded storage row.
-    pub fn new(tx_id: TxId, record: OwnedRecord, versions: Vec<RejectedVersion>) -> Self {
-        Self {
-            tx_id,
-            record,
-            versions,
-        }
-    }
-
-    /// Transaction id.
-    pub fn tx_id(&self) -> TxId {
-        self.tx_id
-    }
-
-    /// Transaction kind.
-    pub fn kind(&self) -> TxKind {
-        tx_kind_from_discriminant(
-            self.record
-                .borrowed()
-                .get_enum(RejectedTransactionRowRecord::FIELD_KIND_IDX)
-                .expect("valid rejected kind"),
-        )
-        .expect("valid rejected kind")
-    }
-
-    /// Author that made the transaction.
-    pub fn made_by(&self) -> AuthorSubject {
-        RowAuthor::from_record(
-            self.record
-                .borrowed()
-                .get_record(RejectedTransactionRowRecord::FIELD_MADE_BY_IDX)
-                .expect("valid rejected author"),
-        )
-        .expect("canonical rejected row author")
-        .as_author_subject()
-    }
-
-    /// Transaction HLC timestamp.
-    pub fn made_at(&self) -> TxTime {
-        self.tx_id.time
-    }
-
-    /// Structured rejection reason.
-    pub fn reason(&self) -> RejectionReason {
-        rejection_reason_from_rejected_record(self.record.borrowed())
-            .expect("valid rejected reason")
-    }
-
-    /// Root rejected transaction when this is a cascade rejection.
-    pub fn cascade_root(&self) -> Option<TxId> {
-        match self.reason() {
-            RejectionReason::Cascade { root } => Some(root),
-            _ => None,
-        }
-    }
-
-    /// Optional application metadata attached at commit time.
-    pub fn user_metadata_json(&self) -> Option<&str> {
-        self.record
-            .borrowed()
-            .get_nullable_string(RejectedTransactionRowRecord::FIELD_USER_METADATA_IDX)
-            .expect("valid rejected metadata")
-    }
-
-    /// Rejected version payloads for application-level retry derivation.
-    pub fn versions(&self) -> &[RejectedVersion] {
-        &self.versions
-    }
-}
-
-/// Durable rejected version payload retained on its originating node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RejectedVersion {
-    table: String,
-    record: OwnedRecord,
-}
-
-impl RejectedVersion {
-    /// Construct a rejected version wrapper from an encoded storage row.
-    pub fn new(table: impl Into<String>, record: OwnedRecord) -> Self {
-        Self {
-            table: table.into(),
-            record,
-        }
-    }
-
-    /// Logical table name.
-    pub fn table(&self) -> String {
-        self.table.clone()
-    }
-
-    /// Row written by the rejected version.
-    pub fn row_uuid(&self) -> RowUuid {
-        RowUuid(
-            self.record
-                .borrowed()
-                .get_uuid(RejectedVersionRowRecord::FIELD_ROW_UUID_IDX)
-                .expect("valid rejected row uuid"),
-        )
-    }
-
-    /// Cell value by application-schema column position.
-    pub fn cell_at(&self, column_position: usize) -> Option<Value> {
-        self.record
-            .borrowed()
-            .get_idx(RejectedVersionRowRecord::USER_CELLS + column_position)
-            .expect("valid rejected user cell")
-            .nullable_value()
-            .expect("valid nullable rejected user cell")
-    }
-
-    /// Cell value by application column name using the table schema to resolve position.
-    pub fn cell(&self, table: &TableSchema, column: &str) -> Option<Value> {
-        table
-            .columns
-            .iter()
-            .position(|candidate| candidate.name == column)
-            .and_then(|idx| self.cell_at(idx))
-    }
-
-    /// Deletion-register event, if any.
-    pub fn deletion(&self) -> Option<DeletionEvent> {
-        deletion_from_value(
-            self.record
-                .borrowed()
-                .get_idx(RejectedVersionRowRecord::FIELD__DELETION_IDX)
-                .expect("valid rejected deletion"),
-        )
-        .expect("valid rejected deletion")
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn test_cells(&self, table: &TableSchema) -> BTreeMap<String, Value> {
-        table
-            .columns
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, column)| self.cell_at(idx).map(|value| (column.name.clone(), value)))
-            .collect()
-    }
-}
-
-trait NullableValue {
-    fn nullable_value(self) -> Result<Option<Value>, &'static str>;
-}
-
-impl NullableValue for Value {
-    fn nullable_value(self) -> Result<Option<Value>, &'static str> {
-        match self {
-            Value::Nullable(None) => Ok(None),
-            Value::Nullable(Some(value)) => Ok(Some(*value)),
-            _ => Err("nullable value expected"),
-        }
-    }
-}
-
 /// Compact dotted view description captured by the node that created it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct Snapshot {
     /// Node that opened the transaction.
-    pub owner: NodeUuid,
+    pub(crate) owner: NodeUuid,
     /// Contiguous global base visible at open time.
-    pub global_base: GlobalTime,
+    pub(crate) global_base: GlobalTime,
     /// Local base visible at open time.
-    pub local_base: TxTime,
+    pub(crate) local_base: TxTime,
     /// Additional visible transaction dots.
-    pub dots: Vec<TxId>,
-}
-
-impl Snapshot {
-    /// Create a serializable base snapshot.
-    pub fn serializable_base(
-        owner: NodeUuid,
-        global_base: GlobalTime,
-        local_base: TxTime,
-        dots: Vec<TxId>,
-    ) -> Result<Self, &'static str> {
-        Ok(Self {
-            owner,
-            global_base,
-            local_base,
-            dots,
-        })
-    }
+    pub(crate) dots: Vec<TxId>,
 }
 
 /// Point read captured by an open serializable transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct RowRead {
     /// Table read.
-    pub table: String,
+    table: String,
     /// Row read.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
     /// Version observed by the read.
-    pub version: TxId,
+    version: TxId,
 }
 
 /// Absent-row read captured by an open serializable transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct AbsentRead {
     /// Table read.
-    pub table: String,
+    table: String,
     /// Row proven absent.
-    pub row_uuid: RowUuid,
+    row_uuid: RowUuid,
 }
 
 /// Predicate read captured by an open serializable transaction.
@@ -1006,49 +567,7 @@ pub struct PredicateRead {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct AggregateReadResult(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
-jazz_types::define_record! {
-    struct HistoryRowRecord {
-        0 => row_uuid: RowUuid,
-        1 => tx_time: u64,
-        2 => tx_node_id: u64,
-        3 => schema_version: u64,
-        4 => created_by: RowAuthor,
-        5 => created_at: u64,
-        6 => updated_by: RowAuthor,
-        7 => updated_at: u64,
-        .. user_cells,
-    }
-}
-
-jazz_types::define_record! {
-    struct RejectedTransactionRowRecord {
-        0 => time: u64,
-        1 => node_id: u64,
-        2 => kind: TxKind,
-        3 => made_by: RowAuthor,
-        4 => rejection_reason: jazz_types::records::EnumValue,
-        5 => user_metadata: Option<String>,
-    }
-}
-
-jazz_types::define_record! {
-    struct RejectedVersionRowRecord {
-        0 => tx_time: u64,
-        1 => tx_node_id: u64,
-        2 => row_uuid: RowUuid,
-        3 => _deletion: Option<Value>,
-        .. user_cells,
-    }
-}
-
-fn tx_kind_from_discriminant(value: u8) -> Result<TxKind, &'static str> {
-    match value {
-        0 => Ok(TxKind::Mergeable),
-        1 => Ok(TxKind::Serializable),
-        _ => Err("unknown tx kind"),
-    }
-}
-
+#[cfg(test)]
 fn tx_id_from_value(value: Value) -> Result<TxId, &'static str> {
     match value {
         Value::Tuple(values) if values.len() == 2 => {
@@ -1063,29 +582,6 @@ fn tx_id_from_value(value: Value) -> Result<TxId, &'static str> {
         }
         _ => Err("tx id tuple"),
     }
-}
-
-fn deletion_from_value(value: Value) -> Result<Option<DeletionEvent>, &'static str> {
-    match value {
-        Value::Nullable(None) => Ok(None),
-        Value::Nullable(Some(value)) => deletion_from_value(*value),
-        Value::EnumTag(0) => Ok(Some(DeletionEvent::Deleted)),
-        Value::EnumTag(1) => Ok(Some(DeletionEvent::Restored)),
-        Value::U8(0) => Ok(Some(DeletionEvent::Deleted)),
-        Value::U8(1) => Ok(Some(DeletionEvent::Restored)),
-        _ => Err("deletion"),
-    }
-}
-
-fn rejection_reason_from_rejected_record(
-    record: jazz_types::records::BorrowedRecord<'_>,
-) -> Result<RejectionReason, &'static str> {
-    RejectionReason::from_storage_value(
-        record
-            .get_idx(RejectedTransactionRowRecord::FIELD_REJECTION_REASON_IDX)
-            .map_err(|_| "reason")?,
-    )
-    .map_err(|_| "reason")
 }
 
 #[cfg(test)]
@@ -1166,18 +662,6 @@ mod contribution_tests {
             layer: MergeAspect::Content,
             component: ContributionComponent::Column(format!("{branch}:title")),
         }
-    }
-
-    fn provenance(target: &str, source: ContributionDot) -> ContributionMergeProvenance {
-        ContributionMergeProvenance::canonical(
-            BranchKey::default(),
-            BranchKey::default(),
-            vec![ContributionSubstitution {
-                target: coordinate(target),
-                sources: vec![source],
-            }],
-        )
-        .unwrap()
     }
 
     fn branch_intent(row: u8) -> BranchWriteIntent {
@@ -1317,64 +801,6 @@ mod contribution_tests {
         }];
         assert!(malformed_substitution.validate().is_err());
     }
-
-    #[test]
-    fn contribution_dot_closure_prevents_a_b_c_a_echo() {
-        let root = ContributionDot {
-            tx_id: tx(1),
-            coordinate: coordinate("a"),
-        };
-        let b_tx = tx(2);
-        let c_tx = tx(3);
-        let mut index = ContributionSubstitutionIndex::default();
-        index.observe(b_tx, &provenance("b", root.clone())).unwrap();
-        index
-            .observe(
-                c_tx,
-                &provenance(
-                    "c",
-                    ContributionDot {
-                        tx_id: b_tx,
-                        coordinate: coordinate("b"),
-                    },
-                ),
-            )
-            .unwrap();
-
-        let novel = index
-            .novel(
-                [ContributionDot {
-                    tx_id: c_tx,
-                    coordinate: coordinate("c"),
-                }],
-                [root],
-            )
-            .unwrap();
-        assert!(novel.is_empty());
-    }
-
-    #[test]
-    fn contribution_dot_closure_rejects_cycles() {
-        let first = ContributionDot {
-            tx_id: tx(1),
-            coordinate: coordinate("a"),
-        };
-        let second = ContributionDot {
-            tx_id: tx(2),
-            coordinate: coordinate("b"),
-        };
-        let mut index = ContributionSubstitutionIndex::default();
-        index
-            .observe(tx(1), &provenance("a", second.clone()))
-            .unwrap();
-        index
-            .observe(tx(2), &provenance("b", first.clone()))
-            .unwrap();
-        assert_eq!(
-            index.expand([first]),
-            Err("contribution substitution cycle")
-        );
-    }
 }
 
 // Durable record-field encodings for these types. They live beside the types
@@ -1391,10 +817,6 @@ jazz_types::impl_record_field_enum!(DurabilityTier {
     DurabilityTier::Global = 2,
 });
 
-jazz_types::impl_record_field_enum!(DeletionEvent {
-    DeletionEvent::Deleted = 0,
-    DeletionEvent::Restored = 1,
-});
 jazz_types::impl_record_field_enum!(MergeAspect {
     MergeAspect::Content = 0,
     MergeAspect::Deletion = 1,

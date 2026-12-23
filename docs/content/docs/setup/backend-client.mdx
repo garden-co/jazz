@@ -1,6 +1,7 @@
 ---
 title: Backend Client
 description: "Learn how to connect other trusted machines to Jazz through your main backend, for machine-to-machine access."
+languageTabs: backend
 ---
 
 Your [main backend](/docs/how-jazz-works#how-a-backend-talks-to-jazz) is the one that runs `createJazz`: browsers and apps sync
@@ -18,6 +19,16 @@ A backend client is one of two kinds:
 - **Scoped.** It acts as one user, with that user's permissions, exactly as if `authenticate` had
   named the user. Use it for an agent or service that should only touch one account's data.
 
+In TypeScript, `await jazz.createClient()` opens a trusted client in the main backend.
+It reuses the app and permissions from `createJazz` and defaults to an in-memory driver.
+A remote client opens with `createJazzClient({ app, permissions, serverUrl, driver, credential })`.
+Both return a `BackendClientSession`.
+
+Reuse one client per process on a long-lived server. `await jazz.close()` closes all clients
+opened with `jazz.createClient()`. You can still close a client earlier. Close remote clients
+opened with `createJazzClient()` yourself. On Cloudflare Workers, open a client
+in the request that needs it and call `await client.close()` before returning.
+
 ## Trust the machine in your main backend
 
 Most platforms give their workloads an OIDC token: GitHub Actions, Vercel, Google Cloud, Azure and
@@ -25,14 +36,14 @@ Kubernetes all do. List each machine you trust in `backendClients`, naming it by
 audience and the claims only that machine has:
 
 ```ts title="jazz.server.ts"
-import { createJazz, sqlite, trustWorkload } from "jazz-tools/backend";
-import { app } from "./schema";
-import permissions from "./permissions";
+import { createJazz, files, sqlite, trustWorkload } from "jazz-tools/backend";
+import { app } from "./jazz.generated";
+import permissions from "./jazz.permissions.json" with { type: "json" };
 
 export const jazz = createJazz({
   app,
   permissions,
-  store: sqlite({ path: "./data/jazz" }),
+  store: sqlite({ path: "./data/jazz", blobs: files() }),
   authenticate: async (request) => /* your users' sessions */ null,
   backendClients: [
     // The nightly import job in this repo's production environment: a trusted machine.
@@ -62,38 +73,122 @@ export const jazz = createJazz({
 
 A token from a listed issuer that fails any check is refused. It never reaches `authenticate`.
 
+<Callout type="warn" title="Keep workload and user tokens apart">
+  Your users' bearer tokens must not come from an issuer listed in `backendClients`: such a token is
+  checked only as a workload's, and if it doesn't match it's refused and never reaches
+  `authenticate`, so the user just appears signed out (`{ "user": null }`), with no error. Cookie
+  sessions aren't affected. Give each workload claims no user token can carry, or a user token that
+  matches would be admitted as that workload.
+</Callout>
+
 ## Connect from the machine
 
 On the machine, open a Jazz session against your main backend and pass a function that returns a
 fresh token. Jazz calls it for every request and socket, so short-lived tokens just work:
 
-```ts title="import-job.ts"
-import { createJazzClient } from "jazz-tools/backend";
-import { app } from "./schema";
-import permissions from "./permissions";
+<Tabs groupId="jazz-environment" items={["TypeScript", "Rust", "Go"]} persist updateAnchor>
+  <Tab value="TypeScript">
+    ```ts title="import-job.ts"
+    import { createJazzClient } from "jazz-tools/backend";
+    import { app } from "./jazz.generated";
+    import permissions from "./jazz.permissions.json" with { type: "json" };
 
-const session = await createJazzClient({
-  app,
-  permissions,
-  serverUrl: "https://my-app.com/jazz",
-  driver: { type: "memory" },
-  credential: githubOidcToken,
-});
+    const session = await createJazzClient({
+      app,
+      permissions,
+      serverUrl: "https://my-app.com/jazz",
+      driver: { type: "memory" },
+      credential: githubOidcToken,
+    });
 
-await session.db.insert(app.imports, { source: "nightly" }).wait({ tier: "global" });
-await session.close(); // uploads queued writes first, for up to 10 seconds
+    await session.db.insert(app.imports, { source: "nightly" }).wait({ tier: "global" });
+    await session.close(); // uploads queued writes first, for up to 10 seconds
 
-// GitHub Actions hands out OIDC tokens to jobs with `permissions: id-token: write`.
-async function githubOidcToken() {
-  const url = `${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=jazz:my-app`;
-  const response = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
-    },
-  });
-  return (await response.json()).value as string;
-}
-```
+    // GitHub Actions hands out OIDC tokens to jobs with `permissions: id-token: write`.
+    async function githubOidcToken() {
+      const url = `${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=jazz:my-app`;
+      const response = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
+        },
+      });
+      return (await response.json()).value as string;
+    }
+    ```
+
+  </Tab>
+  <Tab value="Rust">
+    Depend on the `jazz-app-support` crate. Write your app's schema and permissions in `schema.ts`
+    beside `Cargo.toml` (the same schema and permissions as your TypeScript main backend), and run
+    `npx jazz-tools generate`: it writes `jazz.app.json`, `jazz.permissions.json` and
+    `src/jazz_app.rs`, the typed bindings. The crate needs no `package.json`:
+
+    ```toml title="Cargo.toml"
+    [dependencies]
+    jazz-app-support = "=2.0.0-alpha.66"
+    serde_json = "1"
+    tokio = { version = "1", features = ["full"] }
+    ```
+
+    Run it with `npx`: the standalone `jazz-tools` binary refuses to write beside a `schema.ts`,
+    though its `generate --check` still works. Commit `schema.ts` and the generated files, and
+    declare the bindings with `mod jazz_app;`. The [Reading](/docs/reading/queries)
+    and [Writing](/docs/writing/writing-data) pages have a Rust tab for each example.
+
+    `Config::credential(…)` takes a function that returns a fresh token, like TS's `credential`. Your
+    main backend's `backendClients` decide whether it's a trusted or a scoped client:
+
+    <include cwd lang="rust" meta='title="src/main.rs"'>
+      ../examples/docs/backend-client-rs/src/lib.rs#backend-client-connect-rust
+    </include>
+
+    A backend client needs your app's `jazz.permissions.json`, as TypeScript's `createJazzClient`
+    takes `permissions`: it checks the users it acts for by them. The generated `jazz_app::open`
+    embeds only the schema, so open with
+    `Jazz::open(AppFiles::new(jazz_app::APP, None).with_permissions(…), config)`.
+
+    If your main backend can't upgrade sockets, the client falls back to its HTTP stream, as
+    TypeScript clients do.
+
+    <include cwd lang="rust" meta='title="src/main.rs"'>
+      ../examples/docs/backend-client-rs/src/lib.rs#backend-client-trusted-rust
+    </include>
+
+    `job.close(timeout)` first waits for the writes the client holds to reach the backend, for up to
+    the timeout, then stops it. With `Storage::Memory`, writes still queued are lost and `close`
+    returns `Error::Unsynced { pending }`; `Duration::ZERO` doesn't wait for them. Either way, calls
+    still waiting on the server when it stops fail with `Error::Stopped`. With `Storage::Dir`, give
+    each worker a directory of its own: one client at a time has a store open:
+
+    <include cwd lang="rust" meta='title="src/main.rs"'>
+      ../examples/docs/backend-client-rs/src/lib.rs#backend-client-close-rust
+    </include>
+
+  </Tab>
+  <Tab value="Go">
+    `jazz.Credential(provider)` takes a function that returns a fresh token, like TS's `credential`.
+    A backend client needs the app's permissions too, and your main backend's `backendClients`
+    decide whether it's a trusted or a scoped client:
+
+    <include cwd lang="go" meta='title="main.go"'>
+      ../examples/stage-plan/apps/go-cli/backend_client_snippets_test.go#backend-client-connect-go
+    </include>
+
+    <include cwd lang="go" meta='title="main.go"'>
+      ../examples/stage-plan/apps/go-cli/backend_client_snippets_test.go#backend-client-trusted-go
+    </include>
+
+    `client.Shutdown(ctx)` waits until `ctx`'s deadline (10 seconds if it has none) for queued writes
+    to reach your main backend, then closes. With memory storage, writes still pending are lost, and
+    it returns `jazz.ErrUnsynced` with `Error.Pending` counting them. With persistent storage, give
+    each worker a `DataDir` of its own: one client at a time has a store open.
+
+    <include cwd lang="go" meta='title="main.go"'>
+      ../examples/stage-plan/apps/go-cli/backend_client_snippets_test.go#backend-client-close-go
+    </include>
+
+  </Tab>
+</Tabs>
 
 `session.close()` first waits for the writes the client holds to reach the backend, for up to
 10 seconds (`close({ timeoutMs })`). With the memory driver, writes that still haven't arrived are
@@ -106,35 +201,72 @@ identity.
 While your main backend is unreachable, `createJazzClient` waits without logging anything, so give a job
 its own timeout.
 
+A backend client reads from your main backend by default: `db.all(query)` (TypeScript) and
+`jazz.all(query)` (Rust) ask the server, so a job sees what other clients wrote. While the main
+backend is unreachable, such a read, and a subscription's first result, waits until it's back; it
+doesn't fail or answer from the local store. Give a job its own timeout, or read local data
+explicitly when an answer now matters more than a fresh one: `db.all(query, { tier: "local-first" })`
+in TypeScript, `jazz.all_with(query, ReadTier::LocalFirst)` in Rust.
+
 The session opens as whatever your main backend trusts the token as: with backend authority for a
 trusted machine, or signed in as its user for a scoped one. Your main backend's API routes see the
-same identity, so `jazz.forReqUser(request)` and `jazz.accountFor(request)` work for requests that
+same identity, so `jazz.sessionFor(request)` works for requests that
 carry the token as `Authorization: Bearer …`.
 
 A scoped client's user gets an account when the client first signs in, like any client sign-in.
-Before that, `accountFor` and `forReqUser` in your API routes find no account for that user; call
+Before that, `sessionFor` returns `null`. Call
 `jazz.createAccountFor(userId)` in your main backend if a route needs it earlier. A trusted client
 uses the system identity and needs no user account.
 
 ## Act for a user
 
-A trusted client can work as one of your users with `client.forUser(userId)`. It returns the
-database as that user, just like `jazz.forReqUser(request)` in your main backend: writes carry the
-user's identity and are checked against that user's permissions. `userId` is the id your main
-backend's `authenticate` names the user by.
+Use `await client.forUser({ userId })` on a trusted client to apply a user's permissions
+and record their identity on writes. Pass the same `userId` your main backend's
+`authenticate` returns. If you already have a verified request session, pass it directly
+to `await client.forUser(session)` to preserve the login and claims.
 
-```ts title="digest-job.ts"
-import { isNoJazzAccountError } from "jazz-tools/backend";
+<Tabs groupId="jazz-environment" items={["TypeScript", "Rust", "Go"]} persist updateAnchor>
+  <Tab value="TypeScript">
+    ```ts title="digest-job.ts"
+    import { isNoJazzAccountError } from "jazz-tools/backend";
 
-const { client } = session.getSnapshot();
-try {
-  const db = await client!.forUser("user_123", { claims: { org: "acme" } });
-  await db.insert(app.notifications, { text: "Your weekly digest" }).wait({ tier: "global" });
-} catch (error) {
-  if (!isNoJazzAccountError(error)) throw error;
-  // This user hasn't signed in yet, so they have no account to act as.
-}
-```
+    const { client } = session.getSnapshot();
+    try {
+      const db = await client!.forUser({ userId: "user_123", claims: { org: "acme" } });
+      await db.insert(app.notifications, { text: "Your weekly digest" }).wait({ tier: "global" });
+    } catch (error) {
+      if (!isNoJazzAccountError(error)) throw error;
+      // This user hasn't signed in yet, so they have no account to act as.
+    }
+    ```
+
+  </Tab>
+  <Tab value="Rust">
+    <include cwd lang="rust" meta='title="src/main.rs"'>
+      ../examples/docs/backend-client-rs/src/lib.rs#backend-client-for-user-rust
+    </include>
+
+    `job.for_user(user_id, claims)` fails with `Error::NoAccount` for a user with no account yet,
+    and with `Error::Refused` when your main backend refuses the identity.
+    It fails with `Error::BundleMismatch` when your main backend names the permissions it serves and
+    they aren't the ones this client was opened with: open it with your app's published
+    `jazz.permissions.json`.
+    The session is the backend client's: on a user's handle `session()` is `None` and `sign_out()`
+    fails with `Error::Unsupported`.
+
+  </Tab>
+  <Tab value="Go">
+    <include cwd lang="go" meta='title="main.go"'>
+      ../examples/stage-plan/apps/go-cli/backend_client_snippets_test.go#backend-client-for-user-go
+    </include>
+
+    `client.ForUser(ctx, userID, claims)` returns an error matching `jazz.ErrNoAccount` for a user
+    with no account yet, and `jazz.ErrPermission` when your main backend refuses the identity.
+    The session is the backend client's: on a user's DB, `Session`, `OnSession`, `Refresh`, `Link`
+    and `SignOut` fail with `jazz.ErrNotSupported`. Close that DB when you're done with the user.
+
+  </Tab>
+</Tabs>
 
 - `forUser` never creates an account. A user with no account yet rejects with a
   `NoJazzAccountError` (`code: "no_account"`). They get one when they first sign in, or when your
@@ -143,8 +275,36 @@ try {
   permissions see exactly the `claims` you pass as the user's claims, and `{}` when you pass none.
 - If your main backend refuses the identity, for example because it was revoked, `forUser`
   rejects with an error whose `status` is 403.
+- The user's reads are checked by the client itself, against the `permissions` you opened it
+  with, so they must match the `jazz.permissions.json` your main backend serves. The client
+  checks this: if its app and permissions make a different bundle from the one your main backend
+  publishes, `forUser` rejects with `code: "bundle_mismatch"`, naming both bundle ids. Redeploy
+  the client with the current `jazz.generated.ts` and `jazz.permissions.json`. The client's own
+  system reads and writes are unaffected.
 - Only a trusted client has `forUser`. On a scoped client it throws, because that client already
-  acts as its user. In your main backend itself, use `jazz.forReqUser`.
+  acts as its user. In your main backend itself, pass `forUser` the session `jazz.sessionFor(request)` names.
+  For a user your code already verified, use `client.forUser({ userId, claims })`.
+
+### Recording authorship with backend authority
+
+A trusted TypeScript client can write on someone's behalf even when that person's permissions
+would deny the write. **Check authorization in your own code first.** Choose the identity to
+record based on what you verified. Both methods take a single `UserContext` and return
+`Promise<Db>`. For an external user, you can include `claims` alongside `userId`. Claims
+default to `{}` and affect permission checks only with `forUser`.
+
+| Verified input   | Database with user permissions     | Database with backend authority            |
+| ---------------- | ---------------------------------- | ------------------------------------------ |
+| External user ID | `await client.forUser({ userId })` | `await client.withAttribution({ userId })` |
+| Request session  | `await client.forUser(session)`    | `await client.withAttribution(session)`    |
+
+For a device account, use `await jazz.sessionFor(request, { deviceAccounts: true })` and handle
+`null` before passing the session to either method. The original `PublicSession` preserves the
+account (`user`), exact login (`identity`), `claims` and `authMode`.
+
+Local and remote clients can use that session within the same app and process. A separate service
+must verify its own grant and supply the external `userId` your `authenticate` would return.
+Neither a JSON copy of the session nor a Jazz account ID is enough.
 
 ## Machines without an OIDC token
 

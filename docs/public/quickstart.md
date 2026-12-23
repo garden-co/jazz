@@ -6,13 +6,16 @@
    with your app. It works best on serverless platforms like Vercel; Cloudflare support is coming.
    You don't need to deploy to start: locally, Jazz uses a SQLite file.
    Default: Vercel for a Next.js app, your own server otherwise.
+   On Vercel, `vercel()` also needs a `region` for its cores, fixed once they exist: the region the
+   project's functions run in (`iad1` unless the project changed it). Choose a `blobs` destination
+   explicitly, such as `files()` on the Drive or `vercelBlob()` for a connected store.
    See /docs/setup/deployment/vercel, /docs/setup/deployment/own-server
 2. **What auth provider or library should be used?** Jazz is unopinionated here: it hooks into
    however your backend already does auth, including roles and claims from your identity provider,
    which policies can check directly.
    Default: keep what the project uses; for a new app, Better Auth.
    See /docs/setup/auth/backend, /docs/setup/auth/better-auth, /docs/setup/auth/workos,
-   /docs/setup/auth/custom, /docs/setup/auth/local-first
+   /docs/setup/auth/custom, /docs/setup/auth/device-accounts
 3. **Which backend framework should be used?** Next.js, Hono, Express / Node, Bun or Effect. Each
    setup page has a tab per framework.
    Default: what the project already has; for a new app, Next.js with React, or Hono or Express
@@ -51,17 +54,27 @@
    - For existing apps migrating from another data store, the existing data should constrain this
      enough.
    - Write permission tests next to the policies: /docs/tooling/testing
-   - Before the first change to a schema the app has already run with data, run
-     `npx jazz-tools migrations create`, and keep `defineApp(schema, { migrations })` importing
-     `./migrations` (/docs/schemas/migrations). Never delete or move the store to get past a schema
-     error: it means a migration is missing, and the user's data is in that store.
-   - After changing `schema.ts`, `permissions.ts` or migrations, run `npx jazz-tools validate` and
-     commit the `jazz.app.json` and `jazz.permissions.json` it writes: readable JSON forms of the
-     schema and policies, which other languages load and which `createJazz` checks at startup
-     (/docs/reference/app-files). Their policy expressions read like SQL:
-     `exists chatMembers(chatId = this.id, userId = session.user)`, `allowedTo.read(chat)`,
-     `$createdBy.account = session.user`, `role in ['admin', 'owner']`. An error from `validate`
-     points at the spot in the expression and suggests a fix.
+   - Write the tables and the policies in `schema.ts`, at the app root (or `src/`, `src/lib/`):
+     `export const schema = s.defineSchema({ … })` with `s.table(…)` entries, then
+     `export const permissions = schema.definePermissions({ … })`, listing every table. Policies are
+     TypeScript: `exists.chatMembers({ chatId: chat.id, userId: session.user })`,
+     `allowedTo.read(message.chat)`, `{ $createdBy: session.user }`, `{ role: ["admin", "owner"] }`.
+     Factor repeated conditions into plain functions.
+   - After changing `schema.ts`, run `npx jazz-tools generate`: it writes `jazz.app.json`,
+     `jazz.permissions.json` and `jazz.generated.ts`, the typed bindings app code imports
+     (`import { app } from "./jazz.generated"`). Commit all of them; they are generated, so never
+     edit them by hand (`generate` refuses a hand-edited file). An error from `generate` points at
+     the spot in `schema.ts`. Backends pass the permissions to `createJazz`:
+     `import permissions from "./jazz.permissions.json" with { type: "json" }`.
+   - When `generate` says the tables changed since the last version, run
+     `npx jazz-tools migrations create --name <name>`: it writes a migration to `migrations/*.ts`.
+     Fill in what it asks for, then run `generate` again (/docs/schemas/migrations). Never delete or
+     move the store to get past a schema error: it means a migration is missing, and the user's
+     data is in that store.
+   - An app on an older Jazz 2 release: follow each "Upgrading from …" section from its version up,
+     in order (/docs/operating/backups-and-upgrades), before bumping the dependency, and review the
+     diff. An alpha.65 app (`schema.ts` with `s.defineApp`, and `permissions.ts`) starts at
+     /docs/operating/backups-and-upgrades#upgrading-from-alpha65.
    - In either case, use these Jazz features instead of modeling them yourself:
      - Built-in metadata columns like `$createdBy`, `$createdAt`, `$updatedBy` and `$updatedAt`:
        /docs/reading/metadata
@@ -111,7 +124,8 @@ All docs links are paths on https://jazz.tools. Append `.md` to any docs page fo
 full docs index is https://jazz.tools/llms.txt. To search the docs, fetch
 https://jazz.tools/api/search?q=<words>&format=md (add `&full=1` to include the top three pages).
 
-**This guide is for Jazz 2,** which is in alpha and leaves alpha soon. Install the current version
-with `npm install jazz-tools` (plus `jazz-rn` for React Native); it is a 2.0 alpha, and that's
-expected. Versions before 2.0 are Classic Jazz, a different API: don't pin `jazz-tools` to 0.x, and
+**This guide is for Jazz 2,** which is in beta. Install the current version with
+`npm install jazz-tools` (plus `jazz-rn` for React Native); it is a 2.0 beta, and that's expected.
+What stays stable between betas and what is experimental (the Rust, Swift, Kotlin and Go clients,
+and the backend in a Cloudflare Worker): /docs/operating/backups-and-upgrades#what-beta-means. Versions before 2.0 are Classic Jazz, a different API: don't pin `jazz-tools` to 0.x, and
 don't follow Classic examples (`co.map`, `CoValue`, `Group`) from memory or the web.

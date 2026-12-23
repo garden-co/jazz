@@ -1,10 +1,14 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
-import react from "@vitejs/plugin-react-swc";
+import react from "@vitejs/plugin-react";
 
 const sealedWasmPackage = process.env.JAZZ_CORRECTNESS_WASM_PACKAGE;
 if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
   throw new Error("sealed correctness consumer is missing its admitted WASM package");
+// The plain build (no end-to-end encryption) is sealed beside the full one.
+const sealedWasmPlainPackage = process.env.JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE;
+if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPlainPackage)
+  throw new Error("sealed correctness consumer is missing its admitted plain WASM package");
 
 export default defineConfig({
   plugins: [react()],
@@ -40,6 +44,15 @@ export default defineConfig({
         find: "jazz-tools",
         replacement: resolve(__dirname, "../jazz-tools/src/index.ts"),
       },
+      // Before `jazz-wasm`, which would otherwise also rewrite `jazz-wasm/plain`.
+      ...(sealedWasmPlainPackage
+        ? [
+            {
+              find: "jazz-wasm/plain",
+              replacement: resolve(sealedWasmPlainPackage, "jazz_wasm_plain.js"),
+            },
+          ]
+        : []),
       ...(sealedWasmPackage
         ? [{ find: "jazz-wasm", replacement: resolve(sealedWasmPackage, "jazz_wasm.js") }]
         : []),

@@ -15,7 +15,7 @@
 //! time (the write's own commit included). A local phase, not an
 //! end-to-end claim: compare same-base CodSpeed runs for that.
 //!
-//! `USERS=100 ROOMS_PER_USER=5 OPS=40 cargo bench -p jazz --bench fanout_policy_tables`
+//! `USERS=100 ROOMS_PER_USER=5 OPS=40 cargo bench -p jazz-core --bench fanout_policy_tables`
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -160,7 +160,7 @@ fn run(cfg: &Config, mode: Mode) -> Vec<(&'static str, Measured)> {
                 ("handle", text(format!("h{u}"))),
             ],
         );
-        db.set_identity_claims(user(u), claims(id(PERSON, u)));
+        block_on(db.set_identity_claims(user(u), claims(id(PERSON, u))));
     }
     for r in 0..rooms {
         insert(

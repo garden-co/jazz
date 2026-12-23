@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WasmSchema } from "../drivers/types.js";
-import type { CompiledPermissions } from "../permissions/index.js";
+import type { CompiledPermissionsMap as CompiledPermissions } from "../schema-permissions.js";
 import type { AppContext, Session } from "../runtime/context.js";
 import { SYSTEM_READ_SESSION } from "../runtime/system-identity.js";
 import { setFlagsFromString } from "node:v8";
@@ -71,6 +71,15 @@ const mocks = vi.hoisted(() => {
       (txId: string) =>
         new Promise<void>((resolve, reject) => this.settlements.set(txId, { resolve, reject })),
     );
+    /** Drains stay pending: only their abort signal ends them. */
+    readonly waitForPendingWrites = vi.fn(
+      (_tier: string, options?: { signal?: AbortSignal }) =>
+        new Promise<void>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(options.signal!.reason), {
+            once: true,
+          });
+        }),
+    );
     constructor(
       Runtime: typeof MockNapiDb,
       schema: WasmSchema,
@@ -139,8 +148,15 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock("jazz-napi", () => ({
-  NapiDb: mocks.MockNapiDb,
+vi.mock("./backend-native.js", () => ({
+  backendNative: () => ({
+    host: "node",
+    Db: mocks.MockNapiDb,
+    captureTextAnchor: () => undefined,
+    captureTextRange: () => undefined,
+    resolveTextAnchor: () => undefined,
+    resolveTextRange: () => undefined,
+  }),
 }));
 
 vi.mock("../runtime/native-runtime/native-runtime-adapter.js", () => ({
@@ -164,52 +180,6 @@ const SCHEMA_B: WasmSchema = { todos: { columns: [] } };
 const TODO_PERMISSIONS: CompiledPermissions = {
   todos: {
     select: { using: { type: "True" } },
-  },
-};
-const RELATION_LITERAL_PERMISSIONS: CompiledPermissions = {
-  resources: {
-    select: {
-      using: {
-        type: "ExistsRel",
-        rel: {
-          Filter: {
-            input: {
-              TableScan: {
-                table: "resource_access_edges",
-              },
-            },
-            predicate: {
-              And: [
-                {
-                  Cmp: {
-                    left: {
-                      scope: "resource_access_edges",
-                      column: "kind",
-                    },
-                    op: "Eq",
-                    right: {
-                      Literal: "individual",
-                    },
-                  },
-                },
-                {
-                  Cmp: {
-                    left: {
-                      scope: "resource_access_edges",
-                      column: "grant_role",
-                    },
-                    op: "Eq",
-                    right: {
-                      Literal: "viewer",
-                    },
-                  },
-                },
-              ],
-            },
-          },
-        },
-      },
-    },
   },
 };
 
@@ -351,79 +321,6 @@ describe("backend/create-jazz-context", () => {
       todos: {
         columns: [],
         policies: TODO_PERMISSIONS.todos as any,
-      },
-    });
-  });
-
-  it("BC-U04b: normalizes relation literals before serializing runtime schema JSON", () => {
-    const context = createJazzContext({
-      appId: "server-app",
-      app: {
-        wasmSchema: {
-          resources: {
-            columns: [],
-          },
-        },
-      },
-      permissions: RELATION_LITERAL_PERMISSIONS,
-      driver: { type: "persistent", dataPath: "/tmp/jazz.db" },
-    });
-
-    context.db();
-
-    expect(mocks.nativeRuntimeCtor.mock.calls[0]![1]).toEqual({
-      resources: {
-        columns: [],
-        policies: {
-          select: {
-            using: {
-              type: "ExistsRel",
-              rel: {
-                Filter: {
-                  input: {
-                    TableScan: {
-                      table: "resource_access_edges",
-                    },
-                  },
-                  predicate: {
-                    And: [
-                      {
-                        Cmp: {
-                          left: {
-                            scope: "resource_access_edges",
-                            column: "kind",
-                          },
-                          op: "Eq",
-                          right: {
-                            Literal: {
-                              type: "Text",
-                              value: "individual",
-                            },
-                          },
-                        },
-                      },
-                      {
-                        Cmp: {
-                          left: {
-                            scope: "resource_access_edges",
-                            column: "grant_role",
-                          },
-                          op: "Eq",
-                          right: {
-                            Literal: {
-                              type: "Text",
-                              value: "viewer",
-                            },
-                          },
-                        },
-                      },
-                    ],
-                  },
-                },
-              },
-            },
-          },
-        },
       },
     });
   });
@@ -769,6 +666,34 @@ describe("backend/create-jazz-context", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(writers.size).toBe(0);
+  });
+
+  it("BC-U13: aborting a graceful shutdown stops the runtime's global drain", async () => {
+    const context = createJazzContext({
+      appId: "server-app",
+      app: { wasmSchema: SCHEMA_A },
+      permissions: {},
+      driver: { type: "persistent", dataPath: "/tmp/jazz.db" },
+    });
+    context.db();
+    const runtime = mocks.runtimeInstances[0] as unknown as InstanceType<
+      typeof mocks.MockNativeRuntimeAdapter
+    >;
+    const source = (
+      context as unknown as {
+        coreSource: { waitForPendingWrites(signal?: AbortSignal): Promise<void> };
+      }
+    ).coreSource;
+    const graceful = new AbortController();
+    const drain = source.waitForPendingWrites(graceful.signal);
+    expect(runtime.waitForPendingWrites).toHaveBeenCalledTimes(1);
+    const [tier, options] = runtime.waitForPendingWrites.mock.calls[0]!;
+    expect(tier).toBe("global");
+    expect(options?.signal).toBe(graceful.signal);
+
+    graceful.abort(new Error("shutdown cancelled"));
+    // The runtime's drain ends with the abort instead of waiting for the server.
+    await expect(drain).rejects.toThrow("shutdown cancelled");
   });
 
   function mutationErrorEvent(transactionId: string) {

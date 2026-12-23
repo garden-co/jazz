@@ -120,6 +120,57 @@ describe("SharedWorker bridge with IndexedDB", () => {
     unsub();
   });
 
+  it("posts a local write's frame to the worker before a render its listeners queued", async () => {
+    const db = track(
+      await createDb({
+        appId: "test-app",
+        driver: { type: "persistent", dbName: uniqueDbName("frame-before-render") },
+      }),
+    );
+    const log: string[] = [];
+    let rendersQueued = 0;
+    const unsub = trackSubscription(
+      db.subscribe(allTodos, (rows) => {
+        if (!rows.some((row) => row.title === "Sent before render")) return;
+        rendersQueued += 1;
+        // Like React's useSyncExternalStore: the listener queues a long
+        // synchronous render as a microtask.
+        queueMicrotask(() => {
+          log.push("render start");
+          const until = performance.now() + 200;
+          while (performance.now() < until) {
+            // a long synchronous render
+          }
+          log.push("render end");
+        });
+      }),
+    );
+    await db.insert(todos, { title: "warmup", done: false }).wait({ tier: "local" });
+    await sleep(50);
+
+    const postMessage = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (
+      this: MessagePort,
+      ...args: Parameters<MessagePort["postMessage"]>
+    ) {
+      if ((args[0] as { type?: unknown } | null)?.type === "frames") log.push("frames");
+      return postMessage.apply(this, args);
+    } as MessagePort["postMessage"];
+    try {
+      db.insert(todos, { title: "Sent before render", done: false });
+      await waitForCondition(
+        async () => log.includes("render end") && log.includes("frames"),
+        5000,
+        "the write is rendered and posted to the worker",
+      );
+    } finally {
+      MessagePort.prototype.postMessage = postMessage;
+    }
+    expect(rendersQueued).toBeGreaterThan(0);
+    expect(log.indexOf("frames")).toBeLessThan(log.indexOf("render start"));
+    unsub();
+  });
+
   it("subscriptions fire when using queries with filters", async () => {
     const db = track(
       await createDb({
@@ -897,6 +948,9 @@ describe("SharedWorker bridge with IndexedDB", () => {
     expect(mutationErrorSpy).toHaveBeenCalledWith({
       code: "permission_denied",
       reason: "Write rejected by server authorization",
+      detail: "INSERT policy denied the new row in `todos`",
+      rows: [{ table: "todos", id: insertResult.value.id }],
+      handled: false,
       transaction: {
         transactionId: txId,
         kind: "mergeable",
@@ -913,6 +967,38 @@ describe("SharedWorker bridge with IndexedDB", () => {
 
     const todosAfterRevert = await db.all(allTodos, { tier: "local-first" });
     expect(todosAfterRevert.length).toBe(0);
+  });
+
+  it("tells onMutationError of a refusal that comes after its wait timed out", async () => {
+    const syncServer = await publishSyncServerSchemaAndPermissions(
+      "sync-late-refusal",
+      readOnlyPermissions,
+    );
+    const db = await createSyncedDb(ctx, "sync-late-refusal", generateAuthSecret(), syncServer);
+    const mutationErrorSpy = vi.fn();
+    db.onMutationError(mutationErrorSpy);
+    await db.all(allTodos, { tier: "remote" });
+
+    await db.disconnect();
+    const inserted = db.insert(todos, { title: "Rejected late", done: false });
+    await expect(inserted.wait({ tier: "global", timeoutMs: 200 })).rejects.not.toMatchObject({
+      name: "PersistedWriteRejectedError",
+    });
+    expect(mutationErrorSpy).not.toHaveBeenCalled();
+    await db.reconnect();
+
+    await waitForCondition(
+      async () => mutationErrorSpy.mock.calls.length > 0,
+      5000,
+      "the late refusal should reach onMutationError",
+    );
+    expect(mutationErrorSpy).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        code: "permission_denied",
+        handled: false,
+        rows: [{ table: "todos", id: inserted.value.id }],
+      }),
+    );
   });
 
   it("wait() prevents onMutationError handler from firing", async () => {
@@ -980,6 +1066,9 @@ describe("SharedWorker bridge with IndexedDB", () => {
     expect(mutationErrorSpy).toHaveBeenCalledWith({
       code: "permission_denied",
       reason: "Write rejected by server authorization",
+      detail: "INSERT policy denied the new row in `todos`",
+      rows: [{ table: "todos", id: insertResult.value.id }],
+      handled: false,
       transaction: {
         transactionId: txId,
         kind: "mergeable",

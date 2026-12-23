@@ -1,0 +1,360 @@
+---
+title: Kotlin
+description: "Build Jazz apps in Kotlin, for Android and the JVM, with the jazz-kotlin library and typed bindings generated from your schema.ts."
+---
+
+Kotlin is for apps: Android apps and JVM desktop or command-line clients. Your app's main backend
+runs in TypeScript. You describe your app once, in `schema.ts`, and a Kotlin app gets typed
+bindings generated from it, like every other language. It syncs as an end user through your
+backend's Jazz endpoint (`createJazz`'s handler), or runs locally.
+
+The `jazz-kotlin` library wraps Jazz's native core (`jazz-ffi`, through JNA). Its calls are
+`suspend` functions, and subscriptions are `Flow`s. It runs on JDK 17 or later, and on Android
+(minSdk 24).
+
+<Callout type="warn" title="Before 2.0.0-beta.2: close() can block for 30 seconds">
+  Up to and including 2.0.0-beta.1, `close()` (and the end of `use {}`) can block for 30 seconds
+  while a call is still waiting for the server: a write or `waitForSync` at `Global`, or a `Remote`
+  read. On Android's main thread that makes the app stop responding (ANR). On those releases, call it
+  off the main thread:
+
+```kotlin
+withContext(NonCancellable + Dispatchers.IO) { jazz.close() }
+```
+
+`NonCancellable` matters in a `finally`: without it, a cancelled coroutine skips the `close()`.
+With `use {}`, run the whole block in `withContext(Dispatchers.IO)`.
+
+From 2.0.0-beta.2, `close()` returns at once, and `closeAndWait()` waits for the teardown.
+
+</Callout>
+
+<Callout
+  type="warn"
+  title="Known issue: withTimeout doesn't interrupt a call that waits for the server"
+>
+  In every release up to and including 2.0.0-beta.1, `withTimeout` and cancellation don't interrupt
+  a call that waits for the server (a write or commit at `Global`, `waitForSync` at `Global`, or a
+  `Remote` read): it returns only when the server answers or the app closes. If you then see a
+  timeout, don't retry a write: it may have been accepted. To show sync state without waiting, write
+  at the default tier and watch `syncStatus`.
+</Callout>
+
+<Callout title="Opening offline with a bearer">
+  An app signed in with a JWT bearer token opens its persistent store when your backend can't be
+  reached, if that user signed in on this device before. Until your backend signs them in again as
+  the same account, the client makes no request and uploads nothing; their writes queue locally. If
+  the backend names another account or refuses the token, the client stops and the session reads
+  signed out; writes made offline stay in that account's store for its next sign-in. An opaque
+  token, or a user who never signed in on this device, still needs the backend to open.
+</Callout>
+
+## Install
+
+From `2.0.0-beta.1`, `jazz-kotlin` isn't published to Maven Central. Until it's in a Maven
+repository of our own, install it from its [GitHub release](https://github.com/garden-co/jazz/releases).
+The versions already on Maven Central stay there. The jar and the AAR come without a POM, so your
+build also lists their dependencies.
+
+On the JVM, download the jar into `libs/` beside your `build.gradle.kts`, and check it against the
+release's `SHA256SUMS-languages` (on macOS, use `shasum -a 256 -c -` in place of `sha256sum -c -`):
+
+```bash title="JVM"
+VERSION=2.0.0-beta.1
+RELEASE="https://github.com/garden-co/jazz/releases/download/v$VERSION"
+FILE="jazz-kotlin-$VERSION.jar"
+mkdir -p libs &&
+  curl -fL -o "libs/$FILE" "$RELEASE/$FILE" &&
+  curl -fL -o libs/SHA256SUMS-languages "$RELEASE/SHA256SUMS-languages" &&
+  (cd libs && grep " $FILE\$" SHA256SUMS-languages | sha256sum -c -)
+```
+
+Go on only if that prints `OK`. Then depend on the jar:
+
+```kotlin title="build.gradle.kts"
+plugins {
+    kotlin("jvm") version "2.2.21"
+    kotlin("plugin.serialization") version "2.2.21" // for the generated bindings
+    application
+}
+
+repositories { mavenCentral() } // for the dependencies
+
+dependencies {
+    implementation(files("libs/jazz-kotlin-2.0.0-beta.1.jar"))
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation("net.java.dev.jna:jna:5.17.0")
+}
+```
+
+The jar has `libjazz_ffi` for Linux (x86-64, arm64), macOS (arm64, x86-64) and Windows (x86-64)
+inside, which JNA loads from it. With Maven, add the jar with `mvn install:install-file` and
+declare the same dependencies, with `-jvm` after the two kotlinx artifact IDs, plus
+`org.jetbrains.kotlin:kotlin-stdlib:2.2.21` (without it, Maven picks kotlinx's older one).
+
+On Android, download the AAR into your app module's `libs/` (run this in `app/`), and check it the
+same way:
+
+```bash title="Android"
+VERSION=2.0.0-beta.1
+RELEASE="https://github.com/garden-co/jazz/releases/download/v$VERSION"
+FILE="jazz-kotlin-android-$VERSION.aar"
+mkdir -p libs &&
+  curl -fL -o "libs/$FILE" "$RELEASE/$FILE" &&
+  curl -fL -o libs/SHA256SUMS-languages "$RELEASE/SHA256SUMS-languages" &&
+  (cd libs && grep " $FILE\$" SHA256SUMS-languages | sha256sum -c -)
+```
+
+Then depend on the AAR, with JNA's Android build (`@aar`) in place of its jar:
+
+```kotlin title="app/build.gradle.kts"
+dependencies {
+    implementation(files("libs/jazz-kotlin-android-2.0.0-beta.1.aar"))
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
+}
+```
+
+Its AAR has `libjazz_ffi` for arm64-v8a, armeabi-v7a and x86_64. Depend on it from your app
+module: the Android Gradle plugin refuses a local AAR in a module that builds an AAR itself.
+Apply `kotlin("plugin.serialization")` for the generated bindings, and keep `tools.jazz.**`,
+`uniffi.jazz_ffi.**` and `com.sun.jna.**` if you minify.
+
+### Or: one dependency for the JVM and Android (experimental)
+
+From `2.0.0-beta.2`, the GitHub release also has `jazz-kotlin` as a Kotlin Multiplatform library
+for the JVM and Android, in a zipped Maven repository: `jazz-kotlin-maven-<version>.zip`. With
+Gradle, one dependency then works in a JVM project and in an Android one, and brings its own
+dependencies. It's new, like the rest of Kotlin support: the jar and the AAR above stay available.
+It has no Kotlin/Native or iOS target.
+
+Download the zip beside your `settings.gradle.kts`, check it against `SHA256SUMS-languages`, and
+unzip it:
+
+```bash title="Kotlin Multiplatform"
+VERSION=2.0.0-beta.2
+RELEASE="https://github.com/garden-co/jazz/releases/download/v$VERSION"
+FILE="jazz-kotlin-maven-$VERSION.zip"
+curl -fL -o "$FILE" "$RELEASE/$FILE" &&
+  curl -fL -o SHA256SUMS-languages "$RELEASE/SHA256SUMS-languages" &&
+  grep " $FILE\$" SHA256SUMS-languages | sha256sum -c - &&
+  unzip -q -o "$FILE" -d jazz-maven
+```
+
+Go on only if that prints `OK`. With the GitHub CLI, you can also check that our release workflow
+built it: `gh attestation verify "$FILE" --repo garden-co/jazz`. Then add the unzipped directory
+as a repository for `tools.jazz`
+only, and depend on `jazz-kotlin`:
+
+```kotlin title="build.gradle.kts"
+repositories {
+    exclusiveContent {
+        forRepository { maven { url = uri(rootDir.resolve("jazz-maven")) } }
+        filter { includeGroup("tools.jazz") }
+    }
+    mavenCentral() // for its dependencies
+}
+
+dependencies {
+    implementation("tools.jazz:jazz-kotlin:2.0.0-beta.2")
+}
+```
+
+Gradle picks `jazz-kotlin-jvm` in a JVM project and `jazz-kotlin-android` in an Android one,
+with the right JNA for each. The JVM variant has the same `libjazz_ffi`s inside as the jar above,
+and the Android one the same ABIs as the AAR. On Android, keep `google()` in your repositories, and
+apply `kotlin("plugin.serialization")` for the generated bindings. If your build declares its
+repositories in `settings.gradle.kts` (`dependencyResolutionManagement`), put the
+`exclusiveContent` block there, with `settingsDir` in place of `rootDir`.
+
+To build from source: in a Jazz checkout,
+`cargo build -p jazz-ffi --release`, then either build the jar with Gradle in `packages/jazz-kotlin`
+(it bundles your platform's library) or set `-Djna.library.path` to `target/release`.
+
+## Generate the bindings
+
+Your app's tables and permissions live in `schema.ts`, written with the same `s.defineSchema` DSL
+as a TypeScript app's (see [Defining Tables](/docs/schemas/defining-tables) and
+[Permissions](/docs/schemas/policies)). Put it beside your `build.gradle.kts` and run `generate`
+there:
+
+```bash
+npx jazz-tools generate            # writes jazz.app.json, jazz.permissions.json and src/main/kotlin/JazzApp.kt
+npx jazz-tools generate --check    # in CI: fails if any of them is stale
+```
+
+`generate` picks Kotlin when the build script beside `schema.ts` (`build.gradle.kts` or Groovy
+`build.gradle`) depends on `jazz-kotlin` or `jazz-kotlin-android`, by coordinate or as the release's
+jar or AAR (`files("libs/jazz-kotlin-….jar")`). Otherwise pass `--lang kotlin`. The project needs
+no `package.json`.
+
+If your Kotlin app is a client of an app whose schema lives elsewhere (say, beside your web app),
+its `schema.ts` can re-export that one, as StagePlan's Kotlin CLI does:
+
+```ts title="schema.ts"
+export { schema, permissions } from "../web/schema";
+```
+
+Commit `schema.ts` and everything `generate` writes; change `schema.ts`, never the JSON or
+`JazzApp.kt`, and run `generate` again. `JazzApp.kt` is in the package `jazzapp`, and per table it
+gives you:
+
+- a `@Serializable` row data class (`Task`), with the authored column names;
+- a new-row data class (`NewTask`), whose optional columns default to `null`;
+- a patch builder (`TaskPatch`), used as `jazz.update(Tasks, id) { status(TaskStatus.Done) }`;
+- a table object (`Tasks`) with typed columns, for queries:
+  `Tasks.where(Tasks.showId eq id).orderBy(Tasks.rank.asc())`;
+- an `enum class` per enum column (`TaskStatus`).
+
+Import the generated declarations by name (`import jazzapp.Tasks`, `import jazzapp.NewTask`), or
+write them qualified (`jazzapp.Result`), rather than `import jazzapp.*`: a star import outranks
+Kotlin's default imports, so a table such as `results` would hide `kotlin.Result` in your code.
+
+Names are the ones `schema.ts` uses: a `showId` column is `showId`, and a `due_at` column stays
+`due_at` (only names that aren't Kotlin identifiers are camel-cased). Values are plain Kotlin types:
+`uuid` is a `String`, `int` an `Int`, `bigint` a `Long`, `float` a `Double`, `timestamp` a `Long`
+(milliseconds since the epoch), `bytea` a `ByteArray`, `json` a `JsonElement`, an array a
+`List<T>`, an enum its generated `enum class`, and an optional column is nullable. The file names
+these fully qualified (`kotlin.String`), so a table may be called `Result` or `Unit`.
+
+## Open the app
+
+The app syncs through your backend's Jazz endpoint (`createJazz`'s handler, e.g.
+`https://app.example/jazz`), never with the sync server's secrets.
+
+Configure your backend's app id: the `appId` you give `remote({ url, appId })`, or `jazz.appId`
+(after `await jazz.ready()`) for a store that keeps its own, as `sqlite()` and `vercel()` do
+(across restarts and deployments). A `memory()` store gets a new id on every start, so native
+clients can't use it. Unlike a browser, a native client doesn't learn the id from the
+endpoint yet ([#6692](https://github.com/garden-co/jazz/issues/6692)), so an id derived from the
+endpoint URL doesn't match a TypeScript backend: its device accounts' post-quantum key publish and
+links are refused.
+
+It signs in with a local-first device account:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#context-setup-kotlin-client
+</include>
+
+or as a user your backend signs in, with their bearer token:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#auth-bearer-kotlin
+</include>
+
+`jazz.session` and `jazz.syncStatus` are `StateFlow`s of who is signed in and how the app syncs;
+`jazz.link(bearer)` joins a device account to your sign-in:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#auth-session-kotlin
+</include>
+
+An app whose user changes while it runs (a guest who signs up, a sign-out and a sign-in as
+someone else) opens a `JazzSession` instead, as TypeScript's: it follows who is signed in and hands
+out a `Jazz` client for that user. `session.linkDeviceAccount()` keeps a guest's device account and
+data when they sign up, and goes on as them at once, with a new client whose writes carry their
+login. A client kept past a change of user fails with `JazzException.Replaced` and never recovers:
+collect `session.clients` for the current one.
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#auth-jazz-session-kotlin
+</include>
+
+`Jazz` is safe to use from any coroutine: its calls are main-safe `suspend` functions, and the
+native core syncs on a thread of its own. Call `jazz.close()` (it's `AutoCloseable`) when you're
+done; closing ends open `watch`es and subscriptions with `JazzException.Closed`.
+
+One `Jazz` at a time has a persistent `dataDir` open. Opening it again, in this process or another
+(a widget, a service in a process of its own), throws `JazzException.Refused`: the store has one
+writer, so share that `Jazz`, or use another directory. On Android, keep it somewhere that outlives
+a screen, such as your `Application`. Opening right after `close()` waits for it to finish.
+
+An end user's persistent store goes in `dataDir/<account>/`, so each user of one directory has their own. An app without a user keeps its store in `dataDir` itself, and refuses one there that a signed-in user wrote (an earlier version kept users' stores there): open it as that user, or delete it.
+
+`jazz.deleteClientStorage()` closes the app and deletes its local store. Once it is closed,
+`jazz.session` reads `SignedOut`.
+
+Writes are local-first: a write the server's permissions refuse doesn't fail the call, it rolls
+back once the server answers. Write at `WriteTier.Global` (or call `waitForSync`) to see the
+refusal as a `JazzException.Permission`.
+
+The [Reading](/docs/reading/queries) and [Writing](/docs/writing/writing-data) pages have a Kotlin
+tab for each example. `examples/stage-plan/apps/kotlin-cli` in the repository is a complete
+end-user app: it signs in, creates a show, lists its tasks by rank, adds tasks and moves them
+between stages.
+
+## Edit text
+
+A `"merge": "text"` column (like StagePlan's `tasks.notes`) is written as an edit of what you
+read, so concurrent edits merge. `jazz.edit(table, id) { … }` also splices text and bytes and sets
+values inside JSON columns.
+
+Text positions are UTF-16 code units, Kotlin's `String` indices, as Android's `EditText`
+selections and `Spannable` ranges count them: `splice(column, from, to, …)` and `column.range(from,
+to)` take them as they are. Pass `SpliceUnits.Utf8` for UTF-8 byte offsets, and `SpliceUnits.Bytes`
+for a `bytea` column.
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#writing-text-edit-kotlin
+</include>
+
+## Hops, unions and history
+
+Follow a relation from a query's rows (`hopTo`); `gather(relation, maxDepth)` follows a self-relation recursively:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#reading-hop-to-kotlin
+</include>
+
+Combine queries of one table:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#reading-union-kotlin
+</include>
+
+Read the versions the server accepted ([History](/docs/reading/history)), at `ReadTier.Remote`:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#reading-history-kotlin
+</include>
+
+Include deleted rows:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#reading-include-deleted-kotlin
+</include>
+
+## Large values
+
+Stream a large text or `bytea` value in, and read back only the part you need:
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#writing-streaming-upload-kotlin
+</include>
+
+<include cwd lang="kotlin" meta='title="DocsSnippets.kt"'>
+  ../examples/stage-plan/apps/kotlin-cli/src/main/kotlin/stageplan/DocsSnippets.kt#reading-partial-value-kotlin
+</include>
+
+## Computed fields and transforms
+
+If `schema.ts` declares computed fields or transforms, the bindings declare an
+`interface JazzComputed` (e.g. `tasksPriority(score: Int): TaskPriority`,
+`isoDateView(stored: Long): String` and `isoDateStored(view: String): Long`), and
+`jazzapp.open(config, computed)` takes your implementation, so a missing one doesn't compile. Rows
+carry each computed field and each transformed column's view value; inserts and patches take the
+view value. Queries compare a transformed column as stored.
+
+## Not supported yet
+
+In Kotlin, Jazz doesn't support these yet:
+
+- reading part of a large value inside an include (root queries only);
+- guest (anonymous) users;
+- nested rows, catalogue enums and transaction-id columns in bindings;
+- Kotlin Multiplatform targets other than the JVM and Android;
+- non-finite doubles (`NaN`, infinities): writing or comparing one throws, as JSON has none;
+- `limit` and `offset` with `watch`: they apply to the server's result before `watch` re-sorts it
+  locally, so a page can be off after changes. Use them with `all`.

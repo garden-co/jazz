@@ -14,7 +14,7 @@ use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
 /// Every variant, spelled out. The exhaustive `match` in `pinned` stops this
 /// file compiling when a variant is added, so a new code must be pinned here.
-const ALL: [ErrorCode; 12] = [
+const ALL: [ErrorCode; 13] = [
     ErrorCode::Schema,
     ErrorCode::Query,
     ErrorCode::WriteRejected,
@@ -27,6 +27,7 @@ const ALL: [ErrorCode; 12] = [
     ErrorCode::UnsupportedStorageCodecs,
     ErrorCode::AuthorityChanged,
     ErrorCode::StoreOpenedWithoutMigrations,
+    ErrorCode::Closed,
 ];
 
 fn pinned(code: ErrorCode) -> &'static str {
@@ -43,6 +44,41 @@ fn pinned(code: ErrorCode) -> &'static str {
         ErrorCode::UnsupportedStorageCodecs => "unsupported_storage_codecs",
         ErrorCode::AuthorityChanged => "authority_changed",
         ErrorCode::StoreOpenedWithoutMigrations => "store_opened_without_migrations",
+        ErrorCode::Closed => "closed",
+    }
+}
+
+/// Contract: `closed` is a local code. A refusal a closing database sends a
+/// peer crosses the sync wire as `storage`, byte for byte as before the code
+/// existed, so a peer that predates it still decodes the message (the wire
+/// carries `ErrorCode` by its postcard variant index).
+///
+/// ```text
+/// server (closing) ──Refused { code: closed }──► wire bytes == Refused { code: storage }
+///                                                └── decoded by any peer as storage
+/// ```
+#[test]
+fn a_closed_refusal_crosses_the_sync_wire_as_storage() {
+    let refused = |code| jazz::db::SyncMessage::Refused {
+        id: 7,
+        code,
+        message: "database is closing or closed".to_owned(),
+    };
+    let closed = postcard::to_allocvec(&refused(ErrorCode::Closed)).unwrap();
+    assert_eq!(
+        closed,
+        postcard::to_allocvec(&refused(ErrorCode::Storage)).unwrap()
+    );
+    // The literal bytes: `Refused`'s variant index (10), id 7, `Storage`'s
+    // index (4), then the message's length and bytes. A peer of any version
+    // decodes exactly these.
+    let message = b"database is closing or closed";
+    let mut expected = vec![10, 7, 4, message.len() as u8];
+    expected.extend_from_slice(message);
+    assert_eq!(closed, expected);
+    match postcard::from_bytes(&closed).unwrap() {
+        jazz::db::SyncMessage::Refused { code, .. } => assert_eq!(code, ErrorCode::Storage),
+        other => panic!("expected a refusal, got {other:?}"),
     }
 }
 
@@ -75,6 +111,19 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::PredecessorRejected => "predecessor_rejected",
         Reason::SchemaVersionNotDeployed => "schema_version_not_deployed",
         Reason::IdentityMismatch => "identity_mismatch",
+        Reason::SchemaVersionUnsupported => "schema_version_unsupported",
+        Reason::KeyPending => "key-pending",
+        Reason::SpacePending => "space-pending",
+        Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
+        Reason::MergePending => "merge-pending",
+        Reason::UnsupportedMergeFunction => "unsupported_merge_function",
+        Reason::NoSuchPending => "no-such-pending",
+        Reason::AlreadyResolved => "already-resolved",
+        Reason::StaleInputs => "stale-inputs",
+        Reason::Malformed => "malformed",
+        Reason::BaseTruncated => "base_truncated",
+        Reason::RowErased => "row_erased",
+        Reason::OutcomeUnknown => "outcome_unknown",
     }
 }
 
@@ -130,19 +179,13 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
             .build(),
     )
     .expect("public schema compiles");
-    let alice = jazz::db::block_on(Db::open(DbConfig {
+    let alice = jazz::db::block_on(Db::open(DbConfig::new(
         schema,
-        identity: DbIdentity {
+        DbIdentity {
             node: NodeUuid::from_bytes([0x11; 16]),
             author: AuthorSubject::for_test_bytes([0xa1; 16]),
         },
-        id_source: None,
-        chunk_store: None,
-        host_chunk_io: false,
-        clock: None,
-        migrations: Default::default(),
-        system_node: None,
-    }))
+    )))
     .expect("alice opens a database");
 
     let error = alice
@@ -156,5 +199,34 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
         error.to_string(),
         "Query: unknown table missing",
         "the binding-visible message is unchanged by the stable code"
+    );
+}
+
+/// Contract: builds recognise the same 25 refusal reasons, including the
+/// names an encrypting client reports and the resolution refusals (E2EE
+/// R20).
+#[test]
+fn every_build_recognises_encryption_refusals() {
+    assert_eq!(Reason::ALL.len(), 25);
+    for (name, reason) in [
+        ("no-such-pending", Reason::NoSuchPending),
+        ("already-resolved", Reason::AlreadyResolved),
+        ("stale-inputs", Reason::StaleInputs),
+        ("malformed", Reason::Malformed),
+    ] {
+        assert_eq!(Reason::from_name(name), Some(reason));
+    }
+    assert_eq!(Reason::from_name("key-pending"), Some(Reason::KeyPending));
+    assert_eq!(
+        Reason::from_name("space-pending"),
+        Some(Reason::SpacePending)
+    );
+    assert_eq!(
+        Reason::from_name("encrypted-text-merge-unsupported"),
+        Some(Reason::EncryptedTextMergeUnsupported)
+    );
+    assert_eq!(
+        Reason::from_name("merge-pending"),
+        Some(Reason::MergePending)
     );
 }

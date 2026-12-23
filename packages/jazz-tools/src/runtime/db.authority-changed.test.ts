@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
-import { schema as s } from "../schema-namespace.js";
-import { definePermissions } from "../permissions/index.js";
+import { testApp } from "../testing/test-app.js";
 import { createDb } from "./default-create-db.js";
 import type { Db } from "./db.js";
 import type { SyncStatus } from "./sync-status.js";
@@ -9,11 +8,8 @@ import { isAuthorityChangedError } from "./authority-changed-error.js";
 import { localAccountConfig } from "./testing/account-fixtures.js";
 import { startTestJazz, type TestJazz } from "../testing/index.js";
 
-const app = s.defineApp({ notes: s.table({ title: s.string() }, {}) }, { migrations: "none" });
-const permissions = definePermissions(app, ({ policy }) => {
-  policy.notes.allowRead.always();
-  policy.notes.allowInsert.always();
-});
+const app = testApp({ tables: { notes: { columns: { title: "string" } } } });
+const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
 
 /** Resolve with the first status `matches` accepts, now or after a change. */
 function statusWhere(db: Db, matches: (status: SyncStatus) => boolean): Promise<SyncStatus> {
@@ -90,7 +86,12 @@ it("reports a server whose store was recreated as authority-changed", async () =
       (await alice.all(app.notes, { tier: "local-first" })).map((note) => note.title).sort(),
     ).toEqual(["first history", "written while away"]);
     // The old history's write never reached the new server.
-    expect(await server.jazz.db.all(app.notes)).toEqual([]);
+    const backend = await server.jazz.createClient();
+    try {
+      expect(await backend.db.all(app.notes, { tier: "remote" })).toEqual([]);
+    } finally {
+      await backend.close();
+    }
 
     // The recovery: a fresh local store syncs with the new server.
     reset = await createDb(await localAccountConfig(coreOptions.appId, url));

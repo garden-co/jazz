@@ -8,6 +8,7 @@ import {
 } from "../session/follow-user.js";
 import { nativeBackendWatchEvents } from "../session/native-backend-watch.js";
 import { clientRegistryUrl } from "../accounts/account-manager-core.js";
+import { declaresEncryption } from "../encryption/plain-schema.js";
 import { createAccountManager, type AccountManagerConfig } from "./create-account-manager.js";
 import {
   openJazzClient,
@@ -20,6 +21,7 @@ import { bearerFetch } from "../runtime/credentialed-transport.js";
 import {
   coreInitial,
   createStartedJazzSession,
+  ownJazzSession,
   type JazzSession,
 } from "../session/jazz-session.js";
 
@@ -28,7 +30,7 @@ export type JazzClientConfig = Omit<OpenJazzClientConfig, "account" | "serverUrl
     /**
      * Not for a client: the app id belongs to your backend's store
      * (`remote({ appId })`, or the id a store keeps). A client is scoped by its
-     * `serverUrl`; use `scope` to keep local-first users created under an
+     * `serverUrl`; use `scope` to keep guests' device accounts created under an
      * app id.
      */
     appId?: never;
@@ -81,9 +83,11 @@ const NATIVE_SESSION_OPTIONS = {
   telemetryCollectorUrl: true,
   devMode: true,
   slowQueryThresholdMs: true,
+  subscriptionBacklogRows: true,
   bearer: true,
   nativeRelay: true,
   profile: true,
+  encryption: true,
 } as const satisfies Record<Exclude<keyof JazzClientConfig, "appId" | "backendSecret">, true>;
 
 /**
@@ -96,7 +100,21 @@ export function createJazzClient(config: JazzClientConfig): Promise<JazzSession<
   return createStartedJazzSession(config, openNativeSessionCore);
 }
 
-/** @internal The session core `createJazzClient` and `<JazzProvider>` own. */
+/**
+ * Open a Jazz session on this device and return it at once, while it starts
+ * (`status: "starting"`), for apps that render without a framework provider:
+ * show a loading screen from `getSnapshot()` and `subscribe()`, then the app
+ * once it is `ready` (or `signed-out`). A startup that fails leaves the session
+ * in `error` with the cause in `snapshot.error`; `retry()` starts it again.
+ * Unlike `createJazzClient`, a failed start doesn't close the session: call
+ * `close()` when the app is done with it. Pass it to `<JazzProvider session>`
+ * to render it in a framework.
+ */
+export function startJazzClient(config: JazzClientConfig): JazzSession<JazzClient> {
+  return ownJazzSession(config, openNativeSessionCore);
+}
+
+/** @internal The session core `createJazzClient`, `startJazzClient` and `<JazzProvider>` own. */
 export async function openNativeSessionCore(
   config: JazzClientConfig,
 ): Promise<UserFollowingSession<JazzClient>> {
@@ -113,7 +131,12 @@ export async function openNativeSessionCore(
   }
   // The hook is the session's; a Db keeps only cloneable configuration.
   const { onSignedOut, ...clientConfig } = config;
-  const accounts = await createAccountManager(config);
+  const accounts = await createAccountManager(config, {
+    // An app that encrypts founds its first device account under the app id
+    // its backend names (its encryption domain), so it waits to be online once.
+    encrypts: !!config.encryption && declaresEncryption(config.encryption.app),
+    publishesKeys: true,
+  });
   if (serverUrl === null) {
     return createJazzSessionOwner({
       accounts,

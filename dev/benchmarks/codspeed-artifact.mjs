@@ -81,6 +81,22 @@ const workloadSpecs = {
     nightly: { benches: ["contention"], env: {}, timeout: 15 },
   },
   "permissioned-resources": nativeExample("permissioned-resources"),
+  // A device holding many end-to-end encrypted spaces under post-quantum
+  // keys: the per-space costs of opening the app again.
+  "e2ee-primitives": {
+    package: "jazz-e2ee",
+    benches: ["post_quantum"],
+    features: null,
+    minStack: null,
+    timeout: 10,
+  },
+  "e2ee-reopen": {
+    package: "jazz-e2ee-client",
+    benches: ["reopen"],
+    features: null,
+    minStack: null,
+    timeout: 15,
+  },
 };
 export const workloads = Object.keys(workloadSpecs);
 
@@ -100,6 +116,7 @@ const workloadGroups = {
   "live-apps": ["band-chat", "wequencer", "record-player"],
   "files-and-ops": ["epic-drop", "music-agent", "big-label"],
   "public-apps": ["world-tour", "poster-shop", "jamazon-warehouse"],
+  e2ee: ["e2ee-primitives", "e2ee-reopen"],
 };
 {
   const grouped = Object.values(workloadGroups).flat();
@@ -130,7 +147,7 @@ const format = "jazz-codspeed-benchmark-artifact-v2";
 // origin=unknown; match the absolute repository root uploaded by the runner.
 export const measurementWorkspace = "/actions-runner/_work/jazz/jazz";
 const baseContract = {
-  rust: "1.93.1",
+  rust: "1.100.0",
   codspeed: "5.0.1",
   target: "aarch64-unknown-linux-gnu",
   mode: "walltime",
@@ -221,6 +238,15 @@ export function sourcePathFlags(buildWorkspace) {
   return `--remap-path-prefix=${path.resolve(buildWorkspace)}=${measurementWorkspace}`;
 }
 
+// RUSTFLAGS replaces the rustflags of .cargo/config.toml, so the cfgs that
+// config sets for shipped builds are repeated here; the benches then
+// measure the code that ships.
+export const shippedCfgFlags = `--cfg poly1305_backend="soft"`;
+
+export function rustflags(buildWorkspace) {
+  return `${sourcePathFlags(buildWorkspace)} ${shippedCfgFlags}`;
+}
+
 export function verifyMeasurementWorkspace(workspace) {
   assert.equal(workspace, measurementWorkspace, "measurement checkout path changed");
 }
@@ -263,7 +289,7 @@ async function platform() {
 function validateContext(value) {
   assert.match(value.source, /^[a-f0-9]{40}$/);
   assert.match(value.run, /^\d+$/);
-  assert.match(value.compiler, /^rustc 1\.93\.1 /);
+  assert.match(value.compiler, /^rustc 1\.100\.0 /);
   assert.match(value.compiler, /^host: aarch64-unknown-linux-gnu$/m);
 }
 
@@ -347,7 +373,7 @@ async function checkExecutable(file, debug = false) {
 async function main() {
   const [action, workload] = process.argv.slice(2);
   if (action === "rustflags") {
-    console.log(sourcePathFlags(process.cwd()));
+    console.log(rustflags(process.cwd()));
     return;
   }
   if (action === "matrix") {

@@ -7,24 +7,36 @@ members = [
   "crates/jazz/layers/model",
   "crates/jazz/layers/protocol",
   "crates/jazz/layers/types",
-  "crates/jazz-alpha59-alpha60-dump",
-  "crates/jazz-compression",
+  "crates/jazz-e2ee",
+  "crates/jazz-e2ee-client",
   "crates/jazz-text",
+  "crates/jazz-text/conformance",
   "crates/wasm-tracing",
   "crates/jazz-wasm",
   "crates/jazz-native-transport",
   "crates/jazz-native-relay",
+  "crates/jazz-app",
+  # JSON-in/JSON-out bindings of jazz-app-support: UniFFI (Swift, Kotlin), C ABI (Go).
+  "crates/jazz-ffi",
   "crates/jazz-cli",
+  "crates/jazz-codegen",
   "crates/jazz-server",
+  "crates/jazz-rivet",
   "crates/jazz-testkit",
   "crates/jazz-otel",
   "crates/jazz-sim",
   "crates/jazz-napi",
-  # The Axum todo server examples need a Send + Sync JazzClient in shared
-  # router state, and Db is thread-local by design, so they stay outside the
-  # workspace.
-  # "examples/todo-server-rs",
-  # "examples/docs/todo-server-rs",
+  # Opens its app through jazz-app-support's Send + Clone handle.
+  "examples/todo-server-rs",
+  "examples/stage-plan/apps/rust-cli",
+  # The docs copy, whose snippets the docs include by region.
+  "examples/docs/todo-server-rs",
+  # The docs' backend-client snippets.
+  "examples/docs/backend-client-rs",
+  # The encryption docs' Rust snippets.
+  "examples/docs/e2ee-rs",
+  # Probes the backend-client contract against a TS main backend.
+  "examples/rust-backend-clients/probe",
   "examples/stage-plan/benchmarks",
   "examples/band-book/benchmarks",
   "examples/permissioned-resources/benchmarks",
@@ -39,15 +51,7 @@ members = [
   "examples/jamazon-warehouse/benchmarks",
   "examples/wequencer/benchmarks",
 ]
-exclude = [
-  "examples/todo-server-rs",
-  "examples/docs/todo-server-rs",
-  "vendor/ruzstd",
-  "vendor/sqlite-wasm-rs",
-  # The alpha59-alpha60 exporter and its test fixture, built inside an alpha.59
-  # checkout by their prepare.sh.
-  "dev/alpha59-alpha60",
-]
+exclude = ["vendor/sqlite-wasm-rs"]
 
 # The browser build's SQLite. A global patch, so rusqlite's wasm FFI and
 # jazz-wasm link the same copy; it drops SQLite extensions Jazz never uses.
@@ -55,17 +59,31 @@ exclude = [
 [patch.crates-io]
 sqlite-wasm-rs = { path = "vendor/sqlite-wasm-rs" }
 
+# Shared by every crate published to crates.io. The version stays in
+# lockstep with the jazz-tools npm package: `pnpm release:version` runs
+# dev/scripts/sync-crate-versions.mjs, and CI checks it
+# (dev/scripts/check-lockstep-versions.mjs).
+[workspace.package]
+version = "2.0.0-beta.10"
+license = "MIT"
+repository = "https://github.com/garden-co/jazz"
+homepage = "https://jazz.tools"
+rust-version = "1.100"
+
 [workspace.dependencies]
-jazz = { path = "crates/jazz", default-features = false }
-jazz-db = { path = "crates/jazz/layers/db", default-features = false }
-jazz-model = { path = "crates/jazz/layers/model", default-features = false }
-jazz-protocol = { path = "crates/jazz/layers/protocol", default-features = false }
-jazz-types = { path = "crates/jazz/layers/types", default-features = false }
-jazz-compression = { path = "crates/jazz-compression", default-features = false }
-jazz-text = { path = "crates/jazz-text" }
-jazz-otel = { path = "crates/jazz-otel" }
-jazz-native-transport = { path = "crates/jazz-native-transport" }
-rustc-hash = "2.1.1"
+jazz = { package = "jazz-core", version = "=2.0.0-beta.10", path = "crates/jazz", default-features = false }
+jazz-db = { version = "=2.0.0-beta.10", path = "crates/jazz/layers/db", default-features = false }
+jazz-model = { version = "=2.0.0-beta.10", path = "crates/jazz/layers/model", default-features = false }
+jazz-protocol = { version = "=2.0.0-beta.10", path = "crates/jazz/layers/protocol", default-features = false }
+jazz-types = { version = "=2.0.0-beta.10", path = "crates/jazz/layers/types", default-features = false }
+jazz-text = { version = "=2.0.0-beta.10", path = "crates/jazz-text" }
+jazz-e2ee = { version = "=2.0.0-beta.10", path = "crates/jazz-e2ee" }
+jazz-e2ee-client = { version = "=2.0.0-beta.10", path = "crates/jazz-e2ee-client" }
+jazz-codegen = { version = "=2.0.0-beta.10", path = "crates/jazz-codegen" }
+jazz-otel = { version = "=2.0.0-beta.10", path = "crates/jazz-otel" }
+jazz-native-transport = { version = "=2.0.0-beta.10", path = "crates/jazz-native-transport" }
+jazz-server = { version = "=2.0.0-beta.10", path = "crates/jazz-server" }
+jazz-app-support = { version = "=2.0.0-beta.10", path = "crates/jazz-app" }
 divan = { package = "codspeed-divan-compat", version = "5.0.1" }
 
 # Keep useful file/line information in normal dev and test builds without
@@ -75,6 +93,58 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The browser SQLite is C built by sqlite-wasm-rs. At -O0 its VDBE loop
+# (sqlite3VdbeExec) needs over 50,000 wasm locals, more than wasm-bindgen's
+# parser and V8 accept, so a dev-profile wasm test build cannot load. cc-rs
+# follows this opt-level.
+[profile.dev.package.sqlite-wasm-rs]
+opt-level = 1
+
+# Cryptographic primitives from crates.io, optimized in dev and test builds.
+# Unoptimized, the post-quantum ones (ML-DSA, ML-KEM/X-Wing, SLH-DSA, SHAKE)
+# are tens of times slower: the e2ee suites then spent most of their wall
+# time in key generation and signing, and pushed CI's workspace Rust job past
+# its limit. These are dependencies only, so Jazz's own code keeps its debug
+# assertions and line tables, and each crate is compiled (and cached) once.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.x-wing]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 # Opt into full debugger metadata with `--profile debugging`.
 [profile.debugging]

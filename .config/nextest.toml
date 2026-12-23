@@ -18,3 +18,12 @@ slow-timeout = { period = "180s", terminate-after = 1 }
 [[profile.default.overrides]]
 filter = 'test(host_work_waits_at_most_one_tick_under_write_load)'
 threads-required = 'num-test-threads'
+
+# Each profile's JUnit report (target/nextest/<profile>/junit.xml) records
+# retries; dev/gates/run-rust-tests.mjs lists every test that passed only on
+# a retry in the job summary ("Flaky passes"), so flakes stay tracked.
+[profile.jazz.junit]
+path = "junit.xml"
+
+[profile.jazz-ci.junit]
+path = "junit.xml"

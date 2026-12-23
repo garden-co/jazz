@@ -11,7 +11,8 @@ import { JazzServer } from "jazz-napi";
 import { encodeSchema } from "../runtime/native-runtime/schema-codec.js";
 import { resolveSchemaSource, type SchemaSourceInput } from "../schema-source.js";
 import { shippedMigrations } from "../runtime/client-migrations.js";
-import { deployApp } from "./catalogue.js";
+import { deploy as deployApp } from "./catalogue.js";
+import { enginePermissions, isPermissionsFile, type PermissionsFile } from "./codegen-napi.js";
 
 export { deploy, type DeployOptions } from "./catalogue.js";
 
@@ -41,12 +42,36 @@ interface LocalJazzServerOptions {
   maxConnectionsPerUser?: number;
   /** Trust only this OIDC workload instead of the shared secrets. */
   trustedWorkload?: { issuer: string; audience: string; subject: string };
+  /**
+   * The device-account stage a new store starts at (`deviceAccounts.classicalKeys`).
+   * This local server is for tests and development, where device clients
+   * often connect straight to it with Ed25519 keys, so it starts at
+   * `"accept"` unless you name another; a store that holds a stage keeps it.
+   * `null` stores none, as an app's own core: it then starts a new app at
+   * `"refuse"` at its first device-account sign-in, unless a backend set a
+   * stage before.
+   */
+  classicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
+  /**
+   * The end-to-end encryption stage a new store starts at
+   * (`encryption.classicalKeys`). Like {@link classicalKeys}, this local
+   * server starts at `"accept"` unless you name another, so clients from
+   * before post-quantum keys keep working against it; a store that holds a
+   * stage keeps it. `null` stores none, as an app's own core: a new
+   * encrypting app then serves as `"accept"` until its first E2EE row, which
+   * locks `"refuse"`.
+   */
+  encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
   enableLogs?: boolean;
 }
 
 export type StartLocalJazzServerOptions = LocalJazzServerOptions &
   (
-    | { schema: SchemaSourceInput; permissions: CompiledPermissionsMap }
+    | {
+        schema: SchemaSourceInput;
+        /** The app's `jazz.permissions.json` (or the engine's policies a load returned). */
+        permissions: PermissionsFile | CompiledPermissionsMap;
+      }
     | { schema?: undefined; permissions?: undefined }
   );
 
@@ -70,8 +95,8 @@ async function createOwnedDataDir(): Promise<string> {
  * Start a local Jazz sync server.
  *
  * To initialize an app, pass its schema and permissions. Omit both to deploy later.
- * An app that ships migrations (`defineApp(schema, { migrations })`) is
- * published with all of them, as `createJazz` publishes it.
+ * The app (its generated bindings, or `testApp`'s) is published with every
+ * schema version and migration it ships, as `createJazz` publishes it.
  *
  * When no port is provided, an available localhost port is chosen automatically.
  * When no data directory is provided, the server owns a temporary directory and
@@ -93,7 +118,7 @@ export async function startLocalJazzServer(
   }
   if (options.schema !== undefined && options.permissions == null) {
     throw new Error(
-      "startLocalJazzServer requires permissions when schema is provided. Pass {} to deny all access.",
+      'startLocalJazzServer requires permissions when schema is provided: the app\'s jazz.permissions.json (`{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json", "tables": {} }` denies all access).',
     );
   }
   const host = validateServerHost(options.host);
@@ -103,7 +128,7 @@ export async function startLocalJazzServer(
       : {
           source: options.schema,
           schema: resolveSchemaSource(options.schema),
-          permissions: options.permissions,
+          permissions: await enginePermissions(options.schema, options.permissions!),
         };
   // An app that ships migrations is published as createJazz publishes it
   // (deployApp): every schema version and lens it ships. Started with only
@@ -112,6 +137,11 @@ export async function startLocalJazzServer(
   // its lenses.
   const shipsMigrations =
     declared !== undefined && (shippedMigrations(declared.schema)?.migrations.length ?? 0) > 0;
+  if (shipsMigrations && !isPermissionsFile(options.permissions)) {
+    throw new Error(
+      "startLocalJazzServer: an app that ships migrations is published as createJazz publishes it, which takes the app's jazz.permissions.json, not compiled policies.",
+    );
+  }
   if (shipsMigrations && options.trustedWorkload !== undefined) {
     throw new Error(
       "startLocalJazzServer: an app that ships migrations is not supported with trustedWorkload yet; start without schema and deploy the app with its admin secret.",
@@ -154,6 +184,12 @@ export async function startLocalJazzServer(
       maxConnectionsPerUser: options.maxConnectionsPerUser,
       schema: schema ? [...schema] : undefined,
       trustedWorkload: options.trustedWorkload,
+      classicalKeys:
+        options.classicalKeys === null ? undefined : (options.classicalKeys ?? "accept"),
+      encryptionClassicalKeys:
+        options.encryptionClassicalKeys === null
+          ? undefined
+          : (options.encryptionClassicalKeys ?? "accept"),
     });
   } catch (error) {
     if (ownsDataDir && dataDir) {
@@ -173,7 +209,7 @@ export async function startLocalJazzServer(
         serverUrl: server.url,
         adminSecret: server.adminSecret,
         app: declared.source,
-        permissions: declared.permissions,
+        permissions: options.permissions as PermissionsFile,
       });
     } catch (error) {
       await server.stop().catch(() => undefined);

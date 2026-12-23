@@ -1,14 +1,16 @@
 //! `jazz.permissions.json` (SPEC §10.10): each table's read / insert /
-//! update / delete policies, as expression strings and anyOf / allOf
-//! objects, with `defs` for shared expressions.
+//! update / delete policies, and its history rule (`readHistory`, SPEC
+//! 7.6), as expression strings and anyOf / allOf objects.
 
 use std::collections::BTreeMap;
 
 use crate::catalogue::Permissions;
-use crate::tools::public_schema::{OperationPolicy, PolicyExpr, Schema, TableName, TablePolicies};
+use crate::tools::public_schema::{
+    HistoryPolicy, OperationPolicy, PolicyExpr, Schema, TableName, TablePolicies,
+};
 
 use super::CodegenRelation;
-use super::expr::{self, Context, Def, DefBody, Defs};
+use super::expr::{self, Ast, ComputedNames, Context};
 use super::json::Json;
 
 /// A refusal at a JSON path of the permissions file.
@@ -18,48 +20,43 @@ fn refuse(path: impl Into<String>, message: impl Into<String>) -> Refusal {
     (path.into(), message.into())
 }
 
+/// The keys the file takes at the top (besides `$comment`), which the JSON
+/// Schema in docs/public/schemas/ must list too.
+pub const TOP_KEYS: &[&str] = &["format", "$schema", "$generated", "tables"];
+
 pub fn read(
     root: &Json,
     schema: &Schema,
     relations: &BTreeMap<String, BTreeMap<String, CodegenRelation>>,
+    computed: &ComputedNames,
 ) -> Result<Permissions, Refusal> {
     let top = root
         .as_object()
         .ok_or_else(|| refuse("(top)", "must be an object"))?;
     for (key, _) in top {
-        if !matches!(
-            key.as_str(),
-            "format" | "$schema" | "$comment" | "defs" | "tables"
-        ) {
+        if key == "defs" {
             return Err(refuse(
-                "(top)",
-                format!("unknown key `{key}`; this file takes `format`, `defs` and `tables`"),
+                "defs",
+                "`defs` was removed in alpha.66: inline each definition where it is \
+                 called, or author the app in schema.ts, where helpers are plain \
+                 functions",
             ));
         }
-    }
-    let mut defs = Defs::new();
-    if let Some(entries) = root.get("defs") {
-        let entries = entries
-            .as_object()
-            .ok_or_else(|| refuse("defs", "must be an object of `name($param)`: policy"))?;
-        for (signature, body) in entries {
-            let path = format!("defs.{signature}");
-            let (name, params) = expr::parse_signature(signature)
-                .map_err(|e| refuse("defs", e.render(signature)))?;
-            if defs.contains_key(&name) {
-                return Err(refuse(&path, format!("`{name}` is defined twice")));
-            }
-            let body = read_body(body, &path)?;
-            defs.insert(name, Def { params, body });
+        if key != "$comment" && !TOP_KEYS.contains(&key.as_str()) {
+            return Err(refuse(
+                "(top)",
+                format!(
+                    "unknown key `{key}`{}; this file takes `$schema` and `tables`",
+                    expr::did_you_mean(key, TOP_KEYS.iter().copied())
+                ),
+            ));
         }
     }
     let context = Context {
         schema,
         relations,
-        defs: &defs,
+        computed,
     };
-    // A definition must compile on its own terms too: its body is checked
-    // where it is called, and here for recursion through any table.
     let mut permissions = Permissions::new();
     let Some(tables) = root.get("tables") else {
         return Ok(permissions);
@@ -69,6 +66,11 @@ pub fn read(
         .ok_or_else(|| refuse("tables", "must be an object of table: policies"))?;
     for (table, ops) in tables {
         let path = format!("tables.{table}");
+        // Jazz sets its own system tables' policies, whatever the schema
+        // holds.
+        if crate::schema::is_system_table(table) {
+            return Err(refuse(&path, super::app_file::reserved_table_name(table)));
+        }
         if schema.get(&TableName::from(table.as_str())).is_none() {
             let names: Vec<String> = schema.keys().map(|t| t.as_str().to_string()).collect();
             return Err(refuse(
@@ -119,6 +121,15 @@ pub fn read(
                         _ => policies.delete = operation,
                     }
                 }
+                // `"true"`, `"false"` or a rule over `hasCurrentAccess()`,
+                // `hasHistoricalAccess()` and `past(…)`.
+                "readHistory" => {
+                    policies.history = match compile(policy, &op_path, &context, table)? {
+                        PolicyExpr::True => HistoryPolicy::All,
+                        PolicyExpr::False => HistoryPolicy::None,
+                        rule => HistoryPolicy::Rule(rule),
+                    };
+                }
                 "update" => {
                     let old_new = policy
                         .as_object()
@@ -161,11 +172,42 @@ pub fn read(
                     return Err(refuse(
                         &path,
                         format!(
-                            "unknown operation `{other}`{}; a table takes read, insert, update and delete",
-                            expr::did_you_mean(other, ["read", "insert", "update", "delete"])
+                            "unknown operation `{other}`{}; a table takes read, insert, update, \
+                             delete and readHistory",
+                            expr::did_you_mean(
+                                other,
+                                ["read", "insert", "update", "delete", "readHistory"]
+                            )
                         ),
                     ));
                 }
+            }
+        }
+        let history = match &policies.history {
+            HistoryPolicy::Rule(rule) => Some(rule),
+            _ => None,
+        };
+        if let Some(rule) = history {
+            jazz_model::model::public_schema_convert::check_history_rule_expr(rule, "")
+                .map_err(|error| refuse(format!("{path}.readHistory"), error.message()))?;
+        }
+        let clauses = super::policy_clauses(&policies)
+            .into_iter()
+            .map(|(op, policy)| (op, [policy.using.as_ref(), policy.with_check.as_ref()]))
+            .chain(history.map(|rule| ("readHistory", [Some(rule), None])));
+        for (op, exprs) in clauses {
+            if let Some(system) = exprs
+                .into_iter()
+                .flatten()
+                .find_map(super::encryption::reaches_system_table)
+            {
+                return Err(refuse(
+                    format!("{path}.{op}"),
+                    format!(
+                        "the policy reaches {system}, one of Jazz's system tables; an app policy \
+                         may only test the members table with `exists __e2ee_members(…)`"
+                    ),
+                ));
             }
         }
         if policies != TablePolicies::default() {
@@ -188,11 +230,19 @@ fn is_two_sided(value: &Json) -> bool {
     })
 }
 
-fn read_body(value: &Json, path: &str) -> Result<DefBody, Refusal> {
+/// A policy read, before it is compiled: an expression (with its source,
+/// for error reports) or an `anyOf` / `allOf` of policies.
+enum Body {
+    Expr(Ast, String),
+    AnyOf(Vec<Body>),
+    AllOf(Vec<Body>),
+}
+
+fn read_body(value: &Json, path: &str) -> Result<Body, Refusal> {
     match value {
         Json::String(source) => {
             let ast = expr::parse(source).map_err(|e| refuse(path, e.render(source)))?;
-            Ok(DefBody::Expr(ast, source.clone()))
+            Ok(Body::Expr(ast, source.clone()))
         }
         Json::Object(entries) => {
             let key = |k: &str| value.get(k);
@@ -206,7 +256,7 @@ fn read_body(value: &Json, path: &str) -> Result<DefBody, Refusal> {
                     ));
                 }
             }
-            let list = |items: &Json, kind: &str| -> Result<Vec<DefBody>, Refusal> {
+            let list = |items: &Json, kind: &str| -> Result<Vec<Body>, Refusal> {
                 match items {
                     Json::Array(items) if !items.is_empty() => items
                         .iter()
@@ -220,8 +270,8 @@ fn read_body(value: &Json, path: &str) -> Result<DefBody, Refusal> {
                 }
             };
             match (key("anyOf"), key("allOf"), key("where")) {
-                (Some(items), None, None) => Ok(DefBody::AnyOf(list(items, "anyOf")?)),
-                (None, Some(items), None) => Ok(DefBody::AllOf(list(items, "allOf")?)),
+                (Some(items), None, None) => Ok(Body::AnyOf(list(items, "anyOf")?)),
+                (None, Some(items), None) => Ok(Body::AllOf(list(items, "allOf")?)),
                 (None, None, Some(inner)) => read_body(inner, &format!("{path}.where")),
                 _ => Err(refuse(
                     path,
@@ -260,23 +310,23 @@ fn compile(
 }
 
 fn compile_body(
-    body: &DefBody,
+    body: &Body,
     path: &str,
     context: &Context<'_>,
     table: &str,
 ) -> Result<PolicyExpr, Refusal> {
     match body {
-        DefBody::Expr(ast, source) => {
+        Body::Expr(ast, source) => {
             expr::compile(ast, context, table).map_err(|e| refuse(path, e.render(source)))
         }
-        DefBody::AnyOf(items) => Ok(PolicyExpr::Or(
+        Body::AnyOf(items) => Ok(PolicyExpr::Or(
             items
                 .iter()
                 .enumerate()
                 .map(|(i, item)| compile_body(item, &format!("{path}.anyOf[{i}]"), context, table))
                 .collect::<Result<_, _>>()?,
         )),
-        DefBody::AllOf(items) => Ok(PolicyExpr::And(
+        Body::AllOf(items) => Ok(PolicyExpr::And(
             items
                 .iter()
                 .enumerate()
@@ -286,17 +336,17 @@ fn compile_body(
     }
 }
 
-/// The file for `permissions`, with no `defs` (TS inlines its helpers).
+/// The file for `permissions`.
 pub fn write(
     permissions: &Permissions,
     schema: &Schema,
     relations: &BTreeMap<String, BTreeMap<String, CodegenRelation>>,
 ) -> Result<Json, String> {
-    let defs = Defs::new();
+    let computed = ComputedNames::new();
     let context = Context {
         schema,
         relations,
-        defs: &defs,
+        computed: &computed,
     };
     let mut tables = Vec::new();
     for (table, policies) in permissions {
@@ -343,6 +393,15 @@ pub fn write(
             Ok(())
         };
         one_sided("read", &policies.select, true, &mut ops)?;
+        match &policies.history {
+            HistoryPolicy::Omitted => {}
+            HistoryPolicy::None => ops.push(("readHistory".into(), Json::String("false".into()))),
+            HistoryPolicy::All => ops.push(("readHistory".into(), Json::String("true".into()))),
+            HistoryPolicy::Rule(rule) => ops.push((
+                "readHistory".to_string(),
+                print(rule).map_err(|e| at("readHistory", e))?,
+            )),
+        }
         one_sided("insert", &policies.insert, false, &mut ops)?;
         match (&policies.update.using, &policies.update.with_check) {
             (None, None) => {}
@@ -372,10 +431,7 @@ pub fn write(
         one_sided("delete", &policies.delete, true, &mut ops)?;
         tables.push((name.to_string(), Json::Object(ops)));
     }
-    Ok(Json::Object(vec![
-        ("format".into(), Json::Number(super::FORMAT.to_string())),
-        ("tables".into(), Json::Object(tables)),
-    ]))
+    Ok(Json::Object(vec![("tables".into(), Json::Object(tables))]))
 }
 
 /// A policy at the top: `or` and `and` as anyOf / allOf objects, the rest as

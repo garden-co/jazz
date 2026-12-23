@@ -1,10 +1,11 @@
 //! The store's catalogue as rows (`_jazz_schemas`, `_jazz_lenses`,
 //! `_jazz_permissions`): what a deploy publishes reads back as it was
 //! written, a reopened store admits every version again from its own rows,
-//! a change that fails leaves nothing behind, and every permissions
-//! revision is kept.
+//! and a change that fails leaves nothing behind. A deploy never makes a
+//! schema current: the store installs it when it opens under it.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 
@@ -13,9 +14,9 @@ use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid};
 use jazz::schema::JazzSchema;
 use jazz::tools::public_schema::{
-    ColumnDescriptor, EnumCaseDescriptor, PolicyExpr, RelationCmpOp, RelationColumnRef,
-    RelationExpr, RelationPredicate, RelationValueRef, RowDescriptor, Schema, SchemaHash,
-    TableName, TablePolicies, TableSchema,
+    ColumnDescriptor, LegacyEnumCase, PolicyExpr, RelationCmpOp, RelationColumnRef, RelationExpr,
+    RelationPredicate, RelationValueRef, RowDescriptor, Schema, SchemaHash, TableName,
+    TablePolicies, TableSchema,
 };
 use jazz::tools::schema_lens::runtime::compile_lens;
 use jazz::tools::schema_lens::{Lens, LensOp, LensTransform};
@@ -105,12 +106,12 @@ fn open_at(schema: JazzSchema, path: &std::path::Path) -> Db {
         FileOptions::default(),
     ))
     .unwrap();
-    db.set_authority();
+    jazz::db::block_on(db.set_authority()).unwrap();
     db
 }
 
-/// Publish `v2` with its lens from `v1` and make it current with
-/// `policies` at `revision`.
+/// Publish `v2` with its lens from `v1`, and record permissions revision
+/// `revision` selecting it with `policies`.
 fn deploy(v1: &Schema, v2: &Schema, policies: TablePolicies, revision: u64) -> CatalogueChange {
     let lens = rename(v1, v2);
     let migration = compile_lens(&lens, v1, v2).unwrap();
@@ -132,8 +133,7 @@ fn deploy(v1: &Schema, v2: &Schema, policies: TablePolicies, revision: u64) -> C
             permissions: vec![(revision, SchemaHash::compute(v2), permissions, 3)],
             ..Default::default()
         },
-        admit: vec![(compile_schema(v2), vec![migration.clone()])],
-        activate: Some((revision, current, vec![migration])),
+        admit: vec![(compile_schema(v2), vec![migration])],
     }
 }
 
@@ -168,11 +168,21 @@ fn a_deploy_reads_back_as_it_was_published() {
         head.permissions,
         BTreeMap::from([(TableName::new("notes"), subject_policies())])
     );
-    assert!(head.activated_seq.is_some());
+    // Recorded, not activated: the running store keeps its schema.
+    assert_eq!(head.activated_seq, None);
+    assert_eq!(
+        db.current_schema().version_id(),
+        compile_schema(&v1).version_id()
+    );
+    drop(db);
+
+    // Opened under v2 with its policies, the store installs it.
+    let db = open_at(with_policies(&v2, subject_policies()), &path);
     assert_eq!(
         db.current_schema().public_schema()[&TableName::new("notes")].policies,
         subject_policies()
     );
+    assert_eq!(db.catalogue().unwrap().permissions.len(), 1);
 }
 
 #[test]
@@ -249,11 +259,6 @@ fn a_failed_change_leaves_the_catalogue_and_schema_as_they_were() {
         .build();
     let mut change = deploy(&v1, &v2, allow_all_policies(), 1);
     change.admit.push((compile_schema(&required), Vec::new()));
-    change.activate = Some((
-        1,
-        with_policies(&required, allow_all_policies()),
-        Vec::new(),
-    ));
     assert!(block_on(db.apply_catalogue(change)).is_err());
     assert_eq!(db.catalogue().unwrap(), before);
     assert_eq!(
@@ -266,45 +271,6 @@ fn a_failed_change_leaves_the_catalogue_and_schema_as_they_were() {
     assert_eq!(db.catalogue().unwrap(), before);
     block_on(db.apply_catalogue(deploy(&v1, &v2, allow_all_policies(), 1))).unwrap();
     assert_eq!(db.catalogue().unwrap().head().unwrap().revision, 1);
-}
-
-#[test]
-fn every_permissions_revision_is_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("store.sqlite");
-    let (v1, v2) = (notes("text"), notes("body"));
-    let db = open_at(compile_schema(&v1), &path);
-    block_on(db.apply_catalogue(deploy(&v1, &v2, allow_all_policies(), 1))).unwrap();
-    let first = db.catalogue().unwrap().head().unwrap().clone();
-    // Only the write policy changes: reads take effect where they did.
-    let writes_only = TablePolicies {
-        insert: TablePolicies::default().insert,
-        ..allow_all_policies()
-    };
-    block_on(db.apply_catalogue(CatalogueChange {
-        activate: Some((2, with_policies(&v2, writes_only.clone()), Vec::new())),
-        ..CatalogueChange::default()
-    }))
-    .unwrap();
-    // Reads change too.
-    block_on(db.apply_catalogue(CatalogueChange {
-        activate: Some((3, with_policies(&v2, subject_policies()), Vec::new())),
-        ..CatalogueChange::default()
-    }))
-    .unwrap();
-    let rows = db.catalogue().unwrap();
-    let revisions: Vec<_> = rows.permissions.iter().map(|row| row.revision).collect();
-    assert_eq!(revisions, vec![1, 2, 3]);
-    assert_eq!(rows.permissions[0], first);
-    assert_eq!(rows.permissions[1].activated_seq, first.activated_seq);
-    assert_eq!(
-        rows.permissions[1].permissions,
-        BTreeMap::from([(TableName::new("notes"), writes_only)])
-    );
-    assert_eq!(
-        rows.permissions[2].permissions,
-        BTreeMap::from([(TableName::new("notes"), subject_policies())])
-    );
 }
 
 /// Publish `put` alone (no admission) and read the catalogue back.
@@ -334,10 +300,6 @@ fn column(name: &str, column_type: ColumnType) -> ColumnDescriptor {
 /// nested, relation and session policies.
 #[test]
 fn every_definition_shape_reads_back_equal_after_a_reopen() {
-    let case = |name: &str| EnumCaseDescriptor {
-        name: name.to_owned(),
-        fields: vec![column("note", ColumnType::Text).nullable()],
-    };
     let wide = TableSchema {
         columns: RowDescriptor::new(vec![
             // Declared out of name order: column order is kept.
@@ -359,16 +321,27 @@ fn every_definition_shape_reads_back_equal_after_a_reopen() {
             )
             .default(Value::Text("glad".into())),
             column(
-                "state",
-                ColumnType::EnumPayload {
-                    cases: vec![case("open"), case("closed")],
-                },
-            )
-            .nullable(),
-            column(
                 "doc",
                 ColumnType::Json {
                     schema: Some(serde_json::json!({"type": "object", "required": ["a"]})),
+                },
+            )
+            .nullable(),
+            // An enum with payload fields, as a store of 2.0.0-alpha.64 or
+            // earlier may still hold in its history.
+            column(
+                "state",
+                ColumnType::LegacyEnumPayload {
+                    cases: vec![
+                        LegacyEnumCase {
+                            name: "open".into(),
+                            fields: vec![column("note", ColumnType::Text).nullable()],
+                        },
+                        LegacyEnumCase {
+                            name: "closed".into(),
+                            fields: vec![],
+                        },
+                    ],
                 },
             )
             .nullable(),
@@ -384,6 +357,7 @@ fn every_definition_shape_reads_back_equal_after_a_reopen() {
         indexed_columns: Some(vec!["zeta".into(), "owner".into()]),
         composite_indexes: vec![vec!["owner".into(), "at".into()]],
         policies: TablePolicies::default(),
+        sharding: None,
         branch_by: vec!["branch".into()],
         history: Default::default(),
     };
@@ -598,4 +572,39 @@ fn a_non_finite_double_is_refused_when_written() {
         assert_eq!(error.code, jazz::db::ErrorCode::Schema);
     }
     assert_eq!(db.catalogue().unwrap(), before);
+}
+
+/// A host's read-only reader beside the store's writer sees a bundle the
+/// writer publishes after the reader first read the catalogue, before the
+/// catalogue tables existed:
+///
+/// ```text
+/// reader ──catalogue: no bundles──► writer ──apply_catalogue──► reader: 1 bundle
+/// ```
+#[test]
+fn a_reader_sees_bundles_published_after_its_first_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let schema = notes("text");
+    let hash = SchemaHash::compute(&schema);
+    let db = open_at(compile_schema(&schema), &path);
+    let reader = jazz::host::HostReader::open(&path, None).unwrap();
+    assert!(reader.catalogue().unwrap().bundles.is_empty());
+    let perms: jazz::catalogue::Permissions = [(TableName::new("notes"), TablePolicies::new())]
+        .into_iter()
+        .collect();
+    block_on(db.apply_catalogue(CatalogueChange {
+        put: CataloguePut {
+            bundles: vec![(hash, perms, 1)],
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(db.catalogue().unwrap().bundles.len(), 1, "writer sees it");
+    assert_eq!(
+        reader.catalogue().unwrap().bundles.len(),
+        1,
+        "reader sees it"
+    );
 }

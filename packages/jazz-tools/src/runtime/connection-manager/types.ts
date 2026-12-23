@@ -146,9 +146,15 @@ export abstract class ConnectionManager {
       schema: runtimeSchema,
       migrations: shippedMigrations(schema),
       onAuthFailure: (reason) => this.host.markUnauthenticated(reason),
+      // Admitted again: the refusal's reason (`db.getAuthState().error`, and
+      // the sync status's `authReason`) no longer holds, as `onAuthRestored`
+      // clears it for a browser worker's connection.
+      onAuthRestored: () => this.host.clearAuthError(),
       foregroundNodeLease: this.foregroundNodeLease,
     });
-    client.onMutationError((event) => this.host.onMutationError(event));
+    // Every rejection, handled ones included: the Db decides which of its
+    // listeners asked for which.
+    client.onMutationError((event) => this.host.onMutationError(event), { includeHandled: true });
     setCredentialRenewal(client, (reason) => this.host.renewsCredential?.(reason) === true);
 
     this.client = client;
@@ -280,17 +286,31 @@ export abstract class ConnectionManager {
     signal.addEventListener("abort", cancel, { once: true });
   }
 
+  /** The client the sync status is about: this manager's own, or the one its source shares. */
+  private get statusClient(): JazzClient | null {
+    return this.client ?? this.host.runtimeSource?.sharedClient?.() ?? null;
+  }
+
   /** Whether this Db's writes reached the server; see {@link SyncStatus}. */
   syncStatus(): SyncStatus {
     const link = this.linkStatus();
     // Without a server, local commits are never uploaded, so none wait.
     if (link.state === "local-only") return syncStatus(link);
-    const runtime = this.client?.getRuntime();
+    const runtime = this.statusClient?.getRuntime();
     return syncStatus(
       link,
       runtime?.uploadStatus?.() ?? NO_UPLOADS,
       runtime?.lastLinkFailure?.() ?? null,
     );
+  }
+
+  /**
+   * Ids of `table`'s rows with a write the server has not decided yet, or
+   * `null` while no runtime can tell (none created yet, or one without the
+   * report): never an empty answer for "unknown".
+   */
+  pendingUploadRows(table: string): readonly string[] | null {
+    return this.statusClient?.getRuntime()?.pendingUploadRows?.(table) ?? null;
   }
 
   /** The upstream connection as the app sees it, including explicit disconnects. */
@@ -305,7 +325,7 @@ export abstract class ConnectionManager {
 
   /** The transport's own view, once a server is configured and not explicitly offline. */
   protected transportLinkStatus(): LinkStatus {
-    const link = this.client?.getRuntime().upstreamLinkStatus?.() ?? CONNECTING;
+    const link = this.statusClient?.getRuntime().upstreamLinkStatus?.() ?? CONNECTING;
     // A configured server whose transport has not been requested yet is
     // about to be connected by this manager, not absent.
     return link.state === "local-only" ? CONNECTING : link;
@@ -336,10 +356,11 @@ export abstract class ConnectionManager {
 
   /** Follow the current client's runtime while anyone listens. */
   private bindSyncStatus(): void {
-    if (this.syncStatusBinding || !this.client || this.syncStatusListeners.size === 0) return;
+    const client = this.statusClient;
+    if (this.syncStatusBinding || !client || this.syncStatusListeners.size === 0) return;
     const binding = new AbortController();
     this.syncStatusBinding = binding;
-    this.client.getRuntime().onSyncStatusChange?.(() => this.notifySyncStatus(), binding.signal);
+    client.getRuntime().onSyncStatusChange?.(() => this.notifySyncStatus(), binding.signal);
     // The client's arrival may already change the status (a recovered
     // pending write, a transport that is now being requested).
     this.notifySyncStatus();
@@ -363,6 +384,7 @@ export abstract class ConnectionManager {
     await runtime.waitForPendingWrites("global", {
       throughOutage: true,
       signal,
+      sync: {},
     });
   }
 

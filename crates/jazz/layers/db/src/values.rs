@@ -1,7 +1,9 @@
 //! Jazz values in SQLite cells, the schema as SQLite sees it, and rows.
 
+use crate::storage::SqlConnection;
+use crate::storage::Storage;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,8 +12,10 @@ use crate::options::{Error, ErrorCode};
 use crate::records::{OwnedRecord, RecordDescriptor, Value, ValueType};
 use crate::result_tree::{ResultNode, ResultRelation};
 use crate::schema::JazzSchema;
+use crate::storage::Cell as ValueRef;
 use crate::tools::{PolicyExpr, TablePolicies};
-use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+#[cfg(feature = "sqlite")]
+use rusqlite::types::{ToSql, ToSqlOutput};
 
 pub(crate) fn unsupported(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Query, format!("{what} is not supported yet"))
@@ -21,48 +25,35 @@ pub(crate) fn query_error(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Query, what.to_string())
 }
 
-/// One-row queries through the connection's statement cache. jazz-db asks
-/// the same few shapes per row (a row's state, an interned author), so
-/// re-parsing each one costs more than running it.
-pub(crate) trait CachedRow {
-    fn cached_row<T, P, F>(&self, sql: &str, params: P, f: F) -> rusqlite::Result<T>
-    where
-        P: rusqlite::Params,
-        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>;
-}
-
-impl CachedRow for rusqlite::Connection {
-    fn cached_row<T, P, F>(&self, sql: &str, params: P, f: F) -> rusqlite::Result<T>
-    where
-        P: rusqlite::Params,
-        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
+    let error = error.into();
+    #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+    if let crate::storage::SqlError::Backend {
+        code: Some(code), ..
+    } = &error
     {
-        self.prepare_cached(sql)?.query_row(params, f)
+        crate::db::read_pool::note_refused_write(*code);
     }
-}
-
-pub(crate) fn storage(error: rusqlite::Error) -> Error {
     // Only the large-value collation and functions interrupt a statement,
     // when a chunk it needs is not local (see `crate::large`).
-    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+    if matches!(error, crate::storage::SqlError::Backend { code: Some(code), .. } if code & 0xff == crate::storage::SQLITE_INTERRUPT)
+    {
         return crate::large::missing();
     }
     Error::new(ErrorCode::Storage, error.to_string())
 }
 
-/// Open `SAVEPOINT name`; [`end_savepoint`] closes it.
-pub(crate) fn begin_savepoint(conn: &rusqlite::Connection, name: &str) -> Result<(), Error> {
-    conn.execute_batch(&format!("SAVEPOINT {name}"))
-        .map_err(storage)?;
-    TAG_UNDO.with(|undo| {
-        undo.borrow_mut()
-            .entry(undo_key(conn))
-            .or_default()
-            .push(Vec::new())
-    });
-    Ok(())
+/// Open a tag-undo log for a scope opening on `conn` ([`close_tag_undo`]
+/// closes it).
+pub(crate) fn open_tag_undo(key: usize) {
+    let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().entry(key).or_default().push(Vec::new()));
 }
 
+// Every access to `TAG_UNDO` and `ROLLBACKS` goes through `try_with`: a
+// store can be dropped, and roll back and forget its logs, by another
+// thread-local's destructor at thread exit (a host's queue of pending
+// promises holding the store's last handle), after these are destroyed.
+// A thread that is exiting has nothing left to undo or count.
 thread_local! {
     /// By connection: each open savepoint's undo log, innermost last: the
     /// enum columns whose tags changed inside it, as they were before.
@@ -70,18 +61,25 @@ thread_local! {
         RefCell::default();
 }
 
-/// A connection's key in [`TAG_UNDO`]: its SQLite handle, which moving the
-/// `Connection` keeps.
-fn undo_key(conn: &rusqlite::Connection) -> usize {
-    // SAFETY: the handle is only compared, never dereferenced.
-    unsafe { conn.handle() as usize }
+/// A store's key in [`TAG_UNDO`] ([`Storage::key`]).
+fn undo_key<Driver: SqlConnection>(conn: &Storage<Driver>) -> usize {
+    conn.key()
 }
 
 /// Drop `conn`'s undo logs as it closes: a savepoint left open dies with
 /// it, and a later connection may get its handle's address.
-pub(crate) fn forget_tag_undo(conn: &rusqlite::Connection) {
-    TAG_UNDO.with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
-    ROLLBACKS.with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
+pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
+    let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
+    let _ = ROLLBACKS.try_with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
+}
+
+/// Whether `conn` holds Jazz table `name`, asked through
+/// `pragma_table_list` ([`crate::schema_objects`]), which reads no stored row.
+pub(crate) async fn has_jazz_table<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    name: &'static str,
+) -> Result<bool, Error> {
+    crate::schema_objects::has_table(conn, name).await
 }
 
 thread_local! {
@@ -91,31 +89,38 @@ thread_local! {
     static ROLLBACKS: RefCell<std::collections::HashMap<usize, u64>> = RefCell::default();
 }
 
-/// How many rollbacks `conn` has seen (see [`ROLLBACKS`]).
-pub(crate) fn rollbacks(conn: &rusqlite::Connection) -> u64 {
-    ROLLBACKS.with(|rollbacks| {
-        rollbacks
-            .borrow()
-            .get(&undo_key(conn))
-            .copied()
-            .unwrap_or(0)
-    })
+/// How many rollbacks `conn` has seen (see [`ROLLBACKS`]); `u64::MAX`
+/// once the thread is exiting (its count is gone), so a cache that noted
+/// a real count before then no longer matches.
+pub(crate) fn rollbacks<Driver: SqlConnection>(conn: &Storage<Driver>) -> u64 {
+    ROLLBACKS
+        .try_with(|rollbacks| {
+            rollbacks
+                .borrow()
+                .get(&undo_key(conn))
+                .copied()
+                .unwrap_or(0)
+        })
+        .unwrap_or(u64::MAX)
 }
 
 /// Count a rollback on the connection whose [`rollback_key`] is `key`.
 pub(crate) fn note_rollback(key: usize) {
-    ROLLBACKS.with(|rollbacks| *rollbacks.borrow_mut().entry(key).or_default() += 1);
+    let _ = ROLLBACKS.try_with(|rollbacks| *rollbacks.borrow_mut().entry(key).or_default() += 1);
 }
 
 /// `conn`'s key for [`note_rollback`], for a hook that cannot borrow it.
-pub(crate) fn rollback_key(conn: &rusqlite::Connection) -> usize {
+pub(crate) fn rollback_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
     undo_key(conn)
 }
 
 /// Stored enum column `tags` is about to change on `conn`: the innermost
 /// open savepoint logs how it was, once, to put back if it rolls back.
-pub(crate) fn tags_changing(conn: &rusqlite::Connection, tags: &ColumnTags) {
-    TAG_UNDO.with(|undo| {
+pub(crate) fn tags_changing<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tags: &ColumnTags,
+) {
+    let _ = TAG_UNDO.try_with(|undo| {
         if let Some(frame) = undo
             .borrow_mut()
             .get_mut(&undo_key(conn))
@@ -131,10 +136,9 @@ pub(crate) fn tags_changing(conn: &rusqlite::Connection, tags: &ColumnTags) {
 /// the enclosing savepoint's (the outermost's are committed); rolled back,
 /// its columns' tags are put back. `all` closes every open log (SQLite
 /// rolled the whole transaction back).
-fn close_tag_undo(conn: &rusqlite::Connection, kept: bool, all: bool) {
-    TAG_UNDO.with(|undo| {
+pub(crate) fn close_tag_undo(key: usize, kept: bool, all: bool) {
+    let _ = TAG_UNDO.try_with(|undo| {
         let mut undo = undo.borrow_mut();
-        let key = undo_key(conn);
         let Some(frames) = undo.get_mut(&key) else {
             return;
         };
@@ -155,6 +159,7 @@ fn close_tag_undo(conn: &rusqlite::Connection, kept: bool, all: bool) {
                 (false, _) => {
                     for (tags, before) in frame.into_iter().rev() {
                         *tags.borrow_mut() = before;
+                        tags_changed();
                     }
                 }
             }
@@ -163,60 +168,6 @@ fn close_tag_undo(conn: &rusqlite::Connection, kept: bool, all: bool) {
             undo.remove(&key);
         }
     });
-}
-
-/// Release `SAVEPOINT name` (`keep`), or roll back everything since it. SQLite
-/// rolls a whole transaction back by itself after some errors (a full disk,
-/// an I/O error); then the savepoint is gone and there is nothing to undo.
-pub(crate) fn end_savepoint(
-    conn: &rusqlite::Connection,
-    name: &str,
-    keep: bool,
-) -> Result<(), Error> {
-    let sql = if keep {
-        format!("RELEASE {name}")
-    } else {
-        format!("ROLLBACK TO {name}; RELEASE {name}")
-    };
-    match conn.execute_batch(&sql) {
-        Ok(()) => {
-            close_tag_undo(conn, keep, false);
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            Ok(())
-        }
-        Err(error) => {
-            // In autocommit mode SQLite already rolled everything back;
-            // otherwise the savepoint is still open (a busy RELEASE, say),
-            // and so is its log.
-            if conn.is_autocommit() {
-                close_tag_undo(conn, false, true);
-            }
-            // The `ROLLBACK TO` may have run before its `RELEASE` failed:
-            // counting one too many only drops a cache entry.
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            if !keep && conn.is_autocommit() {
-                Ok(())
-            } else {
-                Err(storage(error))
-            }
-        }
-    }
-}
-
-/// Run `f` inside `SAVEPOINT name`: kept if it succeeds, undone if not.
-pub(crate) fn in_savepoint<T>(
-    conn: &rusqlite::Connection,
-    name: &str,
-    f: impl FnOnce() -> Result<T, Error>,
-) -> Result<T, Error> {
-    begin_savepoint(conn, name)?;
-    let result = f();
-    end_savepoint(conn, name, result.is_ok())?;
-    result
 }
 
 /// One SQLite value, as bound or read. Text holds raw bytes, which SQLite
@@ -231,6 +182,35 @@ pub enum Sql {
 }
 
 impl Sql {
+    /// The value as an in-process key: a type tag, then the payload (bytes
+    /// as hex). Two values get the same key exactly when their `Debug`
+    /// prints are equal (the form keys used before), without running the
+    /// formatter: the tag keeps the variants apart, an integer prints in
+    /// decimal, a real by its bits (shortest round-trip printing is
+    /// injective on non-NaN reals, -0.0 included) and every NaN as one key,
+    /// as `Debug` prints them all as `NaN` (SQLite stores none, see
+    /// [`to_sql`]). Keys are compared and hashed in this process only.
+    pub(crate) fn key(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let hex = |tag: char, bytes: &[u8]| {
+            let mut out = String::with_capacity(1 + 2 * bytes.len());
+            out.push(tag);
+            for byte in bytes {
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+            out
+        };
+        match self {
+            Sql::Null => "N".to_owned(),
+            Sql::Integer(v) => format!("I{v}"),
+            Sql::Real(v) if v.is_nan() => "RNaN".to_owned(),
+            Sql::Real(v) => hex('R', &v.to_bits().to_be_bytes()),
+            Sql::Text(bytes) => hex('T', bytes),
+            Sql::Blob(bytes) => hex('B', bytes),
+        }
+    }
+
     pub(crate) fn as_ref(&self) -> ValueRef<'_> {
         match self {
             Sql::Null => ValueRef::Null,
@@ -239,6 +219,13 @@ impl Sql {
             Sql::Text(v) => ValueRef::Text(v),
             Sql::Blob(v) => ValueRef::Blob(v),
         }
+    }
+}
+
+impl Sql {
+    /// The value as SQLite holds it, borrowed.
+    pub(crate) fn as_value_ref(&self) -> ValueRef<'_> {
+        self.as_ref()
     }
 }
 
@@ -254,15 +241,10 @@ impl From<ValueRef<'_>> for Sql {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl ToSql for Sql {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(self.as_ref()))
-    }
-}
-
-impl FromSql for Sql {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        Ok(Sql::from(value))
+        Ok(ToSqlOutput::Borrowed(self.as_ref().into()))
     }
 }
 
@@ -288,7 +270,7 @@ pub(crate) fn to_sql(value: &Value) -> Result<Option<Sql>, Error> {
         Value::String(v) => Sql::Text(v.as_bytes().to_vec()),
         Value::Bytes(v) => Sql::Blob(v.clone()),
         // A chunked cell names an epoch, which only a store has: descriptors
-        // are stored through `Inner::large_cell`.
+        // are stored through `Store::large_cell`.
         Value::Large(_) => return Err(unsupported("a large-value descriptor as a literal")),
         Value::Uuid(v) => Sql::Blob(v.as_bytes().to_vec()),
         Value::EnumTag(v) => Sql::Integer(*v as i64),
@@ -377,17 +359,17 @@ pub(crate) fn array_needle(sql: Sql) -> Sql {
 }
 
 /// Decode column `column`'s cell (see [`cell_from_sql`]).
-pub(crate) fn column_from_sql(
+pub(crate) async fn column_from_sql(
     column: &Column,
     cell: ValueRef<'_>,
     chunks: &crate::large::Chunks,
 ) -> Result<Option<Value>, Error> {
-    cell_from_sql(&column.ty, column.tags.as_ref(), cell, chunks)
+    cell_from_sql(&column.ty, column.tags.as_ref(), cell, chunks).await
 }
 
 /// Decode a cell of type `ty`: an enum column's (with `tags`) as its
 /// variant names, any other as [`from_sql`] does.
-pub(crate) fn cell_from_sql(
+pub(crate) async fn cell_from_sql(
     ty: &ValueType,
     tags: Option<&ColumnTags>,
     cell: ValueRef<'_>,
@@ -395,14 +377,14 @@ pub(crate) fn cell_from_sql(
 ) -> Result<Option<Value>, Error> {
     match tags {
         Some(tags) => enum_value(&tags.borrow(), ty, cell),
-        None => from_sql(ty, cell, chunks),
+        None => from_sql(ty, cell, chunks).await,
     }
 }
 
 /// Decode a SQLite cell by the column's declared type, reading a chunked
 /// large value's chunks. `None` is a NULL in a non-nullable column, which
 /// only an unwritten cell can hold.
-pub(crate) fn from_sql(
+async fn from_sql(
     ty: &ValueType,
     cell: ValueRef<'_>,
     chunks: &crate::large::Chunks,
@@ -410,17 +392,17 @@ pub(crate) fn from_sql(
     if let ValueType::Nullable(inner) = ty {
         return Ok(Some(match cell {
             ValueRef::Null => Value::Nullable(None),
-            cell => Value::Nullable(from_sql(inner, cell, chunks)?.map(Box::new)),
+            cell => Value::Nullable(Box::pin(from_sql(inner, cell, chunks)).await?.map(Box::new)),
         }));
     }
     match (ty, cell) {
         (ValueType::String, ValueRef::Text(_) | ValueRef::Integer(_)) => {
-            return Ok(String::from_utf8(chunks.materialize(cell)?)
+            return Ok(String::from_utf8(chunks.materialize(cell).await?)
                 .ok()
                 .map(Value::String));
         }
         (ValueType::Bytes, ValueRef::Blob(_) | ValueRef::Integer(_)) => {
-            return Ok(Some(Value::Bytes(chunks.materialize(cell)?)));
+            return Ok(Some(Value::Bytes(chunks.materialize(cell).await?)));
         }
         // An author record, read as a JSON array of its fields (see
         // `compile::column_sql`).
@@ -514,34 +496,120 @@ fn decode_fixed(ty: &ValueType, cell: ValueRef<'_>) -> Option<Value> {
 #[derive(Clone, Debug)]
 pub struct Column {
     /// The name this schema reads and writes it by.
-    pub name: String,
+    pub(crate) name: String,
     /// The stored column's name: the name it was created under. A rename
     /// lens changes `name` only, so every schema version reads one column.
-    pub stored: String,
-    pub ty: ValueType,
-    pub default: Option<Value>,
-    pub json: bool,
+    pub(crate) stored: String,
+    pub(crate) ty: ValueType,
+    pub(crate) default: Option<Value>,
+    pub(crate) json: bool,
     /// How a column that holds JSON (a JSON column or an array of them)
     /// checks the values written to it; `None` for any other column.
-    pub json_type: Option<Rc<JsonCheck>>,
+    pub(crate) json_type: Option<Rc<JsonCheck>>,
     /// An enum column (or an array of enum values): the variants this
     /// schema declares. Its values are variant names everywhere above
     /// SQLite; its cells hold their tags (see [`EnumTags`]).
-    pub variants: Option<Rc<[String]>>,
+    pub(crate) variants: Option<Rc<[String]>>,
     /// The stored column's tags, shared by every schema storing it; set
     /// with `variants`.
-    pub tags: Option<ColumnTags>,
+    pub(crate) tags: Option<ColumnTags>,
     /// How concurrent writes to the column merge at the authority.
-    pub merge: crate::schema::MergeStrategy,
+    pub(crate) merge: crate::schema::MergeStrategy,
+    /// The merge-function version (`MERGE_FN`) a text-merging column merges
+    /// with (SPEC 4 `INV-HIST-24`): its schema's pin, else 1. Unused for
+    /// other strategies.
+    pub(crate) merge_fn: u32,
+    /// How a number written to the column reads, by the versions that
+    /// declare it; `None` where none is known to (a reopened store's column
+    /// before a version is taken into it).
+    pub(crate) counting: Option<Counting>,
+}
+
+/// How a number written to a column reads. A counter write travels as the
+/// change it makes and a plain write as the value itself, and nothing in
+/// the write tells them apart, so it reads as its writer's version declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counting {
+    /// A value.
+    Plain,
+    /// A change (`MergeStrategy::Counter`).
+    Changes,
+    /// Versions disagree: only the writer's tells (see
+    /// [`Schema::written_by`]).
+    Disputed,
 }
 
 impl Column {
-    pub fn nullable(&self) -> bool {
+    pub(crate) fn nullable(&self) -> bool {
         matches!(self.ty, ValueType::Nullable(_))
     }
 
+    /// Take `other`'s merge setting into this stored column, where `other` is
+    /// the same column as another version declares it. The versions' order
+    /// never matters, so a reopened store, which starts from the column's
+    /// name alone, ends where the live one was.
+    ///
+    /// For text and sets, a version that merges wins over one that does not,
+    /// then Html over Markdown over Text, then the newer merge function:
+    /// every version sends the whole value. Numbers are not alike (see
+    /// [`Counting`]): the column counts only while every version declaring
+    /// it does.
+    ///
+    /// `merges_text`: whether a text merge of `other`'s is taken.
+    fn join_merge(&mut self, other: &Column, merges_text: bool) {
+        use crate::schema::MergeStrategy::{Counter, GSet, Html, Lww, Markdown, Text};
+        let rank = |column: &Column| {
+            let strategy = match column.merge {
+                Lww | Counter => return None,
+                GSet | Text => 0,
+                Markdown => 1,
+                Html => 2,
+            };
+            Some((strategy, column.merge_fn))
+        };
+        if rank(other) > rank(self) && (merges_text || other.merge.text_format().is_none()) {
+            self.merge = other.merge;
+            self.merge_fn = other.merge_fn;
+        }
+        let counting = match (self.counting, other.counting) {
+            (Some(ours), Some(theirs)) if ours != theirs => Some(Counting::Disputed),
+            (ours, theirs) => ours.or(theirs),
+        };
+        self.count_as(counting);
+    }
+
+    /// Read a number written to the column as `counting` says.
+    fn count_as(&mut self, counting: Option<Counting>) {
+        use crate::schema::MergeStrategy::{Counter, Lww};
+        self.counting = counting;
+        match counting {
+            Some(Counting::Changes) => self.merge = Counter,
+            Some(Counting::Plain | Counting::Disputed) if self.merge == Counter => {
+                self.merge = Lww;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the column holds a whole number.
+    pub(crate) fn is_integer(&self) -> bool {
+        let mut ty = &self.ty;
+        while let ValueType::Nullable(inner) = ty {
+            ty = inner;
+        }
+        matches!(
+            ty,
+            ValueType::U8
+                | ValueType::U16
+                | ValueType::U32
+                | ValueType::U64
+                | ValueType::I32
+                | ValueType::I64
+        )
+    }
+
     /// Whether the column holds enum values.
-    pub fn is_enum(&self) -> bool {
+    pub(crate) fn is_enum(&self) -> bool {
         self.variants.is_some()
     }
 
@@ -666,11 +734,11 @@ pub struct EnumTags {
 }
 
 impl EnumTags {
-    pub fn tag(&self, name: &str) -> Option<i64> {
+    pub(crate) fn tag(&self, name: &str) -> Option<i64> {
         self.by_name.get(name).copied()
     }
 
-    pub fn name(&self, tag: i64) -> Option<&str> {
+    pub(crate) fn name(&self, tag: i64) -> Option<&str> {
         self.by_tag.get(&tag).map(String::as_str)
     }
 
@@ -680,6 +748,7 @@ impl EnumTags {
     }
 
     pub(crate) fn insert(&mut self, name: String, tag: i64) {
+        tags_changed();
         self.by_tag.insert(tag, name.clone());
         self.by_name.insert(name, tag);
     }
@@ -713,7 +782,7 @@ impl EnumTags {
     }
 
     /// `name`'s rank in `declared`'s order (see [`Self::ranked`]).
-    pub(crate) fn rank(&self, declared: &[String], name: &str) -> Option<i64> {
+    fn rank(&self, declared: &[String], name: &str) -> Option<i64> {
         let tag = self.tag(name)?;
         let ranked = self.ranked(declared);
         ranked.iter().position(|t| *t == tag).map(|at| at as i64)
@@ -722,7 +791,7 @@ impl EnumTags {
     /// SQL reading `cell` (this column's) as its rank in `declared`'s
     /// order. A tag interned after the SQL was built ranks after every
     /// other, by tag.
-    pub(crate) fn rank_sql(&self, declared: &[String], cell: &str) -> String {
+    fn rank_sql(&self, declared: &[String], cell: &str) -> String {
         let ranked = self.ranked(declared);
         let arms: String = ranked
             .iter()
@@ -733,7 +802,7 @@ impl EnumTags {
     }
 
     /// SQL reading a rank ([`Self::rank_sql`]) back as its tag.
-    pub(crate) fn unrank_sql(&self, declared: &[String], rank: &str) -> String {
+    fn unrank_sql(&self, declared: &[String], rank: &str) -> String {
         let ranked = self.ranked(declared);
         let arms: String = ranked
             .iter()
@@ -760,6 +829,32 @@ impl EnumTags {
 
 /// A stored enum column's tags, shared by the schemas storing it.
 pub type ColumnTags = Rc<RefCell<EnumTags>>;
+
+thread_local! {
+    /// Counts every change to enum tags made on this thread (a variant
+    /// interned, a column renumbered, tags put back by a rollback or a
+    /// restore). SQL compiled while the tags were different may bind a
+    /// variant name as text where it now has a tag, or read cells through
+    /// a stale `CASE`: a kept statement compiled at another epoch is
+    /// compiled again.
+    ///
+    /// Per thread, not per process: a store's tags are [`ColumnTags`]
+    /// (`Rc`), so they are changed and read only on the thread that holds
+    /// the store, and that thread's counter sees every change to the tags
+    /// a statement compiled there depends on. Stores on other threads do
+    /// not move it.
+    static TAG_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's [`TAG_EPOCH`].
+pub(crate) fn tag_epoch() -> u64 {
+    TAG_EPOCH.with(std::cell::Cell::get)
+}
+
+/// Note that enum tags of a store on this thread changed.
+pub(crate) fn tags_changed() {
+    TAG_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
 
 /// Every stored enum column's tags on a store, by (stored table, stored
 /// column). Schemas built for the store take their columns' entries from
@@ -801,6 +896,7 @@ impl TagRegistry {
     /// An entry made or moved since keeps no tags: a schema still holding
     /// it reads none it did not have.
     pub(crate) fn restore(&self, snapshot: TagSnapshot) {
+        tags_changed();
         let mut map = self.map.borrow_mut();
         for tags in map.values() {
             if !snapshot.0.iter().any(|(_, kept, _)| Rc::ptr_eq(kept, tags)) {
@@ -931,38 +1027,40 @@ fn enum_value(tags: &EnumTags, ty: &ValueType, cell: ValueRef<'_>) -> Result<Opt
 #[derive(Clone, Debug)]
 pub struct Table {
     /// The name this schema reads and writes it by.
-    pub name: String,
+    pub(crate) name: String,
     /// The stored table's name: the name it was created under (see
     /// [`Column::stored`]). SQL and every table-keyed bookkeeping use it.
-    pub stored: String,
-    pub columns: Vec<Column>,
-    pub references: BTreeMap<String, String>,
-    pub policies: TablePolicies,
-    pub indexes: Vec<Vec<String>>,
+    pub(crate) stored: String,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) references: BTreeMap<String, String>,
+    pub(crate) policies: TablePolicies,
+    pub(crate) indexes: Vec<Vec<String>>,
     /// Branch-key columns. A row's identity is `(id, branch key)`.
-    pub branch_by: Vec<String>,
+    pub(crate) branch_by: Vec<String>,
     /// The names `branch_by`'s columns are keyed by in a row's branch key,
     /// where those are not the names `branch_by` uses: a stored view's
     /// table keys rows by the names the app gives its branch columns, as
     /// every version does (a branch column is never renamed). Empty
     /// otherwise.
-    pub branch_key_names: Vec<String>,
+    pub(crate) branch_key_names: Vec<String>,
     /// Engine-maintained provenance columns (`$createdAt`, ...): kept on
     /// every row version, readable by name, never written by the app and
     /// not part of the default projection.
-    pub provenance: Vec<Column>,
+    pub(crate) provenance: Vec<Column>,
     /// How provenance is stored: authors as interned codes.
-    pub stored_provenance: Vec<Column>,
+    pub(crate) stored_provenance: Vec<Column>,
     /// Whether this schema keeps only each row's latest version (SPEC 4
     /// §4.9). Only the owner's schema decides what a store prunes.
-    pub latest_only: bool,
+    pub(crate) latest_only: bool,
+    /// Routing column in this view's names. Roots route by immutable row ID.
+    pub(crate) partition_key: Option<String>,
 }
 
 /// Provenance as read. Timestamps are Unix ms (u64, as in Jazz). Authors
 /// read whole (`$createdBy`: account and identity), by identity, or by
 /// part, so policies and filters can compare `$createdBy.account`,
 /// `$createdBy.identity.subject` and friends.
-pub(crate) const PROVENANCE: [&str; 12] = [
+const PROVENANCE: [&str; 12] = [
     "$createdAt",
     "$updatedAt",
     "$createdBy",
@@ -981,7 +1079,7 @@ pub(crate) const PROVENANCE: [&str; 12] = [
 /// deleting version's update stamp, NULL for live and restored rows. Never
 /// stored: a deleted row is its current version with [`STATE_DELETED`] set
 /// in `_state`, and that version's update stamp is the deletion's.
-pub(crate) const DELETION: [&str; 6] = [
+const DELETION: [&str; 6] = [
     "$deletedAt",
     "$deletedBy",
     "$deletedBy.account",
@@ -994,7 +1092,7 @@ pub(crate) const DELETION: [&str; 6] = [
 /// restore or a move. Clear on an ordinary write, so a live content
 /// version stores 0. History reads list versions with it clear.
 pub(crate) const STATE_NO_CONTENT: i64 = 1;
-/// `_state` bit: the version is a tombstone. Live versions are `_state < 2`.
+/// `_state` bit: the version is a tombstone. Live versions have it clear.
 pub(crate) const STATE_DELETED: i64 = 2;
 /// `_state` bit: the version is an authority text merge's write as its writer
 /// sent it, superseded by the merged version at the same seq (SPEC 4
@@ -1002,6 +1100,16 @@ pub(crate) const STATE_DELETED: i64 = 2;
 /// base of its writer's next chained write; never read as a version, so
 /// every read of `__h` that is not by exact seq requires this bit clear.
 pub(crate) const STATE_AS_SENT: i64 = 4;
+/// `_state` bit: the version is an erased row's tombstone (SPEC 4 §4.11):
+/// every cell is NULL, the row has no other version, and it is never
+/// written again. Set only with [`STATE_DELETED`] and [`STATE_NO_CONTENT`].
+pub(crate) const STATE_PURGED: i64 = 8;
+/// `_state` bit: some superseded versions of the row were removed by a
+/// history truncation (SPEC 4 §4.10). Set on the version the truncation
+/// writes, and carried to every later version of the row, so a write over a
+/// version the authority no longer holds is told from one over a version
+/// that never existed.
+pub(crate) const STATE_HISTORY_DROPPED: i64 = 16;
 
 /// Whether `column` names deletion metadata (`$deletedAt`, `$deletedBy...`).
 pub(crate) fn is_deletion(column: &str) -> bool {
@@ -1010,8 +1118,7 @@ pub(crate) fn is_deletion(column: &str) -> bool {
 
 /// Provenance as stored: each author is one code into `_jazz_authors`
 /// instead of its account and two strings on every row version.
-pub(crate) const STORED_PROVENANCE: [&str; 4] =
-    ["$createdAt", "$updatedAt", "$createdBy", "$updatedBy"];
+const STORED_PROVENANCE: [&str; 4] = ["$createdAt", "$updatedAt", "$createdBy", "$updatedBy"];
 
 /// An author as interned in `_jazz_authors`: account, issuer, subject.
 pub(crate) type AuthorKey = (uuid::Uuid, String, String);
@@ -1044,6 +1151,78 @@ pub(crate) fn author_part(column: &str) -> Option<(&'static str, &'static str)> 
         "$deletedBy.identity.subject" => ("$deletedBy", "subject"),
         _ => return None,
     })
+}
+
+/// The index on the stored creator code. A table has it when a policy
+/// checked on its rows compares the creator's account for equality, which
+/// then reads as a seek (see [`creator_checked`]).
+pub(crate) const CREATOR_INDEX: [&str; 1] = ["$createdBy"];
+
+/// The tables whose rows `policies` (table name -> its policies) check with
+/// `$createdBy.account = <value>` or `$createdBy = session.user`: the
+/// checks that compile to a seek on the creator code. A table's own
+/// `using` clauses (read, update, delete) check its rows; an `EXISTS` in
+/// any policy checks the rows of the table it names. Relation-form
+/// policies (`ExistsRel`) are not followed: their creator checks scan.
+/// Nor is a creator check under `NOT`: SQLite cannot seek a negated `IN`,
+/// so the index would cost every write and serve no read.
+pub(crate) fn creator_checked<'a>(
+    policies: impl IntoIterator<Item = (&'a str, &'a TablePolicies)>,
+) -> std::collections::BTreeSet<String> {
+    fn walk(
+        expr: &PolicyExpr,
+        table: &str,
+        own: bool,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        match expr {
+            PolicyExpr::Cmp {
+                column,
+                op: crate::tools::CmpOp::Eq,
+                value,
+            } if own && is_creator_seek(column, value) => {
+                out.insert(table.to_owned());
+            }
+            PolicyExpr::Exists { table, condition } => walk(condition, table, true, out),
+            PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
+                for part in parts {
+                    walk(part, table, own, out);
+                }
+            }
+            PolicyExpr::Not(inner) => walk(inner, table, false, out),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for (table, policies) in policies {
+        for (expr, own) in [
+            (&policies.select.using, true),
+            (&policies.update.using, true),
+            (&policies.delete.using, true),
+            (&policies.insert.with_check, false),
+            (&policies.update.with_check, false),
+        ] {
+            if let Some(expr) = expr {
+                walk(expr, table, own, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `column = value` is one [`crate::compile`] reads as a seek on
+/// the creator code: the account against a session value or a literal, or
+/// the whole creator against `session.user`.
+fn is_creator_seek(column: &str, value: &crate::tools::PolicyValue) -> bool {
+    use crate::tools::PolicyValue;
+    match (column, value) {
+        ("$createdBy.account", PolicyValue::Literal(_)) => true,
+        ("$createdBy.account", PolicyValue::SessionRef(path)) => {
+            path.first().map(String::as_str) != Some("__jazz_outer_row")
+        }
+        ("$createdBy", PolicyValue::SessionRef(path)) => path == &["user"],
+        _ => false,
+    }
 }
 
 /// The stored author column behind a readable author record, and whether
@@ -1083,6 +1262,8 @@ fn stored_provenance_columns() -> Vec<Column> {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
+            counting: None,
         })
         .collect()
 }
@@ -1166,6 +1347,8 @@ fn provenance_columns() -> Vec<Column> {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
+            counting: None,
         })
         .collect()
 }
@@ -1181,7 +1364,7 @@ impl Table {
     }
 
     /// A readable column: an application or provenance column.
-    pub fn column(&self, name: &str) -> Option<&Column> {
+    pub(crate) fn column(&self, name: &str) -> Option<&Column> {
         self.columns
             .iter()
             .chain(&self.provenance)
@@ -1189,7 +1372,7 @@ impl Table {
     }
 
     /// Every stored column: application columns, then stored provenance.
-    pub fn stored(&self) -> impl Iterator<Item = &Column> {
+    pub(crate) fn stored(&self) -> impl Iterator<Item = &Column> {
         self.columns.iter().chain(&self.stored_provenance)
     }
 
@@ -1200,7 +1383,7 @@ impl Table {
 
     /// The stored name of a readable column (`id` and provenance are
     /// stored by their own names).
-    pub fn stored_name<'a>(&'a self, name: &'a str) -> &'a str {
+    pub(crate) fn stored_name<'a>(&'a self, name: &'a str) -> &'a str {
         match self.columns.iter().find(|column| column.name == name) {
             Some(column) => &column.stored,
             None => name,
@@ -1208,7 +1391,7 @@ impl Table {
     }
 
     /// An application or stored provenance column by its stored name.
-    pub fn by_stored(&self, stored: &str) -> Option<&Column> {
+    pub(crate) fn by_stored(&self, stored: &str) -> Option<&Column> {
         self.stored().find(|column| column.stored == stored)
     }
 
@@ -1216,6 +1399,10 @@ impl Table {
     pub(crate) fn physical(&self) -> Table {
         let mut table = self.clone();
         table.name = table.stored.clone();
+        table.partition_key = self
+            .partition_key
+            .as_deref()
+            .map(|name| self.stored_name(name).to_owned());
         table.indexes = self
             .indexes
             .iter()
@@ -1233,19 +1420,33 @@ impl Table {
     }
 
     /// An index's key list by stored column names.
-    pub(crate) fn stored_index(&self, index: &[String]) -> Vec<String> {
+    fn stored_index(&self, index: &[String]) -> Vec<String> {
         index
             .iter()
             .map(|column| self.stored_name(column).to_owned())
             .collect()
     }
 
-    pub fn has_column(&self, name: &str) -> bool {
+    pub(crate) fn has_column(&self, name: &str) -> bool {
         name == "id" || self.column(name).is_some()
     }
 
+    /// Inherited checks use USING for a missing UPDATE WITH CHECK.
+    pub(crate) fn inherited_clauses(
+        &self,
+        operation: crate::tools::Operation,
+    ) -> impl Iterator<Item = Option<&PolicyExpr>> {
+        let (clauses, count) = if operation == crate::tools::Operation::Update {
+            let [using, check] = self.policies.inherited_clauses(operation);
+            ([using, check.or(using)], 2)
+        } else {
+            ([self.policy(operation), None], 1)
+        };
+        clauses.into_iter().take(count)
+    }
+
     /// The policy that gates `operation`, or `None` (deny).
-    pub fn policy(&self, operation: crate::tools::Operation) -> Option<&PolicyExpr> {
+    pub(crate) fn policy(&self, operation: crate::tools::Operation) -> Option<&PolicyExpr> {
         use crate::tools::Operation::*;
         let policy = match operation {
             Select => &self.policies.select,
@@ -1260,28 +1461,28 @@ impl Table {
 /// The schema as the SQLite engine sees it.
 #[derive(Clone, Debug)]
 pub struct Schema {
-    pub tables: BTreeMap<String, Table>,
-    pub jazz: JazzSchema,
+    pub(crate) tables: BTreeMap<String, Table>,
+    pub(crate) jazz: JazzSchema,
     /// `jazz`'s version id.
-    pub version: crate::ids::SchemaVersionId,
+    pub(crate) version: crate::ids::SchemaVersionId,
     /// The schema whose policies govern this one's tables, when they are
     /// another's: a sync session on an older version is checked against
     /// the current schema's policies, compiled under its names (tables
     /// match by stored name; see [`crate::compile::Ctx`]).
-    pub policies_from: Option<std::rc::Rc<Schema>>,
+    pub(crate) policies_from: Option<std::rc::Rc<Schema>>,
     /// The published bundle whose policies this schema carries, when it
     /// is one's governing schema (see [`crate::catalogue`]): what a schema
     /// governed by it keeps through a reset, whatever is current.
-    pub bundle: Option<crate::catalogue::BundleId>,
+    pub(crate) bundle: Option<crate::catalogue::BundleId>,
     /// Tables and columns are named by their stored names, as writes travel
     /// on the wire (see [`Schema::stored_view`]).
-    pub stored_names: bool,
+    pub(crate) stored_names: bool,
 }
 
 impl Schema {
     /// `jazz` as this store sees it, its enum columns taking their tags
     /// from `tags`.
-    pub fn new(jazz: &JazzSchema, tags: &TagRegistry) -> Self {
+    pub(crate) fn new(jazz: &JazzSchema, tags: &TagRegistry) -> Self {
         let mut schema = Self::unnamed(jazz);
         schema.attach_tags(tags);
         schema
@@ -1325,6 +1526,11 @@ impl Schema {
                             .get(&column.name)
                             .copied()
                             .unwrap_or_default(),
+                        merge_fn: table.effective_merge_fn(&column.name).unwrap_or(1),
+                        counting: Some(match table.merge_strategies.get(&column.name) {
+                            Some(crate::schema::MergeStrategy::Counter) => Counting::Changes,
+                            _ => Counting::Plain,
+                        }),
                     }
                 })
                 .collect();
@@ -1359,6 +1565,12 @@ impl Schema {
                     branch_key_names: Vec::new(),
                     provenance: provenance_columns(),
                     stored_provenance: stored_provenance_columns(),
+                    partition_key: match &table.sharding {
+                        Some(jazz_model::schema::ShardingRule::Routed { column, .. }) => {
+                            Some(column.clone())
+                        }
+                        _ => None,
+                    },
                     latest_only: table.history == jazz_model::schema::HistoryRetention::Latest,
                 },
             );
@@ -1373,7 +1585,7 @@ impl Schema {
         }
     }
 
-    pub fn table(&self, name: &str) -> Result<&Table, Error> {
+    pub(crate) fn table(&self, name: &str) -> Result<&Table, Error> {
         self.tables
             .get(name)
             .ok_or_else(|| query_error(format!("unknown table {name}")))
@@ -1381,13 +1593,13 @@ impl Schema {
 
     /// DDL for a fresh store. Columns are declared without a type so SQLite
     /// keeps every value's storage class as bound (no affinity coercion).
-    pub fn ddl(&self) -> String {
+    pub(crate) fn ddl(&self) -> String {
         self.tables.values().map(Table::ddl).collect()
     }
 
     /// `jazz` with each table and column stored under the name `names`
     /// gives it; ones `names` does not list are stored by their own names.
-    pub fn stored_as(jazz: &JazzSchema, names: &StoredNames, tags: &TagRegistry) -> Self {
+    pub(crate) fn stored_as(jazz: &JazzSchema, names: &StoredNames, tags: &TagRegistry) -> Self {
         let mut schema = Self::unnamed(jazz);
         for table in schema.tables.values_mut() {
             let Some((stored, columns)) = names.tables.get(&table.name) else {
@@ -1416,7 +1628,7 @@ impl Schema {
     }
 
     /// Where this schema stores each of its tables and columns.
-    pub fn names(&self) -> StoredNames {
+    pub(crate) fn names(&self) -> StoredNames {
         StoredNames {
             tables: self
                 .tables
@@ -1436,7 +1648,7 @@ impl Schema {
     /// `self` governed by `current`'s policies: each table takes the
     /// policies of `current`'s table with the same stored name (none, so
     /// deny, when `current` no longer has it).
-    pub fn with_policies_of(mut self, current: std::rc::Rc<Schema>) -> Self {
+    pub(crate) fn with_policies_of(mut self, current: std::rc::Rc<Schema>) -> Self {
         for table in self.tables.values_mut() {
             table.policies = current
                 .by_stored(&table.stored)
@@ -1447,51 +1659,48 @@ impl Schema {
         self
     }
 
-    /// `self` (a [`Schema::stored_view`]) with each enum column declaring
-    /// the variants `version` declares for the same stored column, or
-    /// `None` when they already agree. The stored view takes its variants
-    /// from the current schema, but a session writes under its own
-    /// version (a deploy admits versions without making them current), so
-    /// its cells are checked against that version's variants: one that
-    /// adds a variant may write it, one that lacks it may not.
-    pub(crate) fn with_enum_variants_of(&self, version: &Schema) -> Option<Self> {
-        let differs = |view: &Self| {
-            version.tables.values().any(|table| {
-                view.tables.get(&table.stored).is_some_and(|stored| {
-                    table.columns.iter().any(|column| {
-                        column.variants.is_some()
-                            && stored
-                                .columns
-                                .iter()
-                                .find(|candidate| candidate.stored == column.stored)
-                                .is_some_and(|candidate| candidate.variants != column.variants)
-                    })
-                })
-            })
+    /// `self` (a [`Schema::stored_view`]) as the writes of a `version`
+    /// session read, or `None` when it already reads them so: each enum
+    /// column declares the variants `version` declares for the same stored
+    /// column, and a number versions disagree on is a change or a value as
+    /// `version` declares it. The stored view takes its variants from the
+    /// current schema, but a session writes under its own version (a deploy
+    /// admits versions without making them current): one that adds a variant
+    /// may write it, one that lacks it may not. A disputed number `version`
+    /// does not declare stays so, and its updates are refused.
+    pub(crate) fn written_by(&self, version: &Schema) -> Option<Self> {
+        let differs = |stored: &Column, column: &Column| {
+            (column.variants.is_some() && stored.variants != column.variants)
+                || (stored.counting == Some(Counting::Disputed) && column.counting.is_some())
         };
-        if !differs(self) {
-            return None;
-        }
-        let mut view = self.clone();
-        for table in version.tables.values() {
-            let Some(stored) = view.tables.get_mut(&table.stored) else {
-                continue;
-            };
-            for column in table
+        let stored_column = |view: &Self, table: &Table, column: &Column| {
+            view.tables
+                .get(&table.stored)?
                 .columns
                 .iter()
-                .filter(|column| column.variants.is_some())
-            {
-                if let Some(candidate) = stored
-                    .columns
-                    .iter_mut()
-                    .find(|candidate| candidate.stored == column.stored)
-                {
-                    candidate.variants = column.variants.clone();
+                .position(|candidate| candidate.stored == column.stored)
+        };
+        let mut view: Option<Self> = None;
+        for table in version.tables.values() {
+            for column in &table.columns {
+                let Some(at) = stored_column(self, table, column) else {
+                    continue;
+                };
+                if !differs(&self.tables[&table.stored].columns[at], column) {
+                    continue;
+                }
+                let view = view.get_or_insert_with(|| self.clone());
+                let table = view.tables.get_mut(&table.stored).expect("the same tables");
+                let stored = &mut table.columns[at];
+                if column.variants.is_some() {
+                    stored.variants = column.variants.clone();
+                }
+                if stored.counting == Some(Counting::Disputed) {
+                    stored.count_as(column.counting);
                 }
             }
         }
-        Some(view)
+        view
     }
 
     /// `current` named by stored names, the names writes travel by: each
@@ -1500,7 +1709,24 @@ impl Schema {
     /// nullable and without a default), so a write made through any
     /// version applies without knowing which. Tables only other versions
     /// hold are kept as stored. Governed by `current`'s policies.
-    pub fn stored_view(current: &std::rc::Rc<Schema>, physical: &Schema) -> Self {
+    ///
+    /// `latest_only`: the stored tables some admitted version keeps only the
+    /// latest version of. No text merges in them (their writes are blind,
+    /// SPEC 4 §4.9) and they hold no chunked value, which a text-merging
+    /// column makes of far shorter texts, so another version's text merge
+    /// does not reach their columns.
+    pub(crate) fn stored_view(
+        current: &std::rc::Rc<Schema>,
+        physical: &Schema,
+        latest_only: &BTreeSet<String>,
+    ) -> Self {
+        let other_versions_column = |table: &str, column: &Column| {
+            let mut column = other_versions_column(column);
+            if column.merge.text_format().is_some() && latest_only.contains(table) {
+                column.merge = Default::default();
+            }
+            column
+        };
         let mut tables = BTreeMap::new();
         for table in current.tables.values() {
             let mut view = table.physical();
@@ -1517,18 +1743,25 @@ impl Schema {
                 })
                 .collect();
             if let Some(stored) = physical.tables.get(&table.stored) {
-                // A column a lens added keeps the lens's default in the
-                // store (its DDL default), though the schema declares none.
                 for column in &mut view.columns {
+                    let Some(stored) = stored.column(&column.stored) else {
+                        continue;
+                    };
+                    // A merge any admitted version declares applies, and so
+                    // does how numbers read, though the current one, a server
+                    // core's genesis say, was made before it.
+                    column.join_merge(stored, !latest_only.contains(&table.stored));
+                    // A column a lens added keeps the lens's default in the
+                    // store (its DDL default), though the schema declares
+                    // none.
                     if column.default.is_none() {
-                        column.default = stored
-                            .column(&column.stored)
-                            .and_then(|stored| stored.default.clone());
+                        column.default = stored.default.clone();
                     }
                 }
                 for column in &stored.columns {
                     if view.columns.iter().all(|c| c.stored != column.stored) {
-                        view.columns.push(other_versions_column(column));
+                        view.columns
+                            .push(other_versions_column(&table.stored, column));
                     }
                 }
             }
@@ -1538,7 +1771,7 @@ impl Schema {
             if !tables.contains_key(name) {
                 let mut table = table.clone();
                 for column in &mut table.columns {
-                    *column = other_versions_column(column);
+                    *column = other_versions_column(name, column);
                 }
                 tables.insert(name.clone(), table);
             }
@@ -1555,12 +1788,12 @@ impl Schema {
     }
 
     /// The schema whose names this schema's policies use.
-    pub fn policy_schema(&self) -> &Schema {
+    pub(crate) fn policy_schema(&self) -> &Schema {
         self.policies_from.as_deref().unwrap_or(self)
     }
 
     /// The table stored as `stored`.
-    pub fn by_stored(&self, stored: &str) -> Option<&Table> {
+    pub(crate) fn by_stored(&self, stored: &str) -> Option<&Table> {
         match self.tables.get(stored) {
             Some(table) if table.stored == stored => Some(table),
             _ => self.tables.values().find(|table| table.stored == stored),
@@ -1568,7 +1801,7 @@ impl Schema {
     }
 
     /// The stored name of table `name`.
-    pub fn stored_table(&self, name: &str) -> Result<&str, Error> {
+    pub(crate) fn stored_table(&self, name: &str) -> Result<&str, Error> {
         Ok(&self.table(name)?.stored)
     }
 
@@ -1578,13 +1811,28 @@ impl Schema {
     /// the DDL that brings an existing store up to the union: new tables,
     /// `ADD COLUMN ... DEFAULT` for new columns (an O(1) schema change; old
     /// rows read the default without being rewritten) and new indexes.
-    pub fn union(&mut self, other: &Schema) -> Result<String, Error> {
+    pub(crate) fn union(&mut self, other: &Schema) -> Result<String, Error> {
         let mut ddl = String::new();
+        self.union_into(other, &mut UnionDdl::Script(&mut ddl))?;
+        Ok(ddl)
+    }
+
+    /// [`Self::union`] for a store none of whose tables exist yet: the DDL
+    /// is kept in `deferred`, to be run once with [`DeferredDdl::script`].
+    pub(crate) fn union_deferred(
+        &mut self,
+        other: &Schema,
+        deferred: &mut DeferredDdl,
+    ) -> Result<(), Error> {
+        self.union_into(other, &mut UnionDdl::Deferred(deferred))
+    }
+
+    fn union_into(&mut self, other: &Schema, ddl: &mut UnionDdl<'_>) -> Result<(), Error> {
         for table in other.tables.values() {
             let name = &table.stored;
             match self.tables.get_mut(name) {
                 None => {
-                    ddl.push_str(&table.ddl());
+                    ddl.create(table);
                     self.tables.insert(name.clone(), table.physical());
                 }
                 Some(physical) => {
@@ -1600,6 +1848,7 @@ impl Schema {
                             stored.json = column.json;
                             stored.variants = column.variants.clone();
                             stored.tags = column.tags.clone();
+                            stored.join_merge(column, true);
                             continue;
                         }
                         // An enum default is its tag (see [`EnumTags`]).
@@ -1607,13 +1856,7 @@ impl Schema {
                             Some(value) => sql_literal(column.cell_sql(value)?)?,
                             None => "NULL".to_owned(),
                         };
-                        for target in [name.clone(), format!("{name}__h")] {
-                            ddl.push_str(&format!(
-                                "ALTER TABLE {} ADD COLUMN {} DEFAULT {default};\n",
-                                quote(&target),
-                                column_def(column)
-                            ));
-                        }
+                        ddl.add_column(name, format!("{} DEFAULT {default}", column_def(column)));
                         let mut stored = column.clone();
                         stored.name = column.stored.clone();
                         if crate::large::large_capable(column) {
@@ -1623,7 +1866,7 @@ impl Schema {
                     }
                     if let Some(first) = large.first() {
                         let columns: Vec<&Column> = large.iter().collect();
-                        ddl.push_str(&crate::large::triggers(
+                        ddl.push(&crate::large::triggers(
                             physical,
                             &columns,
                             Some(&first.stored),
@@ -1633,13 +1876,143 @@ impl Schema {
                         let index = table.stored_index(index);
                         if !physical.indexes.contains(&index) {
                             physical.indexes.push(index.clone());
-                            ddl.push_str(&physical.index_ddl(&index));
+                            ddl.push(&physical.index_ddl(&index));
                         }
                     }
                 }
             }
         }
-        Ok(ddl)
+        Ok(())
+    }
+}
+
+/// Where [`Schema::union`] puts the DDL it brings a store up with.
+enum UnionDdl<'a> {
+    /// Into one script, to run now.
+    Script(&'a mut String),
+    /// Kept to run later, all at once.
+    Deferred(&'a mut DeferredDdl),
+}
+
+impl UnionDdl<'_> {
+    fn create(&mut self, table: &Table) {
+        match self {
+            Self::Script(script) => script.push_str(&table.ddl()),
+            Self::Deferred(deferred) => deferred.created.push(table.clone()),
+        }
+    }
+
+    /// Add a column (its definition with its default) to stored table
+    /// `table` and its history table.
+    fn add_column(&mut self, table: &str, definition: String) {
+        match self {
+            Self::Deferred(deferred) if deferred.created.iter().any(|t| t.stored == table) => {
+                deferred
+                    .added
+                    .entry(table.to_owned())
+                    .or_default()
+                    .push(definition);
+            }
+            Self::Script(script) => push_add_column(script, table, &definition),
+            Self::Deferred(deferred) => push_add_column(&mut deferred.after, table, &definition),
+        }
+    }
+
+    fn push(&mut self, sql: &str) {
+        match self {
+            Self::Script(script) => script.push_str(sql),
+            Self::Deferred(deferred) => deferred.after.push_str(sql),
+        }
+    }
+}
+
+fn push_add_column(script: &mut String, table: &str, definition: &str) {
+    for target in [table.to_owned(), format!("{table}__h")] {
+        script.push_str(&format!(
+            "ALTER TABLE {} ADD COLUMN {definition};\n",
+            quote(&target)
+        ));
+    }
+}
+
+/// The DDL of a store whose tables do not exist yet, as one schema version
+/// after another is unioned into it ([`Schema::union_deferred`]): each
+/// table as it was first created, the columns later versions added to it,
+/// and the indexes and triggers they added. Its [`Self::script`] creates
+/// each table with every column at once, where running each version's DDL
+/// in turn creates it and then alters it once per added column. Both leave
+/// the same tables, columns, defaults, indexes and triggers, but SQLite
+/// re-reads its whole schema after every `ALTER TABLE`: for an app with a
+/// long migration history and many tables that dominated opening a fresh
+/// store (each version re-read every table of every version before it).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeferredDdl {
+    /// Tables in the order they were created, as first created.
+    created: Vec<Table>,
+    /// Column definitions (with their defaults) added to each created
+    /// stored table afterwards, in order.
+    added: BTreeMap<String, Vec<String>>,
+    /// Everything else, in order, to run after the tables exist.
+    after: String,
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// Tests: the tables each store (by [`crate::storage::Storage::key`])
+    /// has deferred, quoted as SQL names them.
+    static DEFERRED_TABLES: RefCell<BTreeMap<usize, Vec<String>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Tests: note that the store keyed `key` defers `ddl` (or no longer
+/// defers any, for `None`), so a statement naming one of its tables fails
+/// loudly ([`refuse_deferred_tables`]).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn note_deferred_tables(key: usize, ddl: Option<&DeferredDdl>) {
+    let _ = DEFERRED_TABLES.try_with(|tables| {
+        let mut tables = tables.borrow_mut();
+        match ddl {
+            Some(ddl) => {
+                let names = ddl
+                    .created
+                    .iter()
+                    .flat_map(|t| [quote(&t.stored), quote(&format!("{}__h", t.stored))])
+                    .collect();
+                tables.insert(key, names);
+            }
+            None => {
+                tables.remove(&key);
+            }
+        }
+    });
+}
+
+/// Tests: panic if `sql`, run on the store keyed `key`, names a table
+/// whose DDL that store has deferred. Until [`DeferredDdl::script`] runs,
+/// such a statement would fail, or (`PRAGMA table_info`) silently find
+/// nothing, where replaying each version's DDL would find the table.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn refuse_deferred_tables(key: usize, sql: &str) {
+    // `try_with`: a store dropped at thread exit still runs SQL (see
+    // `TAG_UNDO`).
+    let _ = DEFERRED_TABLES.try_with(|tables| {
+        if let Some(names) = tables.borrow().get(&key)
+            && let Some(name) = names.iter().find(|name| sql.contains(name.as_str()))
+        {
+            panic!("a statement names table {name}, whose DDL is deferred: {sql}");
+        }
+    });
+}
+
+impl DeferredDdl {
+    pub(crate) fn script(&self) -> String {
+        let mut script = String::new();
+        for table in &self.created {
+            let added = self.added.get(&table.stored).map_or(&[][..], Vec::as_slice);
+            script.push_str(&table.ddl_adding(added));
+        }
+        script.push_str(&self.after);
+        script
     }
 }
 
@@ -1683,6 +2056,8 @@ impl Table {
                     variants: None,
                     tags: None,
                     merge: Default::default(),
+                    merge_fn: 1,
+                    counting: None,
                 })
                 .collect(),
             references: BTreeMap::new(),
@@ -1693,18 +2068,28 @@ impl Table {
             provenance: provenance_columns(),
             stored_provenance: stored_provenance_columns(),
             latest_only: false,
+            partition_key: None,
         }
+    }
+
+    pub(crate) fn index_name(&self, index: &[String]) -> String {
+        format!(
+            "{}__ix({})",
+            self.stored,
+            self.stored_index(index).join(",")
+        )
     }
 
     /// One index. Its name is its stored key list, so re-creating it on a
     /// store that already has it (under any schema version) is a no-op.
-    pub fn index_ddl(&self, index: &[String]) -> String {
+    pub(crate) fn index_ddl(&self, index: &[String]) -> String {
         let table = self;
         let lead = if table.branch_by.is_empty() {
             ""
         } else {
             "_branch, "
         };
+        let name = table.index_name(index);
         let index = table.stored_index(index);
         let keys: Vec<String> = index
             .iter()
@@ -1715,7 +2100,7 @@ impl Table {
             .collect();
         format!(
             "CREATE INDEX IF NOT EXISTS {} ON {}({lead}{}, id);\n",
-            quote(&format!("{}__ix({})", table.stored, index.join(","))),
+            quote(&name),
             quote(&table.stored),
             keys.join(", ")
         )
@@ -1723,12 +2108,19 @@ impl Table {
 
     /// DDL for one table. Columns are declared without a type so SQLite
     /// keeps every value's storage class as bound (no affinity coercion).
-    pub fn ddl(&self) -> String {
+    pub(crate) fn ddl(&self) -> String {
+        self.ddl_adding(&[])
+    }
+
+    /// [`Self::ddl`] with the column definitions `added` (each with its
+    /// default, as `ALTER TABLE ... ADD COLUMN` takes it) after its own.
+    fn ddl_adding(&self, added: &[String]) -> String {
         let table = self;
         let mut sql = String::new();
         let columns: String = table
             .stored()
             .map(|column| format!(", {}", column_def(column)))
+            .chain(added.iter().map(|definition| format!(", {definition}")))
             .collect();
         let name = quote(&table.stored);
         let history = quote(&format!("{}__h", table.stored));
@@ -1770,12 +2162,12 @@ impl Table {
 
 /// A stored column's definition: just its stored name. Columns carry no
 /// type affinity or collation, so the file opens on any SQLite.
-pub(crate) fn column_def(column: &Column) -> String {
+fn column_def(column: &Column) -> String {
     quote(&column.stored)
 }
 
 /// A cell as an SQL literal, for DDL defaults.
-pub(crate) fn sql_literal(cell: Option<Sql>) -> Result<String, Error> {
+fn sql_literal(cell: Option<Sql>) -> Result<String, Error> {
     let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
     Ok(match cell {
         None => return Err(unsupported("a NaN default")),
@@ -2031,7 +2423,7 @@ impl CurrentRow {
     }
 
     /// A flat join's root version, when its root is a history source.
-    pub fn root_version(&self) -> Option<SourceVersion> {
+    pub(crate) fn root_version(&self) -> Option<SourceVersion> {
         self.version
     }
 
@@ -2086,7 +2478,7 @@ impl ResultNode {
     /// column name: an array of records, each the child's `row_uuid`
     /// followed by its own cells (relations nested the same way). This is
     /// the shape the bindings publish for relation reads.
-    pub fn into_nested_row(self) -> Result<CurrentRow, Error> {
+    pub(crate) fn into_nested_row(self) -> Result<CurrentRow, Error> {
         let ResultNode { row, relations } = self;
         if relations.is_empty() {
             return Ok(row);
@@ -2181,7 +2573,7 @@ fn relation_is_empty(child: &CurrentRow, index: usize) -> bool {
 
 /// The narrowest type both relation types' values fit: nullable if either
 /// is, record fields widened pairwise.
-fn widen(a: &ValueType, b: &ValueType) -> Result<ValueType, Error> {
+pub(crate) fn widen(a: &ValueType, b: &ValueType) -> Result<ValueType, Error> {
     if a == b {
         return Ok(a.clone());
     }
@@ -2230,7 +2622,7 @@ fn widen(a: &ValueType, b: &ValueType) -> Result<ValueType, Error> {
 }
 
 /// `value` re-encoded as `ty`, a type [`widen`] produced from its own.
-fn coerce(value: &Value, ty: &ValueType) -> Result<Value, Error> {
+pub(crate) fn coerce(value: &Value, ty: &ValueType) -> Result<Value, Error> {
     Ok(match (value, ty) {
         (Value::Nullable(None), _) => Value::Nullable(None),
         (Value::Nullable(Some(inner)), ValueType::Nullable(t)) => {
@@ -2292,7 +2684,7 @@ pub struct JsonCheck {
 }
 
 impl JsonCheck {
-    pub fn new(ty: crate::tools::ColumnType) -> Self {
+    fn new(ty: crate::tools::ColumnType) -> Self {
         Self {
             ty,
             compiled: std::cell::OnceCell::new(),
@@ -2356,5 +2748,78 @@ impl JsonCheck {
         let compiled = crate::tools::CompiledSchema::new(schema)
             .map_err(|error| crate::tools::json_schema_failure(error, path))?;
         Ok(Some(self.compiled.get_or_init(|| compiled)))
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::Sql;
+
+    /// The keys this form replaced: `Debug` prints.
+    fn old(value: &Sql) -> String {
+        format!("{value:?}")
+    }
+
+    fn edge_values() -> Vec<Sql> {
+        let mut out = vec![Sql::Null];
+        for v in [0, 1, -1, 10, i64::MIN, i64::MAX] {
+            out.push(Sql::Integer(v));
+        }
+        for v in [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.1,
+            1e300,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+        ] {
+            out.push(Sql::Real(v));
+        }
+        for bytes in [&b""[..], b"1", b"a", b"ab", b"\x00", b"\xff\x00", b"I1"] {
+            out.push(Sql::Text(bytes.to_vec()));
+            out.push(Sql::Blob(bytes.to_vec()));
+        }
+        out
+    }
+
+    /// Same key exactly when the old key was the same, both ways: a pair
+    /// that matched and no longer does would be a missed wake.
+    #[test]
+    fn keys_keep_the_equality_classes_of_debug_prints() {
+        let mut values = edge_values();
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let r = next();
+            values.push(match r % 5 {
+                0 => Sql::Null,
+                1 => Sql::Integer((next() % 7) as i64 - 3),
+                2 => Sql::Real(f64::from_bits(next())),
+                3 => Sql::Text((0..r % 4).map(|_| (next() % 3) as u8).collect()),
+                _ => Sql::Blob((0..r % 4).map(|_| (next() % 3) as u8).collect()),
+            });
+        }
+        for a in &values[..200] {
+            for b in &values {
+                assert_eq!(
+                    old(a) == old(b),
+                    a.key() == b.key(),
+                    "{a:?} vs {b:?}: keys {} / {}",
+                    a.key(),
+                    b.key()
+                );
+            }
+        }
     }
 }

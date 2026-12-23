@@ -9,6 +9,7 @@
 //! a slow server is a deterministic state rather than a race.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -18,7 +19,9 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use jazz::binding_host::{CoverageBudget, REMOTE_READ_COVERAGE_BUDGET, REMOTE_READ_COVERAGE_CAP};
+use jazz::binding_host::{
+    CoverageBudget, REMOTE_READ_AWAKE_PROBE, REMOTE_READ_COVERAGE_BUDGET, REMOTE_READ_COVERAGE_CAP,
+};
 use jazz::db::{
     Db, DbConfig, DbIdentity, ErrorCode, InsertOptions, ReadOpts, ReadTier, SerializedReadResult,
     SyncMessage, Transport, TransportError, Upstream, block_on,
@@ -67,10 +70,14 @@ struct End {
     inbox: Queue,
     allowance: Option<Rc<Cell<usize>>>,
     drop_reads: Option<Rc<Cell<bool>>>,
+    sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
 }
 
 impl Transport for End {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if let Some(sent) = &self.sent {
+            sent.borrow_mut().push(message.clone());
+        }
         self.out.borrow_mut().push_back(message);
         Ok(())
     }
@@ -94,6 +101,7 @@ impl Transport for End {
 }
 
 struct Link {
+    sent: Rc<RefCell<Vec<SyncMessage>>>,
     _upstream: Upstream,
     /// Messages the server takes in per turn.
     allowance: Rc<Cell<usize>>,
@@ -106,11 +114,13 @@ fn connect(server: &Db, client: &Db) -> Link {
     let down: Queue = Rc::default();
     let allowance = Rc::new(Cell::new(usize::MAX));
     let drop_reads = Rc::new(Cell::new(false));
+    let sent: Rc<RefCell<Vec<SyncMessage>>> = Rc::default();
     let upstream = block_on(client.connect_upstream(Box::new(End {
         out: up.clone(),
         inbox: down.clone(),
         allowance: None,
         drop_reads: None,
+        sent: Some(sent.clone()),
     })));
     server
         .accept_subscriber(
@@ -119,11 +129,13 @@ fn connect(server: &Db, client: &Db) -> Link {
                 inbox: up,
                 allowance: Some(allowance.clone()),
                 drop_reads: Some(drop_reads.clone()),
+                sent: None,
             }),
             alice_id(),
         )
         .unwrap();
     let link = Link {
+        sent,
         _upstream: upstream,
         allowance,
         drop_reads,
@@ -178,6 +190,21 @@ impl Clock {
     }
 }
 
+/// Advance `clock` by `by` as a running process does: woken every
+/// [`REMOTE_READ_AWAKE_PROBE`] as a waiting read's budget asks, so none
+/// of it reads as a suspension.
+fn advance_awake(clock: &Clock, by: Duration, expired: &dyn Fn() -> bool) {
+    let mut left = by;
+    while left > Duration::ZERO {
+        let step = left.min(REMOTE_READ_AWAKE_PROBE);
+        clock.advance(step);
+        left -= step;
+        if left > Duration::ZERO {
+            expired();
+        }
+    }
+}
+
 /// Run a Remote read of `notes` on `client` under `expired`, one server
 /// message per turn (none with no `server`: it is silent) and `per_turn`
 /// of clock each: its rows, or its error, and the turns it took.
@@ -219,7 +246,7 @@ fn read_with_turns(
             Some(server) => turn(server, client),
             None => block_on(client.tick()).unwrap(),
         }
-        clock.advance(per_turn);
+        advance_awake(clock, per_turn, expired);
     }
     panic!("the read neither answered nor failed");
 }
@@ -239,7 +266,7 @@ fn a_tick_applying_a_burst_of_commits_matches_their_rows_once_each() {
     const WRITES: usize = 300;
     let server = open(0, AuthorSubject::SYSTEM);
     let alice = open(1, alice_id());
-    let _link = connect(&server, &alice);
+    let link = connect(&server, &alice);
     let before = server.echo_probes();
     for n in 0..WRITES {
         insert(&alice, n);
@@ -251,7 +278,13 @@ fn a_tick_applying_a_burst_of_commits_matches_their_rows_once_each() {
         "{probes} echo probes for {WRITES} commits"
     );
     // Each row still settles as alice wrote it, with no round trip.
-    assert_eq!(alice.as_written_mismatches(), 0);
+    assert!(
+        link.sent
+            .borrow()
+            .iter()
+            .all(|message| !matches!(message, SyncMessage::ResendWhole { .. })),
+        "honest writes need no whole-row fetch"
+    );
     assert_eq!(count(&alice, "docs"), WRITES);
     assert_eq!(count(&server, "docs"), WRITES);
 }
@@ -416,4 +449,152 @@ fn a_remote_read_waits_at_most_its_cap() {
         clock.elapsed.get(),
         REMOTE_READ_COVERAGE_BUDGET * REMOTE_READ_COVERAGE_CAP
     );
+}
+
+/// Poll a read once: its rows or error, or `None` while it waits.
+fn poll_read<F: Future<Output = Result<SerializedReadResult, jazz::db::Error>>>(
+    read: std::pin::Pin<&mut F>,
+) -> Option<Result<usize, ErrorCode>> {
+    match read.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Ok(SerializedReadResult::Rows(rows))) => Some(Ok(rows.len())),
+        Poll::Ready(Ok(SerializedReadResult::Relation(_))) => panic!("notes is a row query"),
+        Poll::Ready(Err(error)) => Some(Err(error.code)),
+        Poll::Pending => None,
+    }
+}
+
+/// A Remote read left waiting when its process is suspended (a serverless
+/// function frozen between requests) keeps the rest of its budget for
+/// after the thaw: time it was not running does not count, so a silent
+/// server still fails it, but only once it has been awake for the budget.
+///
+/// ```text
+/// alice ──read──► server, silent
+///   alice frozen 35 s ── thaw: still waiting
+///   ── 15 s awake in all ──► NotObserved
+/// ```
+#[test]
+fn a_suspension_does_not_spend_a_remote_reads_budget() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = Rc::new(open(1, alice_id()));
+    let link = connect(&server, &alice);
+    link.allowance.set(0);
+    let clock = Clock::new();
+    let budget = {
+        let clock = clock.clone();
+        CoverageBudget::new(alice.clone(), REMOTE_READ_COVERAGE_BUDGET, move || {
+            clock.now()
+        })
+    };
+    let expired = || budget.spent();
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let opts = ReadOpts::for_read_tier(ReadTier::Remote);
+    let mut read = pin!(alice.all_serialized_query(&query, opts, None, None, Some(&expired)));
+    assert_eq!(poll_read(read.as_mut()), None);
+
+    // Frozen right after the read began: no wake comes for 35 s.
+    let frozen = Duration::from_secs(35);
+    clock.advance(frozen);
+    assert_eq!(poll_read(read.as_mut()), None, "the thaw did not fail it");
+
+    // Awake again, the silent server fails it once the budget is spent.
+    let result = loop {
+        advance_awake(&clock, REMOTE_READ_AWAKE_PROBE, &expired);
+        block_on(alice.tick()).unwrap();
+        if let Some(result) = poll_read(read.as_mut()) {
+            break result;
+        }
+        assert!(clock.elapsed.get() < frozen + REMOTE_READ_COVERAGE_BUDGET * 2);
+    };
+    assert_eq!(result, Err(ErrorCode::NotObserved));
+    // The 1 s up to the wake it asked for counts; the rest of the freeze
+    // does not.
+    assert_eq!(
+        clock.elapsed.get(),
+        frozen + REMOTE_READ_COVERAGE_BUDGET - REMOTE_READ_AWAKE_PROBE
+    );
+}
+
+/// A suspension that ends a Remote read's budget lets it wait a moment
+/// longer, so the server's answer, held back with the process, is read
+/// before the read fails.
+///
+/// ```text
+/// alice ──read──► server, slow: 14.5 s awake, no answer yet
+///   alice frozen 30 s ── thaw: still waiting
+///   server ──answer──► alice ──► rows
+/// ```
+#[test]
+fn a_remote_read_whose_budget_ends_in_a_suspension_reads_the_answer_first() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = Rc::new(open(1, alice_id()));
+    let link = connect(&server, &alice);
+    link.allowance.set(0);
+    let clock = Clock::new();
+    let budget = {
+        let clock = clock.clone();
+        CoverageBudget::new(alice.clone(), REMOTE_READ_COVERAGE_BUDGET, move || {
+            clock.now()
+        })
+    };
+    let expired = || budget.spent();
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let opts = ReadOpts::for_read_tier(ReadTier::Remote);
+    let mut read = pin!(alice.all_serialized_query(&query, opts, None, None, Some(&expired)));
+    assert_eq!(poll_read(read.as_mut()), None);
+    block_on(alice.tick()).unwrap();
+    advance_awake(&clock, Duration::from_millis(14_500), &expired);
+    assert_eq!(poll_read(read.as_mut()), None);
+
+    clock.advance(Duration::from_secs(30));
+    assert_eq!(poll_read(read.as_mut()), None, "the thaw did not fail it");
+
+    link.allowance.set(usize::MAX);
+    turn(&server, &alice);
+    assert_eq!(poll_read(read.as_mut()), Some(Ok(0)));
+}
+
+/// A host whose every wake comes late (an event loop blocked by sync
+/// work) is not taken to be suspended for good: each late wake still
+/// counts the probe it asked for, so a silent server fails the read after
+/// about one late wake per second of budget, not never.
+///
+/// ```text
+/// alice ──read──► server, silent
+///   alice wakes 3 s apart, asking for 1 s each time
+///   ── 16 wakes (48 s) ──► NotObserved
+/// ```
+#[test]
+fn a_host_whose_wakes_are_all_late_still_spends_the_budget() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = Rc::new(open(1, alice_id()));
+    let link = connect(&server, &alice);
+    link.allowance.set(0);
+    let clock = Clock::new();
+    let budget = {
+        let clock = clock.clone();
+        CoverageBudget::new(alice.clone(), REMOTE_READ_COVERAGE_BUDGET, move || {
+            clock.now()
+        })
+    };
+    let expired = || budget.spent();
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let opts = ReadOpts::for_read_tier(ReadTier::Remote);
+    let mut read = pin!(alice.all_serialized_query(&query, opts, None, None, Some(&expired)));
+    assert_eq!(poll_read(read.as_mut()), None);
+
+    let late = Duration::from_secs(3);
+    let mut wakes = 0;
+    let result = loop {
+        clock.advance(late);
+        wakes += 1;
+        block_on(alice.tick()).unwrap();
+        if let Some(result) = poll_read(read.as_mut()) {
+            break result;
+        }
+        assert!(wakes < 100, "the read never spent its budget");
+    };
+    assert_eq!(result, Err(ErrorCode::NotObserved));
+    // One probe per wake, and the 1 s after a suspension granted once.
+    assert_eq!(wakes, 16);
 }

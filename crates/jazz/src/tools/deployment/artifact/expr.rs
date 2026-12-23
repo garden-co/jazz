@@ -2,7 +2,7 @@
 //! hand-written lexer and parser with byte spans, the compile to the
 //! engine's [`PolicyExpr`], and the printer back to canonical text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::query::{
     OrderDirection, RecursionBound, RelationCmpOp, RelationColumnRef, RelationExpr,
@@ -22,7 +22,7 @@ pub const GRAMMAR_URL: &str = "https://jazz.tools/docs/reference/app-files#expre
 
 /// The session path TS uses for a column of the row being checked, inside
 /// `exists`: `this.col` there.
-const OUTER_ROW: &str = "__jazz_outer_row";
+pub(super) const OUTER_ROW: &str = "__jazz_outer_row";
 
 /// Columns every table has, which policies may name.
 const MAGIC_COLUMNS: &[&str] = &[
@@ -342,15 +342,19 @@ pub enum Ast {
     },
     /// `exists ( from … )`: any relation, as the engine holds it.
     ExistsRel(RelationExpr),
+    /// `hasCurrentAccess()`: the table's read policy (a `readHistory`
+    /// rule only, SPEC 7.6).
+    HasCurrentAccess,
+    /// `past(…)`: a condition at the version's span (a `readHistory` rule
+    /// only); `hasHistoricalAccess()` is `past(hasCurrentAccess())`.
+    Past(Box<Ast>),
     Allowed {
         op: Operation,
         target: AllowedTarget,
-        max_depth: Option<usize>,
-    },
-    Call {
-        name: String,
+        /// The bound and where `maxDepth: n` is written.
+        max_depth: Option<(usize, Span)>,
+        /// From `allowedTo` to the closing `)`.
         span: Span,
-        args: Vec<Operand>,
     },
 }
 
@@ -398,7 +402,8 @@ pub enum Operand {
     Typed(Value, Span),
     Null(Span),
     Session(Vec<String>, Span),
-    Param(String, Span),
+    /// `table_id('T')`: table `T`'s catalogue identity.
+    TableId(String, Span),
 }
 
 impl Operand {
@@ -409,7 +414,7 @@ impl Operand {
             | Operand::Typed(_, span)
             | Operand::Null(span)
             | Operand::Session(_, span)
-            | Operand::Param(_, span) => *span,
+            | Operand::TableId(_, span) => *span,
         }
     }
 }
@@ -435,12 +440,15 @@ const TYPED: &[&str] = &[
     "bool",
     "array",
     "row",
-    "enumcase",
     "json",
 ];
 
+/// The deepest a recursive relation (`recursive(…, maxDepth: n)`, the
+/// DSL's `gather`) may go, as the TS DSL capped it.
+pub const RECURSIVE_MAX_DEPTH_CAP: usize = 64;
+
 /// Words a name must be quoted (`` `order` ``) to be read as a name.
-const KEYWORDS: &[&str] = &[
+pub(crate) const KEYWORDS: &[&str] = &[
     "and",
     "or",
     "not",
@@ -535,6 +543,15 @@ impl Parser<'_> {
 
     fn peek_at(&self, offset: usize) -> Option<&Tok> {
         self.tokens.get(self.at + offset).map(|t| &t.tok)
+    }
+
+    /// Whether a `,` continues a query's list (`select`, `order by`) rather
+    /// than ending the query: inside `recursive(…)` and `union(…)` a query
+    /// is followed by `, <field>: …`.
+    fn list_continues(&self) -> bool {
+        self.is_tok(&Tok::Comma)
+            && !(matches!(self.peek_at(1), Some(Tok::Ident(_)))
+                && self.peek_at(2) == Some(&Tok::Colon))
     }
 
     fn here(&self) -> Span {
@@ -698,6 +715,35 @@ impl Parser<'_> {
                     self.deeper(|p| p.expr_list("anyOf(isPublic = true, userId = session.user)"))?;
                 Ok(if any { Ast::Or(items) } else { Ast::And(items) })
             }
+            Tok::Ident(word)
+                if (word == "hasCurrentAccess" || word == "hasHistoricalAccess")
+                    && self.is_call_of(word) =>
+            {
+                let current = word == "hasCurrentAccess";
+                self.at += 1;
+                let args = self.expr_list("allOf(hasCurrentAccess(), hasHistoricalAccess())")?;
+                if !args.is_empty() {
+                    return Err(ExprError::new(
+                        token.span,
+                        format!("`{word}()` takes no arguments"),
+                    ));
+                }
+                Ok(if current {
+                    Ast::HasCurrentAccess
+                } else {
+                    Ast::Past(Box::new(Ast::HasCurrentAccess))
+                })
+            }
+            Tok::Ident(word) if word == "past" && self.is_call_of(word) => {
+                self.at += 1;
+                let mut args =
+                    self.deeper(|p| p.expr_list("allOf(hasCurrentAccess(), past(role = 'admin'))"))?;
+                if args.len() != 1 {
+                    return Err(ExprError::new(token.span, "`past(…)` takes one condition")
+                        .example("past(role = 'admin')"));
+                }
+                Ok(Ast::Past(Box::new(args.pop().expect("one"))))
+            }
             Tok::Ident(word) if word == "exists" => self.exists(),
             Tok::Ident(word) if word == "allowedTo" && self.peek_at(1) == Some(&Tok::Dot) => {
                 self.allowed()
@@ -707,7 +753,13 @@ impl Parser<'_> {
                     && !TYPED.contains(&word.as_str())
                     && self.peek_at(1) == Some(&Tok::LParen) =>
             {
-                self.call()
+                Err(ExprError::new(
+                    token.span,
+                    format!(
+                        "unknown function `{word}`; a policy calls only `anyOf`, `allOf` and typed literals such as `int(5)`"
+                    ),
+                )
+                .example("anyOf(isPublic = true, userId = session.user)"))
             }
             _ => self.comparison(),
         }
@@ -766,6 +818,7 @@ impl Parser<'_> {
 
     fn allowed(&mut self) -> Result<Ast, ExprError> {
         const EXAMPLE: &str = "allowedTo.read(chat)";
+        let start = self.here().0;
         self.at += 2;
         let Some(Token {
             tok: Tok::Ident(op_name),
@@ -836,10 +889,11 @@ impl Parser<'_> {
                         span,
                     }),
                 ) if key == "maxDepth" => {
-                    max_depth =
-                        Some(n.parse::<usize>().map_err(|_| {
-                            ExprError::new(span, "`maxDepth` takes a whole number")
-                        })?);
+                    max_depth = Some((
+                        n.parse::<usize>()
+                            .map_err(|_| ExprError::new(span, "`maxDepth` takes a whole number"))?,
+                        span,
+                    ));
                 }
                 _ => {
                     return Err(ExprError::new(self.here(), "expected `maxDepth: <number>`")
@@ -847,44 +901,13 @@ impl Parser<'_> {
                 }
             }
         }
-        self.expect(Tok::RParen, "`)`")?;
+        let end = self.expect(Tok::RParen, "`)`")?.1;
         Ok(Ast::Allowed {
             op,
             target,
             max_depth,
+            span: (start, end),
         })
-    }
-
-    fn call(&mut self) -> Result<Ast, ExprError> {
-        let Some(Token {
-            tok: Tok::Ident(name),
-            span,
-        }) = self.next()
-        else {
-            unreachable!("checked by atom");
-        };
-        self.at += 1;
-        let mut args = Vec::new();
-        if self.is_tok(&Tok::RParen) {
-            self.at += 1;
-        } else {
-            loop {
-                args.push(self.operand()?);
-                match self.next() {
-                    Some(Token {
-                        tok: Tok::Comma, ..
-                    }) => continue,
-                    Some(Token {
-                        tok: Tok::RParen, ..
-                    }) => break,
-                    _ => {
-                        return Err(ExprError::new(self.here(), "expected `,` or `)`")
-                            .example("isChatMember(this.id)"));
-                    }
-                }
-            }
-        }
-        Ok(Ast::Call { name, span, args })
     }
 
     fn comparison(&mut self) -> Result<Ast, ExprError> {
@@ -1006,6 +1029,7 @@ impl Parser<'_> {
         let known = matches!(
             parts.as_slice(),
             ["user"]
+                | ["identity"]
                 | ["identity", "subject"]
                 | ["identity", "issuer"]
                 | ["authMode"]
@@ -1021,7 +1045,7 @@ impl Parser<'_> {
         if !known {
             return Err(ExprError::new(
                 (start, end),
-                "a session value is `session.user` or `session.claims.<name>` (or `session.identity.subject`, `session.identity.issuer`, `session.authMode`)",
+                "a session value is `session.user` or `session.claims.<name>` (or `session.identity`, `session.identity.subject`, `session.identity.issuer`, `session.authMode`)",
             )
             .example("session.claims.role = 'admin'"));
         }
@@ -1041,6 +1065,19 @@ impl Parser<'_> {
             let (value, span) = self.typed_literal()?;
             return Ok(Operand::Typed(value, span));
         }
+        if let Tok::Ident(word) = &token.tok
+            && word == "table_id"
+            && self.peek_at(1) == Some(&Tok::LParen)
+        {
+            self.at += 1;
+            self.expect(Tok::LParen, "`(`")?;
+            let (table, _) = self.string_arg().map_err(|error| {
+                error
+                    .example("exists projects(id = this.projectId, scopeId = table_id('projects'))")
+            })?;
+            let end = self.expect(Tok::RParen, "`)`")?;
+            return Ok(Operand::TableId(table, (span.0, end.1)));
+        }
         self.at += 1;
         match token.tok {
             Tok::Str(text) => Ok(Operand::Literal(Literal::Str(text), span)),
@@ -1055,7 +1092,13 @@ impl Parser<'_> {
                         span: (span.0, end),
                     });
                 }
-                Ok(Operand::Param(name, span))
+                Err(ExprError::new(
+                    span,
+                    format!(
+                        "unknown column `{column}`{}",
+                        did_you_mean(&column, MAGIC_COLUMNS.iter().copied())
+                    ),
+                ))
             }
             Tok::Ident(word) if word == "null" => Ok(Operand::Null(span)),
             Tok::Ident(word) if word == "true" => Ok(Operand::Literal(Literal::Bool(true), span)),
@@ -1248,15 +1291,6 @@ impl Parser<'_> {
                 }
                 Value::Row { id, values }
             }
-            "enumcase" => {
-                let (case, _) = self.string_arg()?;
-                let mut values = Vec::new();
-                while self.is_tok(&Tok::Comma) {
-                    self.at += 1;
-                    values.push(self.typed_arg()?);
-                }
-                Value::Enum { case, values }
-            }
             other => {
                 return Err(ExprError::new(
                     start,
@@ -1359,7 +1393,7 @@ impl Parser<'_> {
                         self.expect_word("as")?;
                         let (alias, _) = self.name("a name after `as`")?;
                         columns.push(RelationProjectColumn { alias, expr });
-                        if self.is_tok(&Tok::Comma) {
+                        if self.list_continues() {
                             self.at += 1;
                         } else {
                             break;
@@ -1397,7 +1431,7 @@ impl Parser<'_> {
                             OrderDirection::Asc
                         };
                         terms.push(RelationOrderBy { column, direction });
-                        if self.is_tok(&Tok::Comma) {
+                        if self.list_continues() {
                             self.at += 1;
                         } else {
                             break;
@@ -1493,10 +1527,21 @@ impl Parser<'_> {
                     Some(Token {
                         tok: Tok::Num(n),
                         span,
-                    }) => RecursionBound::MaxDepth(
-                        n.parse()
-                            .map_err(|_| ExprError::new(span, "expected a whole number"))?,
-                    ),
+                    }) => {
+                        let depth: usize = n
+                            .parse()
+                            .map_err(|_| ExprError::new(span, "expected a whole number"))?;
+                        if depth > RECURSIVE_MAX_DEPTH_CAP {
+                            return Err(ExprError::new(
+                                span,
+                                format!(
+                                    "`maxDepth` {depth} exceeds the cap of {RECURSIVE_MAX_DEPTH_CAP} for a recursive relation"
+                                ),
+                            )
+                            .example("recursive(…, maxDepth: 8)"));
+                        }
+                        RecursionBound::MaxDepth(depth)
+                    }
                     _ => {
                         return Err(ExprError::new(
                             self.here(),
@@ -1624,6 +1669,12 @@ impl Parser<'_> {
             self.expect(Tok::RParen, "`)`")?;
             return Ok(inner);
         }
+        if self.is_word("allowedTo") && self.peek_at(1) == Some(&Tok::Dot) {
+            // Read it whole, to point at all of it.
+            if let Ast::Allowed { op, span, .. } = self.allowed()? {
+                return Err(ExprError::new(span, allowed_in_exists(op)));
+            }
+        }
         if self.is_word("true") {
             self.at += 1;
             return Ok(RelationPredicate::True);
@@ -1675,18 +1726,6 @@ impl Parser<'_> {
             self.at += 1;
             let right = self.value_ref()?;
             return Ok(RelationPredicate::Contains { left, right });
-        }
-        if self.is_word("is") {
-            self.at += 1;
-            let (case, _) = self.name("an enum case")?;
-            self.expect(Tok::LParen, "`(` and the payload's condition")?;
-            let payload = self.deeper(|p| p.predicate())?;
-            self.expect(Tok::RParen, "`)`")?;
-            return Ok(RelationPredicate::EnumMatch {
-                column: left,
-                case,
-                payload: Box::new(payload),
-            });
         }
         let op = self.cmp_op()?;
         if self.is_word("null") && matches!(op, CmpOp::Eq | CmpOp::Ne) {
@@ -1798,97 +1837,13 @@ impl Parser<'_> {
 pub struct Context<'a> {
     pub schema: &'a Schema,
     pub relations: &'a BTreeMap<String, BTreeMap<String, CodegenRelation>>,
-    pub defs: &'a Defs,
+    /// Each table's computed fields: not stored, so no policy reads them;
+    /// named only to say so when one does.
+    pub computed: &'a ComputedNames,
 }
 
-/// Parsed `defs`: name → (parameters, body).
-pub type Defs = BTreeMap<String, Def>;
-
-#[derive(Debug, Clone)]
-pub struct Def {
-    pub params: Vec<String>,
-    /// The body's policy, already parsed; its source for error reports.
-    pub body: DefBody,
-}
-
-#[derive(Debug, Clone)]
-pub enum DefBody {
-    Expr(Ast, String),
-    AnyOf(Vec<DefBody>),
-    AllOf(Vec<DefBody>),
-}
-
-/// Parse a def signature `name($a, $b)`.
-pub fn parse_signature(signature: &str) -> Result<(String, Vec<String>), ExprError> {
-    const EXAMPLE: &str = "isChatMember($chat)";
-    let tokens = lex(signature)?;
-    let mut iter = tokens.iter();
-    let Some(Token {
-        tok: Tok::Ident(name),
-        ..
-    }) = iter.next()
-    else {
-        return Err(
-            ExprError::new((0, signature.len()), "a definition is `name($param, …)`")
-                .example(EXAMPLE),
-        );
-    };
-    let mut params = Vec::new();
-    match iter.next() {
-        None => return Ok((name.clone(), params)),
-        Some(Token {
-            tok: Tok::LParen, ..
-        }) => {}
-        Some(t) => return Err(ExprError::new(t.span, "expected `(`").example(EXAMPLE)),
-    }
-    loop {
-        match iter.next() {
-            Some(Token {
-                tok: Tok::RParen, ..
-            }) if params.is_empty() => break,
-            Some(Token {
-                tok: Tok::Dollar(p),
-                span,
-            }) => {
-                if params.contains(p) {
-                    return Err(ExprError::new(*span, format!("parameter `${p}` repeats")));
-                }
-                params.push(p.clone());
-            }
-            Some(t) => {
-                return Err(
-                    ExprError::new(t.span, "parameters are written `$name`").example(EXAMPLE)
-                );
-            }
-            None => {
-                return Err(ExprError::new(
-                    (signature.len(), signature.len()),
-                    "expected `)`",
-                ));
-            }
-        }
-        match iter.next() {
-            Some(Token {
-                tok: Tok::Comma, ..
-            }) => continue,
-            Some(Token {
-                tok: Tok::RParen, ..
-            }) => break,
-            _ => {
-                return Err(
-                    ExprError::new((0, signature.len()), "expected `,` or `)`").example(EXAMPLE)
-                );
-            }
-        }
-    }
-    if let Some(t) = iter.next() {
-        return Err(ExprError::new(
-            t.span,
-            "unexpected text after the parameters",
-        ));
-    }
-    Ok((name.clone(), params))
-}
+/// Table → the names of its computed fields.
+pub type ComputedNames = BTreeMap<String, BTreeSet<String>>;
 
 /// One `exists` level a compile is in: its table, and the alias that names it.
 #[derive(Clone)]
@@ -1907,10 +1862,6 @@ impl Level {
 #[derive(Clone)]
 struct Scope {
     levels: Vec<Level>,
-    /// Arguments of the definition being expanded.
-    params: BTreeMap<String, Operand>,
-    /// Definitions being expanded, to refuse recursion.
-    calling: Vec<String>,
 }
 
 impl Scope {
@@ -1930,33 +1881,8 @@ pub fn compile(ast: &Ast, context: &Context<'_>, table: &str) -> Result<PolicyEx
             table: table.to_string(),
             alias: None,
         }],
-        params: BTreeMap::new(),
-        calling: Vec::new(),
     };
     compile_in(ast, context, &scope)
-}
-
-/// Compile a def body (or any [`DefBody`]) in `scope`.
-fn compile_body(
-    body: &DefBody,
-    context: &Context<'_>,
-    scope: &Scope,
-) -> Result<PolicyExpr, ExprError> {
-    match body {
-        DefBody::Expr(ast, _) => compile_in(ast, context, scope),
-        DefBody::AnyOf(items) => Ok(PolicyExpr::Or(
-            items
-                .iter()
-                .map(|item| compile_body(item, context, scope))
-                .collect::<Result<_, _>>()?,
-        )),
-        DefBody::AllOf(items) => Ok(PolicyExpr::And(
-            items
-                .iter()
-                .map(|item| compile_body(item, context, scope))
-                .collect::<Result<_, _>>()?,
-        )),
-    }
 }
 
 fn columns_of<'a>(context: &'a Context<'_>, table: &str) -> Option<Vec<(&'a str, &'a ColumnType)>> {
@@ -1984,6 +1910,20 @@ fn column_type<'a>(
     let columns = columns_of(context, table).unwrap_or_default();
     if let Some((_, ty)) = columns.iter().find(|(name, _)| *name == column) {
         return Ok(Some(ty));
+    }
+    if context
+        .computed
+        .get(table)
+        .is_some_and(|fields| fields.contains(column))
+    {
+        return Err(ExprError::new(
+            span,
+            format!(
+                "unknown column `{column}` in {table}: `{column}` is a computed field, which isn't \
+                 stored, so a permission can't read it; write the policy over the columns it's \
+                 computed from"
+            ),
+        ));
     }
     let names: Vec<&str> = columns
         .iter()
@@ -2033,11 +1973,23 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
     match ast {
         Ast::Bool(true) => Ok(PolicyExpr::True),
         Ast::Bool(false) => Ok(PolicyExpr::False),
-        Ast::Or(items) => Ok(PolicyExpr::Or(compile_all(items, context, scope)?)),
-        Ast::And(items) => Ok(PolicyExpr::And(compile_all(items, context, scope)?)),
-        Ast::Not(inner) => Ok(PolicyExpr::Not(Box::new(compile_in(
+        // Where they may stand (a `readHistory` rule) is the deployment's
+        // check (`check_deployable_policies`).
+        Ast::HasCurrentAccess => Ok(PolicyExpr::SelfRead),
+        Ast::Past(inner) => Ok(PolicyExpr::AtVersion(Box::new(compile_in(
             inner, context, scope,
         )?))),
+        Ast::Or(items) => Ok(PolicyExpr::Or(compile_all(items, context, scope)?)),
+        Ast::And(items) => Ok(PolicyExpr::And(compile_all(items, context, scope)?)),
+        Ast::Not(inner) => {
+            // Inside an `exists`, its own refusal names the problem.
+            if let Some((op, span)) = negated_allowed(inner).filter(|_| scope.depth() == 0) {
+                return Err(ExprError::new(span, not_allowed(op)));
+            }
+            Ok(PolicyExpr::Not(Box::new(compile_in(
+                inner, context, scope,
+            )?)))
+        }
         Ast::Cmp {
             left,
             op,
@@ -2045,22 +1997,22 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
             span,
         } => compile_cmp(left, op.clone(), right, *span, context, scope),
         Ast::InList { left, values, span } => {
-            let left = resolve(left, scope);
+            let left = left.clone();
             match classify(&left, context, scope)? {
                 Ref::Column(column, ty) => Ok(PolicyExpr::InList {
                     column,
                     values: values
                         .iter()
-                        .map(|v| policy_value(&resolve(v, scope), ty.as_ref(), context, scope))
+                        .map(|v| policy_value(v, ty.as_ref(), context, scope))
                         .collect::<Result<_, _>>()?,
                 }),
                 _ => match left {
                     Operand::Session(path, _) => Ok(PolicyExpr::SessionInList {
-                        path,
                         values: values
                             .iter()
-                            .map(|v| literal_value(&resolve(v, scope), None))
+                            .map(|v| session_literal(&path, v))
                             .collect::<Result<_, _>>()?,
+                        path,
                     }),
                     other => Err(ExprError::new(
                         other.span().min(*span),
@@ -2071,7 +2023,7 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
             }
         }
         Ast::InSession { left, path, .. } => {
-            let left = resolve(left, scope);
+            let left = left.clone();
             match classify(&left, context, scope)? {
                 Ref::Column(column, _) => Ok(PolicyExpr::In {
                     column,
@@ -2084,8 +2036,8 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
             }
         }
         Ast::Contains { left, right, .. } => {
-            let left = resolve(left, scope);
-            let right = resolve(right, scope);
+            let left = left.clone();
+            let right = right.clone();
             match classify(&left, context, scope)? {
                 Ref::Column(column, ty) => {
                     let element = match ty {
@@ -2137,71 +2089,78 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
             })
         }
         Ast::ExistsRel(rel) => Ok(PolicyExpr::ExistsRel { rel: rel.clone() }),
+        Ast::Allowed { op, span, .. } if scope.depth() > 0 => {
+            Err(ExprError::new(*span, allowed_in_exists(*op)))
+        }
         Ast::Allowed {
             op,
             target,
             max_depth,
+            ..
         } => compile_allowed(*op, target, *max_depth, context, scope),
-        Ast::Call { name, span, args } => {
-            let Some(def) = context.defs.get(name) else {
-                let names: Vec<&str> = context.defs.keys().map(String::as_str).collect();
-                return Err(ExprError::new(
-                    *span,
-                    format!("unknown definition `{name}`{}", did_you_mean(name, names)),
-                )
-                .example("isChatMember(this.id)"));
-            };
-            if scope.calling.contains(name) {
-                return Err(ExprError::new(
-                    *span,
-                    format!(
-                        "`{name}` calls itself ({} → {name}): definitions may not be recursive",
-                        scope.calling.join(" → ")
-                    ),
-                ));
-            }
-            if def.params.len() != args.len() {
-                return Err(ExprError::new(
-                    *span,
-                    format!(
-                        "`{name}` takes {} argument(s), not {}",
-                        def.params.len(),
-                        args.len()
-                    ),
-                ));
-            }
-            if scope.calling.len() >= MAX_DEPTH {
-                return Err(ExprError::new(
-                    *span,
-                    "definitions call each other too deeply",
-                ));
-            }
-            let mut calling = scope.calling.clone();
-            calling.push(name.clone());
-            let params = def
-                .params
-                .iter()
-                .cloned()
-                .zip(args.iter().map(|a| resolve(a, scope)))
-                .collect();
-            let inner = Scope {
-                params,
-                calling,
-                ..scope.clone()
-            };
-            compile_body(&def.body, context, &inner)
-        }
     }
 }
+
+/// The first `allowedTo` under a `not`, through `anyOf` / `allOf` / `not`
+/// (an `exists` refuses its own), with its operation and span.
+fn negated_allowed(ast: &Ast) -> Option<(Operation, Span)> {
+    match ast {
+        Ast::Allowed { op, span, .. } => Some((*op, *span)),
+        Ast::Or(items) | Ast::And(items) => items.iter().find_map(negated_allowed),
+        Ast::Not(inner) => negated_allowed(inner),
+        _ => None,
+    }
+}
+
+/// Why `not allowedTo…` is refused: the engine checks inheritance only as
+/// a grant, never negated.
+pub fn not_allowed(op: Operation) -> String {
+    let op = operation_name(op);
+    format!(
+        "`not allowedTo.{op}(…)` is not supported yet: write the rule without negating \
+         inheritance (`not` works on this row's columns and session values)"
+    )
+}
+
+fn operation_name(op: Operation) -> &'static str {
+    match op {
+        Operation::Select => "read",
+        Operation::Insert => "insert",
+        Operation::Update => "update",
+        Operation::Delete => "delete",
+    }
+}
+
+/// Why `allowedTo` inside an `exists` is refused: the engine checks
+/// inheritance only on the row a rule is for, not on rows an `exists`
+/// reaches, so it would refuse the policy when the schema compiles.
+pub fn allowed_in_exists(op: Operation) -> String {
+    let op = operation_name(op);
+    format!(
+        "`allowedTo.{op}(…)` inside `exists` is not supported yet: repeat the other table's \
+         {op} rule there instead (e.g. share it as a helper function)"
+    )
+}
+
+/// Why `allowedTo` along a reverse relation takes no `maxDepth`, as the TS
+/// DSL refused it: the engine checks every row pointing here, and refuses
+/// reverse inheritance cycles when it compiles the schema, so a bound
+/// would be dropped rather than applied.
+const REVERSE_MAX_DEPTH: &str = "`allowedTo` along a reverse relation takes no `maxDepth`; omit it (reverse inheritance cycles are refused when the schema compiles, so the rows pointing here are always all checked)";
 
 fn compile_allowed(
     op: Operation,
     target: &AllowedTarget,
-    max_depth: Option<usize>,
+    bound: Option<(usize, Span)>,
     context: &Context<'_>,
     scope: &Scope,
 ) -> Result<PolicyExpr, ExprError> {
     let table = scope.current().table.as_str();
+    let max_depth = bound.map(|(depth, _)| depth);
+    let no_depth = || match bound {
+        Some((_, span)) => Err(ExprError::new(span, REVERSE_MAX_DEPTH)),
+        None => Ok(()),
+    };
     match target {
         AllowedTarget::Via {
             table: None,
@@ -2222,11 +2181,12 @@ fn compile_allowed(
         } => {
             known_table(context, source, *span)?;
             column_type(context, source, column, *span)?;
+            no_depth()?;
             Ok(PolicyExpr::InheritsReferencing {
                 operation: op,
                 source_table: source.clone(),
                 via_column: column.clone(),
-                max_depth,
+                max_depth: None,
             })
         }
         AllowedTarget::Relation(relation, relation_span) => {
@@ -2247,11 +2207,12 @@ fn compile_allowed(
                             format!("relation `{relation}` leads back through `{source}.{forward}`, which is not a forward relation"),
                         )
                     })?;
+                    no_depth()?;
                     Ok(PolicyExpr::InheritsReferencing {
                         operation: op,
                         source_table: source.clone(),
                         via_column: via,
-                        max_depth,
+                        max_depth: None,
                     })
                 }
                 None => {
@@ -2276,18 +2237,6 @@ fn forward_column(context: &Context<'_>, table: &str, relation: &str) -> Option<
     match context.relations.get(table)?.get(relation)? {
         CodegenRelation::Forward { column, .. } => Some(column.clone()),
         CodegenRelation::Reverse { .. } => None,
-    }
-}
-
-/// `operand` with a `$param` replaced by its argument.
-fn resolve(operand: &Operand, scope: &Scope) -> Operand {
-    match operand {
-        Operand::Param(name, _) => scope
-            .params
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| operand.clone()),
-        other => other.clone(),
     }
 }
 
@@ -2360,6 +2309,20 @@ fn classify(operand: &Operand, context: &Context<'_>, scope: &Scope) -> Result<R
     }
 }
 
+/// A literal compared with `session.<path>`. `session.authMode` is never
+/// `"local-first"` since device accounts were renamed, so comparing with it is
+/// refused rather than left to quietly never match.
+fn session_literal(path: &[String], literal: &Operand) -> Result<Value, ExprError> {
+    let value = literal_value(literal, None)?;
+    match crate::model::public_api::policy::removed_auth_mode_literal(path, &value) {
+        Some(message) => {
+            Err(ExprError::new(literal.span(), message)
+                .example("session.authMode = 'device-account'"))
+        }
+        None => Ok(value),
+    }
+}
+
 fn outer_ref(column: String) -> PolicyValue {
     PolicyValue::SessionRef(vec![OUTER_ROW.to_string(), column])
 }
@@ -2372,7 +2335,7 @@ fn compile_cmp(
     context: &Context<'_>,
     scope: &Scope,
 ) -> Result<PolicyExpr, ExprError> {
-    let (left, right) = (resolve(left, scope), resolve(right, scope));
+    let (left, right) = (left.clone(), right.clone());
     if let Ref::Column(column, ty) = classify(&left, context, scope)? {
         return column_cmp(column, ty, op, &right, context, scope);
     }
@@ -2399,7 +2362,7 @@ fn compile_cmp(
             other => Ok(PolicyExpr::SessionCmp {
                 path: path.clone(),
                 op,
-                value: literal_value(other, None)?,
+                value: session_literal(path, other)?,
             }),
         };
     }
@@ -2443,6 +2406,27 @@ fn policy_value(
 ) -> Result<PolicyValue, ExprError> {
     match operand {
         Operand::Session(path, _) => Ok(PolicyValue::SessionRef(path.clone())),
+        Operand::TableId(table, span) => {
+            if !context.schema.contains_key(&TableName::new(table.clone())) {
+                let names = context.schema.keys().map(TableName::as_str);
+                return Err(ExprError::new(
+                    *span,
+                    format!(
+                        "`table_id('{table}')` names no table{}",
+                        did_you_mean(table, names)
+                    ),
+                ));
+            }
+            if !matches!(ty, Some(ColumnType::Uuid) | None) {
+                return Err(ExprError::new(
+                    *span,
+                    "a table identity is a uuid: compare it with an `s.uuid()` column",
+                ));
+            }
+            Ok(PolicyValue::TableIdentity {
+                table: table.clone(),
+            })
+        }
         Operand::Column { span, .. } => match classify(operand, context, scope)? {
             Ref::Outer(column) => Ok(outer_ref(column)),
             _ => Err(ExprError::new(
@@ -2451,10 +2435,6 @@ fn policy_value(
             )
             .example("exists chats(id = this.chatId, isPublic = true)")),
         },
-        Operand::Param(name, span) => Err(ExprError::new(
-            *span,
-            format!("`${name}` is not a parameter of this definition"),
-        )),
         other => Ok(PolicyValue::Literal(literal_value(other, ty)?)),
     }
 }
@@ -2685,6 +2665,14 @@ fn relation_predicate(
                 })
             }
             Operand::Session(path, _) => RelationValueRef::SessionRef(path.clone()),
+            Operand::TableId(_, span) => {
+                return Err(ExprError::new(
+                    *span,
+                    "`table_id(…)` is not supported in a hop's conditions yet: compare it in \
+                     an `exists` condition",
+                )
+                .example("exists members(scopeId = table_id('projects'), identifier = this.id)"));
+            }
             Operand::Literal(Literal::Str(s), _) => {
                 RelationValueRef::Literal(serde_json::Value::String(s.clone()))
             }
@@ -2699,12 +2687,6 @@ fn relation_predicate(
             }
             Operand::Null(span) => {
                 return Err(ExprError::new(*span, "compare with null by `col = null`"));
-            }
-            Operand::Param(name, span) => {
-                return Err(ExprError::new(
-                    *span,
-                    format!("`${name}` is not a parameter of this definition"),
-                ));
             }
         })
     };
@@ -2722,7 +2704,7 @@ fn relation_predicate(
             right,
             span,
         } => {
-            let (left, right) = (resolve(left, scope), resolve(right, scope));
+            let (left, right) = (left.clone(), right.clone());
             let (col, op, other) = if let Some(c) = column(&left)? {
                 (c, op.clone(), right)
             } else if let Some(c) = column(&right)? {
@@ -2754,7 +2736,7 @@ fn relation_predicate(
             }
         }
         Ast::InList { left, values, span } => {
-            let Some(col) = column(&resolve(left, scope))? else {
+            let Some(col) = column(left)? else {
                 return Err(ExprError::new(
                     *span,
                     "`in` tests a column of the hop's table",
@@ -2762,14 +2744,11 @@ fn relation_predicate(
             };
             RelationPredicate::In {
                 left: col,
-                values: values
-                    .iter()
-                    .map(|v| value(&resolve(v, scope)))
-                    .collect::<Result<_, _>>()?,
+                values: values.iter().map(&value).collect::<Result<_, _>>()?,
             }
         }
         Ast::Contains { left, right, span } => {
-            let Some(col) = column(&resolve(left, scope))? else {
+            let Some(col) = column(left)? else {
                 return Err(ExprError::new(
                     *span,
                     "`contains` tests a column of the hop's table",
@@ -2777,23 +2756,32 @@ fn relation_predicate(
             };
             RelationPredicate::Contains {
                 left: col,
-                right: value(&resolve(right, scope))?,
+                right: value(right)?,
             }
         }
         Ast::InSession { span, .. }
         | Ast::Exists {
             table_span: span, ..
-        }
-        | Ast::Call { span, .. } => {
+        } => {
             return Err(ExprError::new(
                 *span,
                 "a hop's conditions are comparisons; write this one as `exists (from …)`",
             ));
         }
-        Ast::ExistsRel(_) | Ast::Allowed { .. } => {
+        Ast::Allowed { op, span, .. } => {
+            return Err(ExprError::new(*span, allowed_in_exists(*op)));
+        }
+        Ast::ExistsRel(_) => {
             return Err(ExprError::new(
                 (0, 0),
                 "a hop's conditions are comparisons; write this one as `exists (from …)`",
+            ));
+        }
+        Ast::HasCurrentAccess | Ast::Past(_) => {
+            return Err(ExprError::new(
+                (0, 0),
+                "hasCurrentAccess(), hasHistoricalAccess() and past(…) are only allowed in a \
+                 readHistory rule, outside any `exists`",
             ));
         }
     })
@@ -2865,6 +2853,11 @@ pub fn print(expr: &PolicyExpr, context: &Context<'_>, table: &str) -> Result<St
     if let Some(refusal) = outer_row_refusal(expr, 0) {
         return Err(refusal.into());
     }
+    if let Some(node) = derived_only(expr) {
+        return Err(unsupported(&format!(
+            "`{node}` in `jazz.permissions.json` (Jazz derives it for its system tables)"
+        )));
+    }
     let mut last = String::new();
     // Shortest first (hops as `exists t(…).rel(…)`), then without hops, then
     // explicit.
@@ -2894,6 +2887,19 @@ pub fn print(expr: &PolicyExpr, context: &Context<'_>, table: &str) -> Result<St
 pub const NESTED_OUTER_ROW: &str = "not supported in policies yet: an `exists` inside another `exists` can't refer to the checked row's columns";
 /// And one outside any `exists`.
 pub const OUTSIDE_OUTER_ROW: &str = "outer row reference outside EXISTS: only a condition of `exists` can refer to the checked row's columns";
+
+/// A node only Jazz's derived policies hold, which the permissions file
+/// cannot spell.
+fn derived_only(expr: &PolicyExpr) -> Option<&'static str> {
+    match expr {
+        PolicyExpr::InheritsFrom { .. } => Some("InheritsFrom"),
+        PolicyExpr::InsertedByThisTransaction => Some("InsertedByThisTransaction"),
+        PolicyExpr::And(items) | PolicyExpr::Or(items) => items.iter().find_map(derived_only),
+        PolicyExpr::Not(inner) => derived_only(inner),
+        PolicyExpr::Exists { condition, .. } => derived_only(condition),
+        _ => None,
+    }
+}
 
 fn outer_row_refusal(expr: &PolicyExpr, depth: usize) -> Option<&'static str> {
     let refuse = |v: &PolicyValue| match v {
@@ -2928,7 +2934,7 @@ pub fn too_deep(expr: &PolicyExpr, depth: usize) -> bool {
     }
     let value = |v: &PolicyValue| match v {
         PolicyValue::Literal(v) => value_too_deep(v, depth + 1),
-        PolicyValue::SessionRef(_) => false,
+        PolicyValue::SessionRef(_) | PolicyValue::TableIdentity { .. } => false,
     };
     match expr {
         PolicyExpr::And(items) | PolicyExpr::Or(items) => {
@@ -2954,7 +2960,7 @@ fn value_too_deep(value: &Value, depth: usize) -> bool {
         return true;
     }
     match value {
-        Value::Array(values) | Value::Row { values, .. } | Value::Enum { values, .. } => {
+        Value::Array(values) | Value::Row { values, .. } => {
             values.iter().any(|v| value_too_deep(v, depth + 1))
         }
         _ => false,
@@ -3011,7 +3017,7 @@ fn predicate_too_deep(p: &RelationPredicate, depth: usize) -> bool {
             items.iter().any(|i| predicate_too_deep(i, next))
         }
         RelationPredicate::Not(inner) => predicate_too_deep(inner, next),
-        RelationPredicate::EnumMatch { payload, .. } => predicate_too_deep(payload, next),
+        RelationPredicate::Removed(removed) => match *removed {},
         RelationPredicate::Cmp { right, .. } | RelationPredicate::Contains { right, .. } => {
             value(right)
         }
@@ -3101,11 +3107,6 @@ fn typed_text(value: &Value) -> String {
             parts.extend(list(values));
             format!("row({})", parts.join(", "))
         }
-        Value::Enum { case, values } => {
-            let mut parts = vec![quoted(case)];
-            parts.extend(list(values));
-            format!("enumcase({})", parts.join(", "))
-        }
         Value::Null => "null".into(),
     }
 }
@@ -3141,6 +3142,7 @@ impl Printer<'_, '_> {
                 format!("this.{}", column_text(&path[1]))
             }
             PolicyValue::SessionRef(path) => session_text(path),
+            PolicyValue::TableIdentity { table } => format!("table_id({})", quoted(table)),
         }
     }
 
@@ -3162,6 +3164,11 @@ impl Printer<'_, '_> {
             PolicyExpr::And(items) if items.len() >= 2 => {
                 wrap(self.all(items, levels, 3).join(" and "), 2, precedence)
             }
+            PolicyExpr::SelfRead => "hasCurrentAccess()".into(),
+            PolicyExpr::AtVersion(inner) if **inner == PolicyExpr::SelfRead => {
+                "hasHistoricalAccess()".into()
+            }
+            PolicyExpr::AtVersion(inner) => format!("past({})", self.policy(inner, levels, 0)),
             PolicyExpr::Or(items) => format!("anyOf({})", self.all(items, levels, 0).join(", ")),
             PolicyExpr::And(items) => format!("allOf({})", self.all(items, levels, 0).join(", ")),
             PolicyExpr::Not(inner) => wrap(
@@ -3278,6 +3285,10 @@ impl Printer<'_, '_> {
                     });
                 allowed_text(*operation, &relation, *max_depth)
             }
+            // No spelling: Jazz derives these for its system tables, and
+            // `print` refuses them first (see `derived_only`).
+            PolicyExpr::InheritsFrom { .. } => "inheritsFrom(…)".into(),
+            PolicyExpr::InsertedByThisTransaction => "insertedByThisTransaction".into(),
         }
     }
 }
@@ -3483,7 +3494,12 @@ impl Printer<'_, '_> {
             RelationPredicate::Contains { left, right } => {
                 format!("{} contains {}", column(left)?, value(right)?)
             }
-            RelationPredicate::EnumMatch { .. } => return None,
+            // The policy language has no prefix/suffix test, so no policy
+            // holds one; there is no text to give back.
+            RelationPredicate::StartsWith { .. } | RelationPredicate::EndsWith { .. } => {
+                return None;
+            }
+            RelationPredicate::Removed(removed) => match *removed {},
         })
     }
 }
@@ -3701,16 +3717,14 @@ fn predicate_text(p: &RelationPredicate, precedence: u8) -> String {
         RelationPredicate::Contains { left, right } => {
             format!("{} contains {}", colref_text(left), value_ref_text(right))
         }
-        RelationPredicate::EnumMatch {
-            column,
-            case,
-            payload,
-        } => format!(
-            "{} is {}({})",
-            colref_text(column),
-            name_text(case),
-            predicate_text(payload, 0)
-        ),
+        // Not policy syntax (policies cannot hold these); a readable form for diagnostics.
+        RelationPredicate::StartsWith { left, right } => {
+            format!("{} startsWith {}", colref_text(left), value_ref_text(right))
+        }
+        RelationPredicate::EndsWith { left, right } => {
+            format!("{} endsWith {}", colref_text(left), value_ref_text(right))
+        }
+        RelationPredicate::Removed(removed) => match *removed {},
     }
 }
 

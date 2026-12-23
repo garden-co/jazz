@@ -1,4 +1,4 @@
-import type { StopStatus } from "../schema.js";
+import type { StopStatus } from "../app-extras.js";
 import {
   defaultBandName,
   descriptions,
@@ -10,7 +10,7 @@ import {
 /** The demo tour always uses this seed, so every fresh install shows the same tour. */
 export const DEFAULT_SEED = 1917;
 
-export interface FixtureStop {
+interface FixtureStop {
   venue: SeedVenue;
   date: Date;
   status: StopStatus;

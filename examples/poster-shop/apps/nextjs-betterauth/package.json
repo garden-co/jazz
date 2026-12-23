@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "next dev",
     "prebuild": "node src/lib/build-config.mjs",
-    "build": "jazz-tools validate && next build",
+    "build": "jazz-tools generate && next build",
     "start": "next start",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
     "test": "vitest run",
     "test:browser": "vitest run --config vitest.config.browser.ts",
     "test:e2e": "playwright test"
@@ -30,7 +30,6 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "catalog:default",
-    "@vitest/browser": "catalog:default",
     "@vitest/browser-playwright": "catalog:default",
     "typescript": "catalog:default",
     "vite": "catalog:default",

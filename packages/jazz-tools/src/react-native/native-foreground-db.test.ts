@@ -269,3 +269,151 @@ it("reports each upstream connection failure change once while ticks keep runnin
     { reason: "tls", retrying: true },
   ]);
 });
+
+// The native host sets the relay status as `error.code`. Only an unknown
+// command (`invalid_command`) means an older build without it; a lifecycle
+// or encode failure, under the same message, must not turn the count off.
+it("turns the pending-upload count off only for a command the host does not know", () => {
+  const codedFailure = (code: string) =>
+    Object.assign(new Error("Jazz native foreground runtime failed during execute"), { code });
+  const counting = (failure: Error) => {
+    let fail = true;
+    const db = new NativeForegroundDb(
+      {
+        execute: () => {
+          if (fail) {
+            fail = false;
+            throw failure;
+          }
+          return Uint8Array.of(1);
+        },
+        tick: vi.fn(),
+        close: () => true,
+      },
+      {
+        encodeNativeForegroundCommand: () => Uint8Array.of(1),
+        decodeNativeForegroundResponse: () => ({ type: "pendingUploadCount", count: 3 }),
+      } as never,
+    );
+    return [db.pendingUploadCount(), db.pendingUploadCount()];
+  };
+
+  expect(counting(codedFailure("lifecycle_failure"))).toEqual([0, 3]);
+  expect(counting(codedFailure("encode_failure"))).toEqual([0, 3]);
+  expect(counting(codedFailure("invalid_command"))).toEqual([0, 0]);
+  // A native build older than the code: the message is all there is.
+  expect(counting(new Error("Jazz native foreground runtime failed during execute"))).toEqual([
+    0, 0,
+  ]);
+});
+
+it("names pending upload rows, keeps a core error to its call, and goes unknown only on an older native build", () => {
+  const id = new Uint8Array(16).fill(0xab);
+  const answers: unknown[] = [
+    { type: "pendingUploadRows", rows: [id] },
+    { type: "operationError", code: "invalid_argument", reason: "unknown table nope" },
+    { type: "pendingUploadRows", rows: [] },
+  ];
+  const execute = vi.fn((command: Uint8Array) => {
+    if (answers.length === 0) throw new Error("JazzNativeForeground runtime failed during execute");
+    return command;
+  });
+  const db = new NativeForegroundDb({ execute, tick: vi.fn(), close: () => true }, {
+    encodeNativeForegroundCommand: () => Uint8Array.of(41),
+    decodeNativeForegroundResponse: () => answers.shift(),
+  } as never);
+
+  expect(db.pendingUploadRows("todos")).toEqual(["abababab-abab-abab-abab-abababababab"]);
+  // A core error is this call's: it throws, and the next call still asks.
+  expect(() => db.pendingUploadRows("nope")).toThrow(/unknown table nope/);
+  expect(db.pendingUploadRows("todos")).toEqual([]);
+  // A native build without the command can't tell: unknown, never "none".
+  expect(db.pendingUploadRows("todos")).toBeNull();
+  expect(db.pendingUploadRows("todos")).toBeNull();
+  expect(execute).toHaveBeenCalledTimes(4);
+});
+
+it("sends a branch-view partial-value update, and refuses it explicitly on an older native build", () => {
+  const encoded: unknown[] = [];
+  let older = false;
+  const db = new NativeForegroundDb(
+    {
+      execute: (command: Uint8Array) => {
+        if (older)
+          throw Object.assign(new Error("Jazz native foreground runtime failed during execute"), {
+            code: "invalid_command",
+          });
+        return command;
+      },
+      tick: vi.fn(),
+      close: () => true,
+    },
+    {
+      encodeNativeForegroundCommand: (command: unknown) => {
+        encoded.push(command);
+        return Uint8Array.of(47);
+      },
+      decodeNativeForegroundResponse: () => ({
+        type: "transactionCommitted",
+        txId: new Uint8Array(16).fill(1),
+      }),
+    } as never,
+  );
+  const rowId = new Uint8Array(16).fill(0x11);
+  const head = { values: { branch: [1] } };
+  db.updateLargeValuesWithOptions("docs", rowId, Uint8Array.of(9), [], { head, updatedAtMs: 7 });
+  expect(encoded).toEqual([
+    {
+      type: "updateLargeValuesWithOptions",
+      table: "docs",
+      rowId,
+      patch: Uint8Array.of(9),
+      descriptorsJson: "[]",
+      optionsJson: JSON.stringify({ head, updatedAtMs: 7 }),
+    },
+  ]);
+
+  older = true;
+  expect(() =>
+    db.updateLargeValuesWithOptions("docs", rowId, Uint8Array.of(9), [], { head }),
+  ).toThrow(/in branch views are not supported by this native build yet/);
+});
+
+// The relay doesn't wake its app for a refusal a wait claimed. A wait whose
+// caller stopped waiting must therefore go on ticking until its write has an
+// outcome, or the refusal would wait for unrelated work to be reported.
+it("hands over a refusal nobody waits for any more without another tick", async () => {
+  const event = { code: "permission_denied", handled: true };
+  let ticks = 0;
+  const responses: Record<string, () => unknown> = {
+    waitForTransaction: () => ({ type: "pending", operation: 1 }),
+    poll: () =>
+      ticks < 3
+        ? { type: "pending", operation: 1 }
+        : { type: "operationError", message: "WriteRejected: authorization_denied" },
+    drainTickEvents: () => ({
+      type: "tickEvents",
+      eventsJson: JSON.stringify(ticks === 3 ? [event] : []),
+      authRejection: null,
+      upstreamFailure: null,
+    }),
+  };
+  let command = "";
+  const db = new NativeForegroundDb(
+    { execute: (bytes: Uint8Array) => bytes, tick: () => void ticks++, close: () => true },
+    {
+      encodeNativeForegroundCommand: ({ type }: { type: string }) => {
+        command = type;
+        return Uint8Array.of(1);
+      },
+      decodeNativeForegroundResponse: () => responses[command]!(),
+    } as never,
+  );
+  const reported = vi.fn();
+  db.onMutationError(reported);
+
+  // Its caller no longer looks at the result; nothing else ticks the database.
+  void db.waitForTransaction(new Uint8Array(16), "global").catch(() => undefined);
+
+  await vi.waitFor(() => expect(reported).toHaveBeenCalledExactlyOnceWith(event));
+});

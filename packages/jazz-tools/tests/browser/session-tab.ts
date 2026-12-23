@@ -1,6 +1,6 @@
 import { commands } from "vitest/browser";
 
-declare module "vitest/internal/browser" {
+declare module "vitest/browser" {
   interface BrowserCommands {
     sessionTabOpen: (
       id: string,
@@ -24,7 +24,7 @@ declare module "vitest/internal/browser" {
   }
 }
 
-export interface SessionTabState {
+interface SessionTabState {
   status: string;
   account?: string;
   subject?: string;

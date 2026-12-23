@@ -82,7 +82,11 @@ for (const [host, create, prepare, own] of [
         ...own,
       };
       const session = await create(config);
-      expect(prepare).toHaveBeenCalledExactlyOnceWith(config);
+      // No encryption: the session never waits for its backend to name an app id.
+      expect(prepare).toHaveBeenCalledExactlyOnceWith(config, {
+        encrypts: false,
+        publishesKeys: true,
+      });
       expect(mocks.client).toHaveBeenLastCalledWith({ ...config, account: retained });
       expect(accounts.getLoggedIn()).toBe(retained);
       expect(session.getSnapshot().account).toBe(retained);

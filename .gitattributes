@@ -1,1 +1,3 @@
 *.db binary=true
+# Pinned corpora are compared byte for byte (a CRLF checkout would differ).
+crates/jazz-text/fixtures/*.json -text

@@ -22,12 +22,14 @@ import {
   trustedReservedSessionToken,
 } from "./client-session.js";
 import { getTrustedReservedSession, setTrustedReservedSession } from "./db-internal-session.js";
-import { isRenewableAuthFailure, mapAuthReason } from "./auth-state.js";
+import { authFailureReasonOf, isRenewableAuthFailure } from "./auth-state.js";
 import { httpUrlToWs } from "./url.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
 import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
 import { toError } from "./util.js";
 import { parseUuidBytes } from "./hex.js";
+import { cloneRowData } from "./structural-values.js";
+import { KeyDeliveryPendingError } from "../encryption/key-delivery-pending.js";
 
 /** @internal Runtime operations bound to the currently executing preparation. */
 export type TransactionPreparationIO = Pick<
@@ -130,19 +132,6 @@ function encodeBranchViewBase(base: BranchViewBase | undefined): WireBranchViewB
       : undefined;
 }
 
-/**
- * Minimal request shape supported by backend request helpers.
- *
- * Works with common server frameworks (Express, Fastify, Hono, Web Request wrappers)
- * as long as Authorization headers are exposed through `header(name)` or `headers`.
- * Plain-record `headers` keys are matched case-insensitively; conflicting case variants
- * are rejected. Web `Headers` objects retain their native lookup behavior.
- */
-export interface RequestLike {
-  header?: (name: string) => string | undefined;
-  headers?: Headers | Record<string, string | string[] | undefined>;
-}
-
 export type AuthUpdate =
   | {
       mode: "bearer";
@@ -158,6 +147,15 @@ export type AuthUpdate =
  * Common interface for the runtime backing `JazzClient`.
  */
 export interface Runtime {
+  /** @internal The authority's catalogue identity for a table of this schema. */
+  tableIdentity?(table: string): string;
+  /** @internal The thin runtime cannot resolve the space identity for a member add in a transaction. */
+  memberAddRefusal?(table: string): Error;
+  /**
+   * @internal Runs a write, and again after the space's key is ready when it
+   * fails `key-pending` (an encrypted app only).
+   */
+  retryAfterKey?<T>(operation: () => T): T | Promise<T>;
   /**
    * @internal The Db handed over to a successor: end reads not sent yet with
    * a `RuntimeClosedError` cause, so they ask the successor instead.
@@ -172,7 +170,13 @@ export interface Runtime {
    */
   waitForPendingWrites?(
     tier?: string,
-    options?: { throughOutage?: boolean; inFlightStreams?: AbortSignal; signal?: AbortSignal },
+    options?: {
+      throughOutage?: boolean;
+      inFlightStreams?: AbortSignal;
+      signal?: AbortSignal;
+      /** Wait as `waitForSync` for this session's writes (none: the runtime's own). */
+      sync?: { writeContext?: string | null };
+    },
   ): Promise<void>;
   /** @internal Close mutation admission and report the foreground TxTime high-water. */
   quiesceForegroundTxTimeHighWater?(): Promise<bigint>;
@@ -184,10 +188,24 @@ export interface Runtime {
   /** Completion may include asynchronous preparation before physical submission. */
   commitTransaction(id: OpenTransactionId): TxId | Promise<TxId>;
   rollbackTransaction(id: OpenTransactionId): Promise<boolean>;
+  /**
+   * @internal Whether open transaction `id` staged any write; `undefined`
+   * when this runtime can't tell (the transaction then commits as asked).
+   */
+  hasStagedTransactionWrites?(id: OpenTransactionId): boolean | undefined;
+  /**
+   * @internal Why open transaction `id` can only roll back: an operation in
+   * it was refused (a thin runtime's, touching an end-to-end encrypted
+   * column), even if the app caught that.
+   */
+  transactionRefusal?(id: OpenTransactionId): Error | undefined;
   /** Capture behind earlier owner operations without waiting for server acceptance. */
   captureSnapshot?(): Promise<SnapshotRef>;
+  /** @internal A thin session's transaction request, served by its backend's client (NAPI). */
+  serveThinTransaction?(request: Uint8Array): Promise<Uint8Array>;
+  /** @internal End the thin session's open transactions (NAPI). */
+  releaseThinTransactions?(): Promise<void>;
   readonly preparationOwner?: object;
-  readCanEstablishAbsence?(sessionJson?: string, transaction?: OpenTransactionId): boolean;
   /** @internal Live reachability of the upstream server, for read scheduling only. */
   remoteLinkState?(): RemoteLinkState;
   /** @internal Observe {@link Runtime.remoteLinkState} changes. */
@@ -198,6 +216,11 @@ export interface Runtime {
   upstreamLinkStatus?(): LinkStatus;
   /** @internal This client's uploads: pending, since when, and refusals. */
   uploadStatus?(): UploadStatus;
+  /**
+   * @internal Ids of `table`'s rows with a write the server has not decided
+   * yet, sorted; `null` when this runtime cannot tell.
+   */
+  pendingUploadRows?(table: string): readonly string[] | null;
   /** @internal The latest link failure this client saw, if any. */
   lastLinkFailure?(): LinkFailure | null;
   /** @internal Observe changes of the link status or the upload status. */
@@ -277,7 +300,14 @@ export interface Runtime {
     objectId: string,
     session?: Session,
   ): Promise<PermissionAdvice>;
-  onMutationError(callback: (event: MutationErrorEvent) => void): void;
+  /**
+   * Set the one mutation-error callback. Without `includeHandled` it is
+   * given only rejections no active wait handled.
+   */
+  onMutationError(
+    callback: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void;
   waitForTransaction(
     txId: TxId | Promise<TxId>,
     tier: string,
@@ -331,7 +361,9 @@ export interface Runtime {
   /** End waits held for a refused credential that nothing will renew. */
   endCredentialWait?(): void;
   /** Register a callback invoked when the Rust transport rejects the JWT. */
-  onAuthFailure(callback: (reason: string) => void): void;
+  onAuthFailure(callback: (reason: string, message?: string) => void): void;
+  /** Register a callback invoked when the server admits this client's link again. */
+  onAuthRestored?(callback: () => void): void;
 }
 
 /**
@@ -485,7 +517,7 @@ export interface BranchSelector {
 }
 
 /** A live or application-resolved frozen base underneath a branch head. */
-export type BranchViewBase =
+type BranchViewBase =
   | { kind: "current"; branch: BranchSelector }
   | { kind: "snapshot"; branch: BranchSelector; snapshot: SnapshotRef };
 
@@ -579,6 +611,10 @@ export type InternalQueryExecutionOptions = Omit<QueryExecutionOptions, "tier"> 
   openTransactionId?: OpenTransactionId;
   /** Columns whose updates a subscription also delivers as splices. */
   splices?: readonly string[];
+  /** A subscription's backlog limit, in changed rows (see `QueryOptions.backlogRows`). */
+  backlogRows?: number;
+  /** A one-shot read of the database as it was at this time, in Unix ms (see `QueryOptions.asOf`). */
+  asOfMs?: number;
 };
 
 export interface ResolvedQueryExecutionOptions {
@@ -588,6 +624,8 @@ export interface ResolvedQueryExecutionOptions {
   visibility: QueryVisibility;
   branch?: BranchView;
   splices?: readonly string[];
+  backlogRows?: number;
+  asOfMs?: number;
 }
 
 type ResolvedInternalQueryExecutionOptions = ResolvedQueryExecutionOptions & {
@@ -631,21 +669,61 @@ export interface LocalTransactionRecord {
   encodedRecord?: Uint8Array;
 }
 
+/** A row a rejected transaction wrote: its table and row id. */
+export interface RejectedRow {
+  table: string;
+  id: string;
+}
+
 /**
  * A rejected write emitted by {@link JazzClient.onMutationError}.
  *
- * The event is a fallback for writes whose rejection was not handled by an
- * active {@link WriteHandle.wait} call.
+ * By default the event is a fallback for writes whose rejection was not
+ * handled by an active {@link WriteHandle.wait} call. A listener registered
+ * with `{ includeHandled: true }` also receives those, with `handled: true`.
  */
 export interface MutationErrorEvent {
   code: string;
   reason: string;
+  /**
+   * For a policy refusal (`code: "permission_denied"`), what the policy
+   * check said: the table, the operation and the check that refused it,
+   * e.g. ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``, or
+   * why no policy ran (e.g. an anonymous writer); its wording may change.
+   * It never includes a policy's conditions or anything read from rows the
+   * writer may not read. A refused delete reads the same whether or not the
+   * row exists. Meant for logs and diagnostics; match on `code`, not on it.
+   */
+  detail?: string;
+  /**
+   * The rows the rejected transaction wrote (the writer's own), once each.
+   * Empty when the runtime can't tell, for example for a write refused
+   * locally before it got a row id.
+   */
+  rows?: RejectedRow[];
+  /**
+   * Whether an active {@link WriteHandle.wait} already reported this
+   * rejection to its caller. Only listeners registered with
+   * `{ includeHandled: true }` receive events where it is `true`.
+   */
+  handled?: boolean;
   transaction: LocalTransactionRecord;
+}
+
+/** Options of `onMutationError`. */
+export interface MutationErrorListenerOptions {
+  /**
+   * Also receive rejections an active {@link WriteHandle.wait} handled,
+   * marked `handled: true`: for tracing every rejection, not only the
+   * unhandled ones. Default `false`.
+   */
+  includeHandled?: boolean;
 }
 
 export interface InsertOptions extends TimestampOverrideOptions {
   id?: string;
   branch?: BranchSelector;
+  addCreatorAsMember?: boolean;
 }
 
 export interface UpdateOptions extends TimestampOverrideOptions {
@@ -685,6 +763,7 @@ interface WriteContextPayload {
   session?: Session;
   attribution?: string;
   updated_at?: number;
+  addCreatorAsMember?: boolean;
   transaction_id?: string;
   target_branch_name?: string;
   branch_view?: { head: WireBranchSelector; base?: WireBranchViewBase };
@@ -707,6 +786,8 @@ export interface SubscriptionCallbacks {
 
 export interface ConnectRuntimeOptions {
   onAuthFailure?: (reason: AuthFailureReason) => void;
+  /** The server admitted this client's link (again), so an earlier refusal no longer holds. */
+  onAuthRestored?: () => void;
 }
 
 type QueryExecutionDefaultsContext = {
@@ -718,8 +799,12 @@ export function resolveEffectiveQueryExecutionOptions(
   options?: InternalQueryExecutionOptions,
 ): ResolvedQueryExecutionOptions {
   const clientRuntime = isBrowserRuntime() || isReactNativeRuntime();
+  // A read of the past is the server's: it reads Remote unless told otherwise.
   const tier =
-    options?.tier ?? (context.serverUrl && !clientRuntime ? ReadTier.Remote : ReadTier.LocalFirst);
+    options?.tier ??
+    (options?.asOfMs !== undefined || (context.serverUrl && !clientRuntime)
+      ? ReadTier.Remote
+      : ReadTier.LocalFirst);
   if (tier !== "local-only") rejectRemovedReadTier(tier);
   // A client read that names no tier is local first, but its first load
   // waits briefly for the server so it does not show a stale or empty cache.
@@ -739,6 +824,8 @@ export function resolveEffectiveQueryExecutionOptions(
     visibility: options?.visibility ?? "public",
     branch: options?.branch,
     ...(options?.splices?.length ? { splices: options.splices } : {}),
+    ...(options?.backlogRows !== undefined ? { backlogRows: options.backlogRows } : {}),
+    ...(options?.asOfMs !== undefined ? { asOfMs: options.asOfMs } : {}),
   };
 }
 
@@ -771,6 +858,8 @@ function encodeQueryExecutionOptions(
     first_load_remote_wait_ms?: number;
     transaction_id?: string;
     splices?: readonly string[];
+    backlog_rows?: number;
+    as_of_ms?: number;
     read_view?: {
       source: {
         BranchView: {
@@ -801,12 +890,16 @@ function encodeQueryExecutionOptions(
   }
 
   if (options.splices?.length) payload.splices = options.splices;
+  if (options.backlogRows !== undefined) payload.backlog_rows = options.backlogRows;
+  if (options.asOfMs !== undefined) payload.as_of_ms = options.asOfMs;
 
   if (
     !payload.transaction_id &&
     !payload.first_load_remote_wait_ms &&
     !payload.read_view &&
-    !payload.splices
+    !payload.splices &&
+    payload.backlog_rows === undefined &&
+    payload.as_of_ms === undefined
   ) {
     return undefined;
   }
@@ -895,6 +988,26 @@ export class WriteWaitTimeoutError extends Error {
   }
 }
 
+/**
+ * A streaming write timed out after publication started. Publication may
+ * still complete. Await {@link settled} and check its outcome before retrying.
+ */
+export class StreamingPublicationTimeoutError extends Error {
+  readonly name = "TimeoutError";
+
+  constructor(
+    table: string,
+    /** The ID of the row being published. */
+    readonly rowId: string,
+    /** Resolves with the publication receipt or rejects with the publication error. */
+    readonly settled: Promise<StreamingInsertResult>,
+  ) {
+    super(
+      `Streaming publication of ${table} row ${rowId} timed out and may still complete. Await error.settled before retrying.`,
+    );
+  }
+}
+
 /** Options for waiting on a write. */
 export interface WriteWaitOptions {
   tier: DurabilityTier;
@@ -945,17 +1058,113 @@ export function setWriteWaitReadiness<T extends WriteHandle<unknown, unknown>>(
   return handle;
 }
 
+/**
+ * Work a wait at the global tier also waits for once the write reached it:
+ * the key delivery to the members an encrypted write added. Given what is
+ * left of the wait's `timeoutMs`.
+ */
+type AfterGlobalWait = (timeoutMs: number | undefined) => Promise<void>;
+const afterGlobalWaits = new WeakMap<object, AfterGlobalWait>();
+
+/** @internal A wait at the global tier on `handle` also waits for `then`. */
+export function setAfterGlobalWait<T extends WriteHandle<unknown, unknown>>(
+  handle: T,
+  then: AfterGlobalWait,
+): T {
+  afterGlobalWaits.set(handle, then);
+  return handle;
+}
+
+/** Runs the global-tier work `handle` waits for, if any, in what is left of `timeoutMs`. */
+async function runAfterGlobalWait(
+  handle: WriteHandle<unknown, unknown>,
+  started: number,
+  timeoutMs: number | undefined,
+): Promise<void> {
+  const after = afterGlobalWaits.get(handle);
+  if (!after) return;
+  try {
+    await after(timeoutMs === undefined ? undefined : timeoutMs - (Date.now() - started));
+  } catch (error) {
+    // The write is done: the rejection carries what the wait resolves with.
+    if (error instanceof KeyDeliveryPendingError) throw error.withValue(handle.value);
+    throw error;
+  }
+}
+
+/** @internal Give `target` the global-tier work `source` waits for. */
+export function copyAfterGlobalWait<T extends WriteHandle<unknown, unknown>>(
+  source: object,
+  target: T,
+): T {
+  const then = afterGlobalWaits.get(source);
+  if (then) afterGlobalWaits.set(target, then);
+  return target;
+}
+
 function copyWriteWaitReadiness<T extends WriteHandle<unknown, unknown>>(
   source: object,
   target: T,
 ): T {
+  copyAfterGlobalWait(source, target);
   const ready = writeWaitReadiness.get(source);
   if (ready) writeWaitReadiness.set(target, ready);
+  const written = heldBackWrites.get(source);
+  if (written) heldBackWrites.set(target, written);
   return target;
 }
 
-/** Validate JavaScript callers before passing a wait tier to the runtime. */
-function resolveWriteWaitTier(tier: unknown): DurabilityTier {
+/** Held-back writes: the handle each returns once it ran, and whether a wait took it. */
+const heldBackWrites = new WeakMap<
+  object,
+  { handle: Promise<WriteHandle<unknown, unknown>>; observed: boolean }
+>();
+
+/**
+ * @internal `handle` is for a write held back behind earlier ones, which may
+ * run on another client than the one `handle` was made with (the local-first
+ * one, after waiting for it). Its wait is the wait of the handle `written`
+ * resolves to. A failure before the write ran that no wait takes goes to
+ * `unobserved`, once.
+ */
+export function waitAsWritten<T extends WriteHandle<unknown, unknown>>(
+  handle: T,
+  written: Promise<WriteHandle<unknown, unknown>>,
+  unobserved: (error: unknown) => void,
+): T {
+  const entry = { handle: written, observed: false };
+  heldBackWrites.set(handle, entry);
+  written.catch((error: unknown) =>
+    queueMicrotask(() => {
+      if (!entry.observed) unobserved(error);
+    }),
+  );
+  return handle;
+}
+
+/** Wait for a held-back write: for it to run, then as the handle it returned. */
+async function waitForWritten(
+  written: Promise<WriteHandle<unknown, unknown>>,
+  tier: DurabilityTier,
+  timeoutMs: number | undefined,
+): Promise<unknown> {
+  if (timeoutMs === undefined) return (await written).wait({ tier });
+  const deadline = Date.now() + timeoutMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new WriteWaitTimeoutError(tier, timeoutMs)), timeoutMs);
+  });
+  let handle: WriteHandle<unknown, unknown>;
+  try {
+    handle = await Promise.race([written, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+  return handle.wait({ tier, timeoutMs: Math.max(0, deadline - Date.now()) });
+}
+
+/** @internal Validate JavaScript callers before passing a wait tier to the runtime. */
+export function resolveWriteWaitTier(tier: unknown): DurabilityTier {
   if (tier === "local" || tier === "global") return tier;
   const message =
     tier === "edge"
@@ -994,13 +1203,25 @@ export class WriteHandle<T = void, WaitResult = void> {
   async wait(options: WriteWaitOptions): Promise<WaitResult> {
     const tier = resolveWriteWaitTier(options.tier);
     validateWriteWaitTimeout(options.timeoutMs);
-    const ready = writeWaitReadiness.get(this)?.(tier);
-    return (await this.#client.waitForTransaction(
-      this.txId,
-      tier,
-      ready,
-      options.timeoutMs,
-    )) as WaitResult;
+    const started = Date.now();
+    const heldBack = heldBackWrites.get(this);
+    let result: WaitResult;
+    if (heldBack) {
+      heldBack.observed = true;
+      result = (await waitForWritten(heldBack.handle, tier, options.timeoutMs)) as WaitResult;
+    } else {
+      const ready = writeWaitReadiness.get(this)?.(tier);
+      result = (await this.#client.waitForTransaction(
+        this.txId,
+        tier,
+        ready,
+        options.timeoutMs,
+      )) as WaitResult;
+    }
+    // An encrypted write that added members: the global tier also means
+    // their key deliveries settled (see `KeyDeliveryPendingError`).
+    if (tier === "global") await runAfterGlobalWait(this, started, options.timeoutMs);
+    return result;
   }
 
   protected client(): JazzClient {
@@ -1039,6 +1260,41 @@ export class WriteResult<T> extends WriteHandle<T, T> {
 }
 
 /**
+ * The `txId` of a transaction that wrote nothing: it committed nothing, so
+ * it has no transaction id.
+ */
+export class EmptyTransactionError extends Error {
+  readonly name = "EmptyTransactionError";
+  readonly code = "empty_transaction";
+
+  constructor() {
+    super("This transaction wrote nothing, so it has no transaction id");
+  }
+}
+
+/**
+ * Returned by a `db.transaction(callback)` whose callback wrote nothing: the
+ * transaction was rolled back, as there was nothing to commit, so `wait()`
+ * resolves at once with the callback's value. It has no transaction id:
+ * `txId` rejects.
+ */
+export class EmptyTransactionWriteResult<T> extends WriteResult<T> {
+  constructor(value: T, client: JazzClient) {
+    super(value, Promise.reject(new EmptyTransactionError()), client);
+  }
+
+  override async wait(options: WriteWaitOptions): Promise<T> {
+    resolveWriteWaitTier(options.tier);
+    validateWriteWaitTimeout(options.timeoutMs);
+    return this.value;
+  }
+
+  override mapValue<U>(transformValue: (value: T) => U): WriteResult<U> {
+    return new EmptyTransactionWriteResult(transformValue(this.value), this.client());
+  }
+}
+
+/**
  * Returned by explicitly-committed serializable transactions.
  *
  * Serializable transactions are accepted or rejected by the global authority, so
@@ -1054,7 +1310,9 @@ export class SerializableWriteHandle extends WriteHandle<void> {
    */
   override async wait(options: { timeoutMs?: number } = {}): Promise<void> {
     validateWriteWaitTimeout(options.timeoutMs);
+    const started = Date.now();
     await this.client().waitForSerializableTransaction(this.txId, options.timeoutMs);
+    await runAfterGlobalWait(this, started, options.timeoutMs);
   }
 }
 
@@ -1071,7 +1329,9 @@ export class SerializableWriteResult<T> extends WriteResult<T> {
    */
   override async wait(options: { timeoutMs?: number } = {}): Promise<T> {
     validateWriteWaitTimeout(options.timeoutMs);
+    const started = Date.now();
     await this.client().waitForSerializableTransaction(this.txId, options.timeoutMs);
+    await runAfterGlobalWait(this, started, options.timeoutMs);
     return this.value;
   }
 
@@ -1142,11 +1402,71 @@ export class JazzClient {
   private resolvedSession: Session | null;
   private shutdownPromise: Promise<void> | null = null;
   private discarded = false;
+  private writesRefused: Error | null = null;
   /** Facade-owned subscription releases, fenced against terminal reentrancy. */
   private activeSubscriptionReleases = new Map<number, () => void>();
 
   private registerSubscriptionRelease(handle: number, release: () => void): void {
     this.activeSubscriptionReleases.set(handle, release);
+    this.serverDemanded();
+  }
+
+  /** Reads at the remote tier under way on this client (see {@link readingFromServer}). */
+  private serverReads = 0;
+  private readonly serverDemandListeners = new Set<() => void>();
+
+  /**
+   * @internal Whether work on this client needs its server now: a live
+   * subscription, a transaction not yet committed or rolled back, a
+   * committed write the server hasn't accepted or rejected yet, or a read at
+   * the remote tier under way. A backend's link to a core that wakes on
+   * demand (`vercel()`) reconnects only while this holds.
+   */
+  needsServer(): boolean {
+    return (
+      this.serverReads > 0 ||
+      this.activeSubscriptionReleases.size > 0 ||
+      this.transactionPreparations.size > 0 ||
+      (this.runtime.uploadStatus?.().pending ?? 0) > 0
+    );
+  }
+
+  /**
+   * @internal Call `listener`, synchronously, whenever work starts that
+   * needs the server: a remote read, a subscription, a transaction or a
+   * write. It runs before that work waits for the connection, so a link
+   * that went idle reconnects in time for it. Returns an unsubscribe.
+   */
+  onServerDemand(listener: () => void): () => void {
+    this.serverDemandListeners.add(listener);
+    return () => {
+      this.serverDemandListeners.delete(listener);
+    };
+  }
+
+  private serverDemanded(): void {
+    for (const listener of [...this.serverDemandListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        console.error("Jazz server demand listener failed", error);
+      }
+    }
+  }
+
+  /**
+   * @internal A read at the remote tier starts: it counts toward
+   * {@link needsServer} until the returned callback says it ended.
+   */
+  readingFromServer(): () => void {
+    this.serverReads++;
+    this.serverDemanded();
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.serverReads--;
+    };
   }
 
   private releaseSubscription(handle: number): void {
@@ -1179,6 +1499,12 @@ export class JazzClient {
       backend_secret?: string;
       backend_session?: Session;
     } = { jwt_token: this.context.backendSecret ? null : (this.context.jwtToken ?? null) };
+    // The namespace a device account was founded under, stated beside its
+    // token for the app's backend to vouch for (see `localFirstFounding`).
+    if (payload.jwt_token !== null && this.context.localFirstFounding) {
+      (payload as { local_first_founding?: string }).local_first_founding =
+        this.context.localFirstFounding;
+    }
     // A backend open is a separate trusted-serving credential. Do not send an
     // incidental admin secret alongside it: server admission gives admin
     // precedence, which would turn this runtime's SYSTEM backend authority
@@ -1207,14 +1533,18 @@ export class JazzClient {
     this.runtime.useSession?.(this.resolvedSession);
 
     const onAuthFailure = runtimeOptions?.onAuthFailure;
-    this.runtime.onAuthFailure((rawReason: string) => {
-      const reason = mapAuthReason(rawReason);
+    this.runtime.onAuthFailure((rawReason: string, message?: string) => {
+      // A refused sign-in mechanism reaches a native link as "disabled",
+      // named only in the server's message.
+      const reason = authFailureReasonOf(rawReason, message);
       this.handleCredentialRefusal(reason);
       onAuthFailure?.(reason);
     });
+    const onAuthRestored = runtimeOptions?.onAuthRestored;
+    if (onAuthRestored) this.runtime.onAuthRestored?.(onAuthRestored);
 
     this.runtime.onMutationError((event) => {
-      console.error("Unhandled Jazz mutation error", event);
+      if (!event.handled) console.error("Unhandled Jazz mutation error", event);
     });
   }
 
@@ -1233,6 +1563,18 @@ export class JazzClient {
     runtimeOptions?: ConnectRuntimeOptions,
   ): JazzClient {
     return new JazzClient(runtime, context, runtimeOptions);
+  }
+
+  /** @internal See {@link Runtime.serveThinTransaction}. */
+  serveThinTransaction(request: Uint8Array): Promise<Uint8Array> {
+    if (!this.runtime.serveThinTransaction)
+      return Promise.reject(new Error("this runtime serves no thin transactions"));
+    return this.runtime.serveThinTransaction(request);
+  }
+
+  /** @internal See {@link Runtime.releaseThinTransactions}. */
+  async releaseThinTransactions(): Promise<void> {
+    await this.runtime.releaseThinTransactions?.();
   }
 
   captureSnapshot(): Promise<SnapshotRef> {
@@ -1273,6 +1615,7 @@ export class JazzClient {
         attribution,
       };
       this.transactionPreparations.set(id, state);
+      this.serverDemanded();
       state.pending = Promise.resolve().then(async () => {
         const assertCurrent = () => {
           if (this.discarded) throw new Error("Client discarded before transaction admission");
@@ -1292,7 +1635,13 @@ export class JazzClient {
     }
     const opened = this.runtime.beginTransaction(kind, id, this.writeContext(session, attribution));
     this.transactionPreparations.set(opened, { committing: false, session, attribution });
+    this.serverDemanded();
     return opened;
+  }
+
+  /** @internal See {@link Runtime.retryAfterKey}. */
+  retryAfterKey<T>(operation: () => T): T | Promise<T> {
+    return this.runtime.retryAfterKey ? this.runtime.retryAfterKey(operation) : operation();
   }
 
   /** @internal Shared across schema clients attached to one runtime owner. */
@@ -1300,19 +1649,11 @@ export class JazzClient {
     return this.runtime.preparationOwner ?? this.runtime;
   }
 
-  /** @internal An empty policy-filtered result does not establish that a row is absent. */
-  readCanEstablishAbsence(session?: Session, transaction?: OpenTransactionId): boolean {
-    const effective = session ?? this.resolvedSession;
-    return (
-      this.runtime.readCanEstablishAbsence?.(
-        effective ? JSON.stringify(serializeRuntimeSession(effective)) : undefined,
-        transaction,
-      ) ?? false
-    );
-  }
-
-  onMutationError(listener: (event: MutationErrorEvent) => void): void {
-    this.runtime.onMutationError(listener);
+  onMutationError(
+    listener: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void {
+    this.runtime.onMutationError(listener, options);
   }
 
   /**
@@ -1329,6 +1670,8 @@ export class JazzClient {
     txId: T,
     writer?: { session?: Session; attribution?: string },
   ): T {
+    // A committed write is on its way to the server.
+    this.serverDemanded();
     const observer = this.committedWriteObserver;
     if (!observer) return txId;
     const session = writer?.session;
@@ -1448,10 +1791,11 @@ export class JazzClient {
   /** @internal Prepare a return value without publishing or staging a physical row. */
   previewInsertInternal(table: string, values: InsertValues, objectId?: string): Row {
     if (!this.runtime.previewInsert) throw new Error("This runtime cannot prepare an inserted row");
-    return this.runtime.previewInsert(table, structuredClone(values), objectId);
+    return this.runtime.previewInsert(table, cloneRowData(values), objectId);
   }
 
   commitTransaction(id: OpenTransactionId): WriteHandle {
+    if (this.writesRefused) throw this.writesRefused;
     const state = this.transactionPreparations.get(id);
     if (state?.committing) throw new Error("Transaction is already committing");
     const runtime = this.runtime;
@@ -1474,6 +1818,17 @@ export class JazzClient {
       },
     );
     return new WriteHandle(this.reportCommittedWrite(txId, state), this);
+  }
+
+  /** @internal See {@link Runtime.hasStagedTransactionWrites}. */
+  hasStagedTransactionWrites(id: OpenTransactionId): boolean | undefined {
+    if (this.transactionPreparations.get(id)?.unopened) return false;
+    return this.runtime.hasStagedTransactionWrites?.(id);
+  }
+
+  /** @internal See {@link Runtime.transactionRefusal}. */
+  transactionRefusal(id: OpenTransactionId): Error | undefined {
+    return this.runtime.transactionRefusal?.(id);
   }
 
   rollbackTransaction(id: OpenTransactionId): Promise<boolean> {
@@ -1506,7 +1861,10 @@ export class JazzClient {
    * remote subscriptions as a terminal failure (#3923).
    */
   handleCredentialRefusal(reason: AuthFailureReason): void {
-    if (isRenewableAuthFailure(reason) && credentialRenewal.get(this)?.(reason) === true) return;
+    // A device account refused for want of its post-quantum key renews too:
+    // it publishes the key again and signs in with it.
+    const renewable = isRenewableAuthFailure(reason) || reason === "update_required";
+    if (renewable && credentialRenewal.get(this)?.(reason) === true) return;
     this.runtime.endCredentialWait?.();
   }
 
@@ -1578,6 +1936,20 @@ export class JazzClient {
   }
 
   /**
+   * @internal `db.waitForSync` for the writes `session` makes through this
+   * client (none: its own), on the runtime's native path.
+   */
+  async waitForSyncAs(session: Session | undefined, signal?: AbortSignal): Promise<void> {
+    if (!this.runtime.waitForPendingWrites)
+      throw new Error("Runtime does not support waiting for sync");
+    await this.runtime.waitForPendingWrites("global", {
+      throughOutage: true,
+      signal,
+      sync: { writeContext: this.writeContext(session) ?? null },
+    });
+  }
+
+  /**
    * Resolve the writing session and encode the runtime write context. An
    * insert/restore branch selector is lowered to a head-only branch view.
    */
@@ -1588,7 +1960,12 @@ export class JazzClient {
     {
       updatedAt,
       branch: selected,
-    }: { updatedAt?: number; branch?: BranchView | BranchSelector } = {},
+      addCreatorAsMember,
+    }: {
+      updatedAt?: number;
+      branch?: BranchView | BranchSelector;
+      addCreatorAsMember?: boolean;
+    } = {},
   ): string | undefined {
     // An explicit attribution without a session writes as no session, not the client's.
     const session =
@@ -1600,6 +1977,7 @@ export class JazzClient {
       attribution === undefined &&
       !openTransactionId &&
       updatedAt === undefined &&
+      addCreatorAsMember === undefined &&
       !branch
     ) {
       return undefined;
@@ -1609,6 +1987,7 @@ export class JazzClient {
       session &&
       !openTransactionId &&
       updatedAt === undefined &&
+      addCreatorAsMember === undefined &&
       !branch
     ) {
       return JSON.stringify(serializeRuntimeSession(session));
@@ -1623,6 +2002,9 @@ export class JazzClient {
     }
     if (updatedAt !== undefined) {
       payload.updated_at = normalizeUpdatedAt(updatedAt);
+    }
+    if (addCreatorAsMember !== undefined) {
+      payload.addCreatorAsMember = addCreatorAsMember;
     }
     if (openTransactionId) {
       payload.transaction_id = openTransactionId;
@@ -2029,12 +2411,12 @@ export class JazzClient {
     openTransactionId?: OpenTransactionId,
     branch?: BranchView,
   ): MutationResult {
-    if (branch) {
-      throw new Error(
-        "Partial-value updates (applyDiffs, editedFrom) are not yet supported in branch views.",
-      );
-    }
-    const writeContext = this.writeContext(session, attribution, openTransactionId, { updatedAt });
+    // Through a branch view the runtime edits the value the view shows; a
+    // runtime that cannot (the thin runtime) refuses explicitly.
+    const writeContext = this.writeContext(session, attribution, openTransactionId, {
+      updatedAt,
+      branch,
+    });
     if (!this.runtime.updateLargeValues) {
       throw new Error("Native runtime does not support typed partial-value updates.");
     }
@@ -2466,6 +2848,15 @@ export class JazzClient {
   discard(): void {
     this.discarded = true;
     this.runtime.discard?.();
+  }
+
+  /**
+   * @internal Refuse every later commit with `error`: this tab yielded its
+   * store to a newer build of the app and reloads, which would lose them.
+   * A transaction opened before commits through here, not through the Db.
+   */
+  refuseWrites(error: Error): void {
+    this.writesRefused = error;
   }
 
   /** Whether this client's runtime can delete its local store. */

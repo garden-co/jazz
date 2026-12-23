@@ -1,5 +1,4 @@
 import { allowAll } from "./testing/allow-all.js";
-import { schema as s } from "../index.js";
 import { translateQuery } from "./query-adapter.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -12,7 +11,13 @@ import { WebSocket } from "undici";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SubscriptionEvent as NapiSubscriptionEvent } from "jazz-napi";
 import type { ColumnType, Value, WasmSchema } from "../drivers/types.js";
-import { startLocalJazzServer, type LocalJazzServerHandle } from "../testing/index.js";
+import type { MutationErrorEvent } from "./client.js";
+import {
+  deploy,
+  startLocalJazzServer,
+  testApp,
+  type LocalJazzServerHandle,
+} from "../testing/index.js";
 import {
   FEATURE_PAYLOAD_ZSTD,
   WIRE_PROTOCOL_VERSION,
@@ -38,9 +43,8 @@ import {
   mergePermissionsIntoWasmSchema,
   type CompiledPermissionsMap,
 } from "../schema-permissions.js";
-import { computeSchemaHash } from "../schema-hash.js";
-import { deployArtifacts } from "../dev/catalogue.js";
-import { fetchMigrationGraph } from "../dev/migration-graph.js";
+import { publishLoadedDeployment } from "../dev/catalogue.js";
+import { boundApp } from "../typed-app.js";
 import {
   createOpenTransactionId,
   type TxId,
@@ -60,20 +64,26 @@ function testExternalAccountId(userId: string): string {
 /**
  * Publish `schema` with `permissions` as a bundle, as createJazz does on
  * boot, and answer its id: a user session the backend states is pinned to it.
+ * `equivalent` is a `testApp` with the same columns, for the schema's hash
+ * (the server checks it against `schema`).
  */
 async function publishBundle(
   server: LocalJazzServerHandle,
+  equivalent: { wasmSchema: WasmSchema },
   schema: WasmSchema,
   permissions: CompiledPermissionsMap,
 ): Promise<string> {
   const structural = mergePermissionsIntoWasmSchema(schema, {});
-  const targetSchemaHash = await computeSchemaHash(structural);
+  const targetSchemaHash = boundApp(equivalent.wasmSchema)!.schema.current;
   const target = { appId: server.appId, serverUrl: server.url, adminSecret: server.adminSecret! };
-  const deployed = await deployArtifacts(target, await fetchMigrationGraph(target), {
-    targetSchemaHash,
-    schemas: [{ hash: targetSchemaHash, schema: structural }],
-    migrations: [],
-    permissions,
+  const deployed = await publishLoadedDeployment(target, {
+    deployment: {
+      targetSchemaHash,
+      schemas: [{ hash: targetSchemaHash, schema: { tables: structural } }],
+      migrations: [],
+      permissions,
+    },
+    warnings: [],
   });
   return deployed.bundle;
 }
@@ -295,6 +305,11 @@ const OWNED_TODOS_SCHEMA = {
   },
 } satisfies WasmSchema;
 
+/** {@link OWNED_TODOS_SCHEMA}'s columns as a `jazz.app.json`: its hash. */
+const OWNED_TODOS_APP = testApp({
+  tables: { todos: { columns: { title: "string", done: "boolean", owner_id: "string" } } },
+});
+
 const CHAT_POLICY_SCHEMA = {
   chats: {
     relations: {
@@ -453,6 +468,21 @@ const CHAT_POLICY_SCHEMA = {
   },
 } satisfies WasmSchema;
 
+/** {@link CHAT_POLICY_SCHEMA}'s columns as a `jazz.app.json`: its hash. */
+const CHAT_POLICY_APP = testApp({
+  tables: {
+    chats: { columns: { title: "string", visibility: "string", owner_id: "string" } },
+    chat_members: {
+      columns: { chat_id: "uuid", user_id: "string" },
+      relations: { chat: { rel: "chats", column: "chat_id" } },
+    },
+    messages: {
+      columns: { chat_id: "uuid", text: "string" },
+      relations: { chat: { rel: "chats", column: "chat_id" } },
+    },
+  },
+});
+
 describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () => {
   let server: LocalJazzServerHandle | null = null;
   const runtimes: NativeRuntimeAdapter[] = [];
@@ -514,12 +544,9 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       account: testAccountId(authorSeed),
       identity: { issuer: "urn:jazz:test", subject: authorSeed },
     };
-    const provenanceApp = s.defineApp(
-      {
-        todos: s.table({ title: s.string(), done: s.boolean() }, {}),
-      },
-      { migrations: "none" },
-    );
+    const provenanceApp = testApp({
+      tables: { todos: { columns: { title: "string", done: "boolean" } } },
+    });
     const runtime = new NativeRuntimeAdapter(
       { openMemory: (schema, config) => NapiDb.openMemory(schema, config) as never },
       TEST_SCHEMA,
@@ -682,7 +709,7 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       permissions: { todos: OWNED_TODOS_SCHEMA.todos.policies! },
     });
     // Published as createJazz publishes it; the link is pinned to it.
-    const bundle = await publishBundle(server, OWNED_TODOS_SCHEMA as WasmSchema, {
+    const bundle = await publishBundle(server, OWNED_TODOS_APP, OWNED_TODOS_SCHEMA as WasmSchema, {
       todos: OWNED_TODOS_SCHEMA.todos.policies!,
     });
 
@@ -732,6 +759,208 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
     expect(args[0]).toMatchObject({
       code: "permission_denied",
       reason: "Write rejected by server authorization",
+      transaction: { transactionId },
+    });
+  }, 15_000);
+
+  /** A runtime linked to a fresh server whose policy refuses alice's todo inserts. */
+  async function refusingServerRuntime(label: string, appId: string) {
+    const { NapiDb } = await loadNapiModule();
+    const node = deterministicBytes(`${label}:node`);
+    const author = testAuthorBytes(`${label}:author`);
+    server = await startLocalJazzServer({
+      appId,
+      inMemory: true,
+      backendSecret: `${label}-backend`,
+      adminSecret: `${label}-admin`,
+      schema: OWNED_TODOS_SCHEMA,
+      permissions: { todos: OWNED_TODOS_SCHEMA.todos.policies! },
+    });
+    const bundle = await publishBundle(server, OWNED_TODOS_APP, OWNED_TODOS_SCHEMA as WasmSchema, {
+      todos: OWNED_TODOS_SCHEMA.todos.policies!,
+    });
+    const nativeDb = NapiDb.openMemory(
+      encodeSchema(OWNED_TODOS_SCHEMA),
+      openConfig(node, author, 1, true),
+    );
+    const runtime = NativeRuntimeAdapter.fromDb(
+      nativeDb as never,
+      OWNED_TODOS_SCHEMA,
+      node,
+      author,
+      1,
+      true,
+    );
+    runtimes.push(runtime);
+    runtime.connect(
+      webSocketUrl(server.url, appId),
+      JSON.stringify({ backend_secret: server.backendSecret, bundle }),
+    );
+    const insertAsAlice = (title: string) =>
+      runtime.insert(
+        "todos",
+        {
+          title: { type: "Text", value: title },
+          done: { type: "Boolean", value: false },
+          owner_id: { type: "Text", value: ALICE_ID },
+        },
+        JSON.stringify({ issuer: "https://issuer.example", user_id: ALICE_ID }),
+      );
+    return { runtime, insertAsAlice };
+  }
+
+  it("names the refused rows and the policy's detail in a server refusal", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime, insertAsAlice } = await refusingServerRuntime(
+      "core-napi-refusal-detail",
+      "00000000-0000-0000-0000-00000000d006",
+    );
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event));
+
+    const inserted = insertAsAlice("refused row with detail");
+    const transactionId = await committedTxId(inserted);
+
+    const [event] = await waitFor(
+      async () => (events.length > 0 ? events : undefined),
+      "the server's refusal did not reach onMutationError",
+      10_000,
+    );
+    expect(event).toMatchObject({
+      code: "permission_denied",
+      // Unchanged: `reason` stays the readable text for every refusal.
+      reason: "Write rejected by server authorization",
+      rows: [{ table: "todos", id: inserted.id }],
+      handled: false,
+      transaction: { transactionId },
+    });
+    // The policy's own words, within what the writer may know.
+    expect(event!.detail).toMatch(/^INSERT policy denied the new row in `todos`/);
+    expect(event!.detail).not.toContain("authorization_denied");
+  }, 15_000);
+
+  it("gives a refusal a global wait handled to an includeHandled listener only", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime, insertAsAlice } = await refusingServerRuntime(
+      "core-napi-handled-refusal",
+      "00000000-0000-0000-0000-00000000d007",
+    );
+    const traced: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => traced.push(event), { includeHandled: true });
+
+    const inserted = insertAsAlice("refused row a wait handles");
+    const transactionId = await committedTxId(inserted);
+    await expect(runtime.waitForTransaction(transactionId, "global")).rejects.toMatchObject({
+      kind: "rejected",
+      code: "permission_denied",
+    });
+
+    const [event] = await waitFor(
+      async () => (traced.length > 0 ? traced : undefined),
+      "the handled refusal did not reach the includeHandled listener",
+      10_000,
+    );
+    expect(event).toMatchObject({
+      code: "permission_denied",
+      handled: true,
+      rows: [{ table: "todos", id: inserted.id }],
+      transaction: { transactionId },
+    });
+    expect(event!.detail).toMatch(/^INSERT policy denied the new row in `todos`/);
+  }, 15_000);
+
+  it("counts a refusal without a code of its own as reported by its wait", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { NapiDb } = await loadNapiModule();
+    const label = "core-napi-protocol-refusal";
+    const node = deterministicBytes(`${label}:node`);
+    const author = testAuthorBytes(`${label}:author`);
+    server = await startLocalJazzServer({
+      inMemory: true,
+      backendSecret: `${label}-backend`,
+      adminSecret: `${label}-admin`,
+    });
+    // The table turns latest-only after this client's version, so only the
+    // server knows that it takes no text over 64 KiB (code `protocol`).
+    const columns = { title: "string" } as const;
+    const before = { todos: { columns } };
+    const old = testApp({ tables: before });
+    const next = testApp({
+      tables: {
+        todos: {
+          columns: { ...columns, extra: { array: "string", default: [] } },
+          history: "latest",
+        },
+      },
+      history: { v1: { tables: before } },
+      migrations: [
+        { from: "v1", migrate: { todos: { extra: { add: { array: "string" }, default: [] } } } },
+      ],
+    });
+    const allowed = { read: "true", insert: "true", update: "true", delete: "true" };
+    const permissions = { format: 1, tables: { todos: allowed } } as const;
+    const { url: serverUrl, appId } = server;
+    const target = { serverUrl, appId, adminSecret: server.adminSecret!, permissions };
+    const { bundle } = await deploy({ ...target, app: old });
+    await deploy({ ...target, app: next, allowDroppingHistory: true });
+    const schema = old.wasmSchema;
+    const runtime = NativeRuntimeAdapter.fromDb(
+      NapiDb.openMemory(encodeSchema(schema), openConfig(node, author, 1, true)) as never,
+      schema,
+      node,
+      author,
+      1,
+      true,
+    );
+    runtimes.push(runtime);
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event), { includeHandled: true });
+    const inserted = runtime.insert(
+      "todos",
+      { title: { type: "Text", value: "x".repeat(70 * 1024) } },
+      JSON.stringify({ issuer: "https://issuer.example", user_id: ALICE_ID }),
+    );
+    const wait = runtime.waitForTransaction(await committedTxId(inserted), "global");
+    const reported = expect(wait).rejects.toMatchObject({ code: "protocol" });
+    runtime.connect(
+      webSocketUrl(serverUrl, appId),
+      JSON.stringify({ backend_secret: server.backendSecret, bundle }),
+    );
+    await reported;
+
+    await waitFor(
+      async () => (events.length > 0 ? events : undefined),
+      "the refusal did not reach the includeHandled listener",
+      10_000,
+    );
+    expect(events).toMatchObject([{ code: "protocol", handled: true }]);
+  }, 30_000);
+
+  it("tells onMutationError of a refusal whose global wait ended first", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime, insertAsAlice } = await refusingServerRuntime(
+      "core-napi-late-refusal",
+      "00000000-0000-0000-0000-00000000d008",
+    );
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event));
+
+    const inserted = insertAsAlice("refused row nobody waits for any more");
+    const transactionId = await committedTxId(inserted);
+    const control = new AbortController();
+    const wait = runtime.waitForTransaction(transactionId, "global", { signal: control.signal });
+    control.abort(new Error("stopped waiting"));
+    await expect(wait).rejects.toThrow("stopped waiting");
+
+    const [event] = await waitFor(
+      async () => (events.length > 0 ? events : undefined),
+      "the late refusal did not reach onMutationError",
+      10_000,
+    );
+    expect(event).toMatchObject({
+      code: "permission_denied",
+      handled: false,
+      rows: [{ table: "todos", id: inserted.id }],
       transaction: { transactionId },
     });
   }, 15_000);
@@ -877,7 +1106,7 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
     const session = markTrustedReservedSession({
       issuer: claims.iss,
       user_id: claims.sub,
-      authMode: "local-first" as const,
+      authMode: "device-account" as const,
       claims: {},
     });
     const claimedAuthor = JSON.stringify([session.issuer, session.user_id]);
@@ -1960,7 +2189,7 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       backendSecret: "core-napi-permission-advice-backend",
       adminSecret: "core-napi-permission-advice-admin",
     });
-    const bundle = await publishBundle(server, OWNED_TODOS_SCHEMA as WasmSchema, {
+    const bundle = await publishBundle(server, OWNED_TODOS_APP, OWNED_TODOS_SCHEMA as WasmSchema, {
       todos: OWNED_TODOS_SCHEMA.todos.policies!,
     });
 
@@ -2064,7 +2293,7 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       permissions: { todos: OWNED_TODOS_SCHEMA.todos.policies! },
     });
     // Published as createJazz publishes it; the link is pinned to it.
-    const bundle = await publishBundle(server, OWNED_TODOS_SCHEMA as WasmSchema, {
+    const bundle = await publishBundle(server, OWNED_TODOS_APP, OWNED_TODOS_SCHEMA as WasmSchema, {
       todos: OWNED_TODOS_SCHEMA.todos.policies!,
     });
 
@@ -2147,7 +2376,7 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       permissions: { todos: OWNED_TODOS_SCHEMA.todos.policies! },
     });
     // Published as createJazz publishes it; the link is pinned to it.
-    const bundle = await publishBundle(server, OWNED_TODOS_SCHEMA as WasmSchema, {
+    const bundle = await publishBundle(server, OWNED_TODOS_APP, OWNED_TODOS_SCHEMA as WasmSchema, {
       todos: OWNED_TODOS_SCHEMA.todos.policies!,
     });
 
@@ -2202,7 +2431,7 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       permissions: { todos: OWNED_TODOS_SCHEMA.todos.policies! },
     });
     // Published as createJazz publishes it; the link is pinned to it.
-    const bundle = await publishBundle(server, OWNED_TODOS_SCHEMA as WasmSchema, {
+    const bundle = await publishBundle(server, OWNED_TODOS_APP, OWNED_TODOS_SCHEMA as WasmSchema, {
       todos: OWNED_TODOS_SCHEMA.todos.policies!,
     });
 
@@ -2517,6 +2746,7 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
     });
     const bundle = await publishBundle(
       server,
+      CHAT_POLICY_APP,
       CHAT_POLICY_SCHEMA as WasmSchema,
       Object.fromEntries(
         Object.entries(CHAT_POLICY_SCHEMA).map(([name, table]) => [name, table.policies ?? {}]),

@@ -338,9 +338,17 @@ _Can a remote answer?_ The gate consults the host link state, set with
 
 While no hint was ever set, the state is derived from the node's own
 upstreams: `live` while an upstream connection is attached, otherwise
-`none`. Leaving `live` (a hint moving away from it, or an attached upstream
-detaching) ends every wait armed before that moment, even if the link
-recovers. The Rust facade reports `attempting` while its own connect or
+`none`. A host that reports no hint may still tell the store that it is
+connecting its upstream (`Db::set_upstream_connecting`,
+`setUpstreamConnecting(connecting)` in WASM and NAPI; a TypeScript backend
+does). A gated opening then waits as under `attempting`, within the same
+window from the last such call. Unlike `attempting`, this holds no read that
+did not ask to wait. It ends when the host says so (the attempt failed) or an
+upstream attaches.
+
+Leaving `live` (a hint moving away from it, an attached upstream detaching,
+or the host connecting a new one) ends every wait armed before that moment,
+even if the link recovers. The Rust facade reports `attempting` while its own connect or
 reconnect is being admitted, `live` once attached, and `failed` on admission
 failure, disconnect, or a tick-driver failure. The native relay derives the
 state from its socket worker (connected → `live`; worker running but not
@@ -582,7 +590,7 @@ groups multiple facade writes under one `TxId`; the resulting commit unit carrie
 the facade and reports validation conflicts as `WriteRejected` (`INV-API-27`).
 
 Owning Rust transaction handles use idempotent RAII abandonment. Dropping an
-uncommitted `MergeableTx` or `SerializableTx` synchronously records a deduplicated
+uncommitted `MergeableTxHandle` or `SerializableTx` synchronously records a deduplicated
 tombstone outside the storage-owning node, then retires it immediately when the
 node is uncontended or schedules node maintenance. Every transaction open,
 read, stage, and commit operation MUST inspect and drain its id's tombstone

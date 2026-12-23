@@ -1,23 +1,36 @@
-import { createTestJazz, remote, type Jazz } from "../../src/backend/create-jazz.js";
-import {
-  liveAuthorityApp as app,
-  liveAuthorityPermissions,
-  type LiveAuthoritySeed,
-} from "./live-authority-replay-schema.js";
+import { createTestJazz, type Jazz } from "../../src/backend/create-jazz.js";
+import { type BackendClientSession } from "../../src/backend/index.js";
+import { remote } from "../../src/backend/remote-provider.js";
+import { readFileSync } from "node:fs";
+import { testApp } from "../../src/testing/test-app.js";
+import type { LiveAuthoritySeed } from "./live-authority-replay-schema.js";
 import type { JazzServerInfo } from "./testing-server.js";
 
-// The app's backend, run against the test core in `info` (as the app runs it,
-// but on `{ migrations: "none" }`, as `startTestJazz` runs a test's app).
-const backends = new Map<string, Jazz>();
+// The app's backend, run against the test core in `info`, as the app runs it.
+// It reads the committed apps/live-authority-replay files: vitest bundles this
+// module into its config, where no jazz.generated.ts can be imported.
+const appDir = new URL("./apps/live-authority-replay/", import.meta.url);
+const app = testApp(readFileSync(new URL("jazz.app.json", appDir), "utf8"));
+const liveAuthorityPermissions = JSON.parse(
+  readFileSync(new URL("jazz.permissions.json", appDir), "utf8"),
+);
+const backends = new Map<string, { jazz: Jazz; client?: BackendClientSession }>();
+function backendDb(appId: string) {
+  const client = backends.get(appId)?.client;
+  if (!client) throw new Error("Live-authority backend was not opened");
+  return client.db;
+}
 export async function liveAuthorityBackendOpen(info: JazzServerInfo): Promise<LiveAuthoritySeed> {
   const jazz = createTestJazz({
     app,
     permissions: liveAuthorityPermissions,
     store: remote({ url: info.serverUrl, appId: info.appId, secret: info.adminSecret }),
   });
-  backends.set(info.appId, jazz);
+  const backend: { jazz: Jazz; client?: BackendClientSession } = { jazz };
+  backends.set(info.appId, backend);
   try {
-    const db = jazz.db;
+    backend.client = await jazz.createClient();
+    const db = backend.client.db;
     const parent = await db.insert(app.parents, { name: "Parent" }).wait({ tier: "global" });
     const author = await db.insert(app.authors, { name: "Author" }).wait({ tier: "global" });
     const label = await db.insert(app.labels, { name: "Label" }).wait({ tier: "global" });
@@ -39,9 +52,7 @@ export async function liveAuthorityBackendInsert(
   seed: LiveAuthoritySeed,
   title: string,
 ): Promise<string> {
-  const jazz = backends.get(appId);
-  if (!jazz) throw new Error("Live-authority backend was not opened");
-  const db = jazz.db;
+  const db = backendDb(appId);
   const row = await db
     .insert(app.items, {
       title,
@@ -55,7 +66,12 @@ export async function liveAuthorityBackendInsert(
   return row.id;
 }
 export async function liveAuthorityBackendClose(appId: string): Promise<void> {
-  const jazz = backends.get(appId);
-  await jazz?.close();
-  if (backends.get(appId) === jazz) backends.delete(appId);
+  const backend = backends.get(appId);
+  if (!backend) return;
+  try {
+    await backend.client?.close();
+  } finally {
+    await backend.jazz.close();
+    if (backends.get(appId) === backend) backends.delete(appId);
+  }
 }

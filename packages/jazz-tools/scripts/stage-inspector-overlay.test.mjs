@@ -126,7 +126,7 @@ test("the staged Inspector UI is served from a bundle of the code alone, with no
   writeFileSync(join(source, "assets", "app-abc.js"), "console.log('inspector')");
   writeFileSync(join(source, "favicon.ico"), Buffer.from([0, 1, 2, 255]));
 
-  // The backend's modules as tsc emits them into dist/backend.
+  // The backend's modules as tsrs emits them into dist/backend.
   const realBackend = join(dirname(scriptPath), "../src/backend");
   for (const name of ["inspect-ui", "inspector-ui-files"]) {
     await build({

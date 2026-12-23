@@ -4,6 +4,7 @@ import {
   internalSessionFromVerifiedReservedJwtPayload,
   type JwtPayload,
 } from "../runtime/client-session.js";
+import { authorTokenFor } from "../runtime/local-first-sign-in.js";
 import type { Session } from "../runtime/context.js";
 import { localFirstAccountId } from "../accounts/local-first.js";
 import { verifyLocalFirstToken } from "../runtime/local-first-token.js";
@@ -65,7 +66,12 @@ export function isAuthenticationUnavailableError(
 }
 
 // Only verified requests that completed account admission receive this capability.
-const localFirstProofs = new WeakMap<Session, Readonly<{ token: string; appId: string }>>();
+// `audience` is what the proof was verified for, when it isn't `appId` (an
+// endpoint URL an app-less browser names): the account's namespace too.
+const localFirstProofs = new WeakMap<
+  Session,
+  Readonly<{ token: string; appId: string; audience?: string; publishedKey?: Uint8Array }>
+>();
 export function verifiedLocalFirstRequestProof(session: Session) {
   return localFirstProofs.get(session);
 }
@@ -79,12 +85,12 @@ function requireJwtPayload(token: string): JwtPayload {
 }
 
 function localFirstSessionFromVerifiedProof(payload: JwtPayload, verifiedUserId: string): Session {
-  const session = internalSessionFromVerifiedReservedJwtPayload(payload, "local-first");
+  const session = internalSessionFromVerifiedReservedJwtPayload(payload, "device-account");
   if (!session) {
     throw new RequestAuthenticationError("Invalid JWT payload");
   }
   if (session.user_id !== verifiedUserId) {
-    throw new RequestAuthenticationError("Invalid local-first identity proof");
+    throw new RequestAuthenticationError("Invalid device account proof");
   }
   return session;
 }
@@ -100,17 +106,56 @@ function localFirstSessionFromVerifiedProof(payload: JwtPayload, verifiedUserId:
  *
  * @internal
  */
-export function localFirstSessionFromToken(token: string, appId: string): Session {
+export function localFirstSessionFromToken(minted: string, appId: string): Session {
+  // The harness minted this token itself. A composite one has no published
+  // key to check here, and its runtime admits only Ed25519: use the Ed25519
+  // twin minted beside it, which proves the same subject.
+  const token = authorTokenFor(minted);
   const payload = requireJwtPayload(token);
   let subject: string;
   try {
     if (payload.iss !== LOCAL_FIRST_JWT_ISSUER) throw new Error("not local-first");
     subject = verifyLocalFirstToken(token, appId);
   } catch {
-    throw new Error("Invalid local-first identity proof");
+    throw new Error("Invalid device account proof");
   }
   const session = localFirstSessionFromVerifiedProof(payload, subject);
   session.account_id = localFirstAccountId(appId, session.user_id);
   localFirstProofs.set(session, { token, appId });
+  return session;
+}
+
+/**
+ * The device-account proof a plain HTTP request carries: a local-first
+ * token as `Authorization: Bearer` (what `db.getDeviceAccountProof()`
+ * mints), or null for any other credential or none. Not verified here.
+ */
+export function deviceProofOf(request: Request): string | null {
+  const match = request.headers.get("authorization")?.match(/^Bearer\s+(\S+)$/i);
+  const token = match?.[1];
+  if (!token) return null;
+  return parseJwtPayload(token)?.iss === LOCAL_FIRST_JWT_ISSUER ? token : null;
+}
+
+/**
+ * The session of a device account whose `token` the caller verified for
+ * `audience` (its signature, issuer and expiry proved `subject`), on the
+ * account the core admitted it as. The backend's runtime admits it from the
+ * same proof, which it verifies again on each use, so the session acts only
+ * while the proof is unexpired.
+ */
+export function deviceAccountSession(
+  proof: { token: string; subject: string; account: string; publishedKey?: Uint8Array },
+  appId: string,
+  audience: string,
+): Session {
+  const session = localFirstSessionFromVerifiedProof(requireJwtPayload(proof.token), proof.subject);
+  session.account_id = proof.account;
+  localFirstProofs.set(session, {
+    token: proof.token,
+    appId,
+    ...(audience === appId ? {} : { audience }),
+    ...(proof.publishedKey ? { publishedKey: proof.publishedKey } : {}),
+  });
   return session;
 }

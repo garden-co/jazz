@@ -1,8 +1,7 @@
 import type { JazzUser } from "./create-jazz.js";
 
 /** Where the docs explain `expiresAt` and re-authentication. */
-export const SESSION_EXPIRY_DOCS_URL =
-  "https://jazz.tools/docs/setup/auth/backend#when-a-session-expires";
+const SESSION_EXPIRY_DOCS_URL = "https://jazz.tools/docs/setup/auth/backend#when-a-session-expires";
 
 /**
  * A sync session's `authenticate` answer is good until `expiresAt`; shortly

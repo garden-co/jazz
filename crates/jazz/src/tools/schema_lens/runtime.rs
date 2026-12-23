@@ -28,8 +28,8 @@ pub fn compile_lens(
         })
         .collect::<BTreeMap<_, _>>();
     let mut table_lenses = source
-        .iter()
-        .filter_map(|(source_name, _)| {
+        .keys()
+        .filter_map(|source_name| {
             let source_name = source_name.as_str();
             let target_name = renamed_tables
                 .get(source_name)
@@ -125,9 +125,6 @@ fn public_value_to_core(value: Value) -> Result<CoreValue, String> {
             .map(public_value_to_core)
             .collect::<Result<Vec<_>, _>>()
             .map(CoreValue::Array),
-        Value::Enum { .. } => Err(
-            "migration lens enum payload default is not supported by the runtime core".to_owned(),
-        ),
         Value::TransactionId(_) | Value::Row { .. } => {
             Err("migration lens default is not supported by the runtime core".to_owned())
         }

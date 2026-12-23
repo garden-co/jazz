@@ -3,10 +3,14 @@ import { PlatformURL } from "../runtime/platform-url.js";
 import { resolveServerUrl } from "../runtime/url.js";
 import { admitAccountConfig } from "./config-capability.js";
 import type { AccountHandle } from "./state.js";
+import { resolveSchemaSource } from "../schema-source.js";
 import {
   accountRegistry,
   accountToken,
   delegatedAccountClaims,
+  deviceAccountSecretReader,
+  localFirstFoundingOf,
+  encryptionAppIdOf,
   AccountAuthError,
   onAccountInvalidated,
 } from "./enrollment.js";
@@ -27,11 +31,18 @@ import {
 import { setTrustedReservedSession } from "../runtime/db-internal-session.js";
 import { AuthRenewalBackoff, authRetryDelay } from "../runtime/auth-renewal-backoff.js";
 import { isRenewableAuthFailure } from "../runtime/auth-state.js";
+import { renewsAfterRefusal } from "../runtime/local-first-sign-in.js";
 
 /** Public clients always select an enrolled account, never an unverified principal. */
 export type AccountDbConfig = Omit<
   DbConfig,
-  "secret" | "jwtToken" | "cookieSession" | "adminSecret" | "accountId" | "accountRegistryAuthority"
+  | "secret"
+  | "jwtToken"
+  | "cookieSession"
+  | "adminSecret"
+  | "accountId"
+  | "accountRegistryAuthority"
+  | "localFirstFounding"
 > & {
   account: AccountHandle;
 };
@@ -57,6 +68,7 @@ function accountContextScope(config: AccountDbConfig): string {
     "adminSecret",
     "accountId",
     "accountRegistryAuthority",
+    "localFirstFounding",
   ]) {
     if (Object.hasOwn(config, key)) throw new AccountAuthError("account_handle_required");
   }
@@ -78,7 +90,18 @@ function accountContextScope(config: AccountDbConfig): string {
 /** @internal Resolve a handle for a host adapter; never accept copied credentials. */
 export async function resolveAccountRuntimeConfig(config: AccountDbConfig): Promise<DbConfig> {
   const registry = accountContextScope(config);
-  const { account, ...runtimeConfig } = config;
+  const { account, ...accountless } = config;
+  // A device account's secret is its encryption recovery secret: the runtime
+  // reads it from the handle when it needs it and keeps no copy.
+  const runtimeConfig: Omit<AccountDbConfig, "account"> = accountless.encryption
+    ? {
+        ...accountless,
+        encryption: {
+          ...accountless.encryption,
+          accountSecret: deviceAccountSecretReader(account),
+        },
+      }
+    : accountless;
   const delegatedClaims = delegatedAccountClaims(account, registry);
   if (delegatedClaims) {
     // Signed in through the app's backend: no credential leaves this client.
@@ -95,21 +118,31 @@ export async function resolveAccountRuntimeConfig(config: AccountDbConfig): Prom
       },
       accountId: account.id,
       accountRegistryAuthority: registry,
+      // Its encryption domain: the app id the backend named. It states no
+      // founding (it sends no token of its own).
+      ...(encryptionAppIdOf(account) !== undefined
+        ? { localFirstFounding: encryptionAppIdOf(account) }
+        : {}),
     };
     admitAccountConfig(delegated, account);
     return delegated;
   }
   const jwtToken = await accountToken(account, registry);
+  const founding = localFirstFoundingOf(account);
   const resolved: DbConfig = {
     ...runtimeConfig,
     jwtToken,
     accountId: account.id,
     accountRegistryAuthority: registry,
+    ...(founding !== undefined ? { localFirstFounding: founding } : {}),
   };
   if (account.identity.issuer === "urn:jazz:local-first") {
     setTrustedReservedSession(
       resolved,
-      internalSessionFromVerifiedReservedJwtPayload(parseJwtPayload(jwtToken) ?? {}, "local-first"),
+      internalSessionFromVerifiedReservedJwtPayload(
+        parseJwtPayload(jwtToken) ?? {},
+        "device-account",
+      ),
     );
   }
   admitAccountConfig(resolved, account);
@@ -155,6 +188,15 @@ export async function createAccountDbWithRuntimeSource(
     const opening = lease;
     lease = undefined;
     db = await createDbWithRuntimeSource(resolved, runtimeSource, opening);
+    // Its proof for the backend's routes, for the app id it was founded under.
+    if (resolved.localFirstFounding && account.identity.issuer === "urn:jazz:local-first")
+      await db
+        .renewFoundingProof(account)
+        .catch((error) =>
+          console.warn("jazz: couldn't mint the device account's proof for its backend", error),
+        );
+    // An encrypted app starts verifying its account at open, not at its first query.
+    if (resolved.encryption) db.openClientFor(resolveSchemaSource(resolved.encryption.app));
     if (invalidated) {
       await db.shutdown();
       throw new AccountAuthError("account_logged_out");
@@ -162,8 +204,12 @@ export async function createAccountDbWithRuntimeSource(
     const opened = db;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let refreshing = false;
+    /** A refusal came while a refresh ran: renew once it ends. */
+    let renewAfterRefresh = false;
     let stopped = false;
     let failedRefreshes = 0;
+    /** The token this account last signed in with. */
+    let currentToken = jwtToken;
     const renewals = new AuthRenewalBackoff();
     const scheduleIn = (delay: number, beforeRefresh?: () => void) => {
       if (timer) clearTimeout(timer);
@@ -190,13 +236,20 @@ export async function createAccountDbWithRuntimeSource(
     };
     // Always through the timer, never inline: `schedule()` runs inside a
     // refresh, which an inline refresh would find still running and skip.
-    const renew = () => scheduleIn(renewals.next());
+    // A refusal of the token a running refresh just handed over (it still
+    // renews the founding proof) waits for that refresh, whose own
+    // scheduling would otherwise replace it.
+    const renew = () => {
+      if (refreshing) renewAfterRefresh = true;
+      else scheduleIn(renewals.next());
+    };
     const refresh = async () => {
       if (refreshing || stopped) return;
       refreshing = true;
       try {
         // Its own runtime's credential, even after an upgrade forwards the Db.
         const token = await opened.refreshOwnAccountAuth(account);
+        currentToken = token;
         failedRefreshes = 0;
         if (!stopped) schedule(token);
       } catch (error) {
@@ -207,12 +260,16 @@ export async function createAccountDbWithRuntimeSource(
         scheduleIn(authRetryDelay(failedRefreshes++));
       } finally {
         refreshing = false;
+        if (renewAfterRefresh && !stopped) {
+          renewAfterRefresh = false;
+          renew();
+        }
       }
     };
     // The refresh cycle below renews every refusal a new token can fix. A
     // user the backend signed in is held too, as a browser's cookie renews:
     // createJazzClient's backend watch reconnects or signs them in again.
-    // With createAccountManager and createDb alone, nothing does, and Global
+    // An account opened without a session has nothing that does, and Global
     // waits outlast the refusal until the app reconnects.
     const releaseRenewal = holdCredentialRenewal(opened);
     const stopAuth = opened.onOwnAuthChanged((state) => {
@@ -222,7 +279,13 @@ export async function createAccountDbWithRuntimeSource(
       // revoked account identity. A user the backend signed in has no token
       // to renew: a new cookie is the backend's to set, and under
       // createJazzClient its backend watch asks the backend again.
-      if (jwtToken && state.error && isRenewableAuthFailure(state.error)) renew();
+      if (!jwtToken || !state.error) return;
+      // A device account's refused post-quantum sign-in can also heal: a
+      // composite token refused as invalid drops its stale published mark
+      // and publishes again; an Ed25519 one refused for want of the
+      // composite key (a publish that failed) publishes once more.
+      const recovers = renewsAfterRefusal(currentToken, state.error);
+      if (isRenewableAuthFailure(state.error) || recovers) renew();
     });
     opened.onShutdown(() => {
       stopped = true;
@@ -237,7 +300,12 @@ export async function createAccountDbWithRuntimeSource(
     // Return a lease the runtime never received before tearing it down.
     await releaseUnusedLease(lease);
     unsubscribe();
-    if (!db) await runtimeSource.shutdown();
+    try {
+      if (db) await db.shutdown();
+      else await runtimeSource.shutdown();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Account context startup failed");
+    }
     throw error;
   }
 }

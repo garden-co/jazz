@@ -39,6 +39,7 @@ constexpr uint8_t kWakeImmediate = 0;
 constexpr uint8_t kWakeDeferred = 1;
 constexpr uint8_t kWakeAfter = 2;
 constexpr uint8_t kWakeCancelled = 3;
+constexpr uint8_t kWakeEncryptionState = 4;
 
 using facebook::jsi::Function;
 using facebook::jsi::JSError;
@@ -51,7 +52,8 @@ using facebook::jsi::Value;
  * One platform-scheduled wake sink for one foreground Db in one JS runtime.
  *
  * Rust may signal this object from its owner thread. The trampoline retains no
- * JavaScript values and only queues a CallInvoker task. That task reacquires
+ * JavaScript values and only queues a JsInvoker task (React Native's CallInvoker
+ * or Nitro's Dispatcher). That task reacquires
  * the callback from a runtime-local private object and invokes it after every
  * host/relay lock has been released. A pending bit coalesces bursts; a wake
  * that arrives while JS is delivering one callback schedules one later turn,
@@ -62,7 +64,7 @@ class ForegroundWakeRegistration final
  public:
   ForegroundWakeRegistration(
       uint64_t foreground,
-      std::shared_ptr<facebook::react::CallInvoker> callInvoker)
+      std::shared_ptr<JsInvoker> callInvoker)
       : foreground_(foreground), callInvoker_(std::move(callInvoker)) {}
 
   void installCallback(Runtime &runtime, Function callback) {
@@ -112,6 +114,7 @@ class ForegroundWakeRegistration final
       std::lock_guard<std::mutex> lock(mutex_);
       active_ = false;
       pending_ = false;
+      pendingEncryptionState_ = false;
     }
     // An already-revoked foreground reports INVALID_HANDLE here; revocation
     // itself synchronously removed its Db and therefore its scheduler first.
@@ -127,7 +130,7 @@ class ForegroundWakeRegistration final
   }
 
   void requestWake(uint64_t foreground, uint8_t kind, uint64_t delayMs) noexcept {
-    std::shared_ptr<facebook::react::CallInvoker> invoker;
+    std::shared_ptr<JsInvoker> invoker;
     bool traceRequested = false;
     const char *traceRejected = nullptr;
     {
@@ -144,8 +147,13 @@ class ForegroundWakeRegistration final
         if (kind == kWakeCancelled) {
           active_ = false;
           pending_ = false;
+          pendingEncryptionState_ = false;
         } else {
-          mergeWakeLocked(kind, delayMs);
+          if (kind == kWakeEncryptionState) {
+            pendingEncryptionState_ = true;
+          } else {
+            mergeWakeLocked(kind, delayMs);
+          }
           if (!scheduled_ && callInvoker_) {
             scheduled_ = true;
             invoker = callInvoker_;
@@ -159,7 +167,7 @@ class ForegroundWakeRegistration final
     schedule(std::move(invoker));
   }
 
-  void schedule(std::shared_ptr<facebook::react::CallInvoker> invoker) noexcept {
+  void schedule(std::shared_ptr<JsInvoker> invoker) noexcept {
     try {
       auto self = shared_from_this();
       bool traceScheduled = false;
@@ -184,11 +192,14 @@ class ForegroundWakeRegistration final
     uint8_t kind = kWakeDeferred;
     uint64_t delayMs = 0;
     bool traceDelivery = false;
+    bool work = false;
+    bool encryptionState = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       scheduled_ = false;
-      if (!active_ || !pending_) return;
-      pending_ = false;
+      if (!active_ || (!pending_ && !pendingEncryptionState_)) return;
+      work = std::exchange(pending_, false);
+      encryptionState = std::exchange(pendingEncryptionState_, false);
       delivering_ = true;
       kind = kind_;
       delayMs = delayMs_;
@@ -201,24 +212,29 @@ class ForegroundWakeRegistration final
       if (callbacks.isObject()) {
         auto callback = callbacks.asObject(runtime).getProperty(runtime, callbackKey().c_str());
         if (callback.isObject() && callback.asObject(runtime).isFunction(runtime)) {
-          auto urgency = String::createFromUtf8(runtime, urgencyFor(kind, delayMs));
-          callback.asObject(runtime).asFunction(runtime).call(runtime, Value(std::move(urgency)));
+          auto notify = callback.asObject(runtime).asFunction(runtime);
+          if (encryptionState) {
+            notify.call(runtime, String::createFromAscii(runtime, "encryption-state"));
+          }
+          if (work) {
+            notify.call(runtime, String::createFromUtf8(runtime, urgencyFor(kind, delayMs)));
+          }
           // This marker means the JSI callback returned to the native bridge.
           if (traceDelivery) traceForegroundWake("callback-invoked");
         }
       }
     } catch (const JSError &) {
       // A scheduler callback is application-controlled. Do not let a thrown
-      // JS callback unwind through CallInvoker or leave the coalescer stuck.
+      // JS callback unwind through the JsInvoker or leave the coalescer stuck.
     } catch (...) {
       // Same guarantee for an engine-specific exception type.
     }
 
-    std::shared_ptr<facebook::react::CallInvoker> invoker;
+    std::shared_ptr<JsInvoker> invoker;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       delivering_ = false;
-      if (active_ && pending_ && !scheduled_ && callInvoker_) {
+      if (active_ && (pending_ || pendingEncryptionState_) && !scheduled_ && callInvoker_) {
         scheduled_ = true;
         invoker = callInvoker_;
       }
@@ -252,10 +268,11 @@ class ForegroundWakeRegistration final
   }
 
   uint64_t foreground_;
-  std::shared_ptr<facebook::react::CallInvoker> callInvoker_;
+  std::shared_ptr<JsInvoker> callInvoker_;
   std::mutex mutex_;
   bool active_{true};
   bool pending_{false};
+  bool pendingEncryptionState_{false};
   bool scheduled_{false};
   bool delivering_{false};
   bool traceEnabled_{false};
@@ -337,6 +354,55 @@ class VectorMutableBuffer final : public facebook::jsi::MutableBuffer {
   std::vector<uint8_t> bytes_;
 };
 
+/// The `error.code` a relay status throws with: its C name, lowercased
+/// without the `JAZZ_NATIVE_RELAY_` prefix.
+const char *relayStatusCode(jazz_native_relay_status status) {
+  switch (status) {
+    case JAZZ_NATIVE_RELAY_OK:
+      return "ok";
+    case JAZZ_NATIVE_RELAY_INVALID_ARGUMENT:
+      return "invalid_argument";
+    case JAZZ_NATIVE_RELAY_INVALID_COMMAND:
+      return "invalid_command";
+    case JAZZ_NATIVE_RELAY_ENCODE_FAILURE:
+      return "encode_failure";
+    case JAZZ_NATIVE_RELAY_INVALID_HANDLE:
+      return "invalid_handle";
+    case JAZZ_NATIVE_RELAY_LIFECYCLE_FAILURE:
+      return "lifecycle_failure";
+    case JAZZ_NATIVE_RELAY_INVALID_ABI_RANGE:
+      return "invalid_abi_range";
+    case JAZZ_NATIVE_RELAY_INCOMPATIBLE_ABI:
+      return "incompatible_abi";
+    case JAZZ_NATIVE_RELAY_BACKPRESSURE:
+      return "backpressure";
+    case JAZZ_NATIVE_RELAY_REMOTE_PLAINTEXT_ENDPOINT:
+      return "remote_plaintext_endpoint";
+    case JAZZ_NATIVE_RELAY_UNSUPPORTED_STORAGE_CODECS:
+      return "unsupported_storage_codecs";
+  }
+  return "unknown_status";
+}
+
+/// Throw a JS `Error` with `message` and `code` set.
+[[noreturn]] void throwCodedError(Runtime &runtime, const std::string &message,
+                                  const char *code) {
+  auto error = runtime.global()
+                   .getPropertyAsFunction(runtime, "Error")
+                   .callAsConstructor(runtime,
+                                      facebook::jsi::String::createFromUtf8(runtime, message))
+                   .asObject(runtime);
+  error.setProperty(runtime, "code", code);
+  throw JSError(runtime, Value(runtime, error));
+}
+
+/// Throw for a call the closed foreground runtime, or the native runtime
+/// whose lease has ended, refuses: code `"closed"`, as every other binding
+/// reports a closed database, so callers classify it alike.
+[[noreturn]] void throwClosed(Runtime &runtime, const char *message) {
+  throwCodedError(runtime, message, "closed");
+}
+
 [[noreturn]] void throwStatus(Runtime &runtime, jazz_native_relay_status status,
                               const char *operation) {
   switch (status) {
@@ -347,29 +413,33 @@ class VectorMutableBuffer final : public facebook::jsi::MutableBuffer {
       throw JSError(runtime, std::string("Jazz native foreground runtime is busy during ") +
                                 operation + "; retry after the next scheduled tick");
     case JAZZ_NATIVE_RELAY_REMOTE_PLAINTEXT_ENDPOINT:
-      throw JSError(runtime,
-                    "Remote HTTP sessions require HTTPS; local development endpoints "
-                    "remain supported.");
-    case JAZZ_NATIVE_RELAY_UNSUPPORTED_STORAGE_CODECS: {
-      // Thrown as an Error carrying the stable code every platform uses, so
-      // the app can detect the refusal, delete the store and resync.
-      auto error = runtime.global()
-                       .getPropertyAsFunction(runtime, "Error")
-                       .callAsConstructor(
-                           runtime,
-                           facebook::jsi::String::createFromUtf8(
-                               runtime,
-                               std::string("Unsupported storage format: the local Jazz store was "
-                                           "written by an older version and cannot be opened "
-                                           "during ") +
-                                   operation + "; delete it and resync from Core"))
-                       .asObject(runtime);
-      error.setProperty(runtime, "code", "unsupported_storage_codecs");
-      throw JSError(runtime, Value(runtime, error));
-    }
+      // The session's bearer would travel in plaintext: only this machine
+      // (localhost, a loopback address, an Android emulator's host) may be
+      // reached without TLS. Coded, so the app can tell it apart (#3595).
+      throwCodedError(runtime,
+                      "Jazz on React Native syncs over plaintext (http/ws) only with localhost, "
+                      "a loopback address or an Android emulator's host (10.0.2.2, 10.0.3.2): "
+                      "the session's token would otherwise travel unencrypted. Use an https/wss "
+                      "server URL for any other host, a LAN address or .local name included. "
+                      "To develop on a physical device, run `adb reverse tcp:<port> tcp:<port>` "
+                      "and use localhost (Android), or put the server behind a TLS tunnel "
+                      "(see https://jazz.tools/docs/setup/react-native).",
+                      "remote_plaintext_endpoint");
+    case JAZZ_NATIVE_RELAY_UNSUPPORTED_STORAGE_CODECS:
+      // The stable code every platform uses, so the app can detect the
+      // refusal, delete the store and resync.
+      throwCodedError(runtime,
+                      std::string("Unsupported storage format: the local Jazz store was "
+                                  "written by an older version and cannot be opened during ") +
+                          operation + "; delete it and resync from Core",
+                      "unsupported_storage_codecs");
     default:
-      throw JSError(runtime, std::string("Jazz native foreground runtime failed during ") +
-                                operation);
+      // The status travels as `error.code`, so JS tells an unknown command
+      // (an older native build) from a lifecycle or encode failure without
+      // reading the message.
+      throwCodedError(runtime,
+                      std::string("Jazz native foreground runtime failed during ") + operation,
+                      relayStatusCode(status));
   }
 }
 
@@ -509,6 +579,9 @@ class ForegroundHandle final : public HostObject,
 
   Value get(Runtime &runtime, const PropNameID &name) override {
     const auto property = name.utf8(runtime);
+    if (property == "supportsStoreWake" || property == "supportsEncryptionStateWake") {
+      return Value(true);
+    }
     if (property == "supportsSnapshotCapture") {
       return Value(jazz_native_relay_supports_snapshot_capture());
     }
@@ -536,11 +609,11 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "tick"), 0,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *, size_t) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             const auto status = jazz_native_relay_host_lease_tick_attached_foreground(
                 self->lease_->nativeLease(), self->handle_);
@@ -563,7 +636,7 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "setTickScheduler"), 1,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *args, size_t count) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             if (count != 1 || !args[0].isObject() ||
                 !args[0].asObject(runtime).isFunction(runtime)) {
@@ -575,7 +648,7 @@ class ForegroundHandle final : public HostObject,
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
               self->wake_->removeCallback(runtime);
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             const auto status = self->wake_->activateNative(self->lease_->nativeLease());
             lease_lock.unlock();
@@ -591,14 +664,14 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "setWakeTrace"), 1,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *args, size_t count) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             if (count != 1 || !args[0].isBool()) {
               throw JSError(runtime, "Jazz native foreground wake trace requires a boolean");
             }
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             self->wake_->setTraceEnabled(args[0].getBool());
             return Value::undefined();
@@ -609,7 +682,7 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "execute"), 1,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *args, size_t count) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             if (count != 1) {
               throw JSError(runtime, "Jazz native foreground command requires a Uint8Array");
@@ -617,7 +690,7 @@ class ForegroundHandle final : public HostObject,
             const auto request = copyForegroundCommand(runtime, args[0]);
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             jazz_native_relay_bytes response{};
             const auto status = jazz_native_relay_host_lease_execute_foreground(
@@ -635,8 +708,10 @@ class ForegroundHandle final : public HostObject,
 
   std::vector<PropNameID> getPropertyNames(Runtime &runtime) override {
     std::vector<PropNameID> names;
-    names.reserve(7);
+    names.reserve(9);
     names.emplace_back(PropNameID::forAscii(runtime, "supportsSnapshotCapture"));
+    names.emplace_back(PropNameID::forAscii(runtime, "supportsStoreWake"));
+    names.emplace_back(PropNameID::forAscii(runtime, "supportsEncryptionStateWake"));
     names.emplace_back(PropNameID::forAscii(runtime, "tick"));
     names.emplace_back(PropNameID::forAscii(runtime, "isClosed"));
     names.emplace_back(PropNameID::forAscii(runtime, "close"));
@@ -718,7 +793,7 @@ class ForegroundFactory final : public HostObject {
               }
             }
             auto lock = lease->lockIfActive();
-            if (!lock.owns_lock()) throw JSError(runtime, "Jazz native runtime is closed");
+            if (!lock.owns_lock()) throwClosed(runtime, "Jazz native runtime is closed");
             jazz_native_relay_bytes output{nullptr, 0};
             jazz_native_relay_status status;
             if (property == "beginAccountSession") {
@@ -756,15 +831,19 @@ class ForegroundFactory final : public HostObject {
             if (count != 1 || !args[0].isObject() || !args[0].asObject(runtime).isFunction(runtime)) {
               throw JSError(runtime, "Jazz account store update requires a synchronous callback");
             }
-            if (!lease->active()) throw JSError(runtime, "Jazz native runtime is closed");
+            if (!lease->active()) throwClosed(runtime, "Jazz native runtime is closed");
             try {
               AccountStoreLock lock(lease->storageRoot());
-              if (!lease->active()) throw JSError(runtime, "Jazz native runtime is closed");
+              if (!lease->active()) throwClosed(runtime, "Jazz native runtime is closed");
               const auto result = args[0].asObject(runtime).asFunction(runtime).call(runtime);
               if (!result.isUndefined()) {
                 throw JSError(runtime, "Jazz account store callback must return undefined synchronously");
               }
               return Value::undefined();
+            } catch (const JSError &) {
+              // A JS error (a closed runtime's, or the callback's own) keeps
+              // its `code`; only a lock failure becomes a new one.
+              throw;
             } catch (const std::exception &error) {
               throw JSError(runtime, error.what());
             }
@@ -776,7 +855,7 @@ class ForegroundFactory final : public HostObject {
           [lease = lease_](Runtime &runtime, const Value &, const Value *, size_t count) {
             if (count != 0) throw JSError(runtime, "Jazz accountSecret takes no arguments");
             auto lock = lease->lockIfActive();
-            if (!lock.owns_lock()) throw JSError(runtime, "Jazz native runtime is closed");
+            if (!lock.owns_lock()) throwClosed(runtime, "Jazz native runtime is closed");
             jazz_native_relay_bytes output{nullptr, 0};
             const auto status = jazz_native_relay_account_secret(&output);
             lock.unlock();
@@ -786,11 +865,14 @@ class ForegroundFactory final : public HostObject {
     }
     if (property == "mintLocalFirstToken") {
       return Function::createFromHostFunction(
-          runtime, PropNameID::forAscii(runtime, "mintLocalFirstToken"), 4,
+          runtime, PropNameID::forAscii(runtime, "mintLocalFirstToken"), 5,
           [lease = lease_](Runtime &runtime, const Value &, const Value *args, size_t count) {
-            if (count != 4 || !args[1].isString() || !args[2].isNumber() || !args[3].isNumber()) {
+            if ((count != 4 && count != 5) || !args[1].isString() || !args[2].isNumber() ||
+                !args[3].isNumber() || (count == 5 && !args[4].isBool())) {
               throw JSError(runtime, "Jazz local-first mint requires seed, audience, TTL, and timestamp");
             }
+            // The composite token, for an identity whose key its backend holds.
+            const bool composite = count == 5 && args[4].getBool();
             const auto seed = copyForegroundCommand(runtime, args[0]);
             const auto audience = args[1].asString(runtime).utf8(runtime);
             const auto ttl = args[2].asNumber();
@@ -803,8 +885,10 @@ class ForegroundFactory final : public HostObject {
             }
             jazz_native_relay_bytes output{nullptr, 0};
             auto lock = lease->lockIfActive();
-            if (!lock.owns_lock()) throw JSError(runtime, "Jazz native runtime is closed");
-            const auto status = jazz_native_relay_mint_local_first_token(
+            if (!lock.owns_lock()) throwClosed(runtime, "Jazz native runtime is closed");
+            const auto mint = composite ? jazz_native_relay_mint_local_first_composite_token
+                                        : jazz_native_relay_mint_local_first_token;
+            const auto status = mint(
                 seed.data(), seed.size(), reinterpret_cast<const uint8_t *>(audience.data()),
                 audience.size(), static_cast<uint64_t>(ttl), static_cast<uint64_t>(now), &output);
             lock.unlock();
@@ -842,7 +926,7 @@ class ForegroundFactory final : public HostObject {
             const auto capability = copyAdmittedCapability(runtime, args[0]);
             auto lease_lock = lease->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             uint64_t handle = 0;
             const auto status = jazz_native_relay_host_lease_open_attached_foreground(

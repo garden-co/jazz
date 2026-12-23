@@ -1,6 +1,7 @@
 import type { AccountDbConfig } from "../accounts/context.js";
 import { resolveDefaultPersistentDbName, type DbConfig } from "./db.js";
 import { deleteBrowserStore } from "./native-runtime/browser-shared-worker-connection.js";
+import { workerRuntimeSourcesFor } from "./wasm-variant.js";
 
 /**
  * @internal Delete the browser store a local-first client opened with
@@ -14,8 +15,9 @@ export function deleteLocalFirstStore(
     accountRegistryAuthority: string;
   },
 ): Promise<"deleted" | "held"> {
+  // The same worker realm (and WASM build) the app's tabs use.
   return deleteBrowserStore(
-    config.runtimeSources,
+    workerRuntimeSourcesFor(config),
     resolveDefaultPersistentDbName(config as DbConfig),
   );
 }

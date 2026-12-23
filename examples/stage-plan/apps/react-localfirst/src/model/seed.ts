@@ -1,5 +1,6 @@
 import type { Db, WriteResult } from "jazz-tools";
-import { app, type Crew, type TaskStatus } from "../../schema.js";
+import { app, type Crew } from "../../jazz.generated.js";
+import { type TaskStatus } from "../../app-extras.js";
 import {
   addComment,
   ensureChiefSetup,
@@ -49,10 +50,7 @@ const DEMO_TASKS: { title: string; status: TaskStatus; mine?: boolean; notes?: s
 const PROFILE_SERVER_WAIT_MS = 60_000;
 
 /** Finds or creates the crew profile for an account. */
-export async function ensureProfile(
-  db: Db,
-  account: string,
-): Promise<{ profile: Crew; isNew: boolean }> {
+async function ensureProfile(db: Db, account: string): Promise<{ profile: Crew; isNew: boolean }> {
   const existing = await db.one(app.crew.where({ account }), {
     tier: "local-first",
     firstLoadRemoteWaitMs: PROFILE_SERVER_WAIT_MS,

@@ -1,9 +1,84 @@
 #!/usr/bin/env bash
 
-# The test-ts runner has 16 CPUs. Turbo gets at most three package test tasks.
+# The test-ts runner has 16 CPUs. Vite+ runs at most three package test tasks.
 # Jazz Tools retains its eight-worker Node cap; its separate Chromium lane
 # uses four file workers. All suites reuse the admitted artifact build.
+#
+# Usage: run-ts-tests.sh [--shard NAME]
+#        run-ts-tests.sh --describe-shard NAME
+#
+# Without --shard it runs every suite (the `all` shard). CI's test-ts matrix
+# runs the named shards instead, one per job; together they run exactly the
+# suites of `all` (dev/gates/test/ts-shards.test.mjs proves the union). Each
+# shard keeps every guarantee below: the producer receipt, the sealed dists and
+# the two-lane log handling. --describe-shard prints a shard's two lane
+# commands and exits, for that contract.
 set -u
+
+ts_shards="all tools-node-1 tools-node-2 tools-other browser-1 browser-2 packages examples"
+# Not a merge-group partition: build-jazz-packages.yml and nightly-tests.yml
+# run jazz-tools' Durable Object suite alone, on the -Oz host that ships.
+# Merge groups run the same suite inside tools-other.
+release_ts_shards="durable-objects"
+workspace_tests="pnpm exec vp run --parallel --concurrency-limit=3 --ignore-depends-on --no-cache --filter=!. --filter=!@jazz/rust --filter=!auth-simple-chat --filter=!auth-workos-chat --filter=!auth-betterauth-chat --filter=!chat-react --filter=!jazz-rn"
+all_browser_tests_command="pnpm --parallel --filter jazz-tools --filter inspector --filter band-chat-nextjs-betterauth --filter record-player-next-betterauth --filter auth-workos-chat test:browser"
+
+# Two lanes per shard, run concurrently as the node and browser suites always
+# have been; ":" is an empty lane. jazz-tools' `test` is `test:without-node`
+# then `test:node`, and its `test:browser` is `test:browser:vitest`, then
+# `test:browser:storage-quota`, then `test:browser:transport`.
+shard_lanes() {
+  case "$1" in
+    all)
+      shard_node_command="${workspace_tests} test"
+      shard_browser_command=${all_browser_tests_command} ;;
+    tools-node-1)
+      shard_node_command="pnpm --filter jazz-tools run test:node --shard=1/2"
+      shard_browser_command=":" ;;
+    tools-node-2)
+      shard_node_command="pnpm --filter jazz-tools run test:node --shard=2/2"
+      shard_browser_command=":" ;;
+    tools-other)
+      shard_node_command="pnpm --filter jazz-tools run test:without-node"
+      shard_browser_command=":" ;;
+    # The other packages' browser suites share browser-1 with the first half
+    # of jazz-tools' files; its storage-quota and transport receipts follow
+    # the second half.
+    browser-1)
+      shard_node_command="pnpm --parallel --filter inspector --filter band-chat-nextjs-betterauth --filter record-player-next-betterauth --filter auth-workos-chat test:browser"
+      shard_browser_command="pnpm --filter jazz-tools run test:browser:vitest --shard=1/2" ;;
+    browser-2)
+      shard_node_command=":"
+      shard_browser_command="pnpm --filter jazz-tools run test:browser:vitest --shard=2/2 && pnpm --filter jazz-tools run test:browser:storage-quota && pnpm --filter jazz-tools run test:browser:transport" ;;
+    packages)
+      shard_node_command="${workspace_tests} --filter=!jazz-tools test"
+      shard_browser_command=":" ;;
+    # The examples partition's own commands (typecheck, bindings, browser
+    # corpus) follow this runner; the shard only admits the prepared surface.
+    examples)
+      shard_node_command=":"
+      shard_browser_command=":" ;;
+    durable-objects)
+      shard_node_command="pnpm --filter jazz-tools run test:durable-objects"
+      shard_browser_command=":" ;;
+    *)
+      echo "run-ts-tests: unknown shard '$1' (expected one of: ${ts_shards} ${release_ts_shards})" >&2
+      return 1 ;;
+  esac
+}
+
+shard=all
+if [[ $# -eq 2 && "$1" == "--describe-shard" ]]; then
+  shard_lanes "$2" || exit 2
+  printf '%s\n%s\n' "${shard_node_command}" "${shard_browser_command}"
+  exit 0
+elif [[ $# -eq 2 && "$1" == "--shard" ]]; then
+  shard=$2
+elif [[ $# -ne 0 ]]; then
+  echo "usage: run-ts-tests.sh [--shard NAME] | --describe-shard NAME" >&2
+  exit 2
+fi
+shard_lanes "${shard}" || exit 2
 
 # macOS exposes its temporary directory through the `/var` symlink. Tests that
 # deliberately reject symlinked migration paths should receive the canonical
@@ -47,11 +122,12 @@ if [[ "${JAZZ_SKIP_JAZZ_TOOLS_BUILD:-0}" != "1" ]]; then
   done
 fi
 
-# Every workspace package's `test` target belongs to this Node/Turbo partition.
+# Every workspace package's `test` target belongs to this Node partition.
 # Browser-only receipts keep their topology out of that target and run through
 # `test:browser` below, where their Vitest projects own the Jazz server commands.
-node_tests_command=${JAZZ_NODE_TEST_COMMAND:-"pnpm test --filter=!@jazz/rust --filter=!auth-simple-chat --filter=!auth-workos-chat --filter=!auth-betterauth-chat --filter=!chat-react --filter=!jazz-rn --concurrency=3"}
-browser_tests_command=${JAZZ_BROWSER_TEST_COMMAND:-"pnpm --parallel --filter jazz-tools --filter inspector --filter band-chat-nextjs-betterauth --filter record-player-next-betterauth --filter auth-workos-chat test:browser"}
+node_tests_command=${JAZZ_NODE_TEST_COMMAND:-${shard_node_command}}
+browser_tests_command=${JAZZ_BROWSER_TEST_COMMAND:-${shard_browser_command}}
+echo "TypeScript test shard: ${shard}"
 node_tests_pid=""
 browser_tests_pid=""
 log_monitor_pid=""
@@ -145,7 +221,7 @@ terminate_children() {
   for child_pid in "${node_tests_pid}" "${browser_tests_pid}"; do
     if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then
       # Each suite starts in its own session, so this reaches pnpm and every
-      # descendant it spawned instead of leaving Vitest/Turbo processes behind.
+      # descendant it spawned instead of leaving test processes behind.
       kill -TERM -- "-${child_pid}" 2>/dev/null || true
     fi
   done
@@ -170,14 +246,15 @@ trap 'interrupt 143' TERM
 
 # Job control gives each background suite its own process group on both the
 # macOS system Bash and GNU Bash. `terminate_children` can therefore still
-# terminate each complete Turbo/Vitest tree without relying on Linux `setsid`.
+# terminate each complete test process tree without relying on Linux `setsid`.
 echo "Node test live log: ${node_tests_log}"
 echo "Browser test live log: ${browser_tests_log}"
 
 set -m
-bash -c "${node_tests_command}" >"${node_tests_log}" 2>&1 &
+test_env="$(dirname "${BASH_SOURCE[0]}")/with-test-env.sh"
+bash "$test_env" bash -c "${node_tests_command}" >"${node_tests_log}" 2>&1 &
 node_tests_pid=$!
-bash -c "${browser_tests_command}" >"${browser_tests_log}" 2>&1 &
+bash "$test_env" bash -c "${browser_tests_command}" >"${browser_tests_log}" 2>&1 &
 browser_tests_pid=$!
 (trap - INT TERM; monitor_logs) &
 log_monitor_pid=$!
@@ -191,7 +268,7 @@ browser_tests_status=$?
 stop_log_monitor
 trap - INT TERM
 
-# GitHub's live log pipe can be nonblocking. Two concurrent Turbo/Vitest trees
+# GitHub's live log pipe can be nonblocking. Two concurrent test process trees
 # writing directly to it can fail with EAGAIN even though the tests themselves
 # are healthy. Give each suite a blocking regular file, then replay both logs
 # after both process trees have terminated. Only the bounded monitor writes

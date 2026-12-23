@@ -23,7 +23,7 @@ import {
   Timestamp,
   VStack,
 } from "@astryxdesign/core";
-import { app, type Reaction } from "../../schema";
+import { app, type Reaction } from "../../jazz.generated";
 import { ProfileAvatar, useDirectory } from "../lib/profiles";
 import { Attachment } from "./Attachment";
 import { Composer } from "./Composer";
@@ -53,7 +53,7 @@ export type MessageSummary = {
 };
 
 /** A room's newest messages, newest first. */
-export const roomMessagesQuery = (roomId: string) =>
+const roomMessagesQuery = (roomId: string) =>
   app.messages
     .where({ roomId })
     .select(
@@ -69,8 +69,8 @@ export const roomMessagesQuery = (roomId: string) =>
     )
     .orderBy("$createdAt", "desc")
     .limit(HISTORY_PAGE);
-export const roomReactionsQuery = (roomId: string) => app.reactions.where({ roomId });
-export const roomMembersQuery = (roomId: string) => app.roomMembers.where({ roomId });
+const roomReactionsQuery = (roomId: string) => app.reactions.where({ roomId });
+const roomMembersQuery = (roomId: string) => app.roomMembers.where({ roomId });
 
 /**
  * Opens a room's queries before its view mounts. Queries are shared by key,

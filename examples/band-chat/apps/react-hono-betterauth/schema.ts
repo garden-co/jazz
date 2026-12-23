@@ -1,8 +1,7 @@
 import { schema as s } from "jazz-tools";
-import { schema as betterAuthSchema } from "./schema-better-auth/schema";
-import { migrations } from "./migrations";
+import { tables as betterAuthSchema } from "./schema-better-auth/schema";
 
-const schema = {
+export const schema = s.defineSchema({
   ...betterAuthSchema,
   profiles: s.table(
     {
@@ -56,25 +55,29 @@ const schema = {
     { roomId: s.uuid(), reader: s.uuid(), lastReadAt: s.timestamp() },
     { room: s.rel("rooms", "roomId") },
   ),
-  messages: s.table(
-    {
-      roomId: s.uuid(),
-      senderId: s.uuid(),
-      text: s.string(),
-      attachment: s.bytes().optional(),
-      attachmentName: s.string().optional(),
-      attachmentType: s.string().optional(),
-      attachmentSize: s.int().optional(),
-      // A message can carry a shared sketch instead of (or as well as) a file.
-      canvasId: s.uuid().optional(),
-    },
-    {
-      room: s.rel("rooms", "roomId"),
-      sender: s.rel("profiles", "senderId"),
-      canvas: s.rel("canvases", "canvasId"),
-      reactionsViaMessage: s.reverse("reactions", "message"),
-    },
-  ),
+  messages: s
+    .table(
+      {
+        roomId: s.uuid(),
+        senderId: s.uuid(),
+        text: s.string(),
+        attachment: s.bytes().optional(),
+        attachmentName: s.string().optional(),
+        attachmentType: s.string().optional(),
+        attachmentSize: s.int().optional(),
+        // A message can carry a shared sketch instead of (or as well as) a file.
+        canvasId: s.uuid().optional(),
+      },
+      {
+        room: s.rel("rooms", "roomId"),
+        sender: s.rel("profiles", "senderId"),
+        canvas: s.rel("canvases", "canvasId"),
+        reactionsViaMessage: s.reverse("reactions", "message"),
+      },
+    )
+    // A room's newest page is read straight from this index, without sorting
+    // the room's history.
+    .compositeIndex(["roomId", "$createdAt"]),
   reactions: s.table(
     {
       roomId: s.uuid(),
@@ -104,16 +107,4 @@ const schema = {
     },
     { canvas: s.rel("canvases", "canvasId"), room: s.rel("rooms", "roomId") },
   ),
-};
-
-type AppSchema = s.Schema<typeof schema>;
-export const app: s.App<AppSchema> = s.defineApp(schema, { migrations });
-export type Profile = s.RowOf<typeof app.profiles>;
-export type Room = s.RowOf<typeof app.rooms>;
-export type RoomMember = s.RowOf<typeof app.roomMembers>;
-export type JoinRequest = s.RowOf<typeof app.joinRequests>;
-export type ReadMarker = s.RowOf<typeof app.readMarkers>;
-export type Message = s.RowOf<typeof app.messages>;
-export type Reaction = s.RowOf<typeof app.reactions>;
-export type Canvas = s.RowOf<typeof app.canvases>;
-export type Stroke = s.RowOf<typeof app.strokes>;
+});
