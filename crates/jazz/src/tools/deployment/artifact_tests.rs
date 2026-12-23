@@ -2199,6 +2199,30 @@ fn a_version_whose_rows_pass_unchanged_needs_no_written_migration() {
 }
 
 #[test]
+fn a_migration_from_the_current_version_leads_to_one_the_app_went_back_from() {
+    let file = r#"{ "format": 1,
+        "tables": { "todos": { "columns": { "title": "string" } } },
+        "history": { "later": { "tables": { "todos": { "columns": { "title": "string", "note": "string?" } } } } },
+        "migrations": [{ "to": "later", "migrate": { "todos": { "note": { "add": "string" } } } }] }"#;
+    let app = load_app(file.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(app.stranded().is_empty(), "{:?}", app.stranded());
+    assert_eq!(load_client(file.as_bytes()).unwrap().schemas.len(), 2);
+    let [migration] = app.migrations() else {
+        panic!("one migration");
+    };
+    assert_eq!(migration.from_hash, app.current_hash().to_string());
+    assert_ne!(migration.to_hash, migration.from_hash);
+
+    // Neither end named says nothing.
+    let neither = file.replace(r#""to": "later", "#, "");
+    let error = load_app(neither.as_bytes()).unwrap_err().to_string();
+    assert!(
+        error.contains("migrations[0]: a migration needs `from`, a version of `history`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn todo_is_only_a_placeholder_where_the_tools_write_one() {
     let file = |extra: &str| {
         format!(

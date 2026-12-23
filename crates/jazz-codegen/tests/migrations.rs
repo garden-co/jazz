@@ -908,3 +908,46 @@ fn sharding_round_trips_through_every_binding() {
         );
     }
 }
+
+/// #6776: an app that went back has a migration without `from`, which leads
+/// from the current `tables` to the later version. Editing them must not make
+/// it lead from the edited ones.
+#[test]
+fn a_migration_from_the_current_version_keeps_its_source() {
+    let went_back = |tables: &str| {
+        format!(
+            r#"{{ "format": 1, "tables": {tables},
+              "history": {{ "later": {{ "tables": {{ "todos": {{ "columns": {{ "title": "string", "n": "string?" }} }} }} }} }},
+              "migrations": [{{ "to": "later", "migrate": {{ "todos": {{ "n": {{ "add": "string" }} }} }} }}] }}"#
+        )
+    };
+    let before = went_back(r#"{ "todos": { "columns": { "title": "string" } } }"#);
+    let current = App::load(before.as_bytes()).unwrap().compiled.current;
+    let bindings = generate(Lang::TypeScript, before.as_bytes()).unwrap();
+    for (column, todos) in [("int?", 0), ("int", 1)] {
+        let edited = went_back(&format!(
+            r#"{{ "todos": {{ "columns": {{ "title": "string", "z": "{column}" }} }} }}"#
+        ));
+        let created = create(
+            Lang::TypeScript,
+            edited.as_bytes(),
+            Some(&bindings),
+            "change",
+        )
+        .unwrap();
+        assert_eq!(created.todos.len(), todos, "{column}");
+        let root = json::parse(created.app.as_bytes()).unwrap();
+        let Some(json::Json::Array(items)) = root.get("migrations") else {
+            panic!("no migrations in {}", created.app)
+        };
+        let from = json::Json::string(&current.to_string()[..12]);
+        for item in items {
+            assert_eq!(item.get("from"), Some(&from), "{}", created.app);
+        }
+        assert_eq!(items[0].get("to"), Some(&json::Json::string("later")));
+        if todos == 0 {
+            let app = App::load(created.app.as_bytes()).unwrap();
+            assert_eq!(app.compiled.schemas.len(), 3);
+        }
+    }
+}

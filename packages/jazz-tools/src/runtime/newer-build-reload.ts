@@ -1,3 +1,4 @@
+import { shippedMigrations } from "./client-migrations.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { getRuntimeSchemaCacheKey } from "../drivers/schema-wire.js";
 
@@ -33,11 +34,16 @@ type ReloadContext = {
   reload?: () => void;
 };
 
-/** A short, stable name for the build that ships `schema`: its exact schema. */
+/**
+ * A short, stable name for the build that ships `schema`: its exact schema
+ * and the versions it knows, as an app that went back to an earlier version
+ * has that version's schema in a new build.
+ */
 export function browserBuildId(schema: WasmSchema): string {
   // FNV-1a: sessionStorage keeps a few characters, not the whole schema.
   let hash = 0x811c9dc5;
-  for (const char of getRuntimeSchemaCacheKey(schema)) {
+  const versions = shippedMigrations(schema)?.schemas.map((version) => version.hash) ?? [];
+  for (const char of getRuntimeSchemaCacheKey(schema) + versions.join()) {
     hash ^= char.codePointAt(0)!;
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
