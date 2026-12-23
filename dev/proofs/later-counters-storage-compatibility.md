@@ -76,6 +76,8 @@ writes counters as it did before.
 - `counters_across_versions::the_pending_versions_row_is_pinned`: the row as a
   client's file holds it. One written by hand decides whether the commit is
   sent.
+- `counters_across_versions::a_failed_commit_loses_no_pending_version`: a commit
+  that fails takes its entry with it, and the next one records it again.
 - `counters_across_versions::the_counter_totals_table_is_pinned`: the table's
   SQL. A range written by hand is kept by the next open.
 - `counters_across_versions::the_core_records_where_later_counters_hold_totals`:
