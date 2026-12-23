@@ -8,7 +8,8 @@ use crate::common;
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ReadOpts, RemoteLinkHint, SubscriptionStream, Upstream, block_on,
+    Db, DbConfig, DbIdentity, ErrorCode, ReadOpts, Reason, RemoteLinkHint, SubscriptionStream,
+    Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
@@ -237,8 +238,8 @@ fn edits_wait_for_the_one_they_were_made_on() {
 }
 
 /// Bob's tab is gone for good. Alice's edits on top of his are refused once
-/// the wait is over: she hears of each once, and waiting for one reports it.
-/// What she wrote after them lands.
+/// the wait is over, as built on an edit nobody can decide: she hears of each
+/// once, and waiting for one reports it. What she wrote after them lands.
 #[test]
 fn edits_on_one_that_never_returns_are_refused_and_told() {
     let net = lose_bobs_edit(Duration::from_millis(50), three_edits);
@@ -250,12 +251,16 @@ fn edits_on_one_that_never_returns_are_refused_and_told() {
     std::thread::sleep(Duration::from_millis(60));
     pump(&[&net.alice, &net.worker, &net.server]);
 
-    assert_eq!(net.alice.take_upstream_rejections().len(), 2);
+    let told = net.alice.take_upstream_rejections();
+    let refusal = (ErrorCode::WriteRejected, Some(Reason::PredecessorRejected));
+    let told = told.iter().map(|told| (told.error.code, told.error.reason));
+    assert_eq!(told.collect::<Vec<_>>(), [refusal, refusal]);
     assert_eq!(net.alice.pending_upload_count(), 0);
     let wait = |tx| block_on(net.alice.wait_for_transaction(tx, DurabilityTier::Global));
     assert_eq!(refused.len(), 2);
     for tx in refused {
-        assert!(wait(tx).is_err());
+        let error = wait(tx).expect_err("refused");
+        assert_eq!((error.code, error.reason), refusal, "{error}");
     }
     assert!(landed.into_iter().all(|tx| wait(tx).is_ok()));
     assert_eq!(

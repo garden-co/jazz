@@ -703,7 +703,7 @@ base on a commit the relay rejected or never received rejects the write there
 reached the relay (its store came back without it) may still come: that
 session sends its unanswered commits again once it connects. So the relay holds
 the commit built on it, and what its session sent after it (§8.2.1), for up to
-5 seconds, once per node the session names, and then refuses it.
+5 seconds, once per node the session names, and then refuses it (`predecessor_rejected`).
 
 Core resolves each base before it applies the commit: `Seq(S)` is the
 accepted version at `S` (not checked against the row's history: a seq the

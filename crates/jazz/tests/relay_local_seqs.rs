@@ -1883,6 +1883,23 @@ fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
     }
 }
 
+/// A tab's write whose base names a commit of its own that cannot exist is
+/// malformed, not built on a lost edit: the worker refuses it at once, as a
+/// protocol error.
+#[test]
+fn a_base_no_commit_can_have_is_a_protocol_error() {
+    let net = tab_writes_over_another_tabs_settled_commit(schema);
+    *net.rename.borrow_mut() = Some(BuiltOn::Own { back: u64::MAX });
+    let tx = net.update(net.tab(1), net.row, "b1");
+    for _ in 0..4 {
+        net.pump();
+    }
+    let error =
+        block_on(net.tab(1).wait_for_transaction(tx, DurabilityTier::Global)).expect_err("refused");
+    assert_eq!(error.code, ErrorCode::Protocol, "{error}");
+    assert_eq!(net.bodies(&net.core), ["a1"]);
+}
+
 /// `notes(body)`, latest-only (SPEC 4 §4.9).
 fn latest_only_schema() -> JazzSchema {
     compile_schema(

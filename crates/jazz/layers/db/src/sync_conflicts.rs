@@ -222,6 +222,16 @@ fn predecessor_rejected() -> Error {
     )
 }
 
+/// Another session's commit this relay lost or never got, named by an edit
+/// made on top of it: refused as built on a write nobody can decide.
+fn lost_predecessor() -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::PredecessorRejected,
+        "the edit was made on top of another edit that this device cannot resolve",
+    )
+}
+
 /// A base that names something no base may: a version outside the
 /// receiver's history, an op the commit lacks, or another node's commit.
 fn unknown_base(what: &str) -> Error {
@@ -415,7 +425,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             // Another session's refusal: why it was refused
                             // is not this session's to learn.
                             Some(None) => return Err(predecessor_rejected()),
-                            _ => return Err(unknown_base("another node's commit")),
+                            _ => return Err(lost_predecessor()),
                         },
                     }
                 }
@@ -664,7 +674,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 BuiltOn::Commit { node, tx } => match self.settled(node, tx).await? {
                     Some(Some(at)) if at.accepted() => at,
                     Some(None) => return Err(predecessor_rejected()),
-                    _ => return Err(unknown_base("another node's commit")),
+                    _ => return Err(lost_predecessor()),
                 },
             };
             landed.insert((table.to_owned(), row, base.key.clone()), at);
