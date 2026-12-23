@@ -4070,8 +4070,9 @@ export class Db {
    * {@link reconnect} to resume sync using the same Db instance.
    *
    * In the browser, this also takes the app's other tabs offline that share
-   * this Db's persistent store: the last successful `disconnect()` or
-   * `reconnect()` in any of them counts for all.
+   * this Db's persistent store. As long as their shared worker keeps running,
+   * the last successful `disconnect()` or `reconnect()` in any of them counts
+   * for all.
    */
   async disconnect(): Promise<void> {
     if (this.stopping) {

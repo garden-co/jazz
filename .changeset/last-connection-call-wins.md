@@ -2,7 +2,7 @@
 "jazz-tools": patch
 ---
 
-In the browser, the tabs of an app that share a store now follow the last successful call to `db.disconnect()` or `db.reconnect()` in any of them. Before, `reconnect()` could succeed and the tabs could still end up offline: later writes stayed on the device and didn't reach the server until the app called `reconnect()` again. This happened after `disconnect()` in these cases:
+In the browser, the tabs of an app that share a store now follow the last successful call to `db.disconnect()` or `db.reconnect()` in any of them, as long as their shared worker keeps running. Before, `reconnect()` could succeed and the tabs could still end up offline: later writes stayed on the device and didn't reach the server until the app called `reconnect()` again. This happened after `disconnect()` in these cases:
 
 - The app called `reconnect()` while the page was coming back from the back/forward cache.
 - Another tab came back from that cache after the app had reconnected. It took every tab offline again.
