@@ -238,9 +238,15 @@ jobs:
         run: pnpm exec playwright install --with-deps webkit
       - name: Build correctness artifacts
         run: node dev/gates/ensure-correctness-artifacts.mjs
+      # Correctness artifacts hold an unoptimized WASM build, whose calls take
+      # several times the stack: it overflows at sizes the released one fits.
+      - name: Build the release WASM packages
+        run: pnpm --filter jazz-wasm build
       - name: Read many row versions on a small stack
         env:
           JAZZ_BROWSER: webkit
+          JAZZ_CORRECTNESS_WASM_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/pkg
+          JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/plain/pkg
           PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
           # WebKit keeps 128 KB of this in reserve, so 128 KB are usable. The
           # interpreter takes more stack than compiled code, and always the
@@ -252,7 +258,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pnpm --dir packages/jazz-tools test:browser:focused -- \
+          # Not test:browser:focused, which runs the correctness artifacts.
+          pnpm --dir packages/jazz-tools exec vitest run --config vitest.config.browser.ts \
             tests/browser/many-row-versions.server.test.ts \
             | tee "${RUNNER_TEMP}/webkit-small-stack.log"
           # The test skips itself when the stack is not small.
