@@ -670,6 +670,17 @@ impl Encryption {
     }
 
     fn drive_once(&self) {
+        // The app's reads that wait for the server, a live query's held
+        // opening among them, are polled after a tick only. One may wait
+        // for this answer, or for what the loop does with it below.
+        if self
+            .bridge_store
+            .as_ref()
+            .is_some_and(|store| store.take_answered())
+            && self.client.waiting_reads_in_flight()
+        {
+            (self.wake)();
+        }
         self.preparations.settle();
         let turn_was_held = self.gate.held.get();
         let mut main = self.main.borrow_mut();
