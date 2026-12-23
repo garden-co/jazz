@@ -305,8 +305,14 @@ the removed member may hold. Listen for this with `onReport`:
 - `rotation-failed`: the key wasn't changed before a write. The next write tries again. After a
   permission refusal, this client stops trying for the session.
 - `delivery-failed`: Jazz couldn't deliver keys to the space's members. It tries again later.
-- `row-unreadable-to-others`: this user wrote a row that no other device can read. See
-  [Rows only their writer can read](#rows-only-their-writer-can-read).
+- `row-unreadable-to-others`: this device wrote a row under a key the server refused, so no other
+  device can read it. `repair` says where that stands:
+  - `waiting-for-key`: Jazz encrypts the row again once this device has the space's key. Keep this
+    device's data until then.
+  - `refused`: this user may not update the row, so the server refused the new version. If you deploy
+    permissions that allow it, Jazz tries again when the app reconnects, or in a browser after a
+    reload.
+  - `repaired`: other members can read the row again.
 - `chain-fork`: the server showed this device a key history for the space that differs from the
   one it checked before. The device keeps its keys and refuses the server's version. See
   [Encryption limits](/docs/e2ee/limits#what-the-server-can-do).
@@ -315,39 +321,6 @@ the removed member may hold. Listen for this with `onReport`:
   [encrypted text columns](/docs/e2ee/text#what-users-see).
 - `compaction-failed`: Jazz couldn't delete the deliveries of a replaced key. See
   [old key deliveries](#old-key-deliveries).
-
-### Rows only their writer can read
-
-The first encrypted write to a space also creates the space's key, and the server accepts that key
-only from a user who may update the space row. If another member writes first, the server refuses
-that write. Writes the member made right after it, or queued offline, can still be stored, but they
-use a key nobody else has. The member can read those rows, and everyone else gets them as
-unreadable.
-
-Jazz tells the member's app about each such row with `row-unreadable-to-others`, and says in
-`repair` what happens next:
-
-- `waiting-for-key`: Jazz encrypts the row again once this device gets the space's real key. That
-  needs a user who may update the space row to make an encrypted write, and a member who has the key
-  to be online. Keep this device's data until then: only this device can read the row. A member who
-  has been removed from the space gets this too, but their row stays as it is unless they are added
-  again.
-- `refused`: the server refused to let Jazz encrypt the row again, because this user may not update
-  it. To repair such rows, deploy permissions that let a row's creator update it, for example
-  `$createdBy.account = session.user`. An app connected directly to the server then tries again when
-  it reconnects, or up to 10 minutes later if the server refused many times before. In a browser,
-  reload the tab. If your permissions depend on a row, such as a role, and only that row changes,
-  Jazz tries again after the app restarts.
-- `repaired`: Jazz has encrypted the row again. Other members can now read it. This comes for every
-  such row, even if your app wasn't told about it since it started.
-
-The first two come once per row, and again after a restart if they still hold. Jazz reports at most
-10,000 such rows of a table at a time, and with that many it can report the same row more than once.
-
-If your app keeps a list of these rows, don't rely on `repaired` alone to clear it. It doesn't come
-for a row that is deleted first, or if the device goes offline before the server confirms the repair.
-Clear the list when the app starts. Once it's online, Jazz reports the rows that others still can't
-read.
 
 ## On the backend
 
