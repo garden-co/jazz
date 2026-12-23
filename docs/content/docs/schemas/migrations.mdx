@@ -144,6 +144,11 @@ expected. Without that snapshot, the next change that needs a migration, such as
 get stuck: `generate` keeps asking for a migration you have already created
 ([jazz#6792](https://github.com/garden-co/jazz/issues/6792)).
 
+In an app that has a migration, you can't remove a composite index yet: even if `generate` succeeds,
+your main backend refuses the new version when you deploy it, with `migration_cycle`. To undo the
+removal, restore `schema.ts`, `migrations/` and the files `generate` writes from git, and delete the
+migration and snapshot files the removal added. That keeps the index.
+
 Composite indexes (`.compositeIndex([...])`), `.history("latest")`, a column's `.merge(...)`, its
 default and the column order are part of the schema version. When `generate` asks for a migration
 for one of them, run `migrations create` as usual: it writes an empty step, with nothing to decide,
