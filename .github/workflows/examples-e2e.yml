@@ -260,16 +260,18 @@ jobs:
           - auth-betterauth-chat
           - big-label
         part: [all]
-        # Its browser tests take minutes, so two jobs share them. Every part of
+        # Its browser tests take minutes, so three jobs share them. Every part of
         # a split must be listed (checked by the same test).
         exclude:
           - variant: band-chat-hono-encrypted
             part: all
         include:
           - variant: band-chat-hono-encrypted
-            part: 1/2
+            part: 1/3
           - variant: band-chat-hono-encrypted
-            part: 2/2
+            part: 2/3
+          - variant: band-chat-hono-encrypted
+            part: 3/3
     steps:
       - name: Skip if variant doesn't match dispatch filter
         id: filter
@@ -299,12 +301,8 @@ jobs:
           name: examples-e2e-build-state
           path: .
 
-      # System packages only: the harness downloads the browser that the
-      # variant's own Playwright version needs.
-      - name: Install the browser's system packages
-        if: steps.filter.outputs.skip != '1'
-        run: pnpm exec playwright install-deps chromium
-
+      # The harness downloads the browser that the variant's own Playwright
+      # version needs; the runner image already has its system libraries.
       - name: Run the examples E2E harness
         if: steps.filter.outputs.skip != '1'
         # `--keep` retains the staged variant so the step below can upload
