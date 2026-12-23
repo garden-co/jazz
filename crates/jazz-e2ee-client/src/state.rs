@@ -631,10 +631,13 @@ pub(crate) struct KeyState {
     /// the read before a write: no removed device can hold its versions.
     pub(crate) space_removals: BTreeMap<SpaceAddress, bool>,
     /// Tables, by space, whose repair the authority refused (this device may
-    /// not update the rows it wrote): the natural moments stop repairing
-    /// them while the client runs, and go on with the space's other tables;
-    /// an explicit call always attempts (protocol §3.2).
-    pub(crate) repair_refused: BTreeSet<(SpaceAddress, String)>,
+    /// not update the rows it wrote), with each connection context
+    /// (`Db::upstream_context`: identity, permissions, claims) it was
+    /// refused under, `None` if unknown: the natural moments repair such a
+    /// table again only under a context it was not refused under, and go on
+    /// with the space's other tables; an explicit call always attempts
+    /// (protocol §3.2).
+    pub(crate) repair_refused: BTreeMap<(SpaceAddress, String), BTreeSet<Option<[u8; 32]>>>,
     /// Rotation attempts made during a host preparation (`Some` of its
     /// number), and grants that its next retry consumes when sealing (`None`).
     pub(crate) rotation_tried: BTreeSet<(Option<u64>, SpaceAddress)>,

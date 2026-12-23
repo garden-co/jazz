@@ -43,6 +43,11 @@ const REPAIR_BATCH: usize = DELIVERY_BATCH;
 /// server that keeps changing the rows cannot keep a repair busy forever.
 const ROUNDS: usize = 20;
 
+/// Refusals after which the natural moments leave a table alone for the rest
+/// of the run, whatever the connection's permissions: a bound, so permissions
+/// or claims that keep changing cannot keep asking.
+const REFUSALS: usize = 8;
+
 /// The collector of one repair read: registered for the duration of the
 /// read (the hooks note into every open collector), and removed when the read
 /// is done, however it ends.
@@ -94,9 +99,9 @@ impl E2eeClient {
     /// yet, or while it is offline. If the authority refuses the rewrite in a
     /// table (the device may not update the rows it wrote: the application's
     /// rules decide) the space's other tables are repaired all the same, the
-    /// natural moments stop repairing that table for the rest of the run, and
-    /// this call, which always attempts every table, returns the refusal. How
-    /// many rows it rewrote.
+    /// natural moments leave that table alone until the connection comes back
+    /// under other permissions, and this call, which always attempts every
+    /// table, returns the refusal. How many rows it rewrote.
     pub async fn repair_space(
         &self,
         db: &Db,
@@ -147,6 +152,9 @@ impl E2eeClient {
             let mut progressed = false;
             for (table, rows) in found {
                 for batch in rows.chunks(REPAIR_BATCH) {
+                    // Before the attempt: a refusal that arrives after the
+                    // permissions changed counts for the ones before.
+                    let context = db.upstream_context();
                     // Going offline ends the batch's wait for the authority
                     // (`NotObserved`, below): the next natural moment.
                     match self
@@ -170,7 +178,7 @@ impl E2eeClient {
                         }
                         // The authority refuses the rewrite: this device may
                         // not update the rows it wrote. The natural moments
-                        // stop trying this table while the client runs; an
+                        // leave this table alone under these permissions; an
                         // explicit call attempts again.
                         Err(ClientError::Database(error))
                             if error.reason == Some(Reason::AuthorizationDenied) =>
@@ -179,7 +187,9 @@ impl E2eeClient {
                                 .keys
                                 .borrow_mut()
                                 .repair_refused
-                                .insert((space.clone(), table.clone()));
+                                .entry((space.clone(), table.clone()))
+                                .or_default()
+                                .insert(context);
                             refusal = Some(error);
                             tables.retain(|other| *other != table);
                             break;
@@ -199,7 +209,9 @@ impl E2eeClient {
     }
 
     /// [`E2eeClient::repair_space`] for the natural moments: a table whose
-    /// repair the authority refused is left alone while the client runs.
+    /// repair the authority refused is tried again once under each other
+    /// context the connection comes back under, at most [`REFUSALS`] times
+    /// in a run.
     pub(crate) async fn repair_auto(
         &self,
         db: &Db,
@@ -208,10 +220,13 @@ impl E2eeClient {
         let mut tables = self.tables_of(space);
         {
             let keys = self.shared.keys.borrow();
+            let context = db.upstream_context();
             tables.retain(|table| {
-                !keys
-                    .repair_refused
-                    .contains(&(space.clone(), table.clone()))
+                keys.repair_refused
+                    .get(&(space.clone(), table.clone()))
+                    .is_none_or(|refused| {
+                        context.is_some() && !refused.contains(&context) && refused.len() < REFUSALS
+                    })
             });
         }
         if tables.is_empty() {

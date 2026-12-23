@@ -17819,6 +17819,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Some(transport.features() & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
     }
 
+    /// The digest of who and what this replica's upstream connection is
+    /// checked under: its identity, its pinned permissions bundle and its
+    /// claims. It changes when the connection comes back under other
+    /// permissions. `None` until the connection's `Welcome` arrived, from an
+    /// upstream that names none, and with no upstream. A relay names its own,
+    /// which does not change with the authority's permissions.
+    pub fn upstream_context(&self) -> Option<[u8; 32]> {
+        self.inner.without_overlay().client()?.context?
+    }
+
     /// Counts the changes of [`Db::encryption_stage`], from 0, so a caller
     /// notices one by comparing without subscribing.
     pub fn encryption_stage_version(&self) -> u64 {

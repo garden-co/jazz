@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use common::*;
 use jazz::catalogue::{BundleId, CatalogueLens, CataloguePut, Permissions, bundle_id};
-use jazz::db::{Db, DbConfig, DbIdentity, block_on};
+use jazz::db::{Db, DbConfig, DbIdentity, SubscriberId, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
@@ -160,7 +160,8 @@ struct Device {
     who: AuthorSubject,
     client: E2eeClient,
     db: Db,
-    _link: jazz::db::Upstream,
+    link: Option<jazz::db::Upstream>,
+    session: SubscriberId,
 }
 
 fn device(server: &Db, who: AuthorSubject, app: &str, bundle: BundleId, node: u8) -> Device {
@@ -185,7 +186,8 @@ fn device(server: &Db, who: AuthorSubject, app: &str, bundle: BundleId, node: u8
     .with_migrations(migrations.schemas, migrations.lenses)
     .with_e2ee(client.hooks());
     let db = block_on(Db::open(config)).unwrap();
-    let (link, _) = link_pinned(&db, server, who, bundle);
+    let features = jazz::wire::FEATURE_NONE;
+    let (link, session, _) = link_pinned_with(&db, server, who, bundle, None, features);
     pump(server, &db);
     assert!(block_on(client.prepare(&db)).unwrap());
     let status = drive(server, &[&db], client.ensure_account(&db)).unwrap();
@@ -194,7 +196,8 @@ fn device(server: &Db, who: AuthorSubject, app: &str, bundle: BundleId, node: u8
         who,
         client,
         db,
-        _link: link,
+        link: Some(link),
+        session,
     }
 }
 
@@ -552,4 +555,149 @@ fn first_release_and_newest_clients_share_spaces() {
     pump(&server, &alice.db);
     assert_eq!(bob.read(&server, hers), both);
     assert_eq!(alice.read(&server, hers), both);
+}
+
+/// The app's permissions, with `update` for its notes and `delete` for its
+/// rooms, published to `server`.
+fn deploy_rules(server: &Db, update: &str, delete: &str) -> BundleId {
+    let mut file: serde_json::Value = serde_json::from_str(&permissions()).unwrap();
+    file["tables"]["notes"]["update"] = update.into();
+    file["tables"]["rooms"]["delete"] = delete.into();
+    let app = load(APP.as_bytes(), file.to_string().as_bytes()).unwrap();
+    deploy(server, &app)
+}
+
+impl Device {
+    /// The connection ends and comes back pinned to `bundle`, the app open
+    /// all the while.
+    fn reconnect(
+        &mut self,
+        server: &Db,
+        bundle: BundleId,
+        claims: Option<BTreeMap<String, Value>>,
+    ) {
+        self.client.set_online(false);
+        drop(self.link.take());
+        server.disconnect_subscriber(self.session);
+        let features = jazz::wire::FEATURE_TYPED_ERROR_REASON;
+        let (link, session, _) =
+            link_pinned_with(&self.db, server, self.who, bundle, claims, features);
+        (self.link, self.session) = (Some(link), session);
+        pump(server, &self.db);
+        self.client.set_online(true);
+    }
+
+    /// One pass over the spaces with keys to deliver or rows to repair:
+    /// whether the server refused a repair in it.
+    fn refused_in_a_pass(&self, server: &Db) -> bool {
+        let pass = drive(server, &[&self.db], self.client.deliver_keys(&self.db)).unwrap();
+        pump(server, &self.db);
+        pass.iter().any(|(_, result)| match result {
+            Ok(_) => false,
+            Err(ClientError::Database(error)) => {
+                assert_eq!(error.reason, Some(jazz::db::Reason::AuthorizationDenied));
+                true
+            }
+            Err(error) => panic!("{error:?}"),
+        })
+    }
+}
+
+/// Alice's room, where bob wrote first: the server refused his first note
+/// with the room's root, and stored his second, which only he reads. He
+/// holds the room's real key and has tried no repair yet. The bundle he is
+/// pinned to lets nobody update a note.
+fn stuck_note() -> (Db, Device, Device, uuid::Uuid, BundleId) {
+    let app = load(APP.as_bytes(), permissions().as_bytes()).unwrap();
+    let schema = JazzSchema::new(&app.deployment_request(false).schemas[0].1).unwrap();
+    let server = block_on(Db::open(DbConfig::new(schema, identity(0)))).unwrap();
+    block_on(server.set_authority()).unwrap();
+    let bundle = deploy(&server, &app);
+    let alice = device(&server, account(0xa1), APP, bundle, 1);
+    let mut bob = device(&server, account(0xb0), APP, bundle, 2);
+    bob.reconnect(&server, bundle, None);
+    let room = alice.new_room(&server, None);
+    alice.add_member(&server, room, bob.account(), None);
+    assert_eq!(bob.read(&server, room), vec![]);
+    bob.client.set_online(false);
+    for body in ["refused", "stuck"] {
+        let cells = BTreeMap::from([
+            ("roomId".to_owned(), Value::Uuid(room)),
+            ("body".to_owned(), text(body)),
+        ]);
+        block_on(host_write(&bob.client, &bob.db, async || {
+            bob.db
+                .insert("notes", cells.clone(), Default::default())
+                .await
+        }))
+        .unwrap();
+    }
+    bob.client.set_online(true);
+    pump(&server, &bob.db);
+    assert_eq!(all(&server, Query::from("notes")).unwrap().len(), 1);
+    alice.write(&server, room, "from alice");
+    assert_eq!(alice.deliver(&server, &[&bob], room), 1);
+    pump(&server, &bob.db);
+    assert_eq!(bob.acquire(&server, room), SpaceKeyState::Held);
+    (server, alice, bob, room, bundle)
+}
+
+/// Contract: an app that stays open tries a refused repair again once when
+/// its connection comes back under permissions it was not refused under.
+///
+/// ```text
+/// alice ──root, delivery──► bob's repair ✗ refused
+/// bob reconnects: the same permissions      ─► nothing tried
+///                 others that still refuse  ─► tried once
+///                 either of them again      ─► nothing tried
+///                 ones that allow it        ─► repaired, alice reads it
+/// ```
+#[test]
+fn an_open_app_repairs_its_rows_once_new_permissions_allow_it() {
+    let (server, alice, mut bob, room, first) = stuck_note();
+    assert!(bob.refused_in_a_pass(&server));
+    assert!(!bob.refused_in_a_pass(&server));
+    bob.reconnect(&server, first, None);
+    assert!(!bob.refused_in_a_pass(&server), "the same permissions");
+
+    let creator = "$createdBy.account = session.user";
+    let second = deploy_rules(&server, "false", creator);
+    bob.reconnect(&server, second, None);
+    assert!(bob.refused_in_a_pass(&server), "new permissions: one try");
+    assert!(!bob.refused_in_a_pass(&server), "and only one");
+    for bundle in [first, second, first, second] {
+        bob.reconnect(&server, bundle, None);
+        assert!(!bob.refused_in_a_pass(&server), "refused under both");
+    }
+    assert_eq!(alice.read(&server, room), vec![text("from alice")]);
+
+    let third = deploy_rules(&server, creator, creator);
+    bob.reconnect(&server, third, None);
+    assert!(!bob.refused_in_a_pass(&server));
+    let both = vec![text("from alice"), text("stuck")];
+    assert_eq!(alice.read(&server, room), both);
+    assert_eq!(bob.read(&server, room), both);
+}
+
+/// Contract: a connection whose permissions or claims are other ones each
+/// time it comes back cannot keep a refused repair going: eight refusals in
+/// a run, and the passes stop trying. An explicit call still does.
+#[test]
+fn a_refused_repair_is_tried_a_bounded_number_of_times() {
+    let (server, _alice, mut bob, room, bundle) = stuck_note();
+    let refused = (0..12)
+        .filter(|turn| {
+            let claims = BTreeMap::from([("turn".to_owned(), text(&turn.to_string()))]);
+            bob.reconnect(&server, bundle, Some(claims));
+            bob.refused_in_a_pass(&server)
+        })
+        .count();
+    assert_eq!(refused, 8);
+    let address = bob.address(room);
+    let explicit = drive(
+        &server,
+        &[&bob.db],
+        bob.client.repair_space(&bob.db, &address),
+    );
+    assert!(explicit.is_err());
 }

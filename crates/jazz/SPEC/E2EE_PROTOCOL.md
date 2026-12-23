@@ -2457,9 +2457,14 @@ Since the rewrite is an ordinary update, Jazz permissions decide it like any
 other: a creator that may not update the rows it wrote has the repair refused
 by the authority (`authorization-denied`), and those rows stay unreadable to
 the other members; the application's own rules decide whether that can happen.
-The natural moments then stop repairing that space for the rest of the run,
-like the in-run refusal of a creation (this section), and an explicit call
-attempts again.
+The natural moments then leave that table of the space alone. They try it
+again once when the connection comes back under another context (the digest
+its `Welcome` names: identity, permissions bundle and claims) that it was not
+refused under, so an app that stays open repairs its rows once new permissions
+allow it, without retrying in a loop: after 8 refusals in a run they stop for
+the rest of it. A tab behind a relay sees the relay's context, not the
+authority's, and tries again when it is reloaded. An explicit call always
+attempts.
 
 Required tests: device A wrote row R under the losing key with value `old`;
 after the space's root is known, another member writes `new` to R under the
