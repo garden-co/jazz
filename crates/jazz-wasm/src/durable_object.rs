@@ -1552,7 +1552,9 @@ mod core_host {
             let (state, admission, frames) = SocketAttachment::restore(bytes).map_err(js)?;
             if let Some(check) = &admission.revocation {
                 let mark = self.revocation_mark(&check.principal).map_err(js)?;
-                if accounts::session_revoked(mark, check.authenticated_at_ms) {
+                if accounts::session_revoked(mark, check.authenticated_at_ms)
+                    || self.stated_key_revoked(check).map_err(js)?
+                {
                     return Err(js("session revoked"));
                 }
             }
@@ -1737,13 +1739,12 @@ mod core_host {
                 // A backend states a device account's session without what
                 // proved it: unless it vouches for the account, the stage
                 // takes it as Ed25519, as on native.
-                if revocation.principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER
-                    && !vouches_for_device_account(
+                if revocation.is_device_account() {
+                    let vouched = vouches_for_device_account(
                         &prelude.auth,
                         admission.credential == WebSocketCredential::Backend,
-                    )
-                {
-                    match self.stated_stage_admits(&revocation.principal) {
+                    );
+                    match self.stated_admits(&revocation.principal, vouched) {
                         Ok(true) => {}
                         Ok(false) => {
                             return refused(error_frame(
@@ -1771,6 +1772,20 @@ mod core_host {
                         return refused(error_frame(&revoked(), client_features));
                     }
                     Ok(_) => {}
+                    Err(error) => {
+                        return refused(error_frame(
+                            &jazz::wire::WireError::new(
+                                jazz::wire::WireErrorCode::NotReady,
+                                jazz::wire::WireRetry::Later,
+                                error,
+                            ),
+                            client_features,
+                        ));
+                    }
+                }
+                match self.stated_key_revoked(revocation) {
+                    Ok(false) => {}
+                    Ok(true) => return refused(error_frame(&key_revoked(), client_features)),
                     Err(error) => {
                         return refused(error_frame(
                             &jazz::wire::WireError::new(
@@ -2429,6 +2444,17 @@ mod core_host {
         .with_reason(jazz::wire::WireErrorReason::Revoked)
     }
 
+    /// What a stated session of a retired device account key is told, as
+    /// native tells it.
+    fn key_revoked() -> jazz::wire::WireError {
+        jazz::wire::WireError::new(
+            jazz::wire::WireErrorCode::AuthFailed,
+            jazz::wire::WireRetry::Never,
+            "account identity revoked",
+        )
+        .with_reason(jazz::wire::WireErrorReason::Revoked)
+    }
+
     fn no_content() -> HttpAnswer {
         HttpAnswer {
             status: 204,
@@ -2930,22 +2956,35 @@ mod core_host {
             Ok(storage)
         }
 
-        /// The revocation mark of `principal`'s sessions, if any.
         /// Whether the stage admits a device-account session the backend
-        /// states without vouching for it (as an Ed25519 proof).
-        fn stated_stage_admits(
+        /// states, vouching for it or not.
+        fn stated_admits(
             &mut self,
             principal: &jazz::account_registry::Principal,
+            vouched: bool,
         ) -> Result<bool, String> {
             let storage = self.registry()?;
-            jazz::db::block_on(jazz_server::portable::device_account_keys::stage_admits(
-                &storage,
-                principal,
-                jazz::tools::identity::SignInMechanism::Ed25519,
+            jazz::db::block_on(jazz_server::portable::device_account_keys::stated_admits(
+                &storage, principal, vouched,
             ))
             .map_err(|error| error.to_string())
         }
 
+        /// Whether a stated session is a device account's whose key was
+        /// retired, as native checks it.
+        fn stated_key_revoked(&mut self, session: &SessionRevocation) -> Result<bool, String> {
+            if !session.is_device_account() {
+                return Ok(false);
+            }
+            let storage = self.registry()?;
+            accounts::identity_revoked(jazz::db::block_on(accounts::login(
+                &storage,
+                &session.principal,
+            )))
+            .map_err(|error| error.to_string())
+        }
+
+        /// The revocation mark of `principal`'s sessions, if any.
         fn revocation_mark(
             &mut self,
             principal: &jazz::account_registry::Principal,
@@ -2956,10 +2995,33 @@ mod core_host {
         }
 
         /// After an assignment may have changed: end every guest socket
-        /// whose identity no longer holds its account, as native ends it.
+        /// whose identity no longer holds its account, and every stated
+        /// device account's whose key was retired, as native ends them.
         fn recheck_guests(&mut self, storage: &jazz::storage::Storage<ObjectSql>) {
             use jazz::wire::{WireError, WireErrorCode, WireRetry};
             for state in self.sockets.values_mut() {
+                if let Some(stated) = state
+                    .revocation
+                    .as_ref()
+                    .filter(|stated| stated.is_device_account())
+                {
+                    let ends = match accounts::identity_revoked(jazz::db::block_on(
+                        accounts::login(storage, &stated.principal),
+                    )) {
+                        Ok(false) => None,
+                        Ok(true) => Some(key_revoked()),
+                        Err(_) => Some(WireError::new(
+                            WireErrorCode::NotReady,
+                            WireRetry::Later,
+                            "account registry unavailable",
+                        )),
+                    };
+                    if let Some(error) = ends {
+                        state.held.clear();
+                        state.held_bytes = 0;
+                        state.failed.get_or_insert(error);
+                    }
+                }
                 let Some(identity) = state.guest else {
                     continue;
                 };

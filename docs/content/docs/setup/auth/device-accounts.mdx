@@ -332,7 +332,11 @@ publishes again, and the proofs it hands out after that are good again.
   socket (rather than relaying the device's own proof) is treated as an Ed25519 sign-in, unless it
   vouches for the account: `deviceAccountVouched: true` in the session it states, once it has verified
   the account itself. Only a backend that presents the backend secret can say so, and servers from
-  before this version ignore it and keep refusing the session under `"refuse"`.
+  before this version ignore it and keep refusing the session under `"refuse"`. It counts once
+  the server knows the account: it has signed in to the app before, or published its key. Vouched for or not,
+  the server refuses such a session once the account's key is revoked (`guestKeyAfterLink:
+"revoke"`), and ends one that is open. `jazz.revokeUser` doesn't end them: it ends the sessions of
+  users your `authenticate` names.
 - **Transient failures.** A publish that fails or takes longer than 5 seconds leaves that sign-in on
   Ed25519. Under `"unpublished-only"` or `"refuse"`, the client publishes again after each refusal,
   waiting longer each time (up to 5 minutes), and signs in with the post-quantum key once a publish
