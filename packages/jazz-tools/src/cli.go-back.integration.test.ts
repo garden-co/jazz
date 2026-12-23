@@ -203,6 +203,25 @@ const CASES: Record<string, Case> = {
     // v1's types don't list it: the app must expect a value it doesn't know.
     two: same({ kind: "c" }),
   },
+  "an added counter": {
+    v1: todos(),
+    v2: todos(', n: s.int().merge("counter")'),
+    fill: [TODO, '"n": m.add.int({ default: 0 }),'],
+    one: { write: {}, v1: {}, v2: { n: 0 } },
+    two: { write: { n: 5 }, v1: {}, v2: { n: 5 } },
+  },
+  "a number made a counter": {
+    v1: todos(", n: s.int()"),
+    v2: todos(', n: s.int().merge("counter")'),
+    one: same({ n: 1 }),
+    two: same({ n: 2 }),
+  },
+  "a counter made a number": {
+    v1: todos(', n: s.int().merge("counter")'),
+    v2: todos(", n: s.int()"),
+    one: same({ n: 1 }),
+    two: same({ n: 2 }),
+  },
   "an added composite index": {
     v1: todos(", n: s.int()"),
     v2: todos(", n: s.int()", '.compositeIndex(["n", "title"])'),
@@ -301,6 +320,42 @@ describe("an app that went back", () => {
     expect((await on.rows()).map(({ n }) => n)).toEqual([null, null, 3, null, 5]);
     expect(await undone.rows()).toHaveLength(5);
   });
+
+  it.each([
+    ["a number made a counter", "", '.merge("counter")'],
+    ["a counter made a number", '.merge("counter")', ""],
+  ])(
+    "undoes %s, with updates from both versions",
+    async (_, one, two) => {
+      const v1 = todos(`, n: s.int()${one}`);
+      const v2 = todos(`, n: s.int()${two}`);
+      const project = await Project.create(v1);
+      const first = await project.deploy();
+      const id = await first.insert("todos", { title: "1", n: 100 });
+      await first.update("todos", id, { n: 101 });
+
+      await project.migrate(v2);
+      const second = await project.deploy();
+      expect(await second.rows()).toEqual([{ title: "1", n: 101 }]);
+      await second.update("todos", id, { n: 102 });
+
+      await project.goTo(v1);
+      const back = await project.deploy();
+      expect(await back.rows()).toEqual([{ title: "1", n: 102 }]);
+      await back.update("todos", id, { n: 103 });
+      // Still on v2.
+      expect(await second.rows()).toEqual([{ title: "1", n: 103 }]);
+      await second.update("todos", id, { n: 104 });
+      expect(await back.rows()).toEqual([{ title: "1", n: 104 }]);
+
+      await project.goTo(v2);
+      const again = await project.deploy();
+      expect(await again.rows()).toEqual([{ title: "1", n: 104 }]);
+      await again.update("todos", id, { n: 105 });
+      expect(await back.rows()).toEqual([{ title: "1", n: 105 }]);
+    },
+    60_000,
+  );
 
   it("goes back over two versions, one of them an index alone, and forward to either", async () => {
     const versions = [
