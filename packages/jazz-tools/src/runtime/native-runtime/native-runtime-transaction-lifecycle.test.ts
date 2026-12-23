@@ -1296,6 +1296,12 @@ it.each([
     "serialization_conflict",
     "Serializable transaction conflicted with another write",
   ],
+  [
+    "outcome_unknown",
+    "WriteRejected: the server may already have applied it",
+    "commit_outcome_unknown",
+    "the server may already have applied it",
+  ],
   ...(
     [
       ["row_already_deleted", "row already deleted: 00000000-0000-0000-0000-000000000045"],

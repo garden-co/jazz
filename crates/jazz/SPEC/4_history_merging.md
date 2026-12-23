@@ -153,7 +153,10 @@ and refuses one whose version is not known (a cross-shard part). A commit
 names no version: its link's `Join` does. So a client or a relay refuses, with
 the column and the reason, an update made under a version that reads the column
 otherwise than the one its link declares: a relayed session's, or one made
-offline before the app moved to another version. Clients before 2.0.0-beta.13
+offline before the app moved to another version. Its reason is
+`outcome_unknown`: the refusing store cannot tell an update that was never sent
+from one Core applied whose fate was lost, and sending it again to find out
+would have Core misread the first kind. Clients before 2.0.0-beta.13
 do not, and Core reads what they send by their link's version (a known limit).
 Inserts say their number whole in every version. A set written to a g-set
 column is whole too, so there a version that merges wins, as for text.

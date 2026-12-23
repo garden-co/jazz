@@ -91,6 +91,28 @@ fn described(counting: Option<Counting>) -> &'static str {
     }
 }
 
+fn unknown_version(column: &str) -> String {
+    format!(
+        "{column} is a counter in some of the app's schema versions and a plain number in others, \
+         and the version this update was made under is not known"
+    )
+}
+
+/// The refusal, at a replica, of an update its upstream would misread for
+/// `why`. It may be one sent before whose fate never arrived, and the
+/// upstream would recognise that one, but would apply it misread if it never
+/// had it: this store cannot ask which it is.
+fn maybe_applied(why: String) -> Error {
+    rejected_for(
+        Reason::OutcomeUnknown,
+        format!(
+            "an update was not sent on, because its server would misread it if it does not have \
+             it yet: {why}. The server may already have applied it, so read the row before \
+             making the update again"
+        ),
+    )
+}
+
 impl<Driver: SqlConnection + Send> Store<Driver> {
     /// How this store's current version declares stored column `column` of
     /// stored table `table`.
@@ -120,28 +142,27 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         column: &crate::values::Column,
         seq: u64,
     ) -> Result<(), Error> {
-        let name = || format!("`{}.{}`", logical(&table.stored), logical(&column.stored));
-        if column.counting == Some(Counting::Disputed) {
-            return Err(rejected(format!(
-                "{} is a counter in some of the app's schema versions and a plain number in \
-                 others, and the version this update was made under is not known",
-                name()
-            )));
-        }
+        let name = format!("`{}.{}`", logical(&table.stored), logical(&column.stored));
         let owner = self.owner_counting(&table.stored, &column.stored);
         if self.client().is_some() {
             // The upstream reads every commit by the version this link
-            // declares, the owner's.
+            // declares, the owner's. Whether it already applied this one,
+            // passed on by an earlier relay, is not known here.
+            if column.counting == Some(Counting::Disputed) {
+                return Err(maybe_applied(unknown_version(&name)));
+            }
             if owner.is_some() && column.counting.is_some() && owner != column.counting {
-                return Err(rejected(format!(
-                    "{} is {} in the schema version this update was made under and {} in the \
-                     one this client syncs by, so its server would misread the update",
-                    name(),
+                return Err(maybe_applied(format!(
+                    "{name} is {} in the schema version it was made under and {} in the one \
+                     this client syncs by",
                     described(column.counting),
                     described(owner),
                 )));
             }
             return Ok(());
+        }
+        if column.counting == Some(Counting::Disputed) {
+            return Err(rejected(unknown_version(&name)));
         }
         let misread = (column.counting == Some(Counting::Changes) && owner != column.counting)
             || self.disputed(&table.stored, &column.stored);
@@ -269,15 +290,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             described(Some(then)),
                             described(Some(now)),
                         ),
-                        None => format!(
-                            "{name} is a counter in some of the app's schema versions and a plain \
-                             number in others, and the version it was made under is not known"
-                        ),
+                        None => unknown_version(&name),
                     };
-                    return Some(rejected(format!(
-                        "an update made offline was not sent, because its server would misread \
-                         it: {why}"
-                    )));
+                    return Some(maybe_applied(why));
                 }
             }
         }

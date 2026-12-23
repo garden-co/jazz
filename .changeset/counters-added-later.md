@@ -8,6 +8,8 @@ A counter that schema versions declare differently, as a counter in one and a pl
 
 **Values that are already wrong are not repaired.** A damaged counter counts on from its wrong value. A report of affected rows and an explicit repair step are planned for a following release. It needs the history of those rows, so until then don't turn on `.history("latest")` or truncate history for tables with such counters.
 
-**Before changing a column between a counter and a plain number,** update Jazz in all clients first, and change the column in a later deploy. A client on 2.0.0-beta.12 or older can still store a wrong value if it made updates offline before the change, or if a relay or shared worker on an older Jazz serves several versions of the app. Updated clients refuse such an update instead: it comes back as a rejected write that names the column and the reason.
+**Before changing a column between a counter and a plain number,** update Jazz in all clients first, and change the column in a later deploy. A client on 2.0.0-beta.12 or older can still store a wrong value if it made updates offline before the change, or if a relay or shared worker on an older Jazz serves several versions of the app. Updated clients refuse such an update instead: it comes back as a rejected write that names the column.
+
+**Such a rejected write may already have been applied,** if the server took it before the change and its answer was lost. So it has a code of its own, `commit_outcome_unknown` (reason `outcome_unknown` in Rust). Read the row before making the update again: repeating a "+1" without looking can count it twice.
 
 **Going back to an older server** brings the old behavior back for these counters. The store stays readable, and values stored in between are correct.

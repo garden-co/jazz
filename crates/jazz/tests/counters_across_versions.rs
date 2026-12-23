@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, SubscriptionStream,
-    SyncMessage, Transport, TransportError, Upstream, block_on,
+    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, Reason,
+    SubscriptionStream, SyncMessage, Transport, TransportError, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -457,6 +457,66 @@ fn an_offline_update_the_server_would_misread_is_rejected() {
             let joined = app.client(&core, 1);
             assert_eq!(read(&joined.db, "docs", moved), 100);
             assert_eq!(read(&joined.db, "docs", kept), 101);
+        }
+    }
+}
+
+/// The core applies an update and its answer is lost. A client whose app then
+/// moved to a version that declares the number otherwise, or a relay that did
+/// between the client and the core, cannot send it again, nor tell whether it
+/// was applied: the rejection says so by its reason, and the update stays.
+///
+/// ```text
+/// client (n plain)   ── 101 ──► core: applied     ◄─ answer lost
+/// client (n counter) ── refuses to send it again: outcome_unknown
+/// ```
+#[test]
+fn an_update_whose_answer_was_lost_is_rejected_as_unknown() {
+    use N::{Counter, Plain};
+    for declared in [[Plain, Counter], [Counter, Plain]] {
+        for relayed in [false, true] {
+            let app = App::new(ColumnType::BigInt, &declared);
+            let dir = tempfile::tempdir().unwrap();
+            let core = app.core(&dir.path().join("core.sqlite"));
+            app.admit_into(&core);
+            let row = app.insert(&[&core], 0, "docs", 100);
+            let path = dir.path().join("client.sqlite");
+            let node = next_node();
+            let open = |at| {
+                let config = app.config(at, node);
+                block_on(Db::open_at(config, &path, FileOptions::default())).unwrap()
+            };
+            {
+                let client = app.attach(open(0), &[&core], 0);
+                app.set(&client, "docs", row, 101);
+                block_on(client.db.tick()).unwrap();
+            }
+            block_on(core.tick()).unwrap();
+            assert_eq!(read(&app.client(&core, 0).db, "docs", row), 101, "applied");
+
+            let relay = block_on(Db::open(app.config(1, next_node()))).unwrap();
+            let _up = connect_pinned(&relay, &core, &app.versions[1]);
+            pump(&[&core], &relay);
+            let through_relay = [&core, &relay];
+            // Another client's reads: the relay holds the row.
+            let _reader = app.client_of(&through_relay, 1);
+            let (servers, at): (&[&Db], _) = if relayed {
+                (&through_relay, 0)
+            } else {
+                (&through_relay[..1], 1)
+            };
+            let client = app.attach(open(at), servers, at);
+            pump(servers, &client.db);
+            let rejected = client.db.take_upstream_rejections();
+            let label = format!("{declared:?}, relayed {relayed}: {rejected:?}");
+            assert_eq!(rejected.len(), 1, "{label}");
+            let error = &rejected[0].error;
+            assert_eq!(error.code, ErrorCode::WriteRejected, "{label}");
+            assert_eq!(error.reason, Some(Reason::OutcomeUnknown), "{label}");
+            assert!(error.message.contains("`docs.n`"), "{label}");
+            for db in [&client.db, &app.client(&core, 1).db] {
+                assert_eq!(read(db, "docs", row), 101, "{label}");
+            }
         }
     }
 }
