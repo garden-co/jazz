@@ -186,6 +186,14 @@ impl Net {
         net
     }
 
+    /// The draft is a view over main as it is now, from here on.
+    fn freeze(&mut self) {
+        self.base = BranchViewBase::Snapshot {
+            branch: branch(1),
+            snapshot: block_on(self.server.capture_snapshot()).unwrap(),
+        };
+    }
+
     /// Everything sent arrives, and is answered.
     fn sync(&self) {
         for _ in 0..12 {
@@ -272,11 +280,18 @@ impl Net {
 
 /// Alice saves the page up to three times and bob up to three times, neither
 /// seeing the other's; alice's saves reach the server first. Every word of
-/// both is there once.
+/// both is there once, in a draft over main as it is and over a cut of it.
 #[test]
 fn every_save_of_two_first_editors_survives() {
-    for (alices, bobs) in [(1, 1), (2, 1), (1, 2), (2, 2), (1, 3), (3, 3)] {
-        let net = Net::new("[a0] [a1] [a2] | [b0] [b1] [b2]");
+    let saves = [(1, 1), (2, 1), (1, 2), (2, 2), (1, 3), (3, 3)];
+    for (frozen, (alices, bobs)) in [false, true]
+        .into_iter()
+        .flat_map(|f| saves.map(|s| (f, s)))
+    {
+        let mut net = Net::new("[a0] [a1] [a2] | [b0] [b1] [b2]");
+        if frozen {
+            net.freeze();
+        }
         for (user, name, saves) in [(ALICE, "a", alices), (BOB, "b", bobs)] {
             for nth in 0..saves {
                 net.save(
@@ -294,7 +309,33 @@ fn every_save_of_two_first_editors_survives() {
             [0, 1, 2].map(part).join(" ")
         };
         let want = format!("{} | {}", typed("a", alices), typed("b", bobs));
-        assert_eq!(net.end(), want, "alice {alices}, bob {bobs}");
+        assert_eq!(
+            net.end(),
+            want,
+            "frozen {frozen}, alice {alices}, bob {bobs}"
+        );
+    }
+}
+
+/// A draft over a cut of main that main has not moved past, or has: alice's
+/// and bob's first edits merge over the page the draft shows, main's newest
+/// at the cut, never an older one.
+#[test]
+fn first_edits_over_a_cut_merge_over_the_page_it_shows() {
+    for moves_on in [false, true] {
+        let mut net = Net::new("old");
+        let now = "new | [a] | [b]";
+        net.write(&net.server, main(), "body", now.to_owned());
+        net.sync();
+        net.freeze();
+        if moves_on {
+            net.write(&net.server, main(), "body", "later".to_owned());
+            net.sync();
+        }
+        for (user, from, to) in [(ALICE, "[a]", "alice"), (BOB, "[b]", "bob")] {
+            net.save_as(user, now.replace(from, to));
+        }
+        assert_eq!(net.end(), "new | alice | bob", "main moves on {moves_on}");
     }
 }
 
@@ -435,7 +476,8 @@ fn random_drafts_of_one_writer_keep_what_their_first_save_landed_on() {
 
 /// Random drafts: alice types in the left half of a page and bob in the
 /// right, adding, replacing and taking out words, each going offline for a
-/// while from before the first save on; carol edits main meanwhile. A half
+/// while from before the first save on; carol edits main meanwhile, which the
+/// draft is a view over as it is or as of a cut. A half
 /// has one writer, so it must end exactly as they last saved it: a lost, a
 /// doubled or a returned word each shows. `DRAFT_RANDOM_N` and
 /// `DRAFT_RANDOM_START` run other seeds.
@@ -448,7 +490,10 @@ fn random_first_drafts_end_as_each_writer_left_their_half() {
     let all = seeds.clone().count();
     for seed in seeds {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let net = Net::new("carol0\n|\na1 a2 a3 a4\n|\nb1 b2 b3 b4");
+        let mut net = Net::new("carol0\n|\na1 a2 a3 a4\n|\nb1 b2 b3 b4");
+        if random.below(2) == 0 {
+            net.freeze();
+        }
         let mut halves = ["a1 a2 a3 a4", "b1 b2 b3 b4"].map(str::to_owned);
         let mut log = Vec::new();
         for step in 0..14 {
