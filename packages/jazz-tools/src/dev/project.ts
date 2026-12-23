@@ -39,6 +39,13 @@ export interface GenerateOptions {
   force?: boolean;
   /** The bindings' languages (`--lang`); by default each the app's files name. */
   lang?: string[];
+  /**
+   * `--effect-schema`: write Effect Schemas for the app's rows,
+   * jazz.effect.generated.ts, beside jazz.generated.ts (with `check`,
+   * require them). Once the file is there, generate keeps it current and
+   * `check` checks it without this.
+   */
+  effectSchema?: boolean;
   /** Tests: load TS modules another way. */
   loadModule?: LoadModule;
 }
@@ -49,7 +56,7 @@ export interface GenerateResult {
   wroteFiles: boolean;
   /** Whether any bindings file was (re)written. */
   wrote: boolean;
-  /** The bindings files, relative to `dir`: one per language the app is written in. */
+  /** The bindings files, relative to `dir`: one per language the app is written in, and jazz.effect.generated.ts when there is one. */
   bindings: string[];
   warnings: string[];
 }
@@ -131,6 +138,7 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
   const bindingsOptions = {
     fallback: "ts",
     ...(options.lang?.length ? { lang: options.lang } : {}),
+    ...(options.effectSchema ? { effectSchema: true } : {}),
   };
   if (options.check) {
     // Running the npm CLI says the app is a Node one, unless the directory
@@ -149,6 +157,8 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
   // if the bindings refuse, both files go back to what they were.
   let outcome: Awaited<ReturnType<typeof generateForDir>>;
   let policiesFile: string | undefined;
+  // Said once, when jazz.app.json goes back.
+  if (app.back && stale.some(({ file }) => file === APP_FILE)) warnings.push(app.back);
   try {
     for (const { file, text } of stale) await writeFile(join(app.dir, file), text);
     outcome = await generateForDir(app.dir, { ...bindingsOptions, check: false });
@@ -272,6 +282,8 @@ async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise
   });
 }
 
+type Tooling = Awaited<ReturnType<typeof migrationsTooling>>;
+
 export interface CreateMigrationOptions {
   cwd: string;
   /** The migration's name, recorded in its file name. */
@@ -295,6 +307,38 @@ export interface CreateMigrationResult {
   todos: string[];
   /** That the app moved to newer system tables or system policies. */
   note?: string;
+  /** What to say when the schema is an earlier version again. */
+  back?: string;
+}
+
+/**
+ * The version `jazz.app.json` holds: the last one `generate` took. Undefined
+ * without a file `generate` wrote: one edited by hand says nothing about the
+ * app's history.
+ */
+async function generatedVersion(
+  dir: string,
+): Promise<Parameters<Tooling["createMigration"]>[0]["generated"]> {
+  const path = join(dir, APP_FILE);
+  if (!existsSync(path)) return undefined;
+  const text = await readFile(path, "utf8");
+  try {
+    if ((await verifyGenerated(text)) !== "match") return undefined;
+    const app = JSON.parse(text);
+    // A migration without `to` leads to the current version.
+    const into = ((app.migrations ?? []) as { from: string; to?: string }[]).filter(
+      ({ to }) => !to,
+    );
+    return {
+      tables: app.tables,
+      systemTablesVersion: app.systemTablesVersion ?? 1,
+      history: Object.keys(app.history ?? {}),
+      ...(into.length === 1 ? { follows: into[0]!.from } : {}),
+    };
+  } catch {
+    // Conflict markers, say: `generate` reports a file it can't read.
+    return undefined;
+  }
 }
 
 /**
@@ -319,6 +363,7 @@ export async function createAppMigration(
     currentTables: app.app.tables as Parameters<typeof tooling.createMigration>[0]["currentTables"],
     name: options.name,
     loadModule: options.loadModule ?? loadModule,
+    generated: await generatedVersion(app.dir),
   });
   return {
     dir: app.dir,
@@ -327,6 +372,7 @@ export async function createAppMigration(
     ...(result.snapshot ? { snapshot: join(migrationsDir, result.snapshot) } : {}),
     todos: result.todos ?? [],
     ...(result.note ? { note: result.note } : {}),
+    ...(result.back ? { back: result.back } : {}),
   };
 }
 

@@ -308,6 +308,72 @@ fn an_enum_gaining_variants_at_the_end_needs_no_step() {
 }
 
 #[test]
+fn an_optional_column_made_required_takes_its_default_or_asks_for_one() {
+    let created = migrate(
+        r#"{ "todos": { "columns": { "title": "string", "note": "string?", "rank": "int?" } } }"#,
+        r#"{ "todos": { "columns": { "title": "string", "note": "string", "rank": { "type": "int", "default": 3 } } } }"#,
+    );
+    let text = migration(&created);
+    assert!(
+        text.contains(r#""rank": { "require": "int", "default": 3 }"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""require": "string""#)
+            && text.contains("needs the value its nulls read as"),
+        "{text}"
+    );
+    assert_eq!(
+        created.todos,
+        vec!["migrations[0].migrate.todos.note.default".to_string()]
+    );
+}
+
+/// A null of a reference reads as a row's id, which only the author knows.
+#[test]
+fn a_reference_made_required_asks_for_a_default_row() {
+    let app = |optional| {
+        format!(
+            r#"{{ "todos": {{ "columns": {{ "owner": {{ "type": "uuid", "optional": {optional}, "references": "users" }} }} }}, "users": {{ "columns": {{ "name": "string" }} }} }}"#
+        )
+    };
+    let created = migrate(&app(true), &app(false));
+    let text = migration(&created);
+    assert!(
+        text.contains(r#""require": "uuid""#)
+            && text.contains("needs the id of the `users` row its nulls point to"),
+        "{text}"
+    );
+    assert_eq!(
+        created.todos,
+        vec!["migrations[0].migrate.todos.owner.default".to_string()]
+    );
+}
+
+/// Only a plain column's null can be read as a default.
+#[test]
+fn a_column_that_is_not_plain_keeps_its_optionality() {
+    for (before, after) in [
+        (
+            r#"{ "todos": { "columns": { "owner": { "type": "string", "optional": true } } } }"#,
+            r#"{ "todos": { "columns": { "owner": "string" }, "branchBy": ["owner"] } }"#,
+        ),
+        (
+            r#"{ "todos": { "columns": { "owner": "int?" } } }"#,
+            r#"{ "todos": { "columns": { "owner": { "type": "int", "merge": "counter" } } } }"#,
+        ),
+    ] {
+        let error = refused(before, after);
+        assert!(
+            error.contains(
+                "Changing column `todos.owner` from optional to required is not supported"
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn type_and_optionality_changes_are_not_supported_yet() {
     let error = refused(
         TODOS,
@@ -906,5 +972,48 @@ fn sharding_round_trips_through_every_binding() {
                 .iter()
                 .any(|(hash, schema)| *hash == recorded.current && schema == &expected)
         );
+    }
+}
+
+/// #6776: an app that went back has a migration without `from`, which leads
+/// from the current `tables` to the later version. Editing them must not make
+/// it lead from the edited ones.
+#[test]
+fn a_migration_from_the_current_version_keeps_its_source() {
+    let went_back = |tables: &str| {
+        format!(
+            r#"{{ "format": 1, "tables": {tables},
+              "history": {{ "later": {{ "tables": {{ "todos": {{ "columns": {{ "title": "string", "n": "string?" }} }} }} }} }},
+              "migrations": [{{ "to": "later", "migrate": {{ "todos": {{ "n": {{ "add": "string" }} }} }} }}] }}"#
+        )
+    };
+    let before = went_back(r#"{ "todos": { "columns": { "title": "string" } } }"#);
+    let current = App::load(before.as_bytes()).unwrap().compiled.current;
+    let bindings = generate(Lang::TypeScript, before.as_bytes()).unwrap();
+    for (column, todos) in [("int?", 0), ("int", 1)] {
+        let edited = went_back(&format!(
+            r#"{{ "todos": {{ "columns": {{ "title": "string", "z": "{column}" }} }} }}"#
+        ));
+        let created = create(
+            Lang::TypeScript,
+            edited.as_bytes(),
+            Some(&bindings),
+            "change",
+        )
+        .unwrap();
+        assert_eq!(created.todos.len(), todos, "{column}");
+        let root = json::parse(created.app.as_bytes()).unwrap();
+        let Some(json::Json::Array(items)) = root.get("migrations") else {
+            panic!("no migrations in {}", created.app)
+        };
+        let from = json::Json::string(&current.to_string()[..12]);
+        for item in items {
+            assert_eq!(item.get("from"), Some(&from), "{}", created.app);
+        }
+        assert_eq!(items[0].get("to"), Some(&json::Json::string("later")));
+        if todos == 0 {
+            let app = App::load(created.app.as_bytes()).unwrap();
+            assert_eq!(app.compiled.schemas.len(), 3);
+        }
     }
 }

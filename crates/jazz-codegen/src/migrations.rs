@@ -178,19 +178,23 @@ pub fn create(
     let history_version = artifact::declared_history_version(from, &recorded.encryption)
         .map_err(CodegenError::from_artifact)?;
     versions.push((version.clone(), history_version));
-    // Every migration written without `to` was written for the bindings'
-    // version, which is in `history` now: name it, so the edited `tables`
-    // don't become its target.
+    // Every migration written without `to`, or without `from` (to a version
+    // the app went back from), was written for the bindings' version, which is
+    // in `history` now: name it, so the edited `tables` don't take its place.
     if let Some((_, Json::Array(items))) = top.iter_mut().find(|(k, _)| k == "migrations") {
         for item in items {
-            if let Json::Object(fields) = item
-                && !fields.iter().any(|(k, _)| k == "to")
-            {
-                let at = fields
-                    .iter()
-                    .position(|(k, _)| k == "from")
-                    .map_or(fields.len(), |i| i + 1);
-                fields.insert(at, ("to".to_string(), Json::string(&version)));
+            let Json::Object(fields) = item else { continue };
+            let at =
+                |fields: &[(String, Json)], key: &str| fields.iter().position(|(k, _)| k == key);
+            match (at(fields, "from"), at(fields, "to")) {
+                (from, None) => {
+                    let at = from.map_or(fields.len(), |i| i + 1);
+                    fields.insert(at, ("to".to_string(), Json::string(&version)));
+                }
+                (None, Some(to)) => {
+                    fields.insert(to, ("from".to_string(), Json::string(&version)));
+                }
+                _ => {}
             }
         }
     }
@@ -421,8 +425,9 @@ fn enum_change(from: &ColumnType, to: &ColumnType) -> Option<(Vec<String>, bool)
     }
 }
 
-/// Refuse what no migration step does: changing a kept column's type or
-/// optionality (an enum may gain variants at the end).
+/// Refuse what no migration step does: changing a kept column's type (an
+/// enum may gain variants at the end), making it optional, or making one that
+/// isn't plain required.
 fn refuse_shared_column_changes(
     table: &str,
     from: &TableSchema,
@@ -484,19 +489,17 @@ fn refuse_shared_column_changes(
                 to.as_str()
             )));
         }
-        if source.nullable != column.nullable {
+        if column.nullable && !source.nullable {
             return Err(CodegenError::unsupported(format!(
-                "Changing column `{name}` from {} to {} is not supported yet. {KEEP_VALUES_ADVICE}",
-                if source.nullable {
-                    "optional"
-                } else {
-                    "required"
-                },
-                if column.nullable {
-                    "optional"
-                } else {
-                    "required"
-                },
+                "Changing column `{name}` from required to optional is not supported yet. {KEEP_VALUES_ADVICE}"
+            )));
+        }
+        if source.nullable
+            && !column.nullable
+            && let Some(kind) = fixed_optionality(from, source).or(fixed_optionality(to, column))
+        {
+            return Err(CodegenError::unsupported(format!(
+                "Changing column `{name}` from optional to required is not supported: {kind}."
             )));
         }
         if source.column_type == column.column_type
@@ -537,6 +540,18 @@ fn refuse_shared_column_changes(
         )));
     }
     Ok(())
+}
+
+/// Why `column` can't be made required, if it can't: only a plain column's
+/// null can be read as a default.
+fn fixed_optionality(table: &TableSchema, column: &ColumnDescriptor) -> Option<&'static str> {
+    if table.branch_by.contains(&column.name) {
+        Some("a row's branch columns decide which branch it belongs to")
+    } else if column.merge_strategy.is_some() {
+        Some("its values merge, and a null does not merge as a default would")
+    } else {
+        None
+    }
 }
 
 fn same_shape(a: &ColumnDescriptor, b: &ColumnDescriptor) -> bool {
@@ -592,7 +607,8 @@ pub struct AddedVariants {
 }
 
 /// One column's step. `column` names it in the new schema (`Add`,
-/// `MaybeRenamed`) or the old one (`Drop`, `MaybeRenamedAway`).
+/// `MaybeRenamed`), in both (`Require`) or the old one (`Drop`,
+/// `MaybeRenamedAway`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "step", rename_all = "camelCase")]
 pub enum ColumnStep {
@@ -616,6 +632,10 @@ pub enum ColumnStep {
     },
     /// A removed column an added one may have been renamed from.
     MaybeRenamedAway { column: String },
+    /// Make an optional column required; its nulls read as a default.
+    /// `needs_default`: the column declares none.
+    #[serde(rename_all = "camelCase")]
+    Require { column: String, needs_default: bool },
 }
 
 /// The steps for a table both versions have.
@@ -688,6 +708,16 @@ fn table_diff(
         });
     }
     steps.extend(maybe_renamed_away);
+    for column in &to.columns.columns {
+        let was_optional = (from.columns.columns.iter())
+            .any(|source| source.name == column.name && source.nullable);
+        if was_optional && !column.nullable {
+            steps.push(ColumnStep::Require {
+                column: column.name_str().to_string(),
+                needs_default: column.default.is_none(),
+            });
+        }
+    }
 
     // Kept columns gaining enum variants need no step: their rows pass
     // unchanged.
@@ -802,6 +832,31 @@ fn table_steps_json(
                     ]),
                 )
             }
+            ColumnStep::Require {
+                column: name,
+                needs_default,
+            } => {
+                let column = column(to, name);
+                let default = if *needs_default && let Some(table) = &column.references {
+                    todo(format!(
+                        "column `{name}` becomes required and needs the id of the `{}` row its nulls point to from now on, which must exist wherever the app runs; replace this with it.",
+                        table.as_str()
+                    ))
+                } else if *needs_default {
+                    todo(format!(
+                        "column `{name}` becomes required and needs the value its nulls read as from now on; replace this with it."
+                    ))
+                } else {
+                    default_of(&column)?
+                };
+                (
+                    name.clone(),
+                    Json::Object(vec![
+                        ("require".into(), type_spec(&column.column_type)?),
+                        ("default".into(), default),
+                    ]),
+                )
+            }
             ColumnStep::Drop {
                 column: name,
                 needs_backwards_default,
@@ -904,8 +959,8 @@ fn unchanged_rows_changes(from: &TableSchema, to: &TableSchema) -> Vec<&'static 
 }
 
 /// What the migration from `from` to `to` does; see [`Diff`]. Refuses
-/// what no migration step does (a kept column's type or optionality
-/// changing, its reference moving to another table).
+/// what no migration step does (a kept column's type
+/// changing, or becoming optional, its reference moving to another table).
 pub fn diff_steps(from: &Schema, to: &Schema) -> Result<Diff, CodegenError> {
     let names = |schema: &Schema| -> Vec<String> {
         schema.keys().map(|t| t.as_str().to_string()).collect()
