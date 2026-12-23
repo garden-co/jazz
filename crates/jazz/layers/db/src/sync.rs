@@ -17309,6 +17309,46 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// Which of the rows a serializable read listed (`rows`, each at the
+    /// version read) are erased and were read at their tombstone. Older
+    /// replicas list an erased row among the deleted ones,
+    /// where no read here does (SPEC 4 §4.11). Such a row says nothing the
+    /// sender could have read differently since: it never changes again.
+    async fn read_as_erased(
+        &self,
+        prepared: &PreparedQuery,
+        rows: &[([u8; 16], Option<Pos>)],
+    ) -> Result<BTreeSet<[u8; 16]>, Error> {
+        let query = &prepared.query;
+        let mut erased = BTreeSet::new();
+        if is_history_table(&query.table) || query.aggregate.is_some() {
+            return Ok(erased);
+        }
+        let owner = self.owner();
+        let schema = prepared.schema.as_ref().unwrap_or(&owner);
+        let table = quote(&schema.table(&query.table)?.stored);
+        for (row, at) in rows {
+            let Some(at) = at else { continue };
+            let tombstone: Option<i64> = self
+                .conn
+                .cached_row(
+                    &format!(
+                        "SELECT 1 FROM {table} WHERE id = ?1 AND _clock = ?2 \
+                         AND (_state & {STATE_PURGED}) <> 0 LIMIT 1"
+                    ),
+                    crate::storage::params![row.to_vec(), at.t()],
+                    |r| r.get(0),
+                )
+                .await
+                .optional()
+                .map_err(storage)?;
+            if tombstone.is_some() {
+                erased.insert(*row);
+            }
+        }
+        Ok(erased)
+    }
+
     /// Ask the upstream for a row whole: a `ResendWhole` of it, which it
     /// answers with the row whole or its eviction (SPEC 19.8). Until it arrives
     /// this store holds a stale version, so the watermarks that may count
@@ -22619,6 +22659,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .flatten(),
                     };
                     then.push((row, at));
+                }
+                if now != then && read.include_deleted {
+                    let erased = inner
+                        .read_as_erased(&prepared, &then)
+                        .await
+                        .map_err(|e| (e, Vec::new()))?;
+                    then.retain(|(row, _)| !erased.contains(row));
                 }
                 if now != then {
                     let rows = mentioned(inner).await;

@@ -1195,14 +1195,18 @@ What reads the erased row:
 
 - **Current reads and subscriptions** lose it, as for a delete: the
   tombstone syncs like any write, and a subscription resuming from before
-  the erasure drops the row (ch. 8 §8.6).
+  the erasure drops the row (ch. 8 §8.6). Unlike a deleted row, it is not
+  among the rows a read with `includeDeleted` lists either.
 - **Reads at a past cut** (`history.<table>`, snapshot references) omit
   it (ch. 11 §11.1).
-- **Serializable transactions** that read the row conflict.
+- **Serializable transactions** that read the row before its erasure
+  conflict. One that lists it at its tombstone does not conflict over it:
+  older replicas list erased rows among the deleted ones.
 
 Replicas that held the row keep the versions they received until they
-learn of the erasure; until the store scrubs freed SQLite pages the
-removal is logical on the authority's disk too; and backups taken before
+learn of the erasure. A device that already synced the row's ordinary
+deletion can keep its copy. Until the store scrubs freed SQLite pages the
+removal is logical on the authority's disk too, and backups taken before
 the erasure still hold the row.
 
 ## Open Questions
