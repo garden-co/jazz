@@ -198,7 +198,7 @@ function platformPackagesOf(napiTarball) {
   return Object.keys(JSON.parse(manifest).optionalDependencies ?? {});
 }
 
-export async function packTarballs(destDir, verbose) {
+async function packTarballs(destDir, verbose) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const pkg of PACKAGES_TO_PACK) {
     const pkgDir = ["packages", "crates"]
@@ -252,7 +252,7 @@ function stageVariant(variant, appDir, tarballs) {
  * loader and check its fingerprint against the packed receipt, so a binary
  * from another build can never pass for the candidate.
  */
-function patchInstalledJazzNapi(appDir) {
+export function patchInstalledJazzNapi(appDir) {
   const store = path.join(appDir, "node_modules", ".pnpm");
   const dirs = fs.existsSync(store)
     ? fs
