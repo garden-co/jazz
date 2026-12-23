@@ -11225,3 +11225,200 @@ fn a_write_after_a_refused_creation_is_not_sealed_under_its_key() {
         }
     });
 }
+
+/// The test app with a second encrypted table of a project, `tasks`:
+/// only a project's owner may update it, nobody may update a note, and
+/// anyone may do anything with a task.
+fn two_table_schema() -> jazz::schema::JazzSchema {
+    use jazz::tools::deployment::artifact::system_tables::{
+        derive_e2ee_policies, with_e2ee_fragment,
+    };
+    use jazz::tools::{
+        CmpOp, ColumnType, PolicyExpr, PolicyValue, SchemaBuilder, TablePolicies,
+        TableSchemaBuilder,
+    };
+    let owner = PolicyExpr::Cmp {
+        column: "ownerId".to_owned(),
+        op: CmpOp::Eq,
+        value: PolicyValue::SessionRef(vec!["user".to_owned()]),
+    };
+    let read_and_insert = TablePolicies::new()
+        .with_select(PolicyExpr::True)
+        .with_insert(PolicyExpr::True);
+    let builder = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("projects")
+                .column("name", ColumnType::Text)
+                .column("ownerId", ColumnType::Uuid)
+                .policies(allow_all().with_update(Some(owner), PolicyExpr::True)),
+        )
+        .table(
+            TableSchemaBuilder::new("notes")
+                .fk_column("projectId", "projects")
+                .column("body", ColumnType::Bytea)
+                .policies(read_and_insert),
+        )
+        .table(
+            TableSchemaBuilder::new("tasks")
+                .fk_column("projectId", "projects")
+                .column("body", ColumnType::Bytea)
+                .policies(allow_all()),
+        );
+    let mut schema = with_e2ee_fragment(&builder.build());
+    let tables = two_table_declarations().tables;
+    for (table, policies) in
+        derive_e2ee_policies(&schema, &tables, &EncryptionSettings::default()).unwrap()
+    {
+        schema.get_mut(&table).unwrap().policies = policies;
+    }
+    jazz::schema::JazzSchema::new(&schema).unwrap()
+}
+
+fn two_table_declarations() -> jazz::e2ee::E2eeDeclarations {
+    let mut declared = declarations();
+    let mut entry = declared.tables["notes"].clone();
+    entry.columns.retain(|column, _| column == "body");
+    entry.equality.clear();
+    declared.tables = BTreeMap::from([
+        ("notes".to_owned(), entry.clone()),
+        ("tasks".to_owned(), entry),
+    ]);
+    declared
+}
+
+fn two_table_device(server: &Db, who: AuthorSubject, node: u8) -> Device {
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: Rc::new(MemoryStore::new()),
+        declarations: two_table_declarations(),
+        account_id: account_id(who),
+        registry: jazz_e2ee::registry::Registry::builtin(),
+        random: Box::new(jazz_e2ee::OsRandom),
+        device_account: None,
+    }))
+    .unwrap();
+    let (db, link, _) = recorded_session_with(&client, server, who, two_table_schema(), node, None);
+    let device = Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    };
+    device.activate(server);
+    device
+}
+
+/// Contract: a repair the authority refuses in one table does not keep it
+/// from the space's other tables, and is not tried again at the natural
+/// moments: the first `deliver_keys` repairs the task and returns the
+/// refusal of the note, the next writes nothing and is refused nothing.
+///
+/// ```text
+/// bob: note + root ✗ refused, note ✓, task ✓ (only bob reads them)
+/// alice ──root, delivery──► bob's repair: notes ✗ refused, tasks ✓
+/// ```
+#[test]
+fn a_repair_refused_in_one_table_still_repairs_the_others() {
+    within(|| {
+        let config = jazz::db::DbConfig::new(two_table_schema(), identity(0));
+        let server = block_on(Db::open(config)).unwrap();
+        block_on(server.set_authority()).unwrap();
+        let alice = two_table_device(&server, account(0xa1), 1);
+        let bob = two_table_device(&server, account(0xb0), 2);
+        let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+        let space = block_on(alice.db.insert(
+            "projects",
+            BTreeMap::from([
+                ("name".to_owned(), text("plans")),
+                ("ownerId".to_owned(), owner),
+            ]),
+            Default::default(),
+        ))
+        .unwrap()
+        .row_uuid()
+        .0;
+        pump(&server, &alice.db);
+        add_member(&server, &alice, space, &alice.id());
+        add_member(&server, &alice, space, &bob.id());
+        let row = |body: &str| {
+            BTreeMap::from([
+                ("projectId".to_owned(), Value::Uuid(space)),
+                ("body".to_owned(), text(body)),
+            ])
+        };
+        let write = |device: &Device, table: &str, body: &str| {
+            drive(
+                &server,
+                &[&device.db],
+                host_write(&device.client, &device.db, async || {
+                    device.db.insert(table, row(body), Default::default()).await
+                }),
+            )
+            .unwrap();
+        };
+        let follow = |device: &Device, table: &str| {
+            let prepared = device.db.prepare_query(&Query::from(table)).unwrap();
+            let stream = block_on(device.db.subscribe(&prepared, Default::default())).unwrap();
+            device.live.borrow_mut().push(stream);
+            pump(&server, &device.db);
+        };
+        for table in ["notes", "tasks"] {
+            follow(&alice, table);
+            follow(&bob, table);
+        }
+        // Sealed before the refusal of the root arrives.
+        bob.client.set_online(false);
+        for (table, body) in [("notes", "first"), ("notes", "note"), ("tasks", "task")] {
+            block_on(host_write(&bob.client, &bob.db, async || {
+                bob.db.insert(table, row(body), Default::default()).await
+            }))
+            .unwrap();
+        }
+        bob.client.set_online(true);
+        pump(&server, &bob.db);
+        assert_eq!((count(&server, "notes"), count(&server, "tasks")), (1, 1));
+
+        write(&alice, "notes", "owner");
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        bob.acquire(&server, &space_address(&bob, space)).unwrap();
+
+        let pass = || drive(&server, &[&bob.db], bob.client.deliver_keys(&bob.db)).unwrap();
+        let first = pass();
+        assert!(
+            matches!(
+                &first[..],
+                [(_, Err(ClientError::Database(error)))]
+                    if error.reason == Some(jazz::db::Reason::AuthorizationDenied)
+            ),
+            "{first:?}"
+        );
+        pump(&server, &bob.db);
+        pump(&server, &alice.db);
+        let read = |table: &str| {
+            drive(
+                &server,
+                &[&alice.db],
+                host_read(&alice.client, &alice.db, async || {
+                    let prepared = alice.db.prepare_query(&Query::from(table))?;
+                    alice.db.all(&prepared, local()).await
+                }),
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!((read("notes"), read("tasks")), (1, 1), "alice reads");
+
+        let through = server.accepted_through();
+        let second = pass();
+        assert!(matches!(&second[..], [(_, Ok(0))]), "{second:?}");
+        pump(&server, &bob.db);
+        assert_eq!(
+            server.accepted_through(),
+            through,
+            "nothing is written again"
+        );
+    });
+}

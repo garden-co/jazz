@@ -91,10 +91,11 @@ impl E2eeClient {
     /// rewrite; only cells that still name the losing epoch are written. It
     /// waits, returning what it has written so far, while the device holds no
     /// real key of the space, while the authority has not accepted a row
-    /// yet, or while it is offline. If the authority refuses the rewrite (the
-    /// device may not update the rows it wrote: the application's rules
-    /// decide) the natural moments stop repairing the space for the rest of the
-    /// run, and this call, which always attempts, returns the refusal. How
+    /// yet, or while it is offline. If the authority refuses the rewrite in a
+    /// table (the device may not update the rows it wrote: the application's
+    /// rules decide) the space's other tables are repaired all the same, the
+    /// natural moments stop repairing that table for the rest of the run, and
+    /// this call, which always attempts every table, returns the refusal. How
     /// many rows it rewrote.
     pub async fn repair_space(
         &self,
@@ -105,15 +106,24 @@ impl E2eeClient {
         let Ok(space) = protocol_address(space) else {
             return Ok(0);
         };
-        self.repair(db, &space).await
+        self.repair(db, &space, self.tables_of(&space)).await
     }
 
-    async fn repair(&self, db: &Db, space: &SpaceAddress) -> Result<usize, ClientError> {
+    /// Repairs `tables` of `space`, each by itself: one whose rows cannot be
+    /// rewritten now, or whose rewrite the authority refuses, is left out of
+    /// the rest of the call, which returns the last refusal at its end.
+    async fn repair(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        mut tables: Vec<String>,
+    ) -> Result<usize, ClientError> {
         self.ensure_open()?;
         if !self.holds_refused_key(space) {
             return Ok(0);
         }
         let mut written = 0;
+        let mut refusal = None;
         for _ in 0..ROUNDS {
             // Without a real key the rewrite would be refused: wait.
             let ready = {
@@ -121,7 +131,7 @@ impl E2eeClient {
                 matches!(keys.held.write_key(space, false), WriteChoice::Key(_))
             };
             if !ready || !self.shared.keys.borrow().online {
-                return Ok(written);
+                break;
             }
             // A rewrite seals like any write: a space whose mark this runtime
             // has not evaluated is read first, and rotated if a removed device
@@ -130,9 +140,9 @@ impl E2eeClient {
             if unevaluated {
                 self.make_ready(db, space, None, None).await?;
             }
-            let found = self.repairable_rows(db, space).await?;
+            let found = self.repairable_rows(db, space, &tables).await?;
             if found.is_empty() {
-                return Ok(written);
+                break;
             }
             let mut progressed = false;
             for (table, rows) in found {
@@ -150,17 +160,18 @@ impl E2eeClient {
                             progressed |= count > 0;
                         }
                         // Rows not accepted yet, or a key still to come:
-                        // the next natural moment.
+                        // the table waits for the next natural moment.
                         Err(ClientError::Database(error))
                             if error.code == ErrorCode::NotObserved
                                 || E2eeRefusal::of(&error).is_some() =>
                         {
-                            return Ok(written);
+                            tables.retain(|other| *other != table);
+                            break;
                         }
                         // The authority refuses the rewrite: this device may
                         // not update the rows it wrote. The natural moments
-                        // stop trying while the client runs; an explicit
-                        // call attempts again.
+                        // stop trying this table while the client runs; an
+                        // explicit call attempts again.
                         Err(ClientError::Database(error))
                             if error.reason == Some(Reason::AuthorizationDenied) =>
                         {
@@ -168,31 +179,45 @@ impl E2eeClient {
                                 .keys
                                 .borrow_mut()
                                 .repair_refused
-                                .insert(space.clone());
-                            return Err(ClientError::Database(error));
+                                .insert((space.clone(), table.clone()));
+                            refusal = Some(error);
+                            tables.retain(|other| *other != table);
+                            break;
                         }
                         Err(error) => return Err(error),
                     }
                 }
             }
             if !progressed {
-                return Ok(written);
+                break;
             }
         }
-        Ok(written)
+        match refusal {
+            Some(error) => Err(ClientError::Database(error)),
+            None => Ok(written),
+        }
     }
 
-    /// [`E2eeClient::repair_space`] for the natural moments: a space whose
+    /// [`E2eeClient::repair_space`] for the natural moments: a table whose
     /// repair the authority refused is left alone while the client runs.
     pub(crate) async fn repair_auto(
         &self,
         db: &Db,
         space: &SpaceAddress,
     ) -> Result<usize, ClientError> {
-        if self.shared.keys.borrow().repair_refused.contains(space) {
+        let mut tables = self.tables_of(space);
+        {
+            let keys = self.shared.keys.borrow();
+            tables.retain(|table| {
+                !keys
+                    .repair_refused
+                    .contains(&(space.clone(), table.clone()))
+            });
+        }
+        if tables.is_empty() {
             return Ok(0);
         }
-        self.repair(db, space).await
+        self.repair(db, space, tables).await
     }
 
     /// The query for the rows of `table` that belong to `space`.
@@ -209,31 +234,32 @@ impl E2eeClient {
         Ok(Query::from(table).filter(eq(col(column), lit(Value::Uuid(id)))))
     }
 
-    /// The rows of `space` with a cell under a refused creation's key, as
-    /// this device's own store shows them: a read that opens every cell it
-    /// can, so the hooks note the ones under that key, table by table.
+    /// The rows of `tables` in `space` with a cell under a refused creation's
+    /// key, as this device's own store shows them: a read that opens every
+    /// cell it can, so the hooks note the ones under that key, table by table.
     async fn repairable_rows(
         &self,
         db: &Db,
         space: &SpaceAddress,
+        tables: &[String],
     ) -> Result<BTreeMap<String, Vec<RowUuid>>, ClientError> {
         let mut found: BTreeMap<String, Vec<RowUuid>> = BTreeMap::new();
-        for table in self.tables_of(space) {
+        for table in tables {
             let collector = Collecting::start(&self.shared);
-            let prepared = db.prepare_query(&self.rows_of_space(&table, space)?)?;
+            let prepared = db.prepare_query(&self.rows_of_space(table, space)?)?;
             db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly))
                 .await?;
             let noted = collector.take();
             let mut rows: Vec<RowUuid> = noted
                 .into_iter()
                 .filter(|((noted_table, _), (noted_space, _))| {
-                    *noted_table == table && noted_space == space
+                    noted_table == table && noted_space == space
                 })
                 .map(|((_, row), _)| row)
                 .collect();
             rows.sort();
             if !rows.is_empty() {
-                found.insert(table, rows);
+                found.insert(table.clone(), rows);
             }
         }
         Ok(found)

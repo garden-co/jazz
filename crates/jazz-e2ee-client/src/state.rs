@@ -630,10 +630,11 @@ pub(crate) struct KeyState {
     /// member account changed since. A space whose members never did skips
     /// the read before a write: no removed device can hold its versions.
     pub(crate) space_removals: BTreeMap<SpaceAddress, bool>,
-    /// Spaces whose repair the authority refused (this device may not update
-    /// the rows it wrote): the natural moments stop repairing them while the
-    /// client runs; an explicit call always attempts (protocol §3.2).
-    pub(crate) repair_refused: BTreeSet<SpaceAddress>,
+    /// Tables, by space, whose repair the authority refused (this device may
+    /// not update the rows it wrote): the natural moments stop repairing
+    /// them while the client runs, and go on with the space's other tables;
+    /// an explicit call always attempts (protocol §3.2).
+    pub(crate) repair_refused: BTreeSet<(SpaceAddress, String)>,
     /// Rotation attempts made during a host preparation (`Some` of its
     /// number), and grants that its next retry consumes when sealing (`None`).
     pub(crate) rotation_tried: BTreeSet<(Option<u64>, SpaceAddress)>,

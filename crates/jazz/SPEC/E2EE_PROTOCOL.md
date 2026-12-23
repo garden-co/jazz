@@ -2432,7 +2432,8 @@ the cells that still name the losing epoch. A cell a later write replaced is
 left as it is. Repair never replays an application callback or source; its
 transactions are runtime publications, retried internally after a conflict
 (§7). It needs Jazz update permission on the rows: a row whose repair is
-refused is skipped and stays unreadable to others. It does not run offline.
+refused is skipped and stays unreadable to others, and does not keep the
+repair from the space's other tables. It does not run offline.
 
 **When repair runs.** A pass runs at the natural moments of the delivery
 pass (§3.4: start, reconnect, the app's call, a watched space's change), once
