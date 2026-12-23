@@ -3318,7 +3318,7 @@ export class NativeRuntimeAdapter implements Runtime {
       throw error;
     } finally {
       claims.open--;
-      this.deliverMissedRejection(claims);
+      this.deliverMissedRejection(txId, claims);
     }
   }
 
@@ -3340,7 +3340,8 @@ export class NativeRuntimeAdapter implements Runtime {
       },
       () => {
         // The rejection's event takes the entry, unless it came before or has
-        // nobody to go to.
+        // nobody to go to. One held for a wait still needs it.
+        if (counted.missed) return;
         if (this.deliveredMutationErrors.has(txId) || !this.mutationErrorCallback)
           this.claimedWaits.delete(txId);
       },
@@ -3349,16 +3350,19 @@ export class NativeRuntimeAdapter implements Runtime {
   }
 
   /** Hands on a rejection held for waits that all ended without reporting it. */
-  private deliverMissedRejection(claims: ClaimedWaits): void {
+  private deliverMissedRejection(txId: TxId, claims: ClaimedWaits): void {
     const event = claims.missed;
     if (!event || (claims.open > 0 && !claims.reported)) return;
     claims.missed = null;
-    const outcome = claims.reported ? event : { ...event, handled: false };
-    // On its own: a listener that throws must not change how a wait ends. A
-    // closed runtime reports nothing more.
-    queueMicrotask(() => {
-      if (!this.closed) this.emitMutationError(outcome);
-    });
+    this.claimedWaits.delete(txId);
+    // A closed runtime reports nothing more.
+    if (this.closed) return;
+    try {
+      this.emitMutationError(claims.reported ? event : { ...event, handled: false });
+    } catch (error) {
+      // A listener that throws must not change how a wait ends.
+      console.error("A Jazz mutation error listener threw", error);
+    }
   }
 
   private async settleWait(
@@ -4383,15 +4387,15 @@ export class NativeRuntimeAdapter implements Runtime {
     if (this.deliveredMutationErrors.has(transactionId)) return;
     this.deliveredMutationErrors.add(transactionId);
     const claims = this.claimedWaits.get(transactionId);
-    this.claimedWaits.delete(transactionId);
     if (event.handled && claims) {
       // The binding counts it as handled since a wait started. That holds
       // only if one reports it: they may all have ended before (a timeout,
       // a lost worker), or still do.
       claims.missed = event;
-      this.deliverMissedRejection(claims);
+      this.deliverMissedRejection(transactionId, claims);
       return;
     }
+    this.claimedWaits.delete(transactionId);
     this.emitMutationError(event);
   }
 

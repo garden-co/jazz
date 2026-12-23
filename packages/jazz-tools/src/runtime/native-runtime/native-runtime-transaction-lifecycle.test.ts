@@ -1856,6 +1856,7 @@ describe("a refusal that arrives after a wait for its write ended", () => {
       runtime,
       listener,
       tiers,
+      emit: (event: MutationErrorEvent) => emit(event),
       /** The server refuses the write, which the binding takes as handled. */
       refuse: async (error: Error = denied()) => {
         tiers.global.reject(error);
@@ -1945,21 +1946,40 @@ describe("a refusal that arrives after a wait for its write ended", () => {
       await refuse();
       expect(listener).not.toHaveBeenCalled();
 
-      // The listener runs on its own, so its error is an uncaught one.
-      const tasks: Array<() => void> = [];
-      const queue = vi.spyOn(globalThis, "queueMicrotask").mockImplementation((task) => {
-        tasks.push(task);
-      });
+      const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
         if (aborted) control.abort(new Error("stopped waiting"));
         else ready.resolve();
         await ended;
+        expect(logged).toHaveBeenCalledExactlyOnceWith(
+          "A Jazz mutation error listener threw",
+          expect.objectContaining({ message: "the listener failed" }),
+        );
       } finally {
-        queue.mockRestore();
+        logged.mockRestore();
       }
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]).toThrow("the listener failed");
       expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: !aborted }));
+    },
+  );
+
+  it.each(["before", "after"])(
+    "goes out once when a second wait, started %s its settlement failed, reports it",
+    async (when) => {
+      const { runtime, listener, tiers, emit } = await waitedWrite({ includeHandled: true });
+      const first = await endedWait(runtime, new Promise<void>(() => undefined));
+      // The event comes first, and is held for the first wait.
+      emit(refusal(TX, { handled: true }));
+      const failed = async () => {
+        tiers.global.reject(denied());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      };
+      if (when === "after") await failed();
+      const second = runtime.waitForTransaction(TX, "global");
+      const reported = expect(second).rejects.toMatchObject({ kind: "rejected" });
+      if (when === "before") await failed();
+      await reported;
+      await first.end();
+      expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: true }));
     },
   );
 
