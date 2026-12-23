@@ -223,9 +223,6 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    env:
-      # The image holds Chromium only, in a read-only directory.
-      PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -234,12 +231,23 @@ jobs:
         with:
           sccache-s3: false
       - name: Install WebKit
+        env:
+          # The image holds Chromium only, in a read-only directory that the
+          # setup above checks: only these steps look elsewhere.
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
         run: pnpm exec playwright install --with-deps webkit
       - name: Build correctness artifacts
         run: node dev/gates/ensure-correctness-artifacts.mjs
+      # Correctness artifacts hold an unoptimized WASM build, which overflows
+      # this stack where the released kind of build fits.
+      - name: Build the release WASM packages
+        run: pnpm --filter jazz-wasm build
       - name: Read many row versions on a small stack
         env:
           JAZZ_BROWSER: webkit
+          JAZZ_CORRECTNESS_WASM_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/pkg
+          JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/plain/pkg
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
           # WebKit keeps 128 KB of this in reserve, so 128 KB are usable. The
           # interpreter takes more stack than compiled code, and always the
           # same.
@@ -250,7 +258,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pnpm --dir packages/jazz-tools test:browser:focused -- \
+          # Not test:browser:focused, which runs the correctness artifacts.
+          pnpm --dir packages/jazz-tools exec vitest run --config vitest.config.browser.ts \
             tests/browser/many-row-versions.server.test.ts \
             | tee "${RUNNER_TEMP}/webkit-small-stack.log"
           # The test skips itself when the stack is not small.
